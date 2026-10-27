@@ -49,9 +49,7 @@ pub(crate) fn cached_kubeconfig(
     target: &str,
 ) -> Result<Zeroizing<String>> {
     secrets.cached_kubeconfig(hetzner, target)?.ok_or_else(|| {
-        CliError::Other(
-            "no cached kubeconfig in state; run `apprafter kubeconfig` first".to_string(),
-        )
+        crate::render::core_error::no_cluster(apprafter_core::cluster::NoClusterWhy::NotCached)
     })
 }
 

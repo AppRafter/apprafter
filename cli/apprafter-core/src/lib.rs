@@ -40,6 +40,7 @@
 //! the core, and in the CLI, to a count that only goes down.
 
 pub mod cancel;
+pub mod cluster;
 pub mod context;
 pub mod doctor;
 pub mod env;

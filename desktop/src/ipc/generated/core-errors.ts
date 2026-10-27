@@ -5,6 +5,7 @@
 export const CORE_ERROR_CODES = {
   BACKUP_JOB_ACTIVE: 'apprafter::backup::job_active',
   CLUSTER_KUBE_FAILED: 'apprafter::cluster::kube_failed',
+  CLUSTER_NO_CLUSTER: 'apprafter::cluster::no_cluster',
   ENV_CUE_NOT_FOUND: 'apprafter::env::cue_not_found',
   ENV_TOOL_NOT_FOUND: 'apprafter::env::tool_not_found',
   ENV_TOOL_UNSUPPORTED: 'apprafter::env::tool_unsupported',

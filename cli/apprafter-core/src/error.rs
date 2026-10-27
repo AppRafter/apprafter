@@ -32,6 +32,7 @@ use serde_json::json;
 use thiserror::Error;
 
 use crate::cancel::Cancelled;
+use crate::cluster::NoClusterWhy;
 use crate::kube::KubeErrorKind;
 use crate::lock::{PasswordProblem, RecoveryKeyProblem};
 use crate::provider::TokenProblem;
@@ -174,6 +175,13 @@ pub enum CoreError {
     #[diagnostic(code(apprafter::cluster::kube_failed))]
     Kube { kind: KubeErrorKind, detail: String },
 
+    /// The target has no cluster to read (B3): its state records no server, or no
+    /// kubeconfig is cached for it. The CLI renders it in the two texts it printed before
+    /// (B71).
+    #[error("target `{target}` has no cluster to read: {}", why.reason())]
+    #[diagnostic(code(apprafter::cluster::no_cluster))]
+    NoCluster { target: String, why: NoClusterWhy },
+
     /// The age identity is absent, and a read never creates one.
     #[error("no age key at {path}; the cached secrets cannot be decrypted")]
     #[diagnostic(code(apprafter::secrets::age_key_missing))]
@@ -225,6 +233,7 @@ pub mod codes {
     pub const PROVIDER_REQUEST_FAILED: &str = "apprafter::provider::request_failed";
     pub const TOOL_UNSUPPORTED: &str = "apprafter::env::tool_unsupported";
     pub const KUBE_FAILED: &str = "apprafter::cluster::kube_failed";
+    pub const NO_CLUSTER: &str = "apprafter::cluster::no_cluster";
     pub const AGE_KEY_MISSING: &str = "apprafter::secrets::age_key_missing";
     /// Pass-through `CliError` codes.
     pub const HETZNER_API_ERROR: &str = "apprafter::provider::hetzner_api_error";
@@ -296,6 +305,7 @@ pub mod codes {
         PROVIDER_REQUEST_FAILED,
         TOOL_UNSUPPORTED,
         KUBE_FAILED,
+        NO_CLUSTER,
         AGE_KEY_MISSING,
         HETZNER_API_ERROR,
         SERVER_TYPE_UNAVAILABLE,
@@ -485,6 +495,10 @@ impl From<&CoreError> for UiError {
                 put("path", json!(path));
             }
             CoreError::Kube { kind, .. } => put("kind", json!(kind.as_str())),
+            CoreError::NoCluster { target, why } => {
+                put("target", json!(target));
+                put("why", json!(why.as_str()));
+            }
             CoreError::AgeKeyMissing { path } => put("path", json!(path)),
             CoreError::LockPasswordRefused { reason } => {
                 put("reason", json!(reason.as_str()));
@@ -1051,6 +1065,7 @@ fn project_cli(e: &cli_core::CliError, put: &mut impl FnMut(&str, serde_json::Va
 #[cfg(any(test, feature = "test-support"))]
 pub mod samples {
     use super::CoreError;
+    use crate::cluster::NoClusterWhy;
     use crate::kube::KubeErrorKind;
     use crate::provider::TokenProblem;
     use crate::ssh::SshKeyProblem;
@@ -1058,7 +1073,7 @@ pub mod samples {
 
     /// How many variants `CoreError` declares: checked against `error.rs`'s own syntax tree
     /// (`the_samples_are_exactly_the_declared_variants`), as is [`one_of_each`].
-    pub const VARIANTS: usize = 24;
+    pub const VARIANTS: usize = 25;
 
     pub fn one_of_each() -> Vec<CoreError> {
         let s = |v: &str| v.to_string();
@@ -1121,6 +1136,10 @@ pub mod samples {
             CoreError::Kube {
                 kind: KubeErrorKind::Unreachable,
                 detail: s("no answer within 12 s"),
+            },
+            CoreError::NoCluster {
+                target: s("prod"),
+                why: NoClusterWhy::NotProvisioned,
             },
             CoreError::AgeKeyMissing {
                 path: s("/home/a/.config/apprafter/age.key"),
@@ -1702,6 +1721,7 @@ pub mod samples {
             | CoreError::ProviderRequestFailed { .. }
             | CoreError::ToolUnsupported { .. }
             | CoreError::Kube { .. }
+            | CoreError::NoCluster { .. }
             | CoreError::AgeKeyMissing { .. }
             | CoreError::LockPasswordRefused { .. }
             | CoreError::RecoveryKeyInvalid { .. }
@@ -1951,6 +1971,10 @@ mod tests {
                 json!({"tool": "kubectl", "path": r"C:\tools\kubectl.cmd"}),
             ),
             ("Kube", json!({"kind": KubeErrorKind::Unreachable.as_str()})),
+            (
+                "NoCluster",
+                json!({"target": "prod", "why": "not_provisioned"}),
+            ),
             (
                 "AgeKeyMissing",
                 json!({"path": "/home/a/.config/apprafter/age.key"}),
@@ -3131,6 +3155,26 @@ mod tests {
             far.message.ends_with(&format!("{long}\n")),
             "the message is the CLI's text, whole; the screens quote the detail"
         );
+    }
+
+    /// D.5 B3: a target with no cluster to read, said without CLI words (the screens word it,
+    /// C2): its code, the target and why.
+    #[test]
+    fn no_cluster_names_the_target_and_why() {
+        let ui = UiError::from(&CoreError::NoCluster {
+            target: "prod".into(),
+            why: NoClusterWhy::NotCached,
+        });
+        assert_eq!(ui.code.as_deref(), Some(codes::NO_CLUSTER));
+        assert_eq!(
+            ui.message,
+            "target `prod` has no cluster to read: no kubeconfig is cached for its server"
+        );
+        assert_eq!(
+            json!(ui.fields),
+            json!({"target": "prod", "why": "not_cached"})
+        );
+        assert_eq!(ui.help, None);
     }
 
     #[cfg(feature = "ts")]

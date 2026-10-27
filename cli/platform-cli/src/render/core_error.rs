@@ -4,6 +4,7 @@
 
 use std::fmt;
 
+use apprafter_core::cluster::NoClusterWhy;
 use apprafter_core::lock::{PasswordProblem, RecoveryKeyProblem};
 use apprafter_core::CoreError;
 use cli_core::CliError;
@@ -23,6 +24,7 @@ pub(crate) fn report(e: CoreError) -> miette::Report {
             })
         }
         CoreError::NoActiveTarget => miette::Report::new(CliError::NoActiveTarget),
+        CoreError::NoCluster { why, .. } => miette::Report::new(no_cluster(why)),
         other => {
             let help = cli_help(&other).unwrap_or_default();
             miette::Report::new(WithCliHelp {
@@ -44,6 +46,7 @@ pub(crate) fn report_with_help(e: CoreError, help: &str) -> miette::Report {
             available: available.join(", "),
         }),
         CoreError::NoActiveTarget => Box::new(CliError::NoActiveTarget),
+        CoreError::NoCluster { why, .. } => Box::new(no_cluster(why)),
         other => Box::new(other),
     };
     miette::Report::new(WithCliHelp {
@@ -56,6 +59,28 @@ pub(crate) fn report_with_help(e: CoreError, help: &str) -> miette::Report {
 /// not URL: miette wraps a long URL at its hyphens, which breaks it for copying.
 pub(crate) const RESIZE_GUIDE: &str = "Moving to a bigger machine";
 
+/// What the CLI printed before the core typed a target with no cluster to read (B5, B71),
+/// word for word: no server in its state, and no kubeconfig cached for it.
+/// `CoreError::NoCluster` renders as the catch-all `CliError::Other` carrying them
+/// ([`no_cluster`]), so its message, its code (`apprafter::cli::other`) and its help are
+/// what they were; the two legacy paths that still say them (`k8s_helpers`, `age_cache`)
+/// call the same function.
+pub(crate) const NO_SERVER: &str =
+    "state has no hetzner_cloud section; run `apprafter apply` first";
+pub(crate) const NOT_CACHED: &str =
+    "no cached kubeconfig in state; run `apprafter kubeconfig` first";
+
+/// The CLI's error for a target with no cluster to read ([`NO_SERVER`], [`NOT_CACHED`]).
+pub(crate) fn no_cluster(why: NoClusterWhy) -> CliError {
+    CliError::Other(
+        match why {
+            NoClusterWhy::NotProvisioned => NO_SERVER,
+            NoClusterWhy::NotCached => NOT_CACHED,
+        }
+        .to_string(),
+    )
+}
+
 /// The rebuild onto another machine for target `name` (the guide's Route A): the warning, then
 /// the core's recipe (`apprafter_core::target::rebuild_recipe`, which the desktop shows too),
 /// one indented command per line.
@@ -67,13 +92,14 @@ pub(crate) fn resize_recipe(name: &str) -> String {
     )
 }
 
-/// The CLI's help for `e`; `None` for the three variants `report` renders through their own
+/// The CLI's help for `e`; `None` for the four variants `report` renders through their own
 /// `CliError`. Exhaustive: a new variant does not compile until it has CLI help.
 pub(crate) fn cli_help(e: &CoreError) -> Option<String> {
     Some(match e {
-        CoreError::Cli(_) | CoreError::TargetNotFound { .. } | CoreError::NoActiveTarget => {
-            return None
-        }
+        CoreError::Cli(_)
+        | CoreError::TargetNotFound { .. }
+        | CoreError::NoActiveTarget
+        | CoreError::NoCluster { .. } => return None,
         CoreError::Cancelled => "The command was interrupted; nothing after that point ran.".into(),
         CoreError::UnsafeOverride { .. } => {
             "Unset the variable, or give it a value the message above accepts.".into()
@@ -268,12 +294,18 @@ mod tests {
         );
         for e in samples {
             let shown = e.to_string();
+            // B71: `NoCluster` renders as the catch-all it was before the core typed it, help
+            // included (`no_cluster_keeps_the_cli_texts`); every other variant's help is its own.
+            let catch_all = matches!(e, CoreError::NoCluster { .. });
             let report = report(e);
             let code = report.code().map(|c| c.to_string()).unwrap_or_default();
             let help = report.help().map(|h| h.to_string()).unwrap_or_default();
             assert!(code.starts_with("apprafter::"), "{shown}: {code}");
             assert!(!help.is_empty(), "{code} has no help");
-            assert!(!help.contains("file an issue"), "{code}: {help}");
+            assert!(
+                catch_all || !help.contains("file an issue"),
+                "{code}: {help}"
+            );
         }
     }
 
@@ -331,6 +363,49 @@ mod tests {
         }
         for (code, help) in &helps {
             assert!(!help.contains("--renew --token"), "{code}: {help}");
+        }
+    }
+
+    /// B71: a target with no cluster to read shows what the CLI showed before the core typed it
+    /// — the catch-all's message, code and help, byte for byte — on a core arm (`report`, with
+    /// or without a command's own help) and on a legacy one (`into_cli_error`).
+    #[test]
+    fn no_cluster_keeps_the_cli_texts() {
+        for (why, text) in [
+            (
+                NoClusterWhy::NotProvisioned,
+                "state has no hetzner_cloud section; run `apprafter apply` first",
+            ),
+            (
+                NoClusterWhy::NotCached,
+                "no cached kubeconfig in state; run `apprafter kubeconfig` first",
+            ),
+        ] {
+            let e = || CoreError::NoCluster {
+                target: "prod".into(),
+                why,
+            };
+            let was = miette::Report::new(CliError::Other(text.into()));
+            let r = report(e());
+            assert_eq!(r.to_string(), text);
+            assert_eq!(
+                r.code().map(|c| c.to_string()),
+                was.code().map(|c| c.to_string())
+            );
+            assert_eq!(
+                r.help().map(|h| h.to_string()),
+                was.help().map(|h| h.to_string())
+            );
+            let own = report_with_help(e(), "h");
+            assert_eq!(own.to_string(), text);
+            assert_eq!(
+                own.code().map(|c| c.to_string()).as_deref(),
+                Some("apprafter::cli::other")
+            );
+            assert!(matches!(
+                crate::context::into_cli_error(e()),
+                CliError::Other(m) if m == text
+            ));
         }
     }
 

@@ -75,9 +75,7 @@ pub fn ensure_kubeconfig_tempfile_for_target(
     let resolved = resolve_state_paths(target_override)?;
     let state = State::load_or_default(&resolved.paths)?;
     let hetzner = state.hetzner_cloud.clone().ok_or_else(|| {
-        CliError::Other(
-            "state has no hetzner_cloud section; run `apprafter apply` first".to_string(),
-        )
+        crate::render::core_error::no_cluster(apprafter_core::cluster::NoClusterWhy::NotProvisioned)
     })?;
     // A read through the core's secret store: the age key is never created here (GOTCHA-120).
     let ctx = crate::context::legacy_context()?;

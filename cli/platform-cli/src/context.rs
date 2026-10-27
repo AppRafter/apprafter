@@ -85,6 +85,8 @@ pub(crate) fn into_cli_error(e: CoreError) -> CliError {
         // D.4a T15: the core's code on a legacy arm.
         CoreError::TokenNotStored { name } => CliError::TokenNotStored { name },
         CoreError::Cancelled => CliError::Cancelled,
+        // B71: the two texts the CLI printed before the core typed it.
+        CoreError::NoCluster { why, .. } => crate::render::core_error::no_cluster(why),
         other => CliError::Other(other.to_string()),
     }
 }
