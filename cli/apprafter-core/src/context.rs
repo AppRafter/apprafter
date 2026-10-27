@@ -209,6 +209,10 @@ pub struct Context {
     age_key_path: PathBuf,
     runtime_dir: PathBuf,
     request_timeout: Duration,
+    /// kubectl's discovery and HTTP cache, `--cache-dir` on every kubectl call (B73): the
+    /// desktop's, in its runtime dir (d5-i); `None` — kubectl's own `~/.kube/cache` — for the
+    /// CLI, as today.
+    kube_cache_dir: Option<PathBuf>,
     no_ping: bool,
     /// How a locked store's secrets open here (D.4a T12): the client's, else `NoVaultAccess`.
     vault_access: Arc<dyn VaultAccess>,
@@ -427,6 +431,7 @@ impl Context {
             age_key_path,
             runtime_dir,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            kube_cache_dir: None,
             no_ping: false,
             vault_access: Arc::new(NoVaultAccess),
             hello_keys: Arc::new(NoHelloKeys),
@@ -471,6 +476,14 @@ impl Context {
 
     pub fn with_runtime_dir(mut self, dir: PathBuf) -> Self {
         self.runtime_dir = dir;
+        self
+    }
+
+    /// kubectl's discovery and HTTP cache (B73): `--cache-dir <dir>` on every kubectl call, so a
+    /// read writes nothing under the home directory. The desktop sets `<runtime dir>/kube-cache`
+    /// (d5-i); the CLI keeps kubectl's default.
+    pub fn with_kube_cache_dir(mut self, dir: PathBuf) -> Self {
+        self.kube_cache_dir = Some(dir);
         self
     }
 
@@ -589,6 +602,11 @@ impl Context {
     /// The core's private directory for short-lived files (a materialised kubeconfig).
     pub fn runtime_dir(&self) -> &Path {
         &self.runtime_dir
+    }
+
+    /// kubectl's cache dir when the client chose one ([`Context::with_kube_cache_dir`]).
+    pub fn kube_cache_dir(&self) -> Option<&Path> {
+        self.kube_cache_dir.as_deref()
     }
 
     /// Where this CLI's terminal holders keep their endpoints (D.4a T49); `None` on Windows and

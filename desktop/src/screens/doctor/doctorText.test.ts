@@ -137,6 +137,8 @@ describe('fixText', () => {
     expect(
       fixText(check({ fix: { kind: 'cluster_unreachable', reason: 'forbidden' } }), null),
     ).toContain('`apprafter kubeconfig --refresh --target <name>`');
+    // D.5 B70: a 401 (unauthorized) is told apart from a 403 now, and worded as before.
+    expect(fixed({ kind: 'cluster_unreachable', reason: 'unauthorized' })).toBe(kube('forbidden'));
     for (const reason of ['kind_not_served', 'other'] as const) {
       expect(kube(reason)).toBe(
         "kubectl could not read the cluster's version; its own message is in the detail above.",

@@ -4,4 +4,4 @@
 /**
  * Why a cluster API request failed, as the CLI classifies `kubectl`'s errors.
  */
-export type KubeErrorKind = "unreachable" | "forbidden" | "kind_not_served" | "object_not_found" | "other";
+export type KubeErrorKind = "unreachable" | "unauthorized" | "forbidden" | "kind_not_served" | "object_not_found" | "other";

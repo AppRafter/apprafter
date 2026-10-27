@@ -921,6 +921,14 @@ fn project_cli(e: &cli_core::CliError, put: &mut impl FnMut(&str, serde_json::Va
             put("neededBy", json!(needed_by));
             put("purpose", json!(purpose));
         }
+        // D.5 B2, B71: kubectl's own failure, passed through — its class (a 401 and a 403
+        // apart, B70) and its first line, at most 300 characters: what the screens quote, never
+        // the whole stderr.
+        C::Kubectl { stderr, exit, .. } => {
+            let kind: KubeErrorKind = cli_core::diagnose::classify_kubectl(stderr).into();
+            put("kind", json!(kind.as_str()));
+            put("detail", json!(crate::kube::kubectl_detail(stderr, *exit)));
+        }
         C::CueNotFound => put("tool", json!("cue")),
         C::InvalidTargetConfig { path, target, .. } => {
             put("path", json!(path.display().to_string()));
@@ -3074,6 +3082,54 @@ mod tests {
         assert_eq!(
             ui.fields["var"],
             serde_json::json!("APPRAFTER_HCLOUD_BASE_URL")
+        );
+    }
+
+    /// D.5 B2, B71: kubectl's own failure, passed through, projects its kind (a 401 and a 403
+    /// apart, B70) and a detail of at most 300 characters — kubectl's first line — and its
+    /// message stays the CLI's text, whole (overview §3.2: the CLI renders a section's error
+    /// from it byte for byte); the screens quote the detail.
+    #[test]
+    fn a_kubectl_failure_projects_its_kind_a_short_detail_and_keeps_the_clis_text() {
+        let ui = |stderr: &str| {
+            UiError::from(&CoreError::from(cli_core::diagnose::kubectl_error(
+                "get",
+                "platformstack",
+                Some(1),
+                stderr,
+            )))
+        };
+        let unauthorized = "error: You must be logged in to the server (Unauthorized)";
+        let ui401 = ui(&format!("{unauthorized}\n"));
+        assert_eq!(
+            ui401.code.as_deref(),
+            Some("apprafter::cluster::kubectl_failed")
+        );
+        assert_eq!(
+            json!(ui401.fields),
+            json!({"kind": "unauthorized", "detail": unauthorized})
+        );
+        assert_eq!(
+            ui401.message,
+            format!("kubectl get platformstack failed (exit Some(1)): {unauthorized}\n"),
+            "the CLI's text, whole (§3.2): no app sentence over it"
+        );
+        assert_eq!(
+            ui401.help, None,
+            "the screens word it (C2): no neutral help"
+        );
+        let forbidden = "Error from server (Forbidden): platformstacks.apprafter.io \
+                         \"apprafter\" is forbidden\n";
+        assert_eq!(ui(forbidden).fields["kind"], json!("forbidden"));
+        let long = format!("Unable to connect to the server: {}", "z".repeat(400));
+        let far = ui(&format!("{long}\n"));
+        assert_eq!(far.fields["kind"], json!("unreachable"));
+        let detail = far.fields["detail"].as_str().unwrap();
+        assert_eq!(detail.chars().count(), 300);
+        assert!(long.starts_with(detail), "{detail}");
+        assert!(
+            far.message.ends_with(&format!("{long}\n")),
+            "the message is the CLI's text, whole; the screens quote the detail"
         );
     }
 

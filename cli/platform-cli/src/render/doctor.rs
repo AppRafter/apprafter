@@ -290,7 +290,8 @@ fn cluster_hint(reason: KubeErrorKind) -> String {
             .hint()
             .unwrap_or("the cluster's API server did not answer")
             .to_string(),
-        KubeErrorKind::Forbidden => {
+        // D.5 B70 tells a 401 apart from a 403; doctor words both as before (no golden moves).
+        KubeErrorKind::Forbidden | KubeErrorKind::Unauthorized => {
             "the API server answered and refused the cached credential — a re-provisioned \
              cluster leaves the old kubeconfig behind; run `apprafter kubeconfig --refresh \
              --target <name>`"
@@ -786,6 +787,17 @@ mod tests {
         assert!(
             forbidden.contains("--refresh --target <name>"),
             "{forbidden}"
+        );
+        let unauthorized = hint(&fail(
+            CheckId::KubeApiReachable,
+            CheckFix::ClusterUnreachable {
+                reason: KubeErrorKind::Unauthorized,
+            },
+        ))
+        .unwrap();
+        assert_eq!(
+            unauthorized, forbidden,
+            "doctor words a 401 as it did before 401 and 403 were told apart (B70)"
         );
         let skipped = check(
             CheckId::KubeApiReachable,

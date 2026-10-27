@@ -84,7 +84,9 @@ function kubeText(reason: KubeErrorKind, target: string | null): string {
         'nothing between this computer and port 6443 blocks it: a refusal here usually means a ' +
         'stopped server or a stale kubeconfig.'
       );
+    // D.5 B70: a 401 (unauthorized) is told apart from a 403 now, and worded as before.
     case 'forbidden':
+    case 'unauthorized':
       return `The cluster refused the cached kubeconfig: a server set up again leaves the old one behind. Fetch it again: ${kubeconfigCommand(target, true)}.`;
     case 'kind_not_served':
     case 'object_not_found':

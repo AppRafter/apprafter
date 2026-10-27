@@ -44,6 +44,8 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
+use apprafter_core::kube::{KubeGet, KubeList, KubeScope};
+use cli_core::diagnose::{interpret_get_json_output, interpret_list_json_output, kubectl_error};
 use cli_core::{CliError, Result};
 use cli_state::State;
 use tempfile::NamedTempFile;
@@ -51,33 +53,6 @@ use tempfile::NamedTempFile;
 use crate::commands::age_cache;
 use crate::commands::helper_interrupt::{refuse_if_interrupted, Noted as _};
 use crate::commands::state_paths::resolve_state_paths;
-
-/// Build a classified [`CliError::Kubectl`] from a failed invocation.
-///
-/// One place, so every `kubectl` failure in this module gets the same
-/// treatment: the stderr is classified (unreachable / forbidden / kind
-/// not served) and the remedy for that class becomes the diagnostic's
-/// help. Anything unrecognised carries an empty hint and renders
-/// verbatim — a confident wrong classification would send the reader
-/// somewhere else, which is worse than the raw text.
-///
-/// D11 / 2.22a. These were 39 spawn sites pasting raw stderr into the
-/// catch-all; classifying at the choke points rather than at every call
-/// site is the point — the entry is explicit that 584 is not a number to
-/// drive to zero.
-fn kubectl_error(verb: &str, resource: &str, exit: Option<i32>, stderr: &str) -> CliError {
-    let hint = cli_core::diagnose::classify_kubectl(stderr)
-        .hint()
-        .unwrap_or_default()
-        .to_string();
-    CliError::Kubectl {
-        verb: verb.to_string(),
-        resource: resource.to_string(),
-        exit,
-        stderr: stderr.to_string(),
-        hint,
-    }
-}
 
 /// A decrypted kubeconfig in the store's runtime dir (D.4a T44): owner-only, removed when it
 /// drops, swept by its owner if a crash leaves it. Callers keep it alive for as long as
@@ -158,48 +133,20 @@ pub(crate) fn kubectl_get_args(
     namespace: Option<&str>,
     show_managed_fields: bool,
 ) -> Vec<String> {
-    let mut a = vec!["get".to_string(), resource.to_string()];
+    // D.5-b: the core's argv rule (`KubeGet::args`), one for both clients; the
+    // managed-fields flag is the CLI's own.
+    let mut a = KubeGet {
+        resource,
+        name,
+        scope: namespace.map_or(KubeScope::Default, KubeScope::Namespace),
+    }
+    .args();
     if show_managed_fields {
-        a.push("--show-managed-fields".to_string());
+        // Before the object name (`get <resource>` are the first two), so kubectl parses it
+        // as a flag rather than a second positional resource.
+        a.insert(2, "--show-managed-fields".to_string());
     }
-    if let Some(n) = name {
-        a.push(n.to_string());
-    }
-    if let Some(ns) = namespace {
-        a.push("-n".to_string());
-        a.push(ns.to_string());
-    }
-    a.push("-o".to_string());
-    a.push("json".to_string());
     a
-}
-
-/// Turn a finished `kubectl get -o json` invocation into the caller-facing
-/// result. Extracted (and shared by the single-object and cluster-wide
-/// getters, which had byte-identical copies) so the two decisions that matter
-/// are testable without a cluster:
-///
-/// 1. A 404 — recognised by `NotFound` / `not found` anywhere in stderr — is
-///    `Ok(None)`, NOT an error: each caller decides whether absence is fatal.
-/// 2. Any other non-zero exit becomes a CLASSIFIED [`CliError::Kubectl`], so
-///    an unreachable apiserver or an RBAC refusal does not get swallowed as
-///    "absent" and reported as a missing object.
-fn interpret_get_json_output(
-    resource: &str,
-    success: bool,
-    exit: Option<i32>,
-    stdout: &[u8],
-    stderr: &str,
-) -> Result<Option<serde_json::Value>> {
-    if !success {
-        if stderr.contains("NotFound") || stderr.contains("not found") {
-            return Ok(None);
-        }
-        return Err(kubectl_error("get", resource, exit, stderr));
-    }
-    let value: serde_json::Value = serde_json::from_slice(stdout)
-        .map_err(|e| CliError::Other(format!("kubectl JSON parse: {e}")))?;
-    Ok(Some(value))
 }
 
 fn kubectl_get_json_inner(
@@ -274,22 +221,13 @@ pub(crate) fn kubectl_list_args(
     selector: &str,
     namespace: Option<&str>,
 ) -> Vec<String> {
-    let mut a = vec![
-        "get".to_string(),
-        resource.to_string(),
-        "-l".to_string(),
-        selector.to_string(),
-    ];
-    match namespace {
-        Some(ns) => {
-            a.push("-n".to_string());
-            a.push(ns.to_string());
-        }
-        None => a.push("-A".to_string()),
+    // D.5-b: the core's argv rule (`KubeList::args`), one for both clients.
+    KubeList {
+        resource,
+        selector,
+        scope: namespace.map_or(KubeScope::AllNamespaces, KubeScope::Namespace),
     }
-    a.push("-o".to_string());
-    a.push("json".to_string());
-    a
+    .args()
 }
 
 /// `kubectl get <resource> -l <selector> [-n ns | -A] -o json` → the
@@ -322,41 +260,6 @@ pub(crate) fn kubectl_get_json_by_selector(
     )
 }
 
-/// Turn a finished `kubectl get … -l <selector> -o json` invocation into the
-/// `.items[]` array. Extracted from [`kubectl_get_json_by_selector`] so the
-/// two divergences from [`interpret_get_json_output`] are pinned:
-///
-/// 1. A selector list NEVER 404s — an empty match is a SUCCESSFUL list of zero
-///    items. So a `not found` stderr here is a genuine failure (the KIND is
-///    not served) and must surface as an error, not as "no items".
-/// 2. A payload with no `items` key degrades to an empty `Vec` rather than
-///    erroring, so a shape surprise cannot panic a listing command.
-fn interpret_list_json_output(
-    resource: &str,
-    selector: &str,
-    success: bool,
-    exit: Option<i32>,
-    stdout: &[u8],
-    stderr: &str,
-) -> Result<Vec<serde_json::Value>> {
-    if !success {
-        return Err(kubectl_error(
-            "get",
-            &format!("{resource} -l {selector}"),
-            exit,
-            stderr,
-        ));
-    }
-
-    let value: serde_json::Value = serde_json::from_slice(stdout)
-        .map_err(|e| CliError::Other(format!("kubectl JSON parse: {e}")))?;
-    Ok(value
-        .get("items")
-        .and_then(serde_json::Value::as_array)
-        .cloned()
-        .unwrap_or_default())
-}
-
 /// Build the args for `kubectl get <resource> [-n <ns> | -A] -o json`.
 /// Factored out so the arg shape is unit-testable without spawning kubectl.
 /// When `namespace` is `None` the listing is cluster-wide (`-A`).
@@ -364,17 +267,13 @@ pub(crate) fn kubectl_get_cluster_wide_args(
     resource: &str,
     namespace: Option<&str>,
 ) -> Vec<String> {
-    let mut a = vec!["get".to_string(), resource.to_string()];
-    match namespace {
-        Some(ns) => {
-            a.push("-n".to_string());
-            a.push(ns.to_string());
-        }
-        None => a.push("-A".to_string()),
+    // D.5-b: the core's argv rule (`KubeGet::args`), one for both clients.
+    KubeGet {
+        resource,
+        name: None,
+        scope: namespace.map_or(KubeScope::AllNamespaces, KubeScope::Namespace),
     }
-    a.push("-o".to_string());
-    a.push("json".to_string());
-    a
+    .args()
 }
 
 /// Like [`kubectl_get_json`] but accepts `namespace: Option<&str>` and passes
@@ -765,78 +664,6 @@ mod tests {
         );
     }
 
-    // ---- error classification -------------------------------------------
-
-    /// Unwraps a [`CliError::Kubectl`], failing loudly on any other variant.
-    fn kubectl_parts(err: CliError) -> (String, String, Option<i32>, String, String) {
-        match err {
-            CliError::Kubectl {
-                verb,
-                resource,
-                exit,
-                stderr,
-                hint,
-            } => (verb, resource, exit, stderr, hint),
-            other => panic!("expected CliError::Kubectl, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn kubectl_error_carries_the_remedy_for_the_classified_failure() {
-        // INVARIANT: the diagnostic's `help` is the remedy for THAT failure
-        // class, not a generic one. An unreachable apiserver and an RBAC
-        // refusal need different actions, so their hints must differ and each
-        // must name its own remedy. This is the whole point of routing every
-        // spawn site through one classifier (D11 / 2.22a).
-        let (verb, resource, exit, stderr, unreachable_hint) = kubectl_parts(kubectl_error(
-            "get",
-            "pods",
-            Some(1),
-            "Unable to connect to the server: dial tcp 10.0.0.1:6443: i/o timeout",
-        ));
-        assert_eq!(verb, "get");
-        assert_eq!(resource, "pods");
-        assert_eq!(exit, Some(1));
-        assert!(stderr.contains("i/o timeout"), "stderr verbatim: {stderr}");
-        assert!(
-            unreachable_hint.contains("6443"),
-            "unreachable hint must point at the apiserver port: {unreachable_hint}"
-        );
-
-        let (.., forbidden_hint) = kubectl_parts(kubectl_error(
-            "patch",
-            "platformstack/apprafter",
-            Some(1),
-            "Error from server (Forbidden): platformstacks.apprafter.io is forbidden",
-        ));
-        assert!(
-            forbidden_hint.contains("RBAC"),
-            "forbidden hint must name the RBAC remedy: {forbidden_hint}"
-        );
-        assert_ne!(
-            unreachable_hint, forbidden_hint,
-            "the two failure classes must not share one hint"
-        );
-    }
-
-    #[test]
-    fn kubectl_error_leaves_an_unrecognised_stderr_hintless() {
-        // INVARIANT: an unrecognised stderr gets an EMPTY hint and renders
-        // verbatim. A confident wrong classification would send the reader
-        // somewhere else, which is worse than the raw text.
-        let (.., stderr, hint) = kubectl_parts(kubectl_error(
-            "apply",
-            "manifest",
-            Some(1),
-            "error: the ClusterQuota admission plugin ate your homework",
-        ));
-        assert!(
-            hint.is_empty(),
-            "unclassified failure must carry no hint: {hint}"
-        );
-        assert!(stderr.contains("ate your homework"), "{stderr}");
-    }
-
     // ---- get argv --------------------------------------------------------
 
     #[test]
@@ -876,110 +703,6 @@ mod tests {
             vec!["get", "nodes", "-o", "json"],
             "unqualified get must be exactly `get <kind> -o json`"
         );
-    }
-
-    // ---- get / list output interpretation --------------------------------
-
-    #[test]
-    fn get_output_maps_a_404_to_none_but_classifies_everything_else() {
-        // INVARIANT: only a genuine 404 becomes `Ok(None)`. An unreachable
-        // apiserver must NOT be reported as "the object is absent" — callers
-        // treat `None` as "safe to create", so misreading a connection failure
-        // as absence would drive a wrong write.
-        let absent = interpret_get_json_output(
-            "application",
-            false,
-            Some(1),
-            b"",
-            "Error from server (NotFound): applications.argoproj.io \"web\" not found",
-        )
-        .expect("a 404 is not an error");
-        assert_eq!(absent, None);
-
-        let unreachable = interpret_get_json_output(
-            "application",
-            false,
-            Some(1),
-            b"",
-            "Unable to connect to the server: dial tcp 10.0.0.1:6443: connect: connection refused",
-        );
-        assert!(
-            matches!(unreachable, Err(CliError::Kubectl { .. })),
-            "an unreachable apiserver must surface as an error, not as absence: {unreachable:?}"
-        );
-    }
-
-    #[test]
-    fn get_output_parses_the_payload_on_success() {
-        let v = interpret_get_json_output(
-            "application",
-            true,
-            Some(0),
-            br#"{"metadata":{"name":"web"},"spec":{"replicas":2}}"#,
-            "",
-        )
-        .expect("valid JSON parses")
-        .expect("success is Some");
-        assert_eq!(v["metadata"]["name"], "web");
-        assert_eq!(v["spec"]["replicas"], 2);
-
-        // Truncated stdout is an error, never a silent empty object.
-        assert!(interpret_get_json_output("application", true, Some(0), b"{\"a\":", "").is_err());
-    }
-
-    #[test]
-    fn list_output_treats_not_found_as_a_failure_unlike_the_single_getter() {
-        // INVARIANT (the divergence from `interpret_get_json_output`): a
-        // selector list NEVER 404s — zero matches is a successful empty list.
-        // So the very stderr the single-object getter flattens to `Ok(None)`
-        // means something else here: the KIND is not served. It must NOT be
-        // flattened into "no items", or a missing CRD reads as an empty
-        // cluster and the caller happily reports nothing to clean up.
-        let not_found =
-            "Error from server (NotFound): the server could not find the requested resource";
-        assert_eq!(
-            interpret_get_json_output("sharedvolume.apprafter.io", false, Some(1), b"", not_found)
-                .expect("the single getter flattens this to absence"),
-            None
-        );
-
-        let err = interpret_list_json_output(
-            "sharedvolume.apprafter.io",
-            "apprafter.io/application=web",
-            false,
-            Some(1),
-            b"",
-            not_found,
-        );
-        assert!(
-            matches!(err, Err(CliError::Kubectl { .. })),
-            "the list path must NOT flatten a not-found stderr into zero items: {err:?}"
-        );
-        let (_, resource, ..) = kubectl_parts(err.unwrap_err());
-        assert!(
-            resource.contains("-l apprafter.io/application=web"),
-            "the failure must name the selector that was listed: {resource}"
-        );
-    }
-
-    #[test]
-    fn list_output_extracts_items_and_degrades_a_shapeless_payload_to_empty() {
-        let items = interpret_list_json_output(
-            "application",
-            "k=v",
-            true,
-            Some(0),
-            br#"{"items":[{"metadata":{"name":"a"}},{"metadata":{"name":"b"}}]}"#,
-            "",
-        )
-        .expect("valid list parses");
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[1]["metadata"]["name"], "b");
-
-        // A payload with no `items` key is an empty listing, not a panic.
-        let none = interpret_list_json_output("application", "k=v", true, Some(0), b"{}", "")
-            .expect("missing items key degrades");
-        assert!(none.is_empty(), "{none:?}");
     }
 
     // ---- cached-kubeconfig resolution ------------------------------------

@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
-//! The cluster API (D.3 overview §3.9): one minimal trait, `Kube`, whose one implementation,
-//! [`KubectlKube`], runs `kubectl` (decision 2); D.5 adds methods.
+//! The cluster API (D.3 overview §3.9; D.5 overview §3.1): one trait, `Kube`, whose one
+//! implementation, [`KubectlKube`], runs `kubectl` (decision 2). D.5-b gives it the reads the
+//! reports make, each with the CLI's own rule (B1): a `get` whose stderr says `NotFound` is
+//! `Ok(None)`, a selector `list` is never empty on `not found`, and a `raw` failure is
+//! kubectl's first line, whole (`top`'s words, B72). A failed `get` or `list` is the CLI's
+//! own `CliError::Kubectl`, passed through (B2), so every line that quotes it stays byte for
+//! byte; our own deadline is `unreachable`. `FakeKube` (tests, every OS) answers through
+//! the same rules.
 
 use std::ffi::OsString;
 use std::io;
@@ -8,8 +14,9 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use cli_core::diagnose::classify_kubectl;
+use cli_core::diagnose::{classify_kubectl, interpret_get_json_output, interpret_list_json_output};
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::cancel::CancellationToken;
 use crate::context::Context;
@@ -18,10 +25,19 @@ use crate::process::run_bounded;
 use crate::runtime::MaterialisedKubeconfig;
 use crate::tools::ToolId;
 
+#[cfg(any(test, feature = "test-support"))]
+mod fake;
+
+#[cfg(any(test, feature = "test-support"))]
+pub use fake::{FakeKube, FakeReply};
+
 /// How long past the request timeout kubectl may take to start, fail and exit.
 const KUBECTL_GRACE: Duration = Duration::from_secs(2);
 /// kubectl can print a whole HTML page through a misbehaving proxy; a detail is one short line.
 const DETAIL_MAX_CHARS: usize = 300;
+
+#[cfg(test)]
+mod reads_tests;
 
 /// Why a cluster API request failed, as the CLI classifies `kubectl`'s errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -29,6 +45,9 @@ const DETAIL_MAX_CHARS: usize = 300;
 #[serde(rename_all = "snake_case")]
 pub enum KubeErrorKind {
     Unreachable,
+    /// The credential itself refused (a 401): the cached kubeconfig no longer opens the
+    /// cluster (B70). A 403 stays `Forbidden`.
+    Unauthorized,
     Forbidden,
     KindNotServed,
     ObjectNotFound,
@@ -41,6 +60,7 @@ impl From<cli_core::diagnose::KubectlFailure> for KubeErrorKind {
         use cli_core::diagnose::KubectlFailure as F;
         match f {
             F::Unreachable => Self::Unreachable,
+            F::Unauthorized => Self::Unauthorized,
             F::Forbidden => Self::Forbidden,
             F::KindNotServed => Self::KindNotServed,
             F::ObjectNotFound => Self::ObjectNotFound,
@@ -54,6 +74,7 @@ impl KubeErrorKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Unreachable => "unreachable",
+            Self::Unauthorized => "unauthorized",
             Self::Forbidden => "forbidden",
             Self::KindNotServed => "kind_not_served",
             Self::ObjectNotFound => "object_not_found",
@@ -71,19 +92,118 @@ pub struct KubeVersion {
     pub elapsed_ms: u64,
 }
 
+/// Which namespaces a read covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KubeScope<'a> {
+    /// No `-n` and no `-A`: cluster-scoped kinds, or the kubeconfig's namespace (today's
+    /// `get`).
+    Default,
+    /// `-n <namespace>`.
+    Namespace(&'a str),
+    /// `-A`.
+    AllNamespaces,
+}
+
+impl KubeScope<'_> {
+    fn push_args(self, argv: &mut Vec<String>) {
+        match self {
+            KubeScope::Default => {}
+            KubeScope::Namespace(namespace) => {
+                argv.push("-n".to_string());
+                argv.push(namespace.to_string());
+            }
+            KubeScope::AllNamespaces => argv.push("-A".to_string()),
+        }
+    }
+}
+
+/// One `get`: `get <resource> [<name>] [-n <ns> | -A] -o json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KubeGet<'a> {
+    pub resource: &'a str,
+    pub name: Option<&'a str>,
+    pub scope: KubeScope<'a>,
+}
+
+impl KubeGet<'_> {
+    /// Its argv after the client's flags — the CLI's own: `k8s_helpers`' getters build theirs
+    /// here (one rule for both clients).
+    pub fn args(&self) -> Vec<String> {
+        let mut argv = vec!["get".to_string(), self.resource.to_string()];
+        if let Some(name) = self.name {
+            argv.push(name.to_string());
+        }
+        self.scope.push_args(&mut argv);
+        argv.extend(["-o".to_string(), "json".to_string()]);
+        argv
+    }
+}
+
+/// One selector list: `get <resource> -l <selector> [-n <ns> | -A] -o json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KubeList<'a> {
+    pub resource: &'a str,
+    pub selector: &'a str,
+    pub scope: KubeScope<'a>,
+}
+
+impl KubeList<'_> {
+    /// Its argv after the client's flags — the CLI's own. An empty selector stays an argument
+    /// of its own (`-l ""`), as the roll-up lists today.
+    pub fn args(&self) -> Vec<String> {
+        let mut argv = vec![
+            "get".to_string(),
+            self.resource.to_string(),
+            "-l".to_string(),
+            self.selector.to_string(),
+        ];
+        self.scope.push_args(&mut argv);
+        argv.extend(["-o".to_string(), "json".to_string()]);
+        argv
+    }
+}
+
+/// `get --raw <path>`: a raw read's argv after the client's flags.
+pub fn raw_args(path: &str) -> Vec<String> {
+    vec!["get".to_string(), "--raw".to_string(), path.to_string()]
+}
+
 /// The cluster API, as the core uses it.
 pub trait Kube: Send + Sync {
-    /// `GET /version` within the context's request timeout. D.5 adds methods.
+    /// `GET /version` within the context's request timeout.
     fn server_version(&self, cancel: &CancellationToken) -> CoreResult<KubeVersion>;
+    /// [`KubeGet::args`]. `Ok(None)` when kubectl's stderr says `NotFound` / `not found`:
+    /// each caller decides whether absence is an error (B1).
+    fn get(&self, q: &KubeGet<'_>, cancel: &CancellationToken) -> CoreResult<Option<Value>>;
+    /// [`KubeList::args`] → `.items[]` (a payload without `items` is empty). A `not found` is
+    /// an error here — the kind is not served — never an empty list (B1).
+    fn list(&self, q: &KubeList<'_>, cancel: &CancellationToken) -> CoreResult<Vec<Value>>;
+    /// [`raw_args`]. `Ok(Err(reason))` when kubectl failed, in `top`'s words (B72): its first
+    /// non-empty stderr line, whole; "kubectl failed without a message"; `<path>: response
+    /// was not JSON: …`; "could not run kubectl: …". `Err` only for a cancel, our own
+    /// deadline (`unreachable`) or a missing kubectl.
+    fn raw(&self, path: &str, cancel: &CancellationToken) -> CoreResult<Result<Value, String>>;
 }
 
 /// [`Kube`] over `kubectl` (spec §3.1: the one implementation). Every call names the
-/// materialised kubeconfig with `--kubeconfig` and `KUBECONFIG` — never the ambient one — and
-/// runs with the resolver's `PATH`, bounded by the context's request timeout plus a grace.
-/// The caller keeps the [`MaterialisedKubeconfig`] alive while it uses this value.
+/// materialised kubeconfig with `--kubeconfig` and `KUBECONFIG` — never the ambient one —
+/// passes the context's request timeout (`--request-timeout`) and, when the client chose one,
+/// kubectl's cache dir (`--cache-dir`, B73), and runs with the resolver's `PATH`, bounded by
+/// that timeout plus a grace. The caller keeps the [`MaterialisedKubeconfig`] alive while it
+/// uses this value (`ClusterAccess` does).
+#[derive(Debug, Clone)]
 pub struct KubectlKube {
     ctx: Context,
     kubeconfig: PathBuf,
+}
+
+/// What a finished kubectl run left, as the reads read it (`FakeKube` makes the same).
+#[derive(Debug)]
+struct Finished {
+    success: bool,
+    exit: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: String,
 }
 
 impl KubectlKube {
@@ -96,80 +216,183 @@ impl KubectlKube {
         })
     }
 
-    fn version_args(&self) -> Vec<OsString> {
+    /// `--kubeconfig <file> --request-timeout=<n>s`, then `--cache-dir <dir>` when the client
+    /// chose one (B73): in front of every call (B1).
+    fn client_args(&self) -> Vec<OsString> {
         let secs = self.ctx.request_timeout().as_secs().max(1);
-        vec![
+        let mut args = vec![
             OsString::from("--kubeconfig"),
             self.kubeconfig.clone().into_os_string(),
             OsString::from(format!("--request-timeout={secs}s")),
-            OsString::from("get"),
-            OsString::from("--raw"),
-            OsString::from("/version"),
-        ]
+        ];
+        if let Some(dir) = self.ctx.kube_cache_dir() {
+            args.push(OsString::from("--cache-dir"));
+            args.push(dir.as_os_str().to_os_string());
+        }
+        args
+    }
+
+    /// One kubectl run under our own deadline (the request timeout plus a grace): `Err` for a
+    /// cancel, the deadline (`unreachable`) or a missing kubectl (the resolver's typed
+    /// `tool_not_found`); `Ok(Err)` for any other failure to start it, which each read words
+    /// its own way.
+    fn run(
+        &self,
+        args: &[String],
+        cancel: &CancellationToken,
+    ) -> CoreResult<Result<Finished, io::Error>> {
+        cancel.check()?;
+        let mut cmd = self.ctx.tools().command(ToolId::Kubectl)?;
+        cmd.args(self.client_args())
+            .args(args)
+            .env("KUBECONFIG", &self.kubeconfig)
+            .stdin(Stdio::null());
+        let deadline = self.ctx.request_timeout() + KUBECTL_GRACE;
+        let out = match run_bounded(cmd, deadline, cancel) {
+            Ok(out) => out,
+            // Spawn ENOENT is tool_not_found for every tool (spec §3.1): ask the resolver
+            // again so the error is the typed one it gives. A kubectl still there that did
+            // not start (its interpreter gone, say) failed to run, as any other spawn
+            // failure: each read words that its own way (`raw`: B72's "could not run").
+            Err(e) => {
+                if e.kind() == io::ErrorKind::NotFound {
+                    self.ctx.tools().resolve(ToolId::Kubectl)?;
+                }
+                return Ok(Err(e));
+            }
+        };
+        // `run_bounded` returns a cancelled child as killed, not as an error: this is the check
+        // that turns it into `Cancelled`.
+        cancel.check()?;
+        if out.timed_out {
+            return Err(no_answer(deadline));
+        }
+        Ok(Ok(Finished {
+            success: out.status.is_some_and(|s| s.success()),
+            exit: out.status.and_then(|s| s.code()),
+            stdout: out.stdout,
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }))
     }
 }
 
 impl Kube for KubectlKube {
     fn server_version(&self, cancel: &CancellationToken) -> CoreResult<KubeVersion> {
-        cancel.check()?;
-        let mut cmd = self.ctx.tools().command(ToolId::Kubectl)?;
-        cmd.args(self.version_args())
-            .env("KUBECONFIG", &self.kubeconfig)
-            .stdin(Stdio::null());
-        let deadline = self.ctx.request_timeout() + KUBECTL_GRACE;
         let started = Instant::now();
-        let out = match run_bounded(cmd, deadline, cancel) {
-            Ok(out) => out,
-            // Spawn ENOENT is tool_not_found for every tool (spec §3.1): ask the resolver again
-            // so the error is the typed one it gives.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Err(self
-                    .ctx
-                    .tools()
-                    .resolve(ToolId::Kubectl)
-                    .err()
-                    .unwrap_or_else(|| io_error(e)));
-            }
-            Err(e) => return Err(io_error(e)),
-        };
-        // `run_bounded` returns a cancelled child as killed, not as an error: this is the check
-        // that turns it into `Cancelled`.
-        cancel.check()?;
+        let out = self.run(&raw_args("/version"), cancel)?.map_err(io_error)?;
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        if out.timed_out {
-            // spec §3.1: a timeout is `unreachable`.
-            return Err(CoreError::Kube {
-                kind: KubeErrorKind::Unreachable,
-                detail: format!("no answer within {} s", deadline.as_secs()),
-            });
-        }
-        if out.status.is_some_and(|s| s.success()) {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            return git_version(&stdout)
-                .map(|git_version| KubeVersion {
-                    git_version,
-                    elapsed_ms,
-                })
-                .ok_or_else(|| CoreError::Kube {
-                    kind: KubeErrorKind::Other,
-                    detail: format!(
-                        "unexpected answer to /version: {}",
-                        first_line(&stdout).unwrap_or_default()
-                    ),
-                });
-        }
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let detail =
-            first_line(&stderr).unwrap_or_else(|| match out.status.and_then(|s| s.code()) {
-                Some(code) => format!("kubectl exited {code} without a message"),
-                None => "kubectl was stopped by a signal".to_string(),
-            });
-        // D.3a's `From<KubectlFailure> for KubeErrorKind`; a timeout never reaches here (above).
-        Err(CoreError::Kube {
-            kind: classify_kubectl(&stderr).into(),
-            detail,
+        version_of(&out, elapsed_ms)
+    }
+
+    fn get(&self, q: &KubeGet<'_>, cancel: &CancellationToken) -> CoreResult<Option<Value>> {
+        let out = self.run(&q.args(), cancel)?.map_err(io_error)?;
+        get_of(q.resource, &out)
+    }
+
+    fn list(&self, q: &KubeList<'_>, cancel: &CancellationToken) -> CoreResult<Vec<Value>> {
+        let out = self.run(&q.args(), cancel)?.map_err(io_error)?;
+        list_of(q.resource, q.selector, &out)
+    }
+
+    fn raw(&self, path: &str, cancel: &CancellationToken) -> CoreResult<Result<Value, String>> {
+        Ok(match self.run(&raw_args(path), cancel)? {
+            Ok(out) => raw_of(path, &out),
+            Err(e) => Err(format!("could not run kubectl: {e}")),
         })
     }
+}
+
+/// Our own deadline passed with no answer: `unreachable` (spec §3.1), in doctor's words.
+fn no_answer(deadline: Duration) -> CoreError {
+    CoreError::Kube {
+        kind: KubeErrorKind::Unreachable,
+        detail: format!("no answer within {} s", deadline.as_secs()),
+    }
+}
+
+/// `/version`'s answer, or why there is none.
+fn version_of(out: &Finished, elapsed_ms: u64) -> CoreResult<KubeVersion> {
+    if out.success {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        return git_version(&stdout)
+            .map(|git_version| KubeVersion {
+                git_version,
+                elapsed_ms,
+            })
+            .ok_or_else(|| CoreError::Kube {
+                kind: KubeErrorKind::Other,
+                detail: format!(
+                    "unexpected answer to /version: {}",
+                    first_line(&stdout).unwrap_or_default()
+                ),
+            });
+    }
+    // D.3a's `From<KubectlFailure> for KubeErrorKind`; our own deadline never reaches here.
+    Err(CoreError::Kube {
+        kind: classify_kubectl(&out.stderr).into(),
+        detail: kubectl_detail(&out.stderr, out.exit),
+    })
+}
+
+/// B1: the CLI's 404 rule, one copy for both clients (`cli_core::diagnose`).
+fn get_of(resource: &str, out: &Finished) -> CoreResult<Option<Value>> {
+    interpret_get_json_output(resource, out.success, out.exit, &out.stdout, &out.stderr)
+        .map_err(CoreError::from)
+}
+
+/// B1: the CLI's selector rule, one copy for both clients.
+fn list_of(resource: &str, selector: &str, out: &Finished) -> CoreResult<Vec<Value>> {
+    interpret_list_json_output(
+        resource,
+        selector,
+        out.success,
+        out.exit,
+        &out.stdout,
+        &out.stderr,
+    )
+    .map_err(CoreError::from)
+}
+
+/// B72: `top`'s words for a raw read, byte for byte — no 300-character cut here.
+fn raw_of(path: &str, out: &Finished) -> Result<Value, String> {
+    if !out.success {
+        return Err(raw_reason(&out.stderr));
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("{path}: response was not JSON: {e}"))
+}
+
+/// The first non-empty line of kubectl's stderr, whole — the sentence that names the
+/// problem; the rest is usage text.
+fn raw_reason(stderr: &str) -> String {
+    stderr
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("kubectl failed without a message")
+        .to_string()
+}
+
+/// How a failed read was classified, whichever shape it came in (B2, B70): our own
+/// [`CoreError::Kube`], or kubectl's own `CliError::Kubectl`, classified from its stderr — a
+/// 401 (`Unauthorized`) and a 403 (`Forbidden`) apart. `None` for anything else.
+pub fn kube_error_kind(e: &CoreError) -> Option<KubeErrorKind> {
+    match e {
+        CoreError::Kube { kind, .. } => Some(*kind),
+        CoreError::Cli(cli_core::CliError::Kubectl { stderr, .. }) => {
+            Some(classify_kubectl(stderr).into())
+        }
+        _ => None,
+    }
+}
+
+/// kubectl's own line for a failure (B71): its first non-empty stderr line, at most
+/// [`DETAIL_MAX_CHARS`] characters, else how it ended — what the desktop quotes, never the
+/// whole stderr.
+pub fn kubectl_detail(stderr: &str, exit: Option<i32>) -> String {
+    first_line(stderr).unwrap_or_else(|| match exit {
+        Some(code) => format!("kubectl exited {code} without a message"),
+        None => "kubectl was stopped by a signal".to_string(),
+    })
 }
 
 fn git_version(stdout: &str) -> Option<String> {
@@ -267,6 +490,29 @@ pub(crate) mod tests {
         }
     }
 
+    /// A FIFO named `fifo` in `dir`: a fake that reads it blocks without spinning until it is
+    /// killed (nobody writes it).
+    #[cfg(unix)]
+    pub(crate) fn fifo(dir: &std::path::Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(dir.join("fifo").as_os_str().as_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path in the test's own temp dir.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    }
+
+    /// Wait until `path` exists: the event a test waits for, never a time (GOTCHA-332). The
+    /// bound only turns a hang into a failure.
+    #[cfg(unix)]
+    pub(crate) fn wait_for(path: &std::path::Path) {
+        for _ in 0..60_000 {
+            if path.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("{} never appeared", path.display());
+    }
+
     #[cfg(unix)]
     #[test]
     fn server_version_runs_kubectl_with_the_materialised_kubeconfig_only() {
@@ -320,6 +566,11 @@ pub(crate) mod tests {
             ),
             (
                 "error: You must be logged in to the server (Unauthorized)",
+                KubeErrorKind::Unauthorized,
+            ),
+            (
+                "Error from server (Forbidden): platformstacks.apprafter.io \"apprafter\" is \
+                 forbidden",
                 KubeErrorKind::Forbidden,
             ),
             (
@@ -350,10 +601,11 @@ pub(crate) mod tests {
     #[test]
     fn a_hung_kubectl_is_killed_at_the_deadline_and_reads_unreachable() {
         let s = setup(Duration::from_secs(1));
-        // `sleep` is no shell builtin and the child's PATH is `bin` alone: a busy loop hangs.
-        fake_kubectl(&s.bin, "while :; do :; done");
+        // Blocked opening a FIFO nobody writes: hung without spinning (no load, owner rule);
+        // the outcome is asserted, never the time it took (GOTCHA-332).
+        fifo(&s.bin);
+        fake_kubectl(&s.bin, "read line < \"${0%/*}/fifo\"");
         let file = materialise_kubeconfig(&s.ctx, &s.target).unwrap().unwrap();
-        let started = std::time::Instant::now();
         match KubectlKube::new(&s.ctx, &file)
             .unwrap()
             .server_version(&CancellationToken::new())
@@ -364,34 +616,32 @@ pub(crate) mod tests {
             }) => assert_eq!(detail, "no answer within 3 s"),
             other => panic!("expected an unreachable timeout, got {other:?}"),
         }
-        assert!(
-            started.elapsed() < Duration::from_secs(8),
-            "the bound is timeout + 2 s grace"
-        );
     }
 
     #[cfg(unix)]
     #[test]
     fn a_cancelled_probe_returns_cancelled_promptly() {
-        let s = setup(Duration::from_secs(5));
-        fake_kubectl(&s.bin, "while :; do :; done");
+        // "Promptly" is the outcome, never a measured time (GOTCHA-332): the request timeout is
+        // a minute, so a cancel that did not stop kubectl would read `unreachable` instead.
+        let s = setup(Duration::from_secs(60));
+        fifo(&s.bin);
+        fake_kubectl(
+            &s.bin,
+            ": > \"${0%/*}/started\"\nread line < \"${0%/*}/fifo\"",
+        );
         let file = materialise_kubeconfig(&s.ctx, &s.target).unwrap().unwrap();
         let cancel = CancellationToken::new();
         let trip = cancel.clone();
+        let started = s.bin.join("started");
         let t = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
+            wait_for(&started);
             trip.cancel();
         });
-        let started = std::time::Instant::now();
         let result = KubectlKube::new(&s.ctx, &file)
             .unwrap()
             .server_version(&cancel);
         t.join().unwrap();
         assert!(matches!(result, Err(CoreError::Cancelled)), "{result:?}");
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "cancel must not wait for the 7 s bound"
-        );
     }
 
     #[cfg(unix)]
@@ -440,6 +690,7 @@ pub(crate) mod tests {
         assert_eq!(
             [
                 F::Unreachable,
+                F::Unauthorized,
                 F::Forbidden,
                 F::KindNotServed,
                 F::ObjectNotFound,
@@ -449,6 +700,7 @@ pub(crate) mod tests {
             .map(KubeErrorKind::as_str),
             [
                 "unreachable",
+                "unauthorized",
                 "forbidden",
                 "kind_not_served",
                 "object_not_found",
