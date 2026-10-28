@@ -30,6 +30,7 @@ use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::process::Command;
 
+use apprafter_core::rollup::{age_secs, live_problems, LedgerProblem};
 use cli_core::style;
 use cli_core::{CliError, Result};
 use serde_json::{json, Value};
@@ -46,7 +47,7 @@ use crate::commands::k8s_helpers::{
 };
 use crate::commands::reconcile_timeout::{self, CLAIM_KIND};
 
-pub(crate) const ARGOCD_NAMESPACE: &str = "argocd";
+pub(crate) const ARGOCD_NAMESPACE: &str = apprafter_core::rollup::ARGOCD_NAMESPACE;
 const APPRAFTER_MANAGED_LABEL: &str = "apprafter.io/managed-by=apprafter";
 const APPRAFTER_SOURCE_ANNOTATION: &str = "apprafter.io/source";
 /// Argo CD cascade-deletion finalizer (background variant). EXACT string
@@ -6941,180 +6942,29 @@ fn print_status(app: &Value) {
     }
 }
 
-/// Pure helper — render the AppRafter Application CR's
-/// `status.image.{tag,resolved,resolvedAt}` (ADR 0040 image
-/// tag→digest resolution) into a single status line, e.g.:
-///
-/// ```text
-///   image:         ghcr.io/acme/web:latest -> @sha256:abc (resolved 5m ago)
-/// ```
-///
-/// Returns `None` when `status.image` is absent (resolution
-/// opted out via `imagePolicy.resolve: off`, or the operator
-/// has not yet completed a first resolution) — the caller then
-/// omits the line entirely. `now` is injected so the relative
-/// "resolved <age> ago" suffix is deterministic in tests,
-/// mirroring `format_pod_age`'s clock seam. The age suffix is
-/// dropped when `resolvedAt` is missing or unparseable.
-/// One problem entry that survived the render filter, with its age resolved.
-///
-/// Borrowed from the CR rather than copied: every consumer only formats it.
-pub(crate) struct LiveProblem<'a> {
-    pub(crate) reason: &'a str,
-    pub(crate) message: &'a str,
-    pub(crate) last_seen: &'a str,
-    /// Seconds since `last_seen`, already known to be within the horizon.
-    pub(crate) age: i64,
-    pub(crate) count: i64,
-}
-
-impl LiveProblem<'_> {
-    /// `now` while the entry is fresh enough that the operator would have
-    /// refreshed it, else `<age> ago`.
-    pub(crate) fn when(&self, now: &chrono::DateTime<chrono::Utc>) -> String {
-        if self.age <= PROBLEM_LIVE_SECS {
-            "now".to_string()
-        } else {
-            format!("{} ago", format_pod_age(self.last_seen, now))
-        }
-    }
-
-    /// `, 7x` for a repeated failure, empty for a single sighting.
-    pub(crate) fn times(&self) -> String {
-        if self.count > 1 {
-            format!(", {}x", self.count)
-        } else {
-            String::new()
-        }
-    }
-}
-
-/// THE render filter for `status.recentProblems`, and the only one.
-///
-/// Extracted so `app status` (per application) and `platform status` (the
-/// cluster roll-up) cannot drift apart. If the roll-up re-derived these three
-/// rules, the first retune of the horizon would make it name an application
-/// whose own `app status` prints nothing — which is the worst failure available
-/// to a surface whose entire job is to send you to that command.
-///
-/// The three rules, and why each is a rule rather than a detail:
-///  * absent or non-array `status.recentProblems` — nothing to say;
-///  * an unparseable `lastSeen` is SKIPPED. Note this is deliberately the
-///    opposite of `operator_core::problems::age_out`, which KEEPS one: the
-///    operator must not silently drop state it cannot date, but a reader must
-///    not be shown an undateable claim;
-///  * older than [`PROBLEM_RENDER_HORIZON_SECS`] is dropped even though the
-///    operator still carries it — a surface listing what was ONCE broken is one
-///    people learn not to read.
-pub(crate) fn live_problems<'a>(
-    cr: &'a Value,
-    now: &chrono::DateTime<chrono::Utc>,
-) -> Vec<LiveProblem<'a>> {
-    let Some(rows) = cr
-        .pointer("/status/recentProblems")
-        .and_then(Value::as_array)
-    else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for r in rows {
-        let last = r.get("lastSeen").and_then(Value::as_str).unwrap_or("");
-        let Some(age) = age_secs(last, now) else {
-            continue;
-        };
-        if age > PROBLEM_RENDER_HORIZON_SECS {
-            continue;
-        }
-        out.push(LiveProblem {
-            reason: r.get("reason").and_then(Value::as_str).unwrap_or("Problem"),
-            message: r.get("message").and_then(Value::as_str).unwrap_or(""),
-            last_seen: last,
-            age,
-            count: r.get("count").and_then(Value::as_i64).unwrap_or(1),
-        });
-    }
-    out
-}
-
-/// A reconcile the operator is DELIBERATELY holding: `(reason, message,
-/// age_seconds)` off `status.conditions[type=Ready]` when it is not `True`.
-///
-/// The counterpart to [`live_problems`], and the two are disjoint by design.
-/// `operator-core/src/problems.rs` says so in its own first paragraph:
-/// `recentProblems` exists for "the failure nobody planned for", because
-/// "DESIGNED failures already surface well — `AwaitingResourceClaim`,
-/// `EnvSecretMissing`, `ImageResolved`, `MigrationPending` all reach
-/// `status.conditions` and are rendered by `apprafter app status`".
-///
-/// That premise is true of `app status <name>`. It was carried into the
-/// CLUSTER-WIDE roll-up, where nobody has run `app status` yet — and there a
-/// ledger-only reading answers "is anything wrong with this cluster?" with
-/// `none reporting problems` while every application in a namespace sits
-/// unstarted, waiting on a claim or on a Secret nobody sealed. Those are the
-/// failures the platform models BEST; they were the ones it would not
-/// mention.
-///
-/// NOT filtered by [`PROBLEM_RENDER_HORIZON_SECS`], unlike the ledger. A
-/// problem that stopped recurring should age out — that is what keeps the
-/// list readable. A hold does not stop: an application held for three days is
-/// held right now, and ageing it out would rebuild the silence this fixes.
-/// The age is carried only so the row sorts beside the ledger's.
-///
-/// An unparseable `lastTransitionTime` yields age 0 rather than dropping the
-/// row: a malformed timestamp is a reason to sort it first, never a reason to
-/// hide a held application.
-pub(crate) fn held_reconcile<'a>(
-    cr: &'a Value,
-    now: &chrono::DateTime<chrono::Utc>,
-) -> Option<(&'a str, &'a str, i64)> {
-    let ready = cr
-        .pointer("/status/conditions")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|c| c.get("type").and_then(Value::as_str) == Some("Ready"))?;
-    if ready.get("status").and_then(Value::as_str) == Some("True") {
-        return None;
-    }
-    let reason = ready
-        .get("reason")
-        .and_then(Value::as_str)
-        .unwrap_or("NotReady");
-    let message = ready.get("message").and_then(Value::as_str).unwrap_or("");
-    let age = ready
-        .get("lastTransitionTime")
-        .and_then(Value::as_str)
-        .and_then(|t| age_secs(t, now))
-        .unwrap_or(0);
-    Some((reason, message, age))
-}
-
-/// How the render horizon reads to a human, derived from the constant so the
-/// number lives in exactly one place.
-pub(crate) fn problem_window_label() -> String {
-    format!("last {}h", PROBLEM_RENDER_HORIZON_SECS / 3600)
-}
-
 /// Undesigned reconcile failures, as `app status` prints them (2.22h / D16).
 ///
 /// Empty when there is nothing to report — deliberately, and not a
 /// `Problems: none` line. A section that is always present is one people
-/// learn to skip, and then it is worse than absent. (The cluster roll-up in
-/// `platform status` makes the OPPOSITE call, for a reason stated there: it is
-/// asked "is anything wrong?", and to that question silence is not an answer.)
+/// learn to skip, and then it is worse than absent. (The cluster roll-up of
+/// `apprafter status` makes the OPPOSITE call, for a reason stated there: it
+/// is asked "is anything wrong?", and to that question silence is not an
+/// answer.)
 ///
-/// Entries older than [`PROBLEM_RENDER_HORIZON_SECS`] are not printed at all,
-/// even though the operator may still be carrying them. That is the guard
-/// against the failure mode the defect named: a surface listing what was once
-/// broken is one nobody reads.
+/// The entries are `apprafter_core::rollup::live_problems`' — the ledger's one
+/// render filter, shared with that roll-up (D.5-d1) — so an entry past its
+/// 24 h horizon is not printed at all, even though the operator may still be
+/// carrying it. That is the guard against the failure mode the defect named:
+/// a surface listing what was once broken is one nobody reads.
 pub(crate) fn format_problem_lines(cr: &Value, now: &chrono::DateTime<chrono::Utc>) -> Vec<String> {
-    let mut out: Vec<String> = live_problems(cr, now)
+    let mut out: Vec<String> = live_problems(cr, *now)
         .iter()
         .map(|p| {
             format!(
                 "  problem:       {} ({}{}): {}",
                 p.reason,
-                p.when(now),
-                p.times(),
+                problem_when(p, now),
+                problem_times(p),
                 p.message
             )
         })
@@ -7129,20 +6979,30 @@ pub(crate) fn format_problem_lines(cr: &Value, now: &chrono::DateTime<chrono::Ut
     out
 }
 
+/// `now` while the entry is fresh enough that the operator would have
+/// refreshed it, else `<age> ago` — `app status`'s words and the roll-up's.
+pub(crate) fn problem_when(p: &LedgerProblem, now: &chrono::DateTime<chrono::Utc>) -> String {
+    match age_secs(&p.last_seen, *now) {
+        Some(age) if age > PROBLEM_LIVE_SECS => {
+            format!("{} ago", format_pod_age(&p.last_seen, now))
+        }
+        _ => "now".to_string(),
+    }
+}
+
+/// `, 7x` for a repeated failure, empty for a single sighting.
+pub(crate) fn problem_times(p: &LedgerProblem) -> String {
+    if p.count > 1 {
+        format!(", {}x", p.count)
+    } else {
+        String::new()
+    }
+}
+
 /// How recent a problem must be to read as happening NOW rather than as a
 /// timestamp. Must exceed the operator's refresh floor, or a live failure
 /// would spend most of every window reading as stale.
 const PROBLEM_LIVE_SECS: i64 = 20 * 60;
-
-/// Beyond this, a problem is not printed even if the object still carries it.
-const PROBLEM_RENDER_HORIZON_SECS: i64 = 24 * 60 * 60;
-
-/// Seconds since an RFC3339 stamp, or `None` if it will not parse.
-fn age_secs(stamp: &str, now: &chrono::DateTime<chrono::Utc>) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(stamp)
-        .ok()
-        .map(|t| (*now - t.with_timezone(&chrono::Utc)).num_seconds())
-}
 
 /// The "this application is held at a digest" line (ADR 0059).
 ///
@@ -7242,6 +7102,21 @@ pub(crate) fn format_pin_line(cr: &Value) -> Option<String> {
     Some(line)
 }
 
+/// Pure helper — render the AppRafter Application CR's
+/// `status.image.{tag,resolved,resolvedAt}` (ADR 0040 image
+/// tag→digest resolution) into a single status line, e.g.:
+///
+/// ```text
+///   image:         ghcr.io/acme/web:latest -> @sha256:abc (resolved 5m ago)
+/// ```
+///
+/// Returns `None` when `status.image` is absent (resolution
+/// opted out via `imagePolicy.resolve: off`, or the operator
+/// has not yet completed a first resolution) — the caller then
+/// omits the line entirely. `now` is injected so the relative
+/// "resolved <age> ago" suffix is deterministic in tests,
+/// mirroring `format_pod_age`'s clock seam. The age suffix is
+/// dropped when `resolvedAt` is missing or unparseable.
 pub(crate) fn format_image_line(cr: &Value, now: &chrono::DateTime<chrono::Utc>) -> Option<String> {
     let image = cr.pointer("/status/image")?;
     let tag = image.get("tag").and_then(Value::as_str).unwrap_or("?");
@@ -8968,6 +8843,18 @@ mod tests {
         // be ancient as current.
         let cr = problem_cr("ClaimPruneFailed", "not-a-date", 1);
         assert!(format_problem_lines(&cr, &at("2026-09-01T12:00:00+00:00")).is_empty());
+    }
+
+    /// D.5-d1: the "now" window ends at its twentieth minute, inclusive, and a single
+    /// sighting carries no count — what `LiveProblem::{when, times}` said, now
+    /// `problem_when` / `problem_times` over the core's entry.
+    #[test]
+    fn the_now_window_includes_its_last_second() {
+        let cr = problem_cr("ClaimPruneFailed", "2026-09-01T10:00:00+00:00", 1);
+        let at_the_edge = format_problem_lines(&cr, &at("2026-09-01T10:20:00+00:00"));
+        assert!(at_the_edge[0].contains("(now)"), "{at_the_edge:?}");
+        let past_it = format_problem_lines(&cr, &at("2026-09-01T10:20:01+00:00"));
+        assert!(past_it[0].contains("(20m ago)"), "{past_it:?}");
     }
 
     #[test]

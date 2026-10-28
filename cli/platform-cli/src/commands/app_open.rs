@@ -52,6 +52,11 @@ use serde_json::Value;
 use crate::commands::k8s_helpers::ensure_kubeconfig_tempfile;
 use crate::commands::port_forward::{open_in_browser, spawn_kubectl_port_forward, wait_ready};
 
+// The Argo CD join (ADR 0062) — `CrRef`, `is_apprafter_workload`, `apprafter_app_refs` — is
+// `apprafter_core::rollup`'s since D.5-d1: one copy for `app open`, `app status`, the roll-up
+// and AppRafter Desktop. This module's callers name it from here, as before it moved.
+pub(crate) use apprafter_core::rollup::{apprafter_app_refs, is_apprafter_workload, CrRef};
+
 const DEFAULT_LOCAL_PORT: u16 = 8080;
 const LOCAL_PORT_MAX_PROBES: u16 = 10;
 
@@ -240,88 +245,6 @@ fn confirm_or_proceed_on_unhealthy(app: &Value, name: &str) -> Result<()> {
                 .into(),
         )),
     }
-}
-
-/// One AppRafter `Application` CR that Argo CD tracks for a registration.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CrRef {
-    /// `None` when neither the `status.resources[]` entry nor the
-    /// registration's `spec.destination.namespace` names one — that is
-    /// *unknown*, never "default" and never the empty string. See
-    /// [`apprafter_app_refs`] for what a caller owes this case.
-    pub(crate) namespace: Option<String>,
-    pub(crate) name: String,
-}
-
-/// Is this one of Argo CD's `status.resources[]` entries an AppRafter
-/// **workload** (ADR 0062) — i.e. an `apprafter.io` `Application` CR?
-///
-/// The GROUP, not the kind alone: an app-of-apps child is an
-/// `argoproj.io` `Application` and must not be counted as a workload.
-/// `status.resources[]` records group and version in separate fields, so
-/// the bare group is the exact discriminator.
-///
-/// It lives HERE, beside [`apprafter_app_refs`], rather than in `app.rs`
-/// or in a new module, because this file already owns the
-/// registration→workload projection and `app.rs` already depends on it
-/// (`use crate::commands::app_open`). Every one of the three callers —
-/// this function, `app::workload_count_cell` and
-/// `app::workload_health_cell` — therefore reaches it over an edge that
-/// already existed; nothing new points anywhere new. The leaf
-/// alternative, `k8s_helpers`, is about *spawning kubectl*, and a pure
-/// predicate over a decoded CR is not that.
-///
-/// Note this is deliberately the predicate only, NOT
-/// [`apprafter_app_refs`]: the display cells in `app.rs` must not be
-/// wired to a resolution helper that drops nameless entries and resolves
-/// a namespace per entry for `app open`'s reasons.
-pub(crate) fn is_apprafter_workload(entry: &Value) -> bool {
-    entry.get("group").and_then(Value::as_str) == Some("apprafter.io")
-        && entry.get("kind").and_then(Value::as_str) == Some("Application")
-}
-
-/// Every AppRafter `Application` CR a registration deploys, in the order
-/// Argo CD records them.
-///
-/// Replaces the pre-2.27 `Option<String>`, in which N was not
-/// representable — the old helper returned the first and every caller
-/// silently operated on one workload of however many (ADR 0062
-/// §Context). `status.resources[]` is empty until the first sync; that
-/// is NOT the same as "not registered", and callers must not conflate
-/// them.
-///
-/// An entry whose namespace is unknown is still returned, with
-/// `CrRef::namespace` = `None` — dropping it would silently lose a
-/// workload, which is the bug class this function exists to close. A
-/// caller must **refuse** on `None` rather than pass anything to
-/// `kubectl -n`: that is what `app.rs`'s `read_apprafter_cr` does today
-/// (it `?`s on the absent destination namespace), and migrating it to
-/// this function must preserve the refusal.
-pub(crate) fn apprafter_app_refs(argocd_app: &Value) -> Vec<CrRef> {
-    let dest = argocd_app
-        .pointer("/spec/destination/namespace")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    argocd_app
-        .pointer("/status/resources")
-        .and_then(Value::as_array)
-        .map(|rs| {
-            rs.iter()
-                .filter(|r| is_apprafter_workload(r))
-                .filter_map(|r| {
-                    Some(CrRef {
-                        namespace: r
-                            .get("namespace")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .or(dest)
-                            .map(str::to_string),
-                        name: r.get("name").and_then(Value::as_str)?.to_string(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// Shell out to `kubectl get svc -n <ns> -l app.kubernetes.io/
@@ -547,115 +470,6 @@ mod tests {
         assert!(parse_services(&payload).is_empty());
         let payload = json!({});
         assert!(parse_services(&payload).is_empty());
-    }
-
-    #[test]
-    fn apprafter_app_refs_is_empty_for_a_raw_yaml_app() {
-        // An app registered with raw helm / kustomize content: Argo CD HAS
-        // synced and `status.resources[]` is populated, but none of it is an
-        // `apprafter.io` Application. Distinct from the not-yet-synced case
-        // below, and the reason the group filter must not fall back to
-        // matching on kind or name — a Deployment called `my-app` must not be
-        // mistaken for the workload.
-        //
-        // `app open` turns this into its raw-YAML diagnostic and `app logs`
-        // into its fall-back-to-the-Argo-name selector, so what is pinned here
-        // is the input both of those branch on.
-        let app = json!({
-            "status": {
-                "resources": [
-                    {"group": "apps", "kind": "Deployment", "name": "my-app", "version": "v1"},
-                    {"group": "", "kind": "Service", "name": "my-app", "version": "v1"}
-                ]
-            }
-        });
-        assert!(apprafter_app_refs(&app).is_empty());
-    }
-
-    #[test]
-    fn apprafter_app_refs_returns_every_application_with_its_namespace() {
-        // Inverts the pre-2.27 test that pinned first-wins. Argo CD records a
-        // per-entry namespace in status.resources[], which is NOT necessarily
-        // spec.destination.namespace — a workload's own metadata.namespace
-        // wins when it declares one.
-        // The `argoproj.io` entry is the load-bearing one: an app-of-apps
-        // child renders `kind: Application` into status.resources[] too, so
-        // the filter must key on the GROUP, not the kind alone.
-        let app = json!({
-            "spec": {"destination": {"namespace": "fallback"}},
-            "status": {"resources": [
-                {"group": "", "kind": "Namespace", "name": "shop"},
-                {"group": "apprafter.io", "kind": "Application", "name": "api", "namespace": "shop"},
-                {"group": "argoproj.io", "kind": "Application", "name": "child", "namespace": "argocd"},
-                {"group": "apprafter.io", "kind": "Application", "name": "web", "namespace": "shop"},
-                {"group": "apprafter.io", "kind": "ServiceProvider", "name": "pg", "namespace": "shop"}
-            ]}
-        });
-        let refs = apprafter_app_refs(&app);
-        assert_eq!(
-            refs.len(),
-            2,
-            "both apprafter.io Applications, and none of the Namespace, the \
-             argoproj.io Application or the ServiceProvider"
-        );
-        assert_eq!(refs[0].name, "api");
-        assert_eq!(refs[0].namespace.as_deref(), Some("shop"));
-        assert_eq!(refs[1].name, "web");
-    }
-
-    #[test]
-    fn apprafter_app_refs_falls_back_to_the_destination_namespace() {
-        // An entry without its own namespace takes the registration's
-        // destination — the shape Argo writes before it has reconciled the
-        // object's own metadata. An explicitly empty string is the same
-        // "absent" case, not a namespace named "".
-        let app = json!({
-            "spec": {"destination": {"namespace": "fallback"}},
-            "status": {"resources": [
-                {"group": "apprafter.io", "kind": "Application", "name": "solo"},
-                {"group": "apprafter.io", "kind": "Application", "name": "blank", "namespace": ""}
-            ]}
-        });
-        let refs = apprafter_app_refs(&app);
-        assert_eq!(refs.len(), 2);
-        assert_eq!(refs[0].namespace.as_deref(), Some("fallback"));
-        assert_eq!(
-            refs[1].namespace.as_deref(),
-            Some("fallback"),
-            "an empty namespace string is absent, not a namespace named \"\""
-        );
-    }
-
-    #[test]
-    fn apprafter_app_refs_reports_an_unknown_namespace_as_none() {
-        // Neither the entry nor the registration names a namespace. The
-        // workload is still reported — dropping it would silently lose a
-        // workload, the bug class this whole function closes — but its
-        // namespace is None, and a caller must refuse rather than hand
-        // anything to `kubectl -n`. Both the absent and the empty
-        // destination are unknown.
-        for dest in [json!({}), json!({"destination": {"namespace": ""}})] {
-            let app = json!({
-                "spec": dest,
-                "status": {"resources": [
-                    {"group": "apprafter.io", "kind": "Application", "name": "orphan"}
-                ]}
-            });
-            let refs = apprafter_app_refs(&app);
-            assert_eq!(refs.len(), 1, "the workload is reported, never dropped");
-            assert_eq!(refs[0].name, "orphan");
-            assert_eq!(
-                refs[0].namespace, None,
-                "unknown must not collapse to \"\" or to a default"
-            );
-        }
-    }
-
-    #[test]
-    fn apprafter_app_refs_is_empty_before_the_first_sync() {
-        // status.resources is absent until Argo has synced once. Empty is the
-        // honest answer; callers must not read it as "not registered".
-        assert!(apprafter_app_refs(&json!({"metadata": {"name": "fresh"}})).is_empty());
     }
 
     #[test]

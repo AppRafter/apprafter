@@ -58,6 +58,7 @@ pub mod platform;
 pub mod process;
 pub mod provider;
 pub mod report;
+pub mod rollup;
 pub mod runtime;
 pub mod secrets;
 pub mod session;
