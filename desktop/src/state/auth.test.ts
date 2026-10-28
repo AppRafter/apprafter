@@ -187,6 +187,31 @@ describe('authRefusal, for either way', () => {
   });
 
   test.each([true, false])(
+    'a PAM backend error says the system could not complete the verification (field: %p)',
+    (viaField) => {
+      // The verification could not be completed, and the result does not establish that the
+      // password is incorrect — earlier stack modules may have run, and the attempt still
+      // counts. Not "nothing was tried" either: the PAM call was made. No account or store
+      // reset should be inferred from this error.
+      const refusal = authRefusal(
+        refused(DESKTOP_ERROR_CODES.AUTH_UNAVAILABLE, { reason: 'pam_system_error' }),
+        viaField,
+      );
+      expect(refusal).toEqual({
+        lines: [
+          'The system could not complete the password verification. Check the application and system diagnostics.',
+        ],
+        retryInMs: null,
+      });
+      expect(refusal.lines.join(' ')).toMatch(/could not complete/i);
+      expect(refusal.lines.join(' ')).toMatch(/diagnostics/i);
+      expect(refusal.lines.join(' ').toLowerCase()).not.toMatch(
+        /not right|wrong password|nothing was tried|reset/,
+      );
+    },
+  );
+
+  test.each([true, false])(
     "the OS's own refusal is final, and never says to try again (field: %p)",
     (viaField) => {
       // An administrator's polkit rule, a Windows account outside its logon hours.

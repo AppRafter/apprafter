@@ -25,6 +25,49 @@ You get Rust + Bun + CUE + kubectl + k9s + helm + argocd + talosctl
 `flake.lock`. restic is on the minor the in-cluster backup runner uses,
 and the shell warns when a `flake.lock` update would move it off.
 
+### Path A2 — Desktop shell (Linux, x86-64)
+
+Desktop work (Tauri/WebKitGTK under `desktop/`) has its own shell, so the
+default one above stays free of a GTK closure:
+
+```sh
+nix develop .#desktop
+```
+
+It is pinned to a separate `nixpkgs-desktop` input at the nixpkgs revision
+this host's NixOS runs (26.11, `02c087f…`), so the GTK/PAM libraries the
+app loads share one glibc with the host's login stack; the desktop shell
+does not extend an ambient `LD_LIBRARY_PATH`. The default shell stays on
+`nixos-26.05` and is unchanged. The pin was chosen because it matches this
+machine — compatible symbol versions are what matter, not exact-revision
+equality, and the diagnostic below checks the built binary's real runtime.
+
+Enter the desktop shell to build **and launch** the app (its
+`LD_LIBRARY_PATH` is the launch environment the binary needs). After
+building, and before launching, run the runtime ABI diagnostic against
+that same launch environment:
+
+```sh
+nix develop .#desktop
+python3 scripts/check-desktop-linux-runtime.py \
+  desktop/target/release/apprafter-desktop --library-path="$LD_LIBRARY_PATH"
+# --pam-module PATH checks explicit modules instead of the default
+# auth stacks (/etc/pam.d + /usr/lib/pam.d common-auth/system-auth/login);
+# --json for machine output
+```
+
+Without `--library-path` the tool performs a bare-launch check of the
+binary's default resolution only — it does **not** validate the desktop
+shell's launch environment. The tool compares the exact GLIBC symbol
+versions the binary, its PAM modules and their loader-listed dependencies
+require against the providers the app process would use (`readelf` plus
+the app interpreter's `--list`; it never runs the app, a PAM module, or
+`ldd`). Exit codes: 0 compatible, 1 incompatible, 3 inconclusive. This is
+a build-time diagnostic over public ELF metadata: it does not run
+authentication, and a pass does not promise a successful unlock. Unit
+tests (pure, mocked, no system PAM):
+`python3 -I -B scripts/test-desktop-linux-runtime.py`.
+
 ## Path B — VS Code Dev Container
 
 If you use VS Code, install the **Dev Containers** extension, open

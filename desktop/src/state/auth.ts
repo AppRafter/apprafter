@@ -55,6 +55,13 @@ const UNAVAILABLE: Partial<Record<UnavailableReason, string>> = {
   // Windows: the right password, expired or one that must change at the next sign-in. Nothing
   // is held, and Rust keeps a plan: the owner changes it in the system, then tries again here.
   password_expired: 'Your system password has expired. Change it, then try again.',
+  // A PAM backend outcome: the verification could not be completed, and the result does not
+  // establish that the password is incorrect — earlier stack modules may have run, and the
+  // attempt still counts. Not "nothing was tried" either: this answer comes after a PAM call.
+  // The diagnostics say where to look, and no account or store reset should be inferred from
+  // this error.
+  pam_system_error:
+    'The system could not complete the password verification. Check the application and system diagnostics.',
 };
 
 /**

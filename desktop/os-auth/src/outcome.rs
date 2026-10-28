@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use apprafter_desktop_ipc::{AuthOutcome, CancelledBy, UnavailableReason};
 use UnavailableReason::{
     DisabledByPolicy, NoAgent, NoBackend, NotConfigured, NotInteractive, NotPermittedHere,
-    PasswordExpired, PolicyMissing,
+    PamSystemError, PasswordExpired, PolicyMissing,
 };
 
 const fn cancelled(by: CancelledBy) -> AuthOutcome {
@@ -429,20 +429,24 @@ impl PamCode {
 
 /// A PAM return code as an outcome. `PAM_CONV_ERR` (the conversation refused, as the app's does
 /// when it closes the prompt) and `PAM_ABORT` (the stack gave up) are `Cancelled { by: App }`.
-/// Every code but those, `PAM_SUCCESS` and `PAM_MAXTRIES`, named or not, is
-/// `Failed { exhausted: false }`.
+/// `PAM_MAXTRIES` is `Failed { exhausted: true }`, and `PAM_AUTH_ERR` is the wrong-password
+/// refusal, `Failed { exhausted: false }`. Every other code — `PAM_SYSTEM_ERR`, `PAM_BUF_ERR`,
+/// `PAM_CRED_INSUFFICIENT`, `PAM_AUTHINFO_UNAVAIL`, `PAM_USER_UNKNOWN`, or another unclassified
+/// PAM error — is `Unavailable { PamSystemError }`: the verification could not be completed,
+/// and the result does not establish that the password is incorrect (earlier stack modules may
+/// already have run), so none of them says it was wrong.
 pub fn map_pam(raw: i32) -> AuthOutcome {
     match PamCode::from_raw(raw) {
         PamCode::Success => AuthOutcome::Verified,
         PamCode::Maxtries => failed(true),
         PamCode::ConvErr | PamCode::Abort => cancelled(CancelledBy::App),
-        PamCode::AuthErr
-        | PamCode::UserUnknown
-        | PamCode::SystemErr
+        PamCode::AuthErr => failed(false),
+        PamCode::SystemErr
         | PamCode::BufErr
         | PamCode::CredInsufficient
         | PamCode::AuthinfoUnavail
-        | PamCode::Other(_) => failed(false),
+        | PamCode::UserUnknown
+        | PamCode::Other(_) => unavailable(PamSystemError),
     }
 }
 
@@ -791,29 +795,33 @@ mod tests {
     fn every_pam_code_has_its_outcome() {
         use CancelledBy::App;
         use PamCode as P;
+        use UnavailableReason::PamSystemError;
         for (raw, named, outcome) in [
             (0, P::Success, VERIFIED),
-            (4, P::SystemErr, failed(false)),
-            (5, P::BufErr, failed(false)),
+            // The verification could not be completed: the result does not establish that the
+            // password is incorrect (earlier stack modules may have run), so none of these
+            // accuses it.
+            (4, P::SystemErr, unavailable(PamSystemError)),
+            (5, P::BufErr, unavailable(PamSystemError)),
             (7, P::AuthErr, failed(false)),
-            (8, P::CredInsufficient, failed(false)),
-            (9, P::AuthinfoUnavail, failed(false)),
-            (10, P::UserUnknown, failed(false)),
+            (8, P::CredInsufficient, unavailable(PamSystemError)),
+            (9, P::AuthinfoUnavail, unavailable(PamSystemError)),
+            (10, P::UserUnknown, unavailable(PamSystemError)),
             (11, P::Maxtries, failed(true)),
             (19, P::ConvErr, cancelled(App)),
             (26, P::Abort, cancelled(App)),
             // Named by the header, but neither function documents them.
-            (1, P::Other(1), failed(false)),
-            (3, P::Other(3), failed(false)),
-            (6, P::Other(6), failed(false)),
-            (24, P::Other(24), failed(false)),
-            (30, P::Other(30), failed(false)),
-            (31, P::Other(31), failed(false)),
+            (1, P::Other(1), unavailable(PamSystemError)),
+            (3, P::Other(3), unavailable(PamSystemError)),
+            (6, P::Other(6), unavailable(PamSystemError)),
+            (24, P::Other(24), unavailable(PamSystemError)),
+            (30, P::Other(30), unavailable(PamSystemError)),
+            (31, P::Other(31), unavailable(PamSystemError)),
             // Named nowhere.
-            (32, P::Other(32), failed(false)),
-            (-1, P::Other(-1), failed(false)),
-            (i32::MAX, P::Other(i32::MAX), failed(false)),
-            (i32::MIN, P::Other(i32::MIN), failed(false)),
+            (32, P::Other(32), unavailable(PamSystemError)),
+            (-1, P::Other(-1), unavailable(PamSystemError)),
+            (i32::MAX, P::Other(i32::MAX), unavailable(PamSystemError)),
+            (i32::MIN, P::Other(i32::MIN), unavailable(PamSystemError)),
         ] {
             assert_eq!(PamCode::from_raw(raw), named, "{raw}");
             assert_eq!(map_pam(raw), outcome, "{raw} ({named:?})");

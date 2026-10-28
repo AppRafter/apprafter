@@ -41,6 +41,17 @@ pub enum UnavailableReason {
     /// `LogonUserW`): the right password is refused until the owner changes it. Asking again
     /// works once it is changed, so a plan waits for that try.
     PasswordExpired,
+    /// A PAM backend outcome the app cannot read as a credential decision
+    /// (`PAM_SYSTEM_ERR`, `PAM_BUF_ERR`, `PAM_CRED_INSUFFICIENT`,
+    /// `PAM_AUTHINFO_UNAVAIL`, `PAM_USER_UNKNOWN`, or another unclassified
+    /// PAM error): the verification could not be completed. The result does
+    /// not establish that the password is incorrect — earlier stack modules
+    /// may already have run, and the attempt still counts — so it is not a
+    /// wrong-password refusal. It also does not say the account or the
+    /// store is healthy: no account or store reset should be inferred from
+    /// this error. The application's and system's diagnostics say what to
+    /// look at.
+    PamSystemError,
     NoPamService,
     NotInteractive,
     NoBackend,
@@ -158,6 +169,7 @@ mod tests {
             (UnavailableReason::UseSystemPrompt, "use_system_prompt"),
             (UnavailableReason::UsePasswordField, "use_password_field"),
             (UnavailableReason::PasswordExpired, "password_expired"),
+            (UnavailableReason::PamSystemError, "pam_system_error"),
             (UnavailableReason::NoPamService, "no_pam_service"),
             (UnavailableReason::NotInteractive, "not_interactive"),
             (UnavailableReason::NoBackend, "no_backend"),

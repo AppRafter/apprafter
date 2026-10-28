@@ -27,12 +27,26 @@
     # and if it is not out in time, pin a helm release binary here the way
     # `cuePinned` pins cue.
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    # Desktop-only pin (WI-636): the desktop app links the SAME system stack
+    # (glibc, GTK, PAM) that the host's login/auth stack runs. This input is
+    # pinned to the revision this machine's NixOS 26.11 (26.11.20261020.
+    # 02c087f) runs — chosen because it matches THIS host, not because exact
+    # revision equality were a rule: what an app actually needs is compatible
+    # symbol versions, and scripts/check-desktop-linux-runtime.py checks the
+    # built binary's real runtime against that. The CLI input above
+    # (nixos-26.05, glibc 2.42) stays the default shell's world; a desktop
+    # process mixing the two glibcs is the startup ABI crash WI-635
+    # diagnosed (host pam_unix 1.7.2 needs GLIBC_2.43 + transitive libcrypt).
+    # Consumed ONLY by desktopShell; nothing else may use it. The lock entry
+    # is generated (`nix flake lock --update-input nixpkgs-desktop`).
+    nixpkgs-desktop.url = "github:NixOS/nixpkgs/02c087f3fe673c9e317f206a627cb6b910336dbe";
     flake-utils.url = "github:numtide/flake-utils";
   };
 
   outputs =
     {
       nixpkgs,
+      nixpkgs-desktop,
       flake-utils,
       ...
     }:
@@ -108,6 +122,11 @@
           installPhase = "install -Dm755 cue $out/bin/cue";
         };
 
+        # Desktop-only nixpkgs (see the `nixpkgs-desktop` input above). Used
+        # ONLY by desktopShell: the default shell, cuePinned, restic and every
+        # other pin below keep `pkgs` (nixos-26.05) untouched.
+        desktopPkgs = nixpkgs-desktop.legacyPackages.${system};
+
         # AppRafter Desktop (ADR 0067). A SEPARATE shell so the default one does not
         # pull a WebKitGTK/GTK closure. x86_64-linux only — macOS/Windows desktop work
         # uses rustup + bun (design spec §6.1). The Tauri CLI comes from desktop/bun.lock
@@ -118,37 +137,60 @@
         # way: nixpkgs' bun is 1.3 at the locked rev and cannot read desktop/bun.lock
         # (lockfileVersion 2, written by bun 1.4). The shellHook warns, never fails,
         # when the bun on PATH is not 1.4.x.
-        desktopShell = pkgs.mkShell {
+        #
+        # The GTK/PAM library graph comes from desktopPkgs (the host's
+        # 26.11 world, glibc 2.44) — NEVER from `pkgs`, and the ambient
+        # LD_LIBRARY_PATH is NOT appended to (see the shellHook). The small
+        # CLI leaf tools in `packages` stay on the old pin: cue is a static
+        # upstream binary and just/jq/git/xvfb-run are not part of the GUI
+        # library graph, so no GTK/PAM from the old pkgs reaches the app's
+        # process. That is a statement about this graph, not about process
+        # inheritance in general — anything spawned with this shell's
+        # environment inherits its (coherent) LD path by design.
+        desktopShell = desktopPkgs.mkShell {
           name = "apprafter-desktop";
-          nativeBuildInputs = with pkgs; [ pkg-config wrapGAppsHook3 ];
+          # Build tooling from the SAME nixpkgs as the libraries it wraps, or
+          # pkg-config lookups and wrapGAppsHook's schema/install-file handling
+          # would mix 26.05 and 26.11 paths inside one build.
+          nativeBuildInputs = with desktopPkgs; [ pkg-config wrapGAppsHook3 ];
           # linux-pam: desktop/os-auth's PAM fallback links -lpam (nonstick's libpam-sys).
           # No appindicator: the app has no tray yet, and nothing in its graph links or loads
           # one (`cargo tree -i libappindicator` prints nothing); it returns with the tray.
-          buildInputs = with pkgs; [
+          buildInputs = with desktopPkgs; [
             webkitgtk_4_1 gtk3 libsoup_3 librsvg glib-networking
             gsettings-desktop-schemas dbus linux-pam
           ];
           packages = with pkgs; [ cuePinned just jq git xvfb-run ];
+          # Rust >= 1.90 links x86_64-linux-gnu with its bundled rust-lld;
+          # pointing cargo at THIS shell's cc gives the binary the desktop
+          # glibc's loader/PT_INTERP (verified on the actual build). It does
+          # NOT by itself produce GTK RUNPATHs — the observed build has a
+          # correct interpreter but no GTK RUNPATH — so launch the app from
+          # THIS shell (its LD_LIBRARY_PATH) and verify it with
+          # scripts/check-desktop-linux-runtime.py
+          # --library-path="$LD_LIBRARY_PATH" before starting it.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${desktopPkgs.stdenv.cc}/bin/cc";
           shellHook = ''
             # GTK file chooser and HiDPI scale need the schemas (NixOS wiki, Tauri).
             export XDG_DATA_DIRS="$GSETTINGS_SCHEMAS_PATH''${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
-            export GIO_MODULE_DIR="${pkgs.glib-networking}/lib/gio/modules/"
-            # Every library the app loads, PREPENDED. Rust >= 1.90 links x86_64-linux-gnu
-            # with its bundled rust-lld, which bypasses nixpkgs' ld-wrapper, so a binary
-            # built in this shell gets no RUNPATH into /nix/store and dies with
-            # `libgobject-2.0.so.0: cannot open shared object file`. Prepended, not
-            # appended: an ambient LD_LIBRARY_PATH (a NixOS user profile) can carry a
-            # DIFFERENT webkitgtk build, and that one must not win. (atk ships inside
+            export GIO_MODULE_DIR="${desktopPkgs.glib-networking}/lib/gio/modules/"
+            # Every library the app loads, from THIS shell's closure ONLY.
+            # Deliberately NOT extended with the ambient LD_LIBRARY_PATH: a
+            # NixOS user profile can carry a foreign gnutls built against a
+            # different glibc, and glib-networking's GIO TLS module would load
+            # it and crash the app at startup (the WI-635 failure). glib-networking
+            # and its gnutls provider are therefore listed explicitly so the
+            # coherent 26.11 build wins outright. (atk ships inside
             # at-spi2-core.) linux-pam: every desktop/os-auth binary links libpam.
             export LD_LIBRARY_PATH="${
-              pkgs.lib.makeLibraryPath (
-                with pkgs;
+              desktopPkgs.lib.makeLibraryPath (
+                with desktopPkgs;
                 [
-                  webkitgtk_4_1 gtk3 libsoup_3 glib cairo pango gdk-pixbuf harfbuzz
-                  at-spi2-core librsvg dbus linux-pam
+                  webkitgtk_4_1 gtk3 libsoup_3 glib glib-networking gnutls cairo
+                  pango gdk-pixbuf harfbuzz at-spi2-core librsvg dbus linux-pam
                 ]
               )
-            }''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            }"
             case "$(bun --version 2>/dev/null)" in
               1.4.*) ;;
               *) echo "apprafter-desktop: desktop/bun.lock needs bun 1.4.x, found '$(bun --version 2>/dev/null || echo none)' — install it with mise (mise.toml) or from bun.sh" >&2 ;;

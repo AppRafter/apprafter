@@ -471,7 +471,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use UnavailableReason::{NoPamService, NotConfigured, NotInteractive};
+    use UnavailableReason::{NoPamService, NotConfigured, NotInteractive, PamSystemError};
 
     const RIGHT: &str = "correct horse battery staple";
     const WRONG: &str = "not the password";
@@ -907,7 +907,10 @@ mod tests {
     }
 
     /// `PAM_CONV_ERR` and `PAM_ABORT` without a cancel: the app closed nothing, so neither is
-    /// `Cancelled { by: App }` here; every other code is `map_pam`'s.
+    /// `Cancelled { by: App }` here; `map_pam` makes backend outcomes
+    /// `Unavailable { PamSystemError }` — the verification could not be completed, and the
+    /// result does not establish that the password is incorrect — and keeps `PAM_AUTH_ERR` and
+    /// the stack's own `PAM_MAXTRIES` as failures.
     #[test]
     fn pam_s_codes_without_a_refusal_or_a_cancel() {
         for (code, outcome) in [
@@ -919,6 +922,7 @@ mod tests {
                     retry_in_ms: None,
                 },
             ),
+            // PAM_AUTH_ERR: the refusal of the password itself.
             (
                 7,
                 AuthOutcome::Failed {
@@ -926,27 +930,11 @@ mod tests {
                     retry_in_ms: None,
                 },
             ),
-            (
-                10,
-                AuthOutcome::Failed {
-                    exhausted: false,
-                    retry_in_ms: None,
-                },
-            ),
-            (
-                4,
-                AuthOutcome::Failed {
-                    exhausted: false,
-                    retry_in_ms: None,
-                },
-            ),
-            (
-                9,
-                AuthOutcome::Failed {
-                    exhausted: false,
-                    retry_in_ms: None,
-                },
-            ),
+            // Backend outcomes: the result does not establish that the password is incorrect
+            // (earlier stack modules may have run), so none accuses it.
+            (10, unavailable(PamSystemError)),
+            (4, unavailable(PamSystemError)),
+            (9, unavailable(PamSystemError)),
             // PAM_MAXTRIES: the stack's own limit, whose end the app is not told.
             (
                 11,
@@ -955,17 +943,58 @@ mod tests {
                     retry_in_ms: None,
                 },
             ),
-            (
-                -1,
-                AuthOutcome::Failed {
-                    exhausted: false,
-                    retry_in_ms: None,
-                },
-            ),
+            (-1, unavailable(PamSystemError)),
         ] {
             let fake = Fake::script(&[Step::Hidden], Code::Fixed(code));
             assert_eq!(check(&fake.pam(), RIGHT, 0), outcome, "code {code}");
         }
+    }
+
+    /// A backend outcome does not establish a wrong password — the verification could not be
+    /// completed, and earlier stack modules may have run — yet it counts toward the back-off
+    /// and cannot unlock: after three such answers the refusal holds even for the right
+    /// password, and asks PAM nothing until it ends.
+    #[test]
+    fn a_backend_error_is_unavailable_counts_and_cannot_unlock() {
+        // PAM_SYSTEM_ERR: the stack returned an error the app cannot read as a decision.
+        let fake = Fake::script(&[Step::Hidden], Code::Fixed(4));
+        let pam = fake.pam();
+        for now in 0..3 {
+            assert_eq!(
+                check(&pam, RIGHT, now),
+                unavailable(PamSystemError),
+                "now {now}: the result does not establish the password is incorrect"
+            );
+        }
+        assert_eq!(fake.calls().len(), 3, "each of them asked PAM");
+        assert_eq!(
+            check(&pam, RIGHT, 3),
+            refused_for(29_999),
+            "the failures counted"
+        );
+        assert_eq!(fake.calls().len(), 3, "the refusal asks PAM nothing");
+        assert_eq!(
+            check(&pam, RIGHT, 33_000),
+            unavailable(PamSystemError),
+            "the refusal ends"
+        );
+        assert_eq!(fake.calls().len(), 4);
+    }
+
+    /// A real wrong password through the same account still refuses the password itself, so
+    /// the backend mapping did not blur the two apart.
+    #[test]
+    fn a_backend_error_leaves_the_wrong_password_a_failure() {
+        // The same stack, answering PAM_AUTH_ERR instead of the backend error.
+        let mut fake = Fake::script(&[Step::Hidden], Code::Fixed(4));
+        Arc::get_mut(&mut fake).unwrap().code = Code::Fixed(7);
+        assert_eq!(
+            check(&fake.pam(), WRONG, 0),
+            AuthOutcome::Failed {
+                exhausted: false,
+                retry_in_ms: None,
+            }
+        );
     }
 
     #[test]
