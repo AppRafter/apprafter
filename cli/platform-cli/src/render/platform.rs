@@ -4,6 +4,7 @@
 //! `status` borrows. Every word the CLI prints about the PlatformStack is here; the report holds
 //! facts only, and the output is what it was before D.5 (d5-a2's goldens).
 
+use apprafter_core::platform::Components;
 use apprafter_core::platform::{
     ClusterDefaults, ConditionView, HistoryEntry, PlatformDetail, PlatformStackView, NAME,
     NAMESPACE,
@@ -26,6 +27,12 @@ const AUTOSCALE_MODES: &str = "\nModes:\n\
      \u{2022} off       VPA recommendations recorded but NOT applied to pods\n\
      \n\
      Set with: apprafter platform autoscale set <full|up-only|off>";
+
+/// What the Components section says when the operator named no version (B13): an empty
+/// table would read as "no components".
+const COMPONENTS_NOT_REPORTED: &str = "component versions not reported by the operator";
+/// A component the operator named no version for.
+const NOT_REPORTED: &str = "not reported";
 
 /// One row of a condition table: the operator's words, a row the running release's operator no
 /// longer re-evaluates marked as such.
@@ -95,6 +102,8 @@ pub(crate) fn status_lines(detail: &PlatformDetail, now: DateTime<Utc>) -> Vec<S
         lines.push(render_conditions_table(&conditions));
     }
     lines.push(String::new());
+    lines.extend(components_lines(&detail.components));
+    lines.push(String::new());
     let history = history_rows(&detail.history, now, 5);
     if history.is_empty() {
         lines.push("Recent history: (none)".to_string());
@@ -103,6 +112,41 @@ pub(crate) fn status_lines(detail: &PlatformDetail, now: DateTime<Utc>) -> Vec<S
         lines.push(Table::new(&history).to_string());
     }
     lines
+}
+
+/// B13: the Components section — a heading that says when the operator named no version,
+/// then one row per component: its name, its version or "not reported", and "Frozen at
+/// <pin>" when `platform freeze` holds it.
+pub(crate) fn components_lines(c: &Components) -> Vec<String> {
+    let mut lines = vec![if c.versions_reported {
+        "Components:".to_string()
+    } else {
+        format!("Components: {COMPONENTS_NOT_REPORTED}")
+    }];
+    let name_w = widest(c.rows.iter().map(|r| r.name.as_str()));
+    let version_w = widest(
+        c.rows
+            .iter()
+            .map(|r| r.version.as_deref().unwrap_or(NOT_REPORTED)),
+    );
+    for row in &c.rows {
+        let version = row.version.as_deref().unwrap_or(NOT_REPORTED);
+        lines.push(match row.frozen_at.as_deref() {
+            Some(pin) => {
+                format!(
+                    "  {:<name_w$}  {version:<version_w$}  Frozen at {pin}",
+                    row.name
+                )
+            }
+            None => format!("  {:<name_w$}  {version}", row.name),
+        });
+    }
+    lines
+}
+
+/// The widest of `texts`, in characters (the columns' alignment).
+fn widest<'a>(texts: impl Iterator<Item = &'a str>) -> usize {
+    texts.map(|t| t.chars().count()).max().unwrap_or(0)
 }
 
 /// Every condition of `view` as a row, the not-current ones marked.
@@ -227,6 +271,7 @@ pub(crate) fn env_lines(defaults: &ClusterDefaults) -> Vec<String> {
 mod tests {
     use super::*;
     use apprafter_core::platform::{detail, view};
+    use apprafter_core::platform::{Component, Components};
     use chrono::TimeZone;
     use serde_json::json;
 
@@ -257,6 +302,64 @@ mod tests {
                 "NOT CURRENT: left by a newer release; the operator of platform 0.2.9 does not \
                  report stalled reconciles. It last said: abandoned",
                 "fine",
+            ]
+        );
+    }
+
+    /// B13: no version from the operator is said in words — never an empty table — and a frozen
+    /// component is still a row.
+    #[test]
+    fn components_say_not_reported_never_an_empty_table() {
+        let none = Components {
+            versions_reported: false,
+            rows: vec![],
+        };
+        assert_eq!(
+            components_lines(&none),
+            ["Components: component versions not reported by the operator"]
+        );
+        let frozen = Components {
+            versions_reported: false,
+            rows: vec![Component {
+                name: "cert-manager".into(),
+                version: None,
+                frozen_at: Some("1.16.2".into()),
+            }],
+        };
+        assert_eq!(
+            components_lines(&frozen),
+            [
+                "Components: component versions not reported by the operator",
+                "  cert-manager  not reported  Frozen at 1.16.2",
+            ]
+        );
+    }
+
+    /// B13: one row per component, names and versions aligned, each pin named.
+    #[test]
+    fn components_align_and_name_their_pins() {
+        let row = |name: &str, version: Option<&str>, pin: Option<&str>| Component {
+            name: name.into(),
+            version: version.map(str::to_string),
+            frozen_at: pin.map(str::to_string),
+        };
+        let c = Components {
+            versions_reported: true,
+            rows: vec![
+                row("apprafter-operator", Some("0.2.51"), None),
+                row("argocd", Some("7.7.7"), None),
+                row("cert-manager", Some("1.16.2"), Some("1.16.2")),
+                row("traefik", None, Some("2.11.0")),
+            ],
+        };
+        assert_eq!(
+            components_lines(&c),
+            [
+                "Components:",
+                "  apprafter-operator  0.2.51",
+                "  argocd              7.7.7",
+                "  cert-manager        1.16.2        Frozen at 1.16.2",
+                "  traefik             not reported  Frozen at 2.11.0",
             ]
         );
     }

@@ -31,6 +31,8 @@ Conditions:
 |                  |        |                 | st said: the last prune kept 14 snapshots           |
 +------------------+--------+-----------------+-----------------------------------------------------+
 
+Components: component versions not reported by the operator
+
 Recent history (last 2):
 +------------------------------------+---------+-----------+
 | APPLIED AT                         | VERSION | OUTCOME   |

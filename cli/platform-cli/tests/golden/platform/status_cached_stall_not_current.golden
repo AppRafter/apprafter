@@ -28,6 +28,8 @@ Conditions:
 |                  |        |                   | inish within 120s and was abandoned               |
 +------------------+--------+-------------------+---------------------------------------------------+
 
+Components: component versions not reported by the operator
+
 Recent history (last 2):
 +------------------------------------+---------+-----------+
 | APPLIED AT                         | VERSION | OUTCOME   |

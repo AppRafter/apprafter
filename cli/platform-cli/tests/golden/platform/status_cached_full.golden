@@ -27,6 +27,11 @@ Conditions:
 | BackupRetention  | True   | Pruned          | the last prune kept 14 snapshots     |
 +------------------+--------+-----------------+--------------------------------------+
 
+Components:
+  apprafter-operator  0.2.51
+  argocd              7.7.7
+  cert-manager        1.16.2  Frozen at 1.16.2
+
 Recent history (last 2):
 +------------------------------------+---------+-----------+
 | APPLIED AT                         | VERSION | OUTCOME   |
