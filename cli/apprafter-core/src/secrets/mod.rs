@@ -986,4 +986,13 @@ impl SecretStore {
     pub fn held(&self) -> cli_core::Result<Vec<Held>> {
         files::held(&self.store)
     }
+
+    /// `e` with the target store vaults this store's caches were sealed to named, when it is an
+    /// `age_key_missing` that names none — the rule [`SecretStore::cache_key`] applies (d4a-h
+    /// F13). For a client holding the core's `AgeKeyMissing`, which carries no target, that
+    /// rebuilds its own error (the CLI's cluster reads, D.5-c). Read-only; any other error is
+    /// left as it is.
+    pub fn name_lost_vault(&self, e: CliError) -> CliError {
+        files::name_lost_vault(&self.store, e)
+    }
 }

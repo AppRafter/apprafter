@@ -108,6 +108,22 @@ pub(crate) fn dispatch(args: Cli, typed: Typed) -> miette::Result<()> {
         Commands::Doctor { target, no_ping } => commands::doctor::run(target.as_deref(), no_ping),
         Commands::Lock { action } => commands::lock::run(action),
         Commands::Unlock { timeout } => commands::lock::unlock(timeout),
+        // D.5-c: the platform reads, on the core's access (their errors rendered by
+        // `render::core_error`; their context the CLI's own, as before).
+        Commands::Platform {
+            action: PlatformCommand::Status { cached },
+        } => commands::platform::status(cached),
+        Commands::Platform {
+            action: PlatformCommand::Env {
+                action: EnvCommand::Show,
+            },
+        } => commands::platform::env_show(),
+        Commands::Platform {
+            action:
+                PlatformCommand::Autoscale {
+                    action: AutoscaleCommand::Show,
+                },
+        } => commands::platform::autoscale_show(),
         command => dispatch_cli(Cli { command }).map_err(miette::Report::new),
     }
 }
@@ -171,7 +187,9 @@ fn dispatch_cli(args: Cli) -> cli_core::Result<()> {
             cli_core::ProvisionedBy::Up,
         )?,
         Commands::Platform { action } => match action {
-            PlatformCommand::Status { cached } => commands::platform::status(cached)?,
+            PlatformCommand::Status { .. } => {
+                unreachable!("`dispatch` runs `platform status` on the core")
+            }
             PlatformCommand::Upgrade { to, cached } => {
                 commands::platform::upgrade(to.as_deref(), cached)?
             }
@@ -185,11 +203,13 @@ fn dispatch_cli(args: Cli) -> cli_core::Result<()> {
                 EgressCommand::Set { profile } => commands::platform::egress_set(&profile)?,
             },
             PlatformCommand::Env { action } => match action {
-                EnvCommand::Show => commands::platform::env_show()?,
+                EnvCommand::Show => unreachable!("`dispatch` runs `platform env show` on the core"),
                 EnvCommand::Set { env } => commands::platform::env_set(&env)?,
             },
             PlatformCommand::Autoscale { action } => match action {
-                AutoscaleCommand::Show => commands::platform::autoscale_show()?,
+                AutoscaleCommand::Show => {
+                    unreachable!("`dispatch` runs `platform autoscale show` on the core")
+                }
                 AutoscaleCommand::Set { mode } => commands::platform::autoscale_set(&mode)?,
             },
         },

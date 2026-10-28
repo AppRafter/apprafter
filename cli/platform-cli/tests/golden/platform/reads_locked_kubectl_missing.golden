@@ -2,51 +2,75 @@ $ apprafter platform status --cached
 [exit 1]
 [stdout]
 [stderr]
-Error: apprafter::secrets::store_locked
+Error: apprafter::env::tool_not_found
 
-  × the target store at <SANDBOX>/apprafter-config is locked, and there
-  │ is no unlock window here
-  help: A person must unlock it in their own terminal: run `apprafter unlock`
-        there, then run this command from that terminal while the window is
-        open. A command started without a terminal — a script, an AI agent's
-        tool — cannot ask for the lock password.
+  × `kubectl` is required by `apprafter` (talking to the cluster) but is not
+  │ on PATH
+  help: Install kubectl:
+          • macOS      brew install kubectl
+          • Debian     apt install kubectl
+          • Nix        nix profile install nixpkgs#kubectl
+          • Windows    winget install Kubernetes.kubectl
+          • other      https://kubernetes.io/docs/tasks/tools/
+        
+        Nothing was sent anywhere and no credential was used: this check runs
+        before the command does any work, so re-running it after installing is
+        safe. `apprafter doctor` lists every external tool the CLI needs.
 
 $ apprafter platform status
 [exit 1]
 [stdout]
 [stderr]
-Error: apprafter::secrets::store_locked
+Error: apprafter::env::tool_not_found
 
-  × the target store at <SANDBOX>/apprafter-config is locked, and there
-  │ is no unlock window here
-  help: A person must unlock it in their own terminal: run `apprafter unlock`
-        there, then run this command from that terminal while the window is
-        open. A command started without a terminal — a script, an AI agent's
-        tool — cannot ask for the lock password.
+  × `kubectl` is required by `apprafter` (talking to the cluster) but is not
+  │ on PATH
+  help: Install kubectl:
+          • macOS      brew install kubectl
+          • Debian     apt install kubectl
+          • Nix        nix profile install nixpkgs#kubectl
+          • Windows    winget install Kubernetes.kubectl
+          • other      https://kubernetes.io/docs/tasks/tools/
+        
+        Nothing was sent anywhere and no credential was used: this check runs
+        before the command does any work, so re-running it after installing is
+        safe. `apprafter doctor` lists every external tool the CLI needs.
 
 $ apprafter platform autoscale show
 [exit 1]
 [stdout]
 [stderr]
-Error: apprafter::secrets::store_locked
+Error: apprafter::env::tool_not_found
 
-  × the target store at <SANDBOX>/apprafter-config is locked, and there
-  │ is no unlock window here
-  help: A person must unlock it in their own terminal: run `apprafter unlock`
-        there, then run this command from that terminal while the window is
-        open. A command started without a terminal — a script, an AI agent's
-        tool — cannot ask for the lock password.
+  × `kubectl` is required by `apprafter` (talking to the cluster) but is not
+  │ on PATH
+  help: Install kubectl:
+          • macOS      brew install kubectl
+          • Debian     apt install kubectl
+          • Nix        nix profile install nixpkgs#kubectl
+          • Windows    winget install Kubernetes.kubectl
+          • other      https://kubernetes.io/docs/tasks/tools/
+        
+        Nothing was sent anywhere and no credential was used: this check runs
+        before the command does any work, so re-running it after installing is
+        safe. `apprafter doctor` lists every external tool the CLI needs.
 
 $ apprafter platform env show
 [exit 1]
 [stdout]
 [stderr]
-Error: apprafter::secrets::store_locked
+Error: apprafter::env::tool_not_found
 
-  × the target store at <SANDBOX>/apprafter-config is locked, and there
-  │ is no unlock window here
-  help: A person must unlock it in their own terminal: run `apprafter unlock`
-        there, then run this command from that terminal while the window is
-        open. A command started without a terminal — a script, an AI agent's
-        tool — cannot ask for the lock password.
+  × `kubectl` is required by `apprafter` (talking to the cluster) but is not
+  │ on PATH
+  help: Install kubectl:
+          • macOS      brew install kubectl
+          • Debian     apt install kubectl
+          • Nix        nix profile install nixpkgs#kubectl
+          • Windows    winget install Kubernetes.kubectl
+          • other      https://kubernetes.io/docs/tasks/tools/
+        
+        Nothing was sent anywhere and no credential was used: this check runs
+        before the command does any work, so re-running it after installing is
+        safe. `apprafter doctor` lists every external tool the CLI needs.
 

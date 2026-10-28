@@ -97,6 +97,43 @@ pub(crate) fn active_cluster_target() -> Result<(apprafter_core::Context, appraf
     Ok((ctx, target))
 }
 
+/// The active target's cluster, opened through the core (D.5 B60, B63): [`active_cluster_target`],
+/// then `ClusterAccess::open` — the store's privacy, the server, `kubectl` before anything is
+/// decrypted or asked, the cache, an owner-only copy — its refusals in the words the CLI
+/// printed before ([`access_report`]).
+pub(crate) fn open_active_cluster(
+    cancel: &apprafter_core::CancellationToken,
+) -> miette::Result<apprafter_core::cluster::ClusterAccess> {
+    let (ctx, target) = active_cluster_target().map_err(miette::Report::new)?;
+    apprafter_core::cluster::ClusterAccess::open(&ctx, &target, cancel)
+        .map_err(|e| access_report(&ctx, &target, e))
+}
+
+/// A refusal of `ClusterAccess::open` as the CLI shows it (`render::core_error`, the two old
+/// "no cluster" texts included, d5-b), except a missing age key. The core keeps one shape per
+/// code, so its `AgeKeyMissing` carries no target, while the CLI's help names this target
+/// (`--target <it>`) and, when its caches were sealed to a target store vault that is gone,
+/// that vault: the error is rebuilt here with the target, the vault named by the store's own
+/// rule — what `ensure_kubeconfig_tempfile` raised (D.5-c F2, two goldens pin it).
+pub(crate) fn access_report(
+    ctx: &apprafter_core::Context,
+    target: &apprafter_core::TargetRef,
+    e: apprafter_core::CoreError,
+) -> miette::Report {
+    match e {
+        apprafter_core::CoreError::AgeKeyMissing { path } => {
+            let missing = CliError::AgeKeyMissing {
+                path,
+                target: target.name().to_string(),
+                stopped: None,
+                lost_vault: None,
+            };
+            miette::Report::new(ctx.secrets().name_lost_vault(missing))
+        }
+        other => crate::render::core_error::report(other),
+    }
+}
+
 /// `kubeconfig` in `ctx`'s runtime dir: the core's one materialiser (T44). Never the system
 /// temp dir, which no sweep reaches.
 pub(crate) fn materialise(

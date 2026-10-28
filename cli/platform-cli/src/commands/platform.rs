@@ -21,7 +21,7 @@ pub(crate) use crate::render::platform::render_conditions_table;
 #[cfg(test)]
 pub(crate) use apprafter_core::platform::RECONCILE_STALLED_SINCE;
 
-use crate::commands::k8s_helpers::active_cluster_target;
+use crate::commands::k8s_helpers::open_active_cluster;
 use crate::commands::k8s_helpers::{
     ensure_kubeconfig_tempfile, kubectl_apply_server_side, kubectl_get_json,
     kubectl_get_json_showing_managed_fields, kubectl_merge_patch,
@@ -53,36 +53,33 @@ const RECHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// advance past the request timestamp.
 const RECHECK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
-pub fn status(cached: bool) -> Result<()> {
-    // B65: a pointer naming a removed target is refused as such (the access follows, D.5-c).
-    let _target = active_cluster_target()?;
-    let kc = ensure_kubeconfig_tempfile()?;
+pub fn status(cached: bool) -> miette::Result<()> {
+    // B60: one access for the whole command — the re-check borrows its kubeconfig (B14), the
+    // read goes through it (B11).
+    let cancel = apprafter_core::CancellationToken::new();
+    let access = open_active_cluster(&cancel)?;
 
     // Unless the operator opted into the last-known snapshot, ask the
     // operator for a fresh upstream re-check first so the displayed
     // `available` / `lastCheck` / `UpgradeAvailable` reflect the most
     // recent OCI poll rather than the operator's (up to 6h stale) cadence.
+    // It stays on the CLI's kubectl helpers, with no request timeout, until D.10 (B74).
     if !cached {
-        force_recheck_and_wait(kc.path(), Utc::now)?;
+        force_recheck_and_wait(access.kubeconfig_path(), Utc::now).map_err(miette::Report::new)?;
     }
 
-    let json = kubectl_get_json(
-        "platformstack",
-        Some(PLATFORMSTACK_NAME),
-        Some(PLATFORMSTACK_NAMESPACE),
-        kc.path(),
-    )?
-    .ok_or_else(stack_not_found)?;
+    let report =
+        apprafter_core::platform::read_with(access.kube(), &cancel).map_err(read_failed)?;
+    let detail = report
+        .stack
+        .ok_or_else(|| miette::Report::new(stack_not_found()))?;
 
     // The PlatformStack, and nothing else. 2.23a moved the two
     // cluster-wide application roll-ups that used to print here into
     // `apprafter status` (`commands::app_rollup`): neither reads this
     // object, and a command named for the platform stack has no business
     // being the place a reader learns an application is broken.
-    print_lines(crate::render::platform::status_lines(
-        &apprafter_core::platform::detail(&json),
-        Utc::now(),
-    ));
+    print_lines(crate::render::platform::status_lines(&detail, Utc::now()));
     Ok(())
 }
 
@@ -94,12 +91,22 @@ fn stack_not_found() -> CliError {
     ))
 }
 
-/// The cluster defaults `stack` holds; none when the cluster has no PlatformStack, whose
-/// defaults `autoscale show` and `env show` then print, as before D.5.
-fn cluster_defaults(stack: Option<&Value>) -> ClusterDefaults {
-    stack
-        .map(|s| apprafter_core::platform::detail(s).defaults)
-        .unwrap_or_default()
+/// The cluster defaults the active target's PlatformStack holds, read over one access (B11);
+/// none when the cluster has no PlatformStack, whose defaults `autoscale show` and `env show`
+/// then print, as before D.5.
+fn read_cluster_defaults() -> miette::Result<ClusterDefaults> {
+    let cancel = apprafter_core::CancellationToken::new();
+    let access = open_active_cluster(&cancel)?;
+    let report =
+        apprafter_core::platform::read_with(access.kube(), &cancel).map_err(read_failed)?;
+    Ok(report.stack.map(|s| s.defaults).unwrap_or_default())
+}
+
+/// A failed platform read in the core's words and the CLI's help for them
+/// (`render::core_error`): kubectl's own failure exactly as it always printed, our own
+/// deadline (B8 (4)) as `kube_failed` with the cluster's help — never the catch-all.
+fn read_failed(e: apprafter_core::CoreError) -> miette::Report {
+    crate::render::core_error::report(e)
 }
 
 /// Each entry on a line of its own, as the detail views have always printed them.
@@ -1287,18 +1294,8 @@ fn default_environment_patch_body(env: &str) -> String {
 }
 
 /// `apprafter platform env show` — print the cluster's default environment.
-pub fn env_show() -> Result<()> {
-    let _target = active_cluster_target()?;
-    let kc = ensure_kubeconfig_tempfile()?;
-    let stack = kubectl_get_json(
-        "platformstack",
-        Some(PLATFORMSTACK_NAME),
-        Some(PLATFORMSTACK_NAMESPACE),
-        kc.path(),
-    )?;
-    print_lines(crate::render::platform::env_lines(&cluster_defaults(
-        stack.as_ref(),
-    )));
+pub fn env_show() -> miette::Result<()> {
+    print_lines(crate::render::platform::env_lines(&read_cluster_defaults()?));
     Ok(())
 }
 
@@ -1338,18 +1335,10 @@ fn validate_autoscale_mode(mode: &str) -> Result<&str> {
 }
 
 /// `apprafter platform autoscale show` — print the current VPA autoscale mode.
-pub fn autoscale_show() -> Result<()> {
-    let _target = active_cluster_target()?;
-    let kc = ensure_kubeconfig_tempfile()?;
-    let stack = kubectl_get_json(
-        "platformstack",
-        Some(PLATFORMSTACK_NAME),
-        Some(PLATFORMSTACK_NAMESPACE),
-        kc.path(),
-    )?;
-    print_lines(crate::render::platform::autoscale_lines(&cluster_defaults(
-        stack.as_ref(),
-    )));
+pub fn autoscale_show() -> miette::Result<()> {
+    print_lines(crate::render::platform::autoscale_lines(
+        &read_cluster_defaults()?,
+    ));
     Ok(())
 }
 
@@ -1422,6 +1411,24 @@ mod tests {
 
     use apprafter_core::platform::condition_polarity;
     use chrono::TimeZone;
+
+    /// B8 (4): a platform read that got no answer within the request timeout says so in the
+    /// core's words and with the cluster's help — never the catch-all that asks for a bug report.
+    #[test]
+    fn a_read_that_gets_no_answer_says_so_with_the_clusters_help() {
+        let report = read_failed(apprafter_core::CoreError::Kube {
+            kind: apprafter_core::kube::KubeErrorKind::Unreachable,
+            detail: "no answer within 12 s".into(),
+        });
+        let code = report.code().map(|c| c.to_string());
+        assert_eq!(code.as_deref(), Some("apprafter::cluster::kube_failed"));
+        let help = report.help().map(|h| h.to_string()).unwrap_or_default();
+        assert!(help.contains("Check that the cluster is up"), "{help}");
+        assert!(
+            report.to_string().contains("no answer within 12 s"),
+            "{report}"
+        );
+    }
 
     // ---- WI-386 / WI-394: backups in `status` (short) and `backup status` (detail) ----
 
