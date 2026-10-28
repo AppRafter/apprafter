@@ -60,7 +60,7 @@ const UNAVAILABLE: Partial<Record<UnavailableReason, string>> = {
   // attempt still counts. Not "nothing was tried" either: this answer comes after a PAM call.
   // The diagnostics say where to look, and no account or store reset should be inferred from
   // this error.
-  pam_system_error:
+  auth_backend_error:
     'The system could not complete the password verification. Check the application and system diagnostics.',
 };
 

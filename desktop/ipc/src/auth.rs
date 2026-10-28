@@ -51,6 +51,10 @@ pub enum UnavailableReason {
     /// store is healthy: no account or store reset should be inferred from
     /// this error. The application's and system's diagnostics say what to
     /// look at.
+    ///
+    /// The wire tag is `auth_backend_error`: the data wire layer names the outcome
+    /// mechanism-neutrally, without repeating an OS API symbol.
+    #[serde(rename = "auth_backend_error")]
     PamSystemError,
     NoPamService,
     NotInteractive,
@@ -169,7 +173,7 @@ mod tests {
             (UnavailableReason::UseSystemPrompt, "use_system_prompt"),
             (UnavailableReason::UsePasswordField, "use_password_field"),
             (UnavailableReason::PasswordExpired, "password_expired"),
-            (UnavailableReason::PamSystemError, "pam_system_error"),
+            (UnavailableReason::PamSystemError, "auth_backend_error"),
             (UnavailableReason::NoPamService, "no_pam_service"),
             (UnavailableReason::NotInteractive, "not_interactive"),
             (UnavailableReason::NoBackend, "no_backend"),

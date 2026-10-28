@@ -194,7 +194,7 @@ describe('authRefusal, for either way', () => {
       // counts. Not "nothing was tried" either: the PAM call was made. No account or store
       // reset should be inferred from this error.
       const refusal = authRefusal(
-        refused(DESKTOP_ERROR_CODES.AUTH_UNAVAILABLE, { reason: 'pam_system_error' }),
+        refused(DESKTOP_ERROR_CODES.AUTH_UNAVAILABLE, { reason: 'auth_backend_error' }),
         viaField,
       );
       expect(refusal).toEqual({
