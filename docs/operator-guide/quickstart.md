@@ -240,9 +240,10 @@ unhealthy condition, applications reporting problems, applications held at
 a digest, and MigrationPlans awaiting approval. Right after
 `cluster-bootstrap` returns, the platform's components take a few minutes
 to settle, so a condition here that is not yet healthy is expected.
-`apprafter platform status` is the detail view behind that line — version
-history and component versions — and `apprafter node status` reports the
-node's own posture.
+`apprafter platform status` is the detail view behind that line: every
+condition, the version history, the components frozen at a version, and
+each component version the operator reports (it says so when there are
+none). `apprafter node status` reports the node's own posture.
 
 ??? note "Reading the same thing with kubectl"
 
