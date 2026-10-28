@@ -1636,6 +1636,119 @@ mod platform {
         sb.golden_steps("platform/defaults_dangling", &DEFAULTS);
         assert!(fake_kube::calls(&sb).is_empty());
     }
+
+    // ---- d5-c: the refusals of the four reads, recorded before they move onto the core ----
+
+    /// The four reads, one golden per case: each refusal below stops them all alike.
+    const ALL_READS: [&[&str]; 4] = [
+        &["platform", "status", "--cached"],
+        &["platform", "status"],
+        &["platform", "autoscale", "show"],
+        &["platform", "env", "show"],
+    ];
+
+    /// A target store vault that is no longer there (d4a-h F13): a cache sealed to it opens with
+    /// no age key.
+    const LOST_VAULT: &str = "a4f2c1d09e8b7365";
+
+    /// The four reads in `sb`, an empty fake `kubectl` on its `PATH` so the tool resolves,
+    /// compared with the golden `case`; the cluster is never asked.
+    fn refused(sb: &Sandbox, case: &str) {
+        FakeKubectl::new().install(sb);
+        sb.golden_steps(case, &ALL_READS);
+        assert!(fake_kube::calls(sb).is_empty());
+    }
+
+    /// A target never provisioned: no `hetzner_cloud` in its state.
+    #[test]
+    fn reads_no_server() {
+        let sb = Sandbox::new();
+        sb.add_target("prod");
+        refused(&sb, "platform/reads_no_server");
+    }
+
+    /// A server, and no kubeconfig cached for it.
+    #[test]
+    fn reads_not_cached() {
+        let sb = Sandbox::new();
+        fake_kube::provisioned_target(&sb, "prod");
+        refused(&sb, "platform/reads_not_cached");
+    }
+
+    /// The store's age key is gone: the help names this target (`--target prod`).
+    #[test]
+    fn reads_age_key_missing() {
+        let sb = Sandbox::new();
+        fake_kube::cluster_target_key_lost(&sb, "prod");
+        refused(&sb, "platform/reads_age_key_missing");
+    }
+
+    /// The age key is gone, and the state records that the cache was sealed to a target store
+    /// vault that is gone too: the help names that vault, never the key file.
+    #[test]
+    fn reads_age_key_missing_lost_vault() {
+        let sb = Sandbox::new();
+        sb.add_target("prod");
+        let lost = age::x25519::Identity::generate();
+        let armored =
+            cli_core::secrets::encrypt_for_recipient(fake_kube::KUBECONFIG_YAML, &lost.to_public())
+                .expect("the kubeconfig, sealed");
+        let state = serde_json::json!({
+            "cluster_name": "apprafter-prod",
+            "provider": "hetzner-cloud",
+            "hetzner_cloud": {
+                "server_id": 42,
+                "server_name": "prod-node",
+                "server_type": "cx22",
+                "kubeconfig_age": armored,
+                "kubeconfig_sealed_to": { "kind": "store_vault", "store_id": LOST_VAULT }
+            }
+        });
+        sb.seed_state("prod", &state.to_string());
+        refused(&sb, "platform/reads_age_key_missing_lost_vault");
+    }
+
+    /// The cache is sealed to another key than the store's, which is there.
+    #[test]
+    fn reads_cache_undecryptable() {
+        let sb = Sandbox::new();
+        fake_kube::cluster_target_other_key(&sb, "prod");
+        refused(&sb, "platform/reads_cache_undecryptable");
+    }
+
+    /// A store other accounts can change (WI-475): refused before anything is read.
+    #[test]
+    fn reads_store_not_private() {
+        let sb = cluster();
+        open_the_targets_folder(&sb);
+        refused(&sb, "platform/reads_store_not_private");
+    }
+
+    /// The same store with the pointer naming a removed target: the store's privacy is said
+    /// first, not the missing target (B65 must keep this order).
+    #[test]
+    fn reads_store_not_private_dangling() {
+        let sb = dangling_sandbox();
+        open_the_targets_folder(&sb);
+        refused(&sb, "platform/reads_store_not_private_dangling");
+    }
+
+    /// A locked store and no terminal to ask at.
+    #[test]
+    fn reads_locked_no_terminal() {
+        let sb = Sandbox::new();
+        fake_kube::locked_cluster_target(&sb, "prod");
+        refused(&sb, "platform/reads_locked_no_terminal");
+    }
+
+    /// A locked store and no `kubectl`: today the store refuses first; B63 says `tool_not_found`
+    /// before `store_locked` (B8 (3), Task 7).
+    #[test]
+    fn reads_locked_kubectl_missing() {
+        let sb = Sandbox::new();
+        fake_kube::locked_cluster_target(&sb, "prod");
+        sb.golden_steps("platform/reads_locked_kubectl_missing", &ALL_READS);
+    }
 }
 
 // ---------------------------------------------------------------------

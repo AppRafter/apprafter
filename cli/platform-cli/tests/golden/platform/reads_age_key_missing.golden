@@ -1,0 +1,60 @@
+$ apprafter platform status --cached
+[exit 1]
+[stdout]
+[stderr]
+Error: apprafter::secrets::age_key_missing
+
+  × no age key at <SANDBOX>/home/.config/apprafter/age.key; the cached
+  │ secrets cannot be decrypted
+  help: Restore the age key file the cache was encrypted with, or set
+        `APPRAFTER_AGE_KEY` to where it is. If the key is lost, `apprafter
+        kubeconfig --refresh --target prod` fetches the kubeconfig from the
+        node again over SSH and caches it under a new key. A new key cannot
+        read anything cached under the lost one, so the command lists those
+        secrets and asks before it creates the key.
+
+$ apprafter platform status
+[exit 1]
+[stdout]
+[stderr]
+Error: apprafter::secrets::age_key_missing
+
+  × no age key at <SANDBOX>/home/.config/apprafter/age.key; the cached
+  │ secrets cannot be decrypted
+  help: Restore the age key file the cache was encrypted with, or set
+        `APPRAFTER_AGE_KEY` to where it is. If the key is lost, `apprafter
+        kubeconfig --refresh --target prod` fetches the kubeconfig from the
+        node again over SSH and caches it under a new key. A new key cannot
+        read anything cached under the lost one, so the command lists those
+        secrets and asks before it creates the key.
+
+$ apprafter platform autoscale show
+[exit 1]
+[stdout]
+[stderr]
+Error: apprafter::secrets::age_key_missing
+
+  × no age key at <SANDBOX>/home/.config/apprafter/age.key; the cached
+  │ secrets cannot be decrypted
+  help: Restore the age key file the cache was encrypted with, or set
+        `APPRAFTER_AGE_KEY` to where it is. If the key is lost, `apprafter
+        kubeconfig --refresh --target prod` fetches the kubeconfig from the
+        node again over SSH and caches it under a new key. A new key cannot
+        read anything cached under the lost one, so the command lists those
+        secrets and asks before it creates the key.
+
+$ apprafter platform env show
+[exit 1]
+[stdout]
+[stderr]
+Error: apprafter::secrets::age_key_missing
+
+  × no age key at <SANDBOX>/home/.config/apprafter/age.key; the cached
+  │ secrets cannot be decrypted
+  help: Restore the age key file the cache was encrypted with, or set
+        `APPRAFTER_AGE_KEY` to where it is. If the key is lost, `apprafter
+        kubeconfig --refresh --target prod` fetches the kubeconfig from the
+        node again over SSH and caches it under a new key. A new key cannot
+        read anything cached under the lost one, so the command lists those
+        secrets and asks before it creates the key.
+
