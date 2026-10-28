@@ -83,6 +83,20 @@ pub fn ensure_kubeconfig_tempfile_for_target(
     materialise(&ctx, &kubeconfig)
 }
 
+/// The active target of a cluster read on the core, and the context it is read through (D.5
+/// B60, B65): the store's privacy first and then the pointer, as [`resolve_state_paths`] reads
+/// them for every cluster command (WI-475), then the target itself, which must exist. A pointer
+/// left naming a removed target is `target_not_found` — never "run `apprafter apply`" for a
+/// target that is gone.
+pub(crate) fn active_cluster_target() -> Result<(apprafter_core::Context, apprafter_core::TargetRef)>
+{
+    let resolved = resolve_state_paths(None)?;
+    let ctx = crate::context::legacy_context()?;
+    let target = apprafter_core::TargetRef::named(&ctx, &resolved.target_name)
+        .map_err(crate::context::into_cli_error)?;
+    Ok((ctx, target))
+}
+
 /// `kubeconfig` in `ctx`'s runtime dir: the core's one materialiser (T44). Never the system
 /// temp dir, which no sweep reaches.
 pub(crate) fn materialise(

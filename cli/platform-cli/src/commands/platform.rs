@@ -21,6 +21,7 @@ pub(crate) use crate::render::platform::render_conditions_table;
 #[cfg(test)]
 pub(crate) use apprafter_core::platform::RECONCILE_STALLED_SINCE;
 
+use crate::commands::k8s_helpers::active_cluster_target;
 use crate::commands::k8s_helpers::{
     ensure_kubeconfig_tempfile, kubectl_apply_server_side, kubectl_get_json,
     kubectl_get_json_showing_managed_fields, kubectl_merge_patch,
@@ -53,6 +54,8 @@ const RECHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const RECHECK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub fn status(cached: bool) -> Result<()> {
+    // B65: a pointer naming a removed target is refused as such (the access follows, D.5-c).
+    let _target = active_cluster_target()?;
     let kc = ensure_kubeconfig_tempfile()?;
 
     // Unless the operator opted into the last-known snapshot, ask the
@@ -1285,6 +1288,7 @@ fn default_environment_patch_body(env: &str) -> String {
 
 /// `apprafter platform env show` — print the cluster's default environment.
 pub fn env_show() -> Result<()> {
+    let _target = active_cluster_target()?;
     let kc = ensure_kubeconfig_tempfile()?;
     let stack = kubectl_get_json(
         "platformstack",
@@ -1335,6 +1339,7 @@ fn validate_autoscale_mode(mode: &str) -> Result<&str> {
 
 /// `apprafter platform autoscale show` — print the current VPA autoscale mode.
 pub fn autoscale_show() -> Result<()> {
+    let _target = active_cluster_target()?;
     let kc = ensure_kubeconfig_tempfile()?;
     let stack = kubectl_get_json(
         "platformstack",

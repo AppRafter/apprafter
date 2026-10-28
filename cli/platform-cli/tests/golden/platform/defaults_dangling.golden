@@ -2,23 +2,23 @@ $ apprafter platform autoscale show
 [exit 1]
 [stdout]
 [stderr]
-Error: apprafter::cli::other
+Error: apprafter::target::not_found
 
-  × state has no hetzner_cloud section; run `apprafter apply` first
-  help: This is the catch-all CLI error. The message above is the only
-        context. If you see this often with the same wording, please file an
-        issue — recurring messages should be promoted to a typed `CliError`
-        variant with its own help text.
+  × target `gone` not found (available: prod)
+  help: No target named `gone` is configured here. `apprafter target list`
+        lists the targets that are; `apprafter target add gone --provider
+        hetzner-cloud …` creates it. An empty `available:` list means this
+        store has no targets yet — start with `apprafter target add`.
 
 $ apprafter platform env show
 [exit 1]
 [stdout]
 [stderr]
-Error: apprafter::cli::other
+Error: apprafter::target::not_found
 
-  × state has no hetzner_cloud section; run `apprafter apply` first
-  help: This is the catch-all CLI error. The message above is the only
-        context. If you see this often with the same wording, please file an
-        issue — recurring messages should be promoted to a typed `CliError`
-        variant with its own help text.
+  × target `gone` not found (available: prod)
+  help: No target named `gone` is configured here. `apprafter target list`
+        lists the targets that are; `apprafter target add gone --provider
+        hetzner-cloud …` creates it. An empty `available:` list means this
+        store has no targets yet — start with `apprafter target add`.
 
