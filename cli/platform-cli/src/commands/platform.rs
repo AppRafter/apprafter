@@ -8,12 +8,18 @@
 //! pulling in kube-rs's Tokio runtime for the synchronous CLI
 //! binary.
 
+use apprafter_core::platform::{ClusterDefaults, ConditionPolarity, BACKUP_CONDITIONS_SINCE};
 use chrono::{DateTime, Utc};
 use cli_core::timefmt::format_timestamp_with_relative;
 use cli_core::{CliError, Result};
 use serde_json::Value;
-use tabled::settings::{object::Columns, Modify, Width};
-use tabled::{Table, Tabled};
+
+use crate::render::platform::{ConditionRow, SOFT_ENV_NOTE};
+// `status` builds its table of unhealthy conditions with this, from here (d5-d2b moves it).
+pub(crate) use crate::render::platform::render_conditions_table;
+// `status`'s tests read it from here, as before D.5.
+#[cfg(test)]
+pub(crate) use apprafter_core::platform::RECONCILE_STALLED_SINCE;
 
 use crate::commands::k8s_helpers::{
     ensure_kubeconfig_tempfile, kubectl_apply_server_side, kubectl_get_json,
@@ -21,8 +27,8 @@ use crate::commands::k8s_helpers::{
 };
 use cli_providers::k8s::kubectl::APPRAFTER_CLI_EGRESS_FIELD_MANAGER;
 
-pub(crate) const PLATFORMSTACK_NAME: &str = "default";
-pub(crate) const PLATFORMSTACK_NAMESPACE: &str = "apprafter-system";
+pub(crate) const PLATFORMSTACK_NAME: &str = apprafter_core::platform::NAME;
+pub(crate) const PLATFORMSTACK_NAMESPACE: &str = apprafter_core::platform::NAMESPACE;
 
 /// Annotation the CLI stamps to ask the operator for an immediate
 /// upstream OCI re-poll (instead of waiting for the operator's 6h
@@ -46,28 +52,6 @@ const RECHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// advance past the request timestamp.
 const RECHECK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
-#[derive(Tabled, Debug)]
-pub(crate) struct ConditionRow {
-    #[tabled(rename = "TYPE")]
-    type_: String,
-    #[tabled(rename = "STATUS")]
-    status: String,
-    #[tabled(rename = "REASON")]
-    reason: String,
-    #[tabled(rename = "MESSAGE")]
-    message: String,
-}
-
-#[derive(Tabled)]
-struct HistoryRow {
-    #[tabled(rename = "APPLIED AT")]
-    applied_at: String,
-    #[tabled(rename = "VERSION")]
-    version: String,
-    #[tabled(rename = "OUTCOME")]
-    outcome: String,
-}
-
 pub fn status(cached: bool) -> Result<()> {
     let kc = ensure_kubeconfig_tempfile()?;
 
@@ -85,20 +69,41 @@ pub fn status(cached: bool) -> Result<()> {
         Some(PLATFORMSTACK_NAMESPACE),
         kc.path(),
     )?
-    .ok_or_else(|| {
-        CliError::Other(format!(
-            "PlatformStack {PLATFORMSTACK_NAMESPACE}/{PLATFORMSTACK_NAME} not found in cluster — \
-             is `apprafter cluster-bootstrap` complete?"
-        ))
-    })?;
+    .ok_or_else(stack_not_found)?;
 
     // The PlatformStack, and nothing else. 2.23a moved the two
     // cluster-wide application roll-ups that used to print here into
     // `apprafter status` (`commands::app_rollup`): neither reads this
     // object, and a command named for the platform stack has no business
     // being the place a reader learns an application is broken.
-    print_status(&json, Utc::now());
+    print_lines(crate::render::platform::status_lines(
+        &apprafter_core::platform::detail(&json),
+        Utc::now(),
+    ));
     Ok(())
+}
+
+/// No PlatformStack in the cluster: bootstrap has not finished.
+fn stack_not_found() -> CliError {
+    CliError::Other(format!(
+        "PlatformStack {PLATFORMSTACK_NAMESPACE}/{PLATFORMSTACK_NAME} not found in cluster — \
+         is `apprafter cluster-bootstrap` complete?"
+    ))
+}
+
+/// The cluster defaults `stack` holds; none when the cluster has no PlatformStack, whose
+/// defaults `autoscale show` and `env show` then print, as before D.5.
+fn cluster_defaults(stack: Option<&Value>) -> ClusterDefaults {
+    stack
+        .map(|s| apprafter_core::platform::detail(s).defaults)
+        .unwrap_or_default()
+}
+
+/// Each entry on a line of its own, as the detail views have always printed them.
+fn print_lines(lines: Vec<String>) {
+    for line in lines {
+        println!("{line}");
+    }
 }
 
 /// Stamp the recheck-request annotation on the singleton
@@ -203,72 +208,6 @@ pub(crate) fn recheck_completed(
     }
 }
 
-/// What a condition's `status: "True"` MEANS. Read from the
-/// platform-stack controller, which is the only writer of these.
-///
-/// Polarity is not decoration. `apprafter status` shows the conditions
-/// worth a reader's attention, and the obvious filter — "anything not
-/// `True`" — is exactly backwards for half of this list: `YankedVersion`
-/// and `NodeDiskPressure` are bad news *because* they are `True`, so
-/// that filter hides the two conditions a reader most needs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ConditionPolarity {
-    /// `True` is healthy — surface when it is anything else.
-    Positive,
-    /// `True` is the problem — surface only when it is `True`.
-    Negative,
-    /// Real, but reported better somewhere else in the same output, so
-    /// surfacing it here would be a second vaguer copy of a fact the
-    /// reader already has a line above.
-    ReportedElsewhere,
-}
-
-/// Classify a condition type, or `None` if this build has never heard
-/// of it.
-///
-/// `None` is not "ignore": an unclassified condition is always
-/// surfaced (see [`unhealthy_condition_rows`]). The operator is a
-/// separate cargo workspace, so this list cannot be derived at compile
-/// time; a unit test asserts it covers every type the controller
-/// writes, so growing one there forces a decision here.
-pub(crate) fn condition_polarity(type_: &str) -> Option<ConditionPolarity> {
-    match type_ {
-        // `Ready` mirrors the parent platform Application's health, and
-        // `Synced` its agreement with the desired state: True is the
-        // good news on both.
-        "Ready" | "Synced" | "UpstreamReachable" => Some(ConditionPolarity::Positive),
-        // `UnauthorizedSourceModification=True` means a foreign writer
-        // WAS detected on `spec.source`. Reading it as positive is how
-        // the roll-up came to call a clean cluster unhealthy.
-        // `ReconcileStalled=True` (WI-400): the operator's last reconcile
-        // of the stack was abandoned at its deadline, so every other row is
-        // from the last one that finished. Absent on a healthy stack.
-        "YankedVersion"
-        | "NodeDiskPressure"
-        | "UnauthorizedSourceModification"
-        | "ReconcileStalled" => Some(ConditionPolarity::Negative),
-        // On the version line.
-        "UpgradeAvailable" => Some(ConditionPolarity::ReportedElsewhere),
-        // Gets its own section, which names the plans rather than just
-        // asserting that some exist.
-        "MigrationPending" => Some(ConditionPolarity::ReportedElsewhere),
-        // Positive (`True` is healthy), but `apprafter status` gives backups
-        // a line of its own ([`backup_summary_lines`]) that says it in plain
-        // words and points to `backup status`, so a table row would be a
-        // second copy of the same fact.
-        "BackupHealthy" => Some(ConditionPolarity::ReportedElsewhere),
-        // Retention, on a line of its own under Backups when it needs the
-        // reader, which knows when a `False` is a choice and when it is not.
-        "BackupRetention" => Some(ConditionPolarity::ReportedElsewhere),
-        _ => None,
-    }
-}
-
-/// The first platform release whose operator writes `BackupHealthy` and
-/// `BackupRetention` (operator v0.2.52; the compatibility record is checked
-/// by a test).
-pub(crate) const BACKUP_CONDITIONS_SINCE: &str = "0.2.80";
-
 /// The platform version the stack runs, when it is older than
 /// [`BACKUP_CONDITIONS_SINCE`]: its operator writes neither backup
 /// condition, so one on the stack was left there by a newer operator before
@@ -278,43 +217,10 @@ pub(crate) const BACKUP_CONDITIONS_SINCE: &str = "0.2.80";
 /// would say "healthy" over a runner that no longer runs.
 ///
 /// `None` when the version is newer, or does not parse (a branch, an unset
-/// field): that proves nothing, and the condition is read.
+/// field): that proves nothing, and the condition is read. The rule is the
+/// core's (`apprafter_core::platform::predates`), which marks the table's rows too.
 fn backup_conditions_predate(json: &Value) -> Option<&str> {
-    platform_predates(json, BACKUP_CONDITIONS_SINCE)
-}
-
-/// The platform version the stack runs, when it is older than `since`.
-/// `None` when it is not, or when either version does not parse: that
-/// proves nothing, and the condition is read.
-fn platform_predates<'a>(json: &'a Value, since: &str) -> Option<&'a str> {
-    let current = json
-        .pointer("/status/currentVersion")
-        .and_then(Value::as_str)?;
-    let version = semver::Version::parse(current.trim_start_matches('v')).ok()?;
-    let since = semver::Version::parse(since).ok()?;
-    (version < since).then_some(current)
-}
-
-/// The first platform release whose operator writes `ReconcileStalled`
-/// (WI-400; the compatibility record is checked by a test).
-pub(crate) const RECONCILE_STALLED_SINCE: &str = "0.2.81";
-
-/// The `ReconcileStalled` row, marked when it is not current. After a
-/// rollback below [`RECONCILE_STALLED_SINCE`] while the stack was stalled,
-/// the older operator neither sets nor removes the condition and carries the
-/// `True` it found forward in every status write, so the row would report a
-/// stall that nothing re-evaluates.
-fn mark_reconcile_stalled_row_not_current(rows: &mut [ConditionRow], json: &Value) {
-    let Some(version) = platform_predates(json, RECONCILE_STALLED_SINCE) else {
-        return;
-    };
-    for row in rows.iter_mut().filter(|r| r.type_ == "ReconcileStalled") {
-        row.message = format!(
-            "NOT CURRENT: left by a newer release; the operator of platform {version} does not \
-             report stalled reconciles. It last said: {}",
-            row.message
-        );
-    }
+    apprafter_core::platform::predates(json, BACKUP_CONDITIONS_SINCE)
 }
 
 /// Where a reader whose backup cannot run for lack of room is sent: the
@@ -619,27 +525,6 @@ pub(crate) fn operator_reports_retention(json: &Value) -> bool {
             .pointer("/status/conditions")
             .and_then(Value::as_array)
             .is_some_and(|cs| cs.iter().any(|c| c["type"] == "BackupRetention"))
-}
-
-/// The backup rows of the full conditions table `apprafter platform status`
-/// prints, marked when they are not current. After a rollback below
-/// [`BACKUP_CONDITIONS_SINCE`] the older operator carries both conditions
-/// forward untouched, so a row reading `True` would say "healthy" over a
-/// runner nothing re-evaluates.
-fn mark_backup_rows_not_current(rows: &mut [ConditionRow], json: &Value) {
-    let Some(version) = backup_conditions_predate(json) else {
-        return;
-    };
-    for row in rows
-        .iter_mut()
-        .filter(|r| matches!(r.type_.as_str(), "BackupHealthy" | "BackupRetention"))
-    {
-        row.message = format!(
-            "NOT CURRENT: left by a newer release; the operator of platform {version} does not \
-             report on backups. It last said: {}",
-            row.message
-        );
-    }
 }
 
 /// Where retention, and each reason it is not enforced, is explained.
@@ -947,45 +832,24 @@ fn backup_next_step(reason: &str, now: DateTime<Utc>) -> Option<NextStep> {
     Some((step.0.to_string(), step.1))
 }
 
-/// Every condition on the stack, as rows. Shared by the full table
-/// `platform status` prints and the filtered view `status` prints.
-fn condition_rows(status: &Value) -> Vec<ConditionRow> {
-    status
-        .pointer("/conditions")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .map(|c| {
-                    let field =
-                        |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-                    ConditionRow {
-                        type_: field("type"),
-                        status: field("status"),
-                        reason: field("reason"),
-                        message: field("message"),
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 /// The conditions a reader of `apprafter status` should see, by
 /// [`ConditionPolarity`]. An unclassified type is always kept: this
 /// surface exists to answer "is anything wrong", and a condition this
 /// build cannot interpret is the one case where guessing silently is
-/// the worst available answer.
+/// the worst available answer. Over the core's view (D.5 B12); `status`
+/// reads it from here until d5-d2b.
 pub(crate) fn unhealthy_condition_rows(json: &Value) -> Vec<ConditionRow> {
-    let status = json.get("status").cloned().unwrap_or(Value::Null);
-    let mut rows = condition_rows(&status);
-    mark_reconcile_stalled_row_not_current(&mut rows, json);
-    rows.into_iter()
-        .filter(|row| match condition_polarity(&row.type_) {
-            Some(ConditionPolarity::Positive) => row.status != "True",
-            Some(ConditionPolarity::Negative) => row.status == "True",
+    let view = apprafter_core::platform::view(json);
+    let running = view.versions.current.as_deref().unwrap_or_default();
+    view.conditions
+        .iter()
+        .filter(|c| match c.polarity {
+            Some(ConditionPolarity::Positive) => c.status != "True",
+            Some(ConditionPolarity::Negative) => c.status == "True",
             Some(ConditionPolarity::ReportedElsewhere) => false,
             None => true,
         })
+        .map(|c| crate::render::platform::condition_row(c, running))
         .collect()
 }
 
@@ -1016,9 +880,10 @@ pub(crate) fn version_summary_line(json: &Value) -> String {
         .pointer("/availableVersion")
         .and_then(Value::as_str)
         .filter(|a| *a != current && *a != "(unset)");
-    let yanked = condition_rows(&status)
+    let yanked = apprafter_core::platform::view(json)
+        .conditions
         .iter()
-        .any(|row| row.type_ == "YankedVersion" && row.status == "True");
+        .any(|c| c.type_ == "YankedVersion" && c.status == "True");
     let semver = |v: &str| semver::Version::parse(v.trim_start_matches('v')).ok();
 
     let Some(available) = available else {
@@ -1045,195 +910,6 @@ pub(crate) fn version_summary_line(json: &Value) -> String {
              older than this one"
         ),
     }
-}
-
-/// Pure formatter — pulled out so unit tests can drive with a
-/// fixture JSON without a cluster. `now` lets tests pin "now"
-/// for deterministic relative-date formatting; production
-/// callers use `Utc::now()`.
-fn print_status(json: &Value, now: DateTime<Utc>) {
-    let spec = json.get("spec").cloned().unwrap_or(Value::Null);
-    let status = json.get("status").cloned().unwrap_or(Value::Null);
-
-    let channel = spec
-        .pointer("/channel")
-        .and_then(Value::as_str)
-        .unwrap_or("stable");
-    let pin = spec
-        .pointer("/pin")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| "(unpinned)".to_string());
-    let auto_upgrade = spec
-        .pointer("/autoUpgrade")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let tier = spec
-        .pointer("/values/tier")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-
-    let current = status
-        .pointer("/currentVersion")
-        .and_then(Value::as_str)
-        .unwrap_or("(unset)");
-    let target = status
-        .pointer("/targetVersion")
-        .and_then(Value::as_str)
-        .unwrap_or("(unset)");
-    let available = status
-        .pointer("/availableVersion")
-        .and_then(Value::as_str)
-        .unwrap_or("(unset)");
-    let last_check_raw = status.pointer("/lastUpstreamCheck").and_then(Value::as_str);
-    let last_check = last_check_raw
-        .map(|s| format_timestamp_with_relative(s, now))
-        .unwrap_or_else(|| "(never)".to_string());
-
-    println!("PlatformStack {PLATFORMSTACK_NAMESPACE}/{PLATFORMSTACK_NAME} — tier {tier}");
-    println!("  channel:     {channel}");
-    println!("  pin:         {pin}");
-    println!("  autoUpgrade: {auto_upgrade}");
-    println!();
-    println!("Versions:");
-    println!("  current:   {current}");
-    println!("  target:    {target}");
-    println!("  available: {available}");
-    println!("  lastCheck: {last_check}");
-    println!();
-
-    // The full table, unfiltered: this command is the detail view, and
-    // an operator reading it wants to see a condition sitting at
-    // `True` as much as one that is not. `apprafter status` takes the
-    // filtered view (`unhealthy_condition_rows`) off the same rows.
-    // Backups are two of these rows and nothing more: the detail, and what
-    // to run next, is `apprafter backup status` (WI-394).
-    let mut conditions: Vec<ConditionRow> = condition_rows(&status);
-    mark_backup_rows_not_current(&mut conditions, json);
-    mark_reconcile_stalled_row_not_current(&mut conditions, json);
-
-    if conditions.is_empty() {
-        println!("Conditions: (none)");
-    } else {
-        println!("Conditions:");
-        println!("{}", render_conditions_table(&conditions));
-    }
-    println!();
-
-    let history: Vec<HistoryRow> = collect_history_rows(&status, now, 5);
-
-    if history.is_empty() {
-        println!("Recent history: (none)");
-    } else {
-        println!("Recent history (last {}):", history.len());
-        println!("{}", Table::new(&history));
-    }
-}
-
-/// Render the conditions table sized to the operator's
-/// terminal. Without sizing the `MESSAGE` column dominates
-/// (some operator-controller messages run hundreds of
-/// characters); previous heuristic of a flat 60-char wrap
-/// blew out narrow terminals (80 cols → table sprawled at
-/// 130-ish cols). Compute a budget that subtracts the other
-/// three columns' max widths plus separator overhead, then
-/// wrap MESSAGE to that budget. Falls back to a sane 60 when
-/// stdout isn't a TTY (CI, pipes — width unknown).
-pub(crate) fn render_conditions_table(conditions: &[ConditionRow]) -> String {
-    let terminal_width = terminal_width_or_default();
-    // Compute the visible width each non-message column will
-    // claim: max(header, cells). Plus 3 separators (` | `) of
-    // 3 chars each × column gaps.
-    let type_w = column_width(conditions, |r| &r.type_, "TYPE");
-    let status_w = column_width(conditions, |r| &r.status, "STATUS");
-    let reason_w = column_width(conditions, |r| &r.reason, "REASON");
-    // Tabled adds borders / paddings; budget 12 char overhead
-    // empirically (4 columns × 3-char gap + outer borders).
-    let overhead = 12usize;
-    let used = type_w + status_w + reason_w + overhead;
-    let message_budget = terminal_width.saturating_sub(used).max(20);
-    let mut t = Table::new(conditions);
-    t.with(Modify::new(Columns::one(3)).with(Width::wrap(message_budget)));
-    t.to_string()
-}
-
-fn column_width<F: Fn(&ConditionRow) -> &str>(
-    rows: &[ConditionRow],
-    field: F,
-    header: &str,
-) -> usize {
-    rows.iter()
-        .map(|r| field(r).len())
-        .max()
-        .unwrap_or(0)
-        .max(header.len())
-}
-
-/// Look up the operator's terminal width with sane fallbacks
-/// — `terminal_size` for TTYs, 100 when stdout is piped or
-/// the lookup fails. 100 keeps tables readable on common CI
-/// log capture without surprising sprawl.
-fn terminal_width_or_default() -> usize {
-    match terminal_size::terminal_size() {
-        Some((terminal_size::Width(w), _)) => w as usize,
-        None => 100,
-    }
-}
-
-/// Collect the most recent history entries, sorted by
-/// `appliedAt` desc. Falls back to declaration order when the
-/// timestamp is missing/unparseable (puts unparseable last so
-/// they don't dominate the visible head of the table).
-fn collect_history_rows(status: &Value, now: DateTime<Utc>, take: usize) -> Vec<HistoryRow> {
-    let mut entries: Vec<&Value> = status
-        .pointer("/versionHistory")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().collect())
-        .unwrap_or_default();
-    // Stable sort by parsed `appliedAt` desc; entries without
-    // a parseable timestamp sink to the bottom (they're either
-    // corrupt CRs or freshly-created records still missing the
-    // field).
-    entries.sort_by(|a, b| {
-        let ta = a
-            .get("appliedAt")
-            .and_then(Value::as_str)
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok());
-        let tb = b
-            .get("appliedAt")
-            .and_then(Value::as_str)
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok());
-        match (ta, tb) {
-            (Some(a), Some(b)) => b.cmp(&a),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => std::cmp::Ordering::Equal,
-        }
-    });
-    entries
-        .into_iter()
-        .take(take)
-        .map(|e| {
-            let raw_at = e.get("appliedAt").and_then(Value::as_str).unwrap_or("");
-            HistoryRow {
-                applied_at: if raw_at.is_empty() {
-                    String::new()
-                } else {
-                    format_timestamp_with_relative(raw_at, now)
-                },
-                version: e
-                    .get("version")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                outcome: e
-                    .get("outcome")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-            }
-        })
-        .collect()
 }
 
 // The absolute-plus-relative timestamp rendering used to live here, and
@@ -1593,12 +1269,6 @@ pub fn egress_set(profile: &str) -> Result<()> {
     Ok(())
 }
 
-/// Shown after every `platform env` output so operators aren't misled: the
-/// default env is a CLI convenience, not a rendering gate (ADR 0044).
-const SOFT_ENV_NOTE: &str =
-    "(soft default — preselects the `apprafter app add` env picker; it does NOT \
-     change rendering. An app added without `--env` is still base-only.)";
-
 /// Trim + reject empty/whitespace. Pure (unit-tested without a cluster).
 fn validate_env(env: &str) -> Result<&str> {
     let trimmed = env.trim();
@@ -1622,15 +1292,9 @@ pub fn env_show() -> Result<()> {
         Some(PLATFORMSTACK_NAMESPACE),
         kc.path(),
     )?;
-    let current = stack
-        .as_ref()
-        .and_then(|s| s.pointer("/spec/defaultEnvironment"))
-        .and_then(Value::as_str);
-    match current {
-        Some(env) => println!("Default environment: {env}"),
-        None => println!("Default environment: (unset)"),
-    }
-    println!("{SOFT_ENV_NOTE}");
+    print_lines(crate::render::platform::env_lines(&cluster_defaults(
+        stack.as_ref(),
+    )));
     Ok(())
 }
 
@@ -1678,20 +1342,9 @@ pub fn autoscale_show() -> Result<()> {
         Some(PLATFORMSTACK_NAMESPACE),
         kc.path(),
     )?;
-    let mode = stack
-        .as_ref()
-        .and_then(|s| s.pointer("/spec/resources/autoscale/mode"))
-        .and_then(Value::as_str)
-        .unwrap_or("full (default)");
-    println!("Autoscale mode: {mode}");
-    println!(
-        "\nModes:\n\
-         \u{2022} full      VPA applies both CPU and memory recommendations (up and down)\n\
-         \u{2022} up-only   VPA scales resources up but never below the platform seed\n\
-         \u{2022} off       VPA recommendations recorded but NOT applied to pods\n\
-         \n\
-         Set with: apprafter platform autoscale set <full|up-only|off>"
-    );
+    print_lines(crate::render::platform::autoscale_lines(&cluster_defaults(
+        stack.as_ref(),
+    )));
     Ok(())
 }
 
@@ -1762,6 +1415,7 @@ mod tests {
     use cli_providers::k8s::kubectl::APPRAFTER_CLI_FIELD_MANAGER;
     use serde_json::json;
 
+    use apprafter_core::platform::condition_polarity;
     use chrono::TimeZone;
 
     // ---- WI-386 / WI-394: backups in `status` (short) and `backup status` (detail) ----
@@ -2758,8 +2412,7 @@ mod tests {
         assert!(!operator_reports_retention(&stack));
         // `platform status` keeps the two table rows, and says they are not
         // current rather than letting a `True` read as healthy.
-        let mut rows = condition_rows(&stack["status"]);
-        mark_backup_rows_not_current(&mut rows, &stack);
+        let rows = crate::render::platform::condition_rows(&apprafter_core::platform::view(&stack));
         for row in rows.iter().filter(|r| r.type_.starts_with("Backup")) {
             assert!(row.message.starts_with("NOT CURRENT"), "{row:?}");
             assert!(row.message.contains("platform 0.2.79"), "{row:?}");
@@ -2779,8 +2432,8 @@ mod tests {
                 vec!["Backups: working.".to_string()],
                 "{version}"
             );
-            let mut rows = condition_rows(&stack["status"]);
-            mark_backup_rows_not_current(&mut rows, &stack);
+            let rows =
+                crate::render::platform::condition_rows(&apprafter_core::platform::view(&stack));
             assert!(
                 rows.iter().all(|r| !r.message.starts_with("NOT CURRENT")),
                 "{version}: {rows:?}"
@@ -2811,84 +2464,6 @@ mod tests {
         let text = backup_summary_lines(&on, || None, frozen_now()).join("\n");
         assert!(text.contains("does not report"), "{text}");
         assert!(!text.contains("not current"), "nothing was left: {text}");
-    }
-
-    /// `(platform version, operator version)` for every record in the
-    /// chart's `compatibility.cue`.
-    fn compatibility_records() -> Vec<(semver::Version, semver::Version)> {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../platform-stack/cue/compatibility.cue");
-        let src =
-            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let mut records: Vec<(semver::Version, semver::Version)> = Vec::new();
-        let mut open: Option<semver::Version> = None;
-        for line in src.lines() {
-            if let Some(v) = line
-                .strip_prefix("compatibility: \"")
-                .and_then(|r| r.split_once("\": {"))
-                .and_then(|(v, _)| semver::Version::parse(v).ok())
-            {
-                open = Some(v);
-            } else if let Some(op) = line
-                .strip_prefix("\toperatorVersion: \"")
-                .and_then(|r| r.split_once('"'))
-                .and_then(|(v, _)| semver::Version::parse(v.trim_start_matches('v')).ok())
-            {
-                if let Some(v) = open.take() {
-                    records.push((v, op));
-                }
-            }
-        }
-        assert!(
-            records.len() > 100,
-            "only {} records parsed out of {} — the record shape changed, and an empty list \
-             would have passed",
-            records.len(),
-            path.display()
-        );
-        records
-    }
-
-    /// `since` names a release the chart's history records, and every
-    /// release before it runs an older operator — which is what makes "older
-    /// than this" mean "cannot have written it".
-    fn assert_every_older_release_runs_an_older_operator(since: &str, what: &str) {
-        let records = compatibility_records();
-        let since = semver::Version::parse(since).unwrap();
-        let (_, first_op) = records
-            .iter()
-            .find(|(v, _)| *v == since)
-            .unwrap_or_else(|| panic!("no compatibility record for {since}"));
-        for (v, op) in records.iter().filter(|(v, _)| *v < since) {
-            assert!(
-                op < first_op,
-                "platform {v} runs operator {op}, not older than the {first_op} that {since} \
-                 introduced {what} with"
-            );
-        }
-    }
-
-    /// [`BACKUP_CONDITIONS_SINCE`] names a release the chart's history
-    /// records, and every release before it runs an older operator — which
-    /// is what makes "older than this" mean "cannot have written them".
-    #[test]
-    fn the_first_release_that_reports_backups_is_recorded_and_every_older_one_runs_an_older_operator(
-    ) {
-        assert_every_older_release_runs_an_older_operator(
-            BACKUP_CONDITIONS_SINCE,
-            "the backup conditions",
-        );
-    }
-
-    /// [`RECONCILE_STALLED_SINCE`], the same way: a release older than it
-    /// runs an operator that cannot have written `ReconcileStalled`.
-    #[test]
-    fn the_first_release_that_reports_stalls_is_recorded_and_every_older_one_runs_an_older_operator(
-    ) {
-        assert_every_older_release_runs_an_older_operator(
-            RECONCILE_STALLED_SINCE,
-            "ReconcileStalled",
-        );
     }
 
     fn stalled_stack(current: &str) -> Value {
@@ -2947,8 +2522,9 @@ mod tests {
             ),
             "{message}"
         );
-        let mut table = condition_rows(&stalled_stack("0.2.80")["status"]);
-        mark_reconcile_stalled_row_not_current(&mut table, &stalled_stack("0.2.80"));
+        let table = crate::render::platform::condition_rows(&apprafter_core::platform::view(
+            &stalled_stack("0.2.80"),
+        ));
         assert!(table[1].message.starts_with("NOT CURRENT"), "{table:?}");
         assert!(!table[0].message.starts_with("NOT CURRENT"), "{table:?}");
 
@@ -3234,58 +2810,6 @@ mod tests {
     }
 
     #[test]
-    fn every_condition_type_the_operator_writes_is_classified() {
-        // Completeness, DERIVED. The first version of this test carried a
-        // hand-written list of six types taken from a grep, and asserted
-        // that this build classified all six — which it did, because the
-        // grep and the list were the same act. It could not see the two
-        // types the grep had missed (`Ready`,
-        // `UnauthorizedSourceModification`), so the roll-up shipped
-        // reporting both of them as unhealthy on a healthy cluster and
-        // this test stayed green through it.
-        //
-        // It now reads the operator's own declarations. The operator is a
-        // separate cargo workspace, so this cannot be a compile-time
-        // dependency — but it is the same repository, and the file below
-        // is where every PlatformStack condition type is declared. Adding
-        // a ninth there fails this test until somebody decides its
-        // polarity here.
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../operator/operator-controllers/platform-stack/src/status.rs");
-        let src = std::fs::read_to_string(&path).unwrap_or_else(|e| {
-            panic!(
-                "{}: the operator's condition declarations could not be read, so this \
-                 test would have judged nothing: {e}",
-                path.display()
-            )
-        });
-        let declared: Vec<String> = src
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix("pub const COND_"))
-            .filter_map(|l| l.split_once("= \""))
-            .filter_map(|(_, rest)| rest.split_once('"'))
-            .map(|(name, _)| name.to_string())
-            .collect();
-        // Non-vacuity: a rename of the `COND_` prefix, or a move of the
-        // file, would otherwise leave this test asserting over an empty
-        // list and reporting success.
-        assert!(
-            declared.len() >= 8,
-            "only {declared:?} parsed out of {} — the declaration shape changed, and an \
-             empty list would have passed",
-            path.display()
-        );
-        for name in &declared {
-            assert!(
-                condition_polarity(name).is_some(),
-                "`{name}` is declared by the platform-stack controller and this build \
-                 does not classify it, so `apprafter status` would report it as a problem \
-                 whatever its value"
-            );
-        }
-    }
-
-    #[test]
     fn the_two_conditions_a_healthy_cluster_carries_are_not_problems() {
         // The live regression, as observed: a healthy cluster reported
         // "2 condition(s) not healthy" naming `Ready=True` (the parent
@@ -3319,43 +2843,6 @@ mod tests {
         // don't drift with wall-clock — picks a known
         // RFC3339 timestamp the helpers can subtract from.
         Utc.with_ymd_and_hms(2026, 5, 24, 14, 30, 0).unwrap()
-    }
-
-    #[test]
-    fn print_status_handles_minimal_object() {
-        // PlatformStack with only spec, no status (fresh CR).
-        // Must not panic; should gracefully print "(unset)" /
-        // "(none)" placeholders.
-        let obj = json!({
-            "spec": { "channel": "stable", "values": { "tier": 1 } }
-        });
-        print_status(&obj, frozen_now());
-    }
-
-    #[test]
-    fn print_status_renders_full_object() {
-        // Smoke test for the happy path — all sections populated.
-        let obj = json!({
-            "spec": {
-                "channel": "stable",
-                "autoUpgrade": true,
-                "pin": "0.1.35",
-                "values": { "tier": 1 }
-            },
-            "status": {
-                "currentVersion": "0.1.35",
-                "targetVersion": "0.1.35",
-                "availableVersion": "0.1.38",
-                "lastUpstreamCheck": "2026-05-23T22:30:00Z",
-                "conditions": [
-                    { "type": "Ready", "status": "True", "reason": "Healthy", "message": "ok" }
-                ],
-                "versionHistory": [
-                    { "appliedAt": "2026-05-23T21:00:00Z", "version": "0.1.34", "outcome": "succeeded" }
-                ]
-            }
-        });
-        print_status(&obj, frozen_now());
     }
 
     #[test]
@@ -3412,40 +2899,6 @@ mod tests {
                 "for delta {delta:?}, expected '{expected_suffix}' in '{s}'"
             );
         }
-    }
-
-    #[test]
-    fn collect_history_rows_sorts_by_applied_at_desc() {
-        // Source data deliberately out-of-order to assert the
-        // sort actually fires (instead of merely preserving
-        // declaration order which happens to be sorted).
-        let status = json!({
-            "versionHistory": [
-                { "appliedAt": "2026-05-20T10:00:00Z", "version": "0.1.30", "outcome": "succeeded" },
-                { "appliedAt": "2026-05-24T10:00:00Z", "version": "0.1.40", "outcome": "succeeded" },
-                { "appliedAt": "2026-05-22T10:00:00Z", "version": "0.1.35", "outcome": "succeeded" }
-            ]
-        });
-        let rows = collect_history_rows(&status, frozen_now(), 10);
-        let versions: Vec<&str> = rows.iter().map(|r| r.version.as_str()).collect();
-        assert_eq!(versions, vec!["0.1.40", "0.1.35", "0.1.30"]);
-    }
-
-    #[test]
-    fn collect_history_rows_puts_unparseable_timestamps_last() {
-        // Corrupt / mid-write CRs (timestamp not yet stamped)
-        // shouldn't dominate the visible head of the table.
-        let status = json!({
-            "versionHistory": [
-                { "appliedAt": "garbage", "version": "0.0.0", "outcome": "succeeded" },
-                { "appliedAt": "2026-05-24T10:00:00Z", "version": "0.1.40", "outcome": "succeeded" }
-            ]
-        });
-        let rows = collect_history_rows(&status, frozen_now(), 10);
-        // First row must be the parseable one; the unparseable
-        // entry sinks to the bottom.
-        assert_eq!(rows.first().map(|r| r.version.as_str()), Some("0.1.40"));
-        assert_eq!(rows.get(1).map(|r| r.version.as_str()), Some("0.0.0"));
     }
 
     #[test]
@@ -3514,22 +2967,6 @@ mod tests {
         let stack = json!({ "status": {} });
         let app = json!({ "spec": { "source": {} } });
         assert!(resolve_effective_pin(&stack, Some(&app), "x").is_err());
-    }
-
-    #[test]
-    fn collect_history_rows_caps_at_take() {
-        let entries: Vec<_> = (0..10)
-            .map(|i| {
-                json!({
-                    "appliedAt": format!("2026-05-{:02}T10:00:00Z", 10 + i),
-                    "version": format!("0.1.{i}"),
-                    "outcome": "succeeded"
-                })
-            })
-            .collect();
-        let status = json!({ "versionHistory": entries });
-        let rows = collect_history_rows(&status, frozen_now(), 3);
-        assert_eq!(rows.len(), 3);
     }
 
     #[test]
