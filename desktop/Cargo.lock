@@ -193,6 +193,7 @@ dependencies = [
  "hkdf",
  "libc",
  "miette",
+ "semver",
  "serde",
  "serde_json",
  "serde_yaml",

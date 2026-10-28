@@ -314,6 +314,7 @@ dependencies = [
  "miette",
  "mockito",
  "proc-macro2",
+ "semver",
  "serde",
  "serde_json",
  "serde_yaml",
