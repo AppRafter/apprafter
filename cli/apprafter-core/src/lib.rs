@@ -51,6 +51,7 @@ pub mod fixtures;
 pub mod kube;
 pub mod lock;
 pub mod machine;
+pub mod migration;
 pub mod net;
 pub mod op;
 pub mod platform;
