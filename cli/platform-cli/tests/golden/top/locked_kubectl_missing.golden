@@ -1,0 +1,13 @@
+$ apprafter top
+[exit 1]
+[stdout]
+[stderr]
+Error: apprafter::secrets::store_locked
+
+  × the target store at <SANDBOX>/apprafter-config is locked, and there
+  │ is no unlock window here
+  help: A person must unlock it in their own terminal: run `apprafter unlock`
+        there, then run this command from that terminal while the window is
+        open. A command started without a terminal — a script, an AI agent's
+        tool — cannot ask for the lock password.
+

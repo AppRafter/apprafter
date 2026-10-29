@@ -1272,6 +1272,91 @@ mod top {
         run_top(&sb, FakeKubectl::new(), "top/dangling");
         assert!(fake_kube::calls(&sb).is_empty());
     }
+
+    // ---- d5-e's baselines: the paths `ClusterAccess::open` takes over, recorded on the code
+    // before d5-e changed it; each reads the same after the rewire, but for B8 (3).
+
+    /// A target never provisioned: no `hetzner_cloud` in its state. Nothing reads the cluster.
+    #[test]
+    fn no_server() {
+        let sb = Sandbox::new();
+        sb.add_target("prod");
+        run_top(&sb, FakeKubectl::new(), "top/no_server");
+        assert!(fake_kube::calls(&sb).is_empty());
+    }
+
+    /// Provisioned, no kubeconfig cached.
+    #[test]
+    fn not_cached() {
+        let sb = Sandbox::new();
+        fake_kube::provisioned_target(&sb, "prod");
+        run_top(&sb, FakeKubectl::new(), "top/not_cached");
+        assert!(fake_kube::calls(&sb).is_empty());
+    }
+
+    /// The kubeconfig cached under a key that is on no disk: the store's own refusal.
+    #[test]
+    fn key_lost() {
+        let sb = Sandbox::new();
+        fake_kube::cluster_target_key_lost(&sb, "prod");
+        run_top(&sb, FakeKubectl::new(), "top/key_lost");
+        assert!(fake_kube::calls(&sb).is_empty());
+    }
+
+    /// The cache sealed to the key of a target store vault that is gone, on a store in files:
+    /// the lost key's help names that vault, never the key file (d4a-h F13). Critic round,
+    /// F16: the core's `AgeKeyMissing` carries neither the target nor the vault.
+    #[test]
+    fn vault_gone() {
+        let sb = Sandbox::new();
+        sb.add_target("prod");
+        let gone = age::x25519::Identity::generate();
+        let armored =
+            cli_core::secrets::encrypt_for_recipient(fake_kube::KUBECONFIG_YAML, &gone.to_public())
+                .expect("the kubeconfig, sealed");
+        let state = serde_json::json!({
+            "cluster_name": "apprafter-prod",
+            "provider": "hetzner-cloud",
+            "hetzner_cloud": {
+                "server_id": 42,
+                "server_name": "prod-node",
+                "server_type": "cx22",
+                "kubeconfig_age": armored,
+                "kubeconfig_sealed_to": { "kind": "store_vault", "store_id": "st-gone" }
+            }
+        });
+        sb.seed_state("prod", &state.to_string());
+        run_top(&sb, FakeKubectl::new(), "top/vault_gone");
+        assert!(fake_kube::calls(&sb).is_empty());
+    }
+
+    /// A locked store and no terminal to ask at: refused before any read.
+    #[test]
+    fn locked_no_terminal() {
+        let sb = Sandbox::new();
+        fake_kube::locked_cluster_target(&sb, "prod");
+        run_top(&sb, FakeKubectl::new(), "top/locked_no_terminal");
+        assert!(fake_kube::calls(&sb).is_empty());
+    }
+
+    /// A locked store and no `kubectl`: today the store refuses first; B63 says
+    /// `tool_not_found` before `store_locked` (B8 (3), d5-e's rewire).
+    #[test]
+    fn locked_kubectl_missing() {
+        let sb = Sandbox::new();
+        fake_kube::locked_cluster_target(&sb, "prod");
+        sb.golden("top/locked_kubectl_missing", &["top"]);
+    }
+
+    /// A dangling pointer in a store other accounts can change: the store is refused first,
+    /// before anything of it is read, the pointer's target included (WI-481; B65's order).
+    #[test]
+    fn dangling_not_private() {
+        let sb = dangling_sandbox();
+        open_the_targets_folder(&sb);
+        run_top(&sb, FakeKubectl::new(), "top/dangling_not_private");
+        assert!(fake_kube::calls(&sb).is_empty());
+    }
 }
 
 // ---------------------------------------------------------------------
