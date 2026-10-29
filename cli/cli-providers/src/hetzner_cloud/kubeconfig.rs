@@ -12,6 +12,7 @@
 //!    deliberately tiny (~one Command builder) so it doesn't need
 //!    its own coverage.
 
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -87,10 +88,7 @@ impl SshKubeconfigFetcher {
         cmd.arg("-o")
             .arg("StrictHostKeyChecking=accept-new")
             .arg("-o")
-            .arg(format!(
-                "UserKnownHostsFile={}",
-                self.known_hosts_path.display()
-            ))
+            .arg(known_hosts_option(&self.known_hosts_path))
             .arg("-o")
             .arg("BatchMode=yes")
             .arg("-o")
@@ -169,10 +167,7 @@ impl SshCommandRunner {
         cmd.arg("-o")
             .arg("StrictHostKeyChecking=accept-new")
             .arg("-o")
-            .arg(format!(
-                "UserKnownHostsFile={}",
-                self.known_hosts_path.display()
-            ))
+            .arg(known_hosts_option(&self.known_hosts_path))
             .arg("-o")
             .arg("BatchMode=yes")
             .arg("-o")
@@ -203,6 +198,23 @@ impl SshCommandRunner {
             )));
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+}
+
+/// `UserKnownHostsFile=<path>` as one `-o` argument. ssh reads an `-o` value as a line of its
+/// configuration, which splits on whitespace (`/Users/me/Library/Application Support/…` would
+/// be two files, the first `~/Library/Application`) and reads `"` and `'` as quotes: such a
+/// path is double-quoted, its `\` and `"` escaped. Any other path is passed as it is — every
+/// store path without a space, so every argv that has none is unchanged.
+pub fn known_hosts_option(path: &Path) -> String {
+    let p = path.display().to_string();
+    if p.chars()
+        .any(|c| c.is_whitespace() || c == '"' || c == '\'')
+    {
+        let escaped = p.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("UserKnownHostsFile=\"{escaped}\"")
+    } else {
+        format!("UserKnownHostsFile={p}")
     }
 }
 
@@ -322,6 +334,93 @@ clusters:\n\
             argv.iter().any(|a| a == "StrictHostKeyChecking=accept-new"),
             "accept-new + per-cluster file: silent on first contact, blocks on key change → still defends against unexpected key swap mid-cluster.\n{argv:?}"
         );
+    }
+
+    #[test]
+    fn a_known_hosts_path_without_a_space_or_quote_is_passed_as_it_is() {
+        for path in [
+            "/tmp/.apprafter/known_hosts",
+            r"C:\Users\me\AppData\Roaming\apprafter\state\prod\.apprafter\known_hosts",
+        ] {
+            assert_eq!(
+                known_hosts_option(Path::new(path)),
+                format!("UserKnownHostsFile={path}")
+            );
+        }
+    }
+
+    /// ssh reads an `-o` value as a configuration line: unquoted, a path with a space is two
+    /// files (macOS's store sits under `~/Library/Application Support`). Quoted, its `\` and `"`
+    /// are escaped, as ssh's own parser reads them back.
+    #[test]
+    fn a_known_hosts_path_with_a_space_or_quote_is_one_quoted_value() {
+        assert_eq!(
+            known_hosts_option(Path::new(
+                "/Users/me/Library/Application Support/apprafter/state/prod/.apprafter/known_hosts"
+            )),
+            "UserKnownHostsFile=\"/Users/me/Library/Application Support/apprafter/state/prod/.apprafter/known_hosts\""
+        );
+        assert_eq!(
+            known_hosts_option(Path::new(
+                r"C:\Users\John Smith\AppData\Roaming\apprafter\known_hosts"
+            )),
+            r#"UserKnownHostsFile="C:\\Users\\John Smith\\AppData\\Roaming\\apprafter\\known_hosts""#
+        );
+        assert_eq!(
+            known_hosts_option(Path::new("/srv/o'brien \"x\"/known_hosts")),
+            r#"UserKnownHostsFile="/srv/o'brien \"x\"/known_hosts""#
+        );
+    }
+
+    #[test]
+    fn both_ssh_builders_pass_a_spaced_known_hosts_path_as_one_value() {
+        let spaced =
+            "/Users/me/Library/Application Support/apprafter/state/prod/.apprafter/known_hosts";
+        let want = format!("UserKnownHostsFile=\"{spaced}\"");
+        let runner =
+            SshCommandRunner::new("/tmp/key", spaced).build_command("198.51.100.5", "hostname");
+        let fetcher = SshKubeconfigFetcher::new("/tmp/key", spaced).build_command("198.51.100.5");
+        for cmd in [runner, fetcher] {
+            let argv: Vec<String> = cmd
+                .get_args()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+            assert!(argv.contains(&want), "{argv:?}");
+        }
+    }
+
+    /// The class this fixes, on the installed OpenSSH client: `ssh -G` prints the options ssh
+    /// would use and connects to nothing; `-F none` reads no configuration file (ssh finds the
+    /// person's through the password database, whatever `HOME` says). The runner's argv with a
+    /// known_hosts path holding two spaces in a row resolves to that one file — split, ssh
+    /// would print it with one space. The path is never opened. Needs an OpenSSH client on
+    /// PATH: a missing one fails here (every CI leg has one).
+    #[test]
+    fn ssh_reads_a_spaced_known_hosts_path_as_one_file() {
+        let known = if cfg!(windows) {
+            r"C:\apprafter d5f\known  hosts\known_hosts"
+        } else {
+            "/apprafter d5f/known  hosts/known_hosts"
+        };
+        let built = SshCommandRunner::new("/apprafter d5f/id_ed25519", known)
+            .build_command("203.0.113.10", "hostname");
+        let out = Command::new("ssh")
+            .args(["-G", "-F", "none"])
+            .args(built.get_args())
+            .output()
+            .expect("this test needs an OpenSSH client on PATH");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let file = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("userknownhostsfile "))
+            // A newer ssh may print a value with a space quoted, its `\` escaped: read it back.
+            .map(|v| v.trim_matches('"').replace("\\\\", "\\").replace('\\', "/"));
+        assert_eq!(file, Some(known.replace('\\', "/")), "{stdout}");
     }
 
     #[test]
