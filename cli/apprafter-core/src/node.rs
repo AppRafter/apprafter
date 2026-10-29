@@ -388,6 +388,18 @@ struct ProbedFacts {
     env_skipped: bool,
 }
 
+/// `true` when the kube-API's swap capacity is a positive byte count: the known
+/// string, trimmed, parses fully as a `u64` > 0. Unknown, zero, negative,
+/// malformed (`4GiB`) and overflowing values do not qualify — the fallback must
+/// never fabricate an Active verdict from an unreadable capacity. Pure: no IO,
+/// env or clock (WI-528 acceptance 5).
+fn api_swap_capacity_positive(field: &Field) -> bool {
+    match field {
+        Field::Known(v) => v.trim().parse::<u64>().is_ok_and(|n| n > 0),
+        Field::Unknown => false,
+    }
+}
+
 /// Assemble the report value from the probed facts — the pure half of
 /// [`read_with`] (design decision 6 / Q10). Extracted so the
 /// graceful-degradation rules are testable with no node and no cluster:
@@ -408,11 +420,21 @@ fn assemble_node_swap_state(f: ProbedFacts) -> NodeSwapState {
     let swappiness = field_or_unknown(f.swappiness_raw);
     let provision_breadcrumb = field_or_unknown(f.breadcrumb_raw);
 
+    // WI-528 acceptance 5: when the SSH read gave NO `swapon` measurement at all
+    // (`swapon_raw` is `None` — SSH down, or the probe lost its session; NOT a known
+    // output that merely lists no `/swapfile` row, whose `Field::Unknown` display must
+    // not gate this), a positive kube-API swap capacity is active-swap evidence: the
+    // node has a cushion, so "run node prep" would be wrong advice. A known SSH
+    // measurement — active or not — always wins over the possibly stale API capacity.
+    // Computed before the env-skip so Active outranks the env hook, a stale breadcrumb
+    // and orphan hints exactly as an SSH-Active fact does.
+    let api_swap_active = f.swapon_raw.is_none() && api_swap_capacity_positive(&f.swap_capacity);
     let swap_active = f
         .swapon_raw
         .as_deref()
         .map(swap_already_active)
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || api_swap_active;
     let swap_size = f.swapon_raw.as_deref().and_then(swapfile_size_column);
     let orphan = orphan_swapfile(
         f.swapfile_exists,
@@ -1962,6 +1984,220 @@ mod tests {
         assert_eq!(skipped.swap.state, SwapProvisionState::SkippedByEnv);
         let plain = read_with(Err(no_cluster()), &bare(), false, &cancel).unwrap();
         assert_eq!(plain.swap.state, SwapProvisionState::EligibleNotApplied);
+    }
+
+    // ---- WI-528 acceptance 5: the API swap fallback when SSH gave no measurement ----
+
+    /// Facts for the API-fallback cases: the SSH probes gave nothing (`swapon_raw` is
+    /// `None` — the ABSENT measurement the fallback gates on, not a known output whose
+    /// `/swapfile` row is merely missing), no orphan hints, while the kube API answered
+    /// with 4 GiB of swap on an eligible kubelet.
+    fn api_swap_facts() -> ProbedFacts {
+        ProbedFacts {
+            ssh_node_name: None,
+            swapon_raw: None,
+            fstab_raw: String::new(),
+            swapfile_exists: false,
+            swappiness_raw: None,
+            gomemlimit: Field::Unknown,
+            breadcrumb_raw: None,
+            ..healthy_facts()
+        }
+    }
+
+    /// SSH is down and the `swapon` measurement is absent, but the kube API reports a
+    /// positive swap capacity: the node has a cushion, so the verdict is Active — never
+    /// the old "run node prep" advice — with no fabricated SSH size, a truthful
+    /// `ssh_available: false`, `swapon: unknown`, and the raw API capacity kept.
+    #[test]
+    fn api_swap_when_ssh_is_unavailable_is_active() {
+        let s = assemble_node_swap_state(api_swap_facts());
+        assert_eq!(s.state, SwapProvisionState::Active { size: None });
+        assert!(!s.ssh_available);
+        assert_eq!(s.swapon, Field::Unknown);
+        assert_eq!(
+            s.swap_capacity,
+            Field::Known("4294967296".into()),
+            "the raw API capacity must survive"
+        );
+    }
+
+    /// The hostname answered but the `swapon` probe still gave nothing: the measurement
+    /// is absent (`swapon_raw` is `None`), so the API evidence makes the node Active
+    /// while SSH itself reports available and its `swapon` field stays unknown.
+    #[test]
+    fn api_swap_when_swapon_is_unavailable_after_hostname_is_active() {
+        let facts = ProbedFacts {
+            ssh_node_name: Some("ssh-node".into()),
+            ..api_swap_facts()
+        };
+        let s = assemble_node_swap_state(facts);
+        assert_eq!(s.state, SwapProvisionState::Active { size: None });
+        assert!(s.ssh_available);
+        assert_eq!(s.swapon, Field::Unknown);
+    }
+
+    /// A KNOWN SSH measurement of no active swap — a header only, empty output, or
+    /// another device's row, each displayed `unknown` because none of them is OUR
+    /// `/swapfile` row — is not an absent one: it keeps its EligibleNotApplied verdict
+    /// and is never overridden by the possibly stale API capacity, for a reachable node
+    /// and a dead one alike. One table, six rows, no orphan hints.
+    #[test]
+    fn api_swap_known_inactive_ssh_wins_over_api_capacity() {
+        let tables = [
+            "NAME TYPE SIZE USED PRIO\n",
+            "",
+            "NAME TYPE SIZE USED PRIO\n/dev/sda2 partition 2G 0B -2\n",
+        ];
+        for hostname in [None, Some("ssh-node")] {
+            for table in tables {
+                let facts = ProbedFacts {
+                    ssh_node_name: hostname.map(Into::into),
+                    swapon_raw: Some(table.into()),
+                    ..api_swap_facts()
+                };
+                let s = assemble_node_swap_state(facts);
+                assert_eq!(
+                    s.state,
+                    SwapProvisionState::EligibleNotApplied,
+                    "table {table:?}, hostname {hostname:?}"
+                );
+                assert_eq!(s.swapon, Field::Unknown, "table {table:?}");
+            }
+        }
+    }
+
+    /// A KNOWN active SSH fact keeps its precedence AND its reported size: the SSH row's
+    /// `2G` wins over the API's 4 GiB — the size stays SSH-only, the API bytes stay in
+    /// the capacity field, and nothing is fabricated.
+    #[test]
+    fn api_swap_known_active_ssh_keeps_its_reported_size() {
+        let ssh_two_g = "NAME      TYPE SIZE USED PRIO\n/swapfile file 2G   0B   -2\n";
+        let facts = ProbedFacts {
+            swapon_raw: Some(ssh_two_g.into()),
+            ..healthy_facts()
+        };
+        let s = assemble_node_swap_state(facts);
+        assert_eq!(
+            s.state,
+            SwapProvisionState::Active {
+                size: Some("2G".into())
+            }
+        );
+        assert_eq!(s.swapon, Field::Known("/swapfile file 2G 0B -2".into()));
+        assert_eq!(s.swap_capacity, Field::Known("4294967296".into()));
+    }
+
+    /// An absent, unknown, zero, negative, non-numeric or overflowing API capacity must
+    /// never fabricate an Active verdict: with the SSH measurement absent the verdict
+    /// stays the old actionable one, and the capacity field keeps its original value.
+    #[test]
+    fn api_swap_invalid_or_absent_capacity_does_not_activate() {
+        let capacities = [
+            Field::Unknown,
+            Field::Known("0".into()),
+            Field::Known("-1".into()),
+            Field::Known("4GiB".into()),
+            Field::Known("18446744073709551616".into()),
+            Field::Known("".into()),
+            Field::Known("not a number".into()),
+        ];
+        for capacity in capacities {
+            let facts = ProbedFacts {
+                swap_capacity: capacity.clone(),
+                ..api_swap_facts()
+            };
+            let s = assemble_node_swap_state(facts);
+            assert_eq!(
+                s.state,
+                SwapProvisionState::EligibleNotApplied,
+                "capacity {capacity:?}"
+            );
+            assert_eq!(&s.swap_capacity, &capacity, "capacity must stay as read");
+        }
+    }
+
+    /// INVARIANT: the operator's `APPRAFTER_SKIP_NODE_SWAP` hook says nothing about the
+    /// node when SSH gave no measurement — API-evidenced active swap beats the env skip,
+    /// with the SSH side still truthful (unknown, down). The skip applies only when no
+    /// swap is live.
+    #[test]
+    fn api_swap_active_evidence_beats_env_skip() {
+        let facts = ProbedFacts {
+            env_skipped: true,
+            ..api_swap_facts()
+        };
+        let s = assemble_node_swap_state(facts);
+        assert_eq!(s.state, SwapProvisionState::Active { size: None });
+        assert!(!s.ssh_available);
+        assert_eq!(s.swapon, Field::Unknown);
+    }
+
+    /// API-evidenced active swap enters the same active precedence as a known SSH-active
+    /// fact: it beats a skipped or failed breadcrumb and a partial orphan hint (the file
+    /// exists, fstab has no entry), even when the kubelet version is unknown. Outside the
+    /// fallback these hints keep their old precedence.
+    #[test]
+    fn api_swap_active_evidence_beats_breadcrumbs_and_orphan_hints() {
+        let skipped = ProbedFacts {
+            breadcrumb_raw: Some(format!("skipped: {SKIP_NODE_SWAP_ENV} set")),
+            ..api_swap_facts()
+        };
+        assert_eq!(
+            assemble_node_swap_state(skipped).state,
+            SwapProvisionState::Active { size: None }
+        );
+
+        let failed = ProbedFacts {
+            breadcrumb_raw: Some("failed: swap step errored at provision".into()),
+            ..api_swap_facts()
+        };
+        assert_eq!(
+            assemble_node_swap_state(failed).state,
+            SwapProvisionState::Active { size: None }
+        );
+
+        let orphan = ProbedFacts {
+            swapfile_exists: true,
+            ..api_swap_facts()
+        };
+        assert_eq!(
+            assemble_node_swap_state(orphan).state,
+            SwapProvisionState::Active { size: None }
+        );
+
+        let unknown_kubelet_orphan = ProbedFacts {
+            kubelet_version: Field::Unknown,
+            swapfile_exists: true,
+            ..api_swap_facts()
+        };
+        assert_eq!(
+            assemble_node_swap_state(unknown_kubelet_orphan).state,
+            SwapProvisionState::Active { size: None }
+        );
+    }
+
+    /// The read end-to-end: a cluster that answers (the API capacity row stands) and a
+    /// node whose every probe opens no session. The verdict is Active on the API
+    /// evidence, the SSH group keeps its truthful unknown `swapon`, availability and the
+    /// first probe's reason; all seven scripted probes were asked of the fake shell.
+    #[test]
+    fn api_swap_read_keeps_ssh_unknown_and_its_reason() {
+        let kube = cluster();
+        let why = SshUnread::Unreachable {
+            line: "ssh: connect to host 203.0.113.10 port 22: Connection refused".into(),
+        };
+        let shell = Failing::new(RemoteFailure::NoSession(why.clone()));
+        let r = read_with(over(&kube), &shell, false, &CancellationToken::new()).unwrap();
+        assert_eq!(r.swap.state, SwapProvisionState::Active { size: None });
+        assert_eq!(r.swap.swap_capacity, Field::Known("4294967296".into()));
+        assert_eq!(r.swap.swapon, Field::Unknown);
+        assert!(!r.swap.ssh_available);
+        assert_eq!(r.ssh_unread, Some(why));
+        assert_eq!(r.api_unread, None);
+        assert_eq!(r.config_unread, None);
+        assert_eq!(shell.asked.borrow().len(), 7);
+        kube.assert_all_answered();
     }
 
     /// The report as the desktop reads it (d5-g exports the types): camelCase fields, tagged
