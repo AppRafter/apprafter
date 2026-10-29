@@ -1848,6 +1848,9 @@ mod node {
 
     const NODE_NAME: [&str; 4] = ["get", "nodes", "-o", "jsonpath={.items[0].metadata.name}"];
     const CONFIGZ: [&str; 3] = ["get", "--raw", "/api/v1/nodes/solo-1/proxy/configz"];
+    /// `kubectl get nodes -o json`: the node list d5-f's core reads (B66), its kubelet
+    /// version and swap capacity with it.
+    const NODES: [&str; 4] = ["get", "nodes", "-o", "json"];
     const SWAP_CAPACITY: [&str; 5] = [
         "get",
         "node",
@@ -1889,6 +1892,12 @@ mod node {
             .text(&CONFIGZ, &fxn::configz(false, Some("NoSwap")))
             .text(&SWAP_CAPACITY, fxn::SWAP_CAPACITY)
             .text(&KUBELET_VERSION, fxn::KUBELET_VERSION)
+            // d5-f (B66): the JSON read beside the jsonpath ones today's binary makes; the
+            // rewire drops those.
+            .json(
+                &NODES,
+                &fxn::nodes(fxn::KUBELET_VERSION, Some(fxn::SWAP_CAPACITY)),
+            )
     }
 
     /// The seven probes of a node whose swap is active.
@@ -2041,7 +2050,8 @@ mod node {
         );
         let kube = kube_up()
             .text(&CONFIGZ, &fxn::configz(true, None))
-            .text(&SWAP_CAPACITY, "");
+            .text(&SWAP_CAPACITY, "")
+            .json(&NODES, &fxn::nodes(fxn::KUBELET_VERSION, None));
         let ssh = FakeSsh::new()
             .answer(remote::HOSTNAME, "solo-1\n")
             .answer(remote::SWAPON, "")

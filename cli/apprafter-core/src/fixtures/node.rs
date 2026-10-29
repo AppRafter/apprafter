@@ -3,6 +3,7 @@
 //! kubectl's jsonpath and `--raw` reads, as text, as kubectl prints them — and its shell's
 //! answers to the seven probes the CLI sends over SSH.
 
+use serde_json::Value;
 use serde_json::{json, Map};
 
 /// The node, as its kube API and its `hostname` name it.
@@ -60,6 +61,23 @@ pub const K3S_ENVIRONMENT_WITHOUT_GOMEMLIMIT: &str = "Environment=K3S_NODE_NAME=
 /// The breadcrumb the bootstrap's swap step leaves when it applied swap.
 pub const BREADCRUMB_APPLIED: &str = "applied: /swapfile 4G, swappiness 10\n";
 
+/// `kubectl get nodes -o json` of the one-node cluster as `node status` reads it since d5-f
+/// (B66): the node's name, its `kubeletVersion` and, when given, its swap capacity — a number,
+/// as the API writes `status.nodeInfo.swap.capacity` (the jsonpath read printed these digits).
+pub fn nodes(kubelet_version: &str, swap_capacity: Option<&str>) -> Value {
+    let mut info = json!({ "kubeletVersion": kubelet_version });
+    if let Some(capacity) = swap_capacity {
+        let bytes: u64 = capacity
+            .parse()
+            .expect("a swap capacity is a number of bytes");
+        info["swap"] = json!({ "capacity": bytes });
+    }
+    super::list(vec![json!({
+        "metadata": { "name": NODE },
+        "status": { "nodeInfo": info }
+    })])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,5 +92,18 @@ mod tests {
             configz(true, None),
             r#"{"kubeletconfig":{"failSwapOn":true,"memorySwap":{}}}"#
         );
+    }
+
+    #[test]
+    fn nodes_carry_the_kubelet_version_and_the_swap_capacity_as_a_number() {
+        let with = nodes(KUBELET_VERSION, Some(SWAP_CAPACITY));
+        let info = &with["items"][0]["status"]["nodeInfo"];
+        assert_eq!(with["items"][0]["metadata"]["name"], NODE);
+        assert_eq!(info["kubeletVersion"], KUBELET_VERSION);
+        assert_eq!(info["swap"]["capacity"], json!(4_294_967_296_u64));
+        let without = nodes(KUBELET_VERSION, None);
+        assert!(without["items"][0]["status"]["nodeInfo"]
+            .get("swap")
+            .is_none());
     }
 }
