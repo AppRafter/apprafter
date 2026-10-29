@@ -38,6 +38,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use apprafter_core::TargetRef;
 use cli_core::{CliError, Result};
 use cli_providers::hetzner_cloud::user_data::{
     k3s_reservation_config, swap_enable_script, swap_kubelet_dropin, K3S_CONFIG_PATH,
@@ -1284,6 +1285,11 @@ fn classify_state(
 /// command still succeeds.
 pub fn status() -> Result<()> {
     let resolved = resolve_state_paths(None)?;
+    // B65 (D.5 overview): an active pointer naming a removed target is that target's
+    // `target_not_found`, in its own words — never "no provisioned server … `apprafter up`",
+    // which would send the reader to provision a target that is gone.
+    let ctx = crate::context::legacy_context()?;
+    TargetRef::active(&ctx).map_err(crate::context::into_cli_error)?;
     let paths = resolved.paths;
     let state = State::load_or_default(&paths)?;
 
