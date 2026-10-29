@@ -398,3 +398,116 @@ fn an_empty_kubectl_response_is_an_empty_list_not_a_panic() {
     assert!(parse_node_metrics(&Value::Null).is_empty());
     assert!(parse_pod_metrics(&Value::Null).is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// The wire (WI-658): the computed values travel with the facts
+// ---------------------------------------------------------------------------
+
+/// One Line serializes as all six numbers: the four raw facts plus the
+/// two computed values from the Line's own methods — so the desktop
+/// never re-derives Core's arithmetic, and the raw facts it carries are
+/// the ones that were parsed.
+#[test]
+fn line_serialization_has_core_computed_fields() {
+    let cpu = &report(&all_measured()).nodes[0].cpu;
+    assert_eq!(cpu.schedulable(), 1475);
+    assert_eq!(cpu.free(), Some(1487));
+    let v = serde_json::to_value(cpu).unwrap();
+    assert_eq!(
+        v,
+        json!({
+            "capacity": 2000,
+            "allocatable": 1900,
+            "requested": 425,
+            "inUse": 413,
+            "schedulable": 1475,
+            "free": 1487,
+        })
+    );
+}
+
+/// An unmeasured Line serializes as an explicit six-key object whose
+/// measured values are `null` — not `0`, and not a key quietly missing.
+#[test]
+fn line_serialization_keeps_unmeasured_values_null() {
+    let cpu = &report(&nothing_measured()).nodes[0].cpu;
+    assert_eq!(cpu.in_use, None);
+    assert_eq!(cpu.free(), None);
+    // The exact map, so a dropped key fails here as loudly as a
+    // mis-typed one.
+    let v = serde_json::to_value(cpu).unwrap();
+    assert_eq!(
+        v,
+        json!({
+            "capacity": 2000,
+            "allocatable": 1900,
+            "requested": 425,
+            "inUse": Value::Null,
+            "schedulable": 1475,
+            "free": Value::Null,
+        })
+    );
+}
+
+/// The serializer computes from the facts as they are now: after the
+/// raw facts change, the next serialization is fresh — and an
+/// over-committed node goes negative on the wire, never clamped.
+#[test]
+fn line_serialization_recomputes_after_raw_fact_changes() {
+    let mut l = Line {
+        capacity: 2000,
+        allocatable: 1900,
+        requested: 400,
+        in_use: Some(300),
+    };
+    let first = serde_json::to_value(l).unwrap();
+    assert_eq!(first["schedulable"], json!(l.schedulable()));
+    assert_eq!(first["free"], json!(l.free()));
+
+    // Every raw fact changes, into over-commit; the values computed for
+    // the first serialization must not survive it.
+    l.capacity = 4000;
+    l.allocatable = 1000;
+    l.requested = 4000;
+    l.in_use = Some(2400);
+    let second = serde_json::to_value(l).unwrap();
+    assert_eq!(second["capacity"], json!(l.capacity));
+    assert_eq!(second["allocatable"], json!(l.allocatable));
+    assert_eq!(second["requested"], json!(l.requested));
+    assert_eq!(second["inUse"], json!(l.in_use));
+    assert_eq!(second["schedulable"], json!(l.schedulable()));
+    assert_eq!(second["free"], json!(l.free()));
+    assert!(l.schedulable() < 0, "over-commit stays negative");
+    assert!(l.free() < Some(0), "over-commit stays negative");
+}
+
+/// The TS bindings see the wire, not the Rust type: `Line`'s declaration
+/// is `LineView`'s — six numbers, camelCase, the two measured ones
+/// nullable. A declaration comparison only; nothing is written or
+/// exported.
+#[cfg(feature = "ts")]
+#[test]
+fn line_ts_declaration_matches_view() {
+    use ts_rs::TS;
+    let cfg = ts_rs::Config::new().with_large_int("number");
+    let line = Line::inline(&cfg);
+    let view = LineView::inline(&cfg);
+    assert_eq!(line, view, "Line's TS type is exactly LineView's");
+    // All six numbers, camelCase; the two measured ones nullable.
+    let flat = line.replace(' ', "");
+    for key in [
+        "capacity",
+        "allocatable",
+        "requested",
+        "inUse",
+        "schedulable",
+        "free",
+    ] {
+        assert!(
+            flat.contains(&format!("{key}:number")),
+            "missing {key}: {line}"
+        );
+    }
+    assert!(line.contains("inUse: number | null"), "{line}");
+    assert!(line.contains("free: number | null"), "{line}");
+}

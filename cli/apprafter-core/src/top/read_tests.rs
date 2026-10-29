@@ -326,3 +326,44 @@ fn read_opens_the_targets_cluster_then_reads_it() {
         TopRead::NoNodes
     );
 }
+
+/// The desktop's view (d5-g): every Line inside the serialized report
+/// carries Core's computed `schedulable`/`free` next to the raw facts —
+/// and the unmeasured shape keeps its `null`s, explicitly.
+#[test]
+fn report_serialized_lines_have_core_computed_fields() {
+    // Measured: the JSON carries what the Line's methods computed,
+    // saved before serializing.
+    let report = read_report(&answering(&solo_pods()));
+    let cpu = &report.nodes[0].cpu;
+    let expected = json!({
+        "capacity": cpu.capacity,
+        "allocatable": cpu.allocatable,
+        "requested": cpu.requested,
+        "inUse": cpu.in_use,
+        "schedulable": cpu.schedulable(),
+        "free": cpu.free(),
+    });
+    let v = serde_json::to_value(&report).unwrap();
+    assert_eq!(v["nodes"][0]["cpu"], expected);
+
+    // Unmeasured: the nested Line keeps explicit nulls, and
+    // `schedulable` still answers from what was claimed.
+    let kube = answering(&solo_pods())
+        .on_raw(NODE_METRICS, fail(NOT_SERVED))
+        .on_raw(POD_METRICS, fail(NOT_SERVED));
+    let r = read_report(&kube);
+    let cpu = &r.nodes[0].cpu;
+    assert_eq!(cpu.in_use, None);
+    assert_eq!(cpu.free(), None);
+    let expected = json!({
+        "capacity": cpu.capacity,
+        "allocatable": cpu.allocatable,
+        "requested": cpu.requested,
+        "inUse": Value::Null,
+        "schedulable": cpu.schedulable(),
+        "free": Value::Null,
+    });
+    let v = serde_json::to_value(&r).unwrap();
+    assert_eq!(v["nodes"][0]["cpu"], expected);
+}

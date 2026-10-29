@@ -517,9 +517,14 @@ pub fn summary_pod_disk_used(summary: &Value) -> BTreeMap<(String, String), i64>
 // ---------------------------------------------------------------------------
 
 /// One resource's six numbers for one node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
+///
+/// The Rust type keeps only the four facts the report built; the two
+/// computed numbers stay methods ([`Line::schedulable`], [`Line::free`])
+/// so they can never go stale. The wire sees all six: serialization and
+/// the TS bindings both go through [`LineView`], which computes them
+/// fresh at serialization time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(as = "LineView"))]
 pub struct Line {
     pub capacity: i64,
     pub allocatable: i64,
@@ -540,6 +545,48 @@ impl Line {
     /// zero — when nothing was measured.
     pub fn free(&self) -> Option<i64> {
         self.in_use.map(|u| self.allocatable - u)
+    }
+}
+
+/// [`Line`] as the wire sees it: the four raw facts plus the two numbers
+/// the [`Line`] methods compute, so the desktop's bindings carry all six
+/// without re-deriving Core's arithmetic. Computed fresh from the facts
+/// at serialization time — never stored, never cached on [`Line`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct LineView {
+    pub capacity: i64,
+    pub allocatable: i64,
+    pub requested: i64,
+    /// `None` when the measurement was not available. Never `0` for that
+    /// case — see the module docs.
+    pub in_use: Option<i64>,
+    /// [`Line::schedulable`], computed from the facts above.
+    pub schedulable: i64,
+    /// [`Line::free`], computed from the facts above.
+    pub free: Option<i64>,
+}
+
+impl From<Line> for LineView {
+    fn from(line: Line) -> Self {
+        Self {
+            capacity: line.capacity,
+            allocatable: line.allocatable,
+            requested: line.requested,
+            in_use: line.in_use,
+            schedulable: line.schedulable(),
+            free: line.free(),
+        }
+    }
+}
+
+impl serde::Serialize for Line {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        LineView::from(*self).serialize(serializer)
     }
 }
 
