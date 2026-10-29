@@ -10,6 +10,7 @@ mod auth;
 mod lock;
 mod ops;
 mod quit;
+mod reads;
 mod settings;
 mod targets;
 
@@ -25,6 +26,7 @@ pub use ops::{
     Gesture, OpEvent, OpId, OpState, OpSummary, OutputStream, PlanView, Subscribed, SubscriptionId,
 };
 pub use quit::{Quitting, QUITTING};
+pub use reads::{LiveRead, NodeStatusOutcome, ReadId};
 pub use settings::{AutoLock, Refresh, Settings, Theme};
 pub use targets::{CatalogueSourceArg, DraftId, TargetAddArgs, TokenVerified};
 
