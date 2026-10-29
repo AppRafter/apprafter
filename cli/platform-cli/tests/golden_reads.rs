@@ -1264,8 +1264,7 @@ mod top {
         cluster().golden("top/kubectl_missing", &["top"]);
     }
 
-    /// B65: today the misleading "run `apprafter apply`"; B8 (5) refuses with
-    /// `target_not_found`.
+    /// B65 (B8 (5), d5-e): a pointer to a removed target is refused as `target_not_found`.
     #[test]
     fn dangling() {
         let sb = dangling_sandbox();

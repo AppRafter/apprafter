@@ -43,6 +43,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 
+use apprafter_core::TargetRef;
 use cli_core::quantity::{humanise_bytes, humanise_millicores, parse_bytes, parse_millicores};
 use cli_core::{CliError, Result};
 use serde_json::Value;
@@ -51,6 +52,7 @@ use tabled::{settings::Style, Table, Tabled};
 use crate::commands::k8s_helpers::{
     ensure_kubeconfig_tempfile, kubectl_get_json, kubectl_get_json_cluster_wide,
 };
+use crate::commands::state_paths::resolve_state_paths;
 
 // ---------------------------------------------------------------------------
 // Classification vocabulary
@@ -1048,6 +1050,12 @@ fn measure(nodes: &[NodeCapacity], kubeconfig: &Path) -> Measurements {
 
 /// `apprafter top`. Read-only throughout.
 pub fn run() -> Result<()> {
+    // D.5 B65 (B8 (5)): today's resolution — the store's privacy first, then the active
+    // pointer — and a pointer that names a removed target is refused as such
+    // (`target_not_found`), never read as a target with no cluster.
+    let resolved = resolve_state_paths(None)?;
+    let ctx = crate::context::legacy_context()?;
+    TargetRef::named(&ctx, &resolved.target_name).map_err(crate::context::into_cli_error)?;
     let kc = ensure_kubeconfig_tempfile()?;
     // D.4a T46: everything this command reads of the store is in hand; the store's key goes.
     crate::vault_access::end_secret_phase();
