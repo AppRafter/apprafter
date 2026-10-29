@@ -1863,12 +1863,22 @@ mod node {
         "jsonpath={.status.nodeInfo.kubeletVersion}",
     ];
 
-    /// `GET /v1/servers` (today's address read, B66): server 42 at 203.0.113.10.
-    const SERVERS_42: &str = r#"{"servers":[{"id":42,"name":"prod-node","status":"running","labels":{"apprafter":"true"},"public_net":{"ipv4":{"ip":"203.0.113.10"},"ipv6":{"ip":"2001:db8:1::/64"}}}]}"#;
+    /// `GET /v1/servers/42` (the per-id read, B66 / B8 (6)): the status and body the provider
+    /// answers — server 42 at 203.0.113.10.
+    const SERVER_42: (usize, &str) = (
+        200,
+        r#"{"server":{"id":42,"name":"prod-node","status":"running","labels":{"apprafter":"true"},"public_net":{"ipv4":{"ip":"203.0.113.10"},"ipv6":{"ip":"2001:db8:1::/64"}}}}"#,
+    );
     /// Server 42 with no public IPv4 yet.
-    const SERVERS_42_WITHOUT_IPV4: &str = r#"{"servers":[{"id":42,"name":"prod-node","status":"initializing","labels":{"apprafter":"true"},"public_net":{"ipv4":null,"ipv6":{"ip":"2001:db8:1::/64"}}}]}"#;
-    /// Server 42 deleted at the provider: only another target's server is listed (B66).
-    const SERVERS_WITHOUT_42: &str = r#"{"servers":[{"id":43,"name":"staging-node","status":"running","labels":{"apprafter":"true"},"public_net":{"ipv4":{"ip":"203.0.113.11"}}}]}"#;
+    const SERVER_42_WITHOUT_IPV4: (usize, &str) = (
+        200,
+        r#"{"server":{"id":42,"name":"prod-node","status":"initializing","labels":{"apprafter":"true"},"public_net":{"ipv4":null,"ipv6":{"ip":"2001:db8:1::/64"}}}}"#,
+    );
+    /// Server 42 deleted at the provider: the API's 404.
+    const SERVER_42_GONE: (usize, &str) = (
+        404,
+        r#"{"error":{"code":"not_found","message":"server with ID '42' not found"}}"#,
+    );
     const NO_BREADCRUMB: &str =
         "cat: /var/lib/apprafter/swap-provision.status: No such file or directory";
 
@@ -1893,15 +1903,16 @@ mod node {
             .answer(remote::BREADCRUMB, fxn::BREADCRUMB_APPLIED)
     }
 
-    /// The provider lists `servers` (`hits` times, which the caller asserts); `prod` is
-    /// provisioned with its kubeconfig cached; the environment also holds `env`.
+    /// The provider answers `GET /v1/servers/42` with `reply` (status, body) `hits` times,
+    /// which the caller asserts; `prod` is provisioned with its kubeconfig cached; the
+    /// environment also holds `env`.
     fn sandbox(
         server: &mut mockito::Server,
-        servers: &str,
+        reply: (usize, &str),
         hits: usize,
         env: &[(&str, &str)],
     ) -> (Sandbox, mockito::Mock) {
-        let route = json_route(server, "/v1/servers", 200, servers, TOKEN_A)
+        let route = json_route(server, "/v1/servers/42", reply.0, reply.1, TOKEN_A)
             .expect(hits)
             .create();
         let mut sb = Sandbox::new().with_hcloud(server.url());
@@ -1925,7 +1936,7 @@ mod node {
     #[test]
     fn status_swap_active() {
         let mut server = mockito::Server::new();
-        let (sb, route) = sandbox(&mut server, SERVERS_42, 1, &[]);
+        let (sb, route) = sandbox(&mut server, SERVER_42, 1, &[]);
         run_node(&sb, kube_up(), ssh_swap_active(), "node/status_swap_active");
         route.assert();
         assert_eq!(
@@ -1967,7 +1978,7 @@ mod node {
     #[test]
     fn status_ssh_down() {
         let mut server = mockito::Server::new();
-        let (sb, route) = sandbox(&mut server, SERVERS_42, 1, &[]);
+        let (sb, route) = sandbox(&mut server, SERVER_42, 1, &[]);
         run_node(&sb, kube_up(), FakeSsh::down(), "node/status_ssh_down");
         route.assert();
         assert_eq!(fake_ssh::calls(&sb), remote::ALL);
@@ -1977,7 +1988,7 @@ mod node {
     #[test]
     fn status_api_down() {
         let mut server = mockito::Server::new();
-        let (sb, route) = sandbox(&mut server, SERVERS_42, 1, &[]);
+        let (sb, route) = sandbox(&mut server, SERVER_42, 1, &[]);
         run_node(
             &sb,
             FakeKubectl::new().otherwise_fail(1, REFUSED),
@@ -1991,7 +2002,7 @@ mod node {
     #[test]
     fn status_no_ipv4() {
         let mut server = mockito::Server::new();
-        let (sb, route) = sandbox(&mut server, SERVERS_42_WITHOUT_IPV4, 1, &[]);
+        let (sb, route) = sandbox(&mut server, SERVER_42_WITHOUT_IPV4, 1, &[]);
         run_node(
             &sb,
             FakeKubectl::new(),
@@ -2002,12 +2013,11 @@ mod node {
         assert!(fake_kube::calls(&sb).is_empty() && fake_ssh::calls(&sb).is_empty());
     }
 
-    /// The server deleted at the provider: today the no-IPv4 words; B8 (6) says
-    /// `server_missing` (d5-f).
+    /// The server deleted at the provider: `server_missing` with what to do (B8 (6), d5-f).
     #[test]
     fn status_server_deleted() {
         let mut server = mockito::Server::new();
-        let (sb, route) = sandbox(&mut server, SERVERS_WITHOUT_42, 1, &[]);
+        let (sb, route) = sandbox(&mut server, SERVER_42_GONE, 1, &[]);
         run_node(
             &sb,
             FakeKubectl::new(),
@@ -2025,7 +2035,7 @@ mod node {
         let mut server = mockito::Server::new();
         let (sb, route) = sandbox(
             &mut server,
-            SERVERS_42,
+            SERVER_42,
             1,
             &[("APPRAFTER_SKIP_NODE_SWAP", "1")],
         );
@@ -2048,9 +2058,15 @@ mod node {
     #[test]
     fn status_no_server() {
         let mut server = mockito::Server::new();
-        let route = json_route(&mut server, "/v1/servers", 200, SERVERS_42, TOKEN_A)
-            .expect(0)
-            .create();
+        let route = json_route(
+            &mut server,
+            "/v1/servers/42",
+            SERVER_42.0,
+            SERVER_42.1,
+            TOKEN_A,
+        )
+        .expect(0)
+        .create();
         let sb = Sandbox::new().with_hcloud(server.url());
         sb.add_target("prod");
         run_node(
@@ -2066,9 +2082,15 @@ mod node {
     #[test]
     fn status_not_cached() {
         let mut server = mockito::Server::new();
-        let route = json_route(&mut server, "/v1/servers", 200, SERVERS_42, TOKEN_A)
-            .expect(1)
-            .create();
+        let route = json_route(
+            &mut server,
+            "/v1/servers/42",
+            SERVER_42.0,
+            SERVER_42.1,
+            TOKEN_A,
+        )
+        .expect(1)
+        .create();
         let sb = Sandbox::new().with_hcloud(server.url());
         fake_kube::provisioned_target(&sb, "prod");
         run_node(
@@ -2085,7 +2107,7 @@ mod node {
     #[test]
     fn status_kubectl_missing() {
         let mut server = mockito::Server::new();
-        let (sb, route) = sandbox(&mut server, SERVERS_42, 1, &[]);
+        let (sb, route) = sandbox(&mut server, SERVER_42, 1, &[]);
         ssh_swap_active().install(&sb);
         sb.golden("node/status_kubectl_missing", &["node", "status"]);
         fake_ssh::assert_all_answered(&sb);
@@ -2095,9 +2117,15 @@ mod node {
     #[test]
     fn status_dangling() {
         let mut server = mockito::Server::new();
-        let route = json_route(&mut server, "/v1/servers", 200, SERVERS_42, TOKEN_A)
-            .expect(0)
-            .create();
+        let route = json_route(
+            &mut server,
+            "/v1/servers/42",
+            SERVER_42.0,
+            SERVER_42.1,
+            TOKEN_A,
+        )
+        .expect(0)
+        .create();
         let sb = Sandbox::new().with_hcloud(server.url());
         fake_kube::cluster_target(&sb, "prod");
         sb.seed_pointer("gone");

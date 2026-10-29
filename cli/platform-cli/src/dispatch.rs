@@ -104,6 +104,7 @@ pub(crate) fn dispatch(args: Cli, typed: Typed) -> miette::Result<()> {
             // `cert`, `domain`, `firewall` and `ip`.
             other => commands::target::run(other),
         },
+        Commands::Node { action } => commands::node_prep::run(action),
         Commands::Whoami { no_ping } => commands::whoami::run(no_ping),
         Commands::Doctor { target, no_ping } => commands::doctor::run(target.as_deref(), no_ping),
         Commands::Lock { action } => commands::lock::run(action),
@@ -396,7 +397,7 @@ fn dispatch_cli(args: Cli) -> cli_core::Result<()> {
         },
         Commands::Volume { action } => commands::volume::run(action)?,
         Commands::Db { action } => commands::db::run(action)?,
-        Commands::Node { action } => commands::node_prep::run(action)?,
+        Commands::Node { .. } => unreachable!("`dispatch` runs `node` itself"),
         Commands::Top => commands::top::run()?,
         Commands::Export {
             namespace,

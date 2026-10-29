@@ -38,7 +38,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use apprafter_core::TargetRef;
+use apprafter_core::{CancellationToken, CoreError, TargetRef};
 use cli_core::{CliError, Result};
 use cli_providers::hetzner_cloud::user_data::{
     k3s_reservation_config, swap_enable_script, swap_kubelet_dropin, K3S_CONFIG_PATH,
@@ -78,9 +78,9 @@ const SWAP_FSTAB_LINE: &str = "/swapfile none swap sw,nofail 0 0";
 /// swapfile size is still owned by `swap_enable_script`.
 const SWAP_MAX_MIB: u64 = 8192;
 
-pub fn run(action: NodeAction) -> Result<()> {
+pub fn run(action: NodeAction) -> miette::Result<()> {
     match action {
-        NodeAction::Prep { yes } => node_prep(yes),
+        NodeAction::Prep { yes } => Ok(node_prep(yes)?),
         NodeAction::Status => status(),
     }
 }
@@ -1282,25 +1282,20 @@ fn classify_state(
 /// fields (over the cached kubeconfig — no SSH) and, best-effort, the live
 /// SSH fields; assembles a [`NodeSwapState`] and prints [`render_status`].
 /// SSH being down degrades gracefully — the SSH fields read `unknown`, the
-/// command still succeeds.
-pub fn status() -> Result<()> {
+/// command still succeeds. The node's address is the provider's answer for the
+/// server `state.json` records, read by id (B66, B8 (6)): a server deleted at the
+/// provider is `server_missing`.
+pub fn status() -> miette::Result<()> {
     let resolved = resolve_state_paths(None)?;
     // B65 (D.5 overview): an active pointer naming a removed target is that target's
-    // `target_not_found`, in its own words — never "no provisioned server … `apprafter up`",
-    // which would send the reader to provision a target that is gone.
+    // `target_not_found`, in its own words.
     let ctx = crate::context::legacy_context()?;
-    TargetRef::active(&ctx).map_err(crate::context::into_cli_error)?;
+    let target = TargetRef::active(&ctx).map_err(status_error)?;
     let paths = resolved.paths;
-    let state = State::load_or_default(&paths)?;
 
-    let Some(server_id) = state.hetzner_cloud.as_ref().map(|h| h.server_id) else {
-        return Err(no_provisioned_server_error());
-    };
-
-    let token = crate::token::hetzner_token(None)?;
-    let client = HetznerCloudClient::new(hcloud_base_url(), token);
-    let (v4, _v6) = node_public_ips(&client, server_id)?;
-    let host = v4.ok_or_else(no_public_ipv4_error)?;
+    let address = apprafter_core::target::public_address(&ctx, &target, &CancellationToken::new())
+        .map_err(status_error)?;
+    let host = address.ipv4.ok_or_else(no_public_ipv4_error)?;
 
     let runner = SshCommandRunner::new(default_ssh_identity_path(), paths.known_hosts_file());
 
@@ -1314,6 +1309,17 @@ pub fn status() -> Result<()> {
     let node_state = probe_node_swap_state(&shell, kubeconfig.as_ref().map(|f| f.path()));
     print!("{}", render_status(&node_state));
     Ok(())
+}
+
+/// A core error of `node status` as the CLI shows it (B66): a target with no server in its
+/// words of before the core; every other — `server_missing`, a provider failure, a missing
+/// token, a removed target — with its code and the CLI's help (`render::core_error::report`,
+/// which gives the errors the legacy arms knew their old `CliError` back).
+fn status_error(e: CoreError) -> miette::Report {
+    match e {
+        CoreError::NotProvisioned { .. } => miette::Report::new(no_provisioned_server_error()),
+        other => crate::render::core_error::report(other),
+    }
 }
 
 /// The remote-command seam for the READ-ONLY `node status` probes: one method,
