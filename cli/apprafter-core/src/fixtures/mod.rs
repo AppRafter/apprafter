@@ -15,6 +15,7 @@ pub mod apps;
 pub mod node;
 pub mod plans;
 pub mod platform;
+pub mod report;
 pub mod time;
 pub mod top;
 
