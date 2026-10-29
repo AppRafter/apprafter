@@ -3,6 +3,7 @@
 
 pub(crate) mod core_error;
 pub(crate) mod doctor;
+pub(crate) mod node;
 pub(crate) mod platform;
 pub(crate) mod reporter;
 pub(crate) mod top;

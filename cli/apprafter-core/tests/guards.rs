@@ -74,10 +74,12 @@ use syn::{Attribute, Expr, ImplItem, Item, Meta, Stmt, TraitItem, UseTree};
 
 /// Production env reads ([`Kind::EnvRead`] and [`Kind::Dirs`]) in
 /// [`RATCHETED_CRATES`]. Re-measure, with a per-crate and per-callee
-/// breakdown, with `cargo test -p apprafter-core --test guards -- --nocapture`. 50 since
+/// breakdown, with `cargo test -p apprafter-core --test guards -- --nocapture`. 49 since
+/// d5-f: `node status`'s `APPRAFTER_SKIP_NODE_SWAP`, read by the CLI's context
+/// builder (B15); 50 since
 /// d4a-e: `cli_core::paths::darwin_user_temp_dir`, the holder's last macOS base (T49, W5); 49
 /// since d4a-d: `cli_core::paths::local_data_dir`, the CLI's Windows runtime dir (T44).
-const ENV_READ_BASELINE: usize = 50;
+const ENV_READ_BASELINE: usize = 49;
 
 /// The crates the core builds on, and the CLI.
 const RATCHETED_CRATES: &[&str] = &["cli-core", "cli-state", "cli-providers", "platform-cli"];
