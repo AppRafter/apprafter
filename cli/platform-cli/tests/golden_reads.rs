@@ -1258,7 +1258,8 @@ mod top {
         assert_eq!(fake_kube::calls(&sb), [key(&NODES)]);
     }
 
-    /// B8 (3) makes this `tool_not_found`.
+    /// No `kubectl` on `PATH`: the typed `tool_not_found` with its install hint, said before
+    /// anything is decrypted (B8 (3), d5-e).
     #[test]
     fn kubectl_missing() {
         cluster().golden("top/kubectl_missing", &["top"]);
@@ -1338,8 +1339,8 @@ mod top {
         assert!(fake_kube::calls(&sb).is_empty());
     }
 
-    /// A locked store and no `kubectl`: today the store refuses first; B63 says
-    /// `tool_not_found` before `store_locked` (B8 (3), d5-e's rewire).
+    /// A locked store and no `kubectl`: `tool_not_found` before `store_locked` — kubectl is
+    /// resolved before the store is asked (B63; B8 (3), d5-e).
     #[test]
     fn locked_kubectl_missing() {
         let sb = Sandbox::new();

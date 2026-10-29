@@ -322,3 +322,31 @@ fn a_cluster_total_missing_one_nodes_usage_is_absent_rather_than_short() {
     assert_eq!(r.nodes[1].cpu.in_use, None);
     assert_eq!(sum_nodes(&r.nodes).cpu.in_use, None);
 }
+
+/// D.5-e: today's two refusals, moved from the arm with their words — `top/no_nodes` pins the
+/// second end to end; nothing else pins the first.
+#[test]
+fn a_cluster_with_nothing_to_measure_is_refused_in_todays_words() {
+    let words = |read: TopRead| match screen(&read) {
+        Err(CliError::Other(text)) => text,
+        other => panic!("expected the catch-all refusal, got {other:?}"),
+    };
+    assert_eq!(
+        words(TopRead::NoNodeList),
+        "the cluster returned no node list — is the apiserver reachable?"
+    );
+    assert_eq!(
+        words(TopRead::NoNodes),
+        "the cluster reports no nodes, so there is no capacity to show"
+    );
+}
+
+/// D.5-e: a report is the screen `render` prints.
+#[test]
+fn a_report_is_the_screen() {
+    let r = report(&all_measured());
+    let read = TopRead::Report {
+        report: Box::new(r.clone()),
+    };
+    assert_eq!(screen(&read).unwrap(), render(&r));
+}

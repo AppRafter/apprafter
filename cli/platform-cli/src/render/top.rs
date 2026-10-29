@@ -3,9 +3,25 @@
 //! workload breakdown and the notes under them, in the words `top` has always printed. The
 //! numbers are the core's (`apprafter_core::top`); every word, mark and order here is the CLI's.
 
+use apprafter_core::top::TopRead;
 use apprafter_core::top::{Bucket, Line, NodeReport, TopReport, Totals};
 use cli_core::quantity::{humanise_bytes, humanise_millicores};
+use cli_core::{CliError, Result};
 use tabled::{settings::Style, Table, Tabled};
+
+/// What `apprafter top` prints for `read`: the screen, or today's refusal when the cluster gave
+/// nothing to measure against (exit 1, the words of `top` before D.5).
+pub(crate) fn screen(read: &TopRead) -> Result<String> {
+    match read {
+        TopRead::Report { report } => Ok(render(report)),
+        TopRead::NoNodeList => Err(CliError::Other(
+            "the cluster returned no node list — is the apiserver reachable?".into(),
+        )),
+        TopRead::NoNodes => Err(CliError::Other(
+            "the cluster reports no nodes, so there is no capacity to show".into(),
+        )),
+    }
+}
 
 /// A bucket's row label (moved from `Bucket::label`: the words are the renderer's, B5).
 fn bucket_label(bucket: Bucket) -> &'static str {

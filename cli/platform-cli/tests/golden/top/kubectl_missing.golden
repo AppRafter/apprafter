@@ -2,11 +2,18 @@ $ apprafter top
 [exit 1]
 [stdout]
 [stderr]
-Error: apprafter::cli::other
+Error: apprafter::env::tool_not_found
 
-  × spawn kubectl: No such file or directory (os error <N>)
-  help: This is the catch-all CLI error. The message above is the only
-        context. If you see this often with the same wording, please file an
-        issue — recurring messages should be promoted to a typed `CliError`
-        variant with its own help text.
+  × `kubectl` is required by `apprafter` (talking to the cluster) but is not
+  │ on PATH
+  help: Install kubectl:
+          • macOS      brew install kubectl
+          • Debian     apt install kubectl
+          • Nix        nix profile install nixpkgs#kubectl
+          • Windows    winget install Kubernetes.kubectl
+          • other      https://kubernetes.io/docs/tasks/tools/
+        
+        Nothing was sent anywhere and no credential was used: this check runs
+        before the command does any work, so re-running it after installing is
+        safe. `apprafter doctor` lists every external tool the CLI needs.
 

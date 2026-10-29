@@ -11,7 +11,8 @@ use proc_macro2::{Delimiter, TokenStream, TokenTree};
 
 /// (file under `platform-cli/`, function, the call after which it holds what it needs).
 const LONG_RUNNING: &[(&str, &str, &str)] = &[
-    ("src/commands/top.rs", "run", "ensure_kubeconfig_tempfile"),
+    // D.5-e (B60): top's kubeconfig is the core's access.
+    ("src/commands/top.rs", "run", "ClusterAccess"),
     (
         "src/commands/open.rs",
         "argocd",

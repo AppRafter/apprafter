@@ -91,6 +91,35 @@ pub(crate) fn into_cli_error(e: CoreError) -> CliError {
     }
 }
 
+/// [`into_cli_error`] for a legacy arm on the core's cluster access that holds its target
+/// (D.5-e, F16): the core's `AgeKeyMissing` names no target (one shape per code,
+/// `CoreError::from`), so it comes back as the CLI's own — the target its help names and, as
+/// the secret store words it (`files::name_lost_vault`), the vault every cached secret records
+/// it was sealed to (d4a-h F13). `top/key_lost` and `top/vault_gone` pin both. Any other error
+/// as [`into_cli_error`].
+pub(crate) fn into_cli_error_for<'a>(
+    ctx: &'a Context,
+    target: &'a apprafter_core::TargetRef,
+) -> impl Fn(CoreError) -> CliError + 'a {
+    move |e| match e {
+        CoreError::AgeKeyMissing { path } => CliError::AgeKeyMissing {
+            path,
+            target: target.name().to_string(),
+            stopped: None,
+            lost_vault: lost_vault(ctx),
+        },
+        e => into_cli_error(e),
+    }
+}
+
+/// The store ids a lost key's help names, read as the secret store reads them (d4a-h F13):
+/// none when a cached secret records no vault, or the store's caches cannot all be read.
+fn lost_vault(ctx: &Context) -> Option<String> {
+    let held = ctx.secrets().held().ok()?;
+    let ids = apprafter_core::secrets::lost_vaults(&held)?;
+    Some(ids.join(", "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
