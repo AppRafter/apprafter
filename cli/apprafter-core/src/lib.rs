@@ -53,6 +53,7 @@ pub mod lock;
 pub mod machine;
 pub mod migration;
 pub mod net;
+pub mod node;
 pub mod op;
 pub mod platform;
 pub mod process;

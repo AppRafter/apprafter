@@ -1746,6 +1746,16 @@ const REAL_ENV_TESTS: &[(&str, &str)] = &[
         "apprafter-core/src/context.rs",
         "a_desktop_context_takes_the_sandbox_only_in_a_fast_kdf_test_build",
     ),
+    // D.5-f (B15): the CLI's SSH key override and swap skip, and each client's SSH policy, read
+    // from MapEnvs; they compare paths and values and open nothing.
+    (
+        "apprafter-core/src/context.rs",
+        "cli_env_reads_the_ssh_key_and_the_node_swap_skip",
+    ),
+    (
+        "apprafter-core/src/context.rs",
+        "each_client_gets_its_ssh_policy",
+    ),
     // whoami pings with the stored token, not the CLI override: the override needs the CLI's
     // builder; the store is a tempdir it names.
     (

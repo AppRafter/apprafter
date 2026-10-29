@@ -116,6 +116,7 @@ fn per_user_defaults_resolve_under_the_profile_whatever_home_says() {
         &profile,
     );
     assert_same_path("Context::age_key_path", ctx.age_key_path(), &age_key);
+    assert_same_path("Context::ssh_identity", &ctx.ssh_identity(), &ssh_identity);
     assert_same_path("Context::config_root", ctx.config_root(), &store);
     // D.4a T44: under Local AppData, never the roaming store; one directory per store.
     let run = ctx.runtime_dir();

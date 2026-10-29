@@ -218,6 +218,10 @@ pub fn known_hosts_option(path: &Path) -> String {
     }
 }
 
+/// The CLI's override of the SSH private key the node commands use: read here for `node prep`
+/// and the kubeconfig fetch, and by the core's CLI context for `node status` (B15).
+pub const SSH_PRIVATE_KEY_ENV: &str = "APPRAFTER_SSH_PRIVATE_KEY";
+
 /// Path to the SSH private key used by the fetcher. Resolves
 /// `APPRAFTER_SSH_PRIVATE_KEY` first, then falls back to
 /// `~/.ssh/id_ed25519`, where `~` is [`dirs::home_dir`]: `$HOME` on Unix
@@ -225,7 +229,7 @@ pub fn known_hosts_option(path: &Path) -> String {
 /// password database; on Windows the user profile, which is where its
 /// OpenSSH keeps `.ssh` as well. `/` only when no home resolves at all.
 pub fn default_ssh_identity_path() -> PathBuf {
-    if let Ok(p) = std::env::var("APPRAFTER_SSH_PRIVATE_KEY") {
+    if let Ok(p) = std::env::var(SSH_PRIVATE_KEY_ENV) {
         return PathBuf::from(p);
     }
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));

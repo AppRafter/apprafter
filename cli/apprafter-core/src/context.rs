@@ -34,7 +34,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cli_core::target::TargetStorePaths;
+use cli_providers::hetzner_cloud::kubeconfig::SSH_PRIVATE_KEY_ENV;
 use cli_providers::hetzner_cloud::HetznerCloudClient;
+use cli_providers::hetzner_cloud::SKIP_NODE_SWAP_ENV;
 use serde::Serialize;
 use zeroize::Zeroizing;
 
@@ -105,6 +107,31 @@ pub struct CliOverrides {
     pub age_key: Option<PathBuf>,
     /// `CUE_BIN` when set (even empty), as `cue::cue_bin` reads it.
     pub cue_bin: Option<PathBuf>,
+    /// `APPRAFTER_SSH_PRIVATE_KEY` when set (even empty), verbatim: the key `node status`
+    /// connects with ([`Context::ssh_identity`]), read as
+    /// `cli_providers::hetzner_cloud::default_ssh_identity_path` reads it (B15).
+    pub ssh_private_key: Option<PathBuf>,
+    /// `APPRAFTER_SKIP_NODE_SWAP` set, to anything (even empty): `node status` reports the
+    /// skipped verdict for a node without live swap (B15). The desktop never sets it.
+    pub skip_node_swap: bool,
+}
+
+/// Whether `ssh` may use an agent and the person's SSH configuration (B15, B68): the CLI's
+/// `Inherit` — its ssh is the person's own, today's argv; the desktop's `Withhold` (owner
+/// answer O-d3): no configuration file and no agent, on the command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshAgentPolicy {
+    Inherit,
+    Withhold,
+}
+
+/// How `ssh` treats a node's host key (B15, B68): the CLI's `AcceptNew` records a first key in
+/// the target's known_hosts and refuses a changed one; the desktop's `KnownOnly` accepts only
+/// a key already recorded there, writes none and keeps no connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostKeyPolicy {
+    AcceptNew,
+    KnownOnly,
 }
 
 /// Where the tool search path came from (shown by the toolchain panel).
@@ -214,6 +241,12 @@ pub struct Context {
     /// CLI, as today.
     kube_cache_dir: Option<PathBuf>,
     no_ping: bool,
+    /// Whether `ssh` may use an agent (B15, B68): the CLI's builder sets `Inherit`; every
+    /// other builder leaves `Withhold`.
+    ssh_agent: SshAgentPolicy,
+    /// How `ssh` treats a node's host key (B15, B68): the CLI's builder sets `AcceptNew`;
+    /// every other builder leaves `KnownOnly`.
+    host_keys: HostKeyPolicy,
     /// How a locked store's secrets open here (D.4a T12): the client's, else `NoVaultAccess`.
     vault_access: Arc<dyn VaultAccess>,
     /// How this computer's Windows Hello keys are deleted (D.4b B25): the client's, else
@@ -278,6 +311,8 @@ impl Context {
                 .map(SecretString::new),
             age_key: env.var(cli_core::secrets::AGE_KEY_ENV).map(PathBuf::from),
             cue_bin: env.var(cli_core::cue::CUE_BIN_ENV).map(PathBuf::from),
+            ssh_private_key: env.var(SSH_PRIVATE_KEY_ENV).map(PathBuf::from),
+            skip_node_swap: env.var_os(SKIP_NODE_SWAP_ENV).is_some(),
         };
         let home_dir = cli_core::paths::home_dir();
         // D.4a T44: on Windows, with no store variable, under Local AppData (never roamed or
@@ -319,6 +354,13 @@ impl Context {
                 .var_os(SANDBOX_ENV)
                 .map(|v| std::env::split_paths(&v).collect())
                 .unwrap_or_default(),
+            ..ctx
+        };
+        // B15: the CLI's ssh is the person's own — their agent and configuration, a first host
+        // key recorded in the target's known_hosts — exactly as before the core (B68).
+        let ctx = Context {
+            ssh_agent: SshAgentPolicy::Inherit,
+            host_keys: HostKeyPolicy::AcceptNew,
             ..ctx
         };
         Ok(ctx.with_holder_base(holder_base))
@@ -433,6 +475,10 @@ impl Context {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             kube_cache_dir: None,
             no_ping: false,
+            // The strict pair unless the CLI's builder says otherwise: a context built any other
+            // way never lets ssh use an agent or write a host key.
+            ssh_agent: SshAgentPolicy::Withhold,
+            host_keys: HostKeyPolicy::KnownOnly,
             vault_access: Arc::new(NoVaultAccess),
             hello_keys: Arc::new(NoHelloKeys),
             holder_base: None,
@@ -630,6 +676,37 @@ impl Context {
         self.no_ping
     }
 
+    /// The private key `node status` connects with (B15): the CLI's
+    /// `APPRAFTER_SSH_PRIVATE_KEY`, else `<home>/.ssh/id_ed25519` (`/` standing in for a home
+    /// that does not resolve), as `cli_providers::hetzner_cloud::default_ssh_identity_path`
+    /// gives it. The desktop has no override, so its key is always the home's.
+    pub fn ssh_identity(&self) -> PathBuf {
+        if let Some(key) = &self.overrides.ssh_private_key {
+            return key.clone();
+        }
+        let home = self.home_dir.clone().unwrap_or_else(|| PathBuf::from("/"));
+        home.join(".ssh").join("id_ed25519")
+    }
+
+    /// Whether this client's `ssh` may use an agent (B15, B68).
+    pub fn ssh_agent(&self) -> SshAgentPolicy {
+        self.ssh_agent
+    }
+
+    /// How this client's `ssh` treats a node's host key (B15, B68).
+    pub fn host_keys(&self) -> HostKeyPolicy {
+        self.host_keys
+    }
+
+    /// Tests: `ssh` under another client's policy. Never in a shipped binary, so no
+    /// production code can weaken the desktop's (B68).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_ssh_policy(mut self, agent: SshAgentPolicy, host_keys: HostKeyPolicy) -> Self {
+        self.ssh_agent = agent;
+        self.host_keys = host_keys;
+        self
+    }
+
     pub fn http_agent(&self) -> &ureq::Agent {
         &self.http
     }
@@ -745,6 +822,61 @@ mod tests {
         assert_eq!(ctx.runtime_dir(), Path::new("/tmp/store/run"));
         assert_eq!(ctx.request_timeout(), DEFAULT_REQUEST_TIMEOUT);
         assert!(!ctx.no_ping());
+    }
+
+    /// B15: the CLI's builder reads the SSH key override and the swap skip (set, even empty,
+    /// is set); with neither, the key is the home's and nothing is skipped.
+    #[test]
+    fn cli_env_reads_the_ssh_key_and_the_node_swap_skip() {
+        let set = Context::from_cli_env(
+            &MapEnv::new()
+                .with("APPRAFTER_CONFIG_DIR", "/tmp/store")
+                .with("APPRAFTER_SSH_PRIVATE_KEY", "/k/id_node")
+                .with("APPRAFTER_SKIP_NODE_SWAP", ""),
+        )
+        .unwrap();
+        assert_eq!(set.ssh_identity(), PathBuf::from("/k/id_node"));
+        assert!(set.overrides().skip_node_swap);
+        let unset =
+            Context::from_cli_env(&MapEnv::new().with("APPRAFTER_CONFIG_DIR", "/tmp/store"))
+                .unwrap()
+                .with_home_dir(Some("/home/u".into()));
+        assert_eq!(
+            unset.ssh_identity(),
+            PathBuf::from("/home/u/.ssh/id_ed25519")
+        );
+        assert!(!unset.overrides().skip_node_swap);
+    }
+
+    /// B15: the key's default is `<home>/.ssh/id_ed25519`, `/` standing in for no home, as
+    /// `default_ssh_identity_path` gives it; the desktop has no override to read.
+    #[test]
+    fn the_ssh_identity_defaults_under_the_home() {
+        let ctx = Context::for_desktop("/s".into(), "u");
+        assert_eq!(ctx.ssh_identity(), PathBuf::from("/.ssh/id_ed25519"));
+        let ctx = ctx.with_home_dir(Some("/home/u".into()));
+        assert_eq!(ctx.ssh_identity(), PathBuf::from("/home/u/.ssh/id_ed25519"));
+    }
+
+    /// B15, B68: the CLI's ssh is the person's own (their agent, a first host key recorded);
+    /// every other context — the desktop's, a bare one — withholds the agent and takes only a
+    /// host key already recorded.
+    #[test]
+    fn each_client_gets_its_ssh_policy() {
+        let cli = Context::from_cli_env(&MapEnv::new()).unwrap();
+        assert_eq!(
+            (cli.ssh_agent(), cli.host_keys()),
+            (SshAgentPolicy::Inherit, HostKeyPolicy::AcceptNew)
+        );
+        let desk =
+            Context::from_desktop_env(&ambient_cli_overrides(), DesktopPolicy::RELEASE, host())
+                .unwrap();
+        for ctx in [desk, Context::for_desktop("/s".into(), "u")] {
+            assert_eq!(
+                (ctx.ssh_agent(), ctx.host_keys()),
+                (SshAgentPolicy::Withhold, HostKeyPolicy::KnownOnly)
+            );
+        }
     }
 
     #[test]
@@ -953,6 +1085,7 @@ mod tests {
             .with("APPRAFTER_SSH_PUBLIC_KEY_PATH", "/tmp/id.pub")
             .with("APPRAFTER_SSH_PRIVATE_KEY", "/tmp/id")
             .with("APPRAFTER_SERVER_TYPE", "cx99")
+            .with("APPRAFTER_SKIP_NODE_SWAP", "1")
             .with("APPRAFTER_HCLOUD_BASE_URL", "http://127.0.0.1:9")
     }
 
@@ -972,6 +1105,11 @@ mod tests {
             ctx.age_key_path(),
             Path::new("/tmp/age.key"),
             "the inherited APPRAFTER_AGE_KEY is the CLI's"
+        );
+        assert_ne!(
+            ctx.ssh_identity(),
+            PathBuf::from("/tmp/id"),
+            "the inherited APPRAFTER_SSH_PRIVATE_KEY is the CLI's"
         );
     }
 
