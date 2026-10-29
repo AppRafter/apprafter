@@ -63,6 +63,7 @@ pub mod runtime;
 pub mod secrets;
 pub mod session;
 pub mod ssh;
+pub mod status;
 pub mod target;
 pub mod target_ref;
 pub mod tools;
