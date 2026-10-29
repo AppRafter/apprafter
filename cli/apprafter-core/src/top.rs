@@ -34,16 +34,27 @@
 //! column whose entire job is measurement is a lie, and it is the
 //! comfortable kind that nobody re-checks.
 //!
-//! # Pure
+//! # Pure, then one read
 //!
-//! Everything here is a pure function over `serde_json::Value`, so the parsing, the
-//! classification and the arithmetic are tested against fixtures with no cluster anywhere near
-//! them (`testing`, which the CLI renderer's tests share).
+//! Everything but the read helpers — [`read_with`] and [`read`], with the private
+//! `measure`/`measured` pair under them — is a pure function over `serde_json::Value`, so
+//! the parsing, the classification and the arithmetic are tested against fixtures with no
+//! cluster anywhere near them (`testing`, which the CLI renderer's tests share). [`read_with`]
+//! makes `top`'s reads through the `Kube` trait (B60) — `FakeKube` in its tests, on every OS —
+//! and [`read`] opens the target's cluster for it first (`ClusterAccess::open`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use cli_core::quantity::{parse_bytes, parse_millicores};
+use serde::Serialize;
 use serde_json::Value;
+
+use crate::cancel::CancellationToken;
+use crate::cluster::ClusterAccess;
+use crate::context::Context;
+use crate::error::{CoreError, CoreResult};
+use crate::kube::{Kube, KubeErrorKind, KubeGet, KubeScope};
+use crate::target_ref::TargetRef;
 
 // ---------------------------------------------------------------------------
 // Classification vocabulary
@@ -131,7 +142,9 @@ const INTEGRATED_WORKLOAD_NAMES: &[&str] = &["dragonfly", "nats"];
 /// classifier does not recognise cannot quietly go missing from the
 /// totals — it shows up in a row that is normally empty, which is how a
 /// stale namespace list announces itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
 pub enum Bucket {
     /// Everything the platform runs to be a platform.
     Platform,
@@ -504,7 +517,9 @@ pub fn summary_pod_disk_used(summary: &Value) -> BTreeMap<(String, String), i64>
 // ---------------------------------------------------------------------------
 
 /// One resource's six numbers for one node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
 pub struct Line {
     pub capacity: i64,
     pub allocatable: i64,
@@ -529,7 +544,9 @@ impl Line {
 }
 
 /// One node's three resource lines.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
 pub struct NodeReport {
     pub name: String,
     pub ready: bool,
@@ -540,7 +557,9 @@ pub struct NodeReport {
 }
 
 /// What some set of pods asked for and what it is measured to be using.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
 pub struct Totals {
     pub pods: usize,
     pub cpu_request: i64,
@@ -552,14 +571,18 @@ pub struct Totals {
 }
 
 /// One bucket's share of the cluster.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
 pub struct BucketReport {
     pub bucket: Bucket,
     pub totals: Totals,
 }
 
 /// Everything `apprafter top` prints.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
 pub struct TopReport {
     pub nodes: Vec<NodeReport>,
     /// One entry per [`Bucket::ALL`], always all four.
@@ -723,8 +746,145 @@ fn items(list: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+// ---------------------------------------------------------------------------
+// The read (D.5-e): the only part that touches a cluster
+// ---------------------------------------------------------------------------
+
+/// What `apprafter top` read: the report, or the fact that the cluster gave nothing to measure
+/// against — today's two refusals, as facts the CLI words (B5) and the desktop its own way.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TopRead {
+    /// The nodes, every pod, and what could be measured of them.
+    Report { report: Box<TopReport> },
+    /// `get nodes` answered 404: the cluster returned no node list.
+    NoNodeList,
+    /// The node list is empty: there is no capacity to show.
+    NoNodes,
+}
+
+/// `kubectl get nodes -o json`: the cluster's nodes.
+const NODES: KubeGet<'static> = KubeGet {
+    resource: "nodes",
+    name: None,
+    scope: KubeScope::Default,
+};
+
+/// `kubectl get pods -A -o json`: every pod, every namespace.
+const PODS: KubeGet<'static> = KubeGet {
+    resource: "pods",
+    name: None,
+    scope: KubeScope::AllNamespaces,
+};
+
+/// metrics-server's samples, as `kubectl top` reads them (CPU in nanocores).
+const NODE_METRICS: &str = "/apis/metrics.k8s.io/v1beta1/nodes";
+const POD_METRICS: &str = "/apis/metrics.k8s.io/v1beta1/pods";
+
+/// The kubelet Summary of `node`, through the API server's node proxy.
+fn summary_path(node: &str) -> String {
+    format!("/api/v1/nodes/{node}/proxy/stats/summary")
+}
+
+/// `apprafter top`'s reads over one access (B60): the nodes — none, or an empty list, ends the
+/// read there, as `top` always stopped — then every pod, then every measurement. Fails where
+/// `top` fails: a node or pod read the cluster refused (the CLI's own kubectl error, B2), our
+/// own deadline on one of them (unreachable), a cancel, a missing kubectl.
+pub fn read_with(kube: &dyn Kube, cancel: &CancellationToken) -> CoreResult<TopRead> {
+    let Some(nodes_json) = kube.get(&NODES, cancel)? else {
+        return Ok(TopRead::NoNodeList);
+    };
+    let nodes = parse_nodes(&nodes_json);
+    if nodes.is_empty() {
+        return Ok(TopRead::NoNodes);
+    }
+    let pods_json = kube.get(&PODS, cancel)?.unwrap_or(Value::Null);
+    let pods = parse_pods(&pods_json);
+    let measured = measure(kube, &nodes, cancel)?;
+    Ok(TopRead::Report {
+        report: Box::new(build_report(&nodes, &pods, &measured)),
+    })
+}
+
+/// [`read_with`] on the target's cluster, opened through the one door (`ClusterAccess::open`,
+/// B60): the desktop's read. The CLI opens its own access, to end its secret phase between the
+/// two (D.4a T46).
+pub fn read(ctx: &Context, target: &TargetRef, cancel: &CancellationToken) -> CoreResult<TopRead> {
+    let access = ClusterAccess::open(ctx, target, cancel)?;
+    read_with(access.kube(), cancel)
+}
+
+/// Read every measurement that is available, recording why for every one that is not: an
+/// unmeasurable cluster still gets its capacity and requests table. Only a cancel or a missing
+/// kubectl ends it.
+fn measure(
+    kube: &dyn Kube,
+    nodes: &[NodeCapacity],
+    cancel: &CancellationToken,
+) -> CoreResult<Measurements> {
+    let mut m = Measurements::default();
+
+    // Both run, a failed first one included, as `top` always read them.
+    match (
+        measured(kube, NODE_METRICS, cancel)?,
+        measured(kube, POD_METRICS, cancel)?,
+    ) {
+        (Ok(n), Ok(p)) => {
+            m.nodes = parse_node_metrics(&n);
+            m.pods = parse_pod_metrics(&p);
+        }
+        (Err(why), _) | (_, Err(why)) => m.cpu_mem_absent = Some(why),
+    }
+
+    // One Summary fetch per node, and one failure is enough to blank the
+    // column: a disk total assembled from some of the nodes is a number
+    // that looks whole and is not.
+    let mut disk_failure = None;
+    for n in nodes {
+        match measured(kube, &summary_path(&n.name), cancel)? {
+            Ok(summary) => {
+                if let Some(used) = summary_node_disk_used(&summary) {
+                    m.node_disk_used.insert(n.name.clone(), used);
+                }
+                m.pod_disk_used.extend(summary_pod_disk_used(&summary));
+            }
+            Err(why) => {
+                disk_failure.get_or_insert(format!("{}: {why}", n.name));
+            }
+        }
+    }
+    if let Some(why) = disk_failure {
+        m.node_disk_used.clear();
+        m.pod_disk_used.clear();
+        m.disk_absent = Some(why);
+    }
+
+    Ok(m)
+}
+
+/// One measurement's raw read, in `top`'s words (B72: kubectl's first line, whole). A read that
+/// got no answer within our own deadline is that measurement's reason too ("no answer within
+/// 12 s", B8 (4)): a measurement never fails `top`.
+fn measured(
+    kube: &dyn Kube,
+    path: &str,
+    cancel: &CancellationToken,
+) -> CoreResult<Result<Value, String>> {
+    match kube.raw(path, cancel) {
+        Err(CoreError::Kube {
+            kind: KubeErrorKind::Unreachable,
+            detail,
+        }) => Ok(Err(detail)),
+        other => other,
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod read_tests;
