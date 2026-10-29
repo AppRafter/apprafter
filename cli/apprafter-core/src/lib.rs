@@ -67,6 +67,7 @@ pub mod status;
 pub mod target;
 pub mod target_ref;
 pub mod tools;
+pub mod top;
 pub mod vault;
 
 pub use cancel::{CancellationToken, Cancelled, Registration};
