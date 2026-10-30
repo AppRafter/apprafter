@@ -1665,3 +1665,167 @@
 .wizard-foot > .btn[data-variant="primary"] {
   padding: 0 16px;
 }
+
+/* Resource packet (WI-668) --------------------------------------------------------------- */
+
+/* The six-number facts table rides the data-table grid; its row headers read as labels, not
+   headings. Styles are inert until a component mounts. The wrapper stacks the scroll box and
+   its footnotes in a column that shrinks with the view, while the table keeps a readable floor
+   and scrolls in its own box on narrow screens. */
+
+.resource-facts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.resource-facts-table {
+  min-width: 760px;
+}
+
+.resource-facts-table tbody th {
+  font-weight: 400;
+  text-align: start;
+}
+
+.resource-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.resource-bars-note {
+  margin: 0;
+  color: var(--fg-faint);
+  font: 400 var(--fs-11-5) var(--font-mono);
+}
+
+.resource-bars-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.resource-legend-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--fg-faint);
+  font: 400 var(--fs-11-5) var(--font-mono);
+}
+
+.resource-legend-key::before {
+  content: "";
+  width: 10px;
+  height: 10px;
+  border-radius: var(--r-4);
+}
+
+.resource-legend-key[data-bucket="platform"]::before {
+  background: var(--seg-platform);
+}
+
+.resource-legend-key[data-bucket="integrated"]::before {
+  background: var(--seg-data);
+}
+
+.resource-legend-key[data-bucket="applications"]::before {
+  background: var(--seg-apps);
+}
+
+.resource-legend-key[data-bucket="other"]::before {
+  background: var(--fg-faint);
+}
+
+.resource-bar-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.resource-bar-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px 12px;
+  min-width: 0;
+}
+
+.resource-bar-name {
+  font: 500 var(--fs-12-5) var(--font-mono);
+}
+
+.resource-bar-numbers {
+  min-width: 0;
+  color: var(--fg-faint);
+  font: 400 var(--fs-11-5) var(--font-mono);
+}
+
+.resource-bar-track {
+  position: relative;
+  display: flex;
+  height: 10px;
+  overflow: hidden;
+  border-radius: var(--r-4);
+  background: var(--surface-2);
+  min-width: 0;
+}
+
+.resource-bar-seg {
+  flex: 0 0 auto;
+  height: 100%;
+}
+
+.resource-bar-seg[data-bucket="platform"] {
+  background: var(--seg-platform);
+}
+
+.resource-bar-seg[data-bucket="integrated"] {
+  background: var(--seg-data);
+}
+
+.resource-bar-seg[data-bucket="applications"] {
+  background: var(--seg-apps);
+}
+
+/* Other keeps a neutral fill and carries a stripe, so an unfamiliar namespace is visibly the
+   odd one out in both themes without a new palette entry. */
+.resource-bar-seg[data-bucket="other"] {
+  background-color: var(--fg-faint);
+  background-image: repeating-linear-gradient(135deg, rgb(0 0 0 / 25%) 0 3px, transparent 3px 6px);
+}
+
+.resource-bar-tick {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--fg);
+  transform: translateX(-50%);
+}
+
+.resource-bar-reason,
+.resource-bars-facts {
+  margin: 0;
+  color: var(--fg-faint);
+  font: 400 var(--fs-11-5) var(--font-mono);
+}
+
+.resource-bar-reason {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.resource-bars-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  min-width: 0;
+}
