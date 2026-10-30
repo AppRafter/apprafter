@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
-// Generated from desktop/ipc/src/lock.rs, app_info.rs and quit.rs by `just desktop-ipc-types`. Do not edit.
+// Generated from desktop/ipc/src/lock.rs, app_info.rs, quit.rs and notifier.rs by `just desktop-ipc-types`. Do not edit.
 
 /** Emitted on every lock transition, with the new `LockState`. */
 export const LOCK_CHANGED = 'lock-changed' as const;
@@ -9,3 +9,15 @@ export const STORE_CHANGED = 'store-changed' as const;
 
 /** Emitted when a quit begins with operations running, with `Quitting`. */
 export const QUITTING = 'quitting' as const;
+
+/** The notifier re-read its targets' pulses; no payload: read `notifier_info` when its handler lands. Dormant: the name is frozen; nothing emits it yet. */
+export const PULSE_CHANGED = 'pulse-changed' as const;
+
+/** The notifier appended to or changed the inbox; no payload: read `inbox_list` when its handler lands. Dormant: the name is frozen; nothing emits it yet. */
+export const INBOX_CHANGED = 'inbox-changed' as const;
+
+/** The window's visibility changed, with `WindowVisibility`. Dormant: the name is frozen; nothing emits it yet. */
+export const WINDOW_VISIBILITY = 'window-visibility' as const;
+
+/** The shell should navigate, with `Navigate`. Dormant: the name is frozen; nothing emits it yet. */
+export const NAVIGATE = 'navigate' as const;

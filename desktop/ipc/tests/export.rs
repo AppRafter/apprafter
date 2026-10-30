@@ -13,12 +13,18 @@
 //! Everything is written to a temporary directory first and copied over the committed one at the
 //! end. ts-rs merges a second type into an existing file by seeking past its own first line, so
 //! it must never see a committed file that carries the SPDX line in front of that one.
+//!
+//! The rendering half is [`render_into`] with [`ts_config`]: an explicit output root in, the
+//! generated files out — no knowledge of the committed destination. [`preview_d5_bindings_manifest`]
+//! renders it into two owned tempdirs and pins the D.5 contract without touching the committed
+//! tree; only `export_the_typescript_bindings` ever removes or copies over the committed one.
 #![cfg(feature = "ts")]
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use apprafter_core::cluster::ClusterReach;
 use apprafter_core::doctor::{
     Check, CheckFix, CheckGroup, CheckId, CheckStatus, DoctorReport, GroupId, RenewWhy,
 };
@@ -32,10 +38,13 @@ use apprafter_core::lock::{
 use apprafter_core::machine::{
     DeprecationView, MachineCatalogue, MachineOfferView, RegionLatency, RegionView,
 };
+use apprafter_core::node::NodeStatus;
+use apprafter_core::platform::PlatformReport;
 use apprafter_core::provider::{SkipReason, TokenCheck, Verification, SUPPORTED_PROVIDERS};
 use apprafter_core::secrets::{CacheKeyView, LockSlotKind, SecretsMode, SlotInfo};
 use apprafter_core::session::{CliDefaultTarget, Identity, WhoamiReport, WhoamiTarget};
 use apprafter_core::ssh::{SshKeyCandidate, SshKeyInfo};
+use apprafter_core::status::{Health, StatusReport};
 use apprafter_core::target::{
     validate_name, CliDefaultPointer, MachineSet, ProvisionedServer, ProvisionedState,
     PublicAddress, SkuCheck, TargetAdded, TargetListReport, TargetRemoved, TargetRenamed,
@@ -44,16 +53,19 @@ use apprafter_core::target::{
 use apprafter_core::tools::{
     HintOs, InstallHint, ToolId, ToolProblem, ToolStatus, ToolchainReport,
 };
+use apprafter_core::top::{Line, LineView, TopRead};
 use apprafter_core::{
     ActivePointerChange, ChangeAction, CoreError, Outcome, PathSource, PlanClass, PlannedChange,
 };
 use apprafter_desktop_ipc::{
     errors, AppInfo, AuthInfo, AuthMethod, AuthOutcome, AutoLock, CancelledBy, CatalogueSourceArg,
-    DraftId, Gesture, LockOffPlan, LockOnPlan, LockReason, LockSectionInfo, LockState, OpEvent,
-    OpId, OpState, OpSummary, Os, OutputStream, PlanView, Quitting, Refresh, SecretsInfo,
-    SessionEvents, Settings, Subscribed, SubscriptionId, TargetAddArgs, Theme, TokenVerified,
-    UiError, UnavailableReason, ALLOWED_WHILE_LOCKED, COMMANDS, LOCK_CHANGED, QUITTING,
-    STORE_CHANGED,
+    CheckGap, DraftId, GapReason, Gesture, InboxId, InboxItem, InboxKind, LiveRead, LockOffPlan,
+    LockOnPlan, LockReason, LockSectionInfo, LockState, Navigate, NavigationSection, NotifierInfo,
+    NotifierState, OpEvent, OpId, OpState, OpSummary, Os, OutputStream, PlanView, Quitting, ReadId,
+    Refresh, SecretsInfo, SessionEvents, Settings, Subscribed, SubscriptionId, TargetAddArgs,
+    TargetPulse, Theme, TokenVerified, UiError, UnavailableReason, WindowVisibility,
+    ALLOWED_WHILE_LOCKED, COMMANDS, INBOX_CHANGED, LOCK_CHANGED, NAVIGATE, PULSE_CHANGED, QUITTING,
+    STORE_CHANGED, WINDOW_VISIBILITY,
 };
 use cli_core::Tier;
 use ts_rs::TS;
@@ -78,12 +90,196 @@ macro_rules! export_all {
 #[test]
 fn export_the_typescript_bindings() {
     let tmp = tempfile::tempdir().unwrap();
-    // `Config::new()`, never `from_env()`: a `TS_RS_*` variable in someone's shell must not
-    // change the committed output. Every u64 here stays below 2^53 (ids, byte counts, epoch
-    // milliseconds), so `number` holds it exactly.
-    let cfg = ts_rs::Config::new()
-        .with_out_dir(tmp.path())
-        .with_large_int("number");
+    let files = render_into(tmp.path());
+
+    let dest = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("src/ipc/generated");
+    if dest.exists() {
+        fs::remove_dir_all(&dest).unwrap();
+    }
+    for file in &files {
+        let to = dest.join(file);
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::copy(tmp.path().join(file), &to).unwrap();
+    }
+}
+
+/// Renders the whole current surface into two independent owned tempdirs and pins the D.5
+/// contract: the same exact file set, byte-identical renders, a sorted FNV1a64 manifest
+/// sidecar inside the retained second root, and the required D.5 files, id aliases and
+/// event names. The preview is self-contained — it performs no product reads or writes, so
+/// it may run concurrently with the installer test; the coordinator's manifest comparison
+/// against the committed tree guards exact old-output compatibility, byte for byte.
+#[test]
+fn preview_d5_bindings_manifest() {
+    let root1 = tempfile::tempdir().unwrap();
+    let root2 = tempfile::tempdir().unwrap();
+    let files1 = render_into(root1.path());
+    let files2 = render_into(root2.path());
+
+    // The manifest sidecar — one `path ⇥ bytes ⇥ fnv1a64` line per generated file, sorted
+    // by path. It lives inside the second root and is not part of the generated set. The
+    // root is kept before any assertion can panic: the parent hashes the retained bytes.
+    let manifest = manifest_lines(root2.path(), &files2);
+    fs::write(root2.path().join("preview-manifest.txt"), &manifest).unwrap();
+    let kept_root = root2.keep();
+    println!("preview kept root: {}", kept_root.display());
+    println!("--- preview-manifest.txt ---");
+    print!("{manifest}");
+
+    // Determinism: two renders of one surface agree exactly, set and bytes.
+    assert_eq!(files1, files2, "two renders disagree on the file set");
+    for file in &files2 {
+        let left = fs::read(root1.path().join(file)).unwrap();
+        let right = fs::read(kept_root.join(file)).unwrap();
+        assert_eq!(left, right, "{}: renders differ", file.display());
+    }
+
+    // Self-contained render: no product reads or writes here. The command surfaces are
+    // pinned at the source and the coordinator's manifest comparison guards exact old
+    // compatibility with the committed tree.
+    assert_eq!(COMMANDS.len(), 42);
+    assert_eq!(ALLOWED_WHILE_LOCKED.len(), 8);
+    assert!(
+        files2.contains(Path::new("commands.ts")),
+        "commands.ts missing"
+    );
+    assert!(
+        files2.contains(Path::new("Outcome.ts")),
+        "Outcome.ts missing"
+    );
+
+    // Every concrete `Outcome<T>` renders the one generic declaration: the JSON-value root
+    // and the node lifecycle's typed outcome agree byte for byte.
+    let outcome_cfg = ts_config(&kept_root);
+    assert_eq!(
+        Outcome::<serde_json::Value>::decl(&outcome_cfg),
+        Outcome::<NodeStatus>::decl(&outcome_cfg),
+    );
+    let outcome = fs::read_to_string(kept_root.join("Outcome.ts")).unwrap();
+    assert!(outcome.contains("export type Outcome<T>"), "{outcome}");
+    assert!(outcome.contains("result: T"), "{outcome}");
+
+    // The required D.5 files: the ten read/health shapes and the eleven notifier DTOs, as
+    // this crate's and the core's own modules declare them, plus both Line wire files:
+    // Line.ts renders through the `ts(as)` view inline, and LineView.ts exists because
+    // LineView is an explicit root (the `ts(as)` dependency is transitive only, never the
+    // view itself). No total count is asserted and no generic-instantiation file is named.
+    let required = [
+        "ReadId.ts",
+        "LiveRead.ts",
+        "Section.ts",
+        "StatusReport.ts",
+        "TopRead.ts",
+        "NodeStatus.ts",
+        "PlatformReport.ts",
+        "ClusterReach.ts",
+        "Health.ts",
+        "Line.ts",
+        "LineView.ts",
+        "CheckGap.ts",
+        "GapReason.ts",
+        "InboxId.ts",
+        "InboxItem.ts",
+        "InboxKind.ts",
+        "Navigate.ts",
+        "NavigationSection.ts",
+        "NotifierInfo.ts",
+        "NotifierState.ts",
+        "TargetPulse.ts",
+        "WindowVisibility.ts",
+    ];
+    for name in required {
+        assert!(
+            files2.contains(Path::new(name)),
+            "D.5 preview is missing {name}"
+        );
+    }
+
+    // The id pins, in the old aliases' own format (`export type OpId = number;`).
+    let inbox_id = fs::read_to_string(kept_root.join("InboxId.ts")).unwrap();
+    assert!(
+        inbox_id.contains("export type InboxId = string;"),
+        "{inbox_id}"
+    );
+    let read_id = fs::read_to_string(kept_root.join("ReadId.ts")).unwrap();
+    assert!(
+        read_id.contains("export type ReadId = number;"),
+        "{read_id}"
+    );
+    let op_id = fs::read_to_string(kept_root.join("OpId.ts")).unwrap();
+    assert!(op_id.contains("export type OpId = number;"), "{op_id}");
+    // The generic envelope: nullable report, epoch-millisecond `at` — `check` already
+    // refuses a bigint in every file.
+    let live_read = fs::read_to_string(kept_root.join("LiveRead.ts")).unwrap();
+    assert!(live_read.contains("report: T | null"), "{live_read}");
+    assert!(live_read.contains("at: number"), "{live_read}");
+    // Both Line wire files must carry the same six-field LineView shape — the four
+    // raw/derived facts typed `number`, the two measured ones nullable (never a bigint:
+    // `check` refuses it in every file). Line.ts renders it through the `ts(as)` view
+    // inline; LineView.ts comes from the explicit root.
+    for file in ["Line.ts", "LineView.ts"] {
+        let line_view = fs::read_to_string(kept_root.join(file)).unwrap();
+        for fact in [
+            "capacity: number",
+            "allocatable: number",
+            "requested: number",
+            "schedulable: number",
+            "inUse: number | null",
+            "free: number | null",
+        ] {
+            assert!(
+                line_view.contains(fact),
+                "{file} lacks {fact}:\n{line_view}"
+            );
+        }
+    }
+    // Seven event declarations, exact: the three old ones and the four dormant
+    // notifier/shell names stage B adds to `events_ts` (frozen; nothing emits them yet).
+    // Set equality refuses an eighth name; the counted declarations refuse a duplicate.
+    let events = fs::read_to_string(kept_root.join("events.ts")).unwrap();
+    let expected: BTreeSet<&str> = BTreeSet::from([
+        "export const LOCK_CHANGED = 'lock-changed' as const;",
+        "export const STORE_CHANGED = 'store-changed' as const;",
+        "export const QUITTING = 'quitting' as const;",
+        "export const PULSE_CHANGED = 'pulse-changed' as const;",
+        "export const INBOX_CHANGED = 'inbox-changed' as const;",
+        "export const WINDOW_VISIBILITY = 'window-visibility' as const;",
+        "export const NAVIGATE = 'navigate' as const;",
+    ]);
+    let declarations: Vec<&str> = events
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("export const "))
+        .collect();
+    assert_eq!(
+        declarations.len(),
+        7,
+        "events.ts does not declare exactly seven events:\n{events}"
+    );
+    let observed: BTreeSet<&str> = declarations.into_iter().collect();
+    assert_eq!(observed, expected);
+}
+
+/// The one ts-rs config for an explicit output root. `Config::new()`, never `from_env()`:
+/// a `TS_RS_*` variable in someone's shell must not change the committed output. Every u64
+/// here stays below 2^53 (ids, byte counts, epoch milliseconds), so `number` holds it
+/// exactly.
+fn ts_config(dir: &Path) -> ts_rs::Config {
+    ts_rs::Config::new()
+        .with_out_dir(dir)
+        .with_large_int("number")
+}
+
+/// Renders the whole current surface into `dir` and returns the generated files, relative
+/// to `dir`, after [`check`] and the SPDX prefix: the ts-rs export of every type, the six
+/// hand-written constant files and the two fixture JSONs. It knows nothing about the
+/// committed destination — every write lands under the `dir` it is given; removing and
+/// copying over the committed tree is `export_the_typescript_bindings`'s job alone.
+fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
+    let cfg = ts_config(dir);
     export_all!(&cfg;
         // settings.rs
         Settings, Theme, AutoLock, Refresh,
@@ -115,45 +311,39 @@ fn export_the_typescript_bindings() {
         SecretsMode, LockSlotKind, SlotInfo, CacheKeyView, LockReport, SlotView, SlotRefusalView,
         UnlockWindow, HolderHardening, HolderUnavailableReason, MachineLimit, HolderBase,
         HolderBaseSource, PasswordAdvice,
+        // apprafter-core + this crate, D.5 (overview §4.12, §4.6): the live-read and notifier
+        // contracts. Core reports as read dependencies, the envelope's concrete reads, the node
+        // lifecycle's typed outcome, and the notifier/inbox/shell DTOs. `Section<T>` arrives
+        // through the dependency closure. `Line` renders LineView's shape via `ts(as)`; both
+        // are explicit roots because that as-dependency is transitive only — it never
+        // visits LineView itself, so LineView must be rooted to emit LineView.ts.
+        LiveRead<StatusReport>, LiveRead<TopRead>, LiveRead<PlatformReport>, ReadId,
+        Outcome<NodeStatus>, NodeStatus, ClusterReach, Health, StatusReport, TopRead,
+        PlatformReport, Line, LineView, NotifierState, NotifierInfo, TargetPulse, InboxId,
+        InboxKind, GapReason, CheckGap, InboxItem, NavigationSection, WindowVisibility, Navigate,
     );
-    fs::write(tmp.path().join("commands.ts"), commands_ts()).unwrap();
-    fs::write(tmp.path().join("errors.ts"), errors_ts()).unwrap();
-    fs::write(tmp.path().join("events.ts"), events_ts()).unwrap();
-    fs::write(tmp.path().join("core-errors.ts"), core_errors_ts()).unwrap();
-    fs::write(tmp.path().join("target.ts"), target_ts()).unwrap();
-    fs::write(tmp.path().join("lock.ts"), lock_ts()).unwrap();
-    fs::create_dir_all(tmp.path().join("fixtures")).unwrap();
-    fs::write(
-        tmp.path().join("fixtures/target-names.json"),
-        target_names_json(),
-    )
-    .unwrap();
-    fs::write(tmp.path().join("fixtures/ui-errors.json"), ui_errors_json()).unwrap();
+    fs::write(dir.join("commands.ts"), commands_ts()).unwrap();
+    fs::write(dir.join("errors.ts"), errors_ts()).unwrap();
+    fs::write(dir.join("events.ts"), events_ts()).unwrap();
+    fs::write(dir.join("core-errors.ts"), core_errors_ts()).unwrap();
+    fs::write(dir.join("target.ts"), target_ts()).unwrap();
+    fs::write(dir.join("lock.ts"), lock_ts()).unwrap();
+    fs::create_dir_all(dir.join("fixtures")).unwrap();
+    fs::write(dir.join("fixtures/target-names.json"), target_names_json()).unwrap();
+    fs::write(dir.join("fixtures/ui-errors.json"), ui_errors_json()).unwrap();
 
-    let files = files_under(tmp.path());
-    check(tmp.path(), &files);
+    let files = files_under(dir);
+    check(dir, &files);
     // JSON has no comment syntax (scripts/check-spdx-headers.sh exempts it).
     for file in files
         .iter()
         .filter(|f| f.extension().is_none_or(|e| e != "json"))
     {
-        let path = tmp.path().join(file);
+        let path = dir.join(file);
         let body = fs::read_to_string(&path).unwrap();
         fs::write(&path, format!("{SPDX}{body}")).unwrap();
     }
-
-    let dest = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("src/ipc/generated");
-    if dest.exists() {
-        fs::remove_dir_all(&dest).unwrap();
-    }
-    for file in &files {
-        let to = dest.join(file);
-        fs::create_dir_all(to.parent().unwrap()).unwrap();
-        fs::copy(tmp.path().join(file), &to).unwrap();
-    }
+    files
 }
 
 /// What the webview relies on, checked before anything is copied.
@@ -223,6 +413,34 @@ fn files_under(root: &Path) -> BTreeSet<PathBuf> {
                 out.insert(path.strip_prefix(root).unwrap().to_path_buf());
             }
         }
+    }
+    out
+}
+
+/// FNV-1a 64: a stable fingerprint for the preview manifest, not a security proof — the
+/// parent re-hashes the retained bytes with SHA-256 later.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// The preview manifest: one `relative path ⇥ byte length ⇥ FNV1a64 hex` line per file,
+/// sorted by path (the set's own order). A sidecar for the retained preview root, never a
+/// generated product output.
+fn manifest_lines(root: &Path, files: &BTreeSet<PathBuf>) -> String {
+    let mut out = String::new();
+    for file in files {
+        let bytes = fs::read(root.join(file)).unwrap();
+        out.push_str(&format!(
+            "{}\t{}\t{:016x}\n",
+            file.display(),
+            bytes.len(),
+            fnv1a64(&bytes)
+        ));
     }
     out
 }
@@ -476,7 +694,7 @@ fn ui_errors_json() -> String {
 
 fn events_ts() -> String {
     format!(
-        "// Generated from desktop/ipc/src/lock.rs, app_info.rs and quit.rs by `just \
+        "// Generated from desktop/ipc/src/lock.rs, app_info.rs, quit.rs and notifier.rs by `just \
          desktop-ipc-types`. Do not edit.\n\
          \n\
          /** Emitted on every lock transition, with the new `LockState`. */\n\
@@ -487,10 +705,30 @@ fn events_ts() -> String {
          export const STORE_CHANGED = {} as const;\n\
          \n\
          /** Emitted when a quit begins with operations running, with `Quitting`. */\n\
-         export const QUITTING = {} as const;\n",
+         export const QUITTING = {} as const;\n\
+         \n\
+         /** The notifier re-read its targets' pulses; no payload: read `notifier_info` when its \
+         handler lands. Dormant: the name is frozen; nothing emits it yet. */\n\
+         export const PULSE_CHANGED = {} as const;\n\
+         \n\
+         /** The notifier appended to or changed the inbox; no payload: read `inbox_list` when \
+         its handler lands. Dormant: the name is frozen; nothing emits it yet. */\n\
+         export const INBOX_CHANGED = {} as const;\n\
+         \n\
+         /** The window's visibility changed, with `WindowVisibility`. Dormant: the name is \
+         frozen; nothing emits it yet. */\n\
+         export const WINDOW_VISIBILITY = {} as const;\n\
+         \n\
+         /** The shell should navigate, with `Navigate`. Dormant: the name is frozen; nothing \
+         emits it yet. */\n\
+         export const NAVIGATE = {} as const;\n",
         ts_string(LOCK_CHANGED),
         ts_string(STORE_CHANGED),
         ts_string(QUITTING),
+        ts_string(PULSE_CHANGED),
+        ts_string(INBOX_CHANGED),
+        ts_string(WINDOW_VISIBILITY),
+        ts_string(NAVIGATE),
     )
 }
 
