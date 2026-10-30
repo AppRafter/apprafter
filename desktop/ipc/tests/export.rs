@@ -5,6 +5,10 @@
 //! (`core-errors.ts`, `target.ts`), the lock's constants (`lock.ts`),
 //! `fixtures/target-names.json`, the core's own answers to the target-name rule, and
 //! `fixtures/ui-errors.json`, the core's own projections of the errors the UI maps to actions.
+//! `fixtures/d5-reports.json` and `fixtures/d5-reports.ts` are the D.5 fixture pack
+//! (WI-663): one serialized `Value`'s pretty body, cut twice — the JSON artifact's own
+//! terminating newline stays outside the TS literal, whose `satisfies` attaches to the
+//! value.
 //!
 //! Running it IS the regeneration: `just desktop-ipc-types`. The output is committed, and
 //! `scripts/check-desktop-ipc-types.sh` (CI, `just desktop-check`) fails when a fresh export
@@ -69,6 +73,11 @@ use apprafter_desktop_ipc::{
 };
 use cli_core::Tier;
 use ts_rs::TS;
+
+/// The D.5 UI fixture pack (WI-663): the sixteen fixed-epoch live reads and their paired
+/// JSON/TS artifacts, built from the core's committed fixture producers.
+#[path = "support/d5_fixtures.rs"]
+mod d5_fixtures;
 
 const SPDX: &str = "// SPDX-License-Identifier: FSL-1.1-Apache-2.0\n";
 /// The prefix every code in [`errors::ALL`] carries; the rest, upper-cased, is its key.
@@ -198,6 +207,23 @@ fn preview_d5_bindings_manifest() {
         );
     }
 
+    // The fixture pack (WI-663): the pack type renders, both paired artifacts land in
+    // `fixtures/`, and the pack's receipt field stays a plain `number` — the semantic
+    // declaration the `satisfies` check later pins. The exact new-output closure is the
+    // parent's preview business; no total file count is asserted here.
+    for name in [
+        "D5FixturePack.ts",
+        "fixtures/d5-reports.json",
+        "fixtures/d5-reports.ts",
+    ] {
+        assert!(
+            files2.contains(Path::new(name)),
+            "the D.5 fixture pack is missing {name}"
+        );
+    }
+    let pack_type = fs::read_to_string(kept_root.join("D5FixturePack.ts")).unwrap();
+    assert!(pack_type.contains("at: number"), "{pack_type}");
+
     // The id pins, in the old aliases' own format (`export type OpId = number;`).
     let inbox_id = fs::read_to_string(kept_root.join("InboxId.ts")).unwrap();
     assert!(
@@ -321,6 +347,9 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         Outcome<NodeStatus>, NodeStatus, ClusterReach, Health, StatusReport, TopRead,
         PlatformReport, Line, LineView, NotifierState, NotifierInfo, TargetPulse, InboxId,
         InboxKind, GapReason, CheckGap, InboxItem, NavigationSection, WindowVisibility, Navigate,
+        // The test-only fixture pack (WI-663): the type the paired `fixtures/d5-reports.ts`
+        // literal `satisfies`-checks against.
+        d5_fixtures::D5FixturePack,
     );
     fs::write(dir.join("commands.ts"), commands_ts()).unwrap();
     fs::write(dir.join("errors.ts"), errors_ts()).unwrap();
@@ -331,6 +360,11 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
     fs::create_dir_all(dir.join("fixtures")).unwrap();
     fs::write(dir.join("fixtures/target-names.json"), target_names_json()).unwrap();
     fs::write(dir.join("fixtures/ui-errors.json"), ui_errors_json()).unwrap();
+    // The D.5 fixture pack (WI-663): both artifacts cut from one serialized `Value` —
+    // `paired_artifacts` returns the pair, never two separately authored truths.
+    let (d5_reports_json, d5_reports_ts) = d5_fixtures::paired_artifacts();
+    fs::write(dir.join("fixtures/d5-reports.json"), d5_reports_json).unwrap();
+    fs::write(dir.join("fixtures/d5-reports.ts"), d5_reports_ts).unwrap();
 
     let files = files_under(dir);
     check(dir, &files);
