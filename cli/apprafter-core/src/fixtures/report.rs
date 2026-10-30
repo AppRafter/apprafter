@@ -48,6 +48,11 @@ use crate::rollup;
 use crate::status::{StatusReport, TargetHeader};
 use crate::top::TopRead;
 
+/// The richer scene producers (WI-669): seventeen typed reader-derived cases for the H1
+/// screens, through the same strict fakes and readers as the cases above — see the child
+/// module for its catalog.
+pub mod ui;
+
 /// The fixtures' fixed epoch (d5-a2's B76): the moment every committed mock is written
 /// from, so a case's whole wire shape stays where it was put.
 pub const FIXED_EPOCH_MS: u64 = 1_700_000_000_000;
