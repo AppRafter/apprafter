@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// WI-664 holds the D.5 contracts to the generated wire facts they sit on: the four dormant event
+// names, and the active command surface (42 registered, 8 allowed while locked) that the ten
+// future D5 commands stay out of. Everything else here is compile-only: exported `Expect<Equal>>
+// witnesses and never-invoked probes that only the project's own `tsc --noEmit` (in `bun run
+// lint`) checks — Bun's transpile-only test run proves none of it, and no probe is ever invoked.
+import { expect, test } from 'bun:test';
+import type { D5Api, D5EventPayloads } from './d5-contracts';
+import { ALLOWED_WHILE_LOCKED, COMMANDS } from './generated/commands';
+import { INBOX_CHANGED, NAVIGATE, PULSE_CHANGED, WINDOW_VISIBILITY } from './generated/events';
+import type { InboxId } from './generated/InboxId';
+import type { InboxItem } from './generated/InboxItem';
+import type { LiveRead } from './generated/LiveRead';
+import type { Navigate } from './generated/Navigate';
+import type { NotifierInfo } from './generated/NotifierInfo';
+import type { OpId } from './generated/OpId';
+import type { PlatformReport } from './generated/PlatformReport';
+import type { ReadId } from './generated/ReadId';
+import type { StatusReport } from './generated/StatusReport';
+import type { TopRead } from './generated/TopRead';
+import type { TopReport } from './generated/TopReport';
+import type { WindowVisibility } from './generated/WindowVisibility';
+
+/** The ten future D5 commands' wire names: frozen here as absent, never registered early. */
+const FUTURE_D5_COMMANDS = [
+  'cluster_status',
+  'cluster_top',
+  'platform_show',
+  'read_cancel',
+  'op_start_node_status',
+  'notifier_info',
+  'notifier_set_target',
+  'inbox_list',
+  'inbox_mark',
+  'inbox_mark_all_read',
+] as const;
+
+test('the four dormant D5 event names are exactly the generated frozen ones', () => {
+  const dormant = [PULSE_CHANGED, INBOX_CHANGED, WINDOW_VISIBILITY, NAVIGATE];
+  expect(dormant).toHaveLength(4);
+  expect(new Set(dormant).size).toBe(4);
+  expect([...dormant].sort()).toEqual([
+    'inbox-changed',
+    'navigate',
+    'pulse-changed',
+    'window-visibility',
+  ]);
+});
+
+test('the generated surface stays 42 commands with 8 locked, and holds none of the ten future D5 commands', () => {
+  expect(COMMANDS).toHaveLength(42);
+  expect(ALLOWED_WHILE_LOCKED).toHaveLength(8);
+  for (const command of FUTURE_D5_COMMANDS) {
+    expect(COMMANDS, command).not.toContain(command);
+    expect(ALLOWED_WHILE_LOCKED, command).not.toContain(command);
+  }
+});
+
+// --- Compile-only witnesses. Type facts, erased before any run: the project's own
+// `tsc --noEmit` is the proof, a passing `bun test` says nothing about them.
+
+export type Equal<X, Y> =
+  (<T>() => T extends X ? 1 : 2) extends <T>() => T extends Y ? 1 : 2 ? true : false;
+export type Expect<T extends true> = T;
+
+export type D5ApiHasExactlyTheTenFutureMethods = Expect<
+  Equal<
+    keyof D5Api,
+    | 'clusterStatus'
+    | 'clusterTop'
+    | 'platformShow'
+    | 'readCancel'
+    | 'opStartNodeStatus'
+    | 'notifierInfo'
+    | 'notifierSetTarget'
+    | 'inboxList'
+    | 'inboxMark'
+    | 'inboxMarkAllRead'
+  >
+>;
+
+export type ClusterStatusTakesTargetAndReadId = Expect<
+  Equal<Parameters<D5Api['clusterStatus']>, [target: string, readId: ReadId]>
+>;
+export type ClusterStatusAnswersTheStatusRead = Expect<
+  Equal<ReturnType<D5Api['clusterStatus']>, Promise<LiveRead<StatusReport>>>
+>;
+export type ClusterTopTakesTargetAndReadId = Expect<
+  Equal<Parameters<D5Api['clusterTop']>, [target: string, readId: ReadId]>
+>;
+export type ClusterTopAnswersTheTopRead = Expect<
+  Equal<ReturnType<D5Api['clusterTop']>, Promise<LiveRead<TopRead>>>
+>;
+export type PlatformShowTakesTargetAndReadId = Expect<
+  Equal<Parameters<D5Api['platformShow']>, [target: string, readId: ReadId]>
+>;
+export type PlatformShowAnswersThePlatformRead = Expect<
+  Equal<ReturnType<D5Api['platformShow']>, Promise<LiveRead<PlatformReport>>>
+>;
+export type ReadCancelTakesReadId = Expect<
+  Equal<Parameters<D5Api['readCancel']>, [readId: ReadId]>
+>;
+export type ReadCancelAnswersNothing = Expect<
+  Equal<ReturnType<D5Api['readCancel']>, Promise<void>>
+>;
+export type OpStartNodeStatusTakesTarget = Expect<
+  Equal<Parameters<D5Api['opStartNodeStatus']>, [target: string]>
+>;
+export type OpStartNodeStatusAnswersOpId = Expect<
+  Equal<ReturnType<D5Api['opStartNodeStatus']>, Promise<OpId>>
+>;
+export type NotifierInfoTakesNothing = Expect<Equal<Parameters<D5Api['notifierInfo']>, []>>;
+export type NotifierInfoAnswersTheNotifier = Expect<
+  Equal<ReturnType<D5Api['notifierInfo']>, Promise<NotifierInfo>>
+>;
+export type NotifierSetTargetTakesTargetAndEnabled = Expect<
+  Equal<Parameters<D5Api['notifierSetTarget']>, [target: string, enabled: boolean]>
+>;
+export type NotifierSetTargetAnswersNothing = Expect<
+  Equal<ReturnType<D5Api['notifierSetTarget']>, Promise<void>>
+>;
+export type InboxListTakesNothing = Expect<Equal<Parameters<D5Api['inboxList']>, []>>;
+export type InboxListAnswersItems = Expect<
+  Equal<ReturnType<D5Api['inboxList']>, Promise<InboxItem[]>>
+>;
+export type InboxMarkTakesIdsAndRead = Expect<
+  Equal<Parameters<D5Api['inboxMark']>, [ids: InboxId[], read: boolean]>
+>;
+export type InboxMarkAnswersNothing = Expect<Equal<ReturnType<D5Api['inboxMark']>, Promise<void>>>;
+export type InboxMarkAllReadTakesNothing = Expect<Equal<Parameters<D5Api['inboxMarkAllRead']>, []>>;
+export type InboxMarkAllReadAnswersNothing = Expect<
+  Equal<ReturnType<D5Api['inboxMarkAllRead']>, Promise<void>>
+>;
+
+export type GeneratedReadIdsAreBareNumbers = Expect<Equal<ReadId, number>>;
+export type GeneratedInboxIdsAreBareStrings = Expect<Equal<InboxId, string>>;
+export type GeneratedOpIdsAreBareNumbers = Expect<Equal<OpId, number>>;
+
+export type D5EventKeysAreTheFourDormantNames = Expect<
+  Equal<
+    keyof D5EventPayloads,
+    typeof PULSE_CHANGED | typeof INBOX_CHANGED | typeof WINDOW_VISIBILITY | typeof NAVIGATE
+  >
+>;
+export type PulseHintCarriesNoSnapshot = Expect<Equal<D5EventPayloads[typeof PULSE_CHANGED], void>>;
+export type InboxHintCarriesNoSnapshot = Expect<Equal<D5EventPayloads[typeof INBOX_CHANGED], void>>;
+export type WindowVisibilityPayloadIsTyped = Expect<
+  Equal<D5EventPayloads[typeof WINDOW_VISIBILITY], WindowVisibility>
+>;
+export type NavigatePayloadIsTyped = Expect<Equal<D5EventPayloads[typeof NAVIGATE], Navigate>>;
+
+// --- Cold negative witnesses: never invoked, imported by nothing that runs. Each directive
+// silences exactly one error the frozen surface must keep raising; loosening the surface turns
+// the directive unused, and `tsc --noEmit` then fails with TS2578.
+
+export const probeOldTopReportInnerResult = (api: D5Api): Promise<LiveRead<TopReport>> =>
+  // @ts-expect-error clusterTop answers LiveRead<TopRead>; the old inner TopReport read is gone
+  api.clusterTop('fixture-prod', 1);
+
+export const probeMissingMember = (partial: Omit<D5Api, 'clusterStatus'>): D5Api =>
+  // @ts-expect-error a D5Api without clusterStatus is not a D5Api
+  partial;
+
+export const probeInboxListExtraArg = (api: D5Api): Promise<InboxItem[]> =>
+  // @ts-expect-error inboxList takes no target or filter argument
+  api.inboxList('fixture-prod');
+
+export const probeInboxMarkAllReadExtraArg = (api: D5Api): Promise<void> =>
+  // @ts-expect-error inboxMarkAllRead takes no target argument
+  api.inboxMarkAllRead('fixture-prod');
+
+export const probeStringReadId = (api: D5Api): Promise<void> =>
+  // @ts-expect-error a ReadId is a bare number, never a string
+  api.readCancel('read-1');
+
+export const probeNumericInboxIds = (api: D5Api): Promise<void> =>
+  // @ts-expect-error an InboxId is a bare string, never a number
+  api.inboxMark([1, 2], true);
+
+export const probePulseSnapshot = (info: NotifierInfo): void => {
+  // @ts-expect-error the pulse hint stays a hint: no pushed snapshot payload
+  const hint: D5EventPayloads[typeof PULSE_CHANGED] = info;
+  void hint;
+};
+
+export const probeInboxSnapshot = (items: InboxItem[]): void => {
+  // @ts-expect-error the inbox hint stays a hint: no pushed snapshot payload
+  const hint: D5EventPayloads[typeof INBOX_CHANGED] = items;
+  void hint;
+};
