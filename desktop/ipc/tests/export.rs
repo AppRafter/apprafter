@@ -10,6 +10,9 @@
 //! terminating newline stays outside the TS literal, whose `satisfies` attaches to the
 //! value. `fixtures/h1-access.json` and `fixtures/h1-access.ts` are the H1 access-state
 //! pack (WI-665): the same one-`Value`-cut-twice discipline for the nine access scenes.
+//! `fixtures/h1-screens.json` and `fixtures/h1-screens.ts` are the H1 screen pack
+//! (WI-670): the same discipline for the fifty family answers the H1 screens read, with
+//! the access pack's own target and fence sample.
 //!
 //! Running it IS the regeneration: `just desktop-ipc-types`. The output is committed, and
 //! `scripts/check-desktop-ipc-types.sh` (CI, `just desktop-check`) fails when a fresh export
@@ -85,6 +88,14 @@ mod d5_fixtures;
 /// fixture producers and error projections, with their paired JSON/TS artifacts.
 #[path = "support/h1_access_fixtures.rs"]
 mod h1_access_fixtures;
+
+/// The H1 screen pack (WI-670): the fifty fixed-epoch family answers the H1 screens
+/// read — the D.5 pack's sixteen cases moved unchanged, the core's seventeen richer
+/// scenes through the real envelope constructors, the explicit constructor-only error
+/// projections, and the access pack's own target and fence — with their paired JSON/TS
+/// artifacts.
+#[path = "support/h1_screen_fixtures.rs"]
+mod h1_screen_fixtures;
 
 const SPDX: &str = "// SPDX-License-Identifier: FSL-1.1-Apache-2.0\n";
 /// The prefix every code in [`errors::ALL`] carries; the rest, upper-cased, is its key.
@@ -248,6 +259,23 @@ fn preview_d5_bindings_manifest() {
     let h1_type = fs::read_to_string(kept_root.join("H1AccessFixtures.ts")).unwrap();
     assert!(h1_type.contains("at: number"), "{h1_type}");
 
+    // The H1 screen pack (WI-670): the pack type renders, both paired artifacts land in
+    // `fixtures/`, and the receipt field stays a plain `number` — the semantic
+    // declaration the `satisfies` check later pins. Presence and shape only: the exact
+    // new-output closure is the parent's preview business; no total count is asserted.
+    for name in [
+        "H1ScreenFixtures.ts",
+        "fixtures/h1-screens.json",
+        "fixtures/h1-screens.ts",
+    ] {
+        assert!(
+            files2.contains(Path::new(name)),
+            "the H1 screen pack is missing {name}"
+        );
+    }
+    let h1_screen_type = fs::read_to_string(kept_root.join("H1ScreenFixtures.ts")).unwrap();
+    assert!(h1_screen_type.contains("at: number"), "{h1_screen_type}");
+
     // The id pins, in the old aliases' own format (`export type OpId = number;`).
     let inbox_id = fs::read_to_string(kept_root.join("InboxId.ts")).unwrap();
     assert!(
@@ -371,11 +399,12 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         Outcome<NodeStatus>, NodeStatus, ClusterReach, Health, StatusReport, TopRead,
         PlatformReport, Line, LineView, NotifierState, NotifierInfo, TargetPulse, InboxId,
         InboxKind, GapReason, CheckGap, InboxItem, NavigationSection, WindowVisibility, Navigate,
-        // The test-only fixture packs (WI-663, WI-665): the types the paired
-        // `fixtures/d5-reports.ts` and `fixtures/h1-access.ts` literals `satisfies`-check
-        // against.
+        // The test-only fixture packs (WI-663, WI-665, WI-670): the types the paired
+        // `fixtures/d5-reports.ts`, `fixtures/h1-access.ts` and `fixtures/h1-screens.ts`
+        // literals `satisfies`-check against.
         d5_fixtures::D5FixturePack,
         h1_access_fixtures::H1AccessFixtures,
+        h1_screen_fixtures::H1ScreenFixtures,
     );
     fs::write(dir.join("commands.ts"), commands_ts()).unwrap();
     fs::write(dir.join("errors.ts"), errors_ts()).unwrap();
@@ -396,6 +425,11 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
     let (h1_access_json, h1_access_ts) = h1_access_fixtures::paired_artifacts();
     fs::write(dir.join("fixtures/h1-access.json"), h1_access_json).unwrap();
     fs::write(dir.join("fixtures/h1-access.ts"), h1_access_ts).unwrap();
+    // The H1 screen pack (WI-670): both artifacts cut from one serialized `Value`, the
+    // same one-pair discipline as the packs above.
+    let (h1_screens_json, h1_screens_ts) = h1_screen_fixtures::paired_artifacts();
+    fs::write(dir.join("fixtures/h1-screens.json"), h1_screens_json).unwrap();
+    fs::write(dir.join("fixtures/h1-screens.ts"), h1_screens_ts).unwrap();
 
     let files = files_under(dir);
     check(dir, &files);
