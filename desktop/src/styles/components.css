@@ -2095,3 +2095,95 @@
   font: 400 var(--fs-10-5) var(--font-mono);
   white-space: nowrap;
 }
+
+.nodes-grid {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  min-width: 0;
+}
+
+.nodes-wide {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+
+.nodes-chooser {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 16px;
+  min-width: 0;
+}
+
+.nodes-chooser-label {
+  color: var(--fg-muted);
+  font: 500 var(--fs-12) var(--font-sans);
+}
+
+.nodes-local-state {
+  margin: 0;
+  color: var(--fg-muted);
+  font: 400 var(--fs-12) var(--font-sans);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.nodes-note {
+  margin: 8px 0 0;
+  color: var(--fg-faint);
+  font: 400 var(--fs-11-5) var(--font-mono);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.nodes-prev-title {
+  margin: 16px 0 4px;
+  color: var(--fg);
+  font: 500 var(--fs-12-5) var(--font-sans);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.nodes-page .card {
+  min-width: 0;
+}
+
+.nodes-page .row .row-value {
+  overflow: visible;
+  white-space: normal;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.nodes-page .row .row-label,
+.nodes-page .row .row-sub {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.nodes-chooser .seg {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+/* The Nodes page's own pill cells: a long cached-pressure label reflows inside its value
+   column instead of overflowing into the neighbouring card, and the pill's background grows
+   with it. The dot keeps its width and the tone its meaning; no other pill changes. */
+.nodes-page .row .row-value .pill {
+  max-width: 100%;
+  min-width: 0;
+  height: auto;
+  min-height: var(--h-22);
+  padding: 2px 8px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.3;
+}
+
+.nodes-page .row .row-value .pill-dot {
+  flex-shrink: 0;
+}
