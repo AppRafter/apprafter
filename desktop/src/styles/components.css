@@ -1829,3 +1829,58 @@
   gap: 4px 16px;
   min-width: 0;
 }
+
+/* Platform screen (WI-671) --------------------------------------------------------------- */
+
+/* The facts-only Platform page. Styles are inert until the screen mounts. The grid lays the
+   small fact cards side by side while the wide fact tables take the whole row; every track
+   shrinks with the view instead of widening the page. */
+
+.platform-grid {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  align-items: start;
+  min-width: 0;
+}
+
+.platform-grid > .platform-wide {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+
+.platform-grid .card {
+  min-width: 0;
+}
+
+/* The fact tables keep a readable floor and scroll in their own box: a long reason or message
+   wraps inside its cell instead of pushing the page wide or vanishing under the table's
+   ellipsis. */
+.platform-table {
+  min-width: 720px;
+}
+
+.platform-grid .platform-table tbody tr td {
+  overflow: hidden;
+  white-space: normal;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+}
+
+/* The rollback marker: a quiet label, not a verdict tone. */
+.platform-not-current {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-4);
+  color: var(--fg-muted);
+  font: 400 var(--fs-10-5) var(--font-mono);
+  white-space: nowrap;
+}
+
+.platform-more {
+  margin: 6px 2px 0;
+  color: var(--fg-faint);
+  font: 400 var(--fs-11-5) var(--font-mono);
+}
