@@ -1,0 +1,644 @@
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// The Overview page (WI-672) against the generated H1 fixture pack only: the named status and
+// top fixtures narrow through their own LiveRead guards, the catalog ids are read from the
+// pack's own status/top maps (a wrong id fails to compile at the closed-key guard), and the
+// id lists are asserted equal to Object.keys of those maps, so a future fixture addition can
+// never silently drop coverage. No envelope, report or error object is ever built here — the
+// only literals are the screen's local UI read union, the spies and machineSku:null. The
+// clock is a fixed offset from the pack's own receipt time, never wall time.
+import { describe, expect, mock, test } from 'bun:test';
+import { render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { H1_SCREEN_FIXTURES } from '../../ipc/generated/fixtures/h1-screens';
+import type { LiveRead } from '../../ipc/generated/LiveRead';
+import type { StatusReport } from '../../ipc/generated/StatusReport';
+import type { TopRead } from '../../ipc/generated/TopRead';
+import type { AccessActions } from '../access/AccessState';
+import { OverviewScreen, type OverviewScreenProps } from './OverviewScreen';
+
+const pack = H1_SCREEN_FIXTURES;
+
+type StatusFixtureId = keyof typeof pack.status;
+type TopFixtureId = keyof typeof pack.top;
+
+// The clock the page is given: fixed offsets from the pack's own receipt time, never wall time.
+const NOW = pack.at + 90_000;
+const LATER = pack.at + 172_800_000;
+const CONTACT = pack.at - 90_000;
+
+/** Every status catalog id in the pack, read from it — none guessed, none dropped. */
+const STATUS_IDS: readonly StatusFixtureId[] = [
+  'status-approvals-pending',
+  'status-applications-attention',
+  'status-applications-forbidden',
+  'status-backup-not-known',
+  'status-backup-not-reported',
+  'status-backup-working',
+  'status-backups-failing',
+  'status-healthy',
+  'status-naming-forbidden',
+  'status-not-bootstrapped',
+  'status-plans-forbidden',
+  'status-platform-forbidden',
+  'status-unauthorized',
+  'status-unreachable',
+  'status-upgrade-available',
+  'status-ctor-failed',
+  'status-ctor-no-cluster-not-cached',
+  'status-ctor-no-cluster-not-provisioned',
+  'status-ctor-store-refused',
+  'status-ctor-tool-missing',
+];
+
+/** Every top catalog id in the pack, read from it — the absences included. */
+const TOP_IDS: readonly TopFixtureId[] = [
+  'top-cpu-overcommitted',
+  'top-measured-with-other',
+  'top-unmeasured-with-other',
+  'top-not-ready-cordoned',
+  'top-no-nodes',
+  'top-no-node-list',
+  'top-forbidden',
+  'top-ctor-failed',
+  'top-ctor-no-cluster-not-cached',
+  'top-ctor-no-cluster-not-provisioned',
+  'top-ctor-store-refused',
+  'top-ctor-tool-missing',
+  'top-store-refused',
+  'top-unauthorized',
+  'top-unreachable',
+];
+
+/** A closed-key lookup: an id outside the pack's own map fails to compile, never invents. */
+function statusReadOf(id: StatusFixtureId): LiveRead<StatusReport> {
+  const read = pack.status[id];
+  if (read === undefined) throw new Error(`${id} is a status catalog id`);
+  return read;
+}
+
+function topReadOf(id: TopFixtureId): LiveRead<TopRead> {
+  const read = pack.top[id];
+  if (read === undefined) throw new Error(`${id} is a top catalog id`);
+  return read;
+}
+
+const actions = (): AccessActions => ({
+  retry: mock(),
+  doctor: mock(),
+  openTarget: mock(),
+  toolchain: mock(),
+});
+
+function renderScreen(props: {
+  statusRead: OverviewScreenProps['statusRead'];
+  topRead?: OverviewScreenProps['topRead'];
+  now?: number;
+}) {
+  const acts = actions();
+  const view = render(
+    <OverviewScreen
+      target={pack.target}
+      now={props.now ?? NOW}
+      lastContact={CONTACT}
+      actions={acts}
+      statusRead={props.statusRead}
+      topRead={props.topRead ?? { status: 'pending' }}
+      machineSku={null}
+    />,
+  );
+  return { acts, view };
+}
+
+function cardOf(title: string): HTMLElement {
+  const card = screen.getByRole('heading', { name: title }).closest('section');
+  if (card === null) throw new Error(`the ${title} card renders`);
+  return card;
+}
+
+function rowCells(table: HTMLElement, index: number): Array<string> {
+  const row = within(table).getAllByRole('row')[index];
+  if (row === undefined) throw new Error(`row ${index} renders`);
+  return within(row)
+    .getAllByRole('cell')
+    .map((cell) => cell.textContent ?? '');
+}
+
+describe('OverviewScreen', () => {
+  test('a pending primary status hides even a ready node and resource read', () => {
+    const { view } = renderScreen({
+      statusRead: { status: 'pending' },
+      topRead: { status: 'ready', value: topReadOf('top-measured-with-other') },
+    });
+    expect(screen.getByRole('heading', { name: 'Reading status…' })).toBeDefined();
+    expect(view.container.querySelector('.card')).toBeNull();
+    expect(view.container.querySelector('table')).toBeNull();
+    expect(view.container.textContent ?? '').not.toContain('skunkworks');
+  });
+
+  test('the primary fence rejection hides every fact, including a ready top read', () => {
+    const { acts, view } = renderScreen({
+      statusRead: { status: 'error', error: pack.fence },
+      topRead: { status: 'ready', value: topReadOf('top-measured-with-other') },
+    });
+    expect(screen.getByRole('heading', { name: 'Live reads are off in this build' })).toBeDefined();
+    const fenceText =
+      'This development build reads clusters only of a store inside APPRAFTER_SANDBOX.';
+    expect(screen.getByText(fenceText)).toBeDefined();
+    expect(view.container.querySelector('.card')).toBeNull();
+    expect(view.container.querySelectorAll('button')).toHaveLength(0);
+    expect(view.container.textContent ?? '').not.toContain('skunkworks');
+    expect(acts.retry).not.toHaveBeenCalled();
+    expect(acts.doctor).not.toHaveBeenCalled();
+  });
+
+  test('a generic rejected primary read is the couldn’t-read panel, never facts', async () => {
+    const failed = statusReadOf('status-unreachable');
+    if (failed.reach.status !== 'unreachable') throw new Error('the fixture’s read is unreachable');
+    const { acts, view } = renderScreen({
+      statusRead: { status: 'error', error: failed.reach.error },
+      topRead: { status: 'ready', value: topReadOf('top-measured-with-other') },
+    });
+    expect(screen.getByRole('heading', { name: 'Couldn’t read fixture-prod' })).toBeDefined();
+    expect(
+      screen.getByText('the cluster API request failed (unreachable): no answer within 12 s'),
+    ).toBeDefined();
+    expect(view.container.querySelector('.card')).toBeNull();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    await user.click(screen.getByRole('button', { name: 'Run doctor' }));
+    expect(acts.retry).toHaveBeenCalledTimes(1);
+    expect(acts.doctor).toHaveBeenCalledTimes(1);
+  });
+
+  test('every status catalog answer keys its own surface, and a non-reached cluster hides the secondary read too', () => {
+    // List exhaustion: the test's own id set is the pack's whole status map.
+    const sortedStatusIds: Array<string> = [...STATUS_IDS].sort();
+    expect(sortedStatusIds).toEqual(Object.keys(pack.status).sort());
+    const tags = new Set(STATUS_IDS.map((id) => statusReadOf(id).reach.status));
+    const reachTags = [
+      'failed',
+      'no_cluster',
+      'not_bootstrapped',
+      'reached',
+      'store_refused',
+      'tool_missing',
+      'unauthorized',
+      'unreachable',
+    ];
+    const sortedStatusTags: Array<string> = [...tags].sort();
+    expect(sortedStatusTags).toEqual(reachTags.sort());
+    const whys = new Set<string>();
+    for (const id of STATUS_IDS) {
+      const reach = statusReadOf(id).reach;
+      if (reach.status === 'no_cluster') whys.add(reach.why);
+    }
+    expect([...whys].sort()).toEqual(['not_cached', 'not_provisioned']);
+    for (const id of STATUS_IDS) {
+      const read = statusReadOf(id);
+      const acts = actions();
+      const { container, unmount } = render(
+        <OverviewScreen
+          target={pack.target}
+          now={NOW}
+          lastContact={CONTACT}
+          actions={acts}
+          statusRead={{ status: 'ready', value: read }}
+          topRead={{ status: 'ready', value: topReadOf('top-measured-with-other') }}
+          machineSku={null}
+        />,
+      );
+      if (read.reach.status === 'reached') {
+        expect(container.querySelector('.card'), id).not.toBeNull();
+        expect(container.querySelector('.state-panel'), id).toBeNull();
+      } else {
+        // B78: the reach alone decides access. A carried partial report (status-unauthorized,
+        // status-unreachable) shows nothing, and the ready top read is hidden with it.
+        expect(container.querySelector('.card'), id).toBeNull();
+        expect(container.querySelector('.state-panel'), id).not.toBeNull();
+        expect(container.textContent ?? '', id).not.toContain('skunkworks');
+        expect(acts.retry, id).not.toHaveBeenCalled();
+        expect(acts.openTarget, id).not.toHaveBeenCalled();
+      }
+      unmount();
+    }
+  });
+
+  test('the global health pill is Core’s own verdict, and the upgrade line is the summary’s own report', () => {
+    const healthy = renderScreen({
+      statusRead: { status: 'ready', value: statusReadOf('status-healthy') },
+    });
+    const healthyPill = cardOf('Health').querySelector('.pill');
+    expect(healthyPill?.getAttribute('data-tone')).toBe('ok');
+    expect(healthyPill?.textContent).toBe('OK');
+    const healthyText = healthy.view.container.textContent ?? '';
+    expect(healthyText.includes('Upgrade available (reported)')).toBe(false);
+    healthy.view.unmount();
+
+    const upgrade = renderScreen({
+      statusRead: { status: 'ready', value: statusReadOf('status-upgrade-available') },
+    });
+    const upgradeText = upgrade.view.container.textContent ?? '';
+    expect(upgradeText).toContain('Upgrade available (reported)');
+    expect(upgradeText).toContain('1.5.0');
+    upgrade.view.unmount();
+
+    renderScreen({
+      statusRead: { status: 'ready', value: statusReadOf('status-backups-failing') },
+    });
+    const failingPill = cardOf('Health').querySelector('.pill');
+    expect(failingPill?.getAttribute('data-tone')).toBe('err');
+    expect(failingPill?.textContent).toBe('FAILING');
+  });
+
+  test('pending approvals show their raw details and ages, and no Review action', () => {
+    const { acts, view } = renderScreen({
+      statusRead: { status: 'ready', value: statusReadOf('status-approvals-pending') },
+    });
+    const card = cardOf('Approvals');
+    expect(card.querySelector('.card-note')?.textContent).toBe('2');
+    expect(screen.getByText('2 waiting for a decision')).toBeDefined();
+    expect(screen.getByText('shop/docs-migration')).toBeDefined();
+    expect(screen.getByText('shop/keys-rotation')).toBeDefined();
+    const text = view.container.textContent ?? '';
+    expect(text).toContain('classification destructive');
+    expect(text).toContain('classification Unknown');
+    expect(text).toContain('2023-11-14T19:13:20Z · 3 h ago');
+    expect(view.container.querySelectorAll('button')).toHaveLength(0);
+    expect(acts.retry).not.toHaveBeenCalled();
+  });
+
+  test('a refused plans section keeps the count unknown and shows the source detail, never a zero', () => {
+    const { view } = renderScreen({
+      statusRead: { status: 'ready', value: statusReadOf('status-plans-forbidden') },
+    });
+    const card = cardOf('Approvals');
+    expect(card.querySelector('.card-note')?.textContent).toBe('?');
+    expect(
+      screen.getByText(
+        'Approval state unknown — Error from server (Forbidden): migrationplans.apprafter.io is forbidden',
+      ),
+    ).toBeDefined();
+    const text = view.container.textContent ?? '';
+    expect(text).not.toContain('0 waiting');
+    expect(text).not.toContain('Review');
+  });
+
+  test('a refused applications section stays unknown with its reason, and the other cards survive', () => {
+    const { view } = renderScreen({
+      statusRead: { status: 'ready', value: statusReadOf('status-applications-forbidden') },
+    });
+    const card = cardOf('Applications');
+    expect(card.querySelector('.card-note')?.textContent).toBe('?');
+    expect(
+      screen.getByText(
+        'Application state unknown — Error from server (Forbidden): application.apprafter.io is forbidden',
+      ),
+    ).toBeDefined();
+    const text = view.container.textContent ?? '';
+    expect(text).not.toContain('Checked');
+    expect(text).not.toContain('Pinned to a digest');
+    expect(cardOf('Health')).toBeDefined();
+    expect(cardOf('Platform')).toBeDefined();
+    expect(cardOf('Approvals')).toBeDefined();
+    expect(view.container.textContent ?? '').toContain('1.4.2');
+  });
+
+  test('a refused platform section localizes its failure; backups and conditions stay unknown, the rest survives', () => {
+    const { view } = renderScreen({
+      statusRead: { status: 'ready', value: statusReadOf('status-platform-forbidden') },
+    });
+    const detail =
+      'Error from server (Forbidden): platformstacks.apprafter.io "default" is forbidden';
+    expect(screen.getByText(`The platform stack was not read — ${detail}`)).toBeDefined();
+    expect(screen.getByText(`Backup state unknown — ${detail}`)).toBeDefined();
+    expect(screen.getByText(`The reported conditions were not read — ${detail}`)).toBeDefined();
+    // Known zeros stay known: the plans and applications were read and are empty here.
+    expect(cardOf('Applications').querySelector('.card-note')?.textContent).toBe(
+      '0 reporting problems or held',
+    );
+    expect(screen.getByText('No plans are waiting for a decision')).toBeDefined();
+    expect(view.container.textContent ?? '').toContain(detail);
+  });
+
+  test('a working backup shows its verdict and its raw last success', () => {
+    const { view } = renderScreen({
+      statusRead: { status: 'ready', value: statusReadOf('status-backup-working') },
+    });
+    const card = cardOf('Backups');
+    expect(within(card).getByText('Working')).toBeDefined();
+    expect(within(card).getByText('2023-11-14T19:13:20Z · 3 h ago')).toBeDefined();
+    expect((view.container.textContent ?? '').includes('Last success')).toBe(true);
+  });
+
+  test('a failing backup is an error tone with reason and since, and Core’s retention warning shows raw', () => {
+    const { view } = renderScreen({
+      statusRead: { status: 'ready', value: statusReadOf('status-backups-failing') },
+    });
+    const card = cardOf('Backups');
+    expect(card.querySelector('.pill')?.getAttribute('data-tone')).toBe('err');
+    expect(within(card).getByText('Failing')).toBeDefined();
+    expect(within(card).getByText('RunnerOOMKilled')).toBeDefined();
+    expect(within(card).getByText('2023-11-14T19:13:20Z · 3 h ago')).toBeDefined();
+    expect(within(card).getByText('Retention needs attention')).toBeDefined();
+    expect(within(card).getByText(/PruneFailed/)).toBeDefined();
+    expect(within(card).getByText(/the last prune failed/)).toBeDefined();
+    expect(within(card).getByText('Last prune')).toBeDefined();
+    expect(within(card).getByText('Not reported')).toBeDefined();
+    expect((view.container.textContent ?? '').includes('BackupRetention')).toBe(true);
+  });
+
+  test('not-known, not-reported and disabled backups stay distinct, and none of them reads as green', () => {
+    const notKnown = renderScreen({
+      statusRead: { status: 'ready', value: statusReadOf('status-backup-not-known') },
+    });
+    const notKnownCard = cardOf('Backups');
+    expect(within(notKnownCard).getByText('Not known')).toBeDefined();
+    expect(within(notKnownCard).getByText('AwaitingFirstRun')).toBeDefined();
+    expect(notKnownCard.querySelector('.pill[data-tone="ok"]')).toBeNull();
+    notKnown.view.unmount();
+
+    const notReported = renderScreen({
+      statusRead: { status: 'ready', value: statusReadOf('status-backup-not-reported') },
+    });
+    const notReportedCard = cardOf('Backups');
+    expect(within(notReportedCard).getByText('Not reported')).toBeDefined();
+    expect((notReportedCard.textContent ?? '').includes('stale')).toBe(false);
+    expect(notReportedCard.querySelector('.pill[data-tone="ok"]')).toBeNull();
+    notReported.view.unmount();
+
+    const disabled = renderScreen({
+      statusRead: { status: 'ready', value: statusReadOf('status-healthy') },
+    });
+    const disabledCard = cardOf('Backups');
+    expect(within(disabledCard).getByText('Not enabled')).toBeDefined();
+    expect(disabledCard.querySelector('.pill[data-tone="ok"]')).toBeNull();
+    disabled.view.unmount();
+  });
+
+  test('a failed naming read reads as registration unknown, never unclaimed; Show all reveals the true unclaimed row', async () => {
+    const naming = renderScreen({
+      statusRead: { status: 'ready', value: statusReadOf('status-naming-forbidden') },
+    });
+    expect(screen.getByText('shop/shop-api')).toBeDefined();
+    expect(screen.getByText('Registration unknown — names could not be read')).toBeDefined();
+    expect(screen.getByText('Application registration names could not be read')).toBeDefined();
+    const namingText = naming.view.container.textContent ?? '';
+    expect(namingText.includes('Unclaimed application')).toBe(false);
+    naming.view.unmount();
+
+    renderScreen({
+      statusRead: { status: 'ready', value: statusReadOf('status-applications-attention') },
+    });
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Show all 12' }));
+    expect(screen.getByText('shop/workload-11')).toBeDefined();
+    expect(screen.getByText('Unclaimed application')).toBeDefined();
+    expect(screen.getByText('app-00 · prod')).toBeDefined();
+  });
+
+  test('the capped attention list stays Core-ordered, one row per workload, and expands locally only', async () => {
+    const { acts, view } = renderScreen({
+      statusRead: { status: 'ready', value: statusReadOf('status-applications-attention') },
+    });
+    const card = cardOf('Applications');
+    expect(card.querySelector('.card-note')?.textContent).toBe('12 reporting problems or held');
+    const attention = within(card).getByRole('list', { name: 'Needs attention' });
+    expect(within(attention).getAllByText(/^shop\/workload-/)).toHaveLength(10);
+    expect(within(card).getByText('… and 2 more')).toBeDefined();
+    expect(within(card).queryByText('shop/workload-11')).toBeNull();
+    // The held and the newest fact share workload-00's single row.
+    const first = within(attention).getByText('shop/workload-00').closest('li');
+    if (first === null) throw new Error('the first problem row renders');
+    expect((first.textContent ?? '').includes('Held: EnvSecretMissing')).toBe(true);
+    expect((first.textContent ?? '').includes('Newest: OOMKilled')).toBe(true);
+    expect(within(card).getByText('Pinned to a digest (1)')).toBeDefined();
+    expect((view.container.textContent ?? '').includes('sha256:1111')).toBe(true);
+    expect(acts.retry).not.toHaveBeenCalled();
+    expect(acts.doctor).not.toHaveBeenCalled();
+    expect(acts.openTarget).not.toHaveBeenCalled();
+    expect(acts.toolchain).not.toHaveBeenCalled();
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Show all 12' }));
+    expect(within(attention).getAllByText(/^shop\/workload-/)).toHaveLength(12);
+    expect(within(card).queryByText('… and 2 more')).toBeNull();
+    expect(within(card).queryByRole('button')).toBeNull();
+    expect(acts.retry).not.toHaveBeenCalled();
+    expect(acts.doctor).not.toHaveBeenCalled();
+    expect(acts.openTarget).not.toHaveBeenCalled();
+    expect(acts.toolchain).not.toHaveBeenCalled();
+  });
+
+  test('every top catalog answer localizes into Resources and Nodes only, and B78 keeps the primary report', () => {
+    // List exhaustion: the test's own id set is the pack's whole top map.
+    const sortedTopIds: Array<string> = [...TOP_IDS].sort();
+    expect(sortedTopIds).toEqual(Object.keys(pack.top).sort());
+    const tags = new Set(TOP_IDS.map((id) => topReadOf(id).reach.status));
+    const reachTags = [
+      'failed',
+      'no_cluster',
+      'reached',
+      'store_refused',
+      'tool_missing',
+      'unauthorized',
+      'unreachable',
+    ];
+    const sortedTopTags: Array<string> = [...tags].sort();
+    expect(sortedTopTags).toEqual(reachTags.sort());
+    // No impossible catalog answer is invented: the pack carries no top not-bootstrapped case.
+    expect(Object.keys(pack.top).filter((id) => id.includes('not-bootstrapped'))).toEqual([]);
+    const primary = statusReadOf('status-healthy');
+    for (const id of TOP_IDS) {
+      const read = topReadOf(id);
+      const { container, unmount } = render(
+        <OverviewScreen
+          target={pack.target}
+          now={NOW}
+          lastContact={CONTACT}
+          actions={actions()}
+          statusRead={{ status: 'ready', value: primary }}
+          topRead={{ status: 'ready', value: read }}
+          machineSku={null}
+        />,
+      );
+      const text = container.textContent ?? '';
+      // B78 runs one way only: a failing secondary never replaces the primary report.
+      expect(container.querySelector('.card'), id).not.toBeNull();
+      if (read.reach.status !== 'reached') {
+        expect(text.includes('did not reach the cluster'), id).toBe(true);
+        expect(container.querySelector('.resource-bars'), id).toBeNull();
+        expect(screen.queryByRole('table', { name: 'Nodes' }), id).toBeNull();
+      } else if (read.report === null) {
+        expect(text.includes('answered no report'), id).toBe(true);
+      } else if (read.report.status === 'no_nodes') {
+        expect(text.includes('No nodes in this cluster'), id).toBe(true);
+        expect(screen.queryByRole('table', { name: 'Nodes' }), id).toBeNull();
+        expect(container.querySelector('.resource-bars'), id).toBeNull();
+      } else if (read.report.status === 'no_node_list') {
+        expect(text.includes('No node list in this read'), id).toBe(true);
+        expect(screen.queryByRole('table', { name: 'Nodes' }), id).toBeNull();
+        expect(container.querySelector('.resource-bars'), id).toBeNull();
+      } else {
+        expect(container.querySelector('.resource-bars'), id).not.toBeNull();
+        expect(screen.queryByRole('table', { name: 'Nodes' }), id).not.toBeNull();
+      }
+      unmount();
+    }
+    // A rejected secondary (the pack's own fence sample) and a pending one localize into the
+    // two sections and leave the primary facts standing.
+    const fence = renderScreen({
+      statusRead: { status: 'ready', value: primary },
+      topRead: { status: 'error', error: pack.fence },
+    });
+    expect(
+      (fence.view.container.textContent ?? '').includes(
+        'The node and resource read was rejected — This development build reads clusters only of a store inside APPRAFTER_SANDBOX.',
+      ),
+    ).toBe(true);
+    expect(cardOf('Health')).toBeDefined();
+    fence.view.unmount();
+    const pending = renderScreen({
+      statusRead: { status: 'ready', value: primary },
+      topRead: { status: 'pending' },
+    });
+    expect(
+      (pending.view.container.textContent ?? '').includes('Reading the node and resource read…'),
+    ).toBe(true);
+    expect(cardOf('Health')).toBeDefined();
+    pending.view.unmount();
+  });
+
+  test('a measured top draws its buckets including Other, and the node cells show raw numbers', () => {
+    const { view } = renderScreen({
+      statusRead: { status: 'ready', value: statusReadOf('status-healthy') },
+      topRead: { status: 'ready', value: topReadOf('top-measured-with-other') },
+    });
+    const other = view.container.querySelector('.resource-bar-seg[data-bucket="other"]');
+    expect(other).not.toBeNull();
+    expect(other?.getAttribute('style') ?? '').toMatch(/width: 5\.26/);
+    expect(view.container.textContent ?? '').toContain('Other namespaces: skunkworks');
+    expect(view.container.textContent ?? '').toContain('Unscheduled pods: 1');
+    const table = screen.getByRole('table', { name: 'Nodes' });
+    expect(rowCells(table, 1)).toEqual([
+      'solo-1',
+      'Unknown',
+      'Ready',
+      'capacity 2 cores · requested 0.425 cores · in use 0.413 cores',
+      'capacity 3.73 GiB · requested 736 MiB · in use 1.2 GiB',
+      'capacity 38.71 GiB · requested 0 B · in use 10.77 GiB',
+    ]);
+  });
+
+  test('an unmeasured top shows dashes, keeps its absence reasons outside the node scroll, and a known zero stays zero', () => {
+    const { view } = renderScreen({
+      statusRead: { status: 'ready', value: statusReadOf('status-healthy') },
+      topRead: { status: 'ready', value: topReadOf('top-unmeasured-with-other') },
+    });
+    const text = view.container.textContent ?? '';
+    expect(text).toContain('capacity 2 cores · requested 0.425 cores · in use —');
+    expect(text).toContain('requested 0 B · in use —');
+    // Scope to the Nodes table's own scroll: the Reported conditions table scrolls too.
+    const scroll =
+      screen.queryByRole('table', { name: 'Nodes' })?.closest('.data-table-scroll') ?? null;
+    expect(scroll).not.toBeNull();
+    expect(scroll?.textContent ?? '').not.toContain('Error from server (NotFound)');
+    const notes = view.container.querySelector('.overview-node-notes');
+    expect(notes).not.toBeNull();
+    expect(scroll?.contains(notes)).toBe(false);
+    const noteText = notes?.textContent ?? '';
+    expect(noteText.split('could not find the requested resource')).toHaveLength(3);
+  });
+
+  test('no-nodes and no-node-list stay two distinct successful absences with no manufactured rows', () => {
+    const noNodes = renderScreen({
+      statusRead: { status: 'ready', value: statusReadOf('status-healthy') },
+      topRead: { status: 'ready', value: topReadOf('top-no-nodes') },
+    });
+    const noNodesText = noNodes.view.container.textContent ?? '';
+    expect(noNodesText.includes('No nodes in this cluster')).toBe(true);
+    expect(noNodes.view.container.querySelector('.resource-bars')).toBeNull();
+    // B78 keeps the primary's own Reported conditions table; only the Nodes table is absent.
+    expect(screen.queryByRole('table', { name: 'Nodes' })).toBeNull();
+    expect(screen.getByRole('table', { name: 'Reported conditions' })).toBeDefined();
+    noNodes.view.unmount();
+
+    const noList = renderScreen({
+      statusRead: { status: 'ready', value: statusReadOf('status-healthy') },
+      topRead: { status: 'ready', value: topReadOf('top-no-node-list') },
+    });
+    const noListText = noList.view.container.textContent ?? '';
+    expect(noListText.includes('No node list in this read')).toBe(true);
+    expect(noListText.includes('No nodes in this cluster')).toBe(false);
+    expect(noList.view.container.querySelector('.resource-bars')).toBeNull();
+    // B78 keeps the primary's own Reported conditions table; only the Nodes table is absent.
+    expect(screen.queryByRole('table', { name: 'Nodes' })).toBeNull();
+    expect(screen.getByRole('table', { name: 'Reported conditions' })).toBeDefined();
+  });
+
+  test('ready, cordoned and machine facts are direct, and the CPU numbers pass through unmodified', () => {
+    const { view } = renderScreen({
+      statusRead: { status: 'ready', value: statusReadOf('status-healthy') },
+      topRead: { status: 'ready', value: topReadOf('top-not-ready-cordoned') },
+    });
+    const table = screen.getByRole('table', { name: 'Nodes' });
+    expect(rowCells(table, 1)).toEqual([
+      'solo-1',
+      'Unknown',
+      'NotReady · cordoned',
+      'capacity 2 cores · requested 0.4 cores · in use 0.413 cores',
+      'capacity 3.73 GiB · requested 704 MiB · in use 1.2 GiB',
+      'capacity 38.71 GiB · requested 0 B · in use 10.77 GiB',
+    ]);
+    expect(view.container.querySelector('.overview-node-notes')).toBeNull();
+  });
+
+  test('ages follow the supplied clock, the header slot is opt-in, and renders never touch the pack', async () => {
+    const before = JSON.stringify(pack);
+    const read = statusReadOf('status-approvals-pending');
+    const first = render(
+      <OverviewScreen
+        target={pack.target}
+        now={NOW}
+        lastContact={CONTACT}
+        actions={actions()}
+        statusRead={{ status: 'ready', value: read }}
+        topRead={{ status: 'pending' }}
+        machineSku={null}
+      />,
+    );
+    const approvals = () => cardOf('Approvals');
+    expect(within(approvals()).getAllByText('2023-11-14T19:13:20Z · 3 h ago')).toHaveLength(2);
+    expect(first.container.querySelector('.page-actions')).toBeNull();
+    const live = mock();
+    first.rerender(
+      <OverviewScreen
+        target={pack.target}
+        now={LATER}
+        lastContact={CONTACT}
+        actions={actions()}
+        statusRead={{ status: 'ready', value: read }}
+        topRead={{ status: 'pending' }}
+        machineSku={null}
+        liveControl={
+          <button type="button" onClick={live}>
+            Own control
+          </button>
+        }
+      />,
+    );
+    expect(within(approvals()).getAllByText('2023-11-14T19:13:20Z · 2 d ago')).toHaveLength(2);
+    expect(within(approvals()).queryByText(/3 h ago/)).toBeNull();
+    expect(first.container.querySelector('.page-actions')).not.toBeNull();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Own control' }));
+    expect(live).toHaveBeenCalledTimes(1);
+    first.unmount();
+    renderScreen({
+      statusRead: { status: 'ready', value: statusReadOf('status-applications-attention') },
+      topRead: { status: 'ready', value: topReadOf('top-measured-with-other') },
+    }).view.unmount();
+    renderScreen({ statusRead: { status: 'error', error: pack.fence } }).view.unmount();
+    renderScreen({ statusRead: { status: 'pending' } }).view.unmount();
+    expect(JSON.stringify(pack)).toBe(before);
+  });
+});
