@@ -53,6 +53,11 @@ use crate::top::TopRead;
 /// module for its catalog.
 pub mod ui;
 
+/// The missing Desktop read-screen states (WI-683): twenty-two typed reader-derived
+/// matrix cases behind the same strict fakes and readers — see the child module for its
+/// catalog.
+pub mod matrix;
+
 /// The fixtures' fixed epoch (d5-a2's B76): the moment every committed mock is written
 /// from, so a case's whole wire shape stays where it was put.
 pub const FIXED_EPOCH_MS: u64 = 1_700_000_000_000;
