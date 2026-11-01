@@ -17,10 +17,12 @@ repository.workspace   = true
 # into this crate).
 ts = ["dep:ts-rs"]
 # `error::samples`, one value of every CoreError variant, for another crate's tests (the CLI's
-# CoreError renderer), and `fixtures`, what a cluster answers, built at a given `now` (D.5
-# B76). Enabled only by [dev-dependencies] (platform-cli's, the desktop's): under resolver 2 a
+# CoreError renderer), `fixtures`, what a cluster answers, built at a given `now` (D.5 B76),
+# and the owned-input producers (`fixtures::report::reach`, WI-688), whose scratch store is
+# the workspace's own tempfile (an edge on cli-core's locked 3.27: no new package). Enabled
+# only by [dev-dependencies] (platform-cli's, the desktop's): under resolver 2 a
 # dev-dependency's features never reach the shipped binary.
-test-support = []
+test-support = ["dep:tempfile"]
 # Tests and walks only (D.4a T23): `vault::KdfPolicy::active()` becomes the policy whose
 # Argon2id parameters a release build refuses. Nothing but [dev-dependencies] and the
 # desktop's `test-build` may turn it on (tests/guards.rs, L4); release-cli.yml checks the
@@ -65,6 +67,10 @@ getrandom        = "0.4"
 hkdf             = "0.12"
 sha2             = { workspace = true }
 subtle           = "2.6"
+# `fixtures::report::reach`'s scratch store (WI-688): one owned `TempDir` per producer,
+# behind `test-support` — never a default-feature dependency. The version the workspace
+# already locks (cli-core's production tempfile 3.27): an edge, no new package or pin.
+tempfile         = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # `process::run_bounded`: `setsid` before exec, and SIGKILL to the child's whole process group

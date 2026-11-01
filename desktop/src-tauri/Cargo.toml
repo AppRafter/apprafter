@@ -120,8 +120,9 @@ objc2-foundation = { version = "~0.3", default-features = false, features = ["st
 [dev-dependencies]
 # The mock runtime for tests/ipc_mock.rs and tests/app_menu.rs.
 tauri       = { workspace = true, features = ["test"] }
-# The locked test store and `Context::with_insecure_kdf_root` (D.4a; `test-support` adds no
-# dependency, and a dev-dependency's feature never reaches the app).
+# The locked test store and `Context::with_insecure_kdf_root` (D.4a; `test-support` activates
+# only the already-locked tempfile, for apprafter-core's owned-input fixture producers; a
+# dev-dependency's feature never reaches the app).
 apprafter-core = { workspace = true, features = ["test-support"] }
 # The tests' seam over who owns a store folder (`cli_core::owner_only::pretend`, WI-476: a store
 # other accounts can change), and `owner_only::testing::ModeGuard`, which puts a folder's mode

@@ -58,6 +58,12 @@ pub mod ui;
 /// catalog.
 pub mod matrix;
 
+/// The owned-input producers (WI-688): the desktop's two disk-backed reads — the
+/// failed-open `status` over a configured but unprovisioned target, and `target show`'s
+/// typed machine SKU — each run for real over a store the child module seeds itself in
+/// one scratch root of its own.
+pub mod reach;
+
 /// The fixtures' fixed epoch (d5-a2's B76): the moment every committed mock is written
 /// from, so a case's whole wire shape stays where it was put.
 pub const FIXED_EPOCH_MS: u64 = 1_700_000_000_000;
