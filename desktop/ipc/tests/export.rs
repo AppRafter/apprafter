@@ -12,7 +12,9 @@
 //! pack (WI-665): the same one-`Value`-cut-twice discipline for the nine access scenes.
 //! `fixtures/h1-screens.json` and `fixtures/h1-screens.ts` are the H1 screen pack
 //! (WI-670): the same discipline for the fifty family answers the H1 screens read, with
-//! the access pack's own target and fence sample.
+//! the access pack's own target and fence sample. `fixtures/d5-matrix.json` and
+//! `fixtures/d5-matrix.ts` are the strict Core read-screen matrix pack (WI-685): the
+//! same discipline for the twenty-two landed matrix cases.
 //!
 //! Running it IS the regeneration: `just desktop-ipc-types`. The output is committed, and
 //! `scripts/check-desktop-ipc-types.sh` (CI, `just desktop-check`) fails when a fresh export
@@ -96,6 +98,13 @@ mod h1_access_fixtures;
 /// artifacts.
 #[path = "support/h1_screen_fixtures.rs"]
 mod h1_screen_fixtures;
+
+/// The strict Core read-screen matrix pack (WI-685): the twenty-two typed matrix cases
+/// the landed core producers (`fixtures::report::matrix`, WI-683) answer — one `status`,
+/// three `top` and eighteen `node status` — through the desktop's real envelope
+/// constructors, with their paired JSON/TS artifacts.
+#[path = "support/d5_matrix_fixtures.rs"]
+mod d5_matrix_fixtures;
 
 const SPDX: &str = "// SPDX-License-Identifier: FSL-1.1-Apache-2.0\n";
 /// The prefix every code in [`errors::ALL`] carries; the rest, upper-cased, is its key.
@@ -276,6 +285,23 @@ fn preview_d5_bindings_manifest() {
     let h1_screen_type = fs::read_to_string(kept_root.join("H1ScreenFixtures.ts")).unwrap();
     assert!(h1_screen_type.contains("at: number"), "{h1_screen_type}");
 
+    // The strict Core matrix pack (WI-685): the pack type renders, both paired artifacts
+    // land in `fixtures/`, and the receipt field stays a plain `number`. Presence and
+    // shape only: the exact new-output closure is the parent's preview business; no
+    // total count is asserted.
+    for name in [
+        "D5MatrixFixtures.ts",
+        "fixtures/d5-matrix.json",
+        "fixtures/d5-matrix.ts",
+    ] {
+        assert!(
+            files2.contains(Path::new(name)),
+            "the strict Core matrix pack is missing {name}"
+        );
+    }
+    let matrix_type = fs::read_to_string(kept_root.join("D5MatrixFixtures.ts")).unwrap();
+    assert!(matrix_type.contains("at: number"), "{matrix_type}");
+
     // The id pins, in the old aliases' own format (`export type OpId = number;`).
     let inbox_id = fs::read_to_string(kept_root.join("InboxId.ts")).unwrap();
     assert!(
@@ -399,12 +425,13 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         Outcome<NodeStatus>, NodeStatus, ClusterReach, Health, StatusReport, TopRead,
         PlatformReport, Line, LineView, NotifierState, NotifierInfo, TargetPulse, InboxId,
         InboxKind, GapReason, CheckGap, InboxItem, NavigationSection, WindowVisibility, Navigate,
-        // The test-only fixture packs (WI-663, WI-665, WI-670): the types the paired
-        // `fixtures/d5-reports.ts`, `fixtures/h1-access.ts` and `fixtures/h1-screens.ts`
-        // literals `satisfies`-check against.
+        // The test-only fixture packs (WI-663, WI-665, WI-670, WI-685): the types the
+        // paired `fixtures/d5-reports.ts`, `fixtures/h1-access.ts`, `fixtures/h1-screens.ts`
+        // and `fixtures/d5-matrix.ts` literals `satisfies`-check against.
         d5_fixtures::D5FixturePack,
         h1_access_fixtures::H1AccessFixtures,
         h1_screen_fixtures::H1ScreenFixtures,
+        d5_matrix_fixtures::D5MatrixFixtures,
     );
     fs::write(dir.join("commands.ts"), commands_ts()).unwrap();
     fs::write(dir.join("errors.ts"), errors_ts()).unwrap();
@@ -430,6 +457,11 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
     let (h1_screens_json, h1_screens_ts) = h1_screen_fixtures::paired_artifacts();
     fs::write(dir.join("fixtures/h1-screens.json"), h1_screens_json).unwrap();
     fs::write(dir.join("fixtures/h1-screens.ts"), h1_screens_ts).unwrap();
+    // The strict Core matrix pack (WI-685): both artifacts cut from one serialized
+    // `Value`, the same one-pair discipline as the packs above.
+    let (d5_matrix_json, d5_matrix_ts) = d5_matrix_fixtures::paired_artifacts();
+    fs::write(dir.join("fixtures/d5-matrix.json"), d5_matrix_json).unwrap();
+    fs::write(dir.join("fixtures/d5-matrix.ts"), d5_matrix_ts).unwrap();
 
     let files = files_under(dir);
     check(dir, &files);
