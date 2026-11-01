@@ -104,6 +104,7 @@ function renderNodes(props: {
   cachedStatus?: NodesScreenProps['cachedStatus'];
   selectedNode?: string | null;
   inspection?: NodeInspectionView;
+  inspectionStarting?: boolean;
   target?: string;
   now?: number;
   liveControl?: ReactNode;
@@ -126,6 +127,9 @@ function renderNodes(props: {
       phase: { kind: 'idle' },
       lastCompleted: null,
     },
+    ...(props.inspectionStarting !== undefined && {
+      inspectionStarting: props.inspectionStarting,
+    }),
     onRefreshInspection: refresh,
     liveControl: props.liveControl,
   };
@@ -608,6 +612,45 @@ describe('NodesScreen', () => {
     await user.click(screen.getByRole('button', { name: 'Refresh' }));
     expect(refresh).toHaveBeenCalledTimes(1);
     expect(select).not.toHaveBeenCalled();
+  });
+
+  test('a starting inspection with no completed result says so honestly and disables Refresh', () => {
+    // The start is in flight and no OpId has been answered: the idle phase carries the local
+    // `starting` marker instead of a fabricated id, and no "not checked" headline hides it.
+    const { refresh } = renderNodes({
+      topRead: { status: 'ready', value: topReadOf('top-measured-with-other') },
+      cachedStatus: statusReadOf('status-healthy'),
+      inspection: { target: pack.target, phase: { kind: 'idle' }, lastCompleted: null },
+      inspectionStarting: true,
+    });
+    const card = cardOf('Node inspection');
+    expect(within(card).getByText('Starting inspection…')).toBeDefined();
+    expect(within(card).queryByText('Not checked yet.')).toBeNull();
+    const button = within(card).getByRole('button', { name: 'Refresh' });
+    expect((button as HTMLButtonElement).disabled).toBe(true);
+    expect(refresh).not.toHaveBeenCalled();
+  });
+
+  test('a starting inspection keeps the previous completed result and its original age', () => {
+    // A refresh whose start is still unanswered keeps the retained result with its own receipt
+    // time: no false "not checked", no rewritten age, and Refresh stays disabled while it waits.
+    const at = pack.at;
+    const { refresh } = renderNodes({
+      topRead: { status: 'ready', value: topReadOf('top-measured-with-other') },
+      cachedStatus: statusReadOf('status-healthy'),
+      inspection: {
+        target: pack.target,
+        phase: { kind: 'idle' },
+        lastCompleted: { at, outcome: completedOutcome(nodeOutcomeOf('node-active-full')) },
+      },
+      inspectionStarting: true,
+    });
+    const card = cardOf('Node inspection');
+    expect(within(card).getByText('Starting inspection…')).toBeDefined();
+    expect(within(card).getByText('Previous result')).toBeDefined();
+    expect(card.textContent ?? '').toContain(new Date(at).toISOString());
+    expect(within(card).getByRole('button', { name: 'Refresh' })).toHaveProperty('disabled', true);
+    expect(refresh).not.toHaveBeenCalled();
   });
 
   test('a running inspection shows its local stage and progress, disables refresh, and labels a previous result', () => {

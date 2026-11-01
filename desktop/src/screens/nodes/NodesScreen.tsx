@@ -82,6 +82,12 @@ export interface NodesScreenProps {
    * completed result the host retains. Not an operation handle — nothing starts from here.
    */
   readonly inspection: NodeInspectionView;
+  /**
+   * Local only: the inspection's start is in flight and its OpId has not been answered yet.
+   * No id is invented for that wait — the phase it belongs to stays `idle` — and the card
+   * says so while the last completed result keeps its own original age.
+   */
+  readonly inspectionStarting?: boolean;
   /** The inspection refresh the host supplies; the page only calls it. */
   readonly onRefreshInspection: () => void;
   /** A header action slot the host injects; absent, it invents no Live state. */
@@ -547,14 +553,26 @@ function PreviousResult({
 
 function InspectionPhase({
   phase,
+  starting = false,
   completed,
   now,
 }: {
   phase: NodeInspectionPhase;
+  starting?: boolean;
   completed: CompletedInspection | null;
   now: number;
 }) {
   if (phase.kind === 'idle') {
+    if (starting) {
+      // A start is in flight and no OpId has been answered: the honest local wait, never a
+      // fabricated id or phase, and a retained previous result keeps its original age here.
+      return (
+        <>
+          <LocalState>Starting inspection…</LocalState>
+          <PreviousResult completed={completed} now={now} />
+        </>
+      );
+    }
     // Not checked: the page starts nothing — the host's controller owns the operation.
     return <LocalState>Not checked yet.</LocalState>;
   }
@@ -620,31 +638,39 @@ function InspectionPhase({
 /** The target machine's inspection card: explicitly target-wide, never a per-node report. */
 function InspectionCard({
   inspection,
+  inspectionStarting = false,
   onRefreshInspection,
   target,
   now,
 }: {
   inspection: NodeInspectionView;
+  inspectionStarting?: boolean;
   onRefreshInspection: () => void;
   target: string;
   now: number;
 }) {
   const associated = inspection.target === target;
-  // Refresh waits only on an inspection that is this target's and still running.
-  const running = associated && inspection.phase.kind === 'running';
+  // Refresh waits only on an inspection that is this target's and still going: a run whose
+  // events stream, or a start whose OpId has not been answered yet.
+  const busy = associated && (inspection.phase.kind === 'running' || inspectionStarting);
   return (
     <Card title="Node inspection">
       <LocalState>Target-wide — the inspection reads the target machine, not one node.</LocalState>
       <CardRow
         label="Refresh inspection"
         control={
-          <Button onClick={onRefreshInspection} disabled={running}>
+          <Button onClick={onRefreshInspection} disabled={busy}>
             Refresh
           </Button>
         }
       />
       {associated ? (
-        <InspectionPhase phase={inspection.phase} completed={inspection.lastCompleted} now={now} />
+        <InspectionPhase
+          phase={inspection.phase}
+          starting={associated && inspectionStarting}
+          completed={inspection.lastCompleted}
+          now={now}
+        />
       ) : (
         <LocalState>
           This inspection belongs to a different target, so its operation and result are hidden
@@ -657,6 +683,8 @@ function InspectionCard({
 
 function NodesFacts(props: NodesScreenProps & { readonly report: TopReport }) {
   const { report, selectedNode } = props;
+  // The local starting marker is presentation only: false unless the host said true.
+  const inspectionStarting = props.inspectionStarting === true;
   // A null selection shows the first node of the list and calls nothing: the chooser alone
   // is the source of a selection.
   const first = report.nodes[0];
@@ -689,6 +717,7 @@ function NodesFacts(props: NodesScreenProps & { readonly report: TopReport }) {
           />
           <InspectionCard
             inspection={props.inspection}
+            inspectionStarting={inspectionStarting}
             onRefreshInspection={props.onRefreshInspection}
             target={props.target}
             now={props.now}
@@ -721,6 +750,7 @@ function NodesFacts(props: NodesScreenProps & { readonly report: TopReport }) {
           <div className="nodes-wide">
             <InspectionCard
               inspection={props.inspection}
+              inspectionStarting={inspectionStarting}
               onRefreshInspection={props.onRefreshInspection}
               target={props.target}
               now={props.now}

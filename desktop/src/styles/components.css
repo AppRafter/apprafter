@@ -2187,3 +2187,43 @@
 .nodes-page .row .row-value .pill-dot {
   flex-shrink: 0;
 }
+
+/* The injected read-tab preview's own header controls (WI-682): the section picker, the
+   Live/Paused switch and the live-read Refresh share the page header's actions slot and
+   wrap on a narrow window instead of overflowing it. Preview-local selectors only — the
+   project's own tokens and components carry the rest. */
+.read-tab-preview-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.read-tab-preview-controls .seg {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+/* The preview pages' headers (WI-682 V2): the shared .page-header[data-actions] is a flex row
+   and .page-actions is flex:none, so a wide toolbar cannot shrink and overflows a narrow body
+   (measured: 433px of actions beside a 308px header in a 380px body). Scoped to a header that
+   actually carries the preview controls: the actions box may wrap below the titles and shrink
+   to the header's own width, and the titles keep their normal width instead of collapsing
+   into a tall glyph column. Every other screen's header keeps the shared rules unchanged. */
+.page-header[data-actions]:has(.read-tab-preview-controls) {
+  flex-wrap: wrap;
+}
+
+.page-header[data-actions]:has(.read-tab-preview-controls) .page-actions {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.page-header[data-actions]:has(.read-tab-preview-controls) .page-titles {
+  min-width: 0;
+  max-width: 100%;
+}
