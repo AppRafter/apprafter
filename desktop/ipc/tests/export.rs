@@ -14,7 +14,10 @@
 //! (WI-670): the same discipline for the fifty family answers the H1 screens read, with
 //! the access pack's own target and fence sample. `fixtures/d5-matrix.json` and
 //! `fixtures/d5-matrix.ts` are the strict Core read-screen matrix pack (WI-685): the
-//! same discipline for the twenty-two landed matrix cases.
+//! same discipline for the twenty-two landed matrix cases. `fixtures/d5-reach.json`
+//! and `fixtures/d5-reach.ts` are the owned-input reach pack (WI-689): the same
+//! discipline for the two genuine disk-backed cases (WI-688's producers) — the
+//! failed-open status read and the `target show` server-type projection.
 //!
 //! Running it IS the regeneration: `just desktop-ipc-types`. The output is committed, and
 //! `scripts/check-desktop-ipc-types.sh` (CI, `just desktop-check`) fails when a fresh export
@@ -105,6 +108,14 @@ mod h1_screen_fixtures;
 /// constructors, with their paired JSON/TS artifacts.
 #[path = "support/d5_matrix_fixtures.rs"]
 mod d5_matrix_fixtures;
+
+/// The owned-input reach pack (WI-689): the two genuine disk-backed cases the landed
+/// core producers (`fixtures::report::reach`, WI-688) answer over a store they seed
+/// inside their own scratch root — the failed-open `status` read of an unprovisioned
+/// target and the `target show` server-type projection — through the desktop's real
+/// envelope constructor, with their paired JSON/TS artifacts.
+#[path = "support/d5_reach_fixtures.rs"]
+mod d5_reach_fixtures;
 
 const SPDX: &str = "// SPDX-License-Identifier: FSL-1.1-Apache-2.0\n";
 /// The prefix every code in [`errors::ALL`] carries; the rest, upper-cased, is its key.
@@ -302,6 +313,25 @@ fn preview_d5_bindings_manifest() {
     let matrix_type = fs::read_to_string(kept_root.join("D5MatrixFixtures.ts")).unwrap();
     assert!(matrix_type.contains("at: number"), "{matrix_type}");
 
+    // The owned-input reach pack (WI-689): the pack type renders, both paired artifacts
+    // land in `fixtures/`, the receipt field stays a plain `number`, and the pack's
+    // `server_type` map is projected to the camelCase `serverType` the wire carries.
+    // Presence and shape only: the exact new-output closure is the parent's preview
+    // business; no total count is asserted here.
+    for name in [
+        "D5ReachFixtures.ts",
+        "fixtures/d5-reach.json",
+        "fixtures/d5-reach.ts",
+    ] {
+        assert!(
+            files2.contains(Path::new(name)),
+            "the owned-input reach pack is missing {name}"
+        );
+    }
+    let reach_type = fs::read_to_string(kept_root.join("D5ReachFixtures.ts")).unwrap();
+    assert!(reach_type.contains("at: number"), "{reach_type}");
+    assert!(reach_type.contains("serverType:"), "{reach_type}");
+
     // The id pins, in the old aliases' own format (`export type OpId = number;`).
     let inbox_id = fs::read_to_string(kept_root.join("InboxId.ts")).unwrap();
     assert!(
@@ -367,6 +397,70 @@ fn preview_d5_bindings_manifest() {
     assert_eq!(observed, expected);
 }
 
+/// The selective committed writer for the owned-input reach pack (WI-689) — the safe
+/// seam that must never be replaced by the unfiltered suite:
+/// `export_the_typescript_bindings` removes the whole committed directory first, so
+/// running it to land one new pack would rewrite every old output (G469). This test
+/// renders into an owned tempdir and copies ONLY the pack's three new outputs over the
+/// committed tree: an output that already exists is compared, never overwritten — not
+/// even when its bytes match — and afterwards the whole committed set is proved
+/// byte-identical to the fresh render, so the old outputs stay frozen and exactly the
+/// new three were added. Every written byte is a rendered byte; nothing is
+/// hand-authored.
+#[test]
+fn export_d5_reach_fixtures_selective() {
+    let tmp = tempfile::tempdir().unwrap();
+    let files = render_into(tmp.path());
+
+    let dest = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("src/ipc/generated");
+    let new_files = [
+        Path::new("D5ReachFixtures.ts"),
+        Path::new("fixtures/d5-reach.json"),
+        Path::new("fixtures/d5-reach.ts"),
+    ];
+
+    // The writer adds, never rewrites: every rendered file is either one of the new
+    // three (below) or an old output the committed tree already holds.
+    for file in &files {
+        assert!(
+            new_files.contains(&file.as_path()) || dest.join(file).exists(),
+            "{}: neither a new output nor an existing committed file",
+            file.display()
+        );
+    }
+    // A new output is copied only when absent; an existing one is checked byte-for-byte
+    // below and never touched again.
+    for file in &new_files {
+        let to = dest.join(file);
+        if to.exists() {
+            continue;
+        }
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::copy(tmp.path().join(file), &to).unwrap();
+    }
+
+    // The whole committed set is exactly the fresh render's: no old output lost, no
+    // stray, and every committed byte — old and new — identical to the render's.
+    let committed = files_under(&dest);
+    assert_eq!(
+        committed, files,
+        "the committed set drifted from the render"
+    );
+    for file in &files {
+        let rendered = fs::read(tmp.path().join(file)).unwrap();
+        let written = fs::read(dest.join(file)).unwrap();
+        assert_eq!(
+            rendered,
+            written,
+            "{}: committed bytes differ from the render",
+            file.display()
+        );
+    }
+}
+
 /// The one ts-rs config for an explicit output root. `Config::new()`, never `from_env()`:
 /// a `TS_RS_*` variable in someone's shell must not change the committed output. Every u64
 /// here stays below 2^53 (ids, byte counts, epoch milliseconds), so `number` holds it
@@ -425,13 +519,15 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         Outcome<NodeStatus>, NodeStatus, ClusterReach, Health, StatusReport, TopRead,
         PlatformReport, Line, LineView, NotifierState, NotifierInfo, TargetPulse, InboxId,
         InboxKind, GapReason, CheckGap, InboxItem, NavigationSection, WindowVisibility, Navigate,
-        // The test-only fixture packs (WI-663, WI-665, WI-670, WI-685): the types the
-        // paired `fixtures/d5-reports.ts`, `fixtures/h1-access.ts`, `fixtures/h1-screens.ts`
-        // and `fixtures/d5-matrix.ts` literals `satisfies`-check against.
+        // The test-only fixture packs (WI-663, WI-665, WI-670, WI-685, WI-689): the
+        // types the paired `fixtures/d5-reports.ts`, `fixtures/h1-access.ts`,
+        // `fixtures/h1-screens.ts`, `fixtures/d5-matrix.ts` and `fixtures/d5-reach.ts`
+        // literals `satisfies`-check against.
         d5_fixtures::D5FixturePack,
         h1_access_fixtures::H1AccessFixtures,
         h1_screen_fixtures::H1ScreenFixtures,
         d5_matrix_fixtures::D5MatrixFixtures,
+        d5_reach_fixtures::D5ReachFixtures,
     );
     fs::write(dir.join("commands.ts"), commands_ts()).unwrap();
     fs::write(dir.join("errors.ts"), errors_ts()).unwrap();
@@ -462,6 +558,11 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
     let (d5_matrix_json, d5_matrix_ts) = d5_matrix_fixtures::paired_artifacts();
     fs::write(dir.join("fixtures/d5-matrix.json"), d5_matrix_json).unwrap();
     fs::write(dir.join("fixtures/d5-matrix.ts"), d5_matrix_ts).unwrap();
+    // The owned-input reach pack (WI-689): both artifacts cut from one serialized
+    // `Value`, the same one-pair discipline as the packs above.
+    let (d5_reach_json, d5_reach_ts) = d5_reach_fixtures::paired_artifacts();
+    fs::write(dir.join("fixtures/d5-reach.json"), d5_reach_json).unwrap();
+    fs::write(dir.join("fixtures/d5-reach.ts"), d5_reach_ts).unwrap();
 
     let files = files_under(dir);
     check(dir, &files);
