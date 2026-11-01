@@ -10,6 +10,7 @@ import { describe, expect, mock, test } from 'bun:test';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { D5_MATRIX_FIXTURES } from '../../ipc/generated/fixtures/d5-matrix';
+import { D5_REACH_FIXTURES } from '../../ipc/generated/fixtures/d5-reach';
 import { H1_SCREEN_FIXTURES } from '../../ipc/generated/fixtures/h1-screens';
 import type { LiveRead } from '../../ipc/generated/LiveRead';
 import type { StatusReport } from '../../ipc/generated/StatusReport';
@@ -105,6 +106,19 @@ function d5TopReadOf(id: D5TopFixtureId): LiveRead<TopRead> {
   return read;
 }
 
+// The D.5 reach pack (WI-689): the one real failed-open status read and the one genuine
+// server-type projection, each under the pack's own closed keys. Its receipt epoch equals
+// the H1 pack's, so NOW/CONTACT age it too. No envelope, report or error object is ever
+// built here, and no reach fixture is modified.
+const REACH = D5_REACH_FIXTURES;
+
+/** A closed-key lookup: an id outside the reach pack's own status map fails to compile. */
+function reachStatusReadOf(id: keyof typeof REACH.status): LiveRead<StatusReport> {
+  const read = REACH.status[id];
+  if (read === undefined) throw new Error(`${id} is a reach-pack status catalog id`);
+  return read;
+}
+
 const actions = (): AccessActions => ({
   retry: mock(),
   doctor: mock(),
@@ -116,6 +130,7 @@ function renderScreen(props: {
   statusRead: OverviewScreenProps['statusRead'];
   topRead?: OverviewScreenProps['topRead'];
   now?: number;
+  machineSku?: OverviewScreenProps['machineSku'];
 }) {
   const acts = actions();
   const view = render(
@@ -126,7 +141,7 @@ function renderScreen(props: {
       actions={acts}
       statusRead={props.statusRead}
       topRead={props.topRead ?? { status: 'pending' }}
-      machineSku={null}
+      machineSku={props.machineSku ?? null}
     />,
   );
   return { acts, view };
@@ -794,5 +809,67 @@ describe('OverviewScreen', () => {
     // The formatter's nonfinite word is lowercase 'unknown'; the capital Unknown here is only
     // the machineSku:null cell, so a case-sensitive check separates them.
     expect(text.includes('unknown')).toBe(false);
+  });
+
+  test('the real failed-open status read shows its honest access state and hides even a ready top read', () => {
+    // Catalog exhaustion: the reach pack's status map carries exactly the one failed-open read.
+    expect([...Object.keys(REACH.status)].sort()).toEqual(['status-open-not-provisioned']);
+    expect(REACH.at).toBe(pack.at);
+    const read = reachStatusReadOf('status-open-not-provisioned');
+    if (read.reach.status !== 'no_cluster' || read.reach.why !== 'not_provisioned') {
+      throw new Error('the reach fixture is the failed-open no-cluster read');
+    }
+    if (read.report === null) throw new Error('the fixture carries its partial report');
+    // Unknown stays unknown: the counts behind the fence are null, never zero.
+    expect(read.report.summary.health).toBe('unknown');
+    expect(read.report.summary.approvals).toBeNull();
+    expect(read.report.summary.problemApps).toBeNull();
+    const before = JSON.stringify(REACH);
+    const { acts, view } = renderScreen({
+      statusRead: { status: 'ready', value: read },
+      // An otherwise genuine Ready top read: B78 hides it behind the failed-open primary.
+      topRead: { status: 'ready', value: topReadOf('top-measured-with-other') },
+    });
+    expect(screen.getByRole('heading', { name: 'No cluster yet' })).toBeDefined();
+    expect(screen.getByText('No server is provisioned for this target.')).toBeDefined();
+    expect(screen.getByRole('button', { name: 'Open the target' })).toBeDefined();
+    expect(acts.openTarget).not.toHaveBeenCalled();
+    // No fact card, no metrics, no false healthy verdict: the reach alone decides access.
+    expect(view.container.querySelector('.card')).toBeNull();
+    expect(view.container.querySelector('table')).toBeNull();
+    expect(view.container.querySelector('.resource-bars')).toBeNull();
+    expect(view.container.querySelector('.pill[data-tone="ok"]')).toBeNull();
+    const text = view.container.textContent ?? '';
+    expect(text.includes('Healthy')).toBe(false);
+    expect(text.includes('skunkworks')).toBe(false);
+    expect(text.includes('solo-1')).toBe(false);
+    // The carried report's own target never leaks, and unknown counts never read as zero.
+    expect(text.includes('fixture-solo')).toBe(false);
+    expect(text.includes('0 waiting')).toBe(false);
+    expect(text.includes('0 reporting problems')).toBe(false);
+    expect(JSON.stringify(REACH)).toBe(before);
+  });
+
+  test('the genuine configuration machine SKU reaches the page as its own Machine cell', () => {
+    // The reach pack's one server-type projection, passed as the pure machineSku prop:
+    // a scalar configuration fact, not a report field and not a native summary.
+    const sku = REACH.serverType['target-show-server-type'];
+    expect(sku).toBe('cx22');
+    const { view } = renderScreen({
+      statusRead: { status: 'ready', value: statusReadOf('status-healthy') },
+      topRead: { status: 'ready', value: topReadOf('top-measured-with-other') },
+      machineSku: sku,
+    });
+    const table = screen.getByRole('table', { name: 'Nodes' });
+    // The local Machine cell carries the sku exactly; the rest of the row stays the read's own.
+    expect(rowCells(table, 1)).toEqual([
+      'solo-1',
+      'cx22',
+      'Ready',
+      'capacity 2 cores · requested 0.425 cores · in use 0.413 cores',
+      'capacity 3.73 GiB · requested 736 MiB · in use 1.2 GiB',
+      'capacity 38.71 GiB · requested 0 B · in use 10.77 GiB',
+    ]);
+    expect(view.container.textContent ?? '').toContain('cx22');
   });
 });

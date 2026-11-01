@@ -13,6 +13,7 @@ import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { formatBytes, formatCpu } from '../../components/resourceQuantity';
 import { D5_MATRIX_FIXTURES } from '../../ipc/generated/fixtures/d5-matrix';
+import { D5_REACH_FIXTURES } from '../../ipc/generated/fixtures/d5-reach';
 import { H1_SCREEN_FIXTURES } from '../../ipc/generated/fixtures/h1-screens';
 import type { NodeStatus } from '../../ipc/generated/NodeStatus';
 import type { Outcome } from '../../ipc/generated/Outcome';
@@ -1191,5 +1192,24 @@ describe('NodesScreen', () => {
       view.unmount();
     }
     expect(JSON.stringify(D5)).toBe(before);
+  });
+
+  test('the genuine configuration machine type renders the same cx22 in the Machine card', () => {
+    // The reach pack's one server-type projection, passed as the pure machineSku prop:
+    // a scalar configuration fact, not a report field and not a native summary.
+    const before = JSON.stringify(D5_REACH_FIXTURES);
+    const sku = D5_REACH_FIXTURES.serverType['target-show-server-type'];
+    expect(sku).toBe('cx22');
+    const { rerender } = renderNodes({
+      topRead: { status: 'ready', value: topReadOf('top-measured-with-other') },
+      cachedStatus: statusReadOf('status-healthy'),
+    });
+    // The existing null case is retained: without the prop the row stays Unknown.
+    expect(rowValueOf(cardOf('Machine'), 'Machine type')).toBe('Unknown');
+    rerender({ machineSku: sku });
+    // The Machine card's own type row carries the sku exactly, beside the read's facts.
+    expect(rowValueOf(cardOf('Machine'), 'Machine type')).toBe('cx22');
+    expect(within(cardOf('Machine')).getByText('2 cores')).toBeDefined();
+    expect(JSON.stringify(D5_REACH_FIXTURES)).toBe(before);
   });
 });
