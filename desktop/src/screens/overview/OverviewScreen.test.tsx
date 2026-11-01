@@ -9,6 +9,7 @@
 import { describe, expect, mock, test } from 'bun:test';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { D5_MATRIX_FIXTURES } from '../../ipc/generated/fixtures/d5-matrix';
 import { H1_SCREEN_FIXTURES } from '../../ipc/generated/fixtures/h1-screens';
 import type { LiveRead } from '../../ipc/generated/LiveRead';
 import type { StatusReport } from '../../ipc/generated/StatusReport';
@@ -79,6 +80,28 @@ function statusReadOf(id: StatusFixtureId): LiveRead<StatusReport> {
 function topReadOf(id: TopFixtureId): LiveRead<TopRead> {
   const read = pack.top[id];
   if (read === undefined) throw new Error(`${id} is a top catalog id`);
+  return read;
+}
+
+// The D.5 matrix pack (WI-686): its receipt epoch equals the H1 pack's, so NOW/LATER/CONTACT
+// age both. The D5 catalog ids come off the pack's own closed-key maps, no envelope, report
+// or outcome object is ever built here, and no D5 fixture is modified.
+const D5 = D5_MATRIX_FIXTURES;
+
+type D5StatusFixtureId = keyof typeof D5.status;
+type D5TopFixtureId = keyof typeof D5.top;
+
+/** A closed-key lookup: an id outside the D5 pack's own status map fails to compile. */
+function d5StatusReadOf(id: D5StatusFixtureId): LiveRead<StatusReport> {
+  const read = D5.status[id];
+  if (read === undefined) throw new Error(`${id} is a D5 status catalog id`);
+  return read;
+}
+
+/** A closed-key lookup: an id outside the D5 pack's own top map fails to compile. */
+function d5TopReadOf(id: D5TopFixtureId): LiveRead<TopRead> {
+  const read = D5.top[id];
+  if (read === undefined) throw new Error(`${id} is a D5 top catalog id`);
   return read;
 }
 
@@ -640,5 +663,136 @@ describe('OverviewScreen', () => {
     renderScreen({ statusRead: { status: 'error', error: pack.fence } }).view.unmount();
     renderScreen({ statusRead: { status: 'pending' } }).view.unmount();
     expect(JSON.stringify(pack)).toBe(before);
+  });
+
+  test('the D5 disk-pressure status keeps Core’s own attention verdict with its true condition, never a green pill', () => {
+    // Catalog exhaustion: the D5 status map carries exactly the one measured-pressure read.
+    expect([...Object.keys(D5.status)].sort()).toEqual(['status-disk-pressure']);
+    const read = d5StatusReadOf('status-disk-pressure');
+    if (read.reach.status !== 'reached' || read.report === null) {
+      throw new Error('the D5 status fixture reached its cluster with a report');
+    }
+    // The pill must follow the report's own summary: DiskPressure=true under health=attention.
+    expect(read.report.summary.nodeDiskPressure).toBe(true);
+    expect(read.report.summary.health).toBe('attention');
+    const before = JSON.stringify(D5);
+    const { view } = renderScreen({ statusRead: { status: 'ready', value: read } });
+    const pill = cardOf('Health').querySelector('.pill');
+    expect(pill?.getAttribute('data-tone')).toBe('warn');
+    expect(pill?.textContent).toBe('Attention');
+    expect(view.container.querySelector('.pill[data-tone="ok"]')).toBeNull();
+    // The pressure fact itself reaches the page as the stack's own condition row.
+    const conditions = screen.getByRole('table', { name: 'Reported conditions' });
+    expect(rowCells(conditions, 4)).toEqual([
+      'NodeDiskPressure',
+      'True',
+      'DiskFillUp',
+      "the node's root disk is 96% full",
+      'Negative',
+      '2023-11-14T22:10:20Z · 4 min ago',
+    ]);
+    // Known zero counts stay Core's zeros; the absent upgrade line stays absent.
+    const text = view.container.textContent ?? '';
+    expect(cardOf('Approvals').querySelector('.card-note')?.textContent).toBe('0');
+    expect(text).toContain('No plans are waiting for a decision');
+    expect(text.includes('Upgrade available (reported)')).toBe(false);
+    expect(JSON.stringify(D5)).toBe(before);
+  });
+
+  test('the D5 multi-node read preserves Core’s counts and the second node’s honest unknowns', () => {
+    // Catalog exhaustion: the D5 top map carries exactly these three reads.
+    expect([...Object.keys(D5.top)].sort()).toEqual([
+      'top-metrics-name-mismatch',
+      'top-multi-node-second-unmeasured',
+      'top-zero-capacity',
+    ]);
+    const { view } = renderScreen({
+      statusRead: { status: 'ready', value: d5StatusReadOf('status-disk-pressure') },
+      topRead: { status: 'ready', value: d5TopReadOf('top-multi-node-second-unmeasured') },
+    });
+    const table = screen.getByRole('table', { name: 'Nodes' });
+    expect(within(table).getAllByRole('row')).toHaveLength(3);
+    expect(rowCells(table, 1)).toEqual([
+      'solo-1',
+      'Unknown',
+      'Ready',
+      'capacity 2 cores · requested 0.4 cores · in use 0.413 cores',
+      'capacity 3.73 GiB · requested 704 MiB · in use 1.2 GiB',
+      'capacity 38.71 GiB · requested 0 B · in use 10.77 GiB',
+    ]);
+    expect(rowCells(table, 2)).toEqual([
+      'solo-2',
+      'Unknown',
+      'Ready',
+      'capacity 2 cores · requested 0 cores · in use —',
+      'capacity 3.73 GiB · requested 0 B · in use —',
+      'capacity 38.71 GiB · requested 0 B · in use 19.56 GiB',
+    ]);
+    // The shared totals and buckets stay the read's own numbers, known zeros included.
+    const text = view.container.textContent ?? '';
+    expect(text).toContain('requested 0.4 cores · in use 0.009 cores');
+    expect(text).toContain('requested 704 MiB · in use 60 MiB');
+    expect(text).toContain('requested 0 B · in use 1.5 MiB');
+    // Nothing was coerced: no unknown became 0 or '?', no arithmetic invented a fact.
+    expect(text.includes('?')).toBe(false);
+    expect(text.includes('NaN')).toBe(false);
+    expect(text.includes('Infinity')).toBe(false);
+    expect(text.includes('Unscheduled pods')).toBe(false);
+    expect(text.includes('Other namespaces')).toBe(false);
+    // The unmeasured row is per-node; the read carries no overall absence reason.
+    expect(view.container.querySelector('.overview-node-notes')).toBeNull();
+  });
+
+  test('the D5 metrics join miss stays an unmeasured row with no invented reason and no inspection wording', () => {
+    const { view } = renderScreen({
+      statusRead: { status: 'ready', value: d5StatusReadOf('status-disk-pressure') },
+      topRead: { status: 'ready', value: d5TopReadOf('top-metrics-name-mismatch') },
+    });
+    const table = screen.getByRole('table', { name: 'Nodes' });
+    expect(rowCells(table, 1)).toEqual([
+      'solo-1',
+      'Unknown',
+      'Ready',
+      'capacity 2 cores · requested 0.4 cores · in use —',
+      'capacity 3.73 GiB · requested 704 MiB · in use —',
+      'capacity 38.71 GiB · requested 0 B · in use 10.77 GiB',
+    ]);
+    // The read names no absence reason, so none is written: the dashes stay bare.
+    expect(view.container.querySelector('.overview-node-notes')).toBeNull();
+    const text = view.container.textContent ?? '';
+    expect(text.includes('not measured')).toBe(false);
+    expect(text.includes('?')).toBe(false);
+    expect(text.includes('NaN')).toBe(false);
+    // A metrics join miss is the read's own gap, not the inspection name guard's wording.
+    expect(text.includes('inspection')).toBe(false);
+    // The measured totals beside the unmeasured row stay the read's own.
+    expect(text).toContain('requested 0.4 cores · in use 0.009 cores');
+  });
+
+  test('the D5 zero-capacity read shows Rust’s own zeros with no NaN, Infinity or pretend unknown', () => {
+    const { view } = renderScreen({
+      statusRead: { status: 'ready', value: d5StatusReadOf('status-disk-pressure') },
+      topRead: { status: 'ready', value: d5TopReadOf('top-zero-capacity') },
+    });
+    const table = screen.getByRole('table', { name: 'Nodes' });
+    // Every shown line value is the read's own number: zeros stay zeros, the disk's measured
+    // use keeps its value, and nothing is reformulated as an absence or a quotient.
+    expect(rowCells(table, 1)).toEqual([
+      'solo-1',
+      'Unknown',
+      'Ready',
+      'capacity 0 cores · requested 0 cores · in use 0 cores',
+      'capacity 0 B · requested 0 B · in use 0 B',
+      'capacity 0 B · requested 0 B · in use 10.77 GiB',
+    ]);
+    expect((table.textContent ?? '').includes('—')).toBe(false);
+    const text = view.container.textContent ?? '';
+    expect(text).toContain('requested 0 cores · in use 0 cores');
+    expect(text).toContain('requested 0 B · in use 0 B');
+    expect(text.includes('NaN')).toBe(false);
+    expect(text.includes('Infinity')).toBe(false);
+    // The formatter's nonfinite word is lowercase 'unknown'; the capital Unknown here is only
+    // the machineSku:null cell, so a case-sensitive check separates them.
+    expect(text.includes('unknown')).toBe(false);
   });
 });

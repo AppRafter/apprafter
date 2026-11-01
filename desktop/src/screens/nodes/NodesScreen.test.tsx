@@ -12,9 +12,11 @@ import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { formatBytes, formatCpu } from '../../components/resourceQuantity';
+import { D5_MATRIX_FIXTURES } from '../../ipc/generated/fixtures/d5-matrix';
 import { H1_SCREEN_FIXTURES } from '../../ipc/generated/fixtures/h1-screens';
 import type { NodeStatus } from '../../ipc/generated/NodeStatus';
 import type { Outcome } from '../../ipc/generated/Outcome';
+import { decodeNodeOutcome } from '../../ipc/nodeOutcome';
 import type { AccessActions } from '../access/AccessState';
 import { type NodeInspectionView, NodesScreen, type NodesScreenProps } from './NodesScreen';
 
@@ -90,6 +92,57 @@ function inspectionOf(id: NodeFixtureId, at = pack.at): NodeInspectionView {
     phase: { kind: 'settled', id: 41 },
     lastCompleted: { at, outcome: completedOutcome(nodeOutcomeOf(id)) },
   };
+}
+
+// The D.5 matrix pack (WI-686): its receipt epoch equals the H1 pack's, so NOW/LATER/CONTACT
+// age both. Its node outcomes pass through the canonical cast-free decoder, which returns the
+// pack's own completed object unchanged — never a rebuild. No envelope, report or outcome is
+// ever built here, and no D5 fixture is modified.
+const D5 = D5_MATRIX_FIXTURES;
+
+type D5StatusFixtureId = keyof typeof D5.status;
+type D5NodeFixtureId = keyof typeof D5.node;
+
+/** A closed-key lookup: an id outside the D5 pack's own status map fails to compile. */
+function d5StatusReadOf(id: D5StatusFixtureId) {
+  const read = D5.status[id];
+  if (read === undefined) throw new Error(`${id} is a D5 status catalog id`);
+  return read;
+}
+
+function d5NodeOutcomeOf(id: D5NodeFixtureId): Outcome<NodeStatus> {
+  const outcome = D5.node[id];
+  if (outcome === undefined) throw new Error(`${id} is a D5 node catalog id`);
+  return outcome;
+}
+
+/** The canonical cast-free decoder narrows the pack's own completed outcome: same object in, same object out. */
+function d5CompletedOutcomeOf(
+  id: D5NodeFixtureId,
+): Extract<Outcome<NodeStatus>, { status: 'completed' }> {
+  const decoded = decodeNodeOutcome(d5NodeOutcomeOf(id));
+  if (decoded.status !== 'completed') throw new Error(`${id} is a completed D5 node outcome`);
+  return decoded;
+}
+
+/** A completed inspection snapshot whose result is the genuine D5 fixture outcome. */
+function d5InspectionOf(id: D5NodeFixtureId, at = D5.at): NodeInspectionView {
+  return {
+    target: pack.target,
+    phase: { kind: 'settled', id: 42 },
+    lastCompleted: { at, outcome: d5CompletedOutcomeOf(id) },
+  };
+}
+
+/** The value cell of the one row carrying this exact label inside one card. */
+function rowValueOf(card: HTMLElement, label: string): string {
+  for (const row of Array.from(card.querySelectorAll('.row'))) {
+    if (row.querySelector('.row-label')?.textContent === label) {
+      const value = row.querySelector('.row-value')?.textContent;
+      if (value !== null && value !== undefined) return value;
+    }
+  }
+  throw new Error(`the ${label} row renders`);
 }
 
 const actions = (): AccessActions => ({
@@ -900,5 +953,243 @@ describe('NodesScreen', () => {
       inspection: inspectionOf('node-kube-unavailable-ssh-active'),
     }).view.unmount();
     expect(JSON.stringify(pack)).toBe(before);
+  });
+
+  test('the D5 cached disk-pressure status signals through its own object and its own age', () => {
+    // Catalog exhaustion: the D5 status map carries exactly the one measured-pressure read.
+    expect([...Object.keys(D5.status)].sort()).toEqual(['status-disk-pressure']);
+    const cached = d5StatusReadOf('status-disk-pressure');
+    if (cached.reach.status !== 'reached' || cached.report === null) {
+      throw new Error('the D5 status fixture reached its cluster with a report');
+    }
+    expect(cached.report.summary.nodeDiskPressure).toBe(true);
+    const { select, refresh, view } = renderNodes({
+      topRead: { status: 'ready', value: topReadOf('top-measured-with-other') },
+      cachedStatus: cached,
+      inspection: inspectionOf('node-active-full'),
+    });
+    const status = cardOf('Status');
+    const pill = status.querySelector('.pill');
+    expect(pill?.getAttribute('data-tone')).toBe('warn');
+    expect(pill?.textContent).toBe('Signalled in cached status');
+    expect(status.querySelector('.pill[data-tone="ok"]')).toBeNull();
+    // The age is the pack's own receipt time against the supplied clock, never a poll oracle.
+    expect(rowValueOf(status, 'Cached status as of')).toBe(
+      `${new Date(D5.at).toISOString()} · 1 min ago`,
+    );
+    expect(
+      (status.textContent ?? '').includes(
+        'Target-level signal from the cached status read, not a per-node measurement.',
+      ),
+    ).toBe(true);
+    // A pure render starts no polling: nothing was selected or refreshed.
+    expect(select).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
+    expect(view.container.querySelector('.card')).not.toBeNull();
+  });
+
+  test('the D5 inspection that reported another node stays guarded, and no read is rewritten to force a match', () => {
+    const outcome = d5CompletedOutcomeOf('node-name-other');
+    if (outcome.result.status !== 'read') throw new Error('the D5 fixture read the node');
+    // The genuine report carries solo-2: it is used as-is, never rewritten to fit solo-1.
+    expect(outcome.result.report.swap.nodeName).toBe('solo-2');
+    const { select, refresh, view } = renderNodes({
+      topRead: { status: 'ready', value: topReadOf('top-measured-with-other') },
+      cachedStatus: statusReadOf('status-healthy'),
+      inspection: d5InspectionOf('node-name-other'),
+      selectedNode: 'solo-1',
+    });
+    const kubernetes = cardOf('Kubernetes');
+    expect(rowValueOf(kubernetes, 'Kubelet version')).toBe('Unknown');
+    expect((kubernetes.textContent ?? '').includes('the last inspection reported solo-2')).toBe(
+      true,
+    );
+    // The mismatched inspection's own value never leaks into the selected node's card.
+    expect((kubernetes.textContent ?? '').includes('v1.35.5+k3s1')).toBe(false);
+    // The inspection keeps its own receipt time beside the guarded fact.
+    expect(rowValueOf(kubernetes, 'Target inspection checked')).toBe(
+      `${new Date(pack.at).toISOString()} · 1 min ago`,
+    );
+    expect(select).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
+    expect(view.container.querySelector('.card')).not.toBeNull();
+  });
+
+  test('the D5 source refusals stay independent: a config miss dims only its two fields, an API ban only the API four', () => {
+    const topRead: NodesScreenProps['topRead'] = {
+      status: 'ready',
+      value: topReadOf('top-measured-with-other'),
+    };
+    const configDetail =
+      'Error from server (InternalError): an error on the server ("") has prevented the request from succeeding';
+    const config = renderNodes({
+      topRead,
+      cachedStatus: statusReadOf('status-healthy'),
+      inspection: d5InspectionOf('node-config-unread'),
+    });
+    let card = cardOf('Node inspection');
+    // The kube API's own fields keep their values; only the two config-sourced fields dim.
+    expect(rowValueOf(card, 'kubeletVersion')).toBe('v1.35.5+k3s1');
+    expect(rowValueOf(card, 'swapCapacity')).toBe('4294967296');
+    expect(rowValueOf(card, 'failSwapOn')).toBe('Unknown');
+    expect(rowValueOf(card, 'swapBehavior')).toBe('Unknown');
+    expect(
+      within(card).getAllByText(
+        `from the kube API — the kubelet config was not read — ${configDetail}`,
+      ),
+    ).toHaveLength(2);
+    expect(within(card).getAllByText('from the kube API')).toHaveLength(2);
+    expect(
+      within(card).getByText(`The kubelet config was not read — ${configDetail}`),
+    ).toBeDefined();
+    expect(within(card).queryByText(/The kube API group could not be read/)).toBeNull();
+    expect(within(card).queryByText(/The SSH group could not be read/)).toBeNull();
+    expect(within(card).getByText('Active (4G)')).toBeDefined();
+    config.view.unmount();
+
+    const forbiddenDetail = 'Error from server (Forbidden): nodes is forbidden';
+    const forbidden = renderNodes({
+      topRead,
+      cachedStatus: statusReadOf('status-healthy'),
+      inspection: d5InspectionOf('node-api-forbidden-ssh-active'),
+    });
+    card = cardOf('Node inspection');
+    // The SSH side survives the API refusal: its four facts stay on the page, never hidden.
+    expect(within(card).getByText('/swapfile file 4G 0B -2')).toBeDefined();
+    expect(within(card).getByText('10')).toBeDefined();
+    expect(within(card).getByText('2GiB')).toBeDefined();
+    expect(
+      within(card).getAllByText(`from the kube API — the kube API refused — ${forbiddenDetail}`),
+    ).toHaveLength(4);
+    expect(
+      within(card).getByText(
+        `The kube API group could not be read — the kube API refused — ${forbiddenDetail}`,
+      ),
+    ).toBeDefined();
+    expect(within(card).queryByText(/The SSH group could not be read/)).toBeNull();
+    expect(within(card).queryByText('The SSH facts are incomplete in this result.')).toBeNull();
+    expect(within(card).getByText('Active (4G)')).toBeDefined();
+    forbidden.view.unmount();
+  });
+
+  test('every D5 SSH refusal shows its own words beside the surviving API verdict and values', () => {
+    const allNodeIds = Object.keys(D5.node);
+    expect(allNodeIds).toHaveLength(18);
+    const SSH_IDS = [
+      'node-ssh-failed',
+      'node-ssh-host-key-changed',
+      'node-ssh-host-unknown',
+      'node-ssh-key-missing',
+      'node-ssh-key-needs-passphrase',
+      'node-ssh-key-refused',
+      'node-ssh-no-answer',
+      'node-ssh-tool-missing',
+      'node-ssh-unreachable',
+    ] as const;
+    // Family exhaustion: the ssh prefix covers exactly these nine of the eighteen outcomes;
+    // with the one D5 status and the three D5 top reads, all 22 matrix cases are covered.
+    const sortedSshIds: Array<string> = [...SSH_IDS].sort();
+    expect(sortedSshIds).toEqual(allNodeIds.filter((id) => id.startsWith('node-ssh-')).sort());
+    const words: Record<(typeof SSH_IDS)[number], string> = {
+      'node-ssh-failed': 'ssh failed (exit 255): ssh: exchanged no banner',
+      'node-ssh-host-key-changed': 'the SSH host key changed',
+      'node-ssh-host-unknown': 'the SSH host is not known',
+      'node-ssh-key-missing': 'the SSH key at /home/fixture/.ssh/id_ed25519 is missing',
+      'node-ssh-key-needs-passphrase':
+        'the SSH key at /home/fixture/.ssh/id_ed25519 needs a passphrase',
+      'node-ssh-key-refused': 'the SSH key was refused',
+      'node-ssh-no-answer': 'ssh received no answer within 12 s',
+      'node-ssh-tool-missing': 'ssh is unavailable — no ssh on the tool path',
+      'node-ssh-unreachable':
+        'ssh could not reach the node — ssh: connect to host solo-1 port 22: Connection refused',
+    };
+    const topRead: NodesScreenProps['topRead'] = {
+      status: 'ready',
+      value: topReadOf('top-measured-with-other'),
+    };
+    for (const id of SSH_IDS) {
+      const { view } = renderNodes({
+        topRead,
+        cachedStatus: statusReadOf('status-healthy'),
+        inspection: d5InspectionOf(id),
+      });
+      const card = cardOf('Node inspection');
+      // Core's own verdict and the API four are never reclassified by an SSH refusal.
+      expect(within(card).getByText('Active'), id).toBeDefined();
+      expect(within(card).getByText('v1.35.5+k3s1'), id).toBeDefined();
+      expect(within(card).getByText('NoSwap'), id).toBeDefined();
+      expect(within(card).getByText('4294967296'), id).toBeDefined();
+      const refusal = words[id];
+      expect(within(card).getAllByText(`over SSH — ${refusal}`), id).toHaveLength(4);
+      expect(
+        within(card).getByText(`The SSH group could not be read — ${refusal}`),
+        id,
+      ).toBeDefined();
+      expect(
+        within(card).getByText('The SSH facts are incomplete in this result.'),
+        id,
+      ).toBeDefined();
+      // Each refused SSH field reads Unknown with the refusal's own words, never a blank or zero.
+      expect(rowValueOf(card, 'swapon'), id).toBe('Unknown');
+      view.unmount();
+    }
+  });
+
+  test('every D5 non-active swap state shows Core’s own verdict and detail, and the pack is untouched', () => {
+    const allNodeIds = Object.keys(D5.node);
+    const SWAP_IDS = [
+      'node-swap-eligible-not-applied',
+      'node-swap-ineligible',
+      'node-swap-orphan',
+      'node-swap-provision-failed',
+      'node-swap-skipped-by-env',
+      'node-swap-unknown',
+    ] as const;
+    // Family exhaustion: the swap prefix covers exactly these six; with the nine ssh and the
+    // three named refusals above, all eighteen D5 node outcomes are covered.
+    const sortedSwapIds: Array<string> = [...SWAP_IDS].sort();
+    expect(sortedSwapIds).toEqual(allNodeIds.filter((id) => id.startsWith('node-swap-')).sort());
+    const verdicts: Array<{
+      readonly id: (typeof SWAP_IDS)[number];
+      readonly verdict: string;
+      readonly detail: string | null;
+    }> = [
+      { id: 'node-swap-eligible-not-applied', verdict: 'Eligible, not applied', detail: null },
+      { id: 'node-swap-ineligible', verdict: 'Ineligible', detail: 'k8s <1.34' },
+      { id: 'node-swap-orphan', verdict: 'Orphan swapfile', detail: null },
+      { id: 'node-swap-provision-failed', verdict: 'Provision failed', detail: 'mkswap exited 1' },
+      { id: 'node-swap-skipped-by-env', verdict: 'Skipped by environment', detail: null },
+      { id: 'node-swap-unknown', verdict: 'Unknown', detail: null },
+    ];
+    const before = JSON.stringify(D5);
+    const topRead: NodesScreenProps['topRead'] = {
+      status: 'ready',
+      value: topReadOf('top-measured-with-other'),
+    };
+    for (const id of SWAP_IDS) {
+      const { view } = renderNodes({
+        topRead,
+        cachedStatus: statusReadOf('status-healthy'),
+        inspection: d5InspectionOf(id),
+      });
+      const card = cardOf('Node inspection');
+      const expected = verdicts.find((entry) => entry.id === id);
+      if (expected === undefined) throw new Error(`${id} has an expected verdict`);
+      expect(rowValueOf(card, 'Swap provision'), id).toBe(expected.verdict);
+      if (expected.detail === null) {
+        expect(within(card).queryByText('Detail'), id).toBeNull();
+      } else {
+        expect(rowValueOf(card, 'Detail'), id).toBe(expected.detail);
+      }
+      expect(rowValueOf(card, 'Node name (reported)'), id).toBe(
+        id === 'node-swap-unknown' ? 'Unknown' : 'solo-1',
+      );
+      if (id === 'node-swap-provision-failed') {
+        // The failed breadcrumb is Core's own raw report, shown as-is.
+        expect(rowValueOf(card, 'provisionBreadcrumb'), id).toBe('failed: mkswap exited 1');
+      }
+      view.unmount();
+    }
+    expect(JSON.stringify(D5)).toBe(before);
   });
 });
