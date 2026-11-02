@@ -52,6 +52,13 @@ use serde::{Deserialize, Serialize};
 use super::gaps::{GapCheckpointError, GapCursor};
 use super::reach::{ReachCheckpointError, ReachTracker};
 
+#[path = "checkpoint_object.rs"]
+// Deliberately included by every checkpoint codec: one private copy per parent.
+#[allow(clippy::duplicate_mod)]
+mod checkpoint_object;
+
+use checkpoint_object::Object;
+
 /// Why a joint frame was refused, as coded units: no raw serde message, no
 /// byte echo, no secret-bearing value — the variants are the whole story.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,7 +169,7 @@ pub fn restore_checkpoint(
     gap: &mut GapCursor,
     bytes: &[u8],
 ) -> Result<(), FrameCheckpointError> {
-    let frame: FrameCheckpointV1 =
+    let Object(frame): Object<FrameCheckpointV1> =
         serde_json::from_slice(bytes).map_err(|_| FrameCheckpointError::InvalidEncoding)?;
     if frame.version != 1 {
         return Err(FrameCheckpointError::UnsupportedVersion);

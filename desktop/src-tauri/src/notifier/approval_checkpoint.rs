@@ -34,32 +34,12 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{ApprovalTracker, PlanSubject};
 
-/// Require named objects, not serde's alternate positional struct arrays.
-/// MapAccess is forwarded directly: duplicate keys must not be normalized away.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(transparent)]
-struct Object<T>(T);
+#[path = "checkpoint_object.rs"]
+// Deliberately included by every checkpoint codec: one private copy per parent.
+#[allow(clippy::duplicate_mod)]
+mod checkpoint_object;
 
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
-        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ObjectVisitor<T> {
-            type Value = Object<T>;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a named JSON object")
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                map: A,
-            ) -> Result<Self::Value, A::Error> {
-                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
-            }
-        }
-        deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
-    }
-}
+use checkpoint_object::Object;
 
 /// Why a checkpoint was refused, as coded units: no raw serde message, no
 /// byte echo, no secret-bearing value — the variants are the whole story.

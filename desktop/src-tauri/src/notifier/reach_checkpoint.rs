@@ -34,6 +34,13 @@ use apprafter_core::cluster::NoClusterWhy;
 
 use super::{ReachKind, ReachTracker};
 
+#[path = "checkpoint_object.rs"]
+// Deliberately included by every checkpoint codec: one private copy per parent.
+#[allow(clippy::duplicate_mod)]
+mod checkpoint_object;
+
+use checkpoint_object::Object;
+
 /// Why a checkpoint was refused, as coded units: no raw serde message, no
 /// byte echo, no secret-bearing value — the variants are the whole story.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,7 +161,7 @@ where
 /// Decodes and validates a candidate: no byte error, unknown version or
 /// impossible state ever returns a default or a partial state.
 fn decode(bytes: &[u8]) -> Result<ReachCheckpointV1, ReachCheckpointError> {
-    let candidate: ReachCheckpointV1 =
+    let Object(candidate): Object<ReachCheckpointV1> =
         serde_json::from_slice(bytes).map_err(|_| ReachCheckpointError::InvalidEncoding)?;
     if candidate.version != 1 {
         return Err(ReachCheckpointError::UnsupportedVersion);
