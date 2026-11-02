@@ -33,6 +33,12 @@
 //! I/O, and stores nothing but its last-known subject set — no diagnostic,
 //! message, classification or report text is kept as diff state. The event
 //! time is exactly the caller's `found_at`, with no arithmetic applied to it.
+//!
+//! WI-747 adds one private seam beside this tracker: a checkpoint codec
+//! (`approval_checkpoint`) that exports and restores exactly the last-known
+//! subject set as versioned, key-only bytes — the facts and the tracker
+//! themselves stay unserializable, and the bytes' file I/O stays with the
+//! caller.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -40,6 +46,15 @@ use apprafter_core::migration::PendingPlans;
 use apprafter_desktop_ipc::InboxKind;
 
 use super::inputs::{Reading, SectionFact};
+
+/// WI-747's checkpoint seam: a private child codec beside this tracker that
+/// exports and restores exactly the last-known subject set as versioned,
+/// key-only bytes; the public error rides out through
+/// [`ApprovalCheckpointError`].
+#[path = "approval_checkpoint.rs"]
+mod approval_checkpoint;
+
+pub use approval_checkpoint::ApprovalCheckpointError;
 
 /// One approval subject's identity (B36/B91): the namespace, the name and the
 /// raw, nonempty creation mark exactly as the cluster wrote it — opaque and
