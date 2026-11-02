@@ -17,6 +17,19 @@
 //! The cursor keeps no clock, counter, file, wire type or diagnostic word:
 //! persistence, the restart proof (WI-731, WI-725) and the full capture hook
 //! (WI-534) live elsewhere.
+//!
+//! WI-732 adds one private seam beside this cursor: a checkpoint codec
+//! (`gap_cursor_checkpoint`) that exports and restores exactly the four
+//! state fields as versioned, key-only bytes — the cursor itself stays
+//! unserializable, and the bytes' file I/O stays with the caller.
+
+/// WI-732's checkpoint seam: a private child codec beside this cursor that
+/// exports and restores exactly the four state fields as versioned, key-only
+/// bytes; the public error rides out through [`GapCheckpointError`].
+#[path = "gap_cursor_checkpoint.rs"]
+mod gap_cursor_checkpoint;
+
+pub use gap_cursor_checkpoint::GapCheckpointError;
 
 use super::{close_gap, CapturedCause, GapError, GapFact};
 
@@ -36,8 +49,8 @@ pub enum GapCursorError {
 /// between actual checks. Fields are private, but supplied cadences, check
 /// stamps and capture history are trusted, not verified physical evidence.
 /// Last stamps come from accepted calls and causes from explicit
-/// [`CapturedCause`] tokens. Debug and Clone only: never serializable, no
-/// wire shape, no checkpoint methods.
+/// [`CapturedCause`] tokens. Debug and Clone only: never serialized itself;
+/// its private checkpoint sidecar handles key bytes, not a public wire shape.
 #[derive(Debug, Clone)]
 pub struct GapCursor {
     target: String,

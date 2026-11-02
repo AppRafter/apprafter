@@ -54,6 +54,9 @@ mod gap_cursor;
 
 pub use gap_cursor::{GapCursor, GapCursorError};
 
+/// WI-732's checkpoint error, forwarded from the cursor's own child codec.
+pub use gap_cursor::GapCheckpointError;
+
 /// Why a historical span had no check, captured when it was real: an opaque,
 /// immutable token around the frozen [`GapReason`], deliberately holding no
 /// timestamp, no store answer and no words. The field is private and there is
