@@ -187,6 +187,7 @@ struct RowMarks {
 /// The caller-owned application diff for one store and target: build one
 /// instance per pair and hand it every latest enabled-target reading; two
 /// trackers share nothing.
+#[derive(Debug, Clone)]
 pub struct AppTracker {
     /// This tracker's one target, exactly as the caller stated it.
     target: String,

@@ -170,6 +170,7 @@ fn comparable_map(conditions: &[ConditionView]) -> Result<ComparableMap<'_>, Map
 /// one target it diffs, `conditions` the marks known so far (`None` until the
 /// first comparable map), `candidate` the last known candidate, independent
 /// of the condition states.
+#[derive(Debug, Clone)]
 pub struct PlatformTracker {
     target: String,
     conditions: Option<BTreeMap<String, Mark>>,

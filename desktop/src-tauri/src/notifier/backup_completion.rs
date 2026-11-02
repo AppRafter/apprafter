@@ -77,6 +77,7 @@ pub struct TargetMismatch {
 /// trackers share nothing. State is the target plus the last known valid
 /// highest success stamp only — no reports, reasons, health classes or ages
 /// are kept.
+#[derive(Debug, Clone)]
 pub struct BackupCompletionTracker {
     /// This tracker's one target, exactly as the caller stated it.
     target: String,

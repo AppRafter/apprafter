@@ -150,6 +150,7 @@ pub struct TargetMismatch {
 /// The caller-owned approval diff for one store and target: build one
 /// instance per pair and hand it every latest enabled-target reading. No
 /// static or global state exists anywhere; two trackers share nothing.
+#[derive(Debug, Clone)]
 pub struct ApprovalTracker {
     /// This tracker's one target, exactly as the caller stated it.
     target: String,
