@@ -40,8 +40,19 @@
 //! check, persistence, clock, callback, thread, native hook, OS send, store,
 //! credential, filesystem or network access exists here; the full capture
 //! hook is WI-534's.
+//!
+//! WI-730 adds the caller-owned per-target cursor as a private child module:
+//! [`GapCursor`] remembers the last actually recorded check stamp, the
+//! current effective own cadence and the first immutably captured cause
+//! between real checks, and feeds exactly those to [`close_gap`] — see
+//! [`gap_cursor`]'s own documentation.
 
 use apprafter_desktop_ipc::{CheckGap, GapReason, InboxKind};
+
+#[path = "gap_cursor.rs"]
+mod gap_cursor;
+
+pub use gap_cursor::{GapCursor, GapCursorError};
 
 /// Why a historical span had no check, captured when it was real: an opaque,
 /// immutable token around the frozen [`GapReason`], deliberately holding no
