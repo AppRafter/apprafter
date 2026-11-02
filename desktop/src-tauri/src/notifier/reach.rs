@@ -39,10 +39,24 @@
 //! streak's initial marker, the offline latch and the counter. The source
 //! UI pulse keeps following the core on every read; nothing here overrides
 //! it.
+//!
+//! WI-727 adds one private seam beside this tracker: a checkpoint codec
+//! (`reach_checkpoint`) that exports and restores exactly the five state
+//! fields as versioned, key-only bytes — the facts and the tracker
+//! themselves stay unserializable, and the bytes' file I/O stays with the
+//! caller.
 
 use apprafter_desktop_ipc::InboxKind;
 
 use super::inputs::{ReachKind, Reading};
+
+/// WI-727's checkpoint seam: a private child codec beside this tracker that
+/// exports and restores exactly the five state fields as versioned, key-only
+/// bytes; the public error rides out through [`ReachCheckpointError`].
+#[path = "reach_checkpoint.rs"]
+mod reach_checkpoint;
+
+pub use reach_checkpoint::ReachCheckpointError;
 
 /// One confirmed offline fact, fully owned: the actual target, the current
 /// bad class of the confirming observation (`Unreachable` or `Unauthorized`
