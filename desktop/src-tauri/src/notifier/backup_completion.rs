@@ -43,6 +43,15 @@ use apprafter_desktop_ipc::InboxKind;
 use super::inputs::Reading;
 use super::time::compare_stamps;
 
+/// WI-760's checkpoint seam: a private child codec beside this tracker that
+/// exports and restores exactly the target and the raw highest success
+/// instant as versioned, key-only bytes; the public error rides out through
+/// [`BackupCompletionCheckpointError`].
+#[path = "backup_completion_checkpoint.rs"]
+mod backup_completion_checkpoint;
+
+pub use backup_completion_checkpoint::BackupCompletionCheckpointError;
+
 /// One backup-completed fact, fully owned: the actual target, the runner's raw
 /// last-success stamp exactly as the core wrote it (the occurrence mark, never
 /// normalized or re-spelled), the caller's exact `found_at`, and the frozen
