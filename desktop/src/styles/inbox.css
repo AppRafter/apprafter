@@ -18,3 +18,161 @@
   right: -6px;
   pointer-events: none;
 }
+
+/* ---------------------------------------------------------------------------------------------- */
+
+/* The Notifications Inbox page (WI-786). Layout only: the page borrows the shared primitives
+   (buttons, segments, chips, tags, state panels) for every look, and these selectors only place
+   the page's own toolbar, day groups and rows, all namespaced under .inbox-panel. The bell's
+   two rules above stay the whole story about .inbox-bell. */
+
+.inbox-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.inbox-panel-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  min-width: 0;
+}
+
+/* A day group: its label, then that day's rows. */
+.inbox-day {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.inbox-day-label {
+  margin: 0;
+  font-size: var(--fs-11-5);
+  font-weight: 600;
+  color: var(--fg-muted);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.inbox-rows {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+/* One entry: its main content is the open control itself — one real button spanning the dot,
+   the kind icon and the producer's own words — and the read request is a sibling button, never
+   nested inside it, so marking read can never also open. The row is never a click-target div. */
+.inbox-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 6px 10px;
+  min-width: 0;
+  padding: 10px 0;
+}
+
+.inbox-row + .inbox-row {
+  border-top: 1px solid var(--border);
+}
+
+.inbox-row-main {
+  flex: 1 1 240px;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+/* The row's read request, a sibling at the end; a narrow window wraps it under the words. */
+.inbox-row > .btn {
+  flex: none;
+  margin-top: 2px;
+}
+
+.inbox-row-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  margin-top: 7px;
+  border-radius: var(--r-full);
+  background: var(--border);
+}
+
+.inbox-row-dot[data-unread] {
+  background: var(--accent);
+}
+
+.inbox-row-icon {
+  flex: none;
+  margin-top: 2px;
+  font-size: var(--fs-16);
+  color: var(--fg-faint);
+}
+
+.inbox-row-icon svg {
+  display: block;
+}
+
+.inbox-row-text {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.inbox-row-title {
+  font-size: var(--fs-13-5);
+  font-weight: 500;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+
+.inbox-row[data-read] .inbox-row-title {
+  font-weight: 400;
+  color: var(--fg-muted);
+}
+
+/* The body is the producer's own words, newlines and all: pre-line keeps their shape. */
+.inbox-row-body {
+  font-size: var(--fs-12-5);
+  color: var(--fg-muted);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.inbox-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* A long target wraps inside its chip here — scoped to these rows, never the shared tag. */
+.inbox-row-meta .tag {
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.inbox-row-time {
+  font-size: var(--fs-11);
+  color: var(--fg-faint);
+  font-variant-numeric: tabular-nums;
+}
