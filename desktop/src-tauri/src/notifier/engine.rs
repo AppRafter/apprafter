@@ -41,6 +41,12 @@ use super::inputs::Reading;
 use super::platform::{PlatformFact, PlatformTracker};
 use super::reach::{BackOnlineFact, OfflineFact, ReachError, ReachTracker};
 
+/// Private key-only codec; the engine and event drafts stay unserializable.
+#[path = "engine_checkpoint.rs"]
+mod engine_checkpoint;
+
+pub use engine_checkpoint::EngineCheckpointError;
+
 /// A coded refusal: unit variants or the gap helper's typed numeric fields,
 /// never a target name or free diagnostic. Not a wire type or serialized;
 /// callers match on the variant.
