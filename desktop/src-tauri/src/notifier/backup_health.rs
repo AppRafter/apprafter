@@ -38,13 +38,26 @@
 //! `checked_at`, never the raw `since` string). The failing fact's
 //! reason/since/verdict are Core's verbatim raw context — a short-lived
 //! NON-SERIALIZED draft for WI-698's redactor, never tracker state — and no
-//! credential-freedom is claimed for it. Unwired like its siblings; the approved
-//! `#[path]` harness compiles it.
+//! credential-freedom is claimed for it. WI-758 adds the tracker's private
+//! checkpoint child beside this slice: it carries exactly the two knowledge
+//! flags and the shared occurrence counter out as versioned, key-only bytes
+//! and back, leaving every raw failing context and diagnostic payload out of
+//! the bytes; the file itself stays the caller's. Unwired like its siblings;
+//! the approved `#[path]` harness compiles it.
 
 use apprafter_core::status::BackupHealth;
 use apprafter_desktop_ipc::InboxKind;
 
 use super::inputs::Reading;
+
+/// WI-758's checkpoint seam: a private child codec beside this tracker that
+/// exports and restores exactly the two knowledge flags and the shared
+/// occurrence counter as versioned, key-only bytes; the public error rides
+/// out through [`BackupHealthCheckpointError`].
+#[path = "backup_health_checkpoint.rs"]
+mod backup_health_checkpoint;
+
+pub use backup_health_checkpoint::BackupHealthCheckpointError;
 
 /// One known backup failure fact, fully owned: the actual target, the frozen
 /// [`InboxKind::BackupFailed`], the occurrence counter as of this episode's first
