@@ -45,6 +45,15 @@ use apprafter_desktop_ipc::InboxKind;
 
 use super::inputs::Reading;
 
+/// WI-761's checkpoint seam: a private child codec beside this tracker that
+/// exports and restores exactly the baseline flag and the last known bad
+/// mark as a versioned, key-only capsule; the public error rides out
+/// through [`BackupIntegrityCheckpointError`].
+#[path = "backup_integrity_checkpoint.rs"]
+mod backup_integrity_checkpoint;
+
+pub use backup_integrity_checkpoint::BackupIntegrityCheckpointError;
+
 /// One known integrity-check failure fact, fully owned: the actual target, the
 /// frozen [`InboxKind::IntegrityFailed`], the raw condition mark (Core's `since`
 /// string, verbatim), Core's verbatim raw `reason` — a short-lived draft for
