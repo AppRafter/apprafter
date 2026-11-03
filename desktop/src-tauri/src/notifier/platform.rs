@@ -41,6 +41,12 @@ use apprafter_desktop_ipc::InboxKind;
 
 use super::inputs::{Reading, SectionFact};
 
+/// Private key-only codec; the tracker and facts stay unserializable.
+#[path = "platform_checkpoint.rs"]
+mod platform_checkpoint;
+
+pub use platform_checkpoint::PlatformCheckpointError;
+
 /// One observation's facts: conditions by type, then the update; maybe empty.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Batch {
