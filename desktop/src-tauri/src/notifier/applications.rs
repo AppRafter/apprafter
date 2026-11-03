@@ -43,6 +43,12 @@ use apprafter_desktop_ipc::InboxKind;
 use super::inputs::{ReachKind, Reading, SectionFact};
 use super::time::age_secs_at;
 
+/// Private key-only codec; the tracker and facts stay unserializable.
+#[path = "application_checkpoint.rs"]
+mod application_checkpoint;
+
+pub use application_checkpoint::AppCheckpointError;
+
 /// Which channel an occurrence mark came from: the raw mark's actual
 /// source, never a classification of the problem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
