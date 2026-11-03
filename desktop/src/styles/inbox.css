@@ -1,0 +1,20 @@
+/* SPDX-License-Identifier: FSL-1.1-Apache-2.0 */
+
+/* The Inbox bell's own wrapper: the unread badge hangs on the button's top-right corner. The
+   button and the badge keep their primitive styles (components.css — the 34px bell button, the
+   accent badge); this file only places one against the other, and themes nothing. */
+
+.inbox-bell {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+}
+
+/* Visual cap only: the count is announced by the button's accessible name, so the badge (and
+   the sentence inside it) is muted in the component and merely positioned here. */
+.inbox-bell .badge {
+  position: absolute;
+  top: -4px;
+  right: -6px;
+  pointer-events: none;
+}

@@ -7,6 +7,7 @@ export { ArchiveIcon } from '@phosphor-icons/react/dist/csr/Archive';
 export { ArrowRightIcon } from '@phosphor-icons/react/dist/csr/ArrowRight';
 export { ArrowSquareOutIcon } from '@phosphor-icons/react/dist/csr/ArrowSquareOut';
 export { ArrowsClockwiseIcon } from '@phosphor-icons/react/dist/csr/ArrowsClockwise';
+export { BellIcon } from '@phosphor-icons/react/dist/csr/Bell';
 export { BookOpenIcon } from '@phosphor-icons/react/dist/csr/BookOpen';
 export { CaretDownIcon } from '@phosphor-icons/react/dist/csr/CaretDown';
 export { CaretRightIcon } from '@phosphor-icons/react/dist/csr/CaretRight';
