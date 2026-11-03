@@ -705,7 +705,7 @@ fn assert_finite(raw: &str) {
 /// One engine, one target, every reading an actual [`StatusReport`] through
 /// the scripted seam. Collects exactly one draft per frozen kind — thirteen
 /// in all — and asserts each batch's group order on the way.
-fn pipeline() -> Vec<EventDraft> {
+pub(crate) fn pipeline() -> Vec<EventDraft> {
     let mut engine = TargetEngine::new(TARGET, CADENCE).expect("a positive cadence");
     let mut drafts = Vec::new();
     let base = scripted_base();
