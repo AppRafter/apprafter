@@ -91,7 +91,7 @@ fn reason_body(fragment: &str) -> String {
 /// The degraded cause's words as ONE fragment: the fact's own reason code
 /// and its message joined, so a single full-input redaction covers both and
 /// neither part is dropped from the body.
-fn degraded_fragment(reason: &str, message: &str) -> String {
+pub(super) fn degraded_fragment(reason: &str, message: &str) -> String {
     let mut fragment = String::new();
     if !reason.is_empty() {
         fragment.push_str(reason);
