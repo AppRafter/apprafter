@@ -128,7 +128,7 @@ pub struct GapFact {
 impl GapFact {
     /// The only constructor: the kind is the frozen [`InboxKind::Gap`] and
     /// `read` is fixed `true` — there is no way to build an unread fact.
-    fn new(target: &str, gap: CheckGap, found_at: u64) -> Self {
+    pub(crate) fn new(target: &str, gap: CheckGap, found_at: u64) -> Self {
         Self {
             target: target.to_string(),
             kind: InboxKind::Gap,

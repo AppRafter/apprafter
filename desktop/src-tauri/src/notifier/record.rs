@@ -4,10 +4,11 @@
 //! typed [`EventIdentity`] — derived from the raw producer fact BEFORE any
 //! word context is sanitized — together with a PRIVATE sanitized typed
 //! payload, the input the durable inbox file store a later leaf will read.
-//! This leaf captures the EVENT payload only: the rest of a persisted
+//! This leaf captures the EVENT payload only, now through its own private
+//! versioned byte codec (`record_codec`, WI-789): the rest of a persisted
 //! inbox entry (opaque id, append stamp, read state, historical gap,
-//! registration, the file header/codec itself) stays with the caller and
-//! the NEXT leaf — nothing here mints, reads, stores or opens anything.
+//! registration) and the file entry id/read/IO itself stay with the caller
+//! and the NEXT leaf — nothing here mints, reads, stores or opens anything.
 //!
 //! PRIVACY BOUNDARY — FINITE, NOT AN ALL-SECRETS CLAIM: exactly the free
 //! word fields the accepted words render through `redact::message_head`
@@ -47,9 +48,10 @@
 //! render child and handed to the existing `items::render_item` with the
 //! caller's own [`RenderContext`] — never stored, never serialized, never
 //! fed back to the business engine, and never a new producer event. Normal
-//! fixtures render identically to the direct projection; no
-//! `Serialize`/`Deserialize`, file, path, clock, environment, id mint, cap,
-//! retention or dedupe loop lives here.
+//! fixtures render identically to the direct projection; no business fact
+//! gains `Serialize`/`Deserialize`, and no file, path, clock, environment,
+//! id mint, cap, retention or dedupe loop lives here — only the private
+//! codec child's own fieldwise DTOs derive serde.
 
 use apprafter_desktop_ipc::InboxItem;
 
@@ -86,6 +88,12 @@ pub struct CapturedEvent {
     /// fields already passed the accepted redactor boundary.
     payload: Payload,
 }
+
+/// The private versioned event codec; business facts remain unserializable.
+#[path = "record_codec.rs"]
+mod record_codec;
+
+pub use record_codec::RecordCodecError;
 
 impl CapturedEvent {
     /// Captures one accepted emitted draft: the original identity first,
