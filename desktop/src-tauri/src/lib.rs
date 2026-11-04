@@ -13,6 +13,7 @@ pub mod harden;
 pub mod lock;
 pub mod lock_ops;
 pub mod menu;
+pub mod notifier;
 pub mod ops;
 pub mod protection;
 pub mod read_interest;

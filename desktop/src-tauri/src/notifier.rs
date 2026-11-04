@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+//! The desktop notifier's native module root (D.5-i, WI-802): one real mount
+//! of the accepted notifier source tree inside the app crate, so the engine →
+//! record → inbox → toggles → pulse graph compiles natively and the coming
+//! service/runtime wiring can consume it — instead of the tree compiling only
+//! through the IPC test harnesses.
+//!
+//! Every child here is the exact accepted production leaf, declared under the
+//! sibling name its own `use super::…` paths and the proven harness mounts
+//! use; no copies, no generated code, no harness mount in production. The
+//! leaves assemble their own subtrees with the accepted `#[path]` children
+//! (`engine`'s checkpoint and its error, `record`'s capture, render and
+//! key-only codec, `inbox`'s model, policy, codec, entry codec, flap and io,
+//! the per-tracker `*_checkpoint` codecs, `gaps`' cursor, `words`' notice),
+//! so this root is module glue only.
+//!
+//! Compile-only integration: no thread, start, command handler or other
+//! activation is wired here; the runtime task mounts the pieces itself. The
+//! only test imports stay `#[cfg(test)]` (`redact`'s tests, `inbox::io`'s
+//! read-bound tests), so the production build imports no test code.
+
+pub mod applications;
+pub mod approvals;
+pub mod backup_completion;
+pub mod backup_health;
+pub mod backup_integrity;
+pub mod engine;
+pub mod gaps;
+pub mod identity;
+pub mod inbox;
+pub mod inputs;
+pub mod items;
+pub mod platform;
+pub mod pulse;
+pub mod reach;
+pub mod reach_gap_checkpoint;
+pub mod reader;
+pub mod record;
+pub mod redact;
+pub mod target_toggles;
+pub mod time;
+pub mod words;
