@@ -16,7 +16,7 @@
 //! whose current fact is the reach fact at an edge of its absorbed
 //! interval. Nothing here touches a file or a clock.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use apprafter_core::rollup::AppRegistration;
 use apprafter_desktop_ipc::{InboxId, InboxItem, InboxKind};
@@ -27,6 +27,7 @@ use super::super::items::RenderContext;
 use super::super::record::CapturedEvent;
 use super::entry_codec;
 use super::flap;
+use super::observation_state::{self, SavedObservation};
 use super::InboxError;
 
 /// The PRIVATE id spelling of one sequence: the store's own format.
@@ -292,12 +293,15 @@ impl Entry {
     }
 }
 
-/// The freshly loaded disk state: the monotonic counter and the retained
-/// entries in file order. The counter never resets — not at eviction, not
-/// at retention, not at an emptied collection.
+/// The freshly loaded disk state: the monotonic counter, the retained
+/// entries in file order and the per-target saved engine observations
+/// (WI-803) keyed by their own target. The counter never resets — not at
+/// eviction, not at retention, not at an emptied collection — and the
+/// observations ride every plain mutation unchanged.
 pub(super) struct StoreState {
     pub(super) next_sequence: u64,
     pub(super) entries: Vec<Entry>,
+    pub(super) observations: BTreeMap<String, SavedObservation>,
 }
 
 impl StoreState {
@@ -378,11 +382,17 @@ pub(super) fn close_target(entries: &mut [Entry], target: &str) -> bool {
     closed
 }
 
-/// Hydrates the strict loaded state from the file's ORIGINAL entry texts:
-/// each decodes wholly, every sequence is positive, unique and within the
-/// counter, and every identity is unique — anything else is the coded
-/// invalid state, never a default or a partial store.
-pub(super) fn hydrate(next_sequence: u64, texts: &[String]) -> Result<StoreState, InboxError> {
+/// Hydrates the strict loaded state from the file's ORIGINAL entry texts
+/// and decoded observation frames: each entry decodes wholly, every
+/// sequence is positive, unique and within the counter, every identity is
+/// unique, and the observations pass the state leaf's own whole-map rules —
+/// anything else is the coded invalid state, never a default or a partial
+/// store.
+pub(super) fn hydrate(
+    next_sequence: u64,
+    texts: &[String],
+    observations: Vec<SavedObservation>,
+) -> Result<StoreState, InboxError> {
     if texts.len() > super::policy::CAP {
         return Err(InboxError::InvalidState);
     }
@@ -403,5 +413,6 @@ pub(super) fn hydrate(next_sequence: u64, texts: &[String]) -> Result<StoreState
     Ok(StoreState {
         next_sequence,
         entries,
+        observations: observation_state::hydrate(observations)?,
     })
 }

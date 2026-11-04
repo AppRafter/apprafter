@@ -19,6 +19,21 @@
 //! window (see the `flap` leaf). Every other event kind keeps its own row
 //! and the exact semantics it always had.
 //!
+//! WI-803 (ADR 0071) adds the second durable half: each target's engine
+//! observation — the engine's own checkpoint bytes plus two caller-owned
+//! stamps — rides the same private file in a version 2 combined frame,
+//! and [`InboxStore::commit`] persists a batch's events together with its
+//! target's observation in ONE durable replacement, the candidate
+//! validated whole (a fresh engine restore at the declared positive
+//! cadence) and the per-target commit epoch gated before anything is
+//! written. An events-empty commit still checkpoints; every plain path
+//! (append, snapshot, mark, mark-all) preserves the observations; a
+//! version 1 Inbox-only file stays readable and upgrades only on a
+//! successful mutation. The two stamps are required-but-nullable: an
+//! explicit null is the genuine never-checked/never-contacted answer, a
+//! value — zero included, distinct from null — is the caller's stamp, and
+//! a missing key refuses.
+//!
 //! Privacy: entries carry the already-sanitized captured records plus
 //! render-only historical-gap and registration CONTEXT — never a rendered
 //! wire item, a title/body, words, a raw draft or a UI error. Words are
@@ -47,10 +62,17 @@ mod flap;
 #[path = "inbox_io.rs"]
 pub(crate) mod io;
 
+#[path = "observation_state.rs"]
+mod observation_state;
+
+#[path = "observation_codec.rs"]
+mod observation_codec;
+
 pub use io::StoreKey;
 pub use model::{AppendInput, AppendOutcome, InboxSnapshot};
+pub use observation_state::{CommitOutcome, ObservationCommit, SavedObservation};
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use apprafter_desktop_ipc::{InboxId, InboxKind};
@@ -64,8 +86,11 @@ use super::identity::EventIdentity;
 pub enum InboxError {
     /// The store key is not exactly 16 ASCII lower-hex bytes.
     InvalidStoreKey,
-    /// An append input hangs a historical gap on another target or on a
-    /// gap row itself; the whole batch refuses before anything is written.
+    /// An input refuses before anything is written: an append input hangs
+    /// a historical gap on another target or on a gap row itself; a
+    /// combined commit's batch carries another target's event; its
+    /// candidate checkpoint fails the strict restore or names a zero
+    /// cadence. The whole batch refuses before anything is published.
     InvalidInput,
     /// The private file is not JSON, not UTF-8, not a named map, or
     /// carries a missing, duplicated or unknown key or a wrong-typed value.
@@ -81,9 +106,15 @@ pub enum InboxError {
     InvalidState,
     /// A mark batch asked a gap row to become unread; nothing is marked.
     GapReadOnly,
-    /// The store's monotonic counter is exhausted; a whole batch refuses
-    /// before anything is published.
+    /// The store's monotonic counters are exhausted: an entry sequence or
+    /// a target's commit epoch could not advance, and a whole batch
+    /// refuses before anything is published.
     SequenceOverflow,
+    /// A combined commit named an epoch the actual file no longer carries:
+    /// this target's saved observation moved past it (another writer, or a
+    /// possibly-published earlier commit the caller never reloaded).
+    /// Nothing is written; the caller reloads and rebases.
+    StaleObservation,
     /// The private file exceeds the technical 64 MiB ceiling.
     TooLarge,
     /// An owned path refused: a link or reparse leaf, a wrong type, a
@@ -123,15 +154,50 @@ impl InboxStore {
         Ok(outcomes.pop().expect("one input yields one outcome"))
     }
 
-    /// The one batch write. Every input validates first; the fresh disk
-    /// state is pruned by retention; each row dedupes against the retained
-    /// identities (the FULL reconstructed identity, so an evicted or
-    /// expired identity re-enters with a NEW sequence); the counter mints
-    /// checked monotonic sequences; and the cap evicts read rows oldest
-    /// first, then ordinary unread rows, then unread Approval/BackupFailed
-    /// rows. A late invalid row or counter exhaustion refuses the WHOLE
-    /// batch before anything is published; a changed collection is written
-    /// exactly once.
+    /// The one batch write, events only: see [`InboxStore::run_batch`].
+    pub fn append_batch(
+        &self,
+        inputs: &[AppendInput<'_>],
+        now_ms: u64,
+    ) -> Result<Vec<AppendOutcome>, InboxError> {
+        Ok(self.run_batch(inputs, None, now_ms)?.0)
+    }
+
+    /// The combined commit (WI-803, ADR 0071): the batch's events —
+    /// possibly EMPTY — and one target's engine observation validated
+    /// whole and persisted in ONE durable replacement. The candidate
+    /// checkpoint validates through a fresh engine restore at the
+    /// declared positive cadence before the file is even read; the
+    /// per-target commit epoch gates before anything is minted; the
+    /// observation lands with the events in the same single write, and
+    /// the minted epoch is the token the caller's next commit names. An
+    /// events-empty commit still checkpoints: the file moves with every
+    /// actual check, not only with emitted events.
+    pub fn commit(
+        &self,
+        inputs: &[AppendInput<'_>],
+        observation: &ObservationCommit<'_>,
+        now_ms: u64,
+    ) -> Result<CommitOutcome, InboxError> {
+        let (events, epoch) = self.run_batch(inputs, Some(observation), now_ms)?;
+        Ok(CommitOutcome {
+            events,
+            epoch: epoch.expect("an observation commit always mints its epoch"),
+        })
+    }
+
+    /// The one batch write, with an optional observation commit riding the
+    /// same single replacement. Every input validates first; the candidate
+    /// checkpoint validates whole (the fresh engine restore) before the
+    /// file is read; the fresh disk state is pruned by retention; each row
+    /// dedupes against the retained identities (the FULL reconstructed
+    /// identity, so an evicted or expired identity re-enters with a NEW
+    /// sequence); the counter mints checked monotonic sequences; and the
+    /// cap evicts read rows oldest first, then ordinary unread rows, then
+    /// unread Approval/BackupFailed rows. A late invalid row or counter
+    /// exhaustion refuses the WHOLE batch before anything is published; a
+    /// changed collection is written exactly once — and a commit's
+    /// observation always counts as a change, minting its next epoch.
     ///
     /// WI-797 folds the two reach kinds before any of that minting: a
     /// historical gap row for a target — or a reach fact carrying its own
@@ -145,11 +211,12 @@ impl InboxStore {
     /// that absorbed it (a counter below every retained interval belongs
     /// to a departed episode and re-enters as new). The initial offline
     /// always persists immediately; only an offline opens an episode.
-    pub fn append_batch(
+    fn run_batch(
         &self,
         inputs: &[AppendInput<'_>],
+        observation: Option<&ObservationCommit<'_>>,
         now_ms: u64,
-    ) -> Result<Vec<AppendOutcome>, InboxError> {
+    ) -> Result<(Vec<AppendOutcome>, Option<u64>), InboxError> {
         for input in inputs {
             if let Some(gap) = input.after_gap {
                 if gap.target() != input.event.identity().target()
@@ -159,7 +226,38 @@ impl InboxStore {
                 }
             }
         }
+        // A commit's batch is bound to its target: every input answers for
+        // the observation's own target, refused whole as invalid input —
+        // the combined frame commits one target's engine state with that
+        // target's corresponding events.
+        if let Some(obs) = observation {
+            for input in inputs {
+                if input.event.identity().target() != obs.target {
+                    return Err(InboxError::InvalidInput);
+                }
+            }
+        }
+        // The candidate validates WHOLE before any disk state is read or
+        // minted: its checkpoint bytes must pass the fresh engine's strict
+        // restore at the declared positive cadence; any failure is this
+        // commit's invalid input.
+        if let Some(obs) = observation {
+            observation_state::validate_candidate(
+                obs.target,
+                obs.checkpoint,
+                obs.effective_cadence_ms,
+            )?;
+        }
         let mut state = self.load()?;
+        // The minimal epoch gate: the caller's expectation must name
+        // exactly what the actual file carries for this target — a stale
+        // writer's commit would move a saved checkpoint backwards.
+        if let Some(obs) = observation {
+            let saved = state.observations.get(obs.target).map(|s| s.epoch);
+            if saved != obs.expected_epoch {
+                return Err(InboxError::StaleObservation);
+            }
+        }
         let mut changed = policy::prune_expired(&mut state.entries, now_ms);
         let mut known: HashMap<EventIdentity, u64> = state
             .entries
@@ -309,10 +407,54 @@ impl InboxStore {
                 }
             }
         }
+        // The observation lands with the events, in the same single
+        // replacement: an events-empty commit still checkpoints, and the
+        // next epoch is this commit's own freshness token.
+        let mut minted = None;
+        if let Some(obs) = observation {
+            let epoch = match state.observations.get(obs.target) {
+                Some(saved) => saved.epoch.checked_add(1),
+                None => Some(1),
+            }
+            .ok_or(InboxError::SequenceOverflow)?;
+            state.observations.insert(
+                obs.target.to_string(),
+                observation_state::SavedObservation {
+                    target: obs.target.to_string(),
+                    epoch,
+                    checkpoint: obs.checkpoint.to_vec(),
+                    checked_at: obs.checked_at,
+                    last_contact: obs.last_contact,
+                },
+            );
+            changed = true;
+            minted = Some(epoch);
+        }
         if changed {
             self.persist(&state)?;
         }
-        Ok(outcomes)
+        Ok((outcomes, minted))
+    }
+
+    /// The target's saved engine observation, fresh from the actual file:
+    /// the checkpoint bytes validate the accepted way — a fresh engine
+    /// restores them whole at the caller's declared positive cadence — or
+    /// the coded refusal answers and the file stands unchanged. A missing
+    /// file, a version 1 file or a target with no saved observation
+    /// answers `None`; a corrupt file or a failing checkpoint never
+    /// becomes a default or empty observation.
+    pub fn observation(
+        &self,
+        target: &str,
+        effective_cadence_ms: u64,
+    ) -> Result<Option<SavedObservation>, InboxError> {
+        let state = self.load()?;
+        let saved = match state.observations.get(target) {
+            Some(saved) => saved.clone(),
+            None => return Ok(None),
+        };
+        observation_state::validate_saved(target, &saved.checkpoint, effective_cadence_ms)?;
+        Ok(Some(saved))
     }
 
     /// The whole rendered store, newest first, with its Rust-computed
@@ -379,18 +521,23 @@ impl InboxStore {
     }
 
     /// The fresh strict disk state: missing is empty; anything present
-    /// decodes wholly or the operation refuses — corrupt bytes never
-    /// become a default store.
+    /// decodes wholly — version 1 or the version 2 combined frame — or the
+    /// operation refuses; corrupt bytes never become a default store.
     fn load(&self) -> Result<model::StoreState, InboxError> {
         io::validate_existing_parents(&self.root)?;
         match io::read_file(&self.path())? {
             None => Ok(model::StoreState {
                 next_sequence: 0,
                 entries: Vec::new(),
+                observations: BTreeMap::new(),
             }),
             Some(bytes) => {
-                let (next_sequence, texts) = codec::decode(&bytes, &self.key)?;
-                model::hydrate(next_sequence, &texts)
+                let decoded = codec::decode(&bytes, &self.key)?;
+                model::hydrate(
+                    decoded.next_sequence,
+                    &decoded.entries,
+                    decoded.observations,
+                )
             }
         }
     }

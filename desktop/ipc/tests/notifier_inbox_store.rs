@@ -34,6 +34,9 @@ pub mod record_harness;
 pub use record_harness::identity;
 pub use record_harness::items_pipeline::{gaps, items};
 pub use record_harness::record;
+// WI-803's observation leaf reaches the engine through the production
+// `super::super::engine` route; this alias is that sibling's exact name.
+pub use record_harness::items_pipeline::engine;
 
 #[path = "../../src-tauri/src/notifier/inbox.rs"]
 pub mod inbox;
@@ -535,9 +538,11 @@ fn inbox_store_thirteen_actual_events_round_trip_whole_through_the_owned_file() 
         "newest at ties break by newer sequence"
     );
 
-    // The private file's exact shape: the four frame keys, the seven entry
-    // keys (the WI-797 aggregate on every fresh write, `null` on plain
-    // rows), the original record fields — and no wire field anywhere.
+    // The private file's exact shape: the five frame keys (the combined
+    // WI-803 frame carries an empty observations array on a plain batch),
+    // the seven entry keys (the WI-797 aggregate on every fresh write,
+    // `null` on plain rows), the original record fields — and no wire
+    // field anywhere.
     let bytes = file_bytes(dir.path(), key.hex());
     let text = String::from_utf8(bytes.clone()).expect("the private file is UTF-8");
     let oracle: serde_json::Value =
@@ -545,10 +550,21 @@ fn inbox_store_thirteen_actual_events_round_trip_whole_through_the_owned_file() 
     let root = oracle.as_object().expect("a map-only root");
     assert_eq!(
         root.keys().map(String::as_str).collect::<BTreeSet<_>>(),
-        BTreeSet::from(["version", "storeKey", "nextSequence", "entries"]),
+        BTreeSet::from([
+            "version",
+            "storeKey",
+            "nextSequence",
+            "entries",
+            "observations"
+        ]),
         "exactly the frame keys: {root:#?}"
     );
-    assert_eq!(root["version"], 1, "V1");
+    assert_eq!(root["version"], 2, "the combined frame");
+    assert_eq!(
+        root["observations"],
+        serde_json::json!([]),
+        "a plain batch carries no observations"
+    );
     assert_eq!(root["storeKey"], key.hex(), "the exact store key");
     assert_eq!(root["nextSequence"], 12, "the minted counter");
     let entries = root["entries"].as_array().expect("entry texts");
@@ -1606,9 +1622,32 @@ fn inbox_store_corrupt_and_foreign_files_refuse_whole_with_positive_base_first()
     );
     refuses(
         &store,
-        &frame(1, &[], 2, key.hex()),
+        &frame(1, &[], 3, key.hex()),
         InboxError::UnsupportedVersion,
         "an unknown version",
+    );
+    // The combined frame's own exact shape (WI-803): a version 2 root
+    // carries its observations array — missing and null refuse as the
+    // coded encoding refusal.
+    refuses(
+        &store,
+        &keyed(r#"{"version":2,"storeKey":"KEY","nextSequence":1,"entries":[]}"#),
+        InboxError::InvalidEncoding,
+        "a version 2 root without observations",
+    );
+    refuses(
+        &store,
+        &keyed(
+            r#"{"version":2,"storeKey":"KEY","nextSequence":1,"entries":[],"observations":null}"#,
+        ),
+        InboxError::InvalidEncoding,
+        "a version 2 root with null observations",
+    );
+    refuses(
+        &store,
+        &keyed(r#"{"version":1,"storeKey":"KEY","nextSequence":1,"entries":[],"observations":[]}"#),
+        InboxError::InvalidEncoding,
+        "a version 1 root carrying an observations key",
     );
     refuses(
         &store,

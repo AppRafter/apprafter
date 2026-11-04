@@ -101,6 +101,7 @@ ADRs are never deleted; supersession preserves the historical record.
 | 0067 | [AppRafter Desktop — the CLI's GUI twin over a shared `apprafter-core`](./0067-desktop-app-and-apprafter-core.md) | Accepted |
 | 0068 | [Target-store lock — a store's secrets in an encrypted vault, opened per terminal](./0068-target-store-lock.md) | Accepted |
 | 0069 | [Store-lock everyday slots, slot management and key rotation](./0069-store-lock-everyday-slots-and-key-rotation.md) | Accepted |
+| 0071 | [Atomic desktop notifier state — one owner-only frame for the Inbox and the engine checkpoints](./0071-atomic-desktop-notifier-state.md) | Accepted |
 
 ## Writing a new record
 

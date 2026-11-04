@@ -41,6 +41,9 @@ pub mod record_harness;
 pub use record_harness::identity;
 pub use record_harness::items_pipeline::{gaps, items};
 pub use record_harness::record;
+// WI-803's observation leaf reaches the engine through the production
+// `super::super::engine` route; this alias is that sibling's exact name.
+pub use record_harness::items_pipeline::engine;
 
 #[path = "../../src-tauri/src/notifier/inbox.rs"]
 pub mod inbox;
