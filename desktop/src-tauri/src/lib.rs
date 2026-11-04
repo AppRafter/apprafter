@@ -13,6 +13,8 @@ pub mod harden;
 pub mod lock;
 pub mod lock_ops;
 pub mod menu;
+pub mod native_runtime_paths;
+pub mod native_runtime_privacy;
 pub mod notifier;
 pub mod ops;
 pub mod protection;
@@ -61,14 +63,23 @@ use crate::single_instance::SingleInstance;
 /// test build), the single-instance lock ([`single_instance`]: on Linux only when the session
 /// bus answers; without it the app starts all the same, and its log says why), the app itself
 /// (the lock's plugin first: a second launch only focuses the first window and exits; on
-/// macOS, the app menu), then the log, the settings, the core context, the shell, on Linux the
+/// macOS, the app menu), then the log, the settings, the runtime dir's choice with
+/// kubectl's cache dir made ready for the start ([`native_runtime_paths`], WI-804), the
+/// core context, the shell, on Linux the
 /// window's theme and the desktop's colour scheme ([`theme::start`]), the tickers, the sweep of
 /// the kubeconfig copies a crash left in the runtime dir ([`app::sweep_runtime_dir`], on a
-/// thread of its own), the OS session watch (lock-on-sleep) and, on Linux and macOS, the quit
+/// thread of its own; on Linux, the old local-data runtime's copies too), the
+/// OS session watch (lock-on-sleep) and, on Linux and macOS, the quit
 /// signals. On Windows the prompts are parented to the main window as soon as it is built.
 ///
-/// The core context is built once the app is: its runtime dir is `<app data dir>/run`, and
-/// Tauri resolves the app data dir — the override included — only then. So a refused
+/// The core context is built once the app is: its runtime dir is chosen then from the
+/// bases Tauri resolves only then — the override included — the session's runtime dir on
+/// Linux (the app's own child of it, an override instance its own), the app's local data
+/// dir without one, the choice logged once ([`native_runtime_paths::choose_runtime`]), and
+/// kubectl's cache inside it is prepared before any live read, the whole chain to it
+/// judged ours ([`native_runtime_paths::prepare_kube_cache`]): a chain that cannot be
+/// guaranteed ours, or an IO failure there, ends the start with the reason named, before
+/// any context is built. So a refused
 /// `APPRAFTER_HCLOUD_BASE_URL` (a test build only) stops the start after the single-instance
 /// plugin has registered, when the lock is on. On macOS the login shell is asked for the tools'
 /// `PATH` once the log is up, on a thread of its own ([`env::tool_search_path`]): nothing on the
@@ -108,7 +119,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
     let mut tauri_context = tauri::generate_context!();
     let config = tauri_context.config_mut();
+    // The configured identifier, before the data-dir override's suffix is added to it
+    // ([`env::instance_identifier`]): the app's child of the session runtime is the
+    // package name plus that same suffix ([`native_runtime_paths::app_runtime_child`]).
+    let base_identifier = config.identifier.clone();
     config.identifier = env::instance_identifier(&config.identifier, data_dir.as_deref());
+    // The app's child of the session runtime (WI-804), named now: the config is consumed
+    // with the builder below, and the identifier's borrow must not outlive it.
+    let app_runtime_child =
+        native_runtime_paths::app_runtime_child(&base_identifier, &config.identifier);
     if let Some(dir) = &data_dir {
         // Config, data and local data are `dir`, and so is the webview's own storage on Linux
         // and Windows (macOS: `window::build_main`); the log goes to `dir/logs`.
@@ -178,9 +197,53 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     if let Some(notice) = settings.notice() {
         tracing::warn!("{notice}");
     }
-    // Local, never roamed (D.4a T44): the same directory as before on Linux and macOS.
-    let host = env::desktop_host(&tools, app.path().app_local_data_dir()?.join("run"));
-    let context = env::desktop_context(&env, host)?;
+    // WI-804 (B83(1)): the runtime dir, chosen once the app is built (Tauri resolves the
+    // app's bases only then — the override included): on Linux the session's own runtime
+    // dir, the app's child of it, an override instance its own child; macOS and Windows
+    // give no session runtime dir, and a Linux session without one falls back — either
+    // way the app's local data dir, as before. Named once, here. Nothing ambient is read
+    // and there is no HOME fallback.
+    let session_runtime = app.path().runtime_dir().ok();
+    let local_data = app.path().app_local_data_dir()?;
+    let chosen_runtime = native_runtime_paths::choose_runtime(
+        session_runtime.as_deref(),
+        &local_data,
+        &app_runtime_child,
+    );
+    match chosen_runtime.source {
+        native_runtime_paths::RuntimeSource::Session => tracing::info!(
+            runtime = %chosen_runtime.dir.display(),
+            "the session's runtime dir is the core's for this start"
+        ),
+        native_runtime_paths::RuntimeSource::LocalData => tracing::info!(
+            runtime = %chosen_runtime.dir.display(),
+            "no session runtime dir: the app's local data dir is the core's for this start"
+        ),
+    }
+    // B73: kubectl's cache inside the chosen runtime, and the whole chain to it judged
+    // ours before anything of the app's uses it. A refusal or an IO failure ends the
+    // start here, naming its reason, before the context that would carry the cache is
+    // installed — never a log that says ready when it is not.
+    let kube_cache = native_runtime_paths::kube_cache_path(&chosen_runtime);
+    match native_runtime_paths::prepare_kube_cache(&chosen_runtime) {
+        Ok(native_runtime_paths::CachePrep::Ready { removed }) => {
+            tracing::info!(cache = %kube_cache.display(), removed, "kubectl's cache dir is ready")
+        }
+        Ok(native_runtime_paths::CachePrep::Refused(refusal)) => {
+            return Err(std::io::Error::other(format!(
+                "kubectl's cache dir {kube_cache:?} cannot be guaranteed ours: {refusal:?}"
+            ))
+            .into());
+        }
+        Err(e) => {
+            return Err(std::io::Error::other(format!(
+                "kubectl's cache dir could not be prepared: {e}"
+            ))
+            .into());
+        }
+    }
+    let host = env::desktop_host(&tools, chosen_runtime.dir);
+    let context = env::desktop_context(&env, host)?.with_kube_cache_dir(kube_cache);
     let handle = app.handle().clone();
     // D.4a F17: a re-read that finds the store changed tells the page, locked or not.
     let store_handle = app.handle().clone();
@@ -220,12 +283,26 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 .app_data_dir()
                 .ok()
                 .map(|dir| shell.context.clone().with_runtime_dir(dir.join("run")));
+            // WI-804: on Linux the runtime moved to the session dir; what a crash left in
+            // the previous local-data runtime goes too — the same by-owner sweep, this
+            // instance's own local data only (the override included), and a live copy's
+            // pid never goes.
+            #[cfg(target_os = "linux")]
+            let previous = app
+                .path()
+                .app_local_data_dir()
+                .ok()
+                .map(|dir| context.clone().with_runtime_dir(dir.join("run")));
             move || {
                 // A statement, not the closure's tail: a `cfg` that removes a tail expression
                 // does not compile on the other OSes.
                 #[cfg(windows)]
                 if let Some(roamed) = &roamed {
                     app::sweep_runtime_dir(roamed);
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(previous) = &previous {
+                    app::sweep_runtime_dir(previous);
                 }
                 app::sweep_runtime_dir(&context);
             }
@@ -452,6 +529,62 @@ mod tests {
         let mut finder = Finder(ident, false);
         syn::visit::visit_stmt(&mut finder, stmt);
         finder.1
+    }
+
+    /// WI-804 review: the cache chain's refusal, or an IO failure preparing it, ends the
+    /// start before the context that would carry the cache is built — `desktop_context`
+    /// is never reached on a chain that cannot be guaranteed ours — and of the
+    /// preparation's three arms only the `Ready` one stays, to log ready.
+    #[test]
+    fn run_fails_startup_when_the_cache_chain_cannot_be_trusted() {
+        struct Returns(bool);
+        impl<'ast> syn::visit::Visit<'ast> for Returns {
+            fn visit_expr_return(&mut self, _: &'ast syn::ExprReturn) {
+                self.0 = true;
+            }
+        }
+        let run = run_fn();
+        let stmts = &run.block.stmts;
+        /// The idents a match arm's pattern names: `Ready`, `Refused`, `Err`.
+        struct PatIdents(Vec<String>);
+        impl<'ast> syn::visit::Visit<'ast> for PatIdents {
+            fn visit_ident(&mut self, ident: &'ast proc_macro2::Ident) {
+                self.0.push(ident.to_string());
+            }
+        }
+        let prepared = stmts
+            .iter()
+            .position(|stmt| mentions(stmt, "prepare_kube_cache"))
+            .expect("run prepares the kube cache");
+        let context = stmts
+            .iter()
+            .position(|stmt| mentions(stmt, "desktop_context"))
+            .expect("run builds the desktop context");
+        assert!(
+            prepared < context,
+            "prepare at {prepared}, desktop_context at {context}"
+        );
+        let syn::Stmt::Expr(syn::Expr::Match(arms), _) = &stmts[prepared] else {
+            panic!("run's cache preparation is a match");
+        };
+        let mut returning = 0;
+        let mut ready = 0;
+        for arm in &arms.arms {
+            let mut returns = Returns(false);
+            syn::visit::visit_arm(&mut returns, arm);
+            let mut idents = PatIdents(Vec::new());
+            syn::visit::visit_pat(&mut idents, &arm.pat);
+            if idents.0.iter().any(|ident| ident == "Ready") {
+                assert!(!returns.0, "the Ready arm stays");
+                ready += 1;
+            } else {
+                assert!(returns.0, "the arm naming {:?} returns", idents.0);
+                returning += 1;
+            }
+        }
+        assert_eq!(arms.arms.len(), 3, "Ready, Refused and Err");
+        assert_eq!(returning, 2, "the Refused and Err arms return");
+        assert_eq!(ready, 1, "only the Ready arm stays to log ready");
     }
 
     /// R9: the kubeconfig copies a crash left in the runtime dir go at start,
