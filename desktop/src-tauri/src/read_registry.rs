@@ -1,39 +1,36 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
-//! The native live-read registry (WI-796): the one shared table of in-flight reads,
-//! the interests consumers hold in them, and the lock/quit seam.
+//! Native live reads (WI-796/WI-806): one run per generation×target×kind, shared by
+//! foreground and notifier interests. The last interest cancels the read (B79).
 //!
-//! Consumers join by target and kind: the first join starts the underlying read, every
-//! later join of the same key coalesces onto it and shares its answer (B79). Each
-//! consumer's interest owns a cancellation token of its own; the underlying read ends
-//! only when every interest is gone, or a lock or a quit closes admission (B79).
+//! ONE registry, two interest classes (O-d1): every interest carries a class
+//! ([`InterestClass::Foreground`], the desktop's own reads, or
+//! [`InterestClass::Notifier`], the notifier service's) and the coalescing key stays
+//! generation×target×kind — it never names the class. Each interest also carries
+//! its class's admission stamp; foreground and notifier share exactly ONE run
+//! across files-store locks, without sharing permission to accept its answer.
+//! A files-store lock closes the FOREGROUND class only ([`Registry::close_foreground`]),
+//! its unlock ([`Registry::resume_foreground`]) reopens it without invalidating any
+//! notifier run, answer or pooled access — no observation gap; a protected lock and
+//! a quit close BOTH classes under one brief hold ([`Registry::pause_and_cancel`],
+//! [`Registry::quit`]), detach every run, trip every token, then retire the
+//! dispatcher's generations outside the guards.
 //!
-//! The lock seam is B84's: admission is checked and the interest is registered under
-//! the same registry hold, and a lock (or a quit) closes admission and every open run
-//! under one hold, tripping every token — so no read can start for the locked app and
-//! no answer can land after the lock. The tokens trip on threads of their own, outside
-//! this and every other lock (B85): the vault's missing-key hook re-enters the shell
-//! from a reading thread and takes the lock machine there, so nothing here may hold a
-//! registry lock across a token's callbacks, a Core read, or a delivery.
-//!
-//! An unlock reopens admission on a new epoch, and every run is keyed by the epoch it
-//! started in: nothing of a closed generation — no run, no shared answer, no interest
-//! — can be joined again after an unlock or a store change's lock transition
-//! (generation-safe reuse). Foreground reads are the desktop's: the notifier's own
-//! reading (its FILES-versus-PROTECTED distinction, O-d1) belongs to its runtime slice
-//! and is deliberately not cancelled here.
+//! Admission, registration and acceptance share this registry's hold (B84).
+//! Callbacks, Core reads and deliveries run outside it (B85). The shell's hook
+//! drives `apply_lock_state` without re-entering the lock machine. Reopening waits
+//! for every outstanding dispatcher invalidation; a later close cancels the request.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use apprafter_core::cancel::CancellationToken;
 
-use crate::read_interest::Interest;
+use crate::read_admission::Admission;
+use crate::read_interest::{Interest, InterestClass};
 use crate::read_runtime::{trip, trip_all, Answer, Outcome, Run};
 use crate::reads::{Dispatcher, ReadKind};
 
-/// What one coalesced read is keyed by: the epoch it started in, its target's name,
-/// and its kind. The epoch half keeps a run of one generation from ever answering in
-/// another.
+/// Shared run epoch×target×kind; class stamps never split this key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ReadKey {
     pub(crate) epoch: u64,
@@ -41,29 +38,24 @@ pub(crate) struct ReadKey {
     pub(crate) kind: ReadKind,
 }
 
-/// The registry's shared state, under one short-lived lock.
+/// State protected by the registry's short-lived lock.
 struct Inner {
-    /// A lock or a quit closed admission: no join starts anything until an unlock.
-    paused: bool,
-    /// Bumped on every close and every reopen; each run is keyed by the epoch it
-    /// started in.
-    epoch: u64,
-    /// The in-flight reads, by key. A run leaves when its last interest goes, or with
-    /// a close.
+    admission: Admission,
+    /// No admission opens until every retirement already started has finished.
+    invalidations: usize,
+    /// Latest requested reopen, cleared by every close, including an already-closed
+    /// lock. An older invalidation's completion cannot overwrite a newer request.
+    reopen: Option<(bool, bool)>,
     runs: HashMap<ReadKey, Arc<Run>>,
-    /// The dispatch seam every run reads through: the real Core reads, or a test's
-    /// fixture reader.
     dispatcher: Arc<dyn Dispatcher>,
 }
 
-/// The native live-read registry: built once per app on the shell's own context
-/// (`CoreReads`), driven by the lock machine's hook and, later, by the read commands.
+/// Shared native reads on the Shell's context, driven by its lock hook.
 pub struct Registry {
     inner: Mutex<Inner>,
 }
 
-/// Why a join was refused: admission is closed — the app is locked or quitting.
-/// Nothing started, nothing decrypted: the refusal is the whole effect.
+/// Admission refusal, before any read starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinError {
     /// Admission is closed (locked or quitting); join again after the unlock.
@@ -71,13 +63,13 @@ pub enum JoinError {
 }
 
 impl Registry {
-    /// The registry over `dispatcher`: the real reads in the app, a fixture reader in
-    /// tests.
+    /// Both classes start admitted; the Shell applies its initial lock state.
     pub fn new(dispatcher: Arc<dyn Dispatcher>) -> Arc<Self> {
         Arc::new(Registry {
             inner: Mutex::new(Inner {
-                paused: false,
-                epoch: 0,
+                admission: Admission::fresh(),
+                invalidations: 0,
+                reopen: None,
                 runs: HashMap::new(),
                 dispatcher,
             }),
@@ -88,18 +80,27 @@ impl Registry {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Join `target`'s read of `kind`: a shared interest in the in-flight read, or a
-    /// refused join (`Closed`) when admission is shut. B84: admission is checked and
-    /// the interest registered under the same hold, so a lock landing between them
-    /// finds this interest there to trip.
+    /// Join `target`'s read of `kind` as the desktop's own foreground read.
     pub fn join(self: &Arc<Self>, target: &str, kind: ReadKind) -> Result<Interest, JoinError> {
-        let (key, run, fresh, id, receiver, token) = {
+        self.join_class(InterestClass::Foreground, target, kind)
+    }
+
+    /// Join a read under this class's admission. Check and registration share one
+    /// hold (B84), so a racing close always finds this interest to cancel.
+    pub fn join_class(
+        self: &Arc<Self>,
+        class: InterestClass,
+        target: &str,
+        kind: ReadKind,
+    ) -> Result<Interest, JoinError> {
+        let (key, run, fresh, mut joined, token, stamp) = {
             let mut inner = self.lock();
-            if inner.paused {
+            if !inner.admission.open(class) {
                 return Err(JoinError::Closed);
             }
+            let stamp = inner.admission.stamp(class);
             let key = ReadKey {
-                epoch: inner.epoch,
+                epoch: inner.admission.run_epoch(),
                 target: target.to_string(),
                 kind,
             };
@@ -116,22 +117,24 @@ impl Registry {
                 }
             };
             let token = CancellationToken::new();
-            let Some((id, receiver)) = run.register(token.clone()) else {
-                // Unreachable while both hold the registry's lock (a closed run left
-                // the map with the close), but honest if it ever stops being so: no
-                // interest in a closed read.
+            let Some(joined) = run.register(class, token.clone()) else {
+                // Unreachable while this hold is live (a whole-run close drains the
+                // map and takes this same lock); honest if that ever changes.
                 return Err(JoinError::Closed);
             };
-            (key, run, fresh, id, receiver, token)
+            (key, run, fresh, joined, token, stamp)
         };
-        // The worker starts outside the registry's hold (B85).
+        // Both the worker and an already-made answer's delivery run outside holds.
         if fresh {
             run.spawn();
         }
+        if let Some((sender, answer)) = joined.ready.take() {
+            let _ = sender.send(answer);
+        }
+        let id = joined.id;
         // The interest's own trip is its give-up: whoever trips this token — the
-        // consumer, a future read_cancel command — releases the interest through the
-        // registration, outside every lock. Dropped with the interest if the trip
-        // never comes (then the interest's own going releases it).
+        // consumer, a future read_cancel command, a close's sweep — releases it
+        // through the registration, outside every lock.
         let trip_registry = Arc::clone(self);
         let trip_key = key.clone();
         let trip_run = Arc::clone(&run);
@@ -139,100 +142,199 @@ impl Registry {
             trip_registry.release_interest(&trip_key, &trip_run, id);
         });
         Ok(Interest::new(
-            id,
             key,
+            (class, stamp),
             token,
             trip_link,
-            receiver,
+            joined,
             run,
             Arc::clone(self),
         ))
     }
 
-    /// A lock or a quit: admission closes and every in-flight read stops, in one
-    /// registry hold (B84) — no join after it starts anything (so no target secret or
-    /// kubeconfig can materialize for the locked app), and every run closes at once,
-    /// so an answer made after this is discarded at acceptance. The caller MAY hold
-    /// the machine mutex here (the lock hook does); what must hold is that nothing
-    /// below acquires or waits on it — the release hooks and Core's own cancel
-    /// callbacks never touch the machine — and that the registry's and runs' guards
-    /// are released before anything trips or is sent: they are, under this hold and
-    /// again after it. It RETURNS ONLY AFTER every collected token has actually
-    /// tripped: prompt cancellation, not eventual — an in-flight read's own Core-side
-    /// checks (a cancel that landed before the store is asked, a racing copy removed
-    /// at once, B84) are certain by the time the caller goes on. A waiter already
-    /// blocked in its receive is woken explicitly, before the trips, outside every
-    /// guard; the vault's missing-key hook can re-enter the shell from a reading
-    /// thread and take the lock machine without a deadlock (B85).
-    ///
-    /// After the trips, the dispatcher's shared-access generations retire too
-    /// (B83) — outside this and every other guard: the pool's in-flight opens are
-    /// cancelled, their results dropped, and the next join opens in the new
-    /// generation. A fixture dispatcher's default is nothing.
+    /// Files-store lock: remove and trip foreground interests only. Notifier
+    /// interests, results and pooled access survive; an empty run retires.
+    pub fn close_foreground(&self) {
+        self.close(false, false);
+    }
+
+    /// Protected lock: close both classes and wait for their cancellation callbacks,
+    /// then retire pooled access. The machine mutex may be held (B85).
     pub fn pause_and_cancel(&self) {
-        let (tokens, wake, dispatcher) = {
+        self.close(true, false);
+    }
+
+    /// The quit: [`Self::pause_and_cancel`], and terminal — nothing reopens after.
+    pub fn quit(&self) {
+        self.close(true, true);
+    }
+
+    /// Clear pending reopens even when admission is already closed.
+    fn close(&self, all: bool, terminal: bool) {
+        let (tokens, wake, dispatcher, retired) = {
             let mut inner = self.lock();
-            inner.paused = true;
-            inner.epoch += 1;
+            inner.reopen = None;
+            let changed = if all {
+                inner.admission.close_both(terminal)
+            } else {
+                inner.admission.close(InterestClass::Foreground)
+            };
+            if !changed {
+                return;
+            }
+            let dispatcher = if all {
+                inner.invalidations += 1;
+                Some(Arc::clone(&inner.dispatcher))
+            } else {
+                None
+            };
             let mut tokens = Vec::new();
             let mut wake = Vec::new();
-            for (_, run) in inner.runs.drain() {
-                let (run_tokens, run_wake) = run.close();
+            let mut retired = Vec::new();
+            inner.runs.retain(|_, run| {
+                let (run_tokens, run_wake, empty) = if all {
+                    let (tokens, wake) = run.close();
+                    (tokens, wake, true)
+                } else {
+                    run.close_foreground()
+                };
                 tokens.extend(run_tokens);
                 wake.extend(run_wake);
-            }
-            (tokens, wake, Arc::clone(&inner.dispatcher))
+                if empty {
+                    retired.push(Arc::clone(run));
+                }
+                !empty
+            });
+            (tokens, wake, dispatcher, retired)
         };
-        // The explicit wake, outside every guard: a blocked receive ends at once.
         for sender in wake {
             let _ = sender.send(Outcome::Gone);
         }
         trip_all(tokens);
-        dispatcher.invalidate();
+        drop(retired);
+        // Counted before unlocking: a concurrent resume must wait for this too.
+        if let Some(dispatcher) = dispatcher {
+            dispatcher.invalidate();
+            self.invalidation_finished();
+        }
     }
 
-    /// An unlock: admission reopens on a new epoch. The closed generation's runs and
-    /// answers are gone (a close drained them); nothing of it can be joined again.
-    /// The dispatcher's shared-access generations retire with the transition (B83),
-    /// outside the registry's guard.
+    /// Request both classes after retirement; if another retirement is still
+    /// running, it completes this request. An already-open world is a no-op.
     pub fn resume(&self) {
+        self.request_reopen(true, true, true);
+    }
+
+    /// Files-store unlock: reopen foreground without retiring notifier access.
+    pub fn resume_foreground(&self) {
+        self.request_reopen(true, false, false);
+    }
+
+    /// A protected store became files while the app remained locked.
+    fn resume_notifier(&self) {
+        self.request_reopen(false, true, false);
+    }
+
+    /// Repeated unlocks share the outstanding retirement. Even a newer lock and
+    /// unlock cannot open admission while an older retirement is still running.
+    fn request_reopen(&self, foreground: bool, notifier: bool, refresh: bool) {
         let dispatcher = {
             let mut inner = self.lock();
-            inner.paused = false;
-            inner.epoch += 1;
-            Arc::clone(&inner.dispatcher)
+            if inner.admission.terminal() {
+                return;
+            }
+            let wanted = inner.reopen.unwrap_or((
+                inner.admission.open(InterestClass::Foreground),
+                inner.admission.open(InterestClass::Notifier),
+            ));
+            inner.reopen = Some((wanted.0 || foreground, wanted.1 || notifier));
+            if inner.invalidations != 0 {
+                return;
+            }
+            if refresh && !inner.admission.open(InterestClass::Notifier) {
+                inner.invalidations += 1;
+                Some(Arc::clone(&inner.dispatcher))
+            } else {
+                Self::reopen_ready(&mut inner);
+                None
+            }
         };
-        dispatcher.invalidate();
+        if let Some(dispatcher) = dispatcher {
+            dispatcher.invalidate();
+            self.invalidation_finished();
+        }
     }
 
-    /// Whether a join would be admitted: open between an unlock and the next lock.
+    fn invalidation_finished(&self) {
+        let mut inner = self.lock();
+        inner.invalidations -= 1;
+        Self::reopen_ready(&mut inner);
+    }
+
+    fn reopen_ready(inner: &mut Inner) {
+        if inner.invalidations == 0 && !inner.admission.terminal() {
+            if let Some((foreground, notifier)) = inner.reopen.take() {
+                if foreground {
+                    inner.admission.reopen(InterestClass::Foreground);
+                }
+                if notifier {
+                    inner.admission.reopen(InterestClass::Notifier);
+                }
+            }
+        }
+    }
+
+    /// Apply both transitions and updates: a protection change matters even when
+    /// the public lock state did not change. Quit remains terminal.
+    pub fn apply_lock_state(&self, locked: bool, protected: bool) {
+        if self.lock().admission.terminal() {
+            return;
+        }
+        match (locked, protected) {
+            (true, true) => self.pause_and_cancel(),
+            (true, false) => {
+                self.close_foreground();
+                self.resume_notifier();
+            }
+            (false, _) => {
+                // Actual admission, not the current store type, records the pause.
+                let notifier_shut = !self.lock().admission.open(InterestClass::Notifier);
+                if notifier_shut {
+                    self.resume();
+                } else {
+                    self.resume_foreground();
+                }
+            }
+        }
+    }
+
+    /// Whether a foreground join would be admitted, without starting a read.
     pub fn admission_open(&self) -> bool {
-        !self.lock().paused
+        self.admission_open_for(InterestClass::Foreground)
     }
 
-    /// Whether this interest's generation is still the one admission serves: open,
-    /// and the epoch the interest joined in. A wait's pre-receive check uses this to
-    /// end at once on a world already closed.
-    pub(crate) fn admission_for(&self, key: &ReadKey) -> bool {
+    /// Side-effect-free admission query for either class.
+    pub fn admission_open_for(&self, class: InterestClass) -> bool {
+        self.lock().admission.open(class)
+    }
+
+    /// The wait's pre-receive check, under the registry guard.
+    pub(crate) fn admission_for(&self, class: InterestClass, stamp: u64) -> bool {
         let inner = self.lock();
-        !inner.paused && inner.epoch == key.epoch
+        inner.admission.open(class) && inner.admission.stamp(class) == stamp
     }
 
-    /// The acceptance linearization point: the receive has happened, and this
-    /// decides — under the registry's hold — whether the answer may reach this
-    /// consumer. Admission still open on the interest's generation, and the interest
-    /// not given up: accepted. A closed world refuses every answer, one queued
-    /// before the lock included; a given-up interest's answer is its cancellation.
-    /// The hold covers the decision alone; the caller may hold the machine mutex —
-    /// this acquires and releases the registry's guard and nothing else.
+    /// Acceptance after receive: the original class stamp must still be admitted
+    /// and the token untripped. Unlock never rehabilitates an old interest.
     pub(crate) fn accept_for(
         &self,
-        key: &ReadKey,
+        class: InterestClass,
+        stamp: u64,
         token: &CancellationToken,
         outcome: Outcome,
     ) -> Answer {
         let inner = self.lock();
-        if inner.paused || inner.epoch != key.epoch {
+        if !inner.admission.open(class) || inner.admission.stamp(class) != stamp {
             return Answer::Discarded;
         }
         if token.is_cancelled() {
@@ -243,35 +345,34 @@ impl Registry {
     }
 
     /// One interest went, by whatever hand — its own drop, its own
-    /// [`Interest::cancel`], a direct trip of its token (the read_cancel shape), or
-    /// a lock's sweep. Under the registry's hold the run's count drops and the last
-    /// interest takes the run out; outside it, the leaving interest's channel gets
-    /// its `Gone` (its wait wakes at once) and the underlying read ends if this was
-    /// the last. A run a close already drained is left alone — its tokens went with
-    /// the close.
+    /// [`Interest::cancel`], a direct trip of its token, a close's sweep. Under the
+    /// hold the run's count drops, the last interest takes the run out; outside it
+    /// the leaving channel gets its `Gone`, and the read ends if this was last.
     pub(crate) fn release_interest(&self, key: &ReadKey, run: &Arc<Run>, id: u64) {
-        let (last, gone) = {
+        let (ended, gone) = {
             let mut inner = self.lock();
             if !inner
                 .runs
                 .get(key)
                 .is_some_and(|kept| Arc::ptr_eq(kept, run))
             {
+                // A close already drained this run: its tokens went with the close.
                 return;
             }
             let (last, gone) = run.release(id);
-            let token = if last {
+            let ended = if last {
                 inner.runs.remove(key);
                 Some(run.token().clone())
             } else {
                 None
             };
-            (token, gone)
+            (ended, gone)
         };
         if let Some(sender) = gone {
             let _ = sender.send(Outcome::Gone);
         }
-        if let Some(token) = last {
+        // The underlying read ends with its last actual consumer (B79).
+        if let Some(token) = ended {
             trip(token);
         }
     }

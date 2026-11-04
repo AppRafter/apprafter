@@ -96,10 +96,10 @@ pub const RE_ASK_LAST: Duration = Duration::from_secs(5 * 60);
 
 /// Called with the new state on every transition between locked and unlocked, on which the app
 /// drops pending plans and ends every operation subscription, and on every update; on both it
-/// emits `lock-changed`. It runs under the machine's lock, so it must be quick and must never
-/// call back into the machine (see the module docs for the lock order). A panic in it is caught
-/// and logged: the change stands, and whoever made it — the idle ticker among them — goes on.
-pub type LockHook = Box<dyn Fn(&LockState, LockChange) + Send + Sync>;
+/// emits `lock-changed`. The third argument carries `inner.protected` without a wire change.
+/// It runs under the machine's lock: never re-enter it or probe the store from the hook.
+/// A panic is caught and logged; the transition stands.
+pub type LockHook = Box<dyn Fn(&LockState, LockChange, bool) + Send + Sync>;
 
 /// What a numbered change to the state was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -556,11 +556,13 @@ impl LockMachine {
     }
 
     /// The store's secrets became protected or not (the shell's re-read, D.4a T74): the pins
-    /// apply or lift, and a changed idle time is reported. Protected, nothing locks here: the
-    /// shell locks with `SecretsLocked` when it holds no key ([`lock_unlocked`]). No longer
-    /// protected while locked, with the lock not in effect by the saved settings and the
-    /// authenticator, the app unlocks through a transition — a lock nobody could open is no
-    /// lock (rule 3), and the secrets are in files again.
+    /// apply or lift, and a changed idle time is reported. The hook hears of every protection
+    /// change even when nothing else changes — an unnumbered update, so the class-aware read
+    /// registry (WI-806) syncs its admission (the public state, its seq included, is unchanged).
+    /// Protected, nothing locks here: the shell locks with `SecretsLocked` when it holds no key
+    /// ([`lock_unlocked`]). No longer protected while locked, with the lock not in effect by the
+    /// saved settings and the authenticator, the app unlocks through a transition — a lock
+    /// nobody could open is no lock (rule 3), and the secrets are in files again.
     ///
     /// [`lock_unlocked`]: Self::lock_unlocked
     pub fn set_protected(&self, protected: bool) {
@@ -577,7 +579,16 @@ impl LockMachine {
                 self.enter(&mut inner, &info, None, now);
                 close
             } else {
+                // The protection fact changed: the class-aware registry must hear of
+                // it (WI-806) even when no numbered change results — a transition
+                // would fire only for an unlock, a numbered update only for a
+                // changed idle time. This unnumbered update carries the same public
+                // state (its seq included) and the new fact.
+                let seq = inner.seq;
                 self.report(&mut inner, &info);
+                if inner.seq == seq {
+                    self.tell(&state_of(&inner), LockChange::Update, inner.protected);
+                }
                 None
             }
         };
@@ -715,7 +726,7 @@ impl LockMachine {
                 );
             }
         }
-        self.tell(&state_of(inner), LockChange::Transition);
+        self.tell(&state_of(inner), LockChange::Transition, inner.protected);
     }
 
     /// When the idle time the state reports is no longer what the settings and `info` make it,
@@ -726,13 +737,15 @@ impl LockMachine {
         if minutes != inner.minutes {
             inner.minutes = minutes;
             inner.seq += 1;
-            self.tell(&state_of(inner), LockChange::Update);
+            self.tell(&state_of(inner), LockChange::Update, inner.protected);
         }
     }
 
-    /// The hook, with `state`; a panic in it is logged.
-    fn tell(&self, state: &LockState, change: LockChange) {
-        if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| (self.hook)(state, change))) {
+    /// The hook, with `state` and the machine's own protection fact; a panic in it is logged.
+    fn tell(&self, state: &LockState, change: LockChange, protected: bool) {
+        if let Err(payload) =
+            panic::catch_unwind(AssertUnwindSafe(|| (self.hook)(state, change, protected)))
+        {
             tracing::error!(
                 locked = state.locked,
                 ?change,
@@ -905,7 +918,7 @@ mod tests {
                 settings,
                 cache.clone(),
                 clock.clone(),
-                Box::new(move |state, change| {
+                Box::new(move |state, change, _| {
                     hooked.0.lock().unwrap().push((state.clone(), change))
                 }),
             )
@@ -2309,7 +2322,7 @@ mod tests {
                 unlocked_at_start(),
                 AuthCache::new(auth.clone()),
                 clock.clone(),
-                Box::new(move |state, _| {
+                Box::new(move |state, _, _| {
                     heard
                         .lock()
                         .unwrap()
@@ -2591,7 +2604,7 @@ mod tests {
                 unlocked_at_start(),
                 AuthCache::new(fake()),
                 clock.clone(),
-                Box::new(move |_, _| {
+                Box::new(move |_, _, _| {
                     if calls.fetch_add(1, SeqCst) == 0 {
                         panic!("the hook broke");
                     }
@@ -2666,7 +2679,7 @@ mod tests {
             unlocked_at_start(),
             AuthCache::new(fake()),
             Arc::new(ManualClock::at(T0)),
-            Box::new(move |_, _| {
+            Box::new(move |_, _, _| {
                 let gate = gate.lock().unwrap();
                 let _ = gate.0.send(());
                 // Until the test releases it, or fails and drops the sender.
@@ -2957,7 +2970,7 @@ mod tests {
                 settings,
                 cache.clone(),
                 clock.clone(),
-                Box::new(move |state, change| {
+                Box::new(move |state, change, _| {
                     hooked.0.lock().unwrap().push((state.clone(), change))
                 }),
                 true,
@@ -3017,6 +3030,64 @@ mod tests {
             // A saved Never reads as 30 minutes while protected (O7).
             assert_eq!(state.auto_lock_minutes, Some(30));
         }
+    }
+
+    /// WI-806: the hook hears the protection fact on every `set_protected`, even when
+    /// no numbered change results — an unnumbered update carries the same public
+    /// state (its seq included) and the new fact, so the class-aware registry syncs
+    /// its admission; an unchanged fact tells the hook nothing.
+    #[test]
+    fn d5_read_lifecycle_set_protected_tells_the_hook_the_protection_fact_even_without_a_numbered_change(
+    ) {
+        let clock = Arc::new(ManualClock::at(T0));
+        let heard: Arc<Mutex<Vec<(LockState, LockChange, bool)>>> = Arc::default();
+        let cache = AuthCache::new(fake());
+        let machine = {
+            let heard = Arc::clone(&heard);
+            LockMachine::new_protected(
+                unlocked_at_start(),
+                cache.clone(),
+                clock,
+                Box::new(move |state, change, protected| {
+                    heard
+                        .lock()
+                        .unwrap()
+                        .push((state.clone(), change, protected))
+                }),
+                false,
+            )
+        };
+        assert!(cache.settled(LONG), "the authenticator never answered");
+        assert!(
+            heard.lock().unwrap().is_empty(),
+            "a quiet start tells nothing"
+        );
+
+        // Locked by hand (a files store): the transition carries `protected == false`.
+        machine.lock_unlocked(LockReason::Manual);
+        let seq = machine.state().seq;
+        let (state, change, protected) = heard.lock().unwrap().last().expect("the lock").clone();
+        assert!(
+            state.locked && change == LockChange::Transition && !protected,
+            "{change:?} {protected}"
+        );
+
+        // The same idle time under the pins: no numbered change, the hook still hears
+        // the fact — the public state's seq is unchanged.
+        machine.set_protected(true);
+        let last = heard.lock().unwrap().last().expect("the flip").clone();
+        assert_eq!(
+            (last.0.locked, last.0.seq, last.1, last.2),
+            (true, seq, LockChange::Update, true)
+        );
+        drop(last);
+        assert_eq!(machine.state().seq, seq, "no numbered change");
+        assert!(machine.protected());
+
+        // An unchanged fact tells the hook nothing.
+        let count = heard.lock().unwrap().len();
+        machine.set_protected(true);
+        assert_eq!(heard.lock().unwrap().len(), count);
     }
 
     #[test]
@@ -3154,7 +3225,7 @@ mod tests {
                 unlocked_at_start(),
                 cache.clone(),
                 clock,
-                Box::new(move |state, _| {
+                Box::new(move |state, _, _| {
                     heard
                         .lock()
                         .unwrap()

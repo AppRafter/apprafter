@@ -48,6 +48,8 @@ use tempfile::TempDir;
 pub mod access_cell;
 #[path = "../../src-tauri/src/access_pool.rs"]
 pub mod access_pool;
+#[path = "../../src-tauri/src/read_admission.rs"]
+pub mod read_admission;
 #[path = "../../src-tauri/src/read_interest.rs"]
 pub mod read_interest;
 #[path = "../../src-tauri/src/read_registry.rs"]
@@ -508,6 +510,11 @@ fn the_missing_key_hook_reenters_the_lock_seam_without_a_deadlock() {
         "the reading thread closed admission"
     );
     registry.resume();
+    // The old waiter wakes before cancellation/invalidation finishes. Resume
+    // requests reopening, but the outstanding retirement must complete first.
+    await_condition("the reentrant close finishes and admission reopens", || {
+        registry.admission_open()
+    });
     let b = registry
         .join("prod", ReadKind::Status)
         .expect("admission reopens");
@@ -861,16 +868,12 @@ fn acceptance_is_linearized_under_the_registry_mutex() {
     let a = registry
         .join("prod", ReadKind::Status)
         .expect("admission is open");
-    let key = read_registry::ReadKey {
-        epoch: 0,
-        target: "prod".to_string(),
-        kind: ReadKind::Status,
-    };
+    let (class, stamp) = (a.class, a.stamp);
     let token = a.token().clone();
     let answer = answer_of(ReadKind::Status);
     assert!(
         matches!(
-            registry.accept_for(&key, &token, Outcome::Made(Ok(answer.clone()))),
+            registry.accept_for(class, stamp, &token, Outcome::Made(Ok(answer.clone()))),
             Answer::Made(_)
         ),
         "an open world accepts its own answer"
@@ -878,7 +881,7 @@ fn acceptance_is_linearized_under_the_registry_mutex() {
     registry.pause_and_cancel();
     assert!(
         matches!(
-            registry.accept_for(&key, &token, Outcome::Made(Ok(answer.clone()))),
+            registry.accept_for(class, stamp, &token, Outcome::Made(Ok(answer.clone()))),
             Answer::Discarded
         ),
         "the same answer received after the lock is refused"
@@ -888,16 +891,12 @@ fn acceptance_is_linearized_under_the_registry_mutex() {
     let b = registry
         .join("prod", ReadKind::Status)
         .expect("admission is open");
-    let key = read_registry::ReadKey {
-        epoch: 0,
-        target: "prod".to_string(),
-        kind: ReadKind::Status,
-    };
+    let (class, stamp) = (b.class, b.stamp);
     let token = b.token().clone();
     token.cancel();
     assert!(
         matches!(
-            registry.accept_for(&key, &token, Outcome::Made(Ok(answer))),
+            registry.accept_for(class, stamp, &token, Outcome::Made(Ok(answer))),
             Answer::Cancelled
         ),
         "a given-up interest's answer is its cancellation"

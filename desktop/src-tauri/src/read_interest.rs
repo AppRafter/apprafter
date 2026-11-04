@@ -5,7 +5,9 @@
 //! interest still keeps its run alive, gives up through its own token's trip (the
 //! shape a future `read_cancel` command calls) as much as through `cancel` or drop,
 //! and its wait re-validates admission and its own cancellation before accepting any
-//! queued report.
+//! queued report. Since WI-806 every interest also carries its class — the
+//! foreground's or the notifier's (O-d1) — and its wait accepts an answer only while
+//! its own class's admission is still open on the generation it joined in.
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -18,7 +20,17 @@ use apprafter_core::cancel::CancellationToken;
 use apprafter_core::cancel::Registration;
 
 use crate::read_registry::{ReadKey, Registry};
-use crate::read_runtime::{Answer, Outcome, Run, HANG_GUARD};
+use crate::read_runtime::{Answer, Joined, Outcome, Run, HANG_GUARD};
+
+/// Which admission policy an interest follows (O-d1). Class stamps fence consumers,
+/// not shared results; the class never appears in the coalescing key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterestClass {
+    /// UI read: closed by every lock and quit.
+    Foreground,
+    /// Background read: closed by protected locks and quit, not files-store locks.
+    Notifier,
+}
 
 /// One consumer's interest in one underlying read. Holding it keeps the read alive;
 /// dropping it (or [`Interest::cancel`], or a plain trip of [`Interest::token`] —
@@ -27,6 +39,11 @@ use crate::read_runtime::{Answer, Outcome, Run, HANG_GUARD};
 pub struct Interest {
     pub(crate) id: u64,
     pub(crate) key: ReadKey,
+    /// Admission policy and the closer's selection key.
+    pub(crate) class: InterestClass,
+    /// Class stamp at join, distinct from the run's shared epoch. Closing that
+    /// class permanently invalidates this interest, including after unlock.
+    pub(crate) stamp: u64,
     /// This consumer's own token (B79): the lock trips it with the rest; its own
     /// trip releases the interest (the registration below), so a direct
     /// `token().cancel()` is a real give-up, not a bookkeeping-less flag.
@@ -54,20 +71,22 @@ impl Interest {
     /// The interest the registry's join hands its consumer, already registered with
     /// the run and carrying its release-on-trip link.
     pub(crate) fn new(
-        id: u64,
         key: ReadKey,
+        admission: (InterestClass, u64),
         token: CancellationToken,
         trip_link: Registration,
-        receiver: Receiver<Outcome>,
+        joined: Joined,
         run: Arc<Run>,
         registry: Arc<Registry>,
     ) -> Self {
         Interest {
-            id,
+            id: joined.id,
             key,
+            class: admission.0,
+            stamp: admission.1,
             token,
             _trip_link: trip_link,
-            receiver,
+            receiver: joined.receiver,
             run,
             registry,
             #[cfg(test)]
@@ -135,7 +154,7 @@ impl Interest {
     /// the clock (GOTCHA-332).
     pub fn wait(&self) -> Answer {
         loop {
-            if !self.registry.admission_for(&self.key) {
+            if !self.registry.admission_for(self.class, self.stamp) {
                 return Answer::Discarded;
             }
             if self.token.is_cancelled() {
@@ -171,7 +190,11 @@ impl Interest {
                 // A buffered answer arrives here at once — after the checks above —
                 // and an interest given up while this slept wakes it with its `Gone`.
                 Ok(Outcome::Gone) => return Answer::Cancelled,
-                Ok(outcome) => return self.registry.accept_for(&self.key, &self.token, outcome),
+                Ok(outcome) => {
+                    return self
+                        .registry
+                        .accept_for(self.class, self.stamp, &self.token, outcome)
+                }
                 // The guard, not a timing assertion: look once more.
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Answer::Discarded,

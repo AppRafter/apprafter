@@ -20,6 +20,7 @@ pub mod native_runtime_privacy;
 pub mod notifier;
 pub mod ops;
 pub mod protection;
+pub mod read_admission;
 pub mod read_interest;
 pub mod read_registry;
 pub mod read_runtime;

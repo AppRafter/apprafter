@@ -419,9 +419,9 @@ pub struct Shell {
     /// Verified tokens waiting for their add plan; dropped on every lock transition and on
     /// quit.
     pub drafts: Arc<DraftStore>,
-    /// The native live reads (WI-796, `read_registry`): one coalescing table over the
-    /// shell's own context. A lock closes its admission and cancels its reads and an
-    /// unlock reopens it on a new generation (the lock hook); a quit closes it too.
+    /// Shared reads on the Shell's context (WI-806, O-d1). Files-store locks close
+    /// foreground admission only; protected locks close both classes. The hook
+    /// follows protection updates too, and quit is terminal.
     pub reads: Arc<Registry>,
     /// The authenticator, its answer about what it can do kept ([`AuthCache`]).
     pub auth: Arc<AuthCache>,
@@ -613,7 +613,7 @@ impl Shell {
                 clipboard.clone(),
                 reads.clone(),
             );
-            Box::new(move |state: &LockState, change| {
+            Box::new(move |state: &LockState, change, protected: bool| {
                 if change == LockChange::Transition {
                     // Every lock drops the store's key, before the page hears of it.
                     if state.locked {
@@ -623,17 +623,11 @@ impl Shell {
                     }
                     ops.drop_all_plans();
                     ops.cancel_reads();
-                    // WI-796, B85's order (the operation manager first, then the
-                    // registry): a lock closes the native reads' admission and cancels
-                    // them; an unlock reopens admission on a new generation. The
-                    // registry's hold is brief; the tokens trip outside it on threads
-                    // of their own (B85), so the vault's missing-key hook — which
-                    // re-enters this machine from a reading thread — never deadlocks.
-                    if state.locked {
-                        reads.pause_and_cancel();
-                    } else {
-                        reads.resume();
-                    }
+                }
+                // B85: operation manager first, then registry. Updates also sync
+                // protection changes, using the fact already held by the machine.
+                reads.apply_lock_state(state.locked, protected);
+                if change == LockChange::Transition {
                     drafts.drop_all();
                     ops.drop_all_subscribers();
                 }
@@ -650,10 +644,16 @@ impl Shell {
             protection.protected,
         );
         // A shell born locked — a protected store's `Startup` lock, or lock-on-start
-        // left unanswered — closes the native reads' admission at once: no transition
-        // will fire for the state it started in, so the hook never would.
+        // left unanswered — closes what the state it starts in closes (no transition
+        // will fire for it, so the hook never would): a protected store closes both
+        // classes; a files store's lock closes the foreground class and leaves the
+        // notifier's admitted (O-d1).
         if lock.is_locked() {
-            reads.pause_and_cancel();
+            if protection.protected {
+                reads.pause_and_cancel();
+            } else {
+                reads.close_foreground();
+            }
         }
         let appearance = Arc::new(Appearance::new(settings.get().theme));
         let shell = Arc::new(Self {
@@ -1090,9 +1090,10 @@ impl Shell {
         }
         self.ops.close();
         self.lock.close();
-        // WI-796: the native read service closes its admission too — nothing reads on
-        // after a quit began, and no answer of its own lands after this.
-        self.reads.pause_and_cancel();
+        // WI-796/WI-806: the native read service closes for good — both classes in
+        // one hold, terminal: no later unlock or apply reopens anything, and no
+        // answer of its own lands after this.
+        self.reads.quit();
         self.ops.drop_all_plans();
         self.drafts.drop_all();
         // D.4a T74: the quit drops the store's key too.
@@ -1535,6 +1536,7 @@ mod tests {
     use crate::ops::test_clock::ManualClock;
     use crate::ops::test_wait::{within, YEAR};
     use crate::ops::{EventSink, Executor, PlanParts, PLAN_TTL_MS};
+    use crate::read_interest::InterestClass;
     use crate::settings::SettingsStore;
 
     const T0: u64 = 1_700_000_000_000;
@@ -3370,5 +3372,56 @@ mod tests {
             !r.shell.reads.admission_open(),
             "a manual lock closes admission"
         );
+    }
+
+    /// WI-806, the actual Shell's class-aware seam, asked only through the
+    /// side-effect-free admission query (a join of a real dispatcher would ADMIT a
+    /// junk read that probes the store — supervisor NOTE-1312, R5): a files-store
+    /// lock shuts the foreground class and keeps the notifier's admitted (O-d1); a
+    /// protected flip heard while already locked — an update, no transition, no
+    /// change of reason or idle time — shuts both; the quit is terminal.
+    #[test]
+    fn d5_read_lifecycle_files_lock_keeps_the_notifier_class_and_a_protected_flip_closes_both() {
+        let r = rig(unlocked_at_start(), fake());
+        r.shell.lock_now();
+        assert!(
+            !r.shell.reads.admission_open_for(InterestClass::Foreground),
+            "the files lock shuts the foreground class"
+        );
+        assert!(
+            r.shell.reads.admission_open_for(InterestClass::Notifier),
+            "the notifier class stays admitted across a files lock"
+        );
+        // The store turns protected while the app stays locked: the hook hears it as
+        // an update (numbered only if the reported idle time changed — either way it
+        // lands) and applies the classes' admission.
+        r.shell.lock.set_protected(true);
+        assert!(
+            !r.shell.reads.admission_open_for(InterestClass::Notifier),
+            "the protected flip shuts the notifier class too"
+        );
+        assert!(!r.shell.reads.admission_open_for(InterestClass::Foreground));
+        // The quit closes both for good: terminal — nothing reopens after it.
+        assert!(r.shell.begin_quit());
+        assert!(!r.shell.reads.admission_open_for(InterestClass::Notifier));
+    }
+
+    /// WI-806: a shell born locked on a protected store starts with BOTH classes
+    /// shut — the startup's own close, no transition having fired (the foreground
+    /// half is the WI-796 test's; the notifier class is WI-806's).
+    #[test]
+    fn d5_read_lifecycle_a_shell_born_locked_on_a_protected_store_starts_both_classes_shut() {
+        let (r, _store) = locked_rig();
+        assert!(r.shell.lock.state().locked);
+        assert!(!r.shell.reads.admission_open_for(InterestClass::Foreground));
+        assert!(!r.shell.reads.admission_open_for(InterestClass::Notifier));
+    }
+
+    #[test]
+    fn d5_read_lifecycle_a_shell_born_locked_on_files_keeps_notifier_admission() {
+        let r = rig(Settings::default(), fake());
+        assert!(r.shell.lock.state().locked);
+        assert!(!r.shell.reads.admission_open_for(InterestClass::Foreground));
+        assert!(r.shell.reads.admission_open_for(InterestClass::Notifier));
     }
 }

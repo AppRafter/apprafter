@@ -31,6 +31,8 @@ use tempfile::TempDir;
 pub mod access_cell;
 #[path = "../../src-tauri/src/access_pool.rs"]
 pub mod access_pool;
+#[path = "../../src-tauri/src/read_admission.rs"]
+pub mod read_admission;
 #[path = "../../src-tauri/src/read_interest.rs"]
 pub mod read_interest;
 #[path = "../../src-tauri/src/read_registry.rs"]
