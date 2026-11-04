@@ -13,6 +13,12 @@
 //! stateless operation reloads the disk, so a caller retry dedupes what
 //! arrived and never reuses a stale id.
 //!
+//! WI-797 adds one product behavior on that store: the tracker's
+//! offline/back-online facts fold — bounded, persisted, replay-safe — into
+//! ONE row per same-target episode inside the approved fixed ten-minute
+//! window (see the `flap` leaf). Every other event kind keeps its own row
+//! and the exact semantics it always had.
+//!
 //! Privacy: entries carry the already-sanitized captured records plus
 //! render-only historical-gap and registration CONTEXT — never a rendered
 //! wire item, a title/body, words, a raw draft or a UI error. Words are
@@ -34,6 +40,9 @@ mod codec;
 
 #[path = "inbox_entry_codec.rs"]
 mod entry_codec;
+
+#[path = "inbox_reach.rs"]
+mod flap;
 
 #[path = "inbox_io.rs"]
 pub(crate) mod io;
@@ -123,6 +132,19 @@ impl InboxStore {
     /// rows. A late invalid row or counter exhaustion refuses the WHOLE
     /// batch before anything is published; a changed collection is written
     /// exactly once.
+    ///
+    /// WI-797 folds the two reach kinds before any of that minting: a
+    /// historical gap row for a target — or a reach fact carrying its own
+    /// found-after context — closes that target's open reach episodes (the
+    /// first post-gap offline starts a new row), and a reach fact inside a
+    /// target's open ten-minute episode folds into that one persisted row
+    /// — an offline adds a checked episode and re-unreads, a back-online
+    /// only moves the current state — while a fact whose occurrence
+    /// counter sits inside ANY retained episode's absorbed interval is
+    /// bookkeeping replay and answers a plain duplicate naming the row
+    /// that absorbed it (a counter below every retained interval belongs
+    /// to a departed episode and re-enters as new). The initial offline
+    /// always persists immediately; only an offline opens an episode.
     pub fn append_batch(
         &self,
         inputs: &[AppendInput<'_>],
@@ -154,17 +176,125 @@ impl InboxStore {
                 refs.entry(existing).or_default().push(at);
                 continue;
             }
+            if identity.kind() == InboxKind::Gap {
+                // The observation-gap rule for the gap row itself: close
+                // the target's open episodes; the gap row is inserted
+                // below, exactly as always, so the batch is persisted
+                // regardless — the closure only ends the target's folding.
+                model::close_target(&mut state.entries, identity.target());
+            } else if let Some((kind, occurrences)) = flap::classify(identity) {
+                // The bookkeeping-replay rule across EVERY retained
+                // episode of the target — BEFORE any gap effect, so a
+                // replayed input (a found-after context included) is a
+                // byte-identical no-op: a counter inside a retained row's
+                // absorbed interval was already folded there — never a
+                // count, never a re-unread, never a fresh row, never a
+                // re-closure — open, window-expired, gap-closed or
+                // superseded alike. The known map above answers only each
+                // row's CURRENT stored event; the interval answers the
+                // whole absorbed range, and a counter BELOW every
+                // retained interval belongs to a departed episode and
+                // re-enters as genuinely new.
+                if let Some(index) =
+                    model::retained_replay_index(&state.entries, identity, occurrences)
+                {
+                    let row = state.entries[index].sequence();
+                    let at = outcomes.len();
+                    outcomes.push(AppendOutcome::Duplicate(model::id_of(row)));
+                    refs.entry(row).or_default().push(at);
+                    continue;
+                }
+                // The historical status is computed ONCE, after the exact
+                // and interval replay checks: a counter below the lower
+                // edge of every retained interval of the target is a
+                // departed episode's re-entry, and it skips ALL gap and
+                // fold side effects — only a GENUINELY fresh fact's
+                // found-after context closes the target's open episodes.
+                let historical = flap::older_than_range(&state.entries, identity, occurrences);
+                if input.after_gap.is_some() && !historical {
+                    // A genuinely fresh fact carrying its own found-after
+                    // context declares the observation gap by itself,
+                    // caller-ordering independent: close the target's
+                    // open episodes — it never folds into them and starts
+                    // its own row below (an offline re-opens the episode
+                    // with its context riding).
+                    model::close_target(&mut state.entries, identity.target());
+                } else if !historical {
+                    if let Some(index) = model::episode_index(&state.entries, identity, now_ms) {
+                        // A genuinely fresh reach fact folds into the open
+                        // episode: an offline adds a checked episode and
+                        // re-unreads, a back-online only moves the current
+                        // state; the counter sits outside every retained
+                        // interval.
+                        let row = state.entries[index].sequence();
+                        let prior = state.entries[index].identity().clone();
+                        let re_unread = {
+                            let aggregate = state.entries[index]
+                                .flap_mut()
+                                .expect("an episode match implies an aggregate");
+                            aggregate
+                                .absorb(kind, occurrences)
+                                .map_err(|_| InboxError::InvalidState)?
+                        };
+                        let entry = &mut state.entries[index];
+                        // The fold keeps the OPENING append's gap and
+                        // registration context: it is the episode's own
+                        // start-of-episode story, not the folded fact's — a
+                        // folded fact never carries a found-after context,
+                        // which took the split branch above (a historical
+                        // re-entry took neither).
+                        entry.absorb_event(input.event.clone(), now_ms);
+                        if re_unread {
+                            entry.mark_read(false);
+                        }
+                        known.remove(&prior);
+                        known.insert(identity.clone(), row);
+                        let at = outcomes.len();
+                        outcomes.push(AppendOutcome::Absorbed(model::id_of(row)));
+                        refs.entry(row).or_default().push(at);
+                        changed = true;
+                        continue;
+                    }
+                }
+                // No open episode — or a historical re-entry: the insert
+                // below OPENS an episode for a genuinely fresh offline
+                // fact and stays plain for a back-online one and for a
+                // historical re-entry (whose own found-after context
+                // rides its plain row).
+            } else if input.after_gap.is_some() {
+                // A NON-reach fact carrying its own found-after context
+                // declares the observation gap the same way: close the
+                // target's open episodes; the fact inserts below as its
+                // own plain row.
+                model::close_target(&mut state.entries, identity.target());
+            }
             let sequence = state
                 .next_sequence
                 .checked_add(1)
                 .ok_or(InboxError::SequenceOverflow)?;
             state.next_sequence = sequence;
+            // An OFFLINE fact with no open episode OPENS the target's
+            // episode row, anchored at this stamp; a back-online with no
+            // open episode stays the plain row it always was — only an
+            // offline anchors an episode. A historical re-entry (a counter
+            // older than every retained interval) never anchors: it is a
+            // departed episode's fact, inserting as a standalone plain row
+            // so no stale group steals subsequent fresh events.
+            let aggregate = match flap::classify(identity) {
+                Some((flap::FlapKind::Offline, occurrences))
+                    if !flap::older_than_range(&state.entries, identity, occurrences) =>
+                {
+                    Some(flap::Aggregate::open(now_ms, occurrences))
+                }
+                _ => None,
+            };
             let entry = model::Entry::fresh(
                 sequence,
                 now_ms,
                 input.event.clone(),
                 input.after_gap.cloned(),
                 input.registration.cloned(),
+                aggregate,
             );
             state.entries.push(entry);
             known.insert(identity.clone(), sequence);

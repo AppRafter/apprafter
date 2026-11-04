@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
 //! The store's private entry codec (WI-791): one strict fieldwise V1 DTO
 //! per persisted entry — exactly `sequence`, `at`, `read`, `event`, the
-//! required-nullable `afterGap` and `registration` texts — plus the two
-//! child DTOs those texts carry. Every key is required; nullability is
-//! explicit through the accepted `null_or_some` boundary (`null` is a
-//! value, a missing key never is), so a `None` context never collapses
-//! into an absent field. The event text is the accepted record codec's
+//! required-nullable `afterGap` and `registration` texts and the
+//! required-nullable WI-797 `flap` aggregate — plus the child DTOs those
+//! texts carry. Every key is required; nullability is explicit through the
+//! accepted `null_or_some` boundary (`null` is a value, a missing key never
+//! is), with ONE deliberate compatibility exception: the WI-791 format's
+//! entries carry no `flap` key at all, and they still load unchanged — a
+//! missing `flap` is the old plain row, while new writes always carry the
+//! key (`null` on every plain row, the aggregate object on an episode row).
+//! The event text is the accepted record codec's
 //! ORIGINAL V1 bytes, decoded wholly; the gap DTO carries the closed
 //! span's exact bounds and captured reason under the strict from<to
 //! check, rehydrated through the crate-private constructor with the
@@ -32,14 +36,16 @@ use apprafter_desktop_ipc::{CheckGap, GapReason};
 
 use super::super::gaps::GapFact;
 use super::super::record::{CapturedEvent, RecordCodecError};
+use super::flap;
 use super::model::{self, Entry};
 use super::InboxError;
 use checkpoint_object::Object;
 use checkpoint_scalar::{null_or_some, string_tag};
 
 /// One persisted entry: the minted sequence, the caller's append stamp,
-/// the read flag, the event's ORIGINAL checkpoint text and the two
-/// required-nullable context texts.
+/// the read flag, the event's ORIGINAL checkpoint text, the two
+/// required-nullable context texts and the required-nullable WI-797
+/// aggregate (absent only on WI-791-format entries, which stay loadable).
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct EntryV1 {
@@ -51,6 +57,28 @@ struct EntryV1 {
     after_gap: Option<String>,
     #[serde(deserialize_with = "null_or_some")]
     registration: Option<String>,
+    /// The aggregate rides the map-only `Object` guard like every other
+    /// DTO in this format: serde's derived struct decode would otherwise
+    /// silently accept a positional array as the aggregate.
+    #[serde(default, deserialize_with = "null_or_some")]
+    flap: Option<Object<FlapV1>>,
+}
+
+/// The WI-797 reach-episode aggregate's strict DTO: the offline episode
+/// count, the FIRST offline's append stamp (the fixed window's anchor),
+/// the ABSORBED OCCURRENCE INTERVAL (lowest and highest absorbed
+/// counters — genuine replay membership, not a lone upper bound) and the
+/// open flag an observation gap clears. Five fixed scalars regardless of
+/// the flap count; unknown keys, positional arrays, zero bounds or an
+/// inverted interval refuse — never a default.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct FlapV1 {
+    episode_count: u64,
+    first_at: u64,
+    min_occurrences: u64,
+    max_occurrences: u64,
+    open: bool,
 }
 
 /// The closed historical gap's strict DTO: the span's exact persisted
@@ -153,6 +181,15 @@ pub(super) fn encode_entry(entry: &Entry) -> Result<String, InboxError> {
             .map_err(|_| InboxError::InvalidEncoding)?,
         ),
     };
+    let flap = entry.flap().map(|aggregate| {
+        Object(FlapV1 {
+            episode_count: aggregate.episodes(),
+            first_at: aggregate.first_at(),
+            min_occurrences: aggregate.min_occurrences(),
+            max_occurrences: aggregate.max_occurrences(),
+            open: aggregate.is_open(),
+        })
+    });
     serde_json::to_string(&EntryV1 {
         sequence: entry.sequence(),
         at: entry.at(),
@@ -160,6 +197,7 @@ pub(super) fn encode_entry(entry: &Entry) -> Result<String, InboxError> {
         event,
         after_gap,
         registration,
+        flap,
     })
     .map_err(|_| InboxError::InvalidEncoding)
 }
@@ -203,6 +241,22 @@ pub(super) fn decode_entry(text: &str) -> Result<Entry, InboxError> {
             })
         }
     };
+    // The aggregate's own counters are validated at its restore boundary
+    // (a zero count or bound is the coded invalid state); the model then
+    // checks the aggregate against the entry's actual current reach fact.
+    let flap = match dto.flap {
+        None => None,
+        Some(Object(raw)) => match flap::Aggregate::restore(
+            raw.first_at,
+            raw.episode_count,
+            raw.min_occurrences,
+            raw.max_occurrences,
+            raw.open,
+        ) {
+            Some(aggregate) => Some(aggregate),
+            None => return Err(InboxError::InvalidState),
+        },
+    };
     model::Entry::restore(
         dto.sequence,
         dto.at,
@@ -210,5 +264,6 @@ pub(super) fn decode_entry(text: &str) -> Result<Entry, InboxError> {
         event,
         after_gap,
         registration,
+        flap,
     )
 }

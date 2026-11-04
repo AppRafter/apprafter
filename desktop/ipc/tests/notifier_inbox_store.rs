@@ -220,6 +220,48 @@ fn flap_facts(count: usize, warmup: usize) -> Vec<CapturedEvent> {
     facts
 }
 
+/// Real degraded producer events with distinct held occurrence marks, one
+/// per declared index through the actual engine: the bulk NON-reach rows
+/// the cap and outcome regressions pressure with (a fresh identity per
+/// index — never a reach fact, so nothing folds under WI-797).
+fn degraded_facts(from: usize, count: usize) -> Vec<CapturedEvent> {
+    (from..from + count)
+        .map(|index| {
+            let since = format!(
+                "2026-10-16T{:02}:{:02}:{:02}Z",
+                10 + index / 3600,
+                (index / 60) % 60,
+                index % 60
+            );
+            let drafts = seeded_drafts(|report| {
+                report.apps = apprafter_core::status::Section::Read {
+                    value: apprafter_core::rollup::AppRollup {
+                        checked: 1,
+                        problems: vec![apprafter_core::rollup::ProblemApp {
+                            namespace: Some("shop".into()),
+                            name: Some(format!("shop-{index}")),
+                            registration: None,
+                            held: Some(apprafter_core::rollup::HeldReconcile {
+                                reason: "ProgressDeadlineExceeded".into(),
+                                message: format!("rollout stuck {index}"),
+                                since: Some(since.clone()),
+                            }),
+                            newest: None,
+                            ledger_count: 0,
+                        }],
+                        pinned: Vec::new(),
+                        naming_failed: false,
+                        window_hours: apprafter_core::rollup::PROBLEM_HORIZON_HOURS,
+                    },
+                };
+            });
+            assert_eq!(drafts.len(), 1, "one seeded degraded draft per scenario");
+            assert_eq!(drafts[0].kind(), InboxKind::Degraded, "the seeded family");
+            CapturedEvent::capture(&drafts[0])
+        })
+        .collect()
+}
+
 /// The declared healthy base for seeded scenarios: the healthy platform
 /// stack with a quiet `Synced`, plans and apps known-empty, backups
 /// enabled and working — every read's constant sections, so only the
@@ -410,27 +452,69 @@ fn inbox_store_thirteen_actual_events_round_trip_whole_through_the_owned_file() 
     let key = key_of(&KEY_A);
     let store = InboxStore::new(dir.path(), key.clone()).expect("the owned store opens");
     let events = captured_thirteen();
+    assert_eq!(
+        events[7].identity().kind(),
+        InboxKind::Offline,
+        "the eighth pipeline row is the offline fact"
+    );
+    assert_eq!(
+        events[9].identity().kind(),
+        InboxKind::BackOnline,
+        "the tenth pipeline row is the return fact"
+    );
     let outcomes = append_all(&store, &events, NOW).expect("the batch commits");
-    assert_all_inserted(&outcomes, 1, 13);
+    // The offline and back-online facts fold into ONE persisted episode
+    // row (WI-797): twelve retained rows, twelve minted sequences, one
+    // outcome per input.
+    assert_eq!(outcomes.len(), 13, "one outcome per input");
+    for (index, outcome) in outcomes.iter().enumerate() {
+        let sequence = match index {
+            9 => continue, // the folded input, asserted below
+            0..=8 => index as u64 + 1,
+            _ => index as u64,
+        };
+        assert_eq!(
+            outcome,
+            &AppendOutcome::Inserted(InboxId(format!("inbox-{sequence}"))),
+            "row {index} is newly retained"
+        );
+    }
+    assert_eq!(
+        outcomes[9],
+        AppendOutcome::Absorbed(InboxId("inbox-8".into())),
+        "the back-online fact folded into the offline row"
+    );
 
-    // The honest direct render of every event under the store's own
-    // context, before anything is reloaded.
-    let direct: Vec<InboxItem> = events
+    // The honest direct renders of the retained rows: the offline and
+    // back-online facts folded into ONE row — the CURRENT state's own
+    // accepted words (the back-online's), the opening offline's id, and
+    // the one-episode count line as the whole body.
+    let mut expected: Vec<InboxItem> = Vec::new();
+    for (index, event) in events.iter().enumerate() {
+        if index == 7 || index == 9 {
+            continue; // the folded pair, rendered together below
+        }
+        let sequence = match index {
+            0..=8 => index as u64 + 1,
+            _ => index as u64,
+        };
+        let read = event.identity().kind() == InboxKind::Gap;
+        expected.push(direct_render(
+            event,
+            &format!("inbox-{sequence}"),
+            NOW,
+            read,
+            None,
+            None,
+        ));
+    }
+    let mut merged = direct_render(&events[9], "inbox-8", NOW, false, None, None);
+    merged.body = "1 offline episode.".into();
+    let after_fold = expected
         .iter()
-        .enumerate()
-        .map(|(index, event)| {
-            let read = event.identity().kind() == InboxKind::Gap;
-            direct_render(
-                event,
-                &format!("inbox-{}", index + 1),
-                NOW,
-                read,
-                None,
-                None,
-            )
-        })
-        .collect();
-    let mut expected = direct.clone();
+        .position(|item| item.id == InboxId("inbox-9".into()))
+        .expect("the row that minted after the folded one");
+    expected.insert(after_fold, merged);
     expected.reverse();
 
     let first = store.snapshot(NOW).expect("the store reads back");
@@ -441,15 +525,19 @@ fn inbox_store_thirteen_actual_events_round_trip_whole_through_the_owned_file() 
     let reloaded = InboxStore::new(dir.path(), key.clone()).expect("the store reopens");
     let second = reloaded.snapshot(NOW).expect("the reload reads back");
     assert_eq!(second, first, "the reload is the same store");
-    assert_eq!(second.unread, 12, "the gap row alone is read (B39)");
+    assert_eq!(
+        second.unread, 11,
+        "the gap row alone is read (B39); the folded row stays unread"
+    );
     assert_eq!(
         second.items.first().expect("newest first").kind,
         InboxKind::Gap,
         "newest at ties break by newer sequence"
     );
 
-    // The private file's exact shape: the four frame keys, the six entry
-    // keys, the original record fields — and no wire field anywhere.
+    // The private file's exact shape: the four frame keys, the seven entry
+    // keys (the WI-797 aggregate on every fresh write, `null` on plain
+    // rows), the original record fields — and no wire field anywhere.
     let bytes = file_bytes(dir.path(), key.hex());
     let text = String::from_utf8(bytes.clone()).expect("the private file is UTF-8");
     let oracle: serde_json::Value =
@@ -462,9 +550,9 @@ fn inbox_store_thirteen_actual_events_round_trip_whole_through_the_owned_file() 
     );
     assert_eq!(root["version"], 1, "V1");
     assert_eq!(root["storeKey"], key.hex(), "the exact store key");
-    assert_eq!(root["nextSequence"], 13, "the minted counter");
+    assert_eq!(root["nextSequence"], 12, "the minted counter");
     let entries = root["entries"].as_array().expect("entry texts");
-    assert_eq!(entries.len(), 13, "one entry per retained row");
+    assert_eq!(entries.len(), 12, "one entry per retained row");
     for entry in entries {
         let entry = entry.as_str().expect("ORIGINAL entry text");
         let parsed: serde_json::Value = serde_json::from_str(entry).expect("the oracle parses");
@@ -478,6 +566,7 @@ fn inbox_store_thirteen_actual_events_round_trip_whole_through_the_owned_file() 
                 "event",
                 "afterGap",
                 "registration",
+                "flap",
             ]),
             "exactly the entry keys: {parsed:#?}"
         );
@@ -495,6 +584,26 @@ fn inbox_store_thirteen_actual_events_round_trip_whole_through_the_owned_file() 
             "exactly the accepted record fields: {event:#?}"
         );
     }
+    // The folded row's aggregate on disk: one episode, open, bounded.
+    let merged_text = entries
+        .iter()
+        .map(|entry| entry.as_str().expect("ORIGINAL entry text"))
+        .find(|text| text.contains("\"sequence\":8"))
+        .expect("the folded row's entry text");
+    let merged_oracle: serde_json::Value =
+        serde_json::from_str(merged_text).expect("the oracle parses");
+    assert_eq!(
+        merged_oracle["flap"],
+        serde_json::json!({
+            "episodeCount": 1,
+            "firstAt": NOW,
+            "minOccurrences": 1,
+            "maxOccurrences": 2,
+            "open": false,
+        }),
+        "the episode row's bounded aggregate — the batch's own gap row (the \
+         thirteenth event) already closed the episode: {merged_oracle:#?}"
+    );
     for wire_field in ["\"title\"", "\"body\"", "\"section\"", "\"unread\""] {
         assert!(
             !text.contains(wire_field),
@@ -658,10 +767,11 @@ fn inbox_store_two_keys_are_disjoint_and_swapped_bytes_refuse_as_store_mismatch(
 // ── 3: dedupe ──────────────────────────────────────────────────────────
 
 /// The full reconstructed identity dedupes a real episode while retained,
-/// real new flaps (fresh occurrence counters) stay new, a reload keeps
-/// the counts stable, and eviction opens the identity for re-entry.
+/// real folds never recount or re-unread, a reload keeps the folded row
+/// stable, and every absorbed identity stays a duplicate across the
+/// reload boundary.
 #[test]
-fn inbox_store_full_identity_dedupe_survives_reload_and_new_flaps_stay_new() {
+fn inbox_store_full_identity_dedupe_survives_reload_and_folds_stay_stable() {
     let dir = owned_root();
     let store = InboxStore::new(dir.path(), key_of(&KEY_A)).expect("the store opens");
     let flaps = flap_facts(4, 0);
@@ -689,29 +799,65 @@ fn inbox_store_full_identity_dedupe_survives_reload_and_new_flaps_stay_new() {
         )
         .expect("the retry dedupes");
     assert_eq!(outcome, AppendOutcome::Duplicate(InboxId("inbox-1".into())));
-    // The real later flaps carry fresh occurrence counters: new rows.
-    let outcomes = append_all(&store, &flaps[1..4], NOW).expect("the new flaps land");
-    assert_all_inserted(&outcomes, 2, 3);
+    // The real later flaps fold into the SAME persisted row: no new id
+    // anywhere, the offline episode counted, the state moved on.
+    let outcomes = append_all(&store, &flaps[1..4], NOW).expect("the folds land");
+    assert_eq!(
+        outcomes,
+        vec![
+            AppendOutcome::Absorbed(InboxId("inbox-1".into())),
+            AppendOutcome::Absorbed(InboxId("inbox-1".into())),
+            AppendOutcome::Absorbed(InboxId("inbox-1".into())),
+        ],
+        "three folds, one persisted row"
+    );
     let snap = store.snapshot(NOW).expect("the store reads back");
-    assert_eq!(snap.items.len(), 4, "one row per distinct identity");
-    assert_eq!(snap.unread, 4, "no reach row is a gap row");
+    assert_eq!(snap.items.len(), 1, "one persisted episode row");
+    assert_eq!(
+        snap.unread, 1,
+        "the folded offline re-unread the row; the recovery left it alone"
+    );
+    let row = &snap.items[0];
+    assert_eq!(row.id, InboxId("inbox-1".into()), "the episode's one id");
+    assert_eq!(
+        row.kind,
+        InboxKind::BackOnline,
+        "the row speaks the CURRENT state"
+    );
+    assert!(
+        row.body.contains("2 offline episodes."),
+        "the folded episode count: {}",
+        row.body
+    );
 
     drop(store);
     let reloaded = InboxStore::new(dir.path(), key_of(&KEY_A)).expect("reopens");
     let again = reloaded.snapshot(NOW).expect("the reload reads back");
-    assert_eq!(again, snap, "the deduped store reloads identically");
-    // And the dedupe holds across the reload boundary too.
-    let outcome = reloaded
-        .append(
-            AppendInput {
-                event: &first,
-                after_gap: None,
-                registration: None,
-            },
-            NOW,
-        )
-        .expect("the reloaded store still dedupes");
-    assert_eq!(outcome, AppendOutcome::Duplicate(InboxId("inbox-1".into())));
+    assert_eq!(again, snap, "the folded row reloads identically");
+    // The dedupe holds across the reload boundary for the anchor AND every
+    // folded event alike: no recount, no re-unread, no extra row.
+    for event in flaps.iter() {
+        let outcome = reloaded
+            .append(
+                AppendInput {
+                    event,
+                    after_gap: None,
+                    registration: None,
+                },
+                NOW,
+            )
+            .expect("the reloaded store still dedupes");
+        assert_eq!(
+            outcome,
+            AppendOutcome::Duplicate(InboxId("inbox-1".into())),
+            "a replayed episode identity is a plain duplicate"
+        );
+    }
+    assert_eq!(
+        reloaded.snapshot(NOW).expect("reads back"),
+        again,
+        "the replays changed nothing"
+    );
 }
 
 // ── 4: gap context, registration context ───────────────────────────────
@@ -832,14 +978,16 @@ fn inbox_store_mark_rules_refuse_gap_unread_atomically_and_keep_unknown_ids_noop
     let store = InboxStore::new(dir.path(), key_of(&KEY_A)).expect("the store opens");
     let events = captured_thirteen();
     append_all(&store, &events, NOW).expect("the batch commits");
-    let gap_id = InboxId("inbox-13".into());
+    // The offline and back-online facts folded into one row (WI-797): the
+    // gap row is the twelfth minted sequence.
+    let gap_id = InboxId("inbox-12".into());
     let approval_id = InboxId("inbox-1".into());
 
     store
         .mark(std::slice::from_ref(&approval_id), true, NOW)
         .expect("a non-gap row marks read");
     let snap = store.snapshot(NOW).expect("reads back");
-    assert_eq!(snap.unread, 11, "one row read");
+    assert_eq!(snap.unread, 10, "one row read of the eleven unread rows");
     let approval = snap
         .items
         .iter()
@@ -1066,7 +1214,9 @@ fn inbox_store_thirty_day_boundary_future_clock_and_max_arithmetic() {
 fn inbox_store_cap_two_thousand_discards_within_one_batch_and_reloads_full() {
     let dir = owned_root();
     let store = InboxStore::new(dir.path(), key_of(&KEY_A)).expect("the store opens");
-    let facts = flap_facts(2001, 0);
+    // Non-reach bulk: reach facts would fold into one row (WI-797), and
+    // this test is the cap's, not the fold's.
+    let facts = degraded_facts(0, 2001);
     let outcomes = append_all(&store, &facts, NOW).expect("the one batch commits");
     assert_eq!(outcomes.len(), 2001, "one outcome per input");
     assert_eq!(
@@ -1105,7 +1255,9 @@ fn inbox_store_read_rows_evict_first_and_unread_critical_rows_last() {
         .iter()
         .find(|e| e.identity().kind() == InboxKind::BackupFailed)
         .expect("the pipeline's backup-failed row");
-    let facts = flap_facts(2000, 0);
+    // Non-reach bulk: reach facts would fold into one row (WI-797), and
+    // this test is the keep-priority's, not the fold's.
+    let facts = degraded_facts(0, 2000);
 
     // One batch: the two critical rows first, then two thousand ordinary
     // rows. Two evictions happen inside the batch — and they take the
@@ -1166,7 +1318,7 @@ fn inbox_store_read_rows_evict_first_and_unread_critical_rows_last() {
     store
         .mark(&read_ids, true, NOW)
         .expect("ordinary rows mark read");
-    let more_facts = flap_facts(100, 1000);
+    let more_facts = degraded_facts(2000, 100);
     let outcomes = append_all(&store, &more_facts, NOW + 1_000).expect("the next batch commits");
     assert!(
         outcomes
@@ -1247,8 +1399,10 @@ fn inbox_store_counter_max_refuses_whole_batch_before_anything_publishes() {
     );
 
     // One mint reaches MAX; the SECOND mint overflows and refuses the
-    // whole batch before anything is published.
-    let facts = flap_facts(2, 0);
+    // whole batch before anything is published. Two distinct NON-reach
+    // events: neither folds, so both must mint.
+    let events = captured_thirteen();
+    let facts = [&events[1], &events[2]];
     let inputs: Vec<AppendInput> = facts
         .iter()
         .map(|event| AppendInput {
@@ -1832,18 +1986,22 @@ fn inbox_store_post_rename_sync_error_publishes_then_fresh_reload_dedupes() {
     );
 
     // A fresh store over the same owned bytes: the published commit is
-    // exactly what is there — no rollback, no lost row.
+    // exactly what is there — no rollback, no lost row. The back-online
+    // fact had already FOLDED into the persisted episode row (WI-797), so
+    // the durable bytes carry the fold: one row, the current state on it.
     drop(store);
     let fresh = InboxStore::new(dir.path(), key.clone()).expect("the store reopens");
     let snap = fresh.snapshot(NOW).expect("the fresh reload reads back");
-    assert_eq!(snap.items.len(), 2, "both published rows are there");
-    let ids: BTreeSet<String> = snap.items.iter().map(|i| i.id.0.clone()).collect();
-    assert!(
-        ids.contains("inbox-1") && ids.contains("inbox-2"),
-        "the valid commit survived: {ids:?}"
+    assert_eq!(snap.items.len(), 1, "the folded episode row is there");
+    assert_eq!(snap.items[0].id, InboxId("inbox-1".into()));
+    assert_eq!(
+        snap.items[0].kind,
+        InboxKind::BackOnline,
+        "the published current state rode the fold"
     );
 
-    // The retry of the SAME actual event dedupes to the same id.
+    // The retry of the SAME actual event dedupes to the same row — the
+    // absorbed replay never recounts, re-unreads or doubles the fold.
     let outcome = fresh
         .append(
             AppendInput {
@@ -1854,25 +2012,27 @@ fn inbox_store_post_rename_sync_error_publishes_then_fresh_reload_dedupes() {
             NOW,
         )
         .expect("the retry answers");
-    assert_eq!(outcome, AppendOutcome::Duplicate(InboxId("inbox-2".into())));
+    assert_eq!(outcome, AppendOutcome::Duplicate(InboxId("inbox-1".into())));
     assert_eq!(
         fresh.snapshot(NOW).expect("reads back").items.len(),
-        2,
+        1,
         "no extra row"
     );
 
-    // The next unique event mints the next sequence.
+    // The next unique NON-reach event mints the next sequence.
+    let mut events = captured_thirteen();
+    let approval = events.remove(0);
     let outcome = fresh
         .append(
             AppendInput {
-                event: &facts[2],
+                event: &approval,
                 after_gap: None,
                 registration: None,
             },
             NOW,
         )
         .expect("the unique event lands");
-    assert_eq!(outcome, AppendOutcome::Inserted(InboxId("inbox-3".into())));
+    assert_eq!(outcome, AppendOutcome::Inserted(InboxId("inbox-2".into())));
 }
 
 /// A failing write is a coded error — never a known-empty fallback: the
@@ -1887,7 +2047,11 @@ fn inbox_store_a_failed_write_is_an_error_never_a_known_empty_fallback() {
     let events = captured_thirteen();
     append_all(&store, &events, NOW).expect("the batch commits");
     let before = store.snapshot(NOW).expect("reads back");
-    assert_eq!(before.items.len(), 13);
+    assert_eq!(
+        before.items.len(),
+        12,
+        "the folded thirteen are twelve rows"
+    );
 
     let notifier = dir.path().join("notifier");
     std::fs::set_permissions(&notifier, std::fs::Permissions::from_mode(0o555))
@@ -1912,7 +2076,7 @@ fn inbox_store_a_failed_write_is_an_error_never_a_known_empty_fallback() {
     let after = store.snapshot(NOW).expect("the store reads back");
     assert_eq!(
         after.items.len(),
-        13,
+        12,
         "the previous collection still answers"
     );
     assert_eq!(after, before, "unchanged by the failed write");
@@ -1928,7 +2092,10 @@ fn inbox_store_a_failed_write_is_an_error_never_a_known_empty_fallback() {
 fn inbox_store_all_four_gap_reasons_store_and_reload_on_real_rows() {
     let dir = owned_root();
     let store = InboxStore::new(dir.path(), key_of(&KEY_A)).expect("the store opens");
-    let facts = flap_facts(4, 0);
+    let events = captured_thirteen();
+    // Four NON-reach rows (reach facts would fold into one row, WI-797),
+    // each closing its own real captured gap.
+    let chosen = [&events[0], &events[1], &events[2], &events[8]];
     let causes = [
         CapturedCause::capture_lock_pause(Some(true)).expect("a protected pause mints the token"),
         CapturedCause::capture_not_running(),
@@ -1959,7 +2126,7 @@ fn inbox_store_all_four_gap_reasons_store_and_reload_on_real_rows() {
             gap
         })
         .collect();
-    let inputs: Vec<AppendInput> = facts
+    let inputs: Vec<AppendInput> = chosen
         .iter()
         .zip(gaps.iter())
         .map(|(event, gap)| AppendInput {
@@ -2227,15 +2394,16 @@ fn inbox_store_parent_removal_or_wrong_type_refuses_without_fallback() {
 /// Batch outcomes reflect the COMMITTED retained rows: a duplicate whose
 /// referenced row is cap-evicted within the same batch — whether the row
 /// was pre-existing or inserted earlier in the batch — reports
-/// Discarded, never a dangling id absent from the committed snapshot.
+/// Discarded, never a dangling id absent from the committed snapshot; a
+/// WI-797 fold answers the same way when its episode row evicts.
 #[test]
 fn inbox_store_duplicate_outcomes_track_committed_rows() {
     // In-batch: [real A, duplicate A, 2000 distinct ordinary rows].
     let dir = owned_root();
     let key = key_of(&KEY_A);
     let store = InboxStore::new(dir.path(), key.clone()).expect("the store opens");
-    let a = flap_facts(1, 7);
-    let rest = flap_facts(2000, 8);
+    let a = degraded_facts(0, 1);
+    let rest = degraded_facts(1, 2000);
     let mut inputs = vec![
         AppendInput {
             event: &a[0],
@@ -2270,6 +2438,67 @@ fn inbox_store_duplicate_outcomes_track_committed_rows() {
     assert!(!ids.contains("inbox-1"), "the evicted row is absent");
     for (index, outcome) in outcomes.iter().enumerate() {
         if let AppendOutcome::Inserted(id) = outcome {
+            assert!(
+                ids.contains(&id.0),
+                "outcome {index} names a retained row: {}",
+                id.0
+            );
+        }
+    }
+
+    // A FOLD whose episode row is cap-evicted within the same batch
+    // carries no dangling id either (WI-797): the offline opens the last
+    // slot, the back-online folds into it, and two thousand further mints
+    // push the episode row itself out.
+    let dir3 = owned_root();
+    let store3 = InboxStore::new(dir3.path(), key_of(&KEY_A)).expect("the store opens");
+    let fill = degraded_facts(2001, 2000);
+    append_all(&store3, &fill, NOW).expect("the full collection lands");
+    let episode = flap_facts(2, 0);
+    let tail = degraded_facts(4001, 2000);
+    let mut inputs3 = vec![
+        AppendInput {
+            event: &episode[0],
+            after_gap: None,
+            registration: None,
+        },
+        AppendInput {
+            event: &episode[1],
+            after_gap: None,
+            registration: None,
+        },
+    ];
+    inputs3.extend(tail.iter().map(|event| AppendInput {
+        event,
+        after_gap: None,
+        registration: None,
+    }));
+    let outcomes = store3
+        .append_batch(&inputs3, NOW)
+        .expect("the pressure batch commits");
+    assert_eq!(outcomes.len(), 2002, "one outcome per input");
+    assert_eq!(
+        outcomes[0],
+        AppendOutcome::Discarded,
+        "the opening offline's episode row was cap-evicted"
+    );
+    assert_eq!(
+        outcomes[1],
+        AppendOutcome::Discarded,
+        "the fold of an evicted row carries no dangling id"
+    );
+    let snap = store3
+        .snapshot(NOW)
+        .expect("the committed store reads back");
+    assert_eq!(snap.items.len(), 2000, "exactly the cap");
+    let ids: BTreeSet<String> = snap.items.iter().map(|i| i.id.0.clone()).collect();
+    assert!(
+        !ids.contains("inbox-2001"),
+        "the evicted episode row is absent: {:?}",
+        ids.contains("inbox-2001")
+    );
+    for (index, outcome) in outcomes.iter().enumerate() {
+        if let AppendOutcome::Inserted(id) | AppendOutcome::Absorbed(id) = outcome {
             assert!(
                 ids.contains(&id.0),
                 "outcome {index} names a retained row: {}",
