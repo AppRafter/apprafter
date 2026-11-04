@@ -36,7 +36,7 @@ mod codec;
 mod entry_codec;
 
 #[path = "inbox_io.rs"]
-mod io;
+pub(crate) mod io;
 
 pub use io::StoreKey;
 pub use model::{AppendInput, AppendOutcome, InboxSnapshot};

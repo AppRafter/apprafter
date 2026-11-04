@@ -106,7 +106,7 @@ fn reject_link_leaf(meta: &std::fs::Metadata) -> Result<(), InboxError> {
 /// owner-only DACL read by path plus the owner control. Nothing is read
 /// from the contents and nothing is changed; every refusal is the same
 /// coded unit, never a diagnostic.
-fn ensure_confidential(path: &Path, want_dir: bool) -> Result<(), InboxError> {
+pub(crate) fn ensure_confidential(path: &Path, want_dir: bool) -> Result<(), InboxError> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| InboxError::Io(e.kind()))?;
     reject_link_leaf(&meta)?;
     if meta.is_dir() != want_dir {
@@ -138,7 +138,7 @@ fn ensure_confidential(path: &Path, want_dir: bool) -> Result<(), InboxError> {
 /// the same explicit no-link/private-owner validation — never a chmod, a
 /// delete or a use of an object this process did not make. The root's own
 /// leaf is trusted caller input whose privacy/type is still checked.
-pub(super) fn ensure_notifier_dir(root: &Path) -> Result<(), InboxError> {
+pub(crate) fn ensure_notifier_dir(root: &Path) -> Result<(), InboxError> {
     ensure_confidential(root, true)?;
     let dir = root.join(NOTIFIER_DIR);
     match owner_only::create_dir(&dir) {
@@ -160,7 +160,7 @@ pub(super) fn file_path(root: &Path, store_hex: &str) -> PathBuf {
 /// read itself goes through the existing helper inside
 /// `without_tightening` — strict first, so no DACL is altered. Refused or
 /// oversized bytes are coded errors, never empty.
-pub(super) fn read_file(path: &Path) -> Result<Option<Vec<u8>>, InboxError> {
+pub(crate) fn read_file(path: &Path) -> Result<Option<Vec<u8>>, InboxError> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -203,7 +203,7 @@ fn read_bounded(mut reader: impl io::Read, limit: u64) -> Result<Vec<u8>, InboxE
 /// confidentiality precheck — never created, healed or tightened along
 /// the way. A missing parent is the typed `NotFound`; a wrong-typed,
 /// linked or wide parent refuses without touching the store file.
-pub(super) fn validate_existing_parents(root: &Path) -> Result<(), InboxError> {
+pub(crate) fn validate_existing_parents(root: &Path) -> Result<(), InboxError> {
     ensure_confidential(root, true)?;
     ensure_confidential(&root.join(NOTIFIER_DIR), true)
 }
@@ -215,7 +215,7 @@ pub(super) fn validate_existing_parents(root: &Path) -> Result<(), InboxError> {
 /// refused as it stands, never silently tightened, healed or widened. An
 /// `Err` is the typed kind only; after the rename the bytes may be
 /// published, which the next stateless reload handles.
-pub(super) fn write_file(path: &Path, bytes: &[u8]) -> Result<(), InboxError> {
+pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> Result<(), InboxError> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(InboxError::TooLarge);
     }
