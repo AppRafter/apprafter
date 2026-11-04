@@ -164,8 +164,13 @@ impl Registry {
     /// blocked in its receive is woken explicitly, before the trips, outside every
     /// guard; the vault's missing-key hook can re-enter the shell from a reading
     /// thread and take the lock machine without a deadlock (B85).
+    ///
+    /// After the trips, the dispatcher's shared-access generations retire too
+    /// (B83) — outside this and every other guard: the pool's in-flight opens are
+    /// cancelled, their results dropped, and the next join opens in the new
+    /// generation. A fixture dispatcher's default is nothing.
     pub fn pause_and_cancel(&self) {
-        let (tokens, wake) = {
+        let (tokens, wake, dispatcher) = {
             let mut inner = self.lock();
             inner.paused = true;
             inner.epoch += 1;
@@ -176,21 +181,28 @@ impl Registry {
                 tokens.extend(run_tokens);
                 wake.extend(run_wake);
             }
-            (tokens, wake)
+            (tokens, wake, Arc::clone(&inner.dispatcher))
         };
         // The explicit wake, outside every guard: a blocked receive ends at once.
         for sender in wake {
             let _ = sender.send(Outcome::Gone);
         }
         trip_all(tokens);
+        dispatcher.invalidate();
     }
 
     /// An unlock: admission reopens on a new epoch. The closed generation's runs and
     /// answers are gone (a close drained them); nothing of it can be joined again.
+    /// The dispatcher's shared-access generations retire with the transition (B83),
+    /// outside the registry's guard.
     pub fn resume(&self) {
-        let mut inner = self.lock();
-        inner.paused = false;
-        inner.epoch += 1;
+        let dispatcher = {
+            let mut inner = self.lock();
+            inner.paused = false;
+            inner.epoch += 1;
+            Arc::clone(&inner.dispatcher)
+        };
+        dispatcher.invalidate();
     }
 
     /// Whether a join would be admitted: open between an unlock and the next lock.

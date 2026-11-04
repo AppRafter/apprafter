@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
 //! AppRafter Desktop (ADR 0067): the GUI twin of the apprafter CLI over `apprafter-core`.
 
+pub mod access_cell;
+pub mod access_pool;
 pub mod app;
 pub mod auth;
 pub mod auth_cache;
@@ -25,6 +27,8 @@ pub mod reads;
 pub mod runtime;
 pub mod secret_clip;
 pub mod settings;
+pub mod shared_access;
+pub mod shared_access_worker;
 pub mod signals;
 pub mod single_instance;
 pub mod target_ops;

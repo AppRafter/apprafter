@@ -169,3 +169,48 @@ fn an_open_failure_is_reads_own_report_for_owned_and_shared_access() {
     );
     drop(dir);
 }
+
+/// The desktop's open is coalesced, so its failure reaches the seam shared
+/// (`Arc<CoreError>`), not owned. The seam takes it by `Borrow<CoreError>`: the same
+/// degradation as the owned error, byte for byte — identity and payload whole, never
+/// cloned or rebuilt — and a shared `Cancelled` is still a cancelled read, never an
+/// offline report.
+#[test]
+fn a_shared_arc_open_error_degrades_like_an_owned_one() {
+    let (dir, ctx) = testkit::store(&["prod"], Some("prod"));
+    let target = TargetRef::named(&ctx, "prod").unwrap();
+
+    let via_owned = read_with_opener(
+        &ctx,
+        &target,
+        now(),
+        &CancellationToken::new(),
+        |_, target: &TargetRef, _| -> CoreResult<Arc<ClusterAccess>> {
+            Err(refuse(target, NoClusterWhy::NotCached))
+        },
+    )
+    .unwrap();
+
+    let shared: Arc<CoreError> = Arc::new(refuse(&target, NoClusterWhy::NotCached));
+    let via_shared = read_with_opener(
+        &ctx,
+        &target,
+        now(),
+        &CancellationToken::new(),
+        |_, _, _| -> Result<Arc<ClusterAccess>, Arc<CoreError>> { Err(Arc::clone(&shared)) },
+    )
+    .unwrap();
+    assert_eq!(via_shared, via_owned, "one degradation, either error shape");
+
+    let cancelled: Arc<CoreError> = Arc::new(CoreError::Cancelled);
+    let err = read_with_opener(
+        &ctx,
+        &target,
+        now(),
+        &CancellationToken::new(),
+        |_, _, _| -> Result<Arc<ClusterAccess>, Arc<CoreError>> { Err(Arc::clone(&cancelled)) },
+    )
+    .expect_err("a cancelled read is an error");
+    assert!(matches!(err, CoreError::Cancelled), "{err:?}");
+    drop(dir);
+}

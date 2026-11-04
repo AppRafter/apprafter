@@ -377,8 +377,11 @@ pub fn read(
 /// [`ClusterReach`] with every cluster section `NotChecked` and unknown counts; a
 /// successful opener's access goes to [`read_with`], which assembles the one report. `A`
 /// is borrowed, not consumed: an owned [`ClusterAccess`] and a shared `Arc<ClusterAccess>`
-/// are both openers.
-pub fn read_with_opener<A, F>(
+/// are both openers. The opener's error rides as `E: Borrow<CoreError>` — the desktop's
+/// open is coalesced across overlapping reads, so its failure is shared as
+/// `Arc<CoreError>` and must reach this seam with its identity and payload whole, never
+/// cloned or rebuilt (WI-801).
+pub fn read_with_opener<A, E, F>(
     ctx: &Context,
     target: &TargetRef,
     now: DateTime<Utc>,
@@ -387,7 +390,8 @@ pub fn read_with_opener<A, F>(
 ) -> CoreResult<StatusReport>
 where
     A: Borrow<ClusterAccess>,
-    F: FnOnce(&Context, &TargetRef, &CancellationToken) -> CoreResult<A>,
+    E: Borrow<CoreError>,
+    F: FnOnce(&Context, &TargetRef, &CancellationToken) -> Result<A, E>,
 {
     let header = header(ctx, target)?;
     // B64 keeps the header first; B84 keeps a cancel louder than any refusal: one that
@@ -401,10 +405,10 @@ where
     let half = match opened {
         Ok(access) => read_with(access.borrow().kube(), now, cancel)?,
         Err(e) => {
-            if matches!(e, CoreError::Cancelled) {
-                return Err(e);
+            if matches!(e.borrow(), CoreError::Cancelled) {
+                return Err(CoreError::Cancelled);
             }
-            let reach = ClusterReach::from_error(&e);
+            let reach = ClusterReach::from_error(e.borrow());
             ClusterHalf {
                 summary: summary(
                     &reach,

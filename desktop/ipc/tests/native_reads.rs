@@ -12,6 +12,9 @@
 //! - [`read_runtime`] — the underlying run: one worker, one shared answer, the close.
 //! - [`read_registry`] — the shared table: interests, coalescing, the lock seam.
 //! - [`reads`] — the dispatch adapter: [`CoreReads`], the real Core read APIs.
+//! - [`access_cell`] / [`shared_access`] — the shared access its adapter borrows
+//!   through (WI-801); mounted so `reads` compiles, its algorithm proven in
+//!   `native_shared_access.rs`.
 //!
 //! What the tests prove, one line each:
 //! - two consumers of one target and kind share one underlying read and its answer;
@@ -36,11 +39,15 @@ use std::time::Duration;
 
 use apprafter_core::cancel::CancellationToken;
 use apprafter_core::context::Context;
-use apprafter_core::error::{CoreError, CoreResult};
+use apprafter_core::error::CoreError;
 use apprafter_core::fixtures::report as fixture_report;
 use apprafter_core::fixtures::report::{fixed_now, PlatformCase, StatusCase, TopCase};
 use tempfile::TempDir;
 
+#[path = "../../src-tauri/src/access_cell.rs"]
+pub mod access_cell;
+#[path = "../../src-tauri/src/access_pool.rs"]
+pub mod access_pool;
 #[path = "../../src-tauri/src/read_interest.rs"]
 pub mod read_interest;
 #[path = "../../src-tauri/src/read_registry.rs"]
@@ -49,6 +56,10 @@ pub mod read_registry;
 pub mod read_runtime;
 #[path = "../../src-tauri/src/reads.rs"]
 pub mod reads;
+#[path = "../../src-tauri/src/shared_access.rs"]
+pub mod shared_access;
+#[path = "../../src-tauri/src/shared_access_worker.rs"]
+pub mod shared_access_worker;
 
 use read_interest::Interest;
 use read_registry::{JoinError, Registry};
@@ -220,7 +231,7 @@ impl Dispatcher for Scripted {
         target: &str,
         kind: ReadKind,
         cancel: &CancellationToken,
-    ) -> CoreResult<ReadAnswer> {
+    ) -> Result<ReadAnswer, Arc<CoreError>> {
         self.script.record(target, kind);
         // The trip itself is the event the tests wait for: registered as a callback,
         // it runs on the tripping thread inside `cancel`, so a flag set here is set
@@ -241,7 +252,7 @@ impl Dispatcher for Scripted {
             let _ = fs::remove_file(marker);
         }
         if cancelled && !self.ignore_cancel {
-            return Err(CoreError::Cancelled);
+            return Err(Arc::new(CoreError::Cancelled));
         }
         if let Some(slot) = &self.reenter {
             // The missing-key hook's shape: the reading thread itself locks — on this
@@ -578,7 +589,7 @@ fn the_real_adapter_names_its_target_against_the_store_for_every_kind() {
         let error = reads
             .read("ghost", kind, &cancel)
             .expect_err("a target the store does not contain is refused");
-        let CoreError::TargetNotFound { name, available } = error else {
+        let CoreError::TargetNotFound { name, available } = &*error else {
             panic!("the named-target guard answers, not anything else: {kind:?}");
         };
         assert_eq!(name, "ghost");

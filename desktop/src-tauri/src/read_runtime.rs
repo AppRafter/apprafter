@@ -222,15 +222,16 @@ impl Run {
 
 /// The run's worker: dispatch the read once, then deliver. A panicked read is caught
 /// and delivered as the run's own failure — never a fabricated report, never a hung
-/// consumer.
+/// consumer. The dispatcher's error already arrives shared (`Arc<CoreError>`, WI-801's
+/// coalesced open), so it moves through whole — no second wrap, no clone of an
+/// unclonable error.
 fn worker(run: Arc<Run>) {
     let made = panic::catch_unwind(AssertUnwindSafe(|| {
-        run.dispatcher
-            .read(&run.target, run.kind, &run.token)
-            .map_err(Arc::new)
+        run.dispatcher.read(&run.target, run.kind, &run.token)
     }));
     let outcome = match made {
-        Ok(result) => Outcome::Made(result),
+        Ok(Ok(answer)) => Outcome::Made(Ok(answer)),
+        Ok(Err(shared)) => Outcome::Made(Err(shared)),
         Err(payload) => Outcome::Failed(panic_text(&payload)),
     };
     run.deliver(outcome);

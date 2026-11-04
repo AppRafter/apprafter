@@ -4,20 +4,27 @@
 //! process's own [`Context`].
 //!
 //! No domain logic lives here: every kind dispatches to Core's own read API
-//! (`status::read`, `top::read`, `platform::read`), whose report moves back whole —
+//! (`status::read_with_opener`, `top::read_with`, `platform::read_with` over the
+//! shared access), whose report moves back whole —
 //! the same frozen report types the IPC layer's `LiveRead` constructors project
 //! (D.5-g). The target is always resolved with [`TargetRef::named`] against the store
 //! as it is now, never the CLI's active pointer (ADR 0067 §2). Tests inject their own
 //! [`Dispatcher`] (a scripted fixture reader); nothing here calls a live cluster in a
 //! test.
 //!
-//! B83 note: each dispatched read opens its own [`ClusterAccess`] inside Core's read
-//! API, whose materialized kubeconfig copy is owner-only, shared by the read's own
-//! clones and removed when the read drops it. Sharing ONE copy across overlapping
-//! reads of different kinds of the same target (B83's cross-kind rule) would need a
-//! Core entry that reads `status` over an already-open access — its degraded-open
-//! composition is not public — so that prerequisite is reported, not worked around:
-//! no private or unsafe copy is invented here.
+//! B83 (WI-801): the three kinds share ONE
+//! [`ClusterAccess`](apprafter_core::cluster::ClusterAccess) per target and store
+//! generation, borrowed from the [`AccessPool`] this adapter holds. Core's own
+//! order is untouched — `status` runs
+//! [`status::read_with_opener`](apprafter_core::status::read_with_opener), whose
+//! opener slot is where the pool's borrow happens (header, a cancel check, the
+//! open, a cancel check, the report), and the lease rides through `read_with` as
+//! `A`, so the cleartext copy lives exactly while the read is the active one;
+//! `top` and `platform` run their own `read_with` over the borrowed access's
+//! `kube`. No private kubeconfig copy, no domain/report/health reconstruction:
+//! every report still moves back from Core whole. The pool's generations retire
+//! through the registry's lock seam ([`Dispatcher::invalidate`], outside every
+//! guard); status sampling stays once per read.
 
 use std::sync::Arc;
 
@@ -25,11 +32,14 @@ use chrono::{DateTime, Utc};
 
 use apprafter_core::cancel::CancellationToken;
 use apprafter_core::context::Context;
-use apprafter_core::error::CoreResult;
+use apprafter_core::error::CoreError;
 use apprafter_core::platform::PlatformReport;
 use apprafter_core::status::StatusReport;
 use apprafter_core::target_ref::TargetRef;
 use apprafter_core::top::TopRead;
+
+use crate::access_cell::BorrowError;
+use crate::access_pool::{AccessLease, AccessPool};
 
 /// Which native read a consumer asked for. The coalescing key's kind half: two
 /// consumers of the same target and kind share one read; different kinds of one
@@ -59,8 +69,10 @@ pub enum ReadAnswer {
 }
 
 /// The dispatch seam the read registry runs reads through: one target's read of one
-/// kind, against a cancellation token the registry owns for the run (B79). Production
-/// wires [`CoreReads`]; a test wires its own fixture reader.
+/// kind, against a cancellation token the registry owns for the run (B79). The
+/// error is the dispatcher's own, already shared (`Arc<CoreError>`) — WI-801's
+/// coalesced open fails once for all its borrowers, and the identity moves whole.
+/// Production wires [`CoreReads`]; a test wires its own fixture reader.
 pub trait Dispatcher: Send + Sync + 'static {
     /// The read's answer, or the read's own error — a cancellation included.
     fn read(
@@ -68,7 +80,12 @@ pub trait Dispatcher: Send + Sync + 'static {
         target: &str,
         kind: ReadKind,
         cancel: &CancellationToken,
-    ) -> CoreResult<ReadAnswer>;
+    ) -> Result<ReadAnswer, Arc<CoreError>>;
+
+    /// Retire the dispatcher's shared-access generations gone by (a lock or a quit
+    /// closed this one): called by the registry outside every guard. The default is
+    /// nothing — a dispatcher without a pool retires nothing.
+    fn invalidate(&self) {}
 }
 
 /// The real dispatch: Core's own read APIs over the shell's own context — its target
@@ -80,14 +97,47 @@ pub struct CoreReads {
     /// sampler's single-sample rule): the shell hands its own clock's answer, already
     /// bridged to Core's type — this adapter reads no clock of its own.
     now: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+    /// B83's shared-access pool: one Core `ClusterAccess` per target and generation
+    /// for the overlapping reads, opened through Core's own opener on the slot's own
+    /// worker, gone with the last active read.
+    pool: AccessPool,
 }
 
 impl CoreReads {
     /// The adapter over `ctx`, with `now` the instant source for status reads.
     pub fn new(ctx: Context, now: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>) -> Self {
-        CoreReads { ctx, now }
+        CoreReads {
+            pool: AccessPool::new(ctx.clone()),
+            ctx,
+            now,
+        }
+    }
+
+    /// The target's shared access for this read: one coalesced open, this caller's
+    /// own cancellation honored. Success and failure coalesce alike — what this
+    /// caller drove nothing of, it answers with the shared error whole
+    /// (`Arc<CoreError>`, never cloned or rebuilt); a lost worker is the read
+    /// failing to run, and says so; a closed generation answers its own
+    /// cancellation (the lock seam has already closed the world the read would
+    /// answer in).
+    pub(crate) fn shared_access(&self, target: &str, cancel: &CancellationToken) -> SharedAccess {
+        match self.pool.access(target, cancel) {
+            Ok(lease) => Ok(lease),
+            Err(BorrowError::Failed(shared)) => Err(shared),
+            Err(BorrowError::Lost) => {
+                // Not a cluster answer and not a cancellation: the read failed to
+                // run. Re-raising here routes it through the run's own
+                // catch-unwind into `Outcome::Failed`, the one channel that never
+                // shows a fabricated report.
+                panic!("the shared open's worker was lost — the read failed to run");
+            }
+            Err(BorrowError::Cancelled) => Err(Arc::new(CoreError::Cancelled)),
+        }
     }
 }
+
+/// The shared borrow or the shared error, as the caller holds it.
+type SharedAccess = Result<AccessLease, Arc<CoreError>>;
 
 impl Dispatcher for CoreReads {
     fn read(
@@ -95,22 +145,46 @@ impl Dispatcher for CoreReads {
         target: &str,
         kind: ReadKind,
         cancel: &CancellationToken,
-    ) -> CoreResult<ReadAnswer> {
+    ) -> Result<ReadAnswer, Arc<CoreError>> {
         // The named-target guard, for every kind, before anything else runs: the
         // target must exist in the store now, and a vanished one is Core's own
-        // `TargetNotFound` naming what is available.
-        let target = TargetRef::named(&self.ctx, target)?;
+        // `TargetNotFound` naming what is available. The pool never opens for a
+        // target the store does not contain.
+        let target = TargetRef::named(&self.ctx, target).map_err(Arc::new)?;
         match kind {
             ReadKind::Status => {
                 let now = (self.now)();
-                apprafter_core::status::read(&self.ctx, &target, now, cancel)
-                    .map(|report| ReadAnswer::Status(Box::new(report)))
+                // Core's own order (B83/WI-799): header, a cancel check, the open —
+                // here the pool's shared borrow, inside the opener slot — a cancel
+                // check, the report. The lease rides in `A` through `read_with`, so
+                // the copy lives exactly while this read is the active one; a
+                // failed coalesced open degrades through `Borrow<CoreError>` whole.
+                apprafter_core::status::read_with_opener(
+                    &self.ctx,
+                    &target,
+                    now,
+                    cancel,
+                    |_, target: &TargetRef, cancel| self.shared_access(target.name(), cancel),
+                )
+                .map(|report| ReadAnswer::Status(Box::new(report)))
+                .map_err(Arc::new)
             }
             ReadKind::Top => {
-                apprafter_core::top::read(&self.ctx, &target, cancel).map(ReadAnswer::Top)
+                let lease = self.shared_access(target.name(), cancel)?;
+                apprafter_core::top::read_with(lease.kube(), cancel)
+                    .map(ReadAnswer::Top)
+                    .map_err(Arc::new)
             }
-            ReadKind::Platform => apprafter_core::platform::read(&self.ctx, &target, cancel)
-                .map(|report| ReadAnswer::Platform(Box::new(report))),
+            ReadKind::Platform => {
+                let lease = self.shared_access(target.name(), cancel)?;
+                apprafter_core::platform::read_with(lease.kube(), cancel)
+                    .map(|report| ReadAnswer::Platform(Box::new(report)))
+                    .map_err(Arc::new)
+            }
         }
+    }
+
+    fn invalidate(&self) {
+        self.pool.invalidate();
     }
 }
