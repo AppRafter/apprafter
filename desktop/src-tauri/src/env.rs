@@ -56,8 +56,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use apprafter_core::context::{HCLOUD_BASE_URL_ENV, PATH_ENV, SANDBOX_ENV};
-use apprafter_core::{Context, CoreResult, DesktopHost, DesktopPolicy, EnvSource, PathSource};
+use apprafter_core::{
+    Context, CoreResult, DesktopHost, DesktopPolicy, EnvSource, PathSource, UiError,
+};
 use cli_core::CONFIG_DIR_ENV;
+
+/// The D5 non-release store fence (B77), one mounted leaf so it reads as a unit and so the
+/// IPC fixture test (`desktop/ipc/tests/native_fence.rs`) can pin the same file without
+/// this crate. Public so the mounted tree is never dead code.
+#[path = "native_fence.rs"]
+pub mod native_fence;
 
 /// Points the desktop's own files (settings, logs) at another directory.
 pub const DATA_DIR_ENV: &str = "APPRAFTER_DESKTOP_DATA_DIR";
@@ -128,6 +136,20 @@ impl AllowListEnv {
             DesktopPolicy::TEST_BUILD
         } else {
             DesktopPolicy::RELEASE
+        }
+    }
+
+    /// The fence root `APPRAFTER_SANDBOX` names, raw, as the store fence
+    /// ([`native_fence::gate`]) reads it (B77): in any development build, a release view
+    /// included — the view's own list answers the name only in a test build, and a plain
+    /// debug run (`cargo run`, no feature) would otherwise hide the one variable its fence
+    /// must see. A release build never asks, and the core never receives the value: the
+    /// KDF fence still reads it only through [`EnvSource`], under a test build's policy.
+    fn sandbox(&self) -> Option<OsString> {
+        if self.test_build || cfg!(debug_assertions) {
+            (self.lookup)(SANDBOX_ENV)
+        } else {
+            None
         }
     }
 }
@@ -465,6 +487,43 @@ fn account_shell() -> Option<PathBuf> {
 /// can never be paired with the test-build policy, nor the other way round.
 pub fn desktop_context(env: &AllowListEnv, host: DesktopHost) -> CoreResult<Context> {
     Context::from_desktop_env(env, env.policy(), host)
+}
+
+/// Whether this build is a development build the store fence covers (B77): any build with
+/// `debug_assertions` — a plain `cargo run`, this crate's own tests — or the `test-build`
+/// feature. A release build, neither, is never fenced and its live reads are unchanged.
+/// The compile-time boundary itself, not a flag a caller may inject: [`native_fence::gate`]
+/// takes it as an argument so the IPC fixture test can pin every flavour, and the seam
+/// below passes exactly this.
+pub fn fence_enforced() -> bool {
+    cfg!(debug_assertions) || cfg!(feature = "test-build")
+}
+
+/// The context a LIVE READ opens (D.5, B77): [`desktop_context`], refused first — the typed
+/// [`native_fence::OUTSIDE_SANDBOX`] — unless this is a release build ([`fence_enforced`])
+/// or the store root resolves inside `APPRAFTER_SANDBOX`. The settings, target, security
+/// and every existing non-live operation keep [`desktop_context`] and never reach this:
+/// the fence scopes live reads, the node status and the notifier, nothing else.
+///
+/// Ahead of its consumer, and honest about it: the supervisor wires the accepted reads
+/// adapter to this seam at the native activation (WI-532), and that activation owns the
+/// once-at-start emission of [`native_fence::LIVE_READS_OFF`]. Until then nothing calls
+/// this, and nothing logs the line.
+pub fn desktop_live_context(env: &AllowListEnv, host: DesktopHost) -> Result<Context, UiError> {
+    let store =
+        cli_core::target::config_root_from_override(env.var(CONFIG_DIR_ENV)).map_err(|_| {
+            native_fence::refusal(
+                "live reads are refused: the store root cannot be resolved (no \
+                 APPRAFTER_CONFIG_DIR and no platform config directory)",
+            )
+        })?;
+    // Only a development build looks at the fence — and then, through [`AllowListEnv::
+    // sandbox`], at nothing but the one name it must see. A release build keeps
+    // [`desktop_context`] untouched.
+    let enforced = fence_enforced();
+    let sandbox = enforced.then(|| env.sandbox()).flatten();
+    native_fence::gate(enforced, &store, sandbox.as_deref())?;
+    desktop_context(env, host).map_err(|error| UiError::from(&error))
 }
 
 /// The ssh-agent the lock's limit rows ask about (D.4a O1a): `SSH_AUTH_SOCK` when set and not
@@ -1859,6 +1918,121 @@ echo '/opt/homebrew/bin:/usr/bin:/bin'
             .unwrap()
             .insecure_kdf_roots()
             .is_empty());
+    }
+
+    /// B77's compile boundary is the cfg pair itself, not a flag a caller may set: this
+    /// test build (every `cargo test` has debug assertions; `--all-features` adds
+    /// `test-build`) is fenced.
+    #[test]
+    fn the_fence_boundary_is_the_compile_cfg_pair_and_covers_this_test_build() {
+        assert_eq!(
+            fence_enforced(),
+            cfg!(debug_assertions) || cfg!(feature = "test-build")
+        );
+        assert!(fence_enforced(), "a cargo test run is a development build");
+    }
+
+    /// The fence's own read of `APPRAFTER_SANDBOX`: in this development build it answers
+    /// even through a release view — B77 fences the build, not the view — and a release
+    /// build would ask nothing at all.
+    #[test]
+    fn the_fence_reads_the_sandbox_in_a_development_build_whatever_the_view() {
+        let expected = cfg!(debug_assertions).then(|| OsString::from("/tmp/sandbox"));
+        assert_eq!(env_of(false, AMBIENT).sandbox(), expected);
+        assert_eq!(env_of(false, &[]).sandbox(), None);
+    }
+
+    /// The live-read seam in this development build: a store with no sandbox, an empty
+    /// one, or a sandbox it sits beside (the prefix sibling) is refused with the typed
+    /// `outside_sandbox` code before any context materializes — through a release view
+    /// too, and with help naming the variable, never the paths. Owned fixtures; no real
+    /// store is probed.
+    #[test]
+    fn the_live_read_seam_refuses_a_store_outside_the_sandbox() {
+        let scratch = tempfile::tempdir().unwrap();
+        let sandbox = scratch.path().join("sb");
+        let store = scratch.path().join("sb-evil").join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let env_of_sandbox = |sandbox: Option<OsString>| {
+            let mut pairs = vec![(
+                "APPRAFTER_CONFIG_DIR",
+                OsString::from(store.display().to_string()),
+            )];
+            if let Some(value) = sandbox {
+                pairs.push(("APPRAFTER_SANDBOX", value));
+            }
+            env_of_os(false, &pairs)
+        };
+        for value in [
+            None,
+            Some(OsString::new()),
+            Some(OsString::from(sandbox.display().to_string())),
+        ] {
+            let refusal =
+                desktop_live_context(&env_of_sandbox(value.clone()), test_host()).unwrap_err();
+            assert_eq!(
+                refusal.code.as_deref(),
+                Some(native_fence::OUTSIDE_SANDBOX),
+                "{value:?}"
+            );
+            assert!(
+                refusal
+                    .help
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("APPRAFTER_SANDBOX"),
+                "{refusal:?}"
+            );
+        }
+        // A symlink out of the sandbox is an escape, though the path spells `sb/…`: the
+        // root itself must resolve, so `sb` exists here, and the fence still refuses.
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(&sandbox).unwrap();
+            let outside = scratch.path().join("sb-evil");
+            let out = sandbox.join("out");
+            std::os::unix::fs::symlink(&outside, &out).unwrap();
+            let escaped = out.join("store");
+            let env = env_of_os(
+                false,
+                &[
+                    (
+                        "APPRAFTER_CONFIG_DIR",
+                        OsString::from(escaped.display().to_string()),
+                    ),
+                    (
+                        "APPRAFTER_SANDBOX",
+                        OsString::from(sandbox.display().to_string()),
+                    ),
+                ],
+            );
+            let refusal = desktop_live_context(&env, test_host()).unwrap_err();
+            assert_eq!(refusal.code.as_deref(), Some(native_fence::OUTSIDE_SANDBOX));
+            // The fence saw through the link: the store it canonicalized left `sb`.
+            assert!(!std::fs::canonicalize(&escaped)
+                .unwrap()
+                .starts_with(&sandbox));
+        }
+    }
+
+    /// The same seam with the store inside the sandbox: it opens exactly as
+    /// [`desktop_context`] would, on the store root as given — the fence only decides,
+    /// it never rewrites what the context opens.
+    #[test]
+    fn the_live_read_seam_opens_a_store_inside_the_sandbox() {
+        let scratch = tempfile::tempdir().unwrap();
+        let sandbox = scratch.path().join("sb");
+        let store = sandbox.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let env = env_of(
+            true,
+            &[
+                ("APPRAFTER_CONFIG_DIR", store.display().to_string().as_str()),
+                ("APPRAFTER_SANDBOX", sandbox.display().to_string().as_str()),
+            ],
+        );
+        let context = desktop_live_context(&env, test_host()).unwrap();
+        assert_eq!(context.config_root(), store);
     }
 
     /// O1a (owner, 2026-10-13): the ssh-agent the limit rows ask about — `SSH_AUTH_SOCK` when
