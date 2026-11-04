@@ -1,0 +1,993 @@
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+//! WI-796: the native live-read registry, its coalescing and cancellation, and the
+//! lock seam — proven from outside the desktop crate, over the mounted production
+//! leaves and Core's own owned report fixtures. No live cluster, no store, no wall
+//! clock: every read runs a scripted fixture dispatcher, every wait ends on the
+//! answer, the trip or the close, and the only time limit anywhere is the generous
+//! hang guard (GOTCHA-332, B85's deadlock detector).
+//!
+//! Mounted whole, publicly, the same way the accepted harnesses mount their leaves
+//! (GOTCHA-524: a public mount keeps every mounted `pub` item live, so no lint is
+//! suppressed anywhere):
+//! - [`read_runtime`] — the underlying run: one worker, one shared answer, the close.
+//! - [`read_registry`] — the shared table: interests, coalescing, the lock seam.
+//! - [`reads`] — the dispatch adapter: [`CoreReads`], the real Core read APIs.
+//!
+//! What the tests prove, one line each:
+//! - two consumers of one target and kind share one underlying read and its answer;
+//! - cancelling one consumer's interest leaves the read and the other consumer alive;
+//! - the last interest going ends the underlying read (its token trips);
+//! - a lock closes admission and the racing read drops its materialized copy (B84's
+//!   desktop half, proxied by the fixture's own marker);
+//! - an answer made after the lock never reaches a consumer (the late-result discard);
+//! - the vault's missing-key shape — a callback that locks from the reading thread —
+//!   re-enters the lock seam without a deadlock (B85);
+//! - kinds do not coalesce across, and joining after the answer shares it;
+//! - the real adapter names its target against the store for all three kinds, before
+//!   anything else runs.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread;
+use std::time::Duration;
+
+use apprafter_core::cancel::CancellationToken;
+use apprafter_core::context::Context;
+use apprafter_core::error::{CoreError, CoreResult};
+use apprafter_core::fixtures::report as fixture_report;
+use apprafter_core::fixtures::report::{fixed_now, PlatformCase, StatusCase, TopCase};
+use tempfile::TempDir;
+
+#[path = "../../src-tauri/src/read_interest.rs"]
+pub mod read_interest;
+#[path = "../../src-tauri/src/read_registry.rs"]
+pub mod read_registry;
+#[path = "../../src-tauri/src/read_runtime.rs"]
+pub mod read_runtime;
+#[path = "../../src-tauri/src/reads.rs"]
+pub mod reads;
+
+use read_interest::Interest;
+use read_registry::{JoinError, Registry};
+use read_runtime::{Answer, Outcome, HANG_GUARD};
+use reads::{CoreReads, Dispatcher, ReadAnswer, ReadKind};
+
+/// The registry's wait guard, named once for the fixture timeouts: how long any
+/// fixture may wait before it decides the run is deadlocked and says so. Generous,
+/// and the only clock in this file.
+const GUARD: Duration = HANG_GUARD;
+
+/// How long a fixture polls a filesystem-shaped condition before it decides the run
+/// is deadlocked and says so. Generous, and still no clock decides a pass.
+const POLL_STRIKES: u32 = 4_000;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Poll a condition on a short sleep, with the generous deadlock guard: the condition
+/// decides, the guard only names a stuck run.
+fn await_condition(what: &str, mut ready: impl FnMut() -> bool) {
+    let mut strikes = 0;
+    while !ready() {
+        std::thread::park_timeout(Duration::from_millis(5));
+        strikes += 1;
+        assert!(strikes < POLL_STRIKES, "{what} — deadlock?");
+    }
+}
+
+/// The fixture answers: Core's own owned report fixtures, one per kind, always equal
+/// for the same kind — what two consumers of one read must both receive.
+fn answer_of(kind: ReadKind) -> ReadAnswer {
+    match kind {
+        ReadKind::Status => ReadAnswer::Status(Box::new(
+            fixture_report::status(StatusCase::Healthy, fixed_now()).expect("a fixture report"),
+        )),
+        ReadKind::Top => {
+            ReadAnswer::Top(fixture_report::top(TopCase::NoNodes).expect("a fixture read"))
+        }
+        ReadKind::Platform => ReadAnswer::Platform(Box::new(
+            fixture_report::platform(PlatformCase::Stack, fixed_now()).expect("a fixture report"),
+        )),
+    }
+}
+
+/// What one scripted read recorded, for the tests' event waits.
+#[derive(Default)]
+struct Script {
+    calls: Mutex<Vec<(String, ReadKind)>>,
+    wake: Condvar,
+}
+
+impl Script {
+    fn record(&self, target: &str, kind: ReadKind) {
+        let mut calls = lock(&self.calls);
+        calls.push((target.to_string(), kind));
+        self.wake.notify_all();
+    }
+
+    /// Wait until `n` calls are recorded. The count decides; the guard only catches a
+    /// deadlocked worker.
+    fn await_calls(&self, n: usize) {
+        let mut calls = lock(&self.calls);
+        let mut strikes = 0;
+        while calls.len() < n {
+            let (guard, timeout) = self
+                .wake
+                .wait_timeout(calls, GUARD)
+                .unwrap_or_else(PoisonError::into_inner);
+            calls = guard;
+            if timeout.timed_out() {
+                strikes += 1;
+                assert!(
+                    strikes < 2,
+                    "the read's worker never recorded its call — deadlock?"
+                );
+            } else {
+                strikes = 0;
+            }
+        }
+    }
+
+    fn count(&self) -> usize {
+        lock(&self.calls).len()
+    }
+}
+
+/// A test's release gate: the scripted read blocks on it until the test opens it, or
+/// the run's cancellation lands first — whichever happens is what the test waits for.
+/// The test holds its own handle from the start. A trip wakes the gate (its callback
+/// notifies from the tripping thread), so a cancellation lands as an event, never
+/// after the guard's clock.
+struct Gate {
+    open: Mutex<bool>,
+    wake: Arc<Condvar>,
+}
+
+impl Gate {
+    fn closed() -> Arc<Self> {
+        Arc::new(Gate {
+            open: Mutex::new(false),
+            wake: Arc::new(Condvar::new()),
+        })
+    }
+
+    fn open(&self) {
+        *lock(&self.open) = true;
+        self.wake.notify_all();
+    }
+
+    /// Block until the gate opens or the token trips; `true` once the gate opened.
+    fn wait_open(&self, cancel: &CancellationToken) -> bool {
+        let mut open = lock(&self.open);
+        let _trip_wake = cancel.on_cancel({
+            let wake = Arc::clone(&self.wake);
+            move || wake.notify_all()
+        });
+        let mut strikes = 0;
+        while !*open && !cancel.is_cancelled() {
+            let (guard, timeout) = self
+                .wake
+                .wait_timeout(open, GUARD)
+                .unwrap_or_else(PoisonError::into_inner);
+            open = guard;
+            if timeout.timed_out() {
+                strikes += 1;
+                assert!(
+                    strikes < 2,
+                    "the read's gate never opened and its token never tripped — deadlock?"
+                );
+            } else {
+                strikes = 0;
+            }
+        }
+        *open
+    }
+}
+
+/// The scripted dispatcher: records each call, honors the test's gate, and can
+/// materialize a stand-in kubeconfig marker the way Core's open would — written
+/// before the wait, dropped when a cancellation lands after it (B84's shape).
+struct Scripted {
+    script: Arc<Script>,
+    gate: Option<Arc<Gate>>,
+    /// The stand-in kubeconfig marker's own path, with the flag that says it landed.
+    materialize: Option<(PathBuf, Arc<AtomicBool>)>,
+    /// Set once the read saw its own cancellation, for the test's event wait.
+    saw_cancel: Arc<AtomicBool>,
+    /// Whether the reenter hook already fired (once per fixture).
+    reentered: AtomicBool,
+    /// The lock seam, re-entered from the reading thread (the missing-key shape):
+    /// the registry is set into this slot once it exists, and the read closes its
+    /// admission itself — once, on its first call only.
+    reenter: Option<Arc<OnceLock<Arc<Registry>>>>,
+    /// A read that finishes despite its cancellation — the late-answer case.
+    ignore_cancel: bool,
+}
+
+impl Scripted {
+    fn marker(dir: &std::path::Path) -> PathBuf {
+        dir.join("materialized-kubeconfig.yaml")
+    }
+}
+
+impl Dispatcher for Scripted {
+    fn read(
+        &self,
+        target: &str,
+        kind: ReadKind,
+        cancel: &CancellationToken,
+    ) -> CoreResult<ReadAnswer> {
+        self.script.record(target, kind);
+        // The trip itself is the event the tests wait for: registered as a callback,
+        // it runs on the tripping thread inside `cancel`, so a flag set here is set
+        // before whoever tripped the token can return.
+        let tripped = Arc::clone(&self.saw_cancel);
+        let _trip = cancel.on_cancel(move || tripped.store(true, SeqCst));
+        if let Some((marker, written)) = &self.materialize {
+            fs::write(marker, b"kubeconfig: stand-in\n").expect("the stand-in marker writes");
+            written.store(true, SeqCst);
+        }
+        if let Some(gate) = &self.gate {
+            gate.wait_open(cancel);
+        }
+        let cancelled = cancel.is_cancelled();
+        self.saw_cancel.store(cancelled, SeqCst);
+        if let (true, Some((marker, _))) = (cancelled, &self.materialize) {
+            // B84's shape: the copy a cancel raced is removed at once.
+            let _ = fs::remove_file(marker);
+        }
+        if cancelled && !self.ignore_cancel {
+            return Err(CoreError::Cancelled);
+        }
+        if let Some(slot) = &self.reenter {
+            // The missing-key hook's shape: the reading thread itself locks — on this
+            // read only, so the fresh generation's read answers like any other.
+            if let Some(registry) = slot.get() {
+                if !self.reentered.swap(true, SeqCst) {
+                    registry.pause_and_cancel();
+                }
+            }
+        }
+        Ok(answer_of(kind))
+    }
+}
+
+/// A dispatcher over `script` with every extra behavior off: its calls answer at once.
+fn immediate(script: Arc<Script>) -> Arc<dyn Dispatcher> {
+    Arc::new(Scripted {
+        script,
+        gate: None,
+        materialize: None,
+        saw_cancel: Arc::new(AtomicBool::new(false)),
+        reentered: AtomicBool::new(false),
+        reenter: None,
+        ignore_cancel: false,
+    })
+}
+
+/// A registry over `script`'s immediate dispatcher.
+fn bare_registry(script: Arc<Script>) -> Arc<Registry> {
+    Registry::new(immediate(script))
+}
+
+/// The one honest wording for "the consumer got no answer": a lock's consumer may see
+/// its own cancellation or the run's close, never a report made after the lock.
+fn assert_no_report(answer: Answer, where_: &str) {
+    match answer {
+        Answer::Made(Outcome::Made(Ok(report))) => {
+            panic!("{where_}: an answer made after the lock reached a consumer: {report:?}")
+        }
+        Answer::Made(Outcome::Made(Err(e))) => {
+            panic!("{where_}: the closed run's error reached a consumer: {e}")
+        }
+        Answer::Made(Outcome::Failed(text)) => {
+            panic!("{where_}: the closed run's failure reached a consumer: {text}")
+        }
+        Answer::Made(Outcome::Gone) => {
+            panic!("{where_}: the interest's own going reached it as an answer")
+        }
+        Answer::Cancelled | Answer::Discarded => {}
+    }
+}
+
+/// A gated dispatcher over `script`, with its gate returned beside it.
+fn gated(script: Arc<Script>) -> (Arc<dyn Dispatcher>, Arc<Gate>) {
+    let gate = Gate::closed();
+    let dispatcher = Arc::new(Scripted {
+        script,
+        gate: Some(Arc::clone(&gate)),
+        materialize: None,
+        saw_cancel: Arc::new(AtomicBool::new(false)),
+        reentered: AtomicBool::new(false),
+        reenter: None,
+        ignore_cancel: false,
+    });
+    (dispatcher, gate)
+}
+
+#[test]
+fn two_consumers_of_one_target_and_kind_share_one_read_and_its_answer() {
+    let script = Arc::new(Script::default());
+    let (dispatcher, gate) = gated(script.clone());
+    let registry = Registry::new(dispatcher);
+    let a = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission is open");
+    let b = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission is open");
+    script.await_calls(1);
+    assert_eq!(script.count(), 1, "one underlying read for two consumers");
+    gate.open();
+    let (Answer::Made(Outcome::Made(Ok(left))), Answer::Made(Outcome::Made(Ok(right)))) =
+        (a.wait(), b.wait())
+    else {
+        panic!("both consumers receive the read's own answer");
+    };
+    assert_eq!(left, right, "one answer, shared");
+    assert_eq!(left, answer_of(ReadKind::Status), "the read's own report");
+    assert_eq!(script.count(), 1, "still one read after both answers");
+    drop(a);
+    drop(b);
+}
+
+#[test]
+fn cancelling_one_consumer_leaves_the_read_and_the_other_alive() {
+    let script = Arc::new(Script::default());
+    let (dispatcher, gate) = gated(script.clone());
+    let registry = Registry::new(dispatcher);
+    let a = registry
+        .join("prod", ReadKind::Top)
+        .expect("admission is open");
+    let b = registry
+        .join("prod", ReadKind::Top)
+        .expect("admission is open");
+    script.await_calls(1);
+    a.cancel();
+    // The read goes on for `b`: opening the gate lets it answer, and `b` receives the
+    // report — not the cancelled read's error, which a dead read would deliver.
+    gate.open();
+    let Answer::Made(Outcome::Made(Ok(_))) = b.wait() else {
+        panic!("the surviving consumer still receives the read's answer");
+    };
+    assert_eq!(script.count(), 1, "one underlying read throughout");
+    drop(b);
+}
+
+#[test]
+fn the_last_interest_going_ends_the_underlying_read() {
+    let script = Arc::new(Script::default());
+    let saw_cancel = Arc::new(AtomicBool::new(false));
+    let gate = Gate::closed();
+    let dispatcher = Arc::new(Scripted {
+        script: Arc::clone(&script),
+        gate: Some(Arc::clone(&gate)),
+        materialize: None,
+        saw_cancel: Arc::clone(&saw_cancel),
+        reentered: AtomicBool::new(false),
+        reenter: None,
+        ignore_cancel: false,
+    });
+    let registry = Registry::new(dispatcher);
+    let a = registry
+        .join("prod", ReadKind::Platform)
+        .expect("admission is open");
+    script.await_calls(1);
+    assert!(
+        !saw_cancel.load(SeqCst),
+        "the read runs while its consumer holds it"
+    );
+    drop(a);
+    // The read's token trips: the scripted read's gate wait wakes on it, and the read
+    // sees its own cancellation — the underlying work is over with its consumers.
+    await_condition("the underlying read never saw its cancellation", || {
+        saw_cancel.load(SeqCst)
+    });
+}
+
+#[test]
+fn a_lock_closes_admission_and_the_racing_read_drops_its_copy() {
+    let script = Arc::new(Script::default());
+    let gate = Gate::closed();
+    let scratch = TempDir::new().expect("a scratch dir for the stand-in copy");
+    let marker = Scripted::marker(scratch.path());
+    let written = Arc::new(AtomicBool::new(false));
+    let dispatcher = Arc::new(Scripted {
+        script: Arc::clone(&script),
+        gate: Some(Arc::clone(&gate)),
+        materialize: Some((marker.clone(), Arc::clone(&written))),
+        saw_cancel: Arc::new(AtomicBool::new(false)),
+        reentered: AtomicBool::new(false),
+        reenter: None,
+        ignore_cancel: false,
+    });
+    let registry = Registry::new(dispatcher);
+    let a = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission is open");
+    script.await_calls(1);
+    await_condition("the stand-in copy never materialized", || {
+        written.load(SeqCst)
+    });
+    // The lock: admission closes and the read's tokens trip in one hold. The read's
+    // post-materialization cancellation check (B84's shape) drops the racing copy.
+    registry.pause_and_cancel();
+    await_condition("the racing copy was never dropped after the lock", || {
+        !marker.exists()
+    });
+    assert_no_report(a.wait(), "the locked read");
+    assert!(
+        matches!(
+            registry.join("prod", ReadKind::Status),
+            Err(JoinError::Closed)
+        ),
+        "a locked app admits nothing: no join, no secret read, no copy"
+    );
+    assert!(!registry.admission_open());
+    // The unlock reopens admission on a new generation: the next join is a fresh read.
+    registry.resume();
+    let b = registry
+        .join("prod", ReadKind::Status)
+        .expect("the unlock reopens admission");
+    script.await_calls(2);
+    gate.open();
+    let Answer::Made(Outcome::Made(Ok(_))) = b.wait() else {
+        panic!("the fresh generation's read answers");
+    };
+    drop(b);
+}
+
+#[test]
+fn an_answer_made_after_the_lock_is_discarded() {
+    let script = Arc::new(Script::default());
+    let gate = Gate::closed();
+    let dispatcher = Arc::new(Scripted {
+        script: Arc::clone(&script),
+        gate: Some(Arc::clone(&gate)),
+        materialize: None,
+        saw_cancel: Arc::new(AtomicBool::new(false)),
+        reentered: AtomicBool::new(false),
+        reenter: None,
+        // The read finishes anyway — the answer is made after the lock lands.
+        ignore_cancel: true,
+    });
+    let registry = Registry::new(dispatcher);
+    let a = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission is open");
+    script.await_calls(1);
+    registry.pause_and_cancel();
+    gate.open();
+    assert_no_report(a.wait(), "the late answer");
+}
+
+#[test]
+fn the_missing_key_hook_reenters_the_lock_seam_without_a_deadlock() {
+    // The registry is handed to the read through a slot set once it exists: the
+    // reading thread itself closes admission, the way the vault's missing-key hook
+    // re-enters the shell.
+    let reenter = Arc::new(OnceLock::new());
+    let script = Arc::new(Script::default());
+    let dispatcher = Arc::new(Scripted {
+        script: Arc::clone(&script),
+        gate: None,
+        materialize: None,
+        saw_cancel: Arc::new(AtomicBool::new(false)),
+        reentered: AtomicBool::new(false),
+        reenter: Some(Arc::clone(&reenter)),
+        ignore_cancel: false,
+    });
+    let registry = Registry::new(dispatcher);
+    assert!(
+        reenter.set(Arc::clone(&registry)).is_ok(),
+        "the slot is set once"
+    );
+    let a = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission is open");
+    // The wait returns — the reading thread's own pause cannot deadlock on it — and
+    // the report the read made after closing admission never reaches the consumer.
+    assert_no_report(a.wait(), "the re-entering read");
+    assert!(
+        !registry.admission_open(),
+        "the reading thread closed admission"
+    );
+    registry.resume();
+    let b = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission reopens");
+    script.await_calls(2);
+    let Answer::Made(Outcome::Made(Ok(_))) = b.wait() else {
+        panic!("the fresh generation's read answers");
+    };
+    drop(b);
+}
+
+#[test]
+fn kinds_of_one_target_do_not_coalesce_across() {
+    let script = Arc::new(Script::default());
+    let registry = bare_registry(Arc::clone(&script));
+    let a = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission is open");
+    let b = registry
+        .join("prod", ReadKind::Top)
+        .expect("admission is open");
+    let c = registry
+        .join("prod", ReadKind::Platform)
+        .expect("admission is open");
+    script.await_calls(3);
+    assert_eq!(script.count(), 3, "three kinds, three reads");
+    let Answer::Made(Outcome::Made(Ok(ReadAnswer::Status(_)))) = a.wait() else {
+        panic!("the status read answers with a status report");
+    };
+    let Answer::Made(Outcome::Made(Ok(ReadAnswer::Top(_)))) = b.wait() else {
+        panic!("the top read answers with a top outcome");
+    };
+    let Answer::Made(Outcome::Made(Ok(ReadAnswer::Platform(_)))) = c.wait() else {
+        panic!("the platform read answers with a platform report");
+    };
+    drop(a);
+    drop(b);
+    drop(c);
+}
+
+#[test]
+fn joining_after_the_answer_shares_it_until_the_last_interest_goes() {
+    let script = Arc::new(Script::default());
+    let registry = bare_registry(Arc::clone(&script));
+    let a = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission is open");
+    let Answer::Made(Outcome::Made(Ok(left))) = a.wait() else {
+        panic!("the read answers");
+    };
+    // A consumer that joins a finished read coalesces onto its answer, never a second
+    // read — while an interest keeps the run alive.
+    let b = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission is open");
+    let Answer::Made(Outcome::Made(Ok(right))) = b.wait() else {
+        panic!("the finished read's answer is shared");
+    };
+    assert_eq!(left, right, "one answer, shared");
+    assert_eq!(script.count(), 1, "still one read");
+    // The last interest going retires the run: the next join starts a fresh read.
+    drop(a);
+    drop(b);
+    let c = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission is open");
+    script.await_calls(2);
+    let _ = c.wait();
+    assert_eq!(script.count(), 2, "the retired run never answers again");
+    drop(c);
+}
+
+#[test]
+fn the_real_adapter_names_its_target_against_the_store_for_every_kind() {
+    let store = TempDir::new().expect("an owned empty store root");
+    let ctx = Context::for_desktop(store.path().to_path_buf(), "http://unused");
+    let reads = CoreReads::new(ctx, Arc::new(fixed_now));
+    let cancel = CancellationToken::new();
+    for kind in [ReadKind::Status, ReadKind::Top, ReadKind::Platform] {
+        let error = reads
+            .read("ghost", kind, &cancel)
+            .expect_err("a target the store does not contain is refused");
+        let CoreError::TargetNotFound { name, available } = error else {
+            panic!("the named-target guard answers, not anything else: {kind:?}");
+        };
+        assert_eq!(name, "ghost");
+        assert!(available.is_empty(), "the store is empty: {available:?}");
+    }
+}
+
+// --- NOTE-1225 regressions: the consumer side, the pause's completion, the own-cancel
+// --- contract and the finished run's refcounts. Each drives its condition as an event;
+// --- only the hang guards bound anything.
+
+/// The reviewer's deterministic case: the answer is already QUEUED for `a` (its twin
+/// received it) when the lock lands. A wait after the lock validates admission and
+/// this interest's own cancellation before it accepts a report — a queued `Made`
+/// never crosses the lock.
+#[test]
+fn an_answer_queued_before_the_lock_is_not_accepted_after_it() {
+    let script = Arc::new(Script::default());
+    let (dispatcher, gate) = gated(script.clone());
+    let registry = Registry::new(dispatcher);
+    let a = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission is open");
+    let b = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission is open");
+    script.await_calls(1);
+    gate.open();
+    // `b`'s copy proves the run delivered to every consumer joined: `a`'s copy sits
+    // queued in its own channel.
+    let Answer::Made(Outcome::Made(Ok(_))) = b.wait() else {
+        panic!("the twin receives the answer");
+    };
+    registry.pause_and_cancel();
+    assert_no_report(a.wait(), "the queued answer");
+    drop(a);
+    drop(b);
+}
+
+/// The delivery/close race: the worker's send and the close interleave freely, but
+/// the postcondition is deterministic either way — no report reaches a consumer
+/// whose wait observes the lock.
+#[test]
+fn an_answer_delivered_in_a_race_with_the_lock_is_never_shown() {
+    let script = Arc::new(Script::default());
+    let (dispatcher, gate) = gated(script.clone());
+    let registry = Registry::new(dispatcher);
+    let a = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission is open");
+    script.await_calls(1);
+    gate.open();
+    registry.pause_and_cancel();
+    assert_no_report(a.wait(), "the racing answer");
+    drop(a);
+}
+
+/// B84's completion half: `pause_and_cancel` returns only after every collected
+/// token has actually tripped, so no fresh work can race a not-yet-tripped token
+/// and an in-flight read's cancellation is prompt, not eventual. The fixture's flag
+/// is set inside `cancel` itself (on the tripping thread), so it is set before
+/// `pause_and_cancel` can return.
+#[test]
+fn pause_returns_only_after_every_token_has_tripped() {
+    let script = Arc::new(Script::default());
+    let saw_cancel = Arc::new(AtomicBool::new(false));
+    let dispatcher = Arc::new(Scripted {
+        script: Arc::clone(&script),
+        gate: Some(Gate::closed()),
+        materialize: None,
+        saw_cancel: Arc::clone(&saw_cancel),
+        reentered: AtomicBool::new(false),
+        reenter: None,
+        ignore_cancel: false,
+    });
+    let registry = Registry::new(dispatcher);
+    let a = registry
+        .join("prod", ReadKind::Top)
+        .expect("admission is open");
+    script.await_calls(1);
+    registry.pause_and_cancel();
+    // No poll, no park: the flag is set inside the trip this call waited for.
+    assert!(
+        saw_cancel.load(SeqCst),
+        "pause_and_cancel returned before its tokens finished tripping"
+    );
+    drop(a);
+}
+
+/// The own-cancel contract a future `read_cancel` is built on: cancelling the
+/// interest's token DIRECTLY (never through `cancel()`) gives up the interest —
+/// the read ends with its last consumer, and the wait returns promptly.
+#[test]
+fn cancelling_a_token_directly_gives_the_interest_up_and_ends_the_read() {
+    let script = Arc::new(Script::default());
+    let saw_cancel = Arc::new(AtomicBool::new(false));
+    let dispatcher = Arc::new(Scripted {
+        script: Arc::clone(&script),
+        gate: Some(Gate::closed()),
+        materialize: None,
+        saw_cancel: Arc::clone(&saw_cancel),
+        reentered: AtomicBool::new(false),
+        reenter: None,
+        ignore_cancel: false,
+    });
+    let registry = Registry::new(dispatcher);
+    let a = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission is open");
+    script.await_calls(1);
+    // The direct trip, exactly as a read_cancel command would do it.
+    a.token().cancel();
+    assert!(
+        matches!(a.wait(), Answer::Cancelled),
+        "the wait ends promptly"
+    );
+    // The interest's going reaches the run: with no other consumer, the underlying
+    // read ends (its token tripped, seen inside `cancel`).
+    await_condition(
+        "the underlying read never ended after its last interest cancelled directly",
+        || saw_cancel.load(SeqCst),
+    );
+}
+
+/// Cancellation beats a queued answer: a report that landed before this interest's
+/// own token tripped is not shown to a consumer that gave the interest up.
+#[test]
+fn a_direct_cancellation_beats_a_queued_answer() {
+    let script = Arc::new(Script::default());
+    let (dispatcher, gate) = gated(script.clone());
+    let registry = Registry::new(dispatcher);
+    let a = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission is open");
+    let b = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission is open");
+    script.await_calls(1);
+    gate.open();
+    let Answer::Made(Outcome::Made(Ok(_))) = b.wait() else {
+        panic!("the twin receives the answer");
+    };
+    // The answer now sits queued for `a` too; `a` cancels directly anyway.
+    a.token().cancel();
+    assert!(
+        matches!(a.wait(), Answer::Cancelled),
+        "own cancellation beats the queued answer"
+    );
+    drop(b);
+}
+
+/// The finished run's refcounts are real: a consumer that joined the answer counts
+/// until it actually goes, so the run — and its shareable answer — survives siblings
+/// leaving, and retires only with the actual last one.
+#[test]
+fn a_finished_run_stays_until_its_actual_last_interest_goes() {
+    let script = Arc::new(Script::default());
+    let registry = bare_registry(Arc::clone(&script));
+    let a = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission is open");
+    let Answer::Made(Outcome::Made(Ok(_))) = a.wait() else {
+        panic!("the read answers");
+    };
+    let b = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission is open");
+    let Answer::Made(Outcome::Made(Ok(_))) = b.wait() else {
+        panic!("the finished read's answer is shared");
+    };
+    // `b` goes first: `a` still holds the run, so the next join coalesces onto the
+    // same answer instead of starting a second read.
+    drop(b);
+    let c = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission is open");
+    assert_eq!(script.count(), 1, "the run outlived its first leaver");
+    let Answer::Made(Outcome::Made(Ok(_))) = c.wait() else {
+        panic!("the retained answer is shared again");
+    };
+    // With every interest actually gone, the run retires: the next join is fresh.
+    drop(a);
+    drop(c);
+    let d = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission is open");
+    script.await_calls(2);
+    let _ = d.wait();
+    assert_eq!(script.count(), 2, "the retired run never answers again");
+    drop(d);
+}
+
+// --- NOTE-1240 regressions: the acceptance linearization point, the close's explicit
+// --- wake for a waiter already past its pre-checks, and the direct cancellation of a
+// --- waiting interest. Every wait runs on its own thread behind a started flag — the
+// --- test's explicit barrier; the flag proves the wait was entered (past its
+// --- pre-checks), the receive-entry latch pins the blocked receive exactly where a
+// --- regression needs it, and the closed gate keeps delivery from muddying either.
+// --- Outcomes decide; the guards only name a stuck waiter.
+
+/// A wait already blocking when the lock lands wakes at once with no report: close
+/// must wake it explicitly, never leave it to a guard's clock.
+#[test]
+fn a_wait_already_blocking_before_close_wakes_at_once() {
+    let script = Arc::new(Script::default());
+    // The gate stays shut: no delivery can land. The started flag proves the wait
+    // was entered — past its pre-checks — and the close's explicit wake ends its
+    // receive at once, whatever nanoseconds separated the flag from the receive.
+    let (dispatcher, _gate) = gated(script.clone());
+    let registry = Registry::new(dispatcher);
+    let a = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission is open");
+    script.await_calls(1);
+    let started = Arc::new(AtomicBool::new(false));
+    let (done_tx, done_rx) = channel();
+    let barrier = Arc::clone(&started);
+    thread::spawn(move || {
+        barrier.store(true, SeqCst);
+        let _ = done_tx.send(a.wait());
+    });
+    await_condition("the blocked waiter never started", || started.load(SeqCst));
+    registry.pause_and_cancel();
+    let answer = done_rx
+        .recv_timeout(GUARD)
+        .expect("the blocked wait never woke — deadlock?");
+    assert_no_report(answer, "the answer a locked waiter received");
+}
+
+/// A direct cancellation (the future read_cancel's own call) reaches a wait that is
+/// already entered (past its pre-checks, in its receive): it wakes at once with
+/// `Cancelled`, never times its guard out.
+#[test]
+fn a_direct_cancellation_wakes_a_wait_already_blocking() {
+    let script = Arc::new(Script::default());
+    let (dispatcher, _gate) = gated(script.clone());
+    let registry = Registry::new(dispatcher);
+    let a = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission is open");
+    script.await_calls(1);
+    let token = a.token().clone();
+    let started = Arc::new(AtomicBool::new(false));
+    let (done_tx, done_rx) = channel();
+    let barrier = Arc::clone(&started);
+    thread::spawn(move || {
+        barrier.store(true, SeqCst);
+        let _ = done_tx.send(a.wait());
+    });
+    await_condition("the blocked waiter never started", || started.load(SeqCst));
+    token.cancel();
+    let answer = done_rx
+        .recv_timeout(GUARD)
+        .expect("the blocked wait never woke — deadlock?");
+    assert!(
+        matches!(answer, Answer::Cancelled),
+        "the direct cancellation decides the wait: {answer:?}"
+    );
+}
+
+/// The acceptance linearization point is the receive-under-the-registry-mutex: an
+/// answer handed to acceptance while admission is open and the interest is live is
+/// accepted; the same answer handed over after the lock landed is refused; an
+/// answer handed over for a given-up interest is refused as its cancellation.
+#[test]
+fn acceptance_is_linearized_under_the_registry_mutex() {
+    let script = Arc::new(Script::default());
+    let registry = bare_registry(Arc::clone(&script));
+    let a = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission is open");
+    let key = read_registry::ReadKey {
+        epoch: 0,
+        target: "prod".to_string(),
+        kind: ReadKind::Status,
+    };
+    let token = a.token().clone();
+    let answer = answer_of(ReadKind::Status);
+    assert!(
+        matches!(
+            registry.accept_for(&key, &token, Outcome::Made(Ok(answer.clone()))),
+            Answer::Made(_)
+        ),
+        "an open world accepts its own answer"
+    );
+    registry.pause_and_cancel();
+    assert!(
+        matches!(
+            registry.accept_for(&key, &token, Outcome::Made(Ok(answer.clone()))),
+            Answer::Discarded
+        ),
+        "the same answer received after the lock is refused"
+    );
+    // A given-up interest: its answer is its cancellation, whoever held it.
+    let registry = Registry::new(immediate(Arc::clone(&script)));
+    let b = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission is open");
+    let key = read_registry::ReadKey {
+        epoch: 0,
+        target: "prod".to_string(),
+        kind: ReadKind::Status,
+    };
+    let token = b.token().clone();
+    token.cancel();
+    assert!(
+        matches!(
+            registry.accept_for(&key, &token, Outcome::Made(Ok(answer))),
+            Answer::Cancelled
+        ),
+        "a given-up interest's answer is its cancellation"
+    );
+    drop(b);
+}
+
+/// The reviewer's staged case, ordered by the receive-entry latch: the latch proves
+/// `a.wait()` has passed its pre-checks and is PARKED at the latch — before its
+/// receive, unable to consume anything. The twin receiving the answer proves a copy
+/// is QUEUED in `a`'s own channel; the close lands; the latch releases; `a` must
+/// return `Discarded` — the acceptance under the registry's mutex refuses an answer
+/// the world closed on, never `Made`.
+#[test]
+fn a_queued_answer_does_not_cross_a_close_that_lands_while_a_wait_waits() {
+    let script = Arc::new(Script::default());
+    let (dispatcher, gate) = gated(script.clone());
+    let registry = Registry::new(dispatcher);
+    let a = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission is open");
+    let b = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission is open");
+    script.await_calls(1);
+    let started = Arc::new(AtomicBool::new(false));
+    let latch = a.wait_entered_latch();
+    let parked = a.wait_gate_handle();
+    Interest::arm_wait_gate(&parked);
+    let (done_tx, done_rx) = channel();
+    let barrier = Arc::clone(&started);
+    let latch_reached = Arc::clone(&latch);
+    thread::spawn(move || {
+        barrier.store(true, SeqCst);
+        let _ = latch_reached.load(SeqCst);
+        let _ = done_tx.send(a.wait());
+    });
+    await_condition("the waiter never started", || started.load(SeqCst));
+    await_condition("the waiter never parked at its receive-entry latch", || {
+        latch.load(SeqCst)
+    });
+    // The close is armed against a wait PARKED between its checks and its receive:
+    // it cannot yet have consumed anything. The twin's copy proves `a`'s copy is
+    // queued; the close lands; the latch releases; `a` must refuse the queued copy.
+    gate.open();
+    let Answer::Made(Outcome::Made(Ok(_))) = b.wait() else {
+        panic!("the twin receives the answer");
+    };
+    registry.pause_and_cancel();
+    Interest::release_wait_gate(&parked);
+    let answer = done_rx
+        .recv_timeout(GUARD)
+        .expect("the blocked wait never woke — deadlock?");
+    assert!(
+        matches!(answer, Answer::Discarded),
+        "a queued answer must not cross the close: {answer:?}"
+    );
+    drop(b);
+}
+
+/// The other side of the same point: an answer RECEIVED while the world is open —
+/// the blocked receive wakes at the send, before the close — is accepted. The
+/// acceptance point refuses what is accepted after the lock, never what the
+/// consumer held before it. The post-close-send window itself (a worker's delivery
+/// snapshot racing the close) is staged deterministically by
+/// [`a_queued_answer_does_not_cross_a_close_that_lands_while_a_wait_waits`] through
+/// the receive-entry latch; its refusal is pinned by the acceptance test above too.
+#[test]
+fn an_answer_received_before_the_close_is_still_accepted() {
+    let script = Arc::new(Script::default());
+    let (dispatcher, gate) = gated(script.clone());
+    let registry = Registry::new(dispatcher);
+    let a = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission is open");
+    let b = registry
+        .join("prod", ReadKind::Status)
+        .expect("admission is open");
+    script.await_calls(1);
+    let started = Arc::new(AtomicBool::new(false));
+    let (done_tx, done_rx) = channel();
+    let barrier = Arc::clone(&started);
+    thread::spawn(move || {
+        barrier.store(true, SeqCst);
+        let _ = done_tx.send(a.wait());
+    });
+    await_condition("the blocked waiter never started", || started.load(SeqCst));
+    // The delivery reaches the blocked receive while admission is still open.
+    gate.open();
+    let Answer::Made(Outcome::Made(Ok(_))) = b.wait() else {
+        panic!("the twin receives the answer");
+    };
+    let answer = done_rx
+        .recv_timeout(GUARD)
+        .expect("the blocked wait never woke — deadlock?");
+    assert!(
+        matches!(answer, Answer::Made(Outcome::Made(Ok(_)))),
+        "an answer received before the close stays accepted: {answer:?}"
+    );
+    // The lock then lands on a world with no waiter left in it.
+    registry.pause_and_cancel();
+    assert!(!registry.admission_open());
+    drop(b);
+}

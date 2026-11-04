@@ -91,6 +91,7 @@ use apprafter_desktop_ipc::{
     Settings, SubscriptionId, UnavailableReason, LOCK_CHANGED, QUITTING, STORE_CHANGED,
 };
 use apprafter_os_auth::{Listening, SessionEvent, SessionWatch};
+use chrono::{DateTime, Utc};
 use tauri::ipc::Invoke;
 use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Emitter, ExitRequestApi, Manager, Runtime};
@@ -109,6 +110,8 @@ use crate::ops::{
     panic_message, Clock, EventSink, Executor, OperationManager, PlanParts, SecretGesture,
 };
 use crate::protection::Protection;
+use crate::read_registry::Registry;
+use crate::reads::CoreReads;
 use crate::secret_clip::{ClipboardMaker, SecretClipboard};
 use crate::settings::SettingsStore;
 use crate::theme::Appearance;
@@ -416,6 +419,10 @@ pub struct Shell {
     /// Verified tokens waiting for their add plan; dropped on every lock transition and on
     /// quit.
     pub drafts: Arc<DraftStore>,
+    /// The native live reads (WI-796, `read_registry`): one coalescing table over the
+    /// shell's own context. A lock closes its admission and cancels its reads and an
+    /// unlock reopens it on a new generation (the lock hook); a quit closes it too.
+    pub reads: Arc<Registry>,
     /// The authenticator, its answer about what it can do kept ([`AuthCache`]).
     pub auth: Arc<AuthCache>,
     /// The core's view of this process: the target store and the provider API. Its tool search
@@ -586,12 +593,25 @@ impl Shell {
         let protection = Protection::read(context.config_root(), context.home_dir());
         let store_seen = Mutex::new(StoreStamp::read(context.config_root()));
         let reported = Mutex::new(protection.info());
+        // WI-796: the native live-read registry over the shell's own context — its
+        // target store (every read names its target against it as it is now), its
+        // runtime dir, its vault access (a locked store answers the way the store
+        // answers). The instant a status read reports is the clock's own epoch,
+        // through the WI-712 bridge's conversion, sampled once per read.
+        let reads = Registry::new(Arc::new(CoreReads::new(context.clone(), {
+            let clock = Arc::clone(&clock);
+            Arc::new(move || {
+                DateTime::from_timestamp_millis(i64::try_from(clock.now_ms()).unwrap_or(0))
+                    .unwrap_or_default()
+            }) as Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>
+        })));
         let hook: LockHook = {
-            let (ops, drafts, vault, clipboard) = (
+            let (ops, drafts, vault, clipboard, reads) = (
                 ops.clone(),
                 drafts.clone(),
                 vault.clone(),
                 clipboard.clone(),
+                reads.clone(),
             );
             Box::new(move |state: &LockState, change| {
                 if change == LockChange::Transition {
@@ -603,6 +623,17 @@ impl Shell {
                     }
                     ops.drop_all_plans();
                     ops.cancel_reads();
+                    // WI-796, B85's order (the operation manager first, then the
+                    // registry): a lock closes the native reads' admission and cancels
+                    // them; an unlock reopens admission on a new generation. The
+                    // registry's hold is brief; the tokens trip outside it on threads
+                    // of their own (B85), so the vault's missing-key hook — which
+                    // re-enters this machine from a reading thread — never deadlocks.
+                    if state.locked {
+                        reads.pause_and_cancel();
+                    } else {
+                        reads.resume();
+                    }
                     drafts.drop_all();
                     ops.drop_all_subscribers();
                 }
@@ -618,12 +649,19 @@ impl Shell {
             hook,
             protection.protected,
         );
+        // A shell born locked — a protected store's `Startup` lock, or lock-on-start
+        // left unanswered — closes the native reads' admission at once: no transition
+        // will fire for the state it started in, so the hook never would.
+        if lock.is_locked() {
+            reads.pause_and_cancel();
+        }
         let appearance = Arc::new(Appearance::new(settings.get().theme));
         let shell = Arc::new(Self {
             settings,
             lock,
             ops,
             drafts,
+            reads,
             auth,
             context,
             tools,
@@ -1052,6 +1090,9 @@ impl Shell {
         }
         self.ops.close();
         self.lock.close();
+        // WI-796: the native read service closes its admission too — nothing reads on
+        // after a quit began, and no answer of its own lands after this.
+        self.reads.pause_and_cancel();
         self.ops.drop_all_plans();
         self.drafts.drop_all();
         // D.4a T74: the quit drops the store's key too.
@@ -3300,6 +3341,34 @@ mod tests {
             *board.lock().unwrap(),
             None,
             "the lock left the key on the clipboard"
+        );
+    }
+
+    /// A shell born locked (a protected store: `LockReason::Startup` is in effect from
+    /// `new_protected` on, no transition fires) closes the native reads' admission at
+    /// once — no read, no secret, no kubeconfig for a shell that starts locked — and
+    /// the unlock reopens it. A manual lock on a shell born unlocked closes it the
+    /// same way (the hook's pause).
+    #[test]
+    fn a_shell_born_locked_closes_read_admission_and_an_unlock_reopens_it() {
+        let (r, store) = locked_rig();
+        assert!(
+            r.shell.lock.state().locked,
+            "the protected store locks the shell at birth"
+        );
+        assert!(
+            !r.shell.reads.admission_open(),
+            "no read starts for a shell born locked"
+        );
+        r.shell.unlock_with_password(secret(&store)).unwrap();
+        assert!(
+            r.shell.reads.admission_open(),
+            "the unlock reopens admission"
+        );
+        r.shell.lock_now();
+        assert!(
+            !r.shell.reads.admission_open(),
+            "a manual lock closes admission"
         );
     }
 }
