@@ -18,6 +18,10 @@
 //! activation is wired here; the runtime task mounts the pieces itself. The
 //! only test imports stay `#[cfg(test)]` (`redact`'s tests, `inbox::io`'s
 //! read-bound tests), so the production build imports no test code.
+//! WI-805 mounts the exclusive one-writer primitive (`instance_lock`) and
+//! its concrete consumer (`service`) beside the leaves they own; the
+//! service stays unactivated — no runtime task, scheduler or command
+//! handler exists yet.
 
 pub mod applications;
 pub mod approvals;
@@ -29,6 +33,7 @@ pub mod gaps;
 pub mod identity;
 pub mod inbox;
 pub mod inputs;
+pub mod instance_lock;
 pub mod items;
 pub mod platform;
 pub mod pulse;
@@ -37,6 +42,7 @@ pub mod reach_gap_checkpoint;
 pub mod reader;
 pub mod record;
 pub mod redact;
+pub mod service;
 pub mod target_toggles;
 pub mod time;
 pub mod words;
