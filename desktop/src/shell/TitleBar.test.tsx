@@ -106,3 +106,58 @@ describe('TitleBar', () => {
     expect(screen.getByRole('button', { name: 'Maximize' })).toBeDefined();
   });
 });
+
+describe('TitleBar, the optional actions slot', () => {
+  /** The bar with an interactive action where the Shell puts the bell. */
+  function barActions(os: Os) {
+    const { container, unmount } = render(
+      <TitleBar os={os} actions={<button type="button">Bell</button>}>
+        <div>tabs</div>
+      </TitleBar>,
+    );
+    return { header: container.querySelector('.titlebar') as HTMLElement, unmount };
+  }
+
+  test('actions sit after the spacer, before the Windows caption buttons, on every OS, and never drag', () => {
+    const windows = barActions('windows');
+    const children = [...windows.header.children];
+    const spacer = children.findIndex((el) => el.classList.contains('titlebar-spacer'));
+    const actions = children.findIndex((el) => el.tagName === 'BUTTON');
+    const captions = children.findIndex((el) => el.classList.contains('captions'));
+    expect(spacer).toBeGreaterThanOrEqual(0);
+    expect(actions).toBe(spacer + 1);
+    expect(captions).toBe(actions + 1);
+    // The action is interactive: neither it nor anything inside it drags the window.
+    const slot = children[actions] as HTMLElement;
+    expect(slot.hasAttribute('data-tauri-drag-region')).toBe(false);
+    expect(slot.querySelectorAll('[data-tauri-drag-region]')).toHaveLength(0);
+    windows.unmount();
+    for (const os of ['macos', 'linux'] as const) {
+      const { header, unmount } = barActions(os);
+      const others = [...header.children];
+      const otherSpacer = others.findIndex((el) => el.classList.contains('titlebar-spacer'));
+      expect(others.findIndex((el) => el.tagName === 'BUTTON')).toBe(otherSpacer + 1);
+      expect(others[others.length - 1]?.tagName).toBe('BUTTON');
+      // Linux has no drag regions at all, actions included.
+      if (os === 'linux') {
+        expect(header.querySelectorAll('[data-tauri-drag-region]')).toHaveLength(0);
+      }
+      unmount();
+    }
+  });
+
+  test('no actions: the bar keeps its exact old shape — spacer last, captions after it on Windows', () => {
+    for (const os of ['windows', 'macos', 'linux'] as const) {
+      const { header, unmount } = bar(os);
+      const children = [...header.children];
+      const last = children[children.length - 1] as HTMLElement;
+      if (os === 'windows') {
+        expect(last.classList.contains('captions')).toBe(true);
+        expect(children[children.length - 2]?.classList.contains('titlebar-spacer')).toBe(true);
+      } else {
+        expect(last.classList.contains('titlebar-spacer')).toBe(true);
+      }
+      unmount();
+    }
+  });
+});

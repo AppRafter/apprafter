@@ -11,18 +11,21 @@ import { clearMocks, mockIPC, mockWindows } from '@tauri-apps/api/mocks';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useEffect } from 'react';
+import { ToastProvider } from '../components/Toast';
 import type { AppInfo } from '../ipc/generated/AppInfo';
 import { LOCK_CHANGED, STORE_CHANGED } from '../ipc/generated/events';
 import type { LockState } from '../ipc/generated/LockState';
+import type { TargetListReport } from '../ipc/generated/TargetListReport';
 import { attach, operationsSnapshot, resetOperations } from '../ipc/operations';
 import { ACTIVITY_INTERVAL_MS } from '../state/lock';
 import { STORE_FIELD_PLACEHOLDER } from '../state/lockText';
 import { APP_INFO_KEY, PlatformContext, usePlatform } from '../state/platform';
 import { createQueryClient } from '../state/queryClient';
-import { appInfo, authInfo, lockState } from '../test/fixtures';
+import { appInfo, authInfo, lockState, settings, targetSummary } from '../test/fixtures';
 import { settleIpc } from '../test/settle';
 import { LockGate } from './LockGate';
 import { PlatformGate } from './PlatformGate';
+import { Shell } from './Shell';
 
 let calls: string[];
 let status: LockState;
@@ -462,5 +465,78 @@ describe('LockGate: the lock screen follows the target store', () => {
     expect(after.indexOf('app_info')).toBeGreaterThanOrEqual(0);
     expect(after.indexOf('app_info')).toBeLessThan(after.indexOf('op_subscribe'));
     expect(await screen.findByText('the shell; secrets in files')).toBeDefined();
+  });
+});
+
+// WI-793: the bell and the Inbox view live inside the gate, not beside it — pending and locked
+// hold neither, the lock unmounts both with the shell, and an unlock starts the session fresh
+// on the Targets view (no Inbox view or count restored). The real Shell under the real
+// LockGate, over the existing IPC mock seam only.
+describe('LockGate around the real Shell: the bell and the Inbox view live and die with the unlock', () => {
+  const TARGETS: TargetListReport = {
+    targets: [targetSummary()],
+    unreadable: [],
+    cliDefault: { status: 'set', name: 'prod-eu' },
+  };
+
+  function gatedShell() {
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <PlatformContext value={appInfo()}>
+          <LockGate>
+            <ToastProvider>
+              <Shell />
+            </ToastProvider>
+          </LockGate>
+        </PlatformContext>
+      </QueryClientProvider>,
+    );
+    return userEvent.setup();
+  }
+
+  test('locked: neither bell nor page; the unlock mounts both; the next lock removes both; the unlock after starts fresh on the Targets view', async () => {
+    clearMocks();
+    mockWindows('main');
+    let unlocks = 0;
+    mockIPC(
+      (cmd) => {
+        calls.push(cmd);
+        if (cmd === 'lock_status') return status;
+        // Rust numbers transitions: each unlock's answer follows the seq it overtakes.
+        if (cmd === 'unlock') {
+          unlocks += 1;
+          return lockState({ locked: false, seq: unlocks });
+        }
+        if (cmd === 'op_list') return [];
+        if (cmd === 'target_list') return TARGETS;
+        if (cmd === 'settings_get') return settings();
+        if (cmd === 'app_info') return appInfo();
+        if (cmd === 'op_subscribe') return { subscription: calls.length, replay: [] };
+        if (cmd === 'plugin:window|is_maximized') return false;
+        return null;
+      },
+      { shouldMockEvents: true },
+    );
+    const user = gatedShell();
+    await screen.findByRole('heading', { name: 'AppRafter is locked' });
+    expect(
+      screen.queryByRole('button', { name: 'Notifications, unread count unavailable' }),
+    ).toBeNull();
+    expect(screen.queryByRole('heading', { level: 1, name: 'Notifications' })).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Unlock' }));
+    const bell = await screen.findByRole('button', {
+      name: 'Notifications, unread count unavailable',
+    });
+    await user.click(bell);
+    expect(screen.getByRole('heading', { level: 1, name: 'Notifications' })).toBeDefined();
+    await changed(lockState({ reason: 'manual', seq: 2 }));
+    expect(screen.getByRole('heading', { name: 'AppRafter is locked' })).toBeDefined();
+    expect(
+      screen.queryByRole('button', { name: 'Notifications, unread count unavailable' }),
+    ).toBeNull();
+    expect(screen.queryByRole('heading', { level: 1, name: 'Notifications' })).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Unlock' }));
+    expect(await screen.findByRole('heading', { name: 'Open a cluster' })).toBeDefined();
+    expect(screen.queryByRole('heading', { level: 1, name: 'Notifications' })).toBeNull();
   });
 });

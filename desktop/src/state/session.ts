@@ -20,11 +20,13 @@ export interface TargetTab {
   readonly section: Section;
 }
 
-/** What the window shows: a tab, the Targets view, or the Security view (WI-476). */
+/** What the window shows: a tab, the Targets view, the Security view (WI-476), or the
+    Notifications Inbox view (WI-793, opened by the title bar's bell). */
 export type View =
   | { readonly kind: 'tab'; readonly key: string }
   | { readonly kind: 'targets' }
-  | { readonly kind: 'security' };
+  | { readonly kind: 'security' }
+  | { readonly kind: 'inbox' };
 
 export interface Session {
   readonly tabs: readonly TargetTab[];

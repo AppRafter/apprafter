@@ -698,3 +698,112 @@ describe('Shell, the Target section on the mock IPC', () => {
     expect(await screen.findByText(/Removed staging-2 from this computer/)).toBeDefined();
   });
 });
+
+describe('Shell, the Notifications bell and the Inbox view (WI-793)', () => {
+  const BELL = 'Notifications, unread count unavailable';
+
+  test('unlocked, the bell is reachable, carries no badge and invents no zero', async () => {
+    shell();
+    const bell = await screen.findByRole('button', { name: BELL });
+    const host = bell.closest('.inbox-bell');
+    expect(host).toBeDefined();
+    expect(host?.querySelector('.badge')).toBeNull();
+    expect(host?.querySelector('.inbox-bell-badge')).toBeNull();
+    expect(host?.textContent).not.toContain('0');
+    // No app overlay is open, so nothing around the bell is inert.
+    expect(bell.closest('[inert]')).toBeNull();
+  });
+
+  test('the bell opens the Notifications view: honest unavailable copy, no inbox actions, the focus on the title', async () => {
+    const user = shell();
+    await user.click(screen.getByRole('button', { name: BELL }));
+    const title = screen.getByRole('heading', { level: 1, name: 'Notifications' });
+    await waitFor(() => expect(document.activeElement === title).toBe(true));
+    expect(
+      screen.getByRole('heading', { level: 2, name: 'Notification service is not connected' }),
+    ).toBeDefined();
+    expect(
+      screen.getByText(
+        'This build cannot read your saved inbox yet. No notification data has been loaded.',
+      ),
+    ).toBeDefined();
+    // Not the ready page with invented rows: no empty promise, no filter, no mark, no retry.
+    expect(screen.queryByText('Nothing here.')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Mark all read' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+    expect(document.querySelector('.inbox-panel')).toBeNull();
+  });
+
+  test('Enter on the focused bell opens Notifications in the real Shell, focuses its title and adds no tab', async () => {
+    const user = shell();
+    const bell = screen.getByRole('button', { name: BELL });
+    const tabsBefore = screen.queryAllByRole('tab').length;
+    bell.focus();
+    expect(document.activeElement).toBe(bell);
+    await user.keyboard('{Enter}');
+    const title = screen.getByRole('heading', { level: 1, name: 'Notifications' });
+    await waitFor(() => expect(document.activeElement).toBe(title));
+    expect(screen.queryAllByRole('tab')).toHaveLength(tabsBefore);
+  });
+
+  test('a repeated bell click adds no tab and marks nothing; the shown tab keeps its section across the Inbox', async () => {
+    const user = shell();
+    await user.click(await screen.findByRole('button', { name: 'Open prod-eu' }));
+    await user.click(screen.getByRole('button', { name: 'Backups' }));
+    await user.click(screen.getByRole('button', { name: BELL }));
+    expect(screen.getByRole('heading', { level: 1, name: 'Notifications' })).toBeDefined();
+    await user.click(screen.getByRole('button', { name: BELL }));
+    expect(screen.getAllByRole('tab')).toHaveLength(1);
+    expect(screen.getByRole('heading', { level: 1, name: 'Notifications' })).toBeDefined();
+    await user.click(tab('prod-eu'));
+    expect(pageTitle()).toBe('Backups');
+  });
+
+  test('Ctrl+T returns to the Targets view; an unrelated tab closing while the Inbox shows keeps the Inbox', async () => {
+    const user = shell();
+    await user.click(await screen.findByRole('button', { name: 'Open prod-eu' }));
+    await user.click(screen.getByRole('button', { name: BELL }));
+    expect(screen.getByRole('heading', { level: 1, name: 'Notifications' })).toBeDefined();
+    await user.click(screen.getByRole('button', { name: 'Close prod-eu' }));
+    expect(screen.getByRole('heading', { level: 1, name: 'Notifications' })).toBeDefined();
+    await user.keyboard('{Control>}t{/Control}');
+    expect(screen.getByRole('heading', { name: 'Open a cluster' })).toBeDefined();
+    expect(screen.queryByRole('heading', { level: 1, name: 'Notifications' })).toBeNull();
+  });
+
+  test('with an app overlay open the bell is inert and its callback opens nothing: the Security view stays', async () => {
+    const user = shell();
+    await user.click(await screen.findByRole('button', { name: 'Open prod-eu' }));
+    await user.click(screen.getByRole('button', { name: 'Security' }));
+    await user.click(screen.getByRole('button', { name: 'Protect…' }));
+    expect(await screen.findByRole('dialog', { name: 'Protect secrets' })).toBeDefined();
+    const bell = screen.getByRole('button', { name: BELL });
+    expect(bell.closest('[inert]')).not.toBeNull();
+    // Not only the attribute: with the click delivered, no navigation may follow.
+    await user.click(bell);
+    expect(screen.queryByRole('heading', { level: 1, name: 'Notifications' })).toBeNull();
+    expect(screen.getByRole('heading', { level: 1, name: 'Security' })).toBeDefined();
+  });
+
+  test('the bell and the Inbox view wake none of the ten dormant D5 commands', async () => {
+    const user = shell();
+    await user.click(screen.getByRole('button', { name: BELL }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'Notifications' })).toBeDefined();
+    await settleIpc();
+    const dormant = [
+      'cluster_status',
+      'cluster_top',
+      'platform_show',
+      'read_cancel',
+      'op_start_node_status',
+      'notifier_info',
+      'notifier_set_target',
+      'inbox_list',
+      'inbox_mark',
+      'inbox_mark_all_read',
+    ];
+    for (const command of dormant) {
+      expect(calls, command).not.toContain(command);
+    }
+  });
+});

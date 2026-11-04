@@ -19,12 +19,14 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Activity, useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { InboxBell } from '../components/InboxBell';
 import { WarningCircleIcon } from '../components/icons';
 import { ToastViewport, useToast } from '../components/Toast';
 import { onStoreChanged } from '../ipc/events';
 import { newScope, type ScopeHandle, sessionScope } from '../ipc/lifecycle';
 import { useListRefresh } from '../ipc/listRefresh';
 import { refreshList, useOperations } from '../ipc/operations';
+import { InboxView } from '../screens/inbox/InboxView';
 import { PlannedSection } from '../screens/placeholders/PlannedSection';
 import { SecurityPage } from '../screens/security/SecurityPage';
 import { TargetScreen } from '../screens/target/TargetScreen';
@@ -80,6 +82,16 @@ export function Shell() {
   // D.4a D25: on a protected store the notice says confirmations ask for the lock password.
   const notice = noAuthNotice(info.auth.available, info.secrets.protected);
   const showTargets = useCallback(() => dispatch({ type: 'show', view: { kind: 'targets' } }), []);
+  // The bell's open (WI-793): an app overlay covers every view, so its callback waits as the tab
+  // strip's does, and the bell itself sits inert under the overlay while it is open.
+  const showInbox = useCallback(() => {
+    if (!app.open) dispatch({ type: 'show', view: { kind: 'inbox' } });
+  }, [app.open]);
+  const bell = (
+    <span inert={app.open || undefined}>
+      <InboxBell unlocked unreadCount={null} onOpen={showInbox} />
+    </span>
+  );
   // Each request to show the Security view counts, and the page is keyed by the count: every
   // request mounts it anew, so it reads again and takes the focus even when the view is shown
   // already — Settings opened from that view's own sidebar gives the focus back to its
@@ -197,7 +209,7 @@ export function Shell() {
   return (
     <AppOverlayContext value={app.show}>
       <div className="app">
-        <TitleBar os={os}>
+        <TitleBar os={os} actions={bell}>
           <TabStrip
             tabs={session.tabs}
             view={session.view}
@@ -269,6 +281,7 @@ export function Shell() {
               </main>
             </ViewFrame>
           </Activity>
+          <InboxView shown={session.view.kind === 'inbox'} sidebar={sidebar(null)} />
           {settings !== null && (
             <ScopeContext value={settings.scope}>
               <SettingsDialog onClose={closeSettings} onSecurity={securityFromSettings} />

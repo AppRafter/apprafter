@@ -116,4 +116,31 @@ describe('sessionReducer', () => {
       kind: 'security',
     });
   });
+
+  test('the Inbox view is shown as the Security view is, and only the view changes', () => {
+    const base = three();
+    const inbox = sessionReducer(base, { type: 'show', view: { kind: 'inbox' } });
+    expect(inbox.view).toEqual({ kind: 'inbox' });
+    expect(inbox.tabs).toEqual(base.tabs);
+  });
+
+  test('with the Inbox view shown, closing, renaming and removing targets leave the Inbox shown', () => {
+    let state = sessionReducer(three(), { type: 'show', view: { kind: 'inbox' } });
+    state = sessionReducer(state, { type: 'closeTab', key: 'key-prod-eu' });
+    expect(state.view).toEqual({ kind: 'inbox' });
+    state = sessionReducer(state, { type: 'targetRenamed', from: 'staging', to: 'stage' });
+    expect(state.view).toEqual({ kind: 'inbox' });
+    state = sessionReducer(state, { type: 'targetRemoved', target: 'lab' });
+    expect(state.view).toEqual({ kind: 'inbox' });
+  });
+
+  test('a target opened from the Inbox view shows its tab, and the Targets view is reachable from the Inbox', () => {
+    let state = sessionReducer(three(), { type: 'show', view: { kind: 'inbox' } });
+    state = sessionReducer(state, { type: 'openTarget', target: 'new', key: 'k-new' });
+    expect(state.view).toEqual({ kind: 'tab', key: 'k-new' });
+    state = sessionReducer(state, { type: 'show', view: { kind: 'inbox' } });
+    state = sessionReducer(state, { type: 'show', view: { kind: 'targets' } });
+    expect(state.view).toEqual({ kind: 'targets' });
+    expect(state.tabs).toHaveLength(4);
+  });
 });
