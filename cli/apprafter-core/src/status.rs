@@ -9,7 +9,9 @@
 //! only on a cancellation, and [`read`] = header + one [`ClusterAccess::open`] + `read_with`,
 //! where a non-cancellation open failure degrades into the report's `reach` with every
 //! cluster section `NotChecked` — never an error that withholds the local half, and never a
-//! cancellation projected as a reach.
+//! cancellation projected as a reach. The open itself runs through [`read_with_opener`]:
+//! `read` delegates to it with [`ClusterAccess::open`] itself, and B83's desktop hands the
+//! same steps its own, already-shared access instead.
 //!
 //! The reach comes from the first request only (B70): a first 403 is the platform section's
 //! `NotRead` and the read continues (`Reached`), a first 401 is `Unauthorized` and the read
@@ -30,6 +32,7 @@
 //! last-prune stamp and a derived `attention` flag — whether the CLI would print its
 //! retention warning — instead of a rendered sentence (B5).
 
+use std::borrow::Borrow;
 use std::cmp::Ordering;
 
 use chrono::{DateTime, Utc};
@@ -49,6 +52,9 @@ use cli_state::{State, StatePaths};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod shared_access_tests;
 
 /// The backup runner's own record (the CLI's courtesy age lookup): `kubectl get configmap
 /// apprafter-backup-status -n apprafter-system -o json`, read only for the "working" line,
@@ -358,17 +364,42 @@ pub fn read(
     now: DateTime<Utc>,
     cancel: &CancellationToken,
 ) -> CoreResult<StatusReport> {
+    read_with_opener(ctx, target, now, cancel, ClusterAccess::open)
+}
+
+/// [`read`] with the one [`ClusterAccess`] coming from the caller's `open` instead of a
+/// fresh [`ClusterAccess::open`] — B83: the desktop hands its pooled access (whose clones
+/// share the one materialised kubeconfig) to the same steps, and no report logic leaves
+/// the core. The order is [`read`]'s, unchanged: the [`header`] runs before the opener; a
+/// cancel is checked before it and again after it, on success or failure alike (B84: one
+/// that lands while the access opens is the error, never a report that projects the
+/// refusal offline); a non-cancellation open failure degrades into the report's
+/// [`ClusterReach`] with every cluster section `NotChecked` and unknown counts; a
+/// successful opener's access goes to [`read_with`], which assembles the one report. `A`
+/// is borrowed, not consumed: an owned [`ClusterAccess`] and a shared `Arc<ClusterAccess>`
+/// are both openers.
+pub fn read_with_opener<A, F>(
+    ctx: &Context,
+    target: &TargetRef,
+    now: DateTime<Utc>,
+    cancel: &CancellationToken,
+    open: F,
+) -> CoreResult<StatusReport>
+where
+    A: Borrow<ClusterAccess>,
+    F: FnOnce(&Context, &TargetRef, &CancellationToken) -> CoreResult<A>,
+{
     let header = header(ctx, target)?;
     // B64 keeps the header first; B84 keeps a cancel louder than any refusal: one that
     // lands after the local half is a cancelled read, even when the open is about to
     // fail for its own, earlier reason (no server, no tool, a closed store).
     cancel.check()?;
-    let opened = ClusterAccess::open(ctx, target, cancel);
+    let opened = open(ctx, target, cancel);
     // ... and one that lands while the access opened gets no report either: no failure
     // is projected into a reach before the cancel has had its say.
     cancel.check()?;
     let half = match opened {
-        Ok(access) => read_with(access.kube(), now, cancel)?,
+        Ok(access) => read_with(access.borrow().kube(), now, cancel)?,
         Err(e) => {
             if matches!(e, CoreError::Cancelled) {
                 return Err(e);
