@@ -729,10 +729,11 @@ impl GraphicsFacts {
     pub fn from_process() -> Self {
         let exists = |path: &str| Path::new(path).exists();
         let mark = std::env::var_os(DMABUF_RESTARTED_ENV);
+        let (wayland_display, xdg_session_type, gdk_backend) = backend_display_env();
         GraphicsFacts {
-            wayland_display: std::env::var_os("WAYLAND_DISPLAY"),
-            xdg_session_type: std::env::var_os("XDG_SESSION_TYPE"),
-            gdk_backend: std::env::var_os("GDK_BACKEND"),
+            wayland_display,
+            xdg_session_type,
+            gdk_backend,
             nvidia_driver: exists("/sys/module/nvidia") || exists("/proc/driver/nvidia/version"),
             dmabuf_renderer: std::env::var_os(DMABUF_RENDERER_ENV),
             restarted: names_this_process(mark.as_deref(), std::process::id()),
@@ -772,6 +773,60 @@ impl GraphicsFacts {
             .is_some_and(|d| !d.is_empty());
         display_kind(session, wayland, true) == DisplayKind::Xwayland
     }
+}
+
+/// The three display-backend env facts GTK reads to pick its display (WI-814):
+/// `WAYLAND_DISPLAY`, `XDG_SESSION_TYPE`, `GDK_BACKEND` — the reads
+/// [`GraphicsFacts::from_process`] starts from, alone: the window-visibility producer's
+/// minimized-support decision needs these and no driver or renderer fact, and must not
+/// probe for one.
+#[cfg(target_os = "linux")]
+pub fn backend_display_env() -> (Option<OsString>, Option<OsString>, Option<OsString>) {
+    (
+        std::env::var_os("WAYLAND_DISPLAY"),
+        std::env::var_os("XDG_SESSION_TYPE"),
+        std::env::var_os("GDK_BACKEND"),
+    )
+}
+
+/// Whether the window's minimized ask is trusted on this display (WI-814, B81): not
+/// where GTK opens a Wayland display — those answers about iconification are not
+/// reliable — by the same rule GTK's own choice follows ([`GraphicsFacts::is_wayland`]).
+/// Pure: the caller's captured facts, no probe here.
+#[cfg(target_os = "linux")]
+pub fn minimized_supported_from(
+    backend: (
+        Option<&std::ffi::OsStr>,
+        Option<&std::ffi::OsStr>,
+        Option<&std::ffi::OsStr>,
+    ),
+) -> bool {
+    !GraphicsFacts {
+        wayland_display: backend.0.map(OsString::from),
+        xdg_session_type: backend.1.map(OsString::from),
+        gdk_backend: backend.2.map(OsString::from),
+        ..GraphicsFacts::default()
+    }
+    .is_wayland()
+}
+
+/// [`minimized_supported_from`] over this process's captured backend env (WI-814): the
+/// production start's one capture, at startup — never a publish-time probe.
+#[cfg(target_os = "linux")]
+pub fn minimized_supported() -> bool {
+    let backend = backend_display_env();
+    minimized_supported_from((
+        backend.0.as_deref(),
+        backend.1.as_deref(),
+        backend.2.as_deref(),
+    ))
+}
+
+/// The window's minimized ask is the OS's to answer on macOS and Windows (WI-814): the
+/// trusted side of the Linux backend projection.
+#[cfg(not(target_os = "linux"))]
+pub fn minimized_supported() -> bool {
+    true
 }
 
 /// What the app does with WebKitGTK's DMA-BUF renderer at start ([`dmabuf_renderer`]).

@@ -1392,12 +1392,25 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
             }
         }
     })
-    .on_window_event(move |_window, event| {
+    .on_window_event(move |window, event| {
         // D.4a T74: the store may have been locked or put back in files from a terminal
         // while the window was away; the re-read runs off the main thread.
         if matches!(event, tauri::WindowEvent::Focused(true)) {
             if let Some(shell) = focus.get() {
                 shell.recheck_later();
+            }
+        }
+        // WI-814 (§4.12, B81): the frozen window-visibility event, on the events that
+        // can accompany a visibility or minimize change. The facts are asked of the
+        // window afresh and the focus itself is in no payload: a focus loss publishes
+        // the unchanged facts — `visible` still true — and pauses no mounted read.
+        if matches!(
+            event,
+            tauri::WindowEvent::Focused(_) | tauri::WindowEvent::Resized(_)
+        ) {
+            // The event names the window; the facts live on its webview window.
+            if let Some(main) = window.get_webview_window(window.label()) {
+                crate::window_visibility::publish_on(&main, "a window event");
             }
         }
     })

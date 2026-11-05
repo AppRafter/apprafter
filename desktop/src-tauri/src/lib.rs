@@ -38,6 +38,7 @@ pub mod target_ops;
 pub mod theme;
 pub mod vault_access;
 pub mod window;
+pub mod window_visibility;
 
 /// The product's name as people see it: the window title and the macOS app menu. Not Tauri's
 /// `productName`, which tauri.linux.conf.json5 sets to the binary's name so the Linux packages
@@ -192,6 +193,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // opened here, and `setup` — which runs only on the event loop's first event —
     // never creates it.
     env::prepare_data_dir(&app.path().app_local_data_dir()?)?;
+    // WI-814 (B81): the window-visibility producer's minimized support, decided once
+    // from the captured backend env ([`env::minimized_supported`]) and installed as
+    // the app's state the publishers ask for — no probe at publish time.
+    app.manage(crate::window_visibility::Support::new(
+        env::minimized_supported(),
+    ));
 
     match app.path().app_log_dir() {
         Ok(dir) => {

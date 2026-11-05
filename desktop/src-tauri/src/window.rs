@@ -58,9 +58,13 @@ pub const REVEAL_FALLBACK: Duration = Duration::from_secs(5);
 /// shows anyway: long enough for the first screen's IPC answers, short of the fallback.
 pub const REVEAL_AFTER_LOAD: Duration = Duration::from_secs(1);
 
-/// Show the window and give it the focus (`window_ready`, and the backstops).
+/// Show the window and give it the focus (`window_ready`, and the backstops). Every
+/// show publishes the window-visibility snapshot ([`crate::window_visibility`]) — the
+/// facts as the window answers them now, again even where an earlier publication went
+/// out before anyone listened.
 pub fn reveal<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<()> {
     window.show()?;
+    crate::window_visibility::publish_on(window, "the window showing");
     window.set_focus()
 }
 
@@ -129,6 +133,9 @@ pub fn show_and_focus<R: Runtime>(app: &tauri::AppHandle<R>) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+        // WI-814: the second launch's show publishes the window-visibility facts too —
+        // a minimized window brought back is a change the page must hear of.
+        crate::window_visibility::publish_on(&window, "the second launch showing it");
     }
 }
 
