@@ -133,5 +133,25 @@
     "allow-op-plan-lock-finish",
     // Stop protecting (Destructive: the store's secret is its gesture).
     "allow-op-plan-lock-off",
+    // D.5 live reads (overview §4.12). None is answered while locked.
+    // The read screens' own status/top/platform reads, each owned by its ReadId.
+    "allow-cluster-status",
+    "allow-cluster-top",
+    "allow-platform-show",
+    // The page gives its own read up; an ended or unknown id is no error.
+    "allow-read-cancel",
+    // `node status` on one named target: the existing operation lifecycle
+    // (op_subscribe / op_cancel), one admission ticket per read.
+    "allow-op-start-node-status",
+    // The notifier's state and one pulse per target it knows about.
+    "allow-notifier-info",
+    // One target's notification preference; the page hears pulse-changed.
+    "allow-notifier-set-target",
+    // The whole inbox, read entries included.
+    "allow-inbox-list",
+    // Mark entries read or unread; the page hears inbox-changed.
+    "allow-inbox-mark",
+    // Mark every retained entry read; the page hears inbox-changed.
+    "allow-inbox-mark-all-read",
   ],
 }

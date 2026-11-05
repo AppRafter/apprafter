@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+//! The D.5 commands as the real webview meets them (WI-813): Tauri's mock runtime
+//! with the app's real config and capability — every invoke passes the same ACL,
+//! lock gate and argument parsing as the app's — and the shell's ONE registry over
+//! its REAL adapter (CoreReads), on owned stores. No cluster, no SSH, no provider:
+//! a live read that cannot reach one answers the store's own verdict, whole.
+
+// The rig's other helpers (the lock routes, the session watch) serve the other targets.
+#[allow(dead_code)]
+mod common;
+
+use apprafter_desktop_ipc::errors;
+use common::{invoke, lock_off, rig, rig_live_reads};
+use serde_json::{json, Value};
+
+/// A live read through the real ACL on an owned store that holds no target: the
+/// real adapter's named-target guard is Core's own `TargetNotFound`, and the
+/// command's answer is that verdict as the read's reach — `report` present and
+/// null, the receipt instant a number, nothing fabricated.
+#[test]
+fn a_live_read_through_the_real_acl_answers_the_target_store_s_own_verdict() {
+    let rig = rig_live_reads(lock_off());
+    let reply = invoke(
+        &rig,
+        "cluster_status",
+        json!({ "target": "ghost", "readId": 7 }),
+    );
+    let Ok(envelope) = reply else {
+        panic!("a failed read is an answer, not an error: {reply:?}");
+    };
+    assert_eq!(envelope["report"], Value::Null, "{envelope}");
+    assert_eq!(envelope["reach"]["status"], json!("failed"), "{envelope}");
+    assert_eq!(
+        envelope["reach"]["error"]["code"],
+        json!("apprafter::target::not_found"),
+        "{envelope}"
+    );
+    assert_eq!(envelope["reach"]["error"]["fields"]["name"], json!("ghost"));
+    assert!(envelope["at"].is_u64(), "{envelope}");
+    // The duplicate active id is refused at dispatch, without replacing the
+    // original: the same id again while the first is (instantly) done is a fresh
+    // read — here the store answers the same verdict twice.
+    let second = invoke(
+        &rig,
+        "cluster_status",
+        json!({ "target": "ghost", "readId": 7 }),
+    );
+    assert!(second.is_ok(), "{second:?}");
+}
+
+/// The notifier's own state, through the real ACL, before its runtime has
+/// answered: the honest fixed refusal — never an invented healthy state and
+/// never an empty inbox standing in for one.
+#[test]
+fn the_notifier_answers_honestly_while_it_has_not_answered() {
+    let rig = rig_live_reads(lock_off());
+    let reply = invoke(&rig, "notifier_info", json!({}));
+    match reply {
+        Err(Value::Object(error)) => {
+            assert_eq!(error["code"], json!(errors::INTERNAL), "{error:?}");
+            assert!(
+                error["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("has not answered yet")),
+                "{error:?}"
+            );
+        }
+        other => panic!("the notifier invented an answer: {other:?}"),
+    }
+}
+
+/// A live read on a store the startup fence refused (this test build's own
+/// default): the refusal is the WRAPPER's dispatch answer — the exact typed
+/// fence, before any command body exists, with nothing reserved and nothing run.
+#[test]
+fn a_fenced_registry_refuses_the_live_read_at_dispatch() {
+    let rig = rig(lock_off());
+    let reply = invoke(
+        &rig,
+        "cluster_status",
+        json!({ "target": "prod", "readId": 7 }),
+    );
+    match reply {
+        Err(Value::Object(error)) => {
+            assert_eq!(
+                error["code"],
+                json!("apprafter::desktop::outside_sandbox"),
+                "{error:?}"
+            );
+        }
+        other => panic!("the fence did not refuse at dispatch: {other:?}"),
+    }
+}
+
+/// A ReadId beyond JavaScript's safe integers owns nothing: the reservation is
+/// refused at dispatch, and the command answers honestly as unowned — the read
+/// never starts (WI-813 correction pass).
+#[test]
+fn an_unsafe_read_id_owns_nothing_and_the_read_never_starts() {
+    let rig = rig_live_reads(lock_off());
+    let unsafe_id = (1u64 << 53) + 7;
+    let reply = invoke(
+        &rig,
+        "cluster_status",
+        json!({ "target": "prod", "readId": unsafe_id }),
+    );
+    match reply {
+        Err(Value::Object(error)) => {
+            assert_eq!(error["code"], json!(errors::INTERNAL), "{error:?}");
+            assert!(
+                error["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("not an owned read")),
+                "{error:?}"
+            );
+        }
+        other => panic!("an unsafe id answered a read: {other:?}"),
+    }
+}

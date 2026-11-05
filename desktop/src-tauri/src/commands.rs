@@ -19,14 +19,18 @@
 
 use std::sync::Arc;
 
+use apprafter_core::platform::PlatformReport;
 use apprafter_core::session::WhoamiReport;
 use apprafter_core::ssh::{SshKeyCandidate, SshKeyInfo};
+use apprafter_core::status::StatusReport;
 use apprafter_core::target::{TargetListReport, TargetReport};
 use apprafter_core::tools::ToolchainReport;
+use apprafter_core::top::TopRead;
 use apprafter_core::{SecretString, UiError};
 use apprafter_desktop_ipc::{
-    AppInfo, CatalogueSourceArg, DraftId, LockOffPlan, LockOnPlan, LockSectionInfo, LockState,
-    OpEvent, OpId, OpSummary, PlanView, Settings, Subscribed, SubscriptionId, TargetAddArgs, Theme,
+    AppInfo, CatalogueSourceArg, DraftId, InboxId, InboxItem, LiveRead, LockOffPlan, LockOnPlan,
+    LockSectionInfo, LockState, NotifierInfo, OpEvent, OpId, OpSummary, PlanView, ReadId, Settings,
+    Subscribed, SubscriptionId, TargetAddArgs, Theme,
 };
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Runtime, State, Webview, WebviewWindow};
@@ -35,7 +39,7 @@ use zeroize::Zeroizing;
 use crate::app::{self, Shell};
 use crate::errors::{DesktopError, Refusal};
 use crate::ops::{panic_message, EventSink};
-use crate::{lock_ops, target_ops, window};
+use crate::{lock_ops, read_commands, target_ops, window};
 
 type ShellState<'a> = State<'a, Arc<Shell>>;
 
@@ -57,6 +61,20 @@ async fn on_shell<T: Send + 'static, E: Into<Refusal> + Send + 'static>(
 ) -> Result<T, UiError> {
     let shell = Arc::clone(shell);
     blocking(move || work(&shell)).await
+}
+
+/// [`on_shell`], its error already a `UiError`: for bodies that must carry an
+/// error whole — a live read's exact fence refusal or cancellation (§4.12) —
+/// rather than through a [`DesktopError`] variant.
+async fn on_shell_ui<T: Send + 'static>(
+    shell: &Arc<Shell>,
+    work: impl FnOnce(&Arc<Shell>) -> Result<T, UiError> + Send + 'static,
+) -> Result<T, UiError> {
+    let shell = Arc::clone(shell);
+    match tauri::async_runtime::spawn_blocking(move || work(&shell)).await {
+        Ok(result) => result,
+        Err(e) => Err(join_error(e).to_ui()),
+    }
 }
 
 /// [`on_shell`] for work that cannot fail.
@@ -541,6 +559,134 @@ pub async fn op_plan_lock_finish(
 #[tauri::command]
 pub async fn op_plan_lock_off(shell: ShellState<'_>) -> Result<LockOffPlan, UiError> {
     on_shell(&shell, lock_ops::plan_lock_off).await
+}
+
+// D.5 live reads (overview §4.12). The page's ownership was reserved at dispatch
+// (app.rs, before the async command could be polled); each read claims it, joins the
+// shell's ONE registry as the page's foreground interest, and waits on the blocking
+// pool. A read that failed to run or was cancelled is the command's error — never a
+// fabricated answer (§4.12).
+
+/// One target's whole status read, owned by the page's `readId`.
+#[tauri::command]
+pub async fn cluster_status(
+    shell: ShellState<'_>,
+    target: String,
+    read_id: ReadId,
+) -> Result<LiveRead<StatusReport>, UiError> {
+    on_shell_ui(&shell, move |shell| {
+        read_commands::cluster_status(shell, target, read_id)
+    })
+    .await
+}
+
+/// One target's whole `top` read, owned by the page's `readId`.
+#[tauri::command]
+pub async fn cluster_top(
+    shell: ShellState<'_>,
+    target: String,
+    read_id: ReadId,
+) -> Result<LiveRead<TopRead>, UiError> {
+    on_shell_ui(&shell, move |shell| {
+        read_commands::cluster_top(shell, target, read_id)
+    })
+    .await
+}
+
+/// One target's platform stack read, owned by the page's `readId`.
+#[tauri::command]
+pub async fn platform_show(
+    shell: ShellState<'_>,
+    target: String,
+    read_id: ReadId,
+) -> Result<LiveRead<PlatformReport>, UiError> {
+    on_shell_ui(&shell, move |shell| {
+        read_commands::platform_show(shell, target, read_id)
+    })
+    .await
+}
+
+/// Cancel one of the page's own reads by its id; an ended or unknown id is no error.
+#[tauri::command]
+pub async fn read_cancel(shell: ShellState<'_>, read_id: ReadId) -> Result<(), UiError> {
+    on_shell_ui(&shell, move |shell| {
+        read_commands::read_cancel(shell, read_id)
+    })
+    .await
+}
+
+// D.5 node, notifier and inbox (overview §4.12, §4.6). The node read is the existing
+// operation lifecycle (op_subscribe/op_cancel); its admission ticket was captured
+// before the operation existed and is rechecked by its executor. The notifier's and
+// inbox's answers come from the one exclusive service the runtime opened; each real
+// mutation tells the page through its payloadless hint, outside every guard.
+
+/// `node status` on one named target; the page follows the answer's OpId. The
+/// wrapper is SYNCHRONOUS (WI-813 correction pass): the admission ticket is
+/// captured and the operation registered in this one synchronous call — no async
+/// gap between capture and registration — while the executor keeps the async
+/// operation lifecycle and the existing OpId/Outcome API.
+#[tauri::command]
+pub fn op_start_node_status(shell: ShellState<'_>, target: String) -> Result<OpId, UiError> {
+    target_ops::start_node_status(&shell, target)
+}
+
+/// The notifier's own state and one pulse per target it knows about.
+#[tauri::command]
+pub async fn notifier_info(shell: ShellState<'_>) -> Result<NotifierInfo, UiError> {
+    on_shell_ui(&shell, |shell| read_commands::notifier_info(shell)).await
+}
+
+/// Enable or disable one notifier target; the page hears `pulse-changed` only on a
+/// real preference, and the runtime's cycle wakes to honor it.
+#[tauri::command]
+pub async fn notifier_set_target<R: Runtime>(
+    app: AppHandle<R>,
+    shell: ShellState<'_>,
+    target: String,
+    enabled: bool,
+) -> Result<(), UiError> {
+    let notifier = Arc::clone(&shell.notifier);
+    on_shell_ui(&shell, move |shell| {
+        read_commands::notifier_set_target(shell, target, enabled)
+    })
+    .await
+    .inspect(|_| {
+        notifier.wake();
+        app::emit_pulse_changed(&app);
+    })
+}
+
+/// The whole inbox, read entries included.
+#[tauri::command]
+pub async fn inbox_list(shell: ShellState<'_>) -> Result<Vec<InboxItem>, UiError> {
+    on_shell_ui(&shell, |shell| read_commands::inbox_list(shell)).await
+}
+
+/// Mark the named entries read or unread; `inbox-changed` on a real mark's success.
+#[tauri::command]
+pub async fn inbox_mark<R: Runtime>(
+    app: AppHandle<R>,
+    shell: ShellState<'_>,
+    ids: Vec<InboxId>,
+    read: bool,
+) -> Result<(), UiError> {
+    on_shell_ui(&shell, move |shell| {
+        read_commands::inbox_mark(shell, ids, read)
+    })
+    .await
+    .inspect(|_| app::emit_inbox_changed(&app))
+}
+
+/// Mark every retained entry read; `inbox-changed` on a real mark's success.
+#[tauri::command]
+pub async fn inbox_mark_all_read<R: Runtime>(
+    app: AppHandle<R>,
+    shell: ShellState<'_>,
+) -> Result<(), UiError> {
+    on_shell_ui(&shell, |shell| read_commands::inbox_mark_all_read(shell))
+        .await
+        .inspect(|_| app::emit_inbox_changed(&app))
 }
 
 #[cfg(test)]

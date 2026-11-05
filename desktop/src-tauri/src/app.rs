@@ -87,12 +87,13 @@ use apprafter_core::lock::{HolderHardening, UnlockWindow};
 use apprafter_core::secrets::{VaultAccess, STORE_FILE};
 use apprafter_core::{Context, CoreError, SecretString, UiError};
 use apprafter_desktop_ipc::{
-    AppInfo, LockReason, LockState, OpId, Os, PlanView, Quitting, SecretsInfo, SessionEvents,
-    Settings, SubscriptionId, UnavailableReason, INBOX_CHANGED, LOCK_CHANGED, PULSE_CHANGED,
-    QUITTING, STORE_CHANGED,
+    AppInfo, LockReason, LockState, OpId, Os, PlanView, Quitting, ReadId, SecretsInfo,
+    SessionEvents, Settings, SubscriptionId, UnavailableReason, INBOX_CHANGED, LOCK_CHANGED,
+    PULSE_CHANGED, QUITTING, STORE_CHANGED,
 };
 use apprafter_os_auth::{Listening, SessionEvent, SessionWatch};
-use tauri::ipc::Invoke;
+use serde::Deserialize;
+use tauri::ipc::{Invoke, InvokeBody};
 use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Emitter, ExitRequestApi, Manager, Runtime};
 
@@ -112,6 +113,7 @@ use crate::ops::{
 };
 use crate::protection::Protection;
 use crate::read_registry::Registry;
+use crate::read_requests::PageReads;
 use crate::reads::{CoreReads, Dispatcher};
 use crate::secret_clip::{ClipboardMaker, SecretClipboard};
 use crate::settings::SettingsStore;
@@ -439,6 +441,12 @@ pub struct Shell {
     /// foreground admission only; protected locks close both classes. The hook
     /// follows protection updates too, and quit is terminal.
     pub reads: Arc<Registry>,
+    /// The page's owned live-read ids (WI-813): reserved synchronously at invoke
+    /// dispatch, before the async command can be polled, so a `read_cancel` can
+    /// never race a queued read into an empty map.
+    pub page_reads: Arc<PageReads>,
+    #[cfg(test)]
+    pub before_live_gate: Mutex<Option<Box<dyn FnOnce(&Shell) + Send>>>,
     /// The native notifier's one runtime handle (WI-812): constructed purely,
     /// driven by the hook, the store-change notice and the quit, and started
     /// on its one thread by `run` only after this shell is installed.
@@ -449,6 +457,10 @@ pub struct Shell {
     /// path is what was known when the app started; what runs tools takes
     /// [`tool_context`](Self::tool_context) instead.
     pub context: Context,
+    /// The shell's own clock (WI-813), kept for the commands that stamp their own
+    /// answers: a live read's receipt instant (§4.12) and the notifier marks' now
+    /// (§4.6). `now_ms` is the one way in.
+    clock: Arc<dyn Clock>,
     /// The tool search path as the app learns it: on macOS, the login shell's answer, asked from
     /// the start on a thread of its own ([`crate::env::tool_search_path`]).
     tools: ToolSearchPath,
@@ -651,14 +663,22 @@ impl Shell {
         // feeds it after the registry (B85), the born state seeds it below,
         // and only `run` starts its thread.
         let notifier = Arc::new(NotifierRuntime::new());
+        // WI-813: the page's read-id ownership map, empty until the invoke wrapper
+        // reserves a live read at dispatch. The hook and the quit cancel what is
+        // queued (before any registry join) along with what is waiting.
+        let page_reads = Arc::new(PageReads::new());
+        // The shell's own clock (WI-813): the commands' receipt instants and the
+        // notifier marks' now. Kept beside the managers that already hold clones.
+        let clock_for_shell = Arc::clone(&clock);
         let hook: LockHook = {
-            let (ops, drafts, vault, clipboard, reads, notifier) = (
+            let (ops, drafts, vault, clipboard, reads, notifier, page_reads) = (
                 ops.clone(),
                 drafts.clone(),
                 vault.clone(),
                 clipboard.clone(),
                 reads.clone(),
                 notifier.clone(),
+                page_reads.clone(),
             );
             Box::new(move |state: &LockState, change, protected: bool| {
                 if change == LockChange::Transition {
@@ -670,6 +690,10 @@ impl Shell {
                     }
                     ops.drop_all_plans();
                     ops.cancel_reads();
+                    // WI-813: the page's own reads end with the lock too — the
+                    // queued ones before they ever reach the registry, the waiting
+                    // ones through their relayed tokens.
+                    page_reads.cancel_all();
                 }
                 // B85: operation manager first, then registry. Updates also sync
                 // protection changes, using the fact already held by the machine.
@@ -716,9 +740,13 @@ impl Shell {
             ops,
             drafts,
             reads,
+            page_reads,
+            #[cfg(test)]
+            before_live_gate: Mutex::new(None),
             notifier,
             auth,
             context,
+            clock: clock_for_shell,
             tools,
             test_build,
             quitting: AtomicBool::new(false),
@@ -1127,6 +1155,19 @@ impl Shell {
         }
     }
 
+    /// The shell's epoch milliseconds (WI-813): a live read's receipt instant
+    /// (§4.12) and the notifier marks' now (§4.6). The one clock the commands stamp
+    /// answers with — no command reads a clock of its own.
+    pub fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
+    /// Whether a quit has begun ([`begin_quit`](Self::begin_quit)): the notifier's
+    /// and inbox's commands answer `Closing` rather than start new work (§4.6).
+    pub fn quitting(&self) -> bool {
+        self.quitting.load(SeqCst)
+    }
+
     /// Start a read ([`OperationManager::start`]) and wake the output flusher, which sleeps
     /// while nothing runs. `Closing` once a quit began.
     pub fn start_read(
@@ -1153,6 +1194,9 @@ impl Shell {
         // one hold, terminal: no later unlock or apply reopens anything, and no
         // answer of its own lands after this.
         self.reads.quit();
+        // WI-813: the page's queued reads end with the quit too — terminal, like
+        // everything else the quit closes.
+        self.page_reads.cancel_all();
         // WI-812, B85: the registry closed first, the notifier's control is
         // next — terminal: the thread winds down and releases the exclusive
         // service when it is its last owner. No join, no wait, no guard held.
@@ -1313,13 +1357,26 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         commands::op_recovery_key_saved,
         commands::op_plan_lock_finish,
         commands::op_plan_lock_off,
+        // D.5 live reads (WI-813): the page's own reads and their cancels.
+        commands::cluster_status,
+        commands::cluster_top,
+        commands::platform_show,
+        commands::read_cancel,
+        // D.5 node, notifier and inbox (WI-813): the existing operation lifecycle
+        // for the node read; the one exclusive service for the notifier's.
+        commands::op_start_node_status,
+        commands::notifier_info,
+        commands::notifier_set_target,
+        commands::inbox_list,
+        commands::inbox_mark,
+        commands::inbox_mark_all_read,
     ]);
     let gate = cell.clone();
     let focus = cell.clone();
     base.invoke_handler(move |invoke| {
-        // The one place the lock is enforced: no command can forget it.
-        if let Err(e) = guard(&gate, invoke.message.command()) {
-            invoke.resolver.reject(e.to_ui());
+        // One gate for all commands; live reads carry its original admission.
+        if let Err(e) = admit_command(&gate, invoke.message.command(), invoke.message.payload()) {
+            invoke.resolver.reject(e);
             return true;
         }
         handler(invoke)
@@ -1329,6 +1386,9 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         if payload.event() == PageLoadEvent::Started {
             if let Some(shell) = cell.get() {
                 shell.ops.drop_subscribers_of(webview.label());
+                // WI-813: the old page's live reads end with its channels — a
+                // reload never leaves an answer coming for nobody.
+                shell.page_reads.cancel_all();
             }
         }
     })
@@ -1367,6 +1427,79 @@ fn guard(cell: &ShellCell, command: &str) -> Result<(), DesktopError> {
             "the shell has not started yet".into(),
         )),
     }
+}
+
+/// A live read's arguments as the wire carries them, validated WHOLE at the
+/// reservation: the page's own read id and the target it names. A shape that does
+/// not parse reserves nothing — the command's own parser refuses it, and no entry
+/// can outlive an invoke the command will never run.
+#[derive(Deserialize)]
+struct LiveReadArgs {
+    #[serde(rename = "readId")]
+    read_id: ReadId,
+    #[serde(rename = "target")]
+    _target: String,
+}
+
+/// Capture before the lock gate, reserve after it, then demand that same stamp
+/// at the registry join. Even a whole lock/unlock between gate and reservation
+/// cannot admit the old request under a new stamp. The lock's refusal has priority
+/// over the captured fence verdict; malformed arguments never own an id.
+fn admit_command(cell: &ShellCell, command: &str, payload: &InvokeBody) -> Result<(), UiError> {
+    const LIVE_READS: [&str; 3] = ["cluster_status", "cluster_top", "platform_show"];
+    if !LIVE_READS.contains(&command) {
+        return guard(cell, command).map_err(|error| error.to_ui());
+    }
+    let Some(shell) = cell.get() else {
+        return guard(cell, command).map_err(|error| error.to_ui());
+    };
+    let captured = shell.reads.foreground_ticket();
+    #[cfg(test)]
+    {
+        let hook = shell.before_live_gate.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook(shell);
+        }
+    }
+    guard(cell, command).map_err(|error| error.to_ui())?;
+    let stamp = match captured {
+        Ok(stamp) => stamp,
+        // The fence's exact refusal and the lock's own answer, at the boundary.
+        Err(crate::read_registry::JoinError::Refused(refused)) => return Err(refused),
+        Err(crate::read_registry::JoinError::Closed | crate::read_registry::JoinError::Stale) => {
+            return Err(crate::read_commands::closed(shell));
+        }
+    };
+    let args = match payload {
+        InvokeBody::Json(value) => serde_json::from_value::<LiveReadArgs>(value.clone()),
+        InvokeBody::Raw(_) => Err(serde::de::Error::custom(
+            "a live read's arguments arrive as JSON",
+        )),
+    };
+    let Ok(args) = args else {
+        // No well-formed read, no ownership: the command's own parser answers this.
+        return Ok(());
+    };
+    // A ReadId crosses to JavaScript, so only a JS-safe integer owns a read:
+    // an unsafe id reserves nothing, and the command refuses it as unowned.
+    if args.read_id.0 > (1 << 53) - 1 {
+        return Ok(());
+    }
+    shell
+        .page_reads
+        .reserve(args.read_id, stamp)
+        .map_err(|why| UiError {
+            code: Some(apprafter_desktop_ipc::errors::INTERNAL.to_string()),
+            message: match why {
+                crate::read_requests::ReserveError::Duplicate => format!(
+                    "read {} is already running: cancel it first, or pick another id",
+                    args.read_id.0
+                ),
+            },
+            help: None,
+            causes: Vec::new(),
+            fields: Default::default(),
+        })
 }
 
 /// Make `shell` the one the gate (through `cell`) and the commands (as state) use. Call it

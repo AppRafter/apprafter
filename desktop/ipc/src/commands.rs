@@ -51,6 +51,17 @@ pub const COMMANDS: &[&str] = &[
     "op_recovery_key_saved",
     "op_plan_lock_finish",
     "op_plan_lock_off",
+    // D.5: live reads, node status, notifier and inbox (overview §4.12; WI-813).
+    "cluster_status",
+    "cluster_top",
+    "platform_show",
+    "read_cancel",
+    "op_start_node_status",
+    "notifier_info",
+    "notifier_set_target",
+    "inbox_list",
+    "inbox_mark",
+    "inbox_mark_all_read",
 ];
 
 /// What a locked app still answers; everything else is `apprafter::desktop::locked`.

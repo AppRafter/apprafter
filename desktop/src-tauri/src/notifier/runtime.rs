@@ -230,10 +230,22 @@ impl NotifierRuntime {
     }
 
     /// The tests' stand-in for the thread's own service handle, so the
-    /// wind-down's cleanup can be exercised without a live scheduler.
+    /// wind-down's cleanup can be exercised without a live scheduler. Also
+    /// the command handlers' seam (WI-813 A2): a real exclusive service on
+    /// an owned root, retained so `service()` hands it to the handlers —
+    /// the very access the started thread grants.
     #[cfg(test)]
-    fn retain_service_for_test(&self, service: Arc<NotifierService>) {
+    pub(crate) fn retain_service_for_test(&self, service: Arc<NotifierService>) {
         self.hold().service = Some(service);
+    }
+
+    /// The retained test handle goes: the exclusive lock releases with the
+    /// last owner, so a test can reopen the same root/key and prove the
+    /// durable read-state survived (WI-813 correction pass). Test-only.
+    #[cfg(test)]
+    pub(crate) fn release_service_for_test(&self) {
+        let service = self.hold().service.take();
+        drop(service);
     }
 
     /// A failed scheduler's wind-down: every retained handle goes (the

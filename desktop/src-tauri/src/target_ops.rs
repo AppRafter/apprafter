@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use apprafter_core::doctor::{self, DoctorArgs, DoctorTarget};
 use apprafter_core::machine::{self, CatalogueSource, RegionLatency};
+use apprafter_core::node::{self, SshShells};
 use apprafter_core::session::{self, WhoamiReport};
 use apprafter_core::ssh::{self, SshKeyCandidate, SshKeyInfo};
 use apprafter_core::target::{
@@ -32,7 +33,7 @@ use apprafter_core::target::{
 use apprafter_core::tools::{self, ToolchainReport};
 use apprafter_core::{
     CancellationToken, Context, CoreError, CoreResult, Outcome, Plan, Reporter, SecretString,
-    TargetRef,
+    TargetRef, UiError,
 };
 use apprafter_desktop_ipc::{
     CatalogueSourceArg, DraftId, OpId, PlanView, TargetAddArgs, TokenVerified,
@@ -297,6 +298,51 @@ pub fn start_whoami(shell: &Shell) -> Result<OpId, DesktopError> {
         None,
         |ctx, _, cancel| session::whoami(ctx, cancel),
     )
+}
+
+/// `node status` on the named target (overview §4.12): an operation the page follows
+/// (`op_subscribe`) and cancels (`op_cancel`), over Core's own [`node::status`] with
+/// the shell's [`SshShells`] — the CLI's one reader, no second engine, no new SSH
+/// factory. Called from the SYNCHRONOUS command wrapper, it captures the foreground
+/// admission ticket and registers the operation in one synchronous step (no async
+/// gap between capture and registration), then the executor — retaining the existing
+/// OpId/Outcome API — rechecks the captured ticket BEFORE the tool context
+/// materializes, resolves [`Shell::tool_context_later`] on the operation's own
+/// thread (the ssh binary is found through it, as doctor's is), and checks the
+/// cancellation again before the named target and Core. A lock that closed and, if
+/// it reopened, reopened between capture and execution rejects its own ticket; the
+/// hook cancels every operation registered before the lock. `TargetRef` resolves at
+/// execution, against the store as it is then.
+pub fn start_node_status(shell: &Shell, name: String) -> Result<OpId, UiError> {
+    let stamp = shell.reads.foreground_ticket().map_err(|why| match why {
+        crate::read_registry::JoinError::Refused(refused) => refused,
+        crate::read_registry::JoinError::Closed | crate::read_registry::JoinError::Stale => {
+            crate::read_commands::closed(shell)
+        }
+    })?;
+    let reads = Arc::clone(&shell.reads);
+    let context = shell.tool_context_later();
+    let title = format!("Node status · {name}");
+    let node_name = name.clone();
+    let executor: Executor = Box::new(move |_reporter, cancel| {
+        // The captured ticket, rechecked BEFORE the tool context materializes
+        // (WI-813 correction pass), then the read's own cancellation.
+        if !reads.foreground_ticket_valid(stamp) {
+            return Err(CoreError::Cancelled);
+        }
+        cancel.check()?;
+        let ctx = context();
+        cancel.check()?;
+        let named = TargetRef::named(&ctx, &node_name)?;
+        let shells = SshShells::new(&ctx);
+        let report = node::status(&ctx, &named, &shells, cancel)?;
+        Ok(Outcome::Completed {
+            result: to_json(&report),
+        })
+    });
+    shell
+        .start_read(title, Some(name), executor)
+        .map_err(|e| e.to_ui())
 }
 
 /// Plan adding a target with the token a verify left in `args.draft_id` (Bounded). The draft

@@ -8,17 +8,24 @@ import type { CatalogueSourceArg } from './generated/CatalogueSourceArg';
 import type { COMMANDS } from './generated/commands';
 import type { DraftId } from './generated/DraftId';
 import { DESKTOP_ERROR_CODES } from './generated/errors';
+import type { InboxId } from './generated/InboxId';
+import type { InboxItem } from './generated/InboxItem';
+import type { LiveRead } from './generated/LiveRead';
 import type { LockOffPlan } from './generated/LockOffPlan';
 import type { LockOnPlan } from './generated/LockOnPlan';
 import type { LockSectionInfo } from './generated/LockSectionInfo';
 import type { LockState } from './generated/LockState';
+import type { NotifierInfo } from './generated/NotifierInfo';
 import type { OpEvent } from './generated/OpEvent';
 import type { OpId } from './generated/OpId';
 import type { OpSummary } from './generated/OpSummary';
 import type { PlanView } from './generated/PlanView';
+import type { PlatformReport } from './generated/PlatformReport';
+import type { ReadId } from './generated/ReadId';
 import type { Settings } from './generated/Settings';
 import type { SshKeyCandidate } from './generated/SshKeyCandidate';
 import type { SshKeyInfo } from './generated/SshKeyInfo';
+import type { StatusReport } from './generated/StatusReport';
 import type { Subscribed } from './generated/Subscribed';
 import type { SubscriptionId } from './generated/SubscriptionId';
 import type { TargetAddArgs } from './generated/TargetAddArgs';
@@ -26,6 +33,7 @@ import type { TargetListReport } from './generated/TargetListReport';
 import type { TargetReport } from './generated/TargetReport';
 import type { Theme } from './generated/Theme';
 import type { ToolchainReport } from './generated/ToolchainReport';
+import type { TopRead } from './generated/TopRead';
 import type { UiError } from './generated/UiError';
 import type { WhoamiReport } from './generated/WhoamiReport';
 
@@ -75,6 +83,17 @@ export const API_COMMANDS = [
   'op_recovery_key_saved',
   'op_plan_lock_finish',
   'op_plan_lock_off',
+  // D.5: live reads, node status, notifier and inbox (overview §4.12; WI-813).
+  'cluster_status',
+  'cluster_top',
+  'platform_show',
+  'read_cancel',
+  'op_start_node_status',
+  'notifier_info',
+  'notifier_set_target',
+  'inbox_list',
+  'inbox_mark',
+  'inbox_mark_all_read',
 ] as const satisfies readonly (typeof COMMANDS)[number][];
 
 export type ApiCommand = (typeof API_COMMANDS)[number];
@@ -281,3 +300,40 @@ export const opPlanLockFinish = (password: string, recovery: string) =>
  * `needsKey` whether it uses the shared age key (only for a cache).
  */
 export const opPlanLockOff = () => call<LockOffPlan>('op_plan_lock_off');
+
+// D.5: live reads, node status, notifier and inbox (overview §4.12, §4.6). A live read names its
+// target and its own `readId`, and answers the read's `LiveRead` — a read that failed (an
+// unknown target among them) is an ANSWER: its Core-classified reach with no report. Only a
+// command refusal is a rejection: the lock (`locked`), a quitting app (`closing`), the startup
+// fence (`outside_sandbox`), a read id that is not an owned read (`internal`), or a cancel —
+// which is the cancelled error, never a failed reach. `readCancel` gives one of the page's own
+// reads up; an ended or unknown id is no error. `opStartNodeStatus` keeps the operation
+// lifecycle: follow the answer's OpId with `opSubscribe` and a `Channel<OpEvent>`; the finished
+// Outcome carries the NodeStatus, or the operation ends `failed` with the store's own refusal.
+// The notifier's and inbox's answers come from Rust's one notifier runtime; the hints
+// `pulse-changed`/`inbox-changed` say when to read again.
+
+/** One target's whole status read, owned by the page's `readId`. */
+export const clusterStatus = (target: string, readId: ReadId) =>
+  call<LiveRead<StatusReport>>('cluster_status', { target, readId });
+/** One target's whole `top` read, buckets and node lines included. */
+export const clusterTop = (target: string, readId: ReadId) =>
+  call<LiveRead<TopRead>>('cluster_top', { target, readId });
+/** One target's platform stack read; `report.stack` is null before a stack is bootstrapped. */
+export const platformShow = (target: string, readId: ReadId) =>
+  call<LiveRead<PlatformReport>>('platform_show', { target, readId });
+/** Cancel one of the page's own reads by its id; an ended or unknown id is no error. */
+export const readCancel = (readId: ReadId) => call<void>('read_cancel', { readId });
+/** Start `node status` on one named target; follow the OpId through `opSubscribe`. */
+export const opStartNodeStatus = (target: string) => call<OpId>('op_start_node_status', { target });
+/** The notifier's own state and one pulse per target it knows about. */
+export const notifierInfo = () => call<NotifierInfo>('notifier_info');
+/** Enable or disable one notifier target; the page hears `pulse-changed` on the real change. */
+export const notifierSetTarget = (target: string, enabled: boolean) =>
+  call<void>('notifier_set_target', { target, enabled });
+/** The whole inbox, read entries included; takes no target or filter argument. */
+export const inboxList = () => call<InboxItem[]>('inbox_list');
+/** Mark the named entries read or unread; ids are the store's own opaque strings. */
+export const inboxMark = (ids: InboxId[], read: boolean) => call<void>('inbox_mark', { ids, read });
+/** Mark every retained entry read; takes no target argument. */
+export const inboxMarkAllRead = () => call<void>('inbox_mark_all_read');

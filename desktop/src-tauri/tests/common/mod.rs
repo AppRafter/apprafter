@@ -123,6 +123,24 @@ pub fn rig(settings: Settings) -> Rig {
     rig_by(settings, Route::Prompt)
 }
 
+/// [`rig`], with the shell's ONE registry explicitly allowed to read this owned
+/// store (WI-813): the live reads' real adapter answers through it, the way the
+/// started app's registry does when the startup fence passes.
+#[allow(dead_code)]
+pub fn rig_live_reads(settings: Settings) -> Rig {
+    let tools = ToolSearchPath::known(Default::default(), PathSource::Explicit);
+    rig_on_with(
+        settings,
+        Route::Prompt,
+        tools,
+        "http://127.0.0.1:9",
+        app::ShellExtras {
+            live_read_permission: Some(Ok(())),
+            ..app::ShellExtras::default()
+        },
+    )
+}
+
 /// [`rig`], with an OS that verifies by `route`.
 pub fn rig_by(settings: Settings, route: Route) -> Rig {
     // The tool search path the context has: an empty one, set by the caller.
@@ -147,6 +165,23 @@ pub fn rig_with_api(settings: Settings, base_url: &str) -> Rig {
 /// The rig, its provider API at `api_base`: nothing answers at the default
 /// (`127.0.0.1:9`), so a test that reaches the provider by mistake fails rather than calls out.
 fn rig_on(settings: Settings, route: Route, tools: ToolSearchPath, api_base: &str) -> Rig {
+    rig_on_with(
+        settings,
+        route,
+        tools,
+        api_base,
+        app::ShellExtras::default(),
+    )
+}
+
+/// [`rig_on`], what only the running app knows of itself given whole (`extras`).
+fn rig_on_with(
+    settings: Settings,
+    route: Route,
+    tools: ToolSearchPath,
+    api_base: &str,
+    extras: app::ShellExtras,
+) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let store = SettingsStore::load(dir.path(), &SystemClock);
     store.set(settings).unwrap();
@@ -155,13 +190,14 @@ fn rig_on(settings: Settings, route: Route, tools: ToolSearchPath, api_base: &st
         prompts: AtomicUsize::new(0),
         checks: AtomicUsize::new(0),
     });
-    let shell = Shell::new(
+    let shell = Shell::new_with(
         store,
         auth.clone(),
         Arc::new(SystemClock),
         Context::for_desktop(dir.path().join("store"), api_base),
         tools,
         false,
+        extras,
         |_| {},
     );
     assert!(

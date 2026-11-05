@@ -1,0 +1,998 @@
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+//! The live-read command adapters' own proofs (WI-813 A1), over the shell's ONE
+//! registry through the WI-812 scripted-dispatcher seam (`ShellExtras::dispatcher`):
+//! the queued-phase cancel never starts a read, a page's `read_cancel` trips only
+//! its own interest while a joined consumer of the same shared run still answers,
+//! a duplicate active id is refused without replacing the original, an ended or
+//! unknown id's cancel is a no-op, the receipt stamp is the shell's clock while the
+//! dispatch sample stays on the accepted snapshot, a refused registry answers its
+//! exact refusal, and a lock mid-read cancels — never a fabricated answer. Every
+//! wait is event-driven (`test_wait::within`, the dispatcher's entry counter): a
+//! timeout fails the test, it never passes one (GOTCHA-556).
+
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread;
+use std::time::Duration;
+
+use apprafter_core::cancel::CancellationToken;
+use apprafter_core::cluster::ClusterReach;
+use apprafter_core::error::CoreError;
+use apprafter_core::platform::PlatformReport;
+use apprafter_core::status::{Health, Section, StatusReport, StatusSummary, TargetHeader};
+use apprafter_core::top::TopRead;
+use apprafter_core::{Context, PathSource, UiError};
+use apprafter_desktop_ipc::{InboxId, InboxItem, InboxKind, OpId, OpState, ReadId, Settings};
+use serde_json::json;
+
+use crate::app::ShellExtras;
+use crate::auth::FakeAuthenticator;
+use crate::env::ToolSearchPath;
+use crate::ops::test_clock::ManualClock;
+use crate::ops::test_wait::{within, LONG};
+use crate::read_requests::ReserveError;
+use crate::reads::{Dispatcher, ReadAnswer, ReadKind};
+use crate::settings::SettingsStore;
+
+use super::{cluster_status, platform_show, read_cancel};
+
+/// Where the fixtures' clocks start: the shell's receipt instants are measured
+/// against moves of this clock, never a wall clock.
+const T0: u64 = 1_700_000_000_000;
+
+/// A dispatcher that records its entries, holds the read until the test releases
+/// it, then answers with the one typed answer the test chose — the real command
+/// adapter over the shell's ONE registry, no live cluster anywhere.
+struct Scripted {
+    reads: AtomicUsize,
+    open: (Mutex<bool>, Condvar),
+    /// The status read's dispatch sample (WI-807): what the answer carries.
+    checked_at: u64,
+}
+
+impl Scripted {
+    fn new(checked_at: u64) -> Self {
+        Self {
+            reads: AtomicUsize::new(0),
+            open: (Mutex::new(false), Condvar::new()),
+            checked_at,
+        }
+    }
+
+    /// The test lets the read answer.
+    fn release(&self) {
+        let (open, wake) = &self.open;
+        *open.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        wake.notify_all();
+    }
+
+    fn hold(&self) {
+        // The gate's wait is bounded ONCE, by the test's own hang guard: a timeout
+        // is the test's failure, never a pass (GOTCHA-556) — no resetting strikes.
+        let (open, wake) = &self.open;
+        let mut o = open.lock().unwrap_or_else(PoisonError::into_inner);
+        let deadline = std::time::Instant::now() + LONG;
+        while !*o {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !left.is_zero(),
+                "the fixture's gate never opened — deadlock?"
+            );
+            let (guard, timeout) = wake
+                .wait_timeout(o, left.min(Duration::from_secs(1)))
+                .unwrap_or_else(PoisonError::into_inner);
+            o = guard;
+            let _ = timeout;
+        }
+    }
+}
+
+impl Dispatcher for Scripted {
+    fn read(
+        &self,
+        _target: &str,
+        kind: ReadKind,
+        _cancel: &CancellationToken,
+    ) -> Result<ReadAnswer, Arc<CoreError>> {
+        self.reads.fetch_add(1, SeqCst);
+        self.hold();
+        match kind {
+            ReadKind::Status => Ok(ReadAnswer::Status {
+                report: Box::new(status_report()),
+                checked_at: self.checked_at,
+            }),
+            ReadKind::Top => Ok(ReadAnswer::Top(TopRead::NoNodes)),
+            ReadKind::Platform => Ok(ReadAnswer::Platform(Box::new(PlatformReport {
+                stack: None,
+            }))),
+        }
+    }
+}
+
+/// A typed status report with the reach and health a test asks for: the header
+/// given, every cluster section not asked — what a read's answer moves whole.
+fn status_report_with(reach: ClusterReach, health: Health) -> StatusReport {
+    StatusReport {
+        target: TargetHeader {
+            name: "prod".into(),
+            cluster_name: None,
+            tier: None,
+            provider: None,
+        },
+        reach,
+        platform: Section::NotChecked,
+        backups: None,
+        apps: Section::NotChecked,
+        plans: Section::NotChecked,
+        summary: StatusSummary {
+            health,
+            approvals: None,
+            problem_apps: None,
+            platform_version: None,
+            upgrade_available: None,
+            node_disk_pressure: false,
+        },
+    }
+}
+
+/// The dispatcher's own answer: reached, of unknown health — the facts a read
+/// carries, never a fabricated verdict.
+fn status_report() -> StatusReport {
+    status_report_with(ClusterReach::Reached, Health::Unknown)
+}
+
+struct Rig {
+    shell: Arc<crate::app::Shell>,
+    clock: Arc<ManualClock>,
+    scripted: Arc<Scripted>,
+    _dir: tempfile::TempDir,
+}
+
+/// A shell whose ONE registry is allowed and scripted: the live-read permission is
+/// the extras' explicit `Ok(())` and the dispatcher is the fixture's — the same seam
+/// the runtime and the hook share.
+fn rig(checked_at: u64) -> Rig {
+    rig_with_permission(checked_at, Ok(()))
+}
+
+/// [`rig`], with the startup verdict a test needs: the fence's exact refusal for the
+/// refused-registry proof.
+fn rig_with_permission(checked_at: u64, permission: Result<(), UiError>) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::at(T0));
+    let store = SettingsStore::load(dir.path(), &*clock);
+    store
+        .set(Settings {
+            lock_on_start: false,
+            ..Settings::default()
+        })
+        .unwrap();
+    let scripted = Arc::new(Scripted::new(checked_at));
+    let shell = crate::app::Shell::new_with(
+        store,
+        Arc::new(FakeAuthenticator::new()),
+        clock.clone(),
+        Context::for_desktop(dir.path().join("store"), "http://127.0.0.1:9"),
+        ToolSearchPath::known(Default::default(), PathSource::Explicit),
+        false,
+        ShellExtras {
+            live_read_permission: Some(permission),
+            dispatcher: Some(scripted.clone()),
+            ..ShellExtras::default()
+        },
+        |_| {},
+    );
+    assert!(shell.auth.settled(LONG), "the authenticator never answered");
+    Rig {
+        shell,
+        clock,
+        scripted,
+        _dir: dir,
+    }
+}
+
+/// The fixture's dispatcher has entered the read: the event the tests wait on.
+fn entered(rig: &Rig) {
+    let deadline = std::time::Instant::now() + LONG;
+    while rig.scripted.reads.load(SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the read never started"
+        );
+        thread::yield_now();
+    }
+}
+
+/// The page's command on a thread of its own — the wrapper's blocking-pool
+/// hand-off, stood in by a thread so the test can hold the read meanwhile.
+fn run<T, F>(work: F) -> mpsc::Receiver<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = sender.send(work());
+    });
+    receiver
+}
+
+/// The cancelled error's exact code — the one answer a cancelled read may give.
+fn cancelled_code() -> &'static str {
+    "apprafter::op::cancelled"
+}
+
+#[test]
+fn d5_command_a_queued_cancel_ends_the_read_before_the_registry_sees_it() {
+    let rig = rig(1_000);
+    let id = ReadId(7);
+    reserve_at_dispatch(&rig, id);
+    // The page cancelled while the command was still queued (Tauri polls the
+    // spawned future at an arbitrary later time).
+    rig.shell.page_reads.cancel(id);
+    let answer = within("the queued read", {
+        let shell = Arc::clone(&rig.shell);
+        move || cluster_status(&shell, "prod".into(), id)
+    });
+    let Err(ui) = answer else {
+        panic!("a queued-cancelled read answered {answer:?}");
+    };
+    assert_eq!(ui.code.as_deref(), Some(cancelled_code()), "{ui:?}");
+    assert_eq!(
+        rig.scripted.reads.load(SeqCst),
+        0,
+        "the cancelled read never started"
+    );
+    // The ownership ended with the answer: the id is free again.
+    reserve_at_dispatch(&rig, id);
+}
+
+#[test]
+fn d5_command_read_cancel_trips_only_this_interest_and_a_joined_consumer_still_answers() {
+    let rig = rig(1_000);
+    let id = ReadId(11);
+    reserve_at_dispatch(&rig, id);
+    // PAGE FIRST: the page's command starts the run and is IN the read (the
+    // fixture's dispatcher entered) before any other consumer exists.
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || cluster_status(&shell, "prod".into(), id)
+    });
+    entered(&rig);
+    // Only then the notifier-class consumer joins the SAME target×kind run —
+    // the coalescing key never names the class (O-d1).
+    let consumer = rig
+        .shell
+        .reads
+        .join_class(
+            crate::read_interest::InterestClass::Notifier,
+            "prod",
+            ReadKind::Status,
+        )
+        .expect("the notifier class is admitted");
+    let (answer_sender, answer) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = answer_sender.send(format!("{:?}", consumer.wait()));
+    });
+    // One shared read for both interests.
+    assert_eq!(rig.scripted.reads.load(SeqCst), 1, "the read coalesced");
+    // The page cancels; the shared read is NOT cancelled with it — the gate
+    // stays shut until after both answers have landed.
+    rig.shell.page_reads.cancel(id);
+    let Err(ui) = page
+        .recv_timeout(LONG)
+        .expect("the page's command finished")
+    else {
+        panic!("a cancelled read answered Ok");
+    };
+    assert_eq!(ui.code.as_deref(), Some(cancelled_code()), "{ui:?}");
+    // The read keeps running for its remaining consumer: releasing it answers
+    // the joined interest's wait — the last-interest release is the registry's
+    // job, and it never happened here.
+    rig.scripted.release();
+    let heard = answer.recv_timeout(LONG).expect("the consumer finished");
+    assert!(heard.contains("Made"), "the consumer heard {heard}");
+    assert_eq!(
+        rig.scripted.reads.load(SeqCst),
+        1,
+        "the shared read never restarted for the consumer"
+    );
+    // The page's ownership ended with its cancelled answer.
+    reserve_at_dispatch(&rig, id);
+}
+
+#[test]
+fn d5_command_a_duplicate_active_id_is_refused_without_replacing_the_original() {
+    let rig = rig(1_000);
+    let id = ReadId(3);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || cluster_status(&shell, "prod".into(), id)
+    });
+    entered(&rig);
+    // The same id while the first read is active: refused — the original is
+    // never replaced (B20). The refusal is id-keyed; any stamp asks it.
+    assert_eq!(
+        rig.shell.page_reads.reserve(id, 0),
+        Err(ReserveError::Duplicate),
+        "a duplicate active id was admitted"
+    );
+    rig.scripted.release();
+    let answer = page.recv_timeout(LONG).expect("the original finished");
+    let Ok(envelope) = answer else {
+        panic!("the original read answered {answer:?}");
+    };
+    assert!(envelope.report.is_some(), "{envelope:?}");
+    // The ended read freed its id; a fresh one may own it now.
+    reserve_at_dispatch(&rig, id);
+}
+
+#[test]
+fn d5_command_an_ended_or_unknown_cancel_is_a_no_op() {
+    let rig = rig(1_000);
+    // An id no read ever owned.
+    read_cancel(&rig.shell, ReadId(99)).unwrap();
+    // A read that ran and answered: its cancel is nothing, and its id is free.
+    let id = ReadId(5);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || platform_show(&shell, "prod".into(), id)
+    });
+    entered(&rig);
+    rig.scripted.release();
+    let answer = page.recv_timeout(LONG).expect("the read finished");
+    assert!(answer.is_ok(), "{answer:?}");
+    read_cancel(&rig.shell, id).unwrap();
+    reserve_at_dispatch(&rig, id);
+}
+
+#[test]
+fn d5_command_the_receipt_stamp_is_the_shells_clock_and_the_sample_stays() {
+    // The read's dispatch sample is 1_000; the shell's clock reads 5_000 by the
+    // time the answer is received.
+    let rig = rig(1_000);
+    let id = ReadId(21);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || cluster_status(&shell, "prod".into(), id)
+    });
+    entered(&rig);
+    rig.clock.set(5_000);
+    rig.scripted.release();
+    let Ok(envelope) = page.recv_timeout(LONG).expect("the read finished") else {
+        panic!("the read answered cancelled");
+    };
+    assert_eq!(
+        envelope.at, 5_000,
+        "the envelope's at is the receipt, never the sample"
+    );
+    // The registry's acceptance owns the snapshot: the dispatch sample stays
+    // there, never restamped by the command (WI-807/809).
+    let snapshot = rig
+        .shell
+        .reads
+        .status_snapshot("prod")
+        .expect("an accepted status answer");
+    assert_eq!(snapshot.checked_at, 1_000, "{snapshot:?}");
+    assert!(snapshot.fresh);
+}
+
+#[test]
+fn d5_command_a_lock_cycle_between_capture_and_reserve_makes_the_join_stale() {
+    // The authority's gate→reserve schedule, materialized deterministically: the
+    // wrapper samples the admission stamp at dispatch; a lock (and its unlock,
+    // from the idle ticker's or the session's own thread) can pass through before
+    // the reservation inserts its uncancelled entry. The join then demands the
+    // CAPTURED stamp under the registry's hold: stale — the read never spawns,
+    // and its answer is the exact cancelled error even though the app is
+    // unlocked again.
+    let rig = rig(1_000);
+    let id = ReadId(61);
+    let stamp = rig.shell.reads.foreground_ticket().expect("admitted");
+    rig.shell.lock_now();
+    rig.shell.unlock().expect("the fake owner unlocked");
+    rig.shell.page_reads.reserve(id, stamp).unwrap();
+    let answer = within("the stale read", {
+        let shell = Arc::clone(&rig.shell);
+        move || cluster_status(&shell, "prod".into(), id)
+    });
+    let Err(ui) = answer else {
+        panic!("a stale-capture read answered {answer:?}");
+    };
+    assert_eq!(ui.code.as_deref(), Some(cancelled_code()), "{ui:?}");
+    assert_eq!(
+        rig.scripted.reads.load(SeqCst),
+        0,
+        "the stale-capture read never started"
+    );
+    // The world's CURRENT stamp admits fresh reads after the cycle.
+    reserve_at_dispatch(&rig, id);
+    rig.shell.page_reads.cancel(id);
+}
+
+#[test]
+fn d5_command_a_lock_mid_read_cancels_and_never_shows_an_answer() {
+    let rig = rig(1_000);
+    let id = ReadId(41);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || cluster_status(&shell, "prod".into(), id)
+    });
+    entered(&rig);
+    // The hook's files-lock act: the foreground class closes, the interest goes.
+    rig.shell.reads.close_foreground();
+    let Err(ui) = page.recv_timeout(LONG).expect("the read finished") else {
+        panic!("a closed world answered with a report");
+    };
+    assert_eq!(ui.code.as_deref(), Some(cancelled_code()), "{ui:?}");
+    // The fixture's read still unwinds now that the test has its answer.
+    rig.scripted.release();
+}
+
+#[test]
+fn d5_command_the_lock_hook_cancels_a_queued_request_before_the_registry_sees_it() {
+    let rig = rig(1_000);
+    let id = ReadId(51);
+    reserve_at_dispatch(&rig, id);
+    // The shell itself locks: the hook ends the page's reads — the queued one
+    // included, before it ever reaches the registry (rapid lock/unlock included:
+    // the reservation is tripped, so a body that polls after an unlock still
+    // answers the cancel, never a fresh read).
+    rig.shell.lock_now();
+    let answer = within("the hook-cancelled read", {
+        let shell = Arc::clone(&rig.shell);
+        move || cluster_status(&shell, "prod".into(), id)
+    });
+    let Err(ui) = answer else {
+        panic!("a hook-cancelled read answered {answer:?}");
+    };
+    assert_eq!(ui.code.as_deref(), Some(cancelled_code()), "{ui:?}");
+    assert_eq!(
+        rig.scripted.reads.load(SeqCst),
+        0,
+        "the hook-cancelled read never started"
+    );
+    // The ended ownership freed the id: unlocked again, a fresh capture owns it.
+    rig.shell.unlock().expect("the fake owner unlocked");
+    reserve_at_dispatch(&rig, id);
+}
+
+/// The fixture's exclusive service key: sixteen ASCII lower-hex bytes, the
+/// accepted shape.
+const SERVICE_KEY: [u8; 16] = *b"0123456789abcdef";
+
+/// The dispatch boundary's own two steps, replayed exactly: capture the admission
+/// stamp under the registry's guard, then own the id. Every reservation a test
+/// makes goes through here, so the join's captured-stamp demand is exercised in
+/// every oracle.
+fn reserve_at_dispatch(rig: &Rig, id: ReadId) {
+    let stamp = rig
+        .shell
+        .reads
+        .foreground_ticket()
+        .expect("admitted at dispatch");
+    rig.shell
+        .page_reads
+        .reserve(id, stamp)
+        .expect("the id is free");
+}
+
+/// The node command's real body on the rig: the operation it registered.
+fn target_ops_start(rig: &Rig, name: &str) -> Result<OpId, UiError> {
+    crate::target_ops::start_node_status(&rig.shell, name.to_string())
+}
+
+#[test]
+fn d5_command_a_node_op_reports_a_missing_target_on_its_lifecycle() {
+    let rig = rig(1_000);
+    // The real command on the rig's owned store: the operation registers, the
+    // executor rechecks its ticket, Core resolves the target against the store
+    // as it is — and a name it does not hold ends the operation failed, its own
+    // typed refusal on the page's lifecycle (no SSH, no provider anywhere).
+    let op = target_ops_start(&rig, "ghost").expect("the op started");
+    let ended = |rig: &Rig, op: OpId| {
+        let deadline = std::time::Instant::now() + LONG;
+        loop {
+            let Some(state) = rig
+                .shell
+                .ops
+                .list()
+                .into_iter()
+                .find(|row| row.op_id == op)
+                .map(|row| row.state)
+            else {
+                panic!("the op vanished from the list");
+            };
+            if state != OpState::Running {
+                return state;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the node op never ended"
+            );
+            thread::yield_now();
+        }
+    };
+    assert_eq!(
+        ended(&rig, op),
+        OpState::Failed,
+        "the refused target's op must end failed"
+    );
+}
+
+/// The real Core path, including its provider lookup and context-resolved SSH.
+/// Only this owned executable runs; it uses shell builtins and blocks on a FIFO.
+#[cfg(unix)]
+#[test]
+fn d5_command_lock_and_quit_cancel_real_node_status_in_the_resolved_ssh() {
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+
+    for quitting in [false, true] {
+        let root = cli_core::owner_only::temp_dir("d5-node-command-").unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let ssh = bin.join("ssh");
+        std::fs::write(&ssh, "#!/bin/sh\ncase \"$1\" in __probe) exit 0;; esac\nprintf '%s' \"$PATH\" > \"${0%/*}/path\"\n: > \"${0%/*}/started\"\nread value < \"${0%/*}/hold\"\n").unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let fifo = std::ffi::CString::new(bin.join("hold").as_os_str().as_bytes()).unwrap();
+        // SAFETY: a live NUL-terminated path in this test's owned directory.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let deadline = std::time::Instant::now() + LONG;
+        loop {
+            match std::process::Command::new(&ssh).arg("__probe").status() {
+                Err(error) if error.raw_os_error() == Some(26) => {
+                    assert!(std::time::Instant::now() < deadline, "fixture remains busy");
+                    thread::yield_now();
+                }
+                result => {
+                    assert!(result.unwrap().success());
+                    break;
+                }
+            }
+        }
+        let mut server = mockito::Server::new();
+        let route = server.mock("GET", "/v1/servers/42")
+            .match_header("authorization", "Bearer fixture-token")
+            .with_status(200)
+            .with_body(json!({"server": {"id":42,"name":"prod-node","status":"running","labels":{},"public_net":{"ipv4":{"ip":"203.0.113.10"},"ipv6":{"ip":"2001:db8:1::/64"}}}}).to_string())
+            .expect(1).create();
+        let config = root.path().join("store");
+        let context = Context::for_desktop(config.clone(), &server.url())
+            .with_home_dir(Some(root.path().join("home")))
+            .with_request_timeout(Duration::from_secs(60));
+        cli_core::save_target(
+            &context.store(),
+            &cli_core::Target {
+                name: "prod".into(),
+                config: cli_core::TargetConfig {
+                    provider: "hetzner-cloud".into(),
+                    ..Default::default()
+                },
+                credentials: cli_core::TargetCredentials {
+                    hetzner_token: Some("fixture-token".into()),
+                },
+            },
+        )
+        .unwrap();
+        let state = config.join("state/prod/.apprafter");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join("state.json"),
+            r#"{"hetzner_cloud":{"server_id":42,"server_name":"prod-node"}}"#,
+        )
+        .unwrap();
+        let clock = Arc::new(ManualClock::at(T0));
+        let settings = SettingsStore::load(root.path(), &*clock);
+        settings
+            .set(Settings {
+                lock_on_start: false,
+                ..Settings::default()
+            })
+            .unwrap();
+        let shell = crate::app::Shell::new_with(
+            settings,
+            Arc::new(FakeAuthenticator::new()),
+            clock,
+            context,
+            ToolSearchPath::known(bin.clone().into_os_string(), PathSource::LoginShell),
+            false,
+            ShellExtras {
+                live_read_permission: Some(Ok(())),
+                ..ShellExtras::default()
+            },
+            |_| {},
+        );
+        assert!(shell.auth.settled(LONG));
+        let op = crate::target_ops::start_node_status(&shell, "prod".into()).unwrap();
+        let deadline = std::time::Instant::now() + LONG;
+        while !bin.join("started").exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "real node did not reach fixture SSH: {:?}",
+                shell.ops.list()
+            );
+            thread::yield_now();
+        }
+        assert_eq!(
+            std::fs::read_to_string(bin.join("path")).unwrap(),
+            bin.to_string_lossy()
+        );
+        if quitting {
+            // begin_quit only closes admission; the exit path owns cancellation
+            // and draining of already-running operations.
+            shell.on_exit();
+            assert!(shell.quitting());
+        } else {
+            let locked = shell.lock_now();
+            assert!(
+                shell.lock.is_locked(),
+                "lock did not take effect: {locked:?}"
+            );
+        }
+        loop {
+            let row = shell
+                .ops
+                .list()
+                .into_iter()
+                .find(|row| row.op_id == op)
+                .unwrap();
+            if row.state != OpState::Running {
+                assert_eq!(
+                    row.state,
+                    OpState::Cancelled,
+                    "a timeout or failure is not cancellation"
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "real node SSH did not cancel (quit={quitting}): {:?}",
+                shell.ops.list()
+            );
+            thread::yield_now();
+        }
+        route.assert();
+    }
+}
+
+fn ipc_window(
+    shell: Arc<crate::app::Shell>,
+) -> (
+    tauri::App<tauri::test::MockRuntime>,
+    tauri::WebviewWindow<tauri::test::MockRuntime>,
+) {
+    let cell = crate::app::ShellCell::default();
+    let app = crate::app::builder(tauri::test::mock_builder(), cell.clone())
+        .build(tauri::generate_context!())
+        .unwrap();
+    crate::app::install(&app, &cell, shell).unwrap();
+    let window = tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+        .build()
+        .unwrap();
+    (app, window)
+}
+
+fn invoke(
+    window: &tauri::WebviewWindow<tauri::test::MockRuntime>,
+    cmd: &str,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, serde_json::Value> {
+    tauri::test::get_ipc_response(
+        window,
+        tauri::webview::InvokeRequest {
+            cmd: cmd.into(),
+            callback: tauri::ipc::CallbackFn(0),
+            error: tauri::ipc::CallbackFn(1),
+            url: (if cfg!(windows) {
+                "http://tauri.localhost"
+            } else {
+                "tauri://localhost"
+            })
+            .parse()
+            .unwrap(),
+            body: tauri::ipc::InvokeBody::Json(args),
+            headers: Default::default(),
+            invoke_key: tauri::test::INVOKE_KEY.into(),
+        },
+    )
+    .map(|body| body.deserialize().unwrap())
+}
+
+#[test]
+fn d5_command_actual_invoke_carries_admission_across_the_lock_gate() {
+    let rig = rig(1_000);
+    let (_app, window) = ipc_window(Arc::clone(&rig.shell));
+    *rig.shell.before_live_gate.lock().unwrap() = Some(Box::new(|shell| {
+        shell.lock_now();
+        shell.unlock().unwrap();
+    }));
+    let error = invoke(
+        &window,
+        "cluster_status",
+        json!({"target":"prod","readId":71}),
+    )
+    .unwrap_err();
+    assert_eq!(error["code"], cancelled_code());
+    assert_eq!(rig.scripted.reads.load(SeqCst), 0);
+    reserve_at_dispatch(&rig, ReadId(71));
+}
+
+#[test]
+fn d5_command_actual_invoke_duplicates_and_malformed_args_preserve_the_original() {
+    let rig = rig(1_000);
+    let (_app, window) = ipc_window(Arc::clone(&rig.shell));
+    let pending = run({
+        let window = window.clone();
+        move || {
+            invoke(
+                &window,
+                "cluster_status",
+                json!({"target":"prod","readId":81}),
+            )
+        }
+    });
+    entered(&rig);
+    let duplicate =
+        invoke(&window, "cluster_top", json!({"target":"prod","readId":81})).unwrap_err();
+    assert_eq!(duplicate["code"], "apprafter::desktop::internal");
+    assert!(invoke(&window, "cluster_status", json!({"target":42,"readId":81})).is_err());
+    assert!(invoke(&window, "cluster_status", json!({"readId":82})).is_err());
+    reserve_at_dispatch(&rig, ReadId(82));
+    rig.scripted.release();
+    assert!(pending.recv_timeout(LONG).unwrap().unwrap()["report"].is_object());
+    reserve_at_dispatch(&rig, ReadId(81));
+}
+
+#[test]
+fn d5_command_the_node_ticket_rejects_a_start_after_a_lock_and_a_stale_stamp() {
+    let rig = rig(1_000);
+    // A ticket on the open world...
+    let stamp = rig.shell.reads.foreground_ticket().expect("admitted");
+    assert!(rig.shell.reads.foreground_ticket_valid(stamp));
+    // ...ends at the lock: the stamp moves, the ticket is stale, and a start
+    // that asks now is refused for the lock's own reason — never a read of a
+    // closed world.
+    rig.shell.lock_now();
+    assert!(
+        !rig.shell.reads.foreground_ticket_valid(stamp),
+        "the lock left the ticket valid"
+    );
+    let refused = target_ops_start(&rig, "ghost").unwrap_err();
+    assert_eq!(
+        refused.code.as_deref(),
+        Some("apprafter::desktop::locked"),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn d5_command_the_notifier_answers_honestly_and_the_real_service_persists_the_marks() {
+    let rig = rig(1_000);
+    // Before the runtime has answered: the honest fixed refusal, never an
+    // invented healthy state and never an empty inbox.
+    let info = crate::read_commands::notifier_info(&rig.shell).unwrap_err();
+    assert_eq!(info.code.as_deref(), Some("apprafter::desktop::internal"));
+    assert!(info.message.contains("has not answered yet"), "{info:?}");
+    crate::read_commands::inbox_list(&rig.shell).unwrap_err();
+    // The one exclusive service the runtime would have opened — here a real
+    // one on an owned root, retained on the runtime so the handlers reach it
+    // exactly as the started thread grants it. The root is owner-only from
+    // its creation (the fixture roots' own maker), as the service demands.
+    let root = cli_core::owner_only::temp_dir("read-commands-test").expect("an owned root");
+    let service = Arc::new(
+        crate::notifier::service::NotifierService::open(
+            root.path(),
+            crate::notifier::inbox::StoreKey::from_bytes(&SERVICE_KEY).unwrap(),
+        )
+        .expect("the owned root's service"),
+    );
+    rig.shell
+        .notifier
+        .retain_service_for_test(Arc::clone(&service));
+    // The real snapshot of a real (empty) store: honestly empty, carried.
+    assert_eq!(
+        crate::read_commands::inbox_list(&rig.shell).unwrap(),
+        Vec::<InboxItem>::new()
+    );
+    // A real preference, persisted by the exclusive service and read back
+    // through its own snapshot.
+    crate::read_commands::notifier_set_target(&rig.shell, "prod".into(), false).unwrap();
+    assert!(
+        !service.toggle_snapshot().enabled("prod", None),
+        "the preference did not persist"
+    );
+    // Marks on ids the store does not hold: a no-op success, the store's own
+    // answer.
+    crate::read_commands::inbox_mark(&rig.shell, vec![InboxId("absent".into())], true).unwrap();
+    crate::read_commands::inbox_mark_all_read(&rig.shell).unwrap();
+}
+
+/// The store's own unreachable sentence for the NAMED target, for the observation
+/// samples that mint its offline entry: the engine matches the report's header
+/// target against the observed one.
+fn unreachable_report(target: &str, at: u64) -> crate::notifier::reader::SampledReport {
+    let mut report = status_report_with(
+        ClusterReach::Unreachable {
+            error: UiError {
+                code: Some("apprafter::cluster::kube_failed".into()),
+                message: "no answer within the bound".into(),
+                help: None,
+                causes: Vec::new(),
+                fields: Default::default(),
+            },
+        },
+        Health::Failing,
+    );
+    report.target.name = target.to_string();
+    crate::notifier::reader::SampledReport {
+        report,
+        checked_at: at,
+    }
+}
+
+#[test]
+fn d5_command_the_inbox_survives_a_restart_with_its_read_state() {
+    let rig = rig(1_000);
+    let root = cli_core::owner_only::temp_dir("read-commands-restart").unwrap();
+    let key = crate::notifier::inbox::StoreKey::from_bytes(&SERVICE_KEY).unwrap();
+    let service = Arc::new(
+        crate::notifier::service::NotifierService::open(root.path(), key.clone())
+            .expect("the owned root's service"),
+    );
+    rig.shell
+        .notifier
+        .retain_service_for_test(Arc::clone(&service));
+
+    // ≥2 REAL entries, minted by the service's own observation pipeline: two
+    // unreachable actual checks per target make each target offline — one row
+    // per target, the reach-episode fold keeping a target's episode history in
+    // its own row.
+    let cadence = 60_000;
+    let observe = |service: &Arc<crate::notifier::service::NotifierService>,
+                   target: &str,
+                   report: StatusReport,
+                   at: u64| {
+        service
+            .observe(
+                target,
+                crate::notifier::service::ObserveInput {
+                    sampled: &crate::notifier::reader::SampledReport {
+                        report,
+                        checked_at: at,
+                    },
+                    effective_cadence_ms: cadence,
+                    found_at: at,
+                    mode: crate::notifier::engine::ObservationMode::ActualCheck {
+                        effective_cadence_ms: cadence,
+                    },
+                    cause: None,
+                    last_contact: None,
+                },
+            )
+            .expect("the observation commits");
+    };
+    let first = unreachable_report("prod", 1_700_000_200_000);
+    observe(&service, "prod", first.report, first.checked_at);
+    let second = unreachable_report("prod", 1_700_000_260_000);
+    observe(&service, "prod", second.report, second.checked_at);
+    let third = unreachable_report("staging", 1_700_000_320_000);
+    observe(&service, "staging", third.report, third.checked_at);
+    let fourth = unreachable_report("staging", 1_700_000_380_000);
+    observe(&service, "staging", fourth.report, fourth.checked_at);
+
+    // The real handler lists the real, nonempty inbox.
+    let items = crate::read_commands::inbox_list(&rig.shell).unwrap();
+    assert!(
+        items.len() >= 2,
+        "the pipeline minted the entries: {items:?}"
+    );
+    let offline = items
+        .iter()
+        .find(|entry| entry.target == "prod" && entry.kind == InboxKind::Offline)
+        .expect("prod's offline entry");
+    assert!(!offline.read, "a new entry is unread");
+    let offline_id = offline.id.clone();
+
+    // Real marks through the handlers: INDIVIDUAL true AND false, per entry.
+    let staging_id = items
+        .iter()
+        .find(|entry| entry.target == "staging")
+        .expect("the staging entry")
+        .id
+        .clone();
+    crate::read_commands::inbox_mark(&rig.shell, vec![offline_id.clone()], true).unwrap();
+    let after = crate::read_commands::inbox_list(&rig.shell).unwrap();
+    assert!(
+        after
+            .iter()
+            .find(|entry| entry.id == offline_id)
+            .is_some_and(|entry| entry.read),
+        "the named mark (true) did not take: {after:?}"
+    );
+    crate::read_commands::inbox_mark(&rig.shell, vec![staging_id.clone()], true).unwrap();
+    let after = crate::read_commands::inbox_list(&rig.shell).unwrap();
+    assert!(
+        after
+            .iter()
+            .find(|entry| entry.id == staging_id)
+            .is_some_and(|entry| entry.read),
+        "the named mark (true) did not take: {after:?}"
+    );
+    // Then everything, unread entries included.
+    crate::read_commands::inbox_mark_all_read(&rig.shell).unwrap();
+    assert!(
+        crate::read_commands::inbox_list(&rig.shell)
+            .unwrap()
+            .iter()
+            .all(|entry| entry.read),
+        "mark-all did not take"
+    );
+    // And one INDIVIDUAL false, AFTER the mark-all: the last write per id wins.
+    crate::read_commands::inbox_mark(&rig.shell, vec![staging_id.clone()], false).unwrap();
+    let after = crate::read_commands::inbox_list(&rig.shell).unwrap();
+    assert!(
+        after
+            .iter()
+            .find(|entry| entry.id == staging_id)
+            .is_some_and(|entry| !entry.read),
+        "the individual false did not take: {after:?}"
+    );
+    // A real preference, persisted with the marks.
+    crate::read_commands::notifier_set_target(&rig.shell, "prod-eu".into(), false).unwrap();
+
+    // Quit refuses further commands; after every writer owner goes the SAME
+    // root/key reopens. This is native service persistence, not a GUI restart.
+    assert!(rig.shell.begin_quit());
+    assert_eq!(
+        crate::read_commands::inbox_list(&rig.shell)
+            .unwrap_err()
+            .code
+            .as_deref(),
+        Some("apprafter::desktop::closing")
+    );
+    drop(service);
+    rig.shell.notifier.release_service_for_test();
+    let reopened = crate::notifier::service::NotifierService::open(root.path(), key)
+        .expect("the service reopens after its owners are gone");
+    let snapshot = reopened
+        .snapshot(1_700_000_500_000)
+        .expect("the durable snapshot");
+    assert_eq!(
+        snapshot.items.len(),
+        items.len(),
+        "the entries survived the restart"
+    );
+    let survived = snapshot
+        .items
+        .iter()
+        .find(|entry| entry.id == offline_id)
+        .expect("the offline entry survived");
+    assert!(survived.read, "the named mark survived the restart");
+    let staging = snapshot
+        .items
+        .iter()
+        .find(|entry| entry.id == staging_id)
+        .expect("the staging entry survived");
+    assert!(
+        !staging.read,
+        "the individual false survived the restart: {staging:?}"
+    );
+    // mark-all then took everything the false left unread.
+    assert!(
+        reopened.mark_all_read(1_700_000_500_001).is_ok(),
+        "mark-all answers after the restart"
+    );
+    assert!(
+        !reopened.toggle_snapshot().enabled("prod-eu", None),
+        "the preference survived the restart"
+    );
+    // Unknown ids stay a no-op after the restart, as the store answers.
+    reopened
+        .mark(&[InboxId("absent".into())], true, 1_700_000_400_001)
+        .expect("an unknown id is a no-op");
+}

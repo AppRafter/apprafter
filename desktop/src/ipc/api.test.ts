@@ -163,6 +163,40 @@ describe('each function sends its command with camelCase arguments', () => {
       { password: 'a lock password', recovery: 'a key' },
     ],
     opPlanLockOff: [() => api.opPlanLockOff(), 'op_plan_lock_off', {}],
+    clusterStatus: [
+      () => api.clusterStatus('prod-eu', 7),
+      'cluster_status',
+      { target: 'prod-eu', readId: 7 },
+    ],
+    clusterTop: [
+      () => api.clusterTop('prod-eu', 8),
+      'cluster_top',
+      { target: 'prod-eu', readId: 8 },
+    ],
+    platformShow: [
+      () => api.platformShow('prod-eu', 9),
+      'platform_show',
+      { target: 'prod-eu', readId: 9 },
+    ],
+    readCancel: [() => api.readCancel(7), 'read_cancel', { readId: 7 }],
+    opStartNodeStatus: [
+      () => api.opStartNodeStatus('prod-eu'),
+      'op_start_node_status',
+      { target: 'prod-eu' },
+    ],
+    notifierInfo: [() => api.notifierInfo(), 'notifier_info', {}],
+    notifierSetTarget: [
+      () => api.notifierSetTarget('prod-eu', false),
+      'notifier_set_target',
+      { target: 'prod-eu', enabled: false },
+    ],
+    inboxList: [() => api.inboxList(), 'inbox_list', {}],
+    inboxMark: [
+      () => api.inboxMark(['entry-1'], true),
+      'inbox_mark',
+      { ids: ['entry-1'], read: true },
+    ],
+    inboxMarkAllRead: [() => api.inboxMarkAllRead(), 'inbox_mark_all_read', {}],
   });
 
   test('every exported function is covered, and together they call every command', async () => {

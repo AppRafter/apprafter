@@ -109,6 +109,11 @@ pub enum JoinError {
     /// The startup's live-only fence refused this store (B77, WI-808): the exact
     /// typed refusal, never reconstructed. Static — no lock state clears it.
     Refused(UiError),
+    /// A caller's captured admission stamp is no longer the current generation's:
+    /// the world the capture was made in closed and, if it reopened, reopened
+    /// under another stamp. The captured read is not admitted — its owner treats
+    /// this as the cancellation it is (WI-813 correction pass).
+    Stale,
 }
 
 impl Registry {
@@ -148,6 +153,32 @@ impl Registry {
         self.permission.clone()
     }
 
+    /// The foreground admission ticket (WI-813 A2): the class stamp captured under
+    /// this guard, checked in a join's own order — admission first (a locked app
+    /// refuses for its own reason), then the static fence's exact refusal (B77).
+    /// The node operation captures it before any async work exists and rechecks it
+    /// at execution ([`Self::foreground_ticket_valid`]), so a lock landing between
+    /// capture and execution rejects the read instead of admitting it into a closed
+    /// world: the check-versus-start race closes on the stamp, never on a re-ask of
+    /// `is_locked`.
+    pub fn foreground_ticket(&self) -> Result<u64, JoinError> {
+        let inner = self.lock();
+        if !inner.admission.open(InterestClass::Foreground) {
+            return Err(JoinError::Closed);
+        }
+        if let Err(refused) = &self.permission {
+            return Err(JoinError::Refused(refused.clone()));
+        }
+        Ok(inner.admission.stamp(InterestClass::Foreground))
+    }
+
+    /// Whether a captured ticket is still this generation's admitted one: the class
+    /// open and the stamp unchanged since capture. A query, never a join — it
+    /// starts no read and creates nothing.
+    pub fn foreground_ticket_valid(&self, stamp: u64) -> bool {
+        self.admission_for(InterestClass::Foreground, stamp)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -165,6 +196,24 @@ impl Registry {
         target: &str,
         kind: ReadKind,
     ) -> Result<Interest, JoinError> {
+        self.join_class_at(class, None, target, kind)
+    }
+
+    /// Join with a CAPTURED admission stamp (WI-813 correction pass): `captured` —
+    /// sampled synchronously at the invoke boundary and carried through the page's
+    /// reservation — must still be this generation's stamp, checked under the SAME
+    /// hold that registers the interest (B84). A lock that closed and, if it
+    /// reopened, reopened the class between the capture and this join leaves the
+    /// captured stamp stale: the read is not admitted into a world it was never
+    /// owned by — no fresh stamp is inherited, no run spawns. Everything else is
+    /// exactly [`Self::join_class`].
+    pub fn join_class_at(
+        self: &Arc<Self>,
+        class: InterestClass,
+        captured: Option<u64>,
+        target: &str,
+        kind: ReadKind,
+    ) -> Result<Interest, JoinError> {
         let (key, run, fresh, mut joined, token, stamp) = {
             let mut inner = self.lock();
             if !inner.admission.open(class) {
@@ -178,6 +227,11 @@ impl Registry {
                 return Err(JoinError::Refused(refused.clone()));
             }
             let stamp = inner.admission.stamp(class);
+            // The captured stamp is validated HERE, under this hold: a stale capture
+            // never registers, never spawns, never inherits the current generation.
+            if captured.is_some_and(|captured| captured != stamp) {
+                return Err(JoinError::Stale);
+            }
             let key = ReadKey {
                 epoch: inner.admission.run_epoch(),
                 target: target.to_string(),

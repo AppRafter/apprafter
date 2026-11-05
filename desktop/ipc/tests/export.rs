@@ -36,6 +36,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::doctor::{
@@ -134,8 +135,24 @@ macro_rules! export_all {
     };
 }
 
+/// The committed-tree writers take this one lock: `export_the_typescript_bindings`
+/// removes and rewrites the whole committed directory while
+/// `export_d5_reach_fixtures_selective` checks the very same tree. Held for each
+/// test's whole body, it makes the delete/rewrite window and the existence checks
+/// meet only serially — the two once raced under libtest's parallelism, failing
+/// "neither a new output nor an existing committed file" on a file the rewrite had
+/// just removed. The preview test renders into owned tempdirs alone and stays
+/// concurrent.
+static WRITES: Mutex<()> = Mutex::new(());
+
+/// The lock, poisoned-holder-proof like every other mutex here.
+fn writes() -> MutexGuard<'static, ()> {
+    WRITES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[test]
 fn export_the_typescript_bindings() {
+    let _serial = writes();
     let tmp = tempfile::tempdir().unwrap();
     let files = render_into(tmp.path());
 
@@ -187,7 +204,7 @@ fn preview_d5_bindings_manifest() {
     // Self-contained render: no product reads or writes here. The command surfaces are
     // pinned at the source and the coordinator's manifest comparison guards exact old
     // compatibility with the committed tree.
-    assert_eq!(COMMANDS.len(), 42);
+    assert_eq!(COMMANDS.len(), 52);
     assert_eq!(ALLOWED_WHILE_LOCKED.len(), 8);
     assert!(
         files2.contains(Path::new("commands.ts")),
@@ -409,6 +426,7 @@ fn preview_d5_bindings_manifest() {
 /// hand-authored.
 #[test]
 fn export_d5_reach_fixtures_selective() {
+    let _serial = writes();
     let tmp = tempfile::tempdir().unwrap();
     let files = render_into(tmp.path());
 

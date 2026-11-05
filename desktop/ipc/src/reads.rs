@@ -66,12 +66,27 @@ fn projected<T>(
             report: Some(report),
             at,
         }),
-        Err(e) if matches!(e, CoreError::Cancelled) => Err(e),
-        Err(e) => Ok(LiveRead {
-            reach: ClusterReach::from_error(&e),
+        Err(e) => LiveRead::from_error_ref(&e, at),
+    }
+}
+
+impl<T> LiveRead<T> {
+    /// The failure half of the one mapping, borrowed (WI-813): the registry's shared
+    /// run result carries its error as an `Arc<CoreError>` — already coalesced for
+    /// every consumer, so it cannot move out (no `Arc::try_unwrap`, no rebuilt
+    /// diagnostics). The exact same answer as the owned constructors' `Err` arm: a
+    /// cancel stays the command's `Err(CoreError::Cancelled)`, never a reach; any
+    /// other failure is [`ClusterReach::from_error`]'s classification with no report,
+    /// at the same receipt time.
+    pub fn from_error_ref(error: &CoreError, at: u64) -> CoreResult<Self> {
+        if matches!(error, CoreError::Cancelled) {
+            return Err(CoreError::Cancelled);
+        }
+        Ok(LiveRead {
+            reach: ClusterReach::from_error(error),
             report: None,
             at,
-        }),
+        })
     }
 }
 

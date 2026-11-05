@@ -20,7 +20,9 @@
 // same back-off, and its Stop protecting asks for one. A test locks the store from a terminal under
 // the app (mockLockFromTerminal), or puts it back in files (mockUnlockFromTerminal), as Rust's
 // re-read then finds it and tells the page (STORE_CHANGED, D.4a F17); the Playwright smoke reaches
-// both through `window.__mockTerminal`.
+// both through `window.__mockTerminal`. The D.5 commands (WI-813): the live reads and the node
+// read answer the generated Core fixtures through d5.ts — a live read genuinely cancellable by
+// its read id — and the notifier's toggles and the inbox's read state persist for the session.
 import { emit } from '@tauri-apps/api/event';
 import { mockIPC, mockWindows } from '@tauri-apps/api/mocks';
 import type { AppInfo } from '../generated/AppInfo';
@@ -37,6 +39,7 @@ import type { Settings } from '../generated/Settings';
 import type { Theme } from '../generated/Theme';
 import type { UiError } from '../generated/UiError';
 import type { UnavailableReason } from '../generated/UnavailableReason';
+import { cancelAllReads, d5Handlers, mockD5 } from './d5';
 import { flowHandlers, MOCK_TOOLCHAIN_FOUND } from './flows';
 import { mockLock } from './lock';
 import { createMockOps, type Handler, type MockOps } from './ops';
@@ -216,6 +219,12 @@ export function mockOps(): MockOps {
 }
 
 /**
+ * The D.5 state of the last installMockIpc (WI-813): the page's live reads in flight, the
+ * notifier toggles and the session's inbox — what `d5Handlers` keeps and its commands mutate.
+ */
+export const mockD5State = mockD5;
+
+/**
  * The target store of the last installMockIpc: tests change a target there as the CLI would
  * behind the app's back (a key path pointed elsewhere, a target removed).
  */
@@ -271,8 +280,9 @@ export function installMockIpc(options: MockOptions = {}): void {
 
   const transition = async (reason: LockReason | null) => {
     // Rust's lock hook, on every lock and unlock: plans dropped, reads cancelled, drafts
-    // dropped, every subscription ended.
+    // dropped, every subscription ended — the page's own live reads included (WI-813).
     engine.transition();
+    cancelAllReads();
     store.drafts.clear();
     seq += 1;
     lock = stateOf(reason);
@@ -419,12 +429,20 @@ export function installMockIpc(options: MockOptions = {}): void {
       return verifyPassword(typed).then(() => transition(null));
     },
     activity: () => null,
-    quit: () => null,
+    quit: () => {
+      // Rust's quit cancels the page's own reads for good (WI-813): nothing new
+      // answers, and nothing pending delivers after this.
+      cancelAllReads();
+      return null;
+    },
     ...engine.handlers,
     window_ready: () => null,
     theme_apply: () => null,
     ...d3,
     ...lockStore.handlers,
+    // The D.5 commands (WI-813): live reads, node status, notifier and inbox — each
+    // from in-memory state, cancellable and stateful where Rust is.
+    ...d5Handlers(engine, store),
     // Replaces exactly four of D.3d's read answers and adds the clipboard (flows.ts).
     ...flowHandlers(engine, store, d3),
     ...(options.tools === 'found' && {

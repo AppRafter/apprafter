@@ -85,6 +85,16 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
     op_recovery_key_saved: () => api.opRecoveryKeySaved(1),
     op_plan_lock_finish: () => api.opPlanLockFinish('a lock password', 'a key'),
     op_plan_lock_off: () => api.opPlanLockOff(),
+    cluster_status: () => api.clusterStatus('prod-eu', 301),
+    cluster_top: () => api.clusterTop('prod-eu', 302),
+    platform_show: () => api.platformShow('prod-eu', 303),
+    read_cancel: () => api.readCancel(7),
+    op_start_node_status: () => api.opStartNodeStatus('prod-eu'),
+    notifier_info: () => api.notifierInfo(),
+    notifier_set_target: () => api.notifierSetTarget('prod-eu', false),
+    inbox_list: () => api.inboxList(),
+    inbox_mark: () => api.inboxMark(['d5-inbox-1'], true),
+    inbox_mark_all_read: () => api.inboxMarkAllRead(),
   };
 }
 

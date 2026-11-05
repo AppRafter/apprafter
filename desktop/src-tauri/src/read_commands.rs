@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+//! The D.5 live-read commands' bodies (WI-813): `cluster_status`, `cluster_top`,
+//! `platform_show` and `read_cancel`, one plain function each over the shell's ONE
+//! read registry — the wrappers in [`crate::commands`] only move them onto the
+//! blocking pool, where the read's wait lives (§4.12).
+//!
+//! Every read joins the shell's shared registry as the FOREGROUND interest for
+//! target×kind and waits on it: coalesced with the notifier's and every page's same
+//! read, answered from the run's one result — no second pool, no direct Core bypass,
+//! no manual cache write (the registry's acceptance owns the status snapshot). The
+//! target is always resolved by Core against the store as it is now
+//! ([`crate::reads::CoreReads`]'s `TargetRef::named`), never a desktop-side guess.
+//!
+//! Cancellation is the page's own id, held by the reservation the invoke wrapper
+//! made synchronously ([`crate::read_requests`]): a trip in the queued phase ends
+//! the command before the registry sees it, a trip after the join reaches the
+//! interest through the guard's relay, and the wait answers the trip — never a
+//! fabricated report, never a cancelled answer shown as one (§4.12). A read that
+//! failed to run (a lost worker, a panic) is the command's error, not a reach.
+//! Receipt (`LiveRead::at`) is the shell's clock at the answer, sampled once, never
+//! the read's dispatch sample — which stays on the answer for the snapshot alone.
+
+use std::sync::Arc;
+
+use apprafter_core::error::CoreError;
+use apprafter_core::platform::PlatformReport;
+use apprafter_core::status::StatusReport;
+use apprafter_core::target::{self};
+use apprafter_core::target_ref::TargetRef;
+use apprafter_core::top::TopRead;
+use apprafter_core::UiError;
+use apprafter_desktop_ipc::errors;
+use apprafter_desktop_ipc::{InboxId, InboxItem, LiveRead, NotifierInfo, ReadId};
+
+use crate::app::Shell;
+use crate::errors::DesktopError;
+use crate::notifier::service::{NotifierService, ServiceError};
+use crate::read_registry::JoinError;
+use crate::read_runtime::{Answer, Outcome};
+use crate::reads::{ReadAnswer, ReadKind};
+
+#[cfg(test)]
+#[path = "read_commands_tests.rs"]
+mod tests;
+
+/// The registry's raw result: the run's shared answer or its shared failure.
+type ReadOutcome = Result<ReadAnswer, Arc<CoreError>>;
+
+/// The exact existing cancelled error — the one answer a cancelled read may give
+/// (§4.12), whichever hand tripped it: the page's `read_cancel`, a lock's sweep or
+/// the quit.
+fn cancelled() -> UiError {
+    UiError::from(&CoreError::Cancelled)
+}
+
+/// A safe internal refusal: a read that could not run (its worker was lost or
+/// panicked) or an answer that does not match its kind. The message says what
+/// happened; nothing of the report is reconstructed.
+fn internal(message: &str) -> UiError {
+    UiError {
+        code: Some(errors::INTERNAL.to_string()),
+        message: message.to_string(),
+        help: None,
+        causes: Vec::new(),
+        fields: Default::default(),
+    }
+}
+
+/// The world the read would have answered in closed while it ran — the app locked
+/// or is quitting. The answer says which, never a report. The node operation's
+/// ticket refusal shares it (`Closed` without a fence).
+pub(crate) fn closed(shell: &Shell) -> UiError {
+    let error = if shell.quitting() {
+        DesktopError::Closing
+    } else {
+        DesktopError::Locked
+    };
+    error.to_ui()
+}
+
+/// [`closed`], except that a stale admission — the lock cycle passed through while
+/// the read was queued — answers the exact cancelled error even when the app is
+/// unlocked again: the read the page dispatched is gone, and that is the whole
+/// story. A lock still in effect (or a quit) stays the lock's answer.
+fn closed_or_cancelled(shell: &Shell) -> UiError {
+    if !shell.quitting() && !shell.lock.is_locked() {
+        return cancelled();
+    }
+    closed(shell)
+}
+
+/// One live read's whole body: claim the dispatch's reservation, join the shell's
+/// registry, attach the page's cancellation to the interest, wait on this blocking
+/// thread, and hand the run's one result to `envelope` with the receipt instant.
+fn live_read<T>(
+    shell: &Shell,
+    target: &str,
+    kind: ReadKind,
+    read_id: ReadId,
+    envelope: impl FnOnce(ReadOutcome, u64) -> Result<LiveRead<T>, UiError>,
+) -> Result<LiveRead<T>, UiError> {
+    // The dispatch reserved this id; claiming is its proof of ownership. Without it
+    // the command owns nothing and refuses honestly.
+    let guard = shell
+        .page_reads
+        .guard(read_id)
+        .ok_or_else(|| internal("the read id is not an owned read"))?;
+    // Cancelled while queued: the page gave up before this command could even be
+    // polled. The read is given up here — the registry never sees it.
+    if guard.cancelled() {
+        return Err(cancelled());
+    }
+    // The join demands THIS reservation's captured stamp, validated under the
+    // registry's own hold: a lock that closed — and, if it reopened, reopened —
+    // between the dispatch capture and here leaves the stamp stale, and the read
+    // is the cancellation it then is, never a fresh admission.
+    let interest = match shell.reads.join_class_at(
+        crate::read_interest::InterestClass::Foreground,
+        Some(guard.stamp()),
+        target,
+        kind,
+    ) {
+        Ok(interest) => interest,
+        // The startup fence's exact typed refusal (B77), carried whole.
+        Err(JoinError::Refused(refused)) => return Err(refused),
+        Err(JoinError::Stale) | Err(JoinError::Closed) => return Err(closed_or_cancelled(shell)),
+    };
+    // From here the page's cancellation reaches this interest through the relay —
+    // and only this interest (B79). A trip that crossed the join gives the read up
+    // before any wait.
+    if guard.attach(&interest) {
+        return Err(cancelled());
+    }
+    match interest.wait() {
+        // The run answered: the envelope's `at` is THIS instant — the caller's
+        // receipt on the shell's clock, never the read's dispatch sample.
+        Answer::Made(Outcome::Made(made)) => envelope(made, shell.now_ms()),
+        // A lost or panicked worker is the read failing to run: never a healthy
+        // reach, never a report.
+        Answer::Made(Outcome::Failed(what)) => Err(internal(&what)),
+        Answer::Made(Outcome::Gone) | Answer::Cancelled => Err(cancelled()),
+        // The answer crossed a close (a lock, a quit) or the world closed under the
+        // wait: nothing was accepted, nothing is shown.
+        Answer::Discarded => Err(closed(shell)),
+    }
+}
+
+/// A `status` read's envelope, or the shared failure's classification: Core's own
+/// report moves whole; a failed read answers its Core-classified reach with no
+/// report; a cancel stays the command's error.
+fn status_envelope(answer: ReadOutcome, at: u64) -> Result<LiveRead<StatusReport>, UiError> {
+    match answer {
+        Ok(ReadAnswer::Status { report, .. }) => {
+            LiveRead::from_status(Ok(*report), at).map_err(|e| UiError::from(&e))
+        }
+        // The registry's dispatch cannot answer one kind with another; the fixed
+        // safe sentence says so — never a debug dump of a report.
+        Ok(_) => Err(internal("the read answered another kind than it ran")),
+        Err(shared) => LiveRead::from_error_ref(&shared, at).map_err(|e| UiError::from(&e)),
+    }
+}
+
+/// A `top` read's envelope, or the shared failure's classification.
+fn top_envelope(answer: ReadOutcome, at: u64) -> Result<LiveRead<TopRead>, UiError> {
+    match answer {
+        Ok(ReadAnswer::Top(read)) => {
+            LiveRead::from_top(Ok(read), at).map_err(|e| UiError::from(&e))
+        }
+        Ok(_) => Err(internal("the read answered another kind than it ran")),
+        Err(shared) => LiveRead::from_error_ref(&shared, at).map_err(|e| UiError::from(&e)),
+    }
+}
+
+/// A `platform status` read's envelope, or the shared failure's classification.
+fn platform_envelope(answer: ReadOutcome, at: u64) -> Result<LiveRead<PlatformReport>, UiError> {
+    match answer {
+        Ok(ReadAnswer::Platform(report)) => {
+            LiveRead::from_platform(Ok(*report), at).map_err(|e| UiError::from(&e))
+        }
+        Ok(_) => Err(internal("the read answered another kind than it ran")),
+        Err(shared) => LiveRead::from_error_ref(&shared, at).map_err(|e| UiError::from(&e)),
+    }
+}
+
+/// One target's whole status read, owned by the page's `read_id`.
+pub(crate) fn cluster_status(
+    shell: &Shell,
+    target: String,
+    read_id: ReadId,
+) -> Result<LiveRead<StatusReport>, UiError> {
+    live_read(shell, &target, ReadKind::Status, read_id, status_envelope)
+}
+
+/// One target's whole `top` read, owned by the page's `read_id`.
+pub(crate) fn cluster_top(
+    shell: &Shell,
+    target: String,
+    read_id: ReadId,
+) -> Result<LiveRead<TopRead>, UiError> {
+    live_read(shell, &target, ReadKind::Top, read_id, top_envelope)
+}
+
+/// One target's platform stack read, owned by the page's `read_id`.
+pub(crate) fn platform_show(
+    shell: &Shell,
+    target: String,
+    read_id: ReadId,
+) -> Result<LiveRead<PlatformReport>, UiError> {
+    live_read(
+        shell,
+        &target,
+        ReadKind::Platform,
+        read_id,
+        platform_envelope,
+    )
+}
+
+/// Cancel one of the page's own reads by its id. An ended or unknown id is no
+/// error (§4.12: the answer carries nothing); a tripped one gives the read up
+/// through its reservation — the page's cancellation, and only its own.
+pub(crate) fn read_cancel(shell: &Shell, read_id: ReadId) -> Result<(), UiError> {
+    shell.page_reads.cancel(read_id);
+    Ok(())
+}
+
+// The notifier's and inbox's commands (overview §4.6, WI-813 A2): every one runs on
+// the blocking pool, against the ONE exclusive service the runtime opened — never a
+// second writer — under the service's existing serialization. After a quit there is
+// no new work: `Closing`. A refusal of the runtime's or the store's is the existing
+// projection, carried whole or as the one safe sentence — never a path or payload
+// echo, never an invented empty answer.
+
+/// Why one store operation answered no: the safe fixed sentence with the existing
+/// internal code — the coded unit's whole story for the page, with no path, no
+/// bytes, no payload echo.
+fn store_refused(_error: ServiceError) -> UiError {
+    internal("the notifier store refused this")
+}
+
+/// The service once it is open, or the runtime's honest published refusal whole.
+fn service(shell: &Shell) -> Result<Arc<NotifierService>, UiError> {
+    shell.notifier.service()
+}
+
+/// The notifier's own state and one pulse per target it knows about (§4.6): the
+/// runtime's accepted info — its published refusal carried whole — never a
+/// desktop-side rebuild, and nothing invented while it has not answered.
+pub(crate) fn notifier_info(shell: &Shell) -> Result<NotifierInfo, UiError> {
+    if shell.quitting() {
+        return Err(DesktopError::Closing.to_ui());
+    }
+    shell.notifier.info()
+}
+
+/// Enable or disable one notifier target (§4.6): an explicit preference in the
+/// toggle store, keyed by the exact name, with the provisioned server id from the
+/// LOCAL store as the rename hint — never a provider lookup.
+pub(crate) fn notifier_set_target(
+    shell: &Shell,
+    target: String,
+    enabled: bool,
+) -> Result<(), UiError> {
+    if shell.quitting() {
+        return Err(DesktopError::Closing.to_ui());
+    }
+    let service = service(shell)?;
+    let server_id = TargetRef::named(&shell.context, &target)
+        .ok()
+        .and_then(|reference| {
+            target::provisioned(&shell.context, &reference)
+                .ok()
+                .flatten()
+        })
+        .map(|server| server.server_id);
+    service
+        .toggle_set(&target, server_id, enabled)
+        .map_err(store_refused)
+}
+
+/// The whole inbox, read entries included (§4.12): the service's rendered snapshot
+/// at the shell's now — retention runs under the same hold — newest first.
+pub(crate) fn inbox_list(shell: &Shell) -> Result<Vec<InboxItem>, UiError> {
+    if shell.quitting() {
+        return Err(DesktopError::Closing.to_ui());
+    }
+    let snapshot = service(shell)?
+        .snapshot(shell.now_ms())
+        .map_err(store_refused)?;
+    Ok(snapshot.items)
+}
+
+/// Mark the named entries read or unread; unknown ids are a no-op in the store.
+/// The real mark's success is what the wrapper tells the page about.
+pub(crate) fn inbox_mark(shell: &Shell, ids: Vec<InboxId>, read: bool) -> Result<(), UiError> {
+    if shell.quitting() {
+        return Err(DesktopError::Closing.to_ui());
+    }
+    service(shell)?
+        .mark(&ids, read, shell.now_ms())
+        .map_err(store_refused)
+}
+
+/// Mark every retained entry read; the real mark's success is what the wrapper
+/// tells the page about.
+pub(crate) fn inbox_mark_all_read(shell: &Shell) -> Result<(), UiError> {
+    if shell.quitting() {
+        return Err(DesktopError::Closing.to_ui());
+    }
+    service(shell)?
+        .mark_all_read(shell.now_ms())
+        .map_err(store_refused)
+}

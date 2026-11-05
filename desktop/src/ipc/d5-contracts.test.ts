@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
-// WI-664 holds the D.5 contracts to the generated wire facts they sit on: the four dormant event
-// names, and the active command surface (42 registered, 8 allowed while locked) that the ten
-// future D5 commands stay out of. Everything else here is compile-only: exported `Expect<Equal>>
+// WI-664 holds the D.5 contracts to the generated wire facts they sit on: the four frozen event
+// names, and the active command surface (52 registered, 8 allowed while locked) that holds the
+// ten D.5 commands since WI-813. Everything else here is compile-only: exported `Expect<Equal>>
 // witnesses and never-invoked probes that only the project's own `tsc --noEmit` (in `bun run
 // lint`) checks — Bun's transpile-only test run proves none of it, and no probe is ever invoked.
 import { expect, test } from 'bun:test';
@@ -21,8 +21,8 @@ import type { TopRead } from './generated/TopRead';
 import type { TopReport } from './generated/TopReport';
 import type { WindowVisibility } from './generated/WindowVisibility';
 
-/** The ten future D5 commands' wire names: frozen here as absent, never registered early. */
-const FUTURE_D5_COMMANDS = [
+/** The ten D.5 commands' wire names: frozen in the generated catalog since WI-813. */
+const D5_COMMANDS = [
   'cluster_status',
   'cluster_top',
   'platform_show',
@@ -35,11 +35,11 @@ const FUTURE_D5_COMMANDS = [
   'inbox_mark_all_read',
 ] as const;
 
-test('the four dormant D5 event names are exactly the generated frozen ones', () => {
-  const dormant = [PULSE_CHANGED, INBOX_CHANGED, WINDOW_VISIBILITY, NAVIGATE];
-  expect(dormant).toHaveLength(4);
-  expect(new Set(dormant).size).toBe(4);
-  expect([...dormant].sort()).toEqual([
+test('the four frozen D5 event names are exactly the generated frozen ones', () => {
+  const frozen = [PULSE_CHANGED, INBOX_CHANGED, WINDOW_VISIBILITY, NAVIGATE];
+  expect(frozen).toHaveLength(4);
+  expect(new Set(frozen).size).toBe(4);
+  expect([...frozen].sort()).toEqual([
     'inbox-changed',
     'navigate',
     'pulse-changed',
@@ -47,11 +47,11 @@ test('the four dormant D5 event names are exactly the generated frozen ones', ()
   ]);
 });
 
-test('the generated surface stays 42 commands with 8 locked, and holds none of the ten future D5 commands', () => {
-  expect(COMMANDS).toHaveLength(42);
+test('the generated surface is 52 commands with 8 locked, and holds exactly the ten D5 commands — none answered while locked', () => {
+  expect(COMMANDS).toHaveLength(52);
   expect(ALLOWED_WHILE_LOCKED).toHaveLength(8);
-  for (const command of FUTURE_D5_COMMANDS) {
-    expect(COMMANDS, command).not.toContain(command);
+  for (const command of D5_COMMANDS) {
+    expect(COMMANDS, command).toContain(command);
     expect(ALLOWED_WHILE_LOCKED, command).not.toContain(command);
   }
 });

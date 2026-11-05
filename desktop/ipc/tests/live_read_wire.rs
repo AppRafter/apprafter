@@ -5,8 +5,9 @@
 //! here — the results arrive already made and the tests only serialize them.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
-use apprafter_core::cluster::ClusterReach;
+use apprafter_core::cluster::{ClusterReach, NoClusterWhy};
 use apprafter_core::error::CoreError;
 use apprafter_core::platform::PlatformReport;
 use apprafter_core::status::StatusReport;
@@ -73,4 +74,32 @@ fn a_platform_answer_without_a_stack_is_not_bootstrapped_with_a_present_null_sta
     assert!(report.is_object(), "{value}");
     assert_eq!(report.get("stack"), Some(&Value::Null), "{value}");
     assert_eq!(value.get("at"), Some(&json!(at)), "{value}");
+}
+
+#[test]
+fn a_shared_error_classifies_exactly_as_the_owned_one_and_a_cancel_stays_the_error() {
+    // The registry's coalesced failure arrives as an Arc the command cannot move out
+    // of: the borrowed projection answers the very envelope the owned one does for
+    // the same error, and a cancel stays the command's error — never a reach.
+    let at = 1_770_000_000_002;
+    let make = || CoreError::NoCluster {
+        target: "prod".into(),
+        why: NoClusterWhy::NotProvisioned,
+    };
+    let shared = Arc::new(make());
+    let borrowed: LiveRead<StatusReport> = LiveRead::from_error_ref(&shared, at).unwrap();
+    let owned = LiveRead::<StatusReport>::from_status(Err(make()), at).unwrap();
+    assert_eq!(wire(&borrowed), wire(&owned));
+    assert!(borrowed.report.is_none(), "{borrowed:?}");
+    // A cancellation never becomes an answer, borrowed or owned.
+    let cancelled = Arc::new(CoreError::Cancelled);
+    for error in [
+        LiveRead::<StatusReport>::from_error_ref(&cancelled, at)
+            .map(|envelope| format!("{envelope:?}")),
+        LiveRead::<TopRead>::from_error_ref(&cancelled, at).map(|envelope| format!("{envelope:?}")),
+        LiveRead::<PlatformReport>::from_error_ref(&cancelled, at)
+            .map(|envelope| format!("{envelope:?}")),
+    ] {
+        assert!(matches!(error, Err(CoreError::Cancelled)), "{error:?}");
+    }
 }
