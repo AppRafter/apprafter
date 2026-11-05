@@ -22,30 +22,29 @@ import { Activity, useCallback, useEffect, useMemo, useReducer, useRef, useState
 import { WarningCircleIcon } from '../components/icons';
 import { ToastViewport, useToast } from '../components/Toast';
 import { onStoreChanged } from '../ipc/events';
-import { newScope, type ScopeHandle, sessionScope } from '../ipc/lifecycle';
+import { newScope, type ScopeHandle } from '../ipc/lifecycle';
 import { useListRefresh } from '../ipc/listRefresh';
 import { refreshList, useOperations } from '../ipc/operations';
 import { InboxView, ShellInboxBell } from '../screens/inbox/InboxView';
-import { PlannedSection } from '../screens/placeholders/PlannedSection';
 import { SecurityPage } from '../screens/security/SecurityPage';
-import { TargetScreen } from '../screens/target/TargetScreen';
 import { TargetsPage } from '../screens/targets/TargetsPage';
 import { useInboxActions, useShellInbox } from '../state/inbox';
 import { lockOff, lockOffMessage, noAuthNotice, useLockActions } from '../state/lock';
 import { rereadLock } from '../state/lockInfo';
 import { usePlatform } from '../state/platform';
-import { ScopeContext } from '../state/scope';
-import { closedTabs, INITIAL_SESSION, sessionReducer, type TargetTab } from '../state/session';
+import { ScopeContext, useScope } from '../state/scope';
+import { INITIAL_SESSION, type SessionAction, type TargetTab } from '../state/session';
 import { useSettings } from '../state/settings';
+import { createShellTabOwners, type ShellTabOwners } from '../state/shellTabs';
 import { shortcutFor } from '../state/shortcuts';
-import { TabContext } from '../state/tab';
 import { AppOverlayContext, useAppOverlayHost } from './AppOverlays';
 import { ClusterMeta } from './ClusterMeta';
 import { EndedAwayNotices } from './EndedAway';
 import { ScreenShown } from './reveal';
 import { SettingsDialog } from './SettingsDialog';
+import { ShellTab } from './ShellTab';
 import { Sidebar } from './Sidebar';
-import { TabStrip, tabId, tabPanelId } from './TabStrip';
+import { TabStrip } from './TabStrip';
 import { TitleBar } from './TitleBar';
 import { ViewFrame } from './ViewFrame';
 
@@ -56,7 +55,8 @@ const report = (what: string) => (error: unknown) => {
 export function Shell() {
   const info = usePlatform();
   const { os } = info;
-  const [session, dispatch] = useReducer(sessionReducer, INITIAL_SESSION);
+  const [session, setSession] = useState(INITIAL_SESSION);
+  const scope = useRef(useScope()).current;
   const app = useAppOverlayHost();
   const operations = useOperations();
   const running = useMemo(
@@ -72,6 +72,18 @@ export function Shell() {
   // The targets with a tab: their cards on the Targets view switch to it.
   const openTargets = useMemo(() => new Set(session.tabs.map((tab) => tab.target)), [session.tabs]);
 
+  // A plain container. Only navigation events allocate or retire its resource owners.
+  const tabOwners = useRef<ShellTabOwners | null>(null);
+  if (tabOwners.current === null) tabOwners.current = createShellTabOwners(scope);
+  const owners = tabOwners.current;
+  const dispatch = useCallback(
+    (action: SessionAction) => {
+      const next = owners.dispatch(action);
+      if (next !== null) setSession(next);
+    },
+    [owners],
+  );
+
   // Settings' scope while it is open: its close ends it.
   const [settings, setSettings] = useState<ScopeHandle | null>(null);
   const settingsRef = useRef<ScopeHandle | null>(null);
@@ -81,8 +93,13 @@ export function Shell() {
   const off = lockOff(info.auth.available, useSettings().data?.lockEnabled, info.secrets.protected);
   // D.4a D25: on a protected store the notice says confirmations ask for the lock password.
   const notice = noAuthNotice(info.auth.available, info.secrets.protected);
-  const showTargets = useCallback(() => dispatch({ type: 'show', view: { kind: 'targets' } }), []);
+  const showTargets = useCallback(
+    () => dispatch({ type: 'show', view: { kind: 'targets' } }),
+    [dispatch],
+  );
   // The Inbox's opens (WI-815): an app overlay waits both, as the tab strip's are waited.
+  // The Inbox's own navigation goes through the same wrapper, so an entry that opens a
+  // target's tab allocates its read owner exactly like a card or the tab strip would.
   const inbox = useShellInbox();
   const { showInbox, openEntry } = useInboxActions(dispatch, session.tabs, app.open);
   const bell = <ShellInboxBell count={inbox.unreadCount} inert={app.open} onOpen={showInbox} />;
@@ -92,15 +109,16 @@ export function Shell() {
   // Settings button as it closes, and no <Activity> reveal follows (finding F4).
   const [securityShows, countSecurityShow] = useReducer((n: number) => n + 1, 0);
   const showSecurity = useCallback(() => {
+    if (scope.gone()) return;
     countSecurityShow();
     dispatch({ type: 'show', view: { kind: 'security' } });
-  }, []);
+  }, [dispatch, scope]);
   const openSettings = useCallback(() => {
-    if (settingsRef.current !== null) return;
-    const handle = newScope(sessionScope());
+    if (scope.gone() || settingsRef.current !== null) return;
+    const handle = newScope(scope);
     settingsRef.current = handle;
     setSettings(handle);
-  }, []);
+  }, [scope]);
   const closeSettings = useCallback(() => {
     settingsRef.current?.end();
     settingsRef.current = null;
@@ -143,28 +161,6 @@ export function Shell() {
     };
   }, [client]);
 
-  // Each tab view's scope, made the first time the tab renders.
-  const tabScopes = useRef(new Map<string, ScopeHandle>());
-  const scopeOf = (key: string) => {
-    let handle = tabScopes.current.get(key);
-    if (handle === undefined) {
-      handle = newScope(sessionScope());
-      tabScopes.current.set(key, handle);
-    }
-    return handle.scope;
-  };
-  // A tab that closed, however (its close button, a remove, a rename onto another tab): its
-  // scope ends, and what its screens started goes — the reads cancelled, the plans its confirms
-  // hold discarded in Rust with what they hold. Here, in the Shell, because a hidden tab's
-  // Activity runs its own effect cleanups without closing.
-  const lastTabs = useRef(session.tabs);
-  useEffect(() => {
-    for (const key of closedTabs(lastTabs.current, session.tabs)) {
-      tabScopes.current.get(key)?.end();
-      tabScopes.current.delete(key);
-    }
-    lastTabs.current = session.tabs;
-  }, [session.tabs]);
   useListRefresh();
 
   useEffect(() => {
@@ -227,31 +223,18 @@ export function Shell() {
           </p>
         )}
         <div className="shell-body">
-          {session.tabs.map((tab) => {
-            const shown = session.view.kind === 'tab' && session.view.key === tab.key;
-            return (
-              <Activity key={tab.key} mode={shown ? 'visible' : 'hidden'}>
-                <ScopeContext value={scopeOf(tab.key)}>
-                  <TabContext value={{ tab, active: shown }}>
-                    <ViewFrame panel={{ id: tabPanelId(tab.key), labelledBy: tabId(tab.key) }}>
-                      {sidebar(tab)}
-                      <main className="main">
-                        {tab.section === 'target' ? (
-                          <TargetScreen
-                            name={tab.target}
-                            onRenamed={(from, to) => dispatch({ type: 'targetRenamed', from, to })}
-                            onRemoved={(target) => dispatch({ type: 'targetRemoved', target })}
-                          />
-                        ) : (
-                          <PlannedSection section={tab.section} target={tab.target} />
-                        )}
-                      </main>
-                    </ViewFrame>
-                  </TabContext>
-                </ScopeContext>
-              </Activity>
-            );
-          })}
+          {session.tabs.map((tab) => (
+            <ShellTab
+              key={tab.key}
+              tab={tab}
+              shown={session.view.kind === 'tab' && session.view.key === tab.key}
+              owner={owners.ownerOf(tab.key)}
+              sidebar={sidebar(tab)}
+              blocked={app.open || settings !== null}
+              onAction={dispatch}
+              onSecurity={showSecurity}
+            />
+          ))}
           <Activity mode={session.view.kind === 'targets' ? 'visible' : 'hidden'}>
             <ViewFrame>
               {sidebar(null, 'targets')}

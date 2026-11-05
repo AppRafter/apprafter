@@ -182,7 +182,7 @@ status = "planned"
 slice = "D.12"
 
 [leaf."node status"]
-status = "planned"
+action = "node.status"
 slice = "D.5"
 
 [leaf."open argocd"]
@@ -197,7 +197,7 @@ status = "planned"
 slice = "D.10"
 
 [leaf."platform autoscale show"]
-status = "planned"
+action = "platform.autoscale.show"
 slice = "D.5"
 
 [leaf."platform egress set"]
@@ -213,7 +213,7 @@ status = "planned"
 slice = "D.10"
 
 [leaf."platform env show"]
-status = "planned"
+action = "platform.env.show"
 slice = "D.5"
 
 [leaf."platform freeze"]
@@ -225,7 +225,7 @@ status = "planned"
 slice = "D.10"
 
 [leaf."platform status"]
-status = "planned"
+action = "platform.status"
 slice = "D.5"
 
 [leaf."platform unfreeze"]
@@ -273,7 +273,7 @@ status = "planned"
 slice = "D.8"
 
 [leaf."status"]
-status = "planned"
+action = "cluster.status"
 slice = "D.5"
 
 [leaf."target add"]
@@ -329,7 +329,7 @@ action = "target.use"
 slice = "D.3"
 
 [leaf."top"]
-status = "planned"
+action = "cluster.top"
 slice = "D.5"
 
 [leaf."unlock"]

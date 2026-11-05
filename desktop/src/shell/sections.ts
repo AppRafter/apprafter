@@ -44,7 +44,7 @@ export const SECTIONS: readonly SectionInfo[] = [
     group: 'main',
     leaf: 'status',
     slice: 'D.5',
-    planned: 'The overview arrives in D.5.',
+    screen: true,
   },
   {
     id: 'apps',
@@ -106,7 +106,7 @@ export const SECTIONS: readonly SectionInfo[] = [
       'One version for every platform component, held by the PlatformStack, plus the defaults that apply cluster-wide.',
     leaf: 'platform status',
     slice: 'D.5',
-    planned: 'The platform view arrives in D.5.',
+    screen: true,
   },
   {
     id: 'nodes',
@@ -117,7 +117,7 @@ export const SECTIONS: readonly SectionInfo[] = [
       'Where capacity goes on each node, and its swap posture. Preparing a node retrofits kubelet reservations, OOM protection for k3s and a host swapfile.',
     leaf: 'node status',
     slice: 'D.5',
-    planned: 'Nodes arrive in D.5.',
+    screen: true,
   },
   {
     id: 'target',

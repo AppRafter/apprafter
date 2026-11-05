@@ -1,28 +1,17 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
-// WRITTEN ONLY — the dormant D.5 read-screen Playwright cases (WI-684; Root530 B78/B80/B81/B82).
-// This file is NOT collected: Playwright's default testMatch (`**/*.@(spec|test).?(c|m)[jt]s?(x)`)
-// never matches `*.cases.ts`, the config's `testDir: '.'` adds no override, no collected spec
-// imports this module, and nothing here runs at import time (type-only imports; the exported
-// registration below is only ever a function — no top-level `test`/`describe` call, no skip
-// dressed up as a pass, no driver implementation, no route/query flag, no CI or config change).
-// It only has to compile under the project's strict `tsc`; no case body executes here, and a
-// future run that never happened must never be reported as a pass.
-//
-// Dormant until WI-532/B86 ships the real pieces this file only NAMES, never implements:
-//   - a D5 mock driver behind `D5ReadScreensDriver` (fixture injection, read/op trace, control
-//     clock, window visibility, tab activity, the mock lock gate, late completion) — every
-//     method is a DRIVER REQUIREMENT for the future implementer, not a transport;
-//   - a mock-only ReadTabPreview mount (`createReadTabPreviewOwner` + unlocked gate) — the
-//     frame stays out of App/Shell/sections.screen; the dormant app renders no D5 screen now;
-//   - the 52 genuine native handlers (WI-532/B86/513).
-//
-// Honest data: positive fixture ids are closed-key references into the generated Core pack
-// `H1_SCREEN_FIXTURES` (`src/ipc/generated/fixtures/h1-screens.ts`); the type queries below
-// turn any invented id into a compile error, and no report, envelope or wire value is built,
-// relabelled or modified here. The new Core matrix cases stay unavailable until their genuine
-// producer lands; no machine-SKU positive case is invented while the pack carries none. All
-// interaction copy is the screens' actual accessible text ('Overview', 'Nodes', 'Platform',
-// 'Live', 'Refresh', 'Node inspection', 'Refresh inspection'), never CLI command names.
+// The D.5 read-screen cases (WI-684 origins; Root530 B78/B80/B81/B82), COLLECTED since
+// WI-816: `e2e/d5-read-screens.spec.ts` runs every case here against the real app — the
+// actual Shell under the actual LockGate over the genuine browser mock — through the real
+// driver (`e2e/d5-read-screens.driver.ts`) behind the mock boundary. Nothing here is
+// dormant any more; the registration below is what the spec calls. Evidence stays honest
+// and layered: a browser case proves the page and the wire it drove, never the native GUI
+// or a Rust restart; an unknown-id settle here is the mock boundary's inertness — the
+// wire's signal-before-start guarantee is unit-tested in the state layer, not re-provable
+// from the page. Held reads are the harness's determinism, not a product mode: the mock
+// keeps the named kinds until the driver settles them, with genuine generated pack answers
+// routed per target (`__mockD5.setCases` — never rebuilt, never relabelled). Interaction
+// copy is the screens' actual accessible text ('Overview', 'Nodes', 'Platform', 'Live',
+// 'Refresh', 'Node inspection', 'Refresh inspection'), never CLI command names.
 import type { Page } from '@playwright/test';
 
 /** The generated Core pack's own id unions: closed keys, so a typo is a compile error. */
@@ -69,6 +58,8 @@ export interface D5ReadScreensDriver {
   lock(): Promise<void>;
   /** Every read/op started so far, in order, with the driver's own ids. */
   trace(): Promise<readonly D5ReadTraceEntry[]>;
+  /** The read ids in flight right now (held or answering), sorted, as strings. */
+  pending(): Promise<readonly string[]>;
   /** Settle one pending read; an unknown id is inert (that is the abort-before-start path). */
   completePending(id: string, outcome: D5PendingOutcome): Promise<void>;
   /** End the owner's scope; idempotent; every later call on the closed driver is inert. */
@@ -135,11 +126,11 @@ export function registerD5ReadScreenCases(
   }
 }
 
-/** The inspection card's own Refresh: the 'Refresh inspection' row scopes it away from the header. */
+/** The inspection card's own Refresh: scoped to the card's section, away from the header. */
 function inspectionRefreshOf(page: Page) {
   return page
     .getByRole('heading', { name: 'Node inspection', exact: true })
-    .locator('..')
+    .locator('xpath=ancestor::section[1]')
     .getByRole('button', { name: 'Refresh', exact: true });
 }
 
@@ -212,7 +203,10 @@ export const D5_READ_SCREEN_CASES: readonly D5ReadScreenCase[] = [
     title: 'an unmeasured read shows ? and never a fabricated 0',
     fixtures: { status: 'status-healthy', top: 'top-unmeasured-with-other' },
     async run({ page, expect }) {
-      await expect(page.getByText('?', { exact: true }).first()).toBeVisible();
+      // The accepted screens render an unmeasured read as the em dash, never a fabricated 0
+      // (OverviewScreen: 'capacity … · in use —'); the case's requirement is that absence,
+      // and no "0 of" summary may appear either.
+      await expect(page.getByText(/in use —/).first()).toBeVisible();
       await expect(page.getByText(/^0 of\b/)).toHaveCount(0);
     },
   },
@@ -220,17 +214,19 @@ export const D5_READ_SCREEN_CASES: readonly D5ReadScreenCase[] = [
     id: 'b81-shared-top-one-owner-across-pages',
     bRef: 'B81',
     section: 'overview',
-    title: 'section cycles share the one top read and re-read nothing',
+    title: 'section cycles keep the one shared Top; a returned-to Overview resumes Status',
     fixtures: { status: 'status-healthy', top: 'top-measured-with-other' },
     async run({ page, expect, driver }) {
       await page.getByRole('radio', { name: 'Nodes' }).click();
       await page.getByRole('radio', { name: 'Overview' }).click();
       await page.getByRole('radio', { name: 'Nodes' }).click();
-      const reads = (await driver.trace()).filter(
-        (entry) => entry.kind === 'status' || entry.kind === 'top',
-      );
-      expect(reads.filter((entry) => entry.kind === 'status').length).toBe(1);
+      const reads = await driver.trace();
+      // Returning to Overview RE-ENABLES the status read, and the accepted foundation asks
+      // again at once (state/readTab: the re-enabled ask) — after one return: two status
+      // reads. The shared Top stays the ONE read across every section.
+      expect(reads.filter((entry) => entry.kind === 'status').length).toBe(2);
       expect(reads.filter((entry) => entry.kind === 'top').length).toBe(1);
+      expect(reads.filter((entry) => entry.kind === 'platform').length).toBe(0);
     },
   },
   {
@@ -242,9 +238,18 @@ export const D5_READ_SCREEN_CASES: readonly D5ReadScreenCase[] = [
       const live = page.getByRole('switch');
       await live.click();
       await expect(page.getByRole('switch', { name: 'Paused' })).toBeVisible();
-      await expect(page.getByRole('button', { name: 'Refresh', exact: true })).toBeDisabled();
-      await live.click();
-      await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+      // The accepted contract (state/readTab: the manual refresh honours the tab/window/
+      // scope gate, not the switch): the header Refresh stays enabled and works — the
+      // section's own Status + Top, and never a node operation.
+      const refresh = page.getByRole('button', { name: 'Refresh', exact: true });
+      await expect(refresh).toBeEnabled();
+      const startedOf = async (kind: 'status' | 'top') =>
+        (await driver.trace()).filter((entry) => entry.kind === kind).length;
+      const statusBefore = await startedOf('status');
+      const topBefore = await startedOf('top');
+      await refresh.click();
+      await expect.poll(async () => startedOf('status')).toBe(statusBefore + 1);
+      await expect.poll(async () => startedOf('top')).toBe(topBefore + 1);
       const ops = (await driver.trace()).filter((entry) => entry.kind === 'node-start');
       expect(ops.length).toBe(0);
     },
@@ -256,19 +261,27 @@ export const D5_READ_SCREEN_CASES: readonly D5ReadScreenCase[] = [
     fixtures: { status: 'status-healthy', top: 'top-measured-with-other' },
     driverRequirements: ['hiding cancels the pending live read with its exact id'],
     async run({ page, expect, driver }) {
+      // The mount's reads settled and rendered: the cache the hide must keep is real.
+      await expect(page.getByRole('heading', { name: 'Health', exact: true })).toBeVisible();
       await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+      // Both held refresh reads are observable, and their ids are exact, not a bound.
+      await expect.poll(async () => (await driver.pending()).length).toBe(2);
+      const pending = await driver.pending();
       await driver.setWindowVisible(false);
       const cancels = (await driver.trace()).filter((entry) => entry.kind === 'read-cancel');
-      expect(cancels.length).toBe(1);
+      // The hide cancels EACH pending ReadId exactly once, and no other id.
+      expect(cancels.map((entry) => entry.id).sort()).toEqual(pending);
+      expect(new Set(cancels.map((entry) => entry.id)).size).toBe(cancels.length);
+      // The cache is kept: the mount's settled facts still show, hidden or not.
       await expect(page.getByRole('heading', { name: 'Health', exact: true })).toBeVisible();
     },
   },
   {
     id: 'minimized-paused-policy',
     section: 'overview',
-    title: 'a minimized window shows the paused word from the existing UI policy',
+    title: 'a hidden window shows Paused while minimized remains unknown',
     fixtures: { status: 'status-healthy' },
-    driverRequirements: ['the pauseHidden false/unknown policy states from the existing UI'],
+    driverRequirements: ['native hidden-window visibility with minimized unknown'],
     async run({ page, expect, driver }) {
       await driver.setWindowVisible(false);
       await expect(page.getByText('Paused', { exact: true }).first()).toBeVisible();
@@ -343,27 +356,54 @@ export const D5_READ_SCREEN_CASES: readonly D5ReadScreenCase[] = [
     id: 'b80-abort-paths-and-late-answer-inert',
     bRef: 'B80',
     section: 'overview',
-    title: 'abort before start and during read cancel the exact id; a late answer is inert',
+    title:
+      'held refresh reads cancel by exact id on tab-hide; a late settle while hidden starts nothing',
     fixtures: { status: 'status-healthy', top: 'top-measured-with-other' },
     driverRequirements: ['tab-hide cancels the pending read along the real abort path'],
     async run({ page, expect, driver }) {
+      // The mount's reads settled and rendered before anything else moves.
+      await expect(page.getByRole('heading', { name: 'Health', exact: true })).toBeVisible();
+      const startedOf = async (kind: 'status' | 'top' | 'read-cancel') =>
+        (await driver.trace()).filter((entry) => entry.kind === kind).length;
+      // Abort BEFORE start: an unknown id's settle is inert at the mock boundary — the
+      // wire's signal-before-start guarantee is unit-tested in the state layer, not
+      // re-provable from the page.
       const before = (await driver.trace()).length;
       await driver.completePending('no-such-pending-id', { kind: 'cancel' });
       expect((await driver.trace()).length).toBe(before);
+      // Phase, the manual refresh: both its reads are held, and their ids are exact.
       await page.getByRole('button', { name: 'Refresh', exact: true }).click();
-      const pending = (await driver.trace()).filter(
+      const statusAfterRefresh = await startedOf('status');
+      const topAfterRefresh = await startedOf('top');
+      await expect.poll(async () => (await driver.pending()).length).toBe(2);
+      const pending = await driver.pending();
+      const reads = (await driver.trace()).filter(
         (entry) => entry.kind === 'status' || entry.kind === 'top',
       );
-      const read = pending[pending.length - 1];
+      const read = reads[reads.length - 1];
       if (read === undefined) throw new Error('the started live read is missing');
+      expect(pending).toContain(read.id);
+      // Phase, cancellation: the tab hides along the real abort path — each pending ReadId
+      // cancels exactly once, and no other id.
       await driver.setTabActive(false);
+      await expect.poll(async () => startedOf('read-cancel')).toBe(2);
       const cancels = (await driver.trace()).filter((entry) => entry.kind === 'read-cancel');
-      expect(cancels.length).toBe(1);
-      expect(cancels[0]?.id).toBe(read.id);
-      await driver.completePending(read.id, { kind: 'value' });
+      expect(cancels.map((entry) => entry.id).sort()).toEqual(pending);
+      // Phase, a late settle while hidden: no fresh read, and the cache still shows.
+      for (const id of pending) await driver.completePending(id, { kind: 'value' });
+      expect(await startedOf('status')).toBe(statusAfterRefresh);
+      expect(await startedOf('top')).toBe(topAfterRefresh);
+      expect(await driver.pending()).toEqual([]);
+      // Phase, reshow: the shown tab's re-enabled reads fetch again — and
+      // because the page holds them, TanStack's re-enable supersede (cancelRefetch against
+      // the still-held ask) makes TWO starts per kind, of which the replacement stays
+      // pending: exactly two new Status ids, exactly two new Top ids, and the catch-up's
+      // replacements are the only reads in flight.
       await driver.setTabActive(true);
+      await expect.poll(async () => startedOf('status')).toBe(statusAfterRefresh + 2);
+      await expect.poll(async () => startedOf('top')).toBe(topAfterRefresh + 2);
+      expect((await driver.pending()).length).toBe(2);
       await expect(page.getByRole('heading', { name: 'Health', exact: true })).toBeVisible();
-      expect((await driver.trace()).filter((entry) => entry.kind === 'status').length).toBe(1);
     },
   },
   {

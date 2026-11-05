@@ -34,7 +34,7 @@ import type { Handler, MockOps } from './ops';
 import type { MockStore } from './targets';
 
 /** The named target's generated cases: one id per read family. */
-interface Cases {
+export interface Cases {
   status: StatusFixtureId;
   top: TopFixtureId;
   platform: PlatformFixtureId;
@@ -50,8 +50,8 @@ const cancelled = (): UiError => ({
   fields: {},
 });
 
-/** prod-eu's generated cases, every unlisted target's answer. */
-const PROD_EU_CASES: Cases = {
+/** prod-eu's generated cases, every unlisted target's answer; the harness's merge base. */
+export const PROD_EU_CASES: Cases = {
   status: 'status-healthy',
   top: 'top-measured-with-other',
   platform: 'platform-stack',
@@ -84,13 +84,35 @@ const storeRefused = (store: MockStore, name: string): UiError => {
 /** The mock's per-session D.5 state: the page's reads in flight, the toggles, the inbox. */
 export interface MockD5 {
   /** A read id's trip while its read is in flight; settling removes it. */
-  readonly pendingReads: Map<number, () => void>;
+  readonly pendingReads: Map<number, PendingRead>;
+  /**
+   * Every D.5 read, cancel and node ask this session saw, in order, with its own id — the
+   * held-IPC harness's trace (WI-816). A kind's entry lands when the command ARRIVES.
+   */
+  readonly trace: {
+    kind: 'status' | 'top' | 'platform' | 'read-cancel' | 'node-start';
+    id: string;
+  }[];
+  /** Which read kinds wait for the harness instead of answering on their macrotask. */
+  readonly holdReads: ReadonlySet<'status' | 'top' | 'platform'>;
+  /** The harness's per-target case override; genuine pack answers, routed, never rebuilt. */
+  readonly cases: Map<string, Cases>;
   /** One target's notification preference; absent is enabled, as Rust's default-on. */
   readonly toggles: Map<string, boolean>;
   /** The session's inbox entries, newest first. */
   readonly inbox: InboxItem[];
   /** The next inbox id, for a demo append. */
   nextInboxId: number;
+}
+
+/** One held-or-running read: its cancel trip, and the harness's settle. */
+export interface PendingRead {
+  /** The page's own cancel; identity-checked at settle, as before. */
+  readonly trip: () => void;
+  /** The harness settles a HELD read: value (its fixture), a refusal, or a cancel. */
+  readonly settle: (
+    outcome: { kind: 'value' } | { kind: 'refusal'; reason: string } | { kind: 'cancel' },
+  ) => void;
 }
 
 /** The state of the last installMockIpc, for tests and the demo append. */
@@ -114,7 +136,7 @@ export function cancelAllReads(): void {
 
 /** [`cancelAllReads`], against one state instance. */
 function cancelAllReadsIn(d5: MockD5): void {
-  for (const trip of [...d5.pendingReads.values()]) trip();
+  for (const pending of [...d5.pendingReads.values()]) pending.trip();
 }
 
 /**
@@ -152,6 +174,16 @@ const casesOf = (store: MockStore, target: string): Cases | null => {
   return CASES[target] ?? PROD_EU_CASES;
 };
 
+/**
+ * The named target's cases as the harness routes them (WI-816): a genuine-fixture override
+ * wins for an existing target; a target the store does not hold refuses as itself. Genuine
+ * pack answers routed, never rebuilt; accepted CASES data unchanged.
+ */
+export const routedCasesOf = (d5: MockD5, store: MockStore, target: string): Cases | null => {
+  const storeCases = casesOf(store, target);
+  return storeCases === null ? null : (d5.cases.get(target) ?? storeCases);
+};
+
 /** One live read for `target`, owned by `readId`, cancellable while pending. */
 /** A failed read's answer (§4.12): the read's own classification, no report. */
 const failedEnvelope = (error: UiError) => ({
@@ -177,13 +209,43 @@ const liveRead = (
   store: MockStore,
   args: unknown,
   answer: (cases: Cases) => unknown,
+  kind: 'status' | 'top' | 'platform',
 ): Promise<unknown> => {
   // A read that cannot name its target is refused as its arguments are — exactly
   // what Tauri's own parser refuses, before any read exists.
   const parsed = readArgs(args);
   if ('invalid' in parsed) return Promise.reject(parsed.invalid);
   const { target, readId } = parsed;
-  const cases = casesOf(store, target);
+  // A target the store does not hold is the store's own refusal, whatever the harness
+  // routed: overrides route genuine answers for EXISTING targets only.
+  const cases = routedCasesOf(d5, store, target);
+  d5.trace.push({ kind, id: String(readId) });
+  const settle = (resolve: (value: unknown) => void, reject: (reason?: unknown) => void) => {
+    const trip = () => {
+      if (d5.pendingReads.get(readId)?.trip === trip) d5.pendingReads.delete(readId);
+      reject(cancelled());
+    };
+    const pending: PendingRead = {
+      trip,
+      settle: (outcome) => {
+        if (d5.pendingReads.get(readId)?.trip !== trip) return;
+        d5.pendingReads.delete(readId);
+        if (outcome.kind === 'cancel') {
+          reject(cancelled());
+        } else if (outcome.kind === 'refusal') {
+          resolve(failedEnvelope({ ...cancelled(), code: null, message: outcome.reason }));
+        } else {
+          resolve(cases === null ? failedEnvelope(storeRefused(store, target)) : answer(cases));
+        }
+      },
+    };
+    d5.pendingReads.set(readId, pending);
+    if (!d5.holdReads.has(kind)) {
+      // The fixtures' own receipt epoch rides on the clone, as the pack generated it.
+      // A macrotask, so a `read_cancel` that arrives first genuinely trips the read.
+      setTimeout(() => pending.settle({ kind: 'value' }), 0);
+    }
+  };
   return new Promise((resolve, reject) => {
     if (d5.pendingReads.has(readId)) {
       // A duplicate active id: refused without replacing the original (B20).
@@ -196,20 +258,7 @@ const liveRead = (
       });
       return;
     }
-    // The read's own trip: identity-checked at settle, so an OLD read's timer can
-    // never delete a NEW owner's registration, and a trip can never resolve.
-    const trip = () => {
-      if (d5.pendingReads.get(readId) === trip) d5.pendingReads.delete(readId);
-      reject(cancelled());
-    };
-    d5.pendingReads.set(readId, trip);
-    // The fixtures' own receipt epoch rides on the clone, as the pack generated it.
-    // A macrotask, so a `read_cancel` that arrives first genuinely trips the read.
-    setTimeout(() => {
-      if (d5.pendingReads.get(readId) !== trip) return;
-      d5.pendingReads.delete(readId);
-      resolve(cases === null ? failedEnvelope(storeRefused(store, target)) : answer(cases));
-    }, 0);
+    settle(resolve, reject);
   });
 };
 
@@ -234,10 +283,17 @@ const pulses = (store: MockStore, d5: MockD5): TargetPulse[] => {
 };
 
 /** The mock's D.5 command handlers, over the ops engine and the target store. */
-export function d5Handlers(engine: MockOps, store: MockStore): Record<string, Handler> {
+export function d5Handlers(
+  engine: MockOps,
+  store: MockStore,
+  holdReads: readonly ('status' | 'top' | 'platform')[] = [],
+): Record<string, Handler> {
   cancelAllReads();
   const d5: MockD5 = {
     pendingReads: new Map(),
+    trace: [],
+    holdReads: new Set(holdReads),
+    cases: new Map(),
     toggles: new Map(),
     inbox: demoInbox(),
     nextInboxId: 3,
@@ -250,15 +306,18 @@ export function d5Handlers(engine: MockOps, store: MockStore): Record<string, Ha
   };
 
   const handlers: Record<string, Handler> = {
-    cluster_status: (args) => liveRead(d5, store, args, (cases) => statusFixture(cases.status)),
-    cluster_top: (args) => liveRead(d5, store, args, (cases) => topFixture(cases.top)),
-    platform_show: (args) => liveRead(d5, store, args, (cases) => platformFixture(cases.platform)),
+    cluster_status: (args) =>
+      liveRead(d5, store, args, (cases) => statusFixture(cases.status), 'status'),
+    cluster_top: (args) => liveRead(d5, store, args, (cases) => topFixture(cases.top), 'top'),
+    platform_show: (args) =>
+      liveRead(d5, store, args, (cases) => platformFixture(cases.platform), 'platform'),
     read_cancel: (args) => {
       const { readId } = (args ?? {}) as { readId?: number };
       // An ended or unknown id is a no-op, as Rust's is; a malformed id owns
       // nothing, so there is nothing to trip.
       if (typeof readId === 'number' && Number.isSafeInteger(readId) && readId >= 0) {
-        d5.pendingReads.get(readId)?.();
+        d5.trace.push({ kind: 'read-cancel', id: String(readId) });
+        d5.pendingReads.get(readId)?.trip();
       }
       return null;
     },
@@ -269,29 +328,24 @@ export function d5Handlers(engine: MockOps, store: MockStore): Record<string, Ha
       }
       // The unknown target ANSWERS an OpId: the operation registers, then fails
       // with the store's own refusal on its lifecycle — never a handler rejection
-      // and never a fabricated node answer (WI-813 correction pass).
-      const cases = casesOf(store, target);
-      if (cases === null) {
-        return Promise.resolve(
-          engine.startRead(`Node status · ${target}`, target, {
-            end: () => ({ error: storeRefused(store, target) }),
-          }),
-        );
-      }
+      // and never a fabricated node answer (WI-813 correction pass). Overrides
+      // route genuine answers for EXISTING targets only, exactly as the reads do.
+      const cases = routedCasesOf(d5, store, target);
       // The existing operation lifecycle: the page follows the OpId it answers
       // with `opSubscribe` and a `Channel<OpEvent>`; the finished Outcome is the
       // generated node answer — the engine wraps its run result in the completed
       // Outcome, so the run hands it the NodeStatus that Outcome carries, exactly
       // as Rust's `json_outcome` does.
-      return Promise.resolve(
-        engine.startRead(`Node status · ${target}`, target, {
-          end: () => {
-            const outcome = nodeOutcome(cases.node);
-            if (outcome.status !== 'completed') throw new Error('a cancelled node fixture');
-            return { result: outcome.result as unknown as JsonValue };
-          },
-        }),
-      );
+      const opId = engine.startRead(`Node status · ${target}`, target, {
+        end: () => {
+          if (cases === null) return { error: storeRefused(store, target) };
+          const outcome = nodeOutcome(cases.node);
+          if (outcome.status !== 'completed') throw new Error('a cancelled node fixture');
+          return { result: outcome.result as unknown as JsonValue };
+        },
+      });
+      d5.trace.push({ kind: 'node-start', id: String(opId) });
+      return Promise.resolve(opId);
     },
     notifier_info: (): NotifierInfo => ({
       state: { status: 'running' },

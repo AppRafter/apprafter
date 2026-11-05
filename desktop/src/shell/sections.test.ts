@@ -43,7 +43,12 @@ test("each section's slice is coverage.toml's for its command; a screen's leaf i
       expect(section.planned, section.id).toContain(`in ${section.slice}.`);
     }
   }
-  expect(SECTIONS.filter((s) => s.screen === true).map((s) => s.id)).toEqual(['target']);
+  expect(SECTIONS.filter((s) => s.screen === true).map((s) => s.id)).toEqual([
+    'overview',
+    'platform',
+    'nodes',
+    'target',
+  ]);
 });
 
 const reference = (await Bun.file(

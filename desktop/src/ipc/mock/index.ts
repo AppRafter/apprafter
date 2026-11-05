@@ -25,11 +25,12 @@
 // its read id — and the notifier's toggles and the inbox's read state persist for the session.
 import { emit } from '@tauri-apps/api/event';
 import { mockIPC, mockWindows } from '@tauri-apps/api/mocks';
+import { lockNow } from '../api';
 import type { AppInfo } from '../generated/AppInfo';
 import type { AuthInfo } from '../generated/AuthInfo';
 import { ALLOWED_WHILE_LOCKED } from '../generated/commands';
 import { DESKTOP_ERROR_CODES } from '../generated/errors';
-import { LOCK_CHANGED, STORE_CHANGED } from '../generated/events';
+import { LOCK_CHANGED, STORE_CHANGED, WINDOW_VISIBILITY } from '../generated/events';
 import type { LockReason } from '../generated/LockReason';
 import type { LockState } from '../generated/LockState';
 import type { Os } from '../generated/Os';
@@ -39,7 +40,7 @@ import type { Settings } from '../generated/Settings';
 import type { Theme } from '../generated/Theme';
 import type { UiError } from '../generated/UiError';
 import type { UnavailableReason } from '../generated/UnavailableReason';
-import { cancelAllReads, d5Handlers, mockD5 } from './d5';
+import { type Cases, cancelAllReads, d5Handlers, mockD5, PROD_EU_CASES } from './d5';
 import { flowHandlers, MOCK_TOOLCHAIN_FOUND } from './flows';
 import { mockLock } from './lock';
 import { createMockOps, type Handler, type MockOps } from './ops';
@@ -82,10 +83,21 @@ export interface MockOptions {
   /** `lost`: the store is locked and its vault is gone (O8; F20), whatever `secrets` says. */
   readonly vault?: 'lost';
   /**
+   * The saved refresh cadence the settings start with (Rust's default is '5'); a fixture
+   * route for the D.5 driver's cadence-free pages, never a product default change.
+   */
+  readonly refresh?: Settings['refresh'];
+  /**
    * How long a mock operation takes before it reports, in milliseconds: long enough in dev
    * mode (150 by default) to see it running; tests pass 0.
    */
   readonly opDelayMs?: number;
+  /**
+   * The held-IPC harness (WI-816): which live read kinds wait for `window.__mockD5.settle`
+   * instead of answering on their macrotask. Tests pass nothing; the D.5 driver's page asks
+   * for exactly the kinds its scenario must hold.
+   */
+  readonly holdReads?: readonly ('status' | 'top' | 'platform')[];
 }
 
 const OSES: readonly Os[] = ['windows', 'macos', 'linux'];
@@ -123,6 +135,24 @@ export function mockOptionsFromUrl(search: string): MockOptions {
   const tools = pick('tools', TOOLS);
   const secrets = pick('secrets', ['files', 'locking', 'locked', 'unlocking'] as const);
   const vault = pick('vault', ['lost'] as const);
+  const holds = params.get('holdReads');
+  const holdReads =
+    holds === null
+      ? undefined
+      : holds.split(',').map((kind) => {
+          if (kind !== 'status' && kind !== 'top' && kind !== 'platform') {
+            throw new Error(
+              `mock IPC: ?holdReads=${holds} is not a comma list of status,top,platform`,
+            );
+          }
+          return kind;
+        });
+  const delay = params.get('opDelayMs');
+  const opDelayMs = delay === null ? undefined : Number(delay);
+  if (opDelayMs !== undefined && !(Number.isFinite(opDelayMs) && opDelayMs >= 0)) {
+    throw new Error(`mock IPC: ?opDelayMs=${delay} is not a millisecond count`);
+  }
+  const refresh = pick('refresh', ['5', '15', '30', '60'] as const);
   return {
     ...(os && { os }),
     ...(theme && { theme }),
@@ -131,6 +161,9 @@ export function mockOptionsFromUrl(search: string): MockOptions {
     ...(tools && { tools }),
     ...(secrets && { secrets }),
     ...(vault && { vault }),
+    ...(holdReads && { holdReads }),
+    ...(opDelayMs !== undefined && { opDelayMs }),
+    ...(refresh && { refresh }),
   };
 }
 
@@ -260,10 +293,36 @@ export interface MockTerminal {
   readonly lockOff: () => Promise<LockState>;
 }
 
+/** What the D.5 driver calls from the page (WI-816): the mock-boundary controls, nothing more. */
+export interface MockD5Harness {
+  /** Every D.5 read, cancel and node ask so far, in order, ids as strings. */
+  readonly trace: () => readonly { kind: string; id: string }[];
+  /** The read ids in flight right now (held or answering), sorted, as strings. */
+  readonly pending: () => readonly string[];
+  /** Route a named target's answers to the given genuine pack ids (session-scoped). */
+  readonly setCases: (
+    target: string,
+    partial: Partial<{ status: string; top: string; platform: string; node: string }>,
+  ) => void;
+  /** The window's visibility along the real event path; minimized stays unknown (null). */
+  readonly setWindowVisible: (visible: boolean) => Promise<void>;
+  /** Settle one held read or held operation; an unknown id is inert. */
+  readonly settle: (
+    id: string,
+    outcome: { kind: 'value' } | { kind: 'refusal'; reason: string } | { kind: 'cancel' },
+  ) => void;
+  /** The mock's own lock (no PAM/Hello): lock_now, as the idle machine would. */
+  readonly lockNow: () => Promise<LockState>;
+}
+
 export function installMockIpc(options: MockOptions = {}): void {
   const os = options.os ?? 'macos';
   const auth = options.auth === 'pam' ? PAM : AUTH[os];
-  let settings: Settings = { ...DEFAULT_SETTINGS, theme: options.theme ?? DEFAULT_SETTINGS.theme };
+  let settings: Settings = {
+    ...DEFAULT_SETTINGS,
+    theme: options.theme ?? DEFAULT_SETTINGS.theme,
+    ...(options.refresh && { refresh: options.refresh }),
+  };
 
   const autoLockMinutes = () =>
     settings.lockEnabled && settings.autoLock !== 'never' ? Number(settings.autoLock) : null;
@@ -397,6 +456,30 @@ export function installMockIpc(options: MockOptions = {}): void {
     lockOff: mockUnlockFromTerminal,
   };
 
+  // The held-IPC harness (WI-816): what the D.5 driver reaches from the page — the session
+  // trace, genuine-fixture routing, the window's visibility along the real event path, a
+  // settle for held reads and held operations, and the mock's own lock. Real UI and the real
+  // wire do everything else.
+  (window as unknown as { __mockD5?: MockD5Harness }).__mockD5 = {
+    trace: () => mockD5().trace.map((entry) => ({ ...entry })),
+    /** The read ids currently in flight (held or unheld) — exact per-ReadId expectations. */
+    pending: () => [...mockD5().pendingReads.keys()].map(String).sort(),
+    setCases: (target, partial) => {
+      // The driver's D5CaseFixtures types are the closed-key check; this page boundary is
+      // stringly (evaluate crosses it untyped). Genuine pack answers, routed, never rebuilt.
+      mockD5().cases.set(target, { ...PROD_EU_CASES, ...partial } as Cases);
+    },
+    setWindowVisible: (visible) => emit(WINDOW_VISIBILITY, { visible, minimized: null }),
+    settle: (id, outcome) => {
+      const readId = Number(id);
+      if (!Number.isSafeInteger(readId) || readId < 0) return;
+      const held = mockD5().pendingReads.get(readId);
+      if (held !== undefined) held.settle(outcome);
+      else engine.settleRead(readId, outcome);
+    },
+    lockNow: () => lockNow(),
+  };
+
   const handlers: Record<string, Handler> = {
     app_info: appInfo,
     settings_get: () => settings,
@@ -441,8 +524,9 @@ export function installMockIpc(options: MockOptions = {}): void {
     ...d3,
     ...lockStore.handlers,
     // The D.5 commands (WI-813): live reads, node status, notifier and inbox — each
-    // from in-memory state, cancellable and stateful where Rust is.
-    ...d5Handlers(engine, store),
+    // from in-memory state, cancellable and stateful where Rust is. The held-IPC
+    // harness (WI-816) may keep the named kinds for its own settle.
+    ...d5Handlers(engine, store, options.holdReads ?? []),
     // Replaces exactly four of D.3d's read answers and adds the clipboard (flows.ts).
     ...flowHandlers(engine, store, d3),
     ...(options.tools === 'found' && {

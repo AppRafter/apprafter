@@ -18,6 +18,11 @@ export interface TargetTab {
   readonly key: string;
   readonly target: string;
   readonly section: Section;
+  /**
+   * The tab's own Live switch; absent is on — the read screens' default. Session state, as
+   * the section is: a tab keeps its switch across section changes, hides and renames.
+   */
+  readonly live?: boolean;
 }
 
 /** What the window shows: a tab, the Targets view, the Security view (WI-476), or the
@@ -42,6 +47,7 @@ export type SessionAction =
   /** Close a tab; when it was shown, its neighbour is (DC closeTab), else the Targets view. */
   | { readonly type: 'closeTab'; readonly key: string }
   | { readonly type: 'navigate'; readonly key: string; readonly section: Section }
+  | { readonly type: 'setLive'; readonly key: string; readonly live: boolean }
   | { readonly type: 'targetRenamed'; readonly from: string; readonly to: string }
   | { readonly type: 'targetRemoved'; readonly target: string };
 
@@ -75,6 +81,15 @@ export function sessionReducer(state: Session, action: SessionAction): Session {
         ...state,
         tabs: state.tabs.map((tab) =>
           tab.key === action.key ? { ...tab, section: action.section } : tab,
+        ),
+      };
+    }
+    case 'setLive': {
+      if (!state.tabs.some((tab) => tab.key === action.key)) return state;
+      return {
+        ...state,
+        tabs: state.tabs.map((tab) =>
+          tab.key === action.key ? { ...tab, live: action.live } : tab,
         ),
       };
     }

@@ -4,8 +4,9 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { emit } from '@tauri-apps/api/event';
 import { clearMocks, mockIPC, mockWindows } from '@tauri-apps/api/mocks';
-import { onInboxChanged, onPulseChanged } from './events';
-import { INBOX_CHANGED, PULSE_CHANGED } from './generated/events';
+import { onInboxChanged, onPulseChanged, onWindowVisibility } from './events';
+import { INBOX_CHANGED, PULSE_CHANGED, WINDOW_VISIBILITY } from './generated/events';
+import type { WindowVisibility } from './generated/WindowVisibility';
 
 describe('the notifier hint events (WI-815)', () => {
   beforeEach(() => {
@@ -36,5 +37,27 @@ describe('the notifier hint events (WI-815)', () => {
     await unlisten();
     await emit(PULSE_CHANGED, null);
     expect(pulseHints).toBe(1);
+  });
+});
+
+describe('the window-visibility event (WI-816, §4.12 B81)', () => {
+  beforeEach(() => {
+    mockWindows('main');
+    mockIPC(() => null, { shouldMockEvents: true });
+  });
+  afterEach(() => clearMocks());
+
+  test('every native snapshot reaches the handler whole; the unlisten stops it', async () => {
+    const seen: WindowVisibility[] = [];
+    const unlisten = await onWindowVisibility((visibility) => seen.push(visibility));
+    await emit(WINDOW_VISIBILITY, { visible: true, minimized: null });
+    await emit(WINDOW_VISIBILITY, { visible: false, minimized: true });
+    expect(seen).toEqual([
+      { visible: true, minimized: null },
+      { visible: false, minimized: true },
+    ]);
+    await unlisten();
+    await emit(WINDOW_VISIBILITY, { visible: true, minimized: false });
+    expect(seen).toHaveLength(2);
   });
 });

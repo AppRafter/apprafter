@@ -13,6 +13,7 @@ import * as api from '../api';
 import { IpcError } from '../api';
 import { D5_FIXTURES } from '../generated/fixtures/d5-reports';
 import type { OpEvent } from '../generated/OpEvent';
+import { PROD_EU_CASES } from './d5';
 import { nodeOutcome, platformFixture, statusFixture, topFixture } from './d5-fixtures';
 import { installMockIpc, mockD5State } from './index';
 
@@ -146,6 +147,36 @@ describe('the node status read', () => {
     expect(failed?.kind).toBe('failed');
     if (failed?.kind !== 'failed') throw new Error('no failed event');
     expect(failed.error.code).toBe('apprafter::target::not_found');
+  });
+});
+
+describe('the harness fixture routing (WI-816)', () => {
+  test('a case override routes the node operation for an existing target', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    mockD5State().cases.set('lab', { ...PROD_EU_CASES, node: 'node-no-address' });
+    const opId = await api.opStartNodeStatus('lab');
+    const row = await untilEnded(opId);
+    expect(row.state).toBe('finished');
+    const { replay } = await api.opSubscribe(opId, new Channel<OpEvent>());
+    const finished = replay.find((event) => event.kind === 'finished');
+    if (finished?.kind !== 'finished') throw new Error('no finished event');
+    expect(finished.outcome).toEqual(nodeOutcome('node-no-address'));
+  });
+
+  test('an override never bypasses a target the store does not hold', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    mockD5State().cases.set('ghost', { ...PROD_EU_CASES });
+    const envelope = await api.clusterStatus('ghost', 91);
+    expect(envelope.report).toBeNull();
+    expect(envelope.reach).toMatchObject({
+      status: 'failed',
+      error: { code: 'apprafter::target::not_found', fields: { name: 'ghost' } },
+    });
+    const opId = await api.opStartNodeStatus('ghost');
+    const row = await untilEnded(opId);
+    expect(row.state).toBe('failed');
   });
 });
 

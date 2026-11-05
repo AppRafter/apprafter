@@ -11,9 +11,11 @@ import {
   PULSE_CHANGED,
   QUITTING,
   STORE_CHANGED,
+  WINDOW_VISIBILITY,
 } from './generated/events';
 import type { LockState } from './generated/LockState';
 import type { Quitting } from './generated/Quitting';
+import type { WindowVisibility } from './generated/WindowVisibility';
 
 /** Calls `handler` with the new state on every lock transition; resolves with the unlisten. */
 export function onLockChanged(handler: (state: LockState) => void): Promise<UnlistenFn> {
@@ -47,4 +49,15 @@ export function onInboxChanged(handler: () => void): Promise<UnlistenFn> {
  */
 export function onPulseChanged(handler: () => void): Promise<UnlistenFn> {
   return listen(PULSE_CHANGED, () => handler());
+}
+
+/**
+ * Calls `handler` with the window's visibility facts on every native snapshot or change
+ * (§4.12, B81; WI-814); resolves with the unlisten. The payload is the whole snapshot: the
+ * show replays it, so a late subscriber still answers what the window is now.
+ */
+export function onWindowVisibility(
+  handler: (visibility: WindowVisibility) => void,
+): Promise<UnlistenFn> {
+  return listen<WindowVisibility>(WINDOW_VISIBILITY, (event) => handler(event.payload));
 }

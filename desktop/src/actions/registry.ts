@@ -25,6 +25,14 @@ export const ACTION_IDS = [
   'lock.status',
   'lock.now',
   'lock.unlock',
+  // D.5: the read screens the Shell mounts (WI-816). `platform status`,
+  // `platform autoscale show` and `platform env show` are one platform read on the wire.
+  'cluster.status',
+  'cluster.top',
+  'node.status',
+  'platform.status',
+  'platform.autoscale.show',
+  'platform.env.show',
 ] as const;
 
 export type ActionId = (typeof ACTION_IDS)[number];
@@ -54,6 +62,16 @@ export const ACTION_COMMANDS: { readonly [K in ActionId]: ApiCommand } = {
   'lock.now': 'lock_now',
   // The lock screen's field, which opens a protected store's vault.
   'lock.unlock': 'unlock_with_password',
+  // The Overview screen's own status read (WI-816).
+  'cluster.status': 'cluster_status',
+  // The Overview's and Nodes' shared node-and-resource read.
+  'cluster.top': 'cluster_top',
+  // The Nodes screen's node inspection (one explicit ask per lifetime, never a poll).
+  'node.status': 'op_start_node_status',
+  // The Platform screen's stack read; the autoscale and env rows are its sections.
+  'platform.status': 'platform_show',
+  'platform.autoscale.show': 'platform_show',
+  'platform.env.show': 'platform_show',
 };
 
 /**

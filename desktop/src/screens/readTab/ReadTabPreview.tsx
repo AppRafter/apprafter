@@ -164,6 +164,8 @@ export interface ReadTabPreviewProps {
   readonly refresh: Refresh;
   /** The saved pause-while-hidden switch, passed through to the read owner. */
   readonly pauseHidden: boolean;
+  /** The app's overlay makes retained manual actions inert as well as the visible controls. */
+  readonly interactionBlocked?: boolean;
   /** The target's machine type from the injected configuration; absent is Unknown, never guessed. */
   readonly machineSku?: string | null;
   /** Rendered instead of the tab while locked or provisional; absent, nothing at all. */
@@ -208,6 +210,7 @@ function ReadTabPreviewTab({
   visibility,
   refresh: cadence,
   pauseHidden,
+  interactionBlocked = false,
   machineSku = null,
 }: ReadTabPreviewTabProps) {
   // The read owner, once at tab level across every section change: one shared Top, one status
@@ -247,14 +250,23 @@ function ReadTabPreviewTab({
   // (an Activity hide runs the cleanups) or unmounts, so a handler retained across a hide or
   // a retired owner starts nothing. The host is never disposed from here: the owner scope's
   // own end stays its only lifecycle fact.
-  const commandsRef = useRef<{ owner: ReadTabPreviewOwner; eligible: boolean }>({
+  const manualRefreshGateOpen =
+    !interactionBlocked &&
+    !read.closed &&
+    isLivePolling({ tabActive: active, live: true, visibility, pauseHidden });
+  const commandsRef = useRef<{ owner: ReadTabPreviewOwner; eligible: boolean; manual: boolean }>({
     owner,
     eligible: false,
+    manual: false,
   });
   useEffect(() => {
-    commandsRef.current = { owner, eligible: shownNodes };
+    commandsRef.current = {
+      owner,
+      eligible: shownNodes && !interactionBlocked,
+      manual: manualRefreshGateOpen,
+    };
     return () => {
-      commandsRef.current = { owner, eligible: false };
+      commandsRef.current = { owner, eligible: false, manual: false };
     };
   });
   const refreshInspection = () => {
@@ -264,13 +276,16 @@ function ReadTabPreviewTab({
     if (!facts.eligible) return;
     owner.nodeHost.refresh();
   };
+  const refreshRead = () => {
+    const facts = commandsRef.current;
+    if (facts.owner !== owner || owner.scope.gone() || !facts.manual) return;
+    read.refresh();
+  };
 
   // The header controls, one set for all three pages through each screen's `liveControl`
   // slot — it survives every primary access panel. The manual Refresh is the read owner's
   // section refresh (the live switch is forced open for it), never the node host's; its gate
   // is the polling gate plus the owner's lifetime, honestly disabled when any of it is closed.
-  const manualRefreshGateOpen =
-    !read.closed && isLivePolling({ tabActive: active, live: true, visibility, pauseHidden });
   const controls = (
     <div className="read-tab-preview-controls">
       <SegmentedControl<D5ReadTabSection>
@@ -293,7 +308,7 @@ function ReadTabPreviewTab({
       <span className="read-tab-preview-polling" aria-hidden="true">
         {read.polling ? 'Polling' : 'Paused'}
       </span>
-      <Button onClick={read.refresh} disabled={!manualRefreshGateOpen}>
+      <Button onClick={refreshRead} disabled={!manualRefreshGateOpen}>
         Refresh
       </Button>
     </div>
@@ -302,12 +317,13 @@ function ReadTabPreviewTab({
   // The B78 fact gates stay inside the pure screens; the frame passes the reads as they are
   // and never reclassifies a reach. The owner's scope was provided around this whole tab
   // component at the gate.
+  const accessActions = { ...actions, retry: refreshRead };
   return section === 'overview' ? (
     <OverviewScreen
       target={owner.target}
       now={now}
       lastContact={lastContact}
-      actions={actions}
+      actions={accessActions}
       statusRead={read.statusRead}
       topRead={read.topRead}
       machineSku={machineSku}
@@ -318,7 +334,7 @@ function ReadTabPreviewTab({
       target={owner.target}
       now={now}
       lastContact={lastContact}
-      actions={actions}
+      actions={accessActions}
       topRead={read.topRead}
       machineSku={machineSku}
       cachedStatus={read.cachedStatus}
@@ -334,7 +350,7 @@ function ReadTabPreviewTab({
       target={owner.target}
       now={now}
       lastContact={lastContact}
-      actions={actions}
+      actions={accessActions}
       read={read.platformRead}
       liveControl={controls}
     />

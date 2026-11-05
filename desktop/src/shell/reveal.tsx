@@ -16,19 +16,32 @@ interface Reveal {
   screen(): void;
   /** The theme is applied (or the settings could not be read, and the default stays). */
   theme(): void;
+  /** The visibility listener registered, or its bounded attempt explicitly failed. */
+  visibility(): void;
 }
 
-const NOTHING: Reveal = { screen() {}, theme() {} };
+const NOTHING: Reveal = { screen() {}, theme() {}, visibility() {} };
 const RevealContext = createContext<Reveal>(NOTHING);
 
-export function RevealWindow({ children }: { children: ReactNode }) {
+export function RevealWindow({
+  children,
+  waitForVisibility = false,
+}: {
+  children: ReactNode;
+  waitForVisibility?: boolean;
+}) {
   const [screen, setScreen] = useState(false);
   const [theme, setTheme] = useState(false);
+  const [visibility, setVisibility] = useState(false);
   const reveal = useMemo<Reveal>(
-    () => ({ screen: () => setScreen(true), theme: () => setTheme(true) }),
+    () => ({
+      screen: () => setScreen(true),
+      theme: () => setTheme(true),
+      visibility: () => setVisibility(true),
+    }),
     [],
   );
-  const ready = screen && theme;
+  const ready = screen && theme && (!waitForVisibility || visibility);
   useEffect(() => {
     if (!ready) return;
     // After the commit and a turn of the event loop, so the screen is painted when it shows.
@@ -50,4 +63,8 @@ export function ScreenShown(): null {
 /** For the theme controller: call once the theme is applied, or known to stay the default. */
 export function useThemeApplied(): () => void {
   return useContext(RevealContext).theme;
+}
+
+export function useVisibilityRegistered(): () => void {
+  return useContext(RevealContext).visibility;
 }

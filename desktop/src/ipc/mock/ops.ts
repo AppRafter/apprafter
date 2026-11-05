@@ -67,6 +67,15 @@ export interface MockOps {
     gesture?: 'store_secret',
   ): PlanView;
   startRead(title: string, target: string | null, run: MockRun): OpId;
+  /**
+   * The held-IPC harness settles a running read early (WI-816): its own run for a value, the
+   * given reason as the failure, or Rust's cancelled end. Unknown, ended and non-read ids
+   * are inert — an unknown late id starts nothing and changes nothing.
+   */
+  settleRead(
+    opId: OpId,
+    outcome: { kind: 'value' } | { kind: 'refusal'; reason: string } | { kind: 'cancel' },
+  ): void;
   /** Rust's lock hook, on every lock and unlock. */
   transition(): void;
   readonly handlers: Readonly<Record<OpCommand, Handler>>;
@@ -98,6 +107,8 @@ interface Op {
   ended: boolean;
   /** Started by startRead; a lock cancels it. An executed plan runs on. */
   readonly read: boolean;
+  /** The run a read is waiting on; the harness may settle it early (WI-816). */
+  run?: MockRun;
 }
 
 interface OpArgs {
@@ -211,6 +222,38 @@ export function createMockOps(options: MockOpsOptions): MockOps {
     }, options.delayMs);
   };
 
+  // The held-IPC harness (WI-816): settle a running READ early — value runs the read's own
+  // end now, a refusal fails with the reason, a cancel ends cancelled. Unknown, ended and
+  // non-read ids are inert, as every mock boundary is.
+  const settleRead = (
+    opId: OpId,
+    outcome: { kind: 'value' } | { kind: 'refusal'; reason: string } | { kind: 'cancel' },
+  ): void => {
+    const op = ops.get(opId);
+    if (op === undefined || op.ended || !op.read || op.run === undefined) return;
+    if (outcome.kind === 'cancel') {
+      finish(op, CANCELLED, 'cancelled');
+    } else if (outcome.kind === 'refusal') {
+      finish(
+        op,
+        {
+          kind: 'failed',
+          error: { code: null, message: outcome.reason, help: null, causes: [], fields: {} },
+        },
+        'failed',
+      );
+    } else {
+      for (const event of op.run.events ?? []) emit(op, event);
+      const end = op.run.end();
+      if ('result' in end) {
+        const completed = { status: 'completed', result: end.result } as const;
+        finish(op, { kind: 'finished', outcome: completed }, 'finished');
+      } else {
+        finish(op, { kind: 'failed', error: end.error }, 'failed');
+      }
+    }
+  };
+
   const begin = (
     opId: OpId,
     title: string,
@@ -225,6 +268,7 @@ export function createMockOps(options: MockOpsOptions): MockOps {
       sinks,
       ended: false,
       read,
+      run,
     };
     ops.set(opId, op);
     launch(op, run);
@@ -346,6 +390,7 @@ export function createMockOps(options: MockOpsOptions): MockOps {
       begin(nextOpId, title, target, true, [], run);
       return nextOpId;
     },
+    settleRead,
     transition() {
       // drop_all_plans: the pages that followed a plan hear it went; an open prompt is refused.
       for (const plan of plans.values()) fanOut(plan.sinks, { kind: 'failed', error: LOCKED });

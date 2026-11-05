@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// The tab owns its read view even on Target or a planned section. Activity stops effects
+// without dropping node selection, cached inspection or the resource owner.
+import { Activity, type ReactNode } from 'react';
+import { PlannedSection } from '../screens/placeholders/PlannedSection';
+import type { ReadTabPreviewOwner } from '../screens/readTab/ReadTabPreview';
+import { ReadTabView } from '../screens/readTab/ReadTabView';
+import { TargetScreen } from '../screens/target/TargetScreen';
+import { ScopeContext } from '../state/scope';
+import type { SessionAction, TargetTab } from '../state/session';
+import { TabContext } from '../state/tab';
+import { tabId, tabPanelId } from './TabStrip';
+import { ViewFrame } from './ViewFrame';
+
+export function ShellTab({
+  tab,
+  shown,
+  owner,
+  sidebar,
+  blocked,
+  onAction,
+  onSecurity,
+}: {
+  tab: TargetTab;
+  shown: boolean;
+  owner: ReadTabPreviewOwner | null;
+  sidebar: ReactNode;
+  blocked: boolean;
+  onAction: (action: SessionAction) => void;
+  onSecurity: () => void;
+}) {
+  if (owner === null) return null;
+  const readSection =
+    tab.section === 'overview' || tab.section === 'nodes' || tab.section === 'platform'
+      ? tab.section
+      : null;
+  const act = (action: SessionAction) => {
+    if (!owner.scope.gone()) onAction(action);
+  };
+  return (
+    <Activity mode={shown ? 'visible' : 'hidden'}>
+      <ScopeContext value={owner.scope}>
+        <TabContext value={{ tab, active: shown }}>
+          <ViewFrame panel={{ id: tabPanelId(tab.key), labelledBy: tabId(tab.key) }}>
+            {sidebar}
+            <main className="main">
+              <Activity mode={readSection === null ? 'hidden' : 'visible'}>
+                <TabContext value={{ tab, active: shown && readSection !== null }}>
+                  <ReadTabView
+                    key={tab.target}
+                    target={tab.target}
+                    owner={owner}
+                    section={readSection ?? 'overview'}
+                    onSectionChange={(section) => act({ type: 'navigate', key: tab.key, section })}
+                    live={tab.live ?? true}
+                    onLiveChange={(live) => act({ type: 'setLive', key: tab.key, live })}
+                    onOpenTargetSection={() =>
+                      act({ type: 'navigate', key: tab.key, section: 'target' })
+                    }
+                    onSecurity={onSecurity}
+                    blocked={blocked}
+                  />
+                </TabContext>
+              </Activity>
+              {tab.section === 'target' ? (
+                <TargetScreen
+                  name={tab.target}
+                  onRenamed={(from, to) => act({ type: 'targetRenamed', from, to })}
+                  onRemoved={(target) => act({ type: 'targetRemoved', target })}
+                />
+              ) : readSection === null ? (
+                <PlannedSection section={tab.section} target={tab.target} />
+              ) : null}
+            </main>
+          </ViewFrame>
+        </TabContext>
+      </ScopeContext>
+    </Activity>
+  );
+}

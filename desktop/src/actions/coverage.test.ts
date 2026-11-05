@@ -144,6 +144,30 @@ test('D.4a stays closed, and its five leaves stay actions in it', () => {
   expect(inD4a).toEqual(D4A_LEAVES.map(([leaf]) => leaf).sort());
 });
 
+/** D.5's six read leaves, each with the action that covers it (WI-816; overview §4.12).
+ *  The slice stays OPEN until the whole of D.5 ships, so these are held to their actions
+ *  without the closed-slice check: one re-planned under a later slice fails here. */
+const D5_LEAVES = [
+  ['status', 'cluster.status'],
+  ['top', 'cluster.top'],
+  ['node status', 'node.status'],
+  ['platform status', 'platform.status'],
+  ['platform autoscale show', 'platform.autoscale.show'],
+  ['platform env show', 'platform.env.show'],
+] as const;
+
+test('D.5 stays open, and its six read leaves stay actions in it', () => {
+  expect(CLOSED_SLICES).not.toContain('D.5');
+  for (const [leaf, id] of D5_LEAVES) {
+    expect({
+      leaf,
+      action: entries[leaf]?.action,
+      slice: entries[leaf]?.slice,
+      status: entries[leaf]?.status ?? null,
+    }).toEqual({ leaf, action: id, slice: 'D.5', status: null });
+  }
+});
+
 test('the fixed markers stay what the spec decided', () => {
   expect(entries.completion?.status).toBe('cli-only');
   for (const leaf of ['plan', 'login', 'upgrade-tier']) {
