@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+//! The notifier runtime's control child (WI-812): the one pure, in-memory
+//! seam between the shell's lock hook, the store-change notice, the quit and
+//! the single scheduler thread. One mutex and one condvar; a wake GENERATION
+//! so a signal that lands between the thread's cycle completion and its wait
+//! cannot be lost; a bounded pending list that retains lock facts while no
+//! cycle is attached (a shell born locked never fired a transition) and
+//! replays them in hook order at attach; and the attached cycle's handle, so
+//! late old-cycle publication can ask whether a protected pause stands. Quit
+//! is terminal: it detaches the cycle — dropping the control's handle, so the
+//! exclusive service can release once the thread is its last owner — and no
+//! later wake or start changes anything. No filesystem IO, sink or
+//! re-entry into the lock machine runs under the control's guard: the cycle's
+//! own `apply_lock_state` is pure memory and is called with the guard dropped.
+
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use apprafter_desktop_ipc::{NotifierInfo, NotifierState};
+
+use crate::notifier::cycle::NotifierCycle;
+use crate::notifier::inbox::InboxSnapshot;
+
+use super::SinkEvent;
+
+/// One lock hook fact, exactly as the machine held it: the state's verdict,
+/// the protection fact carried beside it, and the state's own wall stamp —
+/// the pause's `since`.
+pub(super) struct LockFact {
+    pub(super) locked: bool,
+    pub(super) protected: bool,
+    pub(super) at_ms: u64,
+}
+
+/// Before attachment no check separates the facts: retain the first pause
+/// and its exit, the latest pause and its entry, and the endpoint verdicts.
+const PENDING_BOUND: usize = 6;
+
+/// The largest single bounded wait, an overflow/step guard only: the real
+/// deadline is re-read from the runtime's clock on every wake, so this caps
+/// no cadence and no spacing rule.
+const MAX_SPAN: Duration = Duration::from_secs(3600);
+
+/// Why one wait ended.
+#[derive(Debug)]
+pub(super) enum Wait {
+    /// The terminal quit: the thread winds down.
+    Quit,
+    /// A wake (a lock change, a store change, any actual work).
+    Signal,
+    /// The deadline passed (checked subtraction — a stepped-back clock or a
+    /// past deadline answers at once, never a wrap).
+    Deadline,
+}
+
+pub(super) struct RuntimeControl {
+    state: Mutex<ControlState>,
+    wake: Condvar,
+}
+
+struct ControlState {
+    /// Bumped under the guard by every signal, so a waiter that already read
+    /// the generation re-checks it first and cannot miss the wake.
+    gen: u64,
+    quitting: bool,
+    attached: bool,
+    /// The last applied `(locked, protected)` pair.
+    fact: Option<(bool, bool)>,
+    /// The PUBLISHED info lives under this same guard (WI-812 review): the
+    /// hook and the quit take only this lock, so a publication's stale/quit
+    /// verdict and its store are one atomic step against them.
+    info: Option<NotifierInfo>,
+    snapshot: Option<InboxSnapshot>,
+    /// Facts retained while no cycle is attached, hook order, oldest first.
+    pending: Vec<LockFact>,
+    cycle: Option<Arc<NotifierCycle>>,
+}
+
+impl RuntimeControl {
+    pub(super) fn new() -> Self {
+        Self {
+            state: Mutex::new(ControlState {
+                gen: 0,
+                quitting: false,
+                attached: false,
+                fact: None,
+                info: None,
+                snapshot: None,
+                pending: Vec::new(),
+                cycle: None,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn hold(&self) -> MutexGuard<'_, ControlState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The hook's fact (and a born-locked start's): recorded under one hold,
+    /// applied to the attached cycle with the guard dropped, and woken only
+    /// for actual work — entering or leaving a protected pause (the pause's
+    /// publication, the forced catch-up). A files-store lock alone keeps
+    /// polling exactly as unlocked, so it never wakes the scheduler.
+    /// Idempotent by the cycle's own rules.
+    pub(super) fn apply_lock_state(&self, locked: bool, protected: bool, at_ms: u64) {
+        let mut state = self.hold();
+        let changed = state.fact != Some((locked, protected));
+        let was_paused = matches!(state.fact, Some((true, true)));
+        state.fact = Some((locked, protected));
+        let is_paused = locked && protected;
+        let cycle = if state.attached {
+            state.cycle.clone()
+        } else {
+            match state.pending.last_mut() {
+                // One verdict restated: the queue keeps its first stamp — a
+                // repeated pause is never restamped with a newer since.
+                Some(last) if (last.locked, last.protected) == (locked, protected) => {}
+                _ => {
+                    state.pending.push(LockFact {
+                        locked,
+                        protected,
+                        at_ms,
+                    });
+                    if state.pending.len() > PENDING_BOUND {
+                        compact_pending(&mut state.pending);
+                    }
+                }
+            }
+            None
+        };
+        drop(state);
+        if let Some(cycle) = cycle {
+            cycle.apply_lock_state(locked, protected, at_ms);
+        }
+        if changed && was_paused != is_paused {
+            self.signal();
+        }
+    }
+
+    /// Publish one answer under the SAME guard the hook and the quit take:
+    /// a quitting runtime publishes nothing, and a report whose pause
+    /// verdict disagrees with the current fact is stale in EITHER direction
+    /// — a Running computed before a pause, or a Paused computed before an
+    /// unlock. An actual change stores atomically and asks for one
+    /// payloadless pulse event; the caller emits it outside every guard.
+    /// The delivery is a hint: a commit that beat the quit to this hold is
+    /// delivered even if the quit lands before the sink — but nothing NEW
+    /// publishes after the quit.
+    pub(super) fn commit(
+        &self,
+        info: Option<NotifierInfo>,
+        snapshot: Option<InboxSnapshot>,
+    ) -> Vec<SinkEvent> {
+        let mut state = self.hold();
+        let mut events = Vec::new();
+        if state.quitting {
+            return events;
+        }
+        let paused_now = state.attached && state.fact == Some((true, true));
+        if let Some(info) = info {
+            let paused_info = matches!(info.state, NotifierState::Paused { .. });
+            if (!state.attached || paused_now == paused_info) && state.info.as_ref() != Some(&info)
+            {
+                state.info = Some(info);
+                events.push(SinkEvent::Pulse);
+            }
+        }
+        if let Some(snapshot) = snapshot {
+            if state.snapshot.as_ref() != Some(&snapshot) {
+                state.snapshot = Some(snapshot);
+                events.push(SinkEvent::Inbox);
+            }
+        }
+        events
+    }
+
+    /// The published info, if any answer exists yet.
+    pub(super) fn info(&self) -> Option<NotifierInfo> {
+        self.hold().info.clone()
+    }
+
+    /// The cycle attaches once the exclusive service is open: every retained
+    /// fact replays in hook order before the cycle is linked, and only an
+    /// EMPTY pending list lets the attach land — a fact that arrived while
+    /// earlier ones replayed is taken and replayed first. From the attach's
+    /// own hold on, a concurrent fact reaches the cycle directly, so none is
+    /// lost and none is applied twice.
+    pub(super) fn attach(&self, cycle: &Arc<NotifierCycle>) {
+        loop {
+            let settled = {
+                let mut state = self.hold();
+                if state.quitting {
+                    return;
+                }
+                let pending = std::mem::take(&mut state.pending);
+                if pending.is_empty() {
+                    state.cycle = Some(Arc::clone(cycle));
+                    state.attached = true;
+                    true
+                } else {
+                    // Replay with the guard dropped, then come back for what
+                    // arrived meanwhile — order kept, nothing lost.
+                    drop(state);
+                    for fact in pending {
+                        cycle.apply_lock_state(fact.locked, fact.protected, fact.at_ms);
+                    }
+                    false
+                }
+            };
+            if settled {
+                return;
+            }
+        }
+    }
+
+    /// A wake: one generation bump under the guard, so a waiter that already
+    /// read the generation and one that waits both see it.
+    pub(super) fn signal(&self) {
+        let mut state = self.hold();
+        state.gen += 1;
+        self.wake.notify_all();
+    }
+
+    /// The terminal quit: the control's cycle handle goes (dropped outside
+    /// the guard, so the exclusive service can release with the thread's
+    /// drop), the pending facts stop mattering, and every later wake changes
+    /// nothing for the thread.
+    pub(super) fn quit(&self) {
+        let cycle = {
+            let mut state = self.hold();
+            if state.quitting {
+                return;
+            }
+            state.quitting = true;
+            state.attached = false;
+            state.pending.clear();
+            state.cycle.take()
+        };
+        drop(cycle);
+        self.wake.notify_all();
+    }
+
+    /// A failed scheduler's wind-down (a caught panic's cleanup, never a
+    /// reused half-completed cycle): the cycle detaches and its handle goes,
+    /// without the quit's terminality — the quit still belongs to the shell.
+    pub(super) fn detach(&self) {
+        let cycle = {
+            let mut state = self.hold();
+            state.attached = false;
+            state.pending.clear();
+            state.cycle.take()
+        };
+        drop(cycle);
+    }
+
+    /// The retained facts' `(locked, protected, at_ms)` triples, hook order,
+    /// oldest first — the attach replay's exact input, read-only, for the
+    /// tests' introspection only.
+    #[cfg(test)]
+    pub(super) fn pending_facts(&self) -> Vec<(bool, bool, u64)> {
+        self.hold()
+            .pending
+            .iter()
+            .map(|fact| (fact.locked, fact.protected, fact.at_ms))
+            .collect()
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.hold().gen
+    }
+
+    pub(super) fn quitting(&self) -> bool {
+        self.hold().quitting
+    }
+
+    /// Whether the attached cycle stands paused (a protected lock's verdict):
+    /// a report computed before the pause must not overwrite the paused
+    /// state late. Tests' introspection; [`Self::commit`] holds the verdict.
+    #[cfg(test)]
+    pub(super) fn paused_now(&self) -> bool {
+        let state = self.hold();
+        state.attached && state.fact == Some((true, true))
+    }
+
+    /// Wait in the caller's time domain. The runtime supplies an elapsed
+    /// budget anchored to monotonic/sleep-aware clocks; tests may use epochs.
+    pub(super) fn wait_until(&self, seen: u64, deadline_ms: u64, now_ms: impl Fn() -> u64) -> Wait {
+        let mut state = self.hold();
+        loop {
+            if state.quitting {
+                return Wait::Quit;
+            }
+            if state.gen != seen {
+                return Wait::Signal;
+            }
+            let left = deadline_ms
+                .checked_sub(now_ms())
+                .map(Duration::from_millis)
+                .unwrap_or_default();
+            if left.is_zero() {
+                return Wait::Deadline;
+            }
+            let (next, timed_out) = self
+                .wake
+                .wait_timeout(state, left.min(MAX_SPAN))
+                .unwrap_or_else(PoisonError::into_inner);
+            state = next;
+            // A timeout, the clock having stepped back, or both: re-ask
+            // everything before waiting again — never a spin.
+            if timed_out.timed_out() && deadline_ms <= now_ms() {
+                return Wait::Deadline;
+            }
+        }
+    }
+}
+
+/// Keep actual facts, including a pause that followed an initial files
+/// verdict. Intermediate pauses have no intervening check to distinguish them.
+fn compact_pending(pending: &mut Vec<LockFact>) {
+    let mut keep = vec![0, pending.len() - 1];
+    if let Some(first) = pending
+        .iter()
+        .position(|fact| fact.locked && fact.protected)
+    {
+        keep.push(first);
+        if first + 1 < pending.len() {
+            keep.push(first + 1);
+        }
+    }
+    if let Some(last) = pending
+        .iter()
+        .rposition(|fact| fact.locked && fact.protected)
+    {
+        keep.push(last);
+        keep.push(last.saturating_sub(1));
+    }
+    let mut merged: Vec<LockFact> = Vec::with_capacity(pending.len());
+    for (index, fact) in pending.drain(..).enumerate() {
+        if !keep.contains(&index) {
+            continue;
+        }
+        match merged.last_mut() {
+            Some(last) if (last.locked, last.protected) == (fact.locked, fact.protected) => {}
+            _ => merged.push(fact),
+        }
+    }
+    *pending = merged;
+}

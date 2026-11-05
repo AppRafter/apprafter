@@ -1,0 +1,448 @@
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+//! The native notifier's runtime (WI-812): the one concrete handle the shell
+//! owns, constructed PURELY — no IO, no thread, no store — and the one named
+//! thread [`start`](NotifierRuntime::start) launches (lib.rs, only after the
+//! shell is installed), which derives the store key from the canonical CONFIG
+//! root, opens the exclusive durable service on the prepared app-data root,
+//! attaches the accepted cycle over the shared registry, and runs its cycles
+//! sequentially — the cycle's own `max(start+60s, end+15s)` deadline — until
+//! a terminal quit.
+//!
+//! Honesty: until the first real answer, [`info`](NotifierRuntime::info) and
+//! the service access answer a safe existing-code error. A busy writer lock
+//! means the second instance: `SecondInstance`, the thread ends, no read, no
+//! lock stolen. Missing identity, an unusable notifier child or a failed open
+//! is an explicit `StoreRefused` — never fatal to the shell — retried on a
+//! store-change wake or on the spacing. The live-read fence is asked BEFORE
+//! any establish IO, carried exactly, terminal.
+//!
+//! Lifecycle: the hook (and a born-locked start) applies each lock fact to
+//! the control right after the registry (B85); the facts are retained until
+//! the cycle attaches and replayed in order. Publication, the hook and the
+//! quit share the control's ONE guard — a pause-verdict mismatch is stale in
+//! either direction, nothing new publishes after a quit, the service releases
+//! with its last owner, and a panicking cycle is never silently reused.
+//!
+//! Events: `pulse-changed` and `inbox-changed` go payloadless through the
+//! caller's sink, outside every guard, only on an actual change.
+
+#[cfg(test)]
+#[path = "runtime_tests.rs"]
+mod tests;
+
+#[path = "runtime_control.rs"]
+mod control;
+
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use apprafter_core::{Context, UiError};
+use apprafter_desktop_ipc::errors as codes;
+use apprafter_desktop_ipc::{NotifierInfo, NotifierState};
+
+use crate::env;
+use crate::ops::{Clock, Stamp};
+use crate::read_registry::Registry;
+
+use super::cycle::{CycleRefusal, NotifierCycle};
+use super::inbox::StoreKey;
+use super::instance_lock::LockError;
+use super::service::{NotifierService, ServiceError};
+
+use control::RuntimeControl;
+
+const THREAD_NAME: &str = "notifier-runtime";
+/// The refusal retry's own cadence: the cycle's ordinary 60 s spacing.
+const RETRY_CADENCE_MS: u64 = 60_000;
+/// The refusal retry's catch-up floor: the cycle's ordinary 15 s.
+const RETRY_FLOOR_MS: u64 = 15_000;
+/// The safe existing-code error until a real answer exists.
+const STARTING_MESSAGE: &str = "the notifier has not answered yet";
+/// The explicit refusal when the CONFIG store's identity cannot be derived.
+const IDENTITY_REFUSAL: &str = "the target store's identity is not readable";
+/// The explicit refusal when the exclusive service cannot open.
+const OPEN_REFUSAL: &str = "the notifier store could not be opened";
+/// The honest terminal state when the scheduler itself failed.
+const CYCLE_FAILED: &str = "the notifier's scheduler failed";
+
+/// What the runtime asks the app to emit, payloadless — the page re-reads.
+/// `Pulse` is `pulse-changed` (the published info changed), `Inbox` is
+/// `inbox-changed` (the durable snapshot changed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SinkEvent {
+    Pulse,
+    Inbox,
+}
+
+/// The app's emit sink, given once at [`start`](NotifierRuntime::start);
+/// called outside every guard, free to re-enter `info`.
+pub type NotifierSink = Box<dyn Fn(SinkEvent) + Send + Sync>;
+
+/// Everything the started thread needs, supplied once by lib.rs: the actual
+/// vault-bearing context, the shared registry, the prepared app-data root,
+/// the app's clock and the emit sink — carried, never read or opened.
+pub struct RuntimeStart {
+    pub context: Context,
+    pub registry: Arc<Registry>,
+    pub app_data_root: PathBuf,
+    pub clock: Arc<dyn Clock>,
+    pub sink: NotifierSink,
+}
+
+enum Established {
+    Ready(Arc<NotifierService>),
+    SecondInstance,
+    Refused(&'static str),
+}
+
+pub struct NotifierRuntime {
+    control: RuntimeControl,
+    inner: Mutex<RuntimeInner>,
+}
+
+struct RuntimeInner {
+    /// Set while the one thread lives; a second `start` is an explicit error.
+    started: bool,
+    service: Option<Arc<NotifierService>>,
+}
+
+/// The honest fixed refusal when the thread itself could not be started.
+const START_FAILED: &str = "the notifier's thread could not be started";
+
+fn ui_error(message: &str) -> UiError {
+    UiError {
+        code: Some(codes::INTERNAL.to_string()),
+        message: message.to_string(),
+        help: None,
+        causes: Vec::new(),
+        fields: BTreeMap::new(),
+    }
+}
+
+/// The refusal spacing's own deadline: the cycle's rule around the attempt.
+fn refusal_deadline(began_ms: u64, ended_ms: u64) -> u64 {
+    began_ms
+        .saturating_add(RETRY_CADENCE_MS)
+        .max(ended_ms.saturating_add(RETRY_FLOOR_MS))
+}
+
+impl NotifierRuntime {
+    /// The shell's pure handle: nothing opens, nothing spawns, nothing
+    /// enumerates. The thread is [`start`](Self::start)'s alone.
+    pub fn new() -> Self {
+        Self {
+            control: RuntimeControl::new(),
+            inner: Mutex::new(RuntimeInner {
+                started: false,
+                service: None,
+            }),
+        }
+    }
+
+    fn hold(&self) -> MutexGuard<'_, RuntimeInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The current info, or the honest starting error — never an invented
+    /// healthy state. Starts no read and samples no clock.
+    pub fn info(&self) -> Result<NotifierInfo, UiError> {
+        self.control
+            .info()
+            .ok_or_else(|| ui_error(STARTING_MESSAGE))
+    }
+
+    /// The exclusive service once it is open — the inbox handlers' access.
+    /// With no service, an honestly published refusal is the answer (never
+    /// "starting" forever); before any answer, the starting error is.
+    pub fn service(&self) -> Result<Arc<NotifierService>, UiError> {
+        if let Some(service) = self.hold().service.clone() {
+            return Ok(service);
+        }
+        match self.control.info() {
+            Some(NotifierInfo {
+                state: NotifierState::StoreRefused { reason },
+                ..
+            }) => Err(reason),
+            _ => Err(ui_error(STARTING_MESSAGE)),
+        }
+    }
+
+    /// The lock hook's fact (and a born-locked start's): pure memory through
+    /// the control, woken only on a real change.
+    pub fn apply_lock_state(&self, locked: bool, protected: bool, at_ms: u64) {
+        self.control.apply_lock_state(locked, protected, at_ms);
+    }
+
+    /// A store change (or any actual work outside the lock hook): wake the
+    /// scheduler — a refused start retries, a due cycle runs at once.
+    pub fn wake(&self) {
+        self.control.signal();
+    }
+
+    /// The terminal quit: wakes and stops the thread; the service releases
+    /// when the thread is its last owner, and nothing reopens.
+    pub fn quit(&self) {
+        self.control.quit();
+    }
+
+    /// Start the one named thread. An already-started (or quit) runtime is
+    /// an explicit error, as is a spawn failure — which resets the flag and
+    /// publishes the honest fixed refusal (see `fail_start`).
+    pub fn start(self: &Arc<Self>, input: RuntimeStart) -> io::Result<()> {
+        {
+            let mut inner = self.hold();
+            if inner.started {
+                return Err(io::Error::other("the notifier runtime is already started"));
+            }
+            if self.control.quitting() {
+                return Err(io::Error::other("the notifier runtime was quit for good"));
+            }
+            inner.started = true;
+        }
+        let spawned = std::thread::Builder::new().name(THREAD_NAME.into()).spawn({
+            let runtime = Arc::clone(self);
+            move || runtime.serve(input)
+        });
+        spawned.map(|_| ()).map_err(|_| self.fail_start())
+    }
+
+    /// The start's failure path: the flag resets, the fixed refusal
+    /// publishes under the boundary; returns the caller's error.
+    fn fail_start(&self) -> io::Error {
+        self.hold().started = false;
+        self.control.commit(
+            Some(self.state_info(NotifierState::StoreRefused {
+                reason: ui_error(START_FAILED),
+            })),
+            None,
+        );
+        io::Error::other(START_FAILED)
+    }
+
+    /// The test-only launcher of the very same failure path, with no spawn
+    /// attempted: the flag goes up as a real start would, then fails.
+    #[cfg(test)]
+    fn simulated_spawn_failure(&self) -> io::Error {
+        self.hold().started = true;
+        self.fail_start()
+    }
+
+    /// The tests' stand-in for the thread's own service handle, so the
+    /// wind-down's cleanup can be exercised without a live scheduler.
+    #[cfg(test)]
+    fn retain_service_for_test(&self, service: Arc<NotifierService>) {
+        self.hold().service = Some(service);
+    }
+
+    /// A failed scheduler's wind-down: every retained handle goes (the
+    /// exclusive lock releases with them, the control detaches) and one
+    /// safe fixed refusal publishes — the panic payload never logged.
+    fn wind_down_failed(&self, clock: &Arc<dyn Clock>, sink: &NotifierSink) {
+        let service = self.hold().service.take();
+        drop(service);
+        self.control.detach();
+        tracing::error!("the notifier's scheduler panicked; it will not run again this start");
+        self.publish(
+            clock,
+            None,
+            Some(self.state_info(NotifierState::StoreRefused {
+                reason: ui_error(CYCLE_FAILED),
+            })),
+            sink,
+        );
+    }
+
+    /// The scheduler's whole life: a panic anywhere in it is never caught
+    /// into a reused half-completed cycle — it winds down once.
+    fn serve(self: Arc<Self>, input: RuntimeStart) {
+        let RuntimeStart {
+            context,
+            registry,
+            app_data_root,
+            clock,
+            sink,
+        } = input;
+        let driven = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.drive(context, registry, app_data_root, &clock, &sink);
+        }));
+        if driven.is_err() {
+            self.wind_down_failed(&clock, &sink);
+        }
+    }
+
+    fn drive(
+        &self,
+        context: Context,
+        registry: Arc<Registry>,
+        app_data_root: PathBuf,
+        clock: &Arc<dyn Clock>,
+        sink: &NotifierSink,
+    ) {
+        let cycle_clock = {
+            let clock = Arc::clone(clock);
+            move || clock.now_ms()
+        };
+        // The startup's live-read verdict is asked BEFORE any establish IO:
+        // the exact typed refusal, terminal — no store opened, no read runs.
+        if let Err(refused) = registry.live_read_permission() {
+            let info = self.state_info(NotifierState::StoreRefused { reason: refused });
+            self.publish(clock, None, Some(info), sink);
+            return;
+        }
+        let (service, cycle) = loop {
+            if self.control.quitting() {
+                return;
+            }
+            // The wake generation and the attempt's begin are sampled BEFORE
+            // the attempt: no wake during it is swallowed, and the spacing
+            // measures the whole attempt.
+            let seen = self.control.generation();
+            let began = (Stamp::now(&**clock), clock.with_sleep_ms());
+            match self.establish(&context, &app_data_root) {
+                Established::Ready(service) => {
+                    if self.control.quitting() {
+                        // Never a half-initialized service after a quit.
+                        drop(service);
+                        return;
+                    }
+                    let cycle = Arc::new(NotifierCycle::new(
+                        context,
+                        registry,
+                        Arc::clone(&service),
+                        Box::new(cycle_clock),
+                    ));
+                    self.hold().service = Some(Arc::clone(&service));
+                    self.control.attach(&cycle);
+                    break (service, cycle);
+                }
+                Established::SecondInstance => {
+                    // The first instance owns the notifier: this thread ends
+                    // with the honest state and runs no read.
+                    self.publish(
+                        clock,
+                        None,
+                        Some(self.state_info(NotifierState::SecondInstance)),
+                        sink,
+                    );
+                    return;
+                }
+                Established::Refused(message) => {
+                    self.publish(
+                        clock,
+                        None,
+                        Some(self.state_info(NotifierState::StoreRefused {
+                            reason: ui_error(message),
+                        })),
+                        sink,
+                    );
+                    // The attempt's span: began before the identity/open
+                    // above, ended here — max(start+60s, end+15s).
+                    let ended = clock.now_ms();
+                    if self.wait_until(clock, seen, refusal_deadline(began.0.wall_ms, ended), began)
+                    {
+                        return;
+                    }
+                }
+            }
+        };
+        loop {
+            if self.control.quitting() {
+                break;
+            }
+            // Sampled before the cycle (see the establish loop): never lost.
+            let seen = self.control.generation();
+            let began = (Stamp::now(&**clock), clock.with_sleep_ms());
+            let deadline = match cycle.run_cycle() {
+                Ok(report) => {
+                    self.publish(clock, Some(&service), Some(report.info), sink);
+                    report.deadline_ms
+                }
+                Err(refusal) => {
+                    let reason = match refusal {
+                        CycleRefusal::Fence(error) => *error,
+                        CycleRefusal::Core(error) => UiError::from(&*error),
+                    };
+                    let info = self.state_info(NotifierState::StoreRefused { reason });
+                    self.publish(clock, Some(&service), Some(info), sink);
+                    refusal_deadline(began.0.wall_ms, clock.now_ms())
+                }
+            };
+            if self.control.quitting() || self.wait_until(clock, seen, deadline, began) {
+                break;
+            }
+        }
+        // Terminal: the thread is the service's last owner once its handle
+        // and the cycle go; the lock releases with them, nothing reopens.
+        let retained = self.hold().service.take();
+        drop(retained);
+        drop(cycle);
+        drop(service);
+    }
+
+    /// One establish attempt: the CONFIG root's canonical identity (never
+    /// the app-data one), then the exclusive open.
+    fn establish(&self, context: &Context, root: &Path) -> Established {
+        let key = match env::config_store_identifier(context.config_root()) {
+            Ok(bytes) => match StoreKey::from_bytes(&bytes) {
+                Ok(key) => key,
+                Err(_) => return Established::Refused(IDENTITY_REFUSAL),
+            },
+            Err(_) => return Established::Refused(IDENTITY_REFUSAL),
+        };
+        match NotifierService::open(root, key) {
+            Ok(service) => Established::Ready(Arc::new(service)),
+            Err(ServiceError::Lock(LockError::Busy)) => Established::SecondInstance,
+            Err(_) => Established::Refused(OPEN_REFUSAL),
+        }
+    }
+
+    fn state_info(&self, state: NotifierState) -> NotifierInfo {
+        let targets = self
+            .control
+            .info()
+            .map(|info| info.targets.clone())
+            .unwrap_or_default();
+        NotifierInfo { state, targets }
+    }
+
+    /// Anchor the cycle's deadline before work. A backward wall step cannot
+    /// extend its budget; forward steps and suspend count as elapsed time.
+    fn wait_until(
+        &self,
+        clock: &Arc<dyn Clock>,
+        seen: u64,
+        deadline_ms: u64,
+        (started, sleep_ms): (Stamp, u64),
+    ) -> bool {
+        let budget = deadline_ms.saturating_sub(started.wall_ms);
+        matches!(
+            self.control.wait_until(seen, budget, || {
+                started
+                    .elapsed_ms(&**clock)
+                    .max(clock.with_sleep_ms().saturating_sub(sleep_ms))
+            }),
+            control::Wait::Quit
+        )
+    }
+
+    /// Publish one runtime answer. The stale/quit verdict and the info
+    /// store are ONE atomic step under the control's guard — the hook's and
+    /// the quit's own — for both the pulse and Inbox. The sink runs outside
+    /// every guard, delivering only hints committed before the quit.
+    fn publish(
+        &self,
+        clock: &Arc<dyn Clock>,
+        service: Option<&NotifierService>,
+        info: Option<NotifierInfo>,
+        sink: &NotifierSink,
+    ) {
+        // The durable snapshot first, under no runtime guard.
+        let snapshot = service.and_then(|service| service.snapshot(clock.now_ms()).ok());
+        let events = self.control.commit(info, snapshot);
+        for event in events {
+            sink(event);
+        }
+    }
+}

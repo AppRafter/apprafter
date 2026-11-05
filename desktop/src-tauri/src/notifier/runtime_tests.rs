@@ -1,0 +1,1445 @@
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+//! WI-812's owned deterministic fixtures, over ACTUAL producers only: the
+//! real `NotifierService` (exclusive lock, durable inbox), the real
+//! `NotifierCycle` and the real `Registry` joins — the only fixture is the
+//! scripted Dispatcher (the packet's allowance) and the shell's own rigs.
+//! Every pass waits for an EVENT (a dispatch, a published state, a released
+//! lock); the shift clock only ages a cadence so the next event can happen,
+//! and never decides a pass (GOTCHA-332). No native app, live cluster,
+//! credential or network is involved, and no production invocation ever
+//! reaches an active target.
+//!
+//! Named `d5_notifier_runtime_*` throughout, so the scoped check
+//! (`cargo test --lib d5_notifier_runtime`) selects exactly this suite.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use apprafter_core::cluster::ClusterReach;
+use apprafter_core::context::Context;
+use apprafter_core::error::CoreError;
+use apprafter_core::fixtures::report::{fixed_now, status as fixture_status, StatusCase};
+use apprafter_core::migration::{PendingPlan, PendingPlans};
+use apprafter_core::secrets::testing::{locked_store, LockedTestStore};
+use apprafter_core::status::Section;
+use apprafter_core::{CancellationToken, PathSource};
+use apprafter_desktop_ipc::errors as codes;
+use apprafter_desktop_ipc::{InboxKind, NotifierInfo, NotifierState, Settings};
+use cli_core::owner_only;
+use zeroize::Zeroizing;
+
+use crate::app::Shell;
+use crate::auth::{Authenticator, FakeAuthenticator, NoAuthenticator};
+use crate::env::{config_store_identifier, data_store_identifier, native_fence, ToolSearchPath};
+use crate::notifier::instance_lock::WriterLock;
+use crate::ops::{Clock, SystemClock};
+use crate::read_interest::InterestClass;
+use crate::read_registry::Registry;
+use crate::reads::{Dispatcher, ReadAnswer, ReadKind};
+use crate::settings::SettingsStore;
+
+use super::control::{RuntimeControl, Wait};
+use super::{refusal_deadline, NotifierRuntime, RuntimeStart, SinkEvent, STARTING_MESSAGE};
+
+/// A test that failed its own event never hangs: the strike guard says so.
+const LONG: Duration = Duration::from_secs(10);
+
+const TARGET: &str = "prod";
+const GONE: &str = "gone";
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Poll a condition with a strike guard: the condition decides, the guard
+/// only names a stuck run.
+fn await_condition(what: &str, mut ready: impl FnMut() -> bool) {
+    let mut strikes = 0;
+    while !ready() {
+        std::thread::park_timeout(Duration::from_millis(5));
+        strikes += 1;
+        assert!(strikes < 2_000, "{what} never happened — deadlock?");
+    }
+}
+
+/// The runtime's test clock: real time plus a test-controlled shift. Real
+/// enough that the thread's own waits progress; shiftable so a cadence can
+/// be aged. A pass below still waits for an event, never for a clock.
+struct ShiftClock(AtomicU64);
+
+impl ShiftClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(AtomicU64::new(0)))
+    }
+
+    fn advance(&self, ms: u64) {
+        self.0.fetch_add(ms, SeqCst);
+    }
+}
+
+impl Clock for ShiftClock {
+    fn now_ms(&self) -> u64 {
+        SystemClock.now_ms() + self.0.load(SeqCst)
+    }
+
+    fn monotonic_ms(&self) -> u64 {
+        SystemClock.monotonic_ms()
+    }
+
+    fn with_sleep_ms(&self) -> u64 {
+        SystemClock.with_sleep_ms()
+    }
+
+    fn awake_ms(&self) -> u64 {
+        SystemClock.awake_ms()
+    }
+}
+
+/// The scripted dispatcher: one fixture target's reach and approval plan, a
+/// cancellable gate that can hold a read in flight, the shared clock for the
+/// sample stamps. The cycle's real registry joins drive it. A cancellation
+/// that reaches the gate answers Core's own `Cancelled` and is RECORDED (the
+/// actual run token was observed cancelled); a gate that never opens fails
+/// the test — it never fabricates an answer.
+struct Scripted {
+    clock: Arc<ShiftClock>,
+    calls: Mutex<Vec<String>>,
+    gate: (Mutex<bool>, Condvar),
+    reach: Mutex<ClusterReach>,
+    plans: Mutex<bool>,
+    observed_cancels: AtomicU64,
+}
+
+impl Scripted {
+    fn new(clock: Arc<ShiftClock>) -> Arc<Self> {
+        Arc::new(Self {
+            clock,
+            calls: Mutex::new(Vec::new()),
+            gate: (Mutex::new(true), Condvar::new()),
+            reach: Mutex::new(ClusterReach::Reached),
+            plans: Mutex::new(false),
+            observed_cancels: AtomicU64::new(0),
+        })
+    }
+
+    fn hold_reads(&self) {
+        *lock(&self.gate.0) = false;
+    }
+
+    fn release(&self) {
+        *lock(&self.gate.0) = true;
+        self.gate.1.notify_all();
+    }
+
+    fn set_plans(&self, waiting: bool) {
+        *lock(&self.plans) = waiting;
+    }
+
+    fn call_count(&self) -> usize {
+        lock(&self.calls).len()
+    }
+
+    fn observed_cancels(&self) -> u64 {
+        self.observed_cancels.load(SeqCst)
+    }
+}
+
+impl Dispatcher for Scripted {
+    fn read(
+        &self,
+        target: &str,
+        _kind: ReadKind,
+        cancel: &CancellationToken,
+    ) -> Result<ReadAnswer, Arc<CoreError>> {
+        lock(&self.calls).push(target.to_string());
+        let give_up = Instant::now() + LONG;
+        {
+            let mut open = lock(&self.gate.0);
+            while !*open {
+                if cancel.is_cancelled() {
+                    // The registry's own run token, observed cancelled: the
+                    // cancellation reached this actual dispatcher, which
+                    // answers Core's own typed cancellation — never an
+                    // invented answer, never an automatic release.
+                    self.observed_cancels.fetch_add(1, SeqCst);
+                    return Err(Arc::new(CoreError::Cancelled));
+                }
+                assert!(
+                    Instant::now() < give_up,
+                    "the scripted read never left its gate — deadlock?"
+                );
+                let (next, _) = self
+                    .gate
+                    .1
+                    .wait_timeout(open, Duration::from_millis(5))
+                    .unwrap_or_else(PoisonError::into_inner);
+                open = next;
+            }
+        }
+        let mut report =
+            fixture_status(StatusCase::Healthy, fixed_now()).expect("a pure core fixture read");
+        report.target.name = target.to_string();
+        report.reach = lock(&self.reach).clone();
+        if *lock(&self.plans) {
+            report.plans = Section::Read {
+                value: PendingPlans {
+                    plans: vec![PendingPlan {
+                        namespace: Some("fixture".into()),
+                        name: Some("plan-1".into()),
+                        classification: Some("critical".into()),
+                        created: Some("2026-11-05T00:00:00Z".into()),
+                    }],
+                },
+            };
+        }
+        Ok(ReadAnswer::Status {
+            report: Box::new(report),
+            checked_at: self.clock.now_ms(),
+        })
+    }
+}
+
+/// A dispatcher that only counts: what the second instance and the fence
+/// must never reach.
+struct Counting(Mutex<Vec<String>>);
+
+impl Counting {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(Vec::new())))
+    }
+
+    fn call_count(&self) -> usize {
+        lock(&self.0).len()
+    }
+}
+
+impl Dispatcher for Counting {
+    fn read(
+        &self,
+        target: &str,
+        _kind: ReadKind,
+        _cancel: &CancellationToken,
+    ) -> Result<ReadAnswer, Arc<CoreError>> {
+        lock(&self.0).push(target.to_string());
+        Err(Arc::new(CoreError::TargetNotFound {
+            name: target.to_string(),
+            available: Vec::new(),
+        }))
+    }
+}
+
+fn state_name(state: &NotifierState) -> &'static str {
+    match state {
+        NotifierState::Running => "running",
+        NotifierState::Paused { .. } => "paused",
+        NotifierState::StoreRefused { .. } => "refused",
+        NotifierState::SettingsUnreadable => "settings-unreadable",
+        NotifierState::SecondInstance => "second-instance",
+        NotifierState::NoTargets => "no-targets",
+    }
+}
+
+/// What the sink saw: each event, and the info the sink read by re-entering
+/// the runtime — every mount's sink re-enters, so every pass doubles as the
+/// reentry-without-deadlock proof.
+type EventLog = Arc<Mutex<Vec<(SinkEvent, String)>>>;
+
+fn sink_of(runtime: &Arc<NotifierRuntime>, events: EventLog) -> super::NotifierSink {
+    let handle = Arc::downgrade(runtime);
+    Box::new(move |event| {
+        if let Some(runtime) = handle.upgrade() {
+            let seen = runtime
+                .info()
+                .map(|info| state_name(&info.state).to_string())
+                .unwrap_or_else(|error| error.message);
+            lock(&events).push((event, seen));
+        }
+    })
+}
+
+/// The CONFIG root's exact canonical identity, as lower-case hex.
+fn identity(config_root: &Path) -> String {
+    let hex = config_store_identifier(config_root).expect("the root resolves");
+    String::from_utf8(hex.to_vec()).expect("hex is text")
+}
+
+/// The app-data root's own identity — the one the store key must NOT use.
+fn wrong_identity(app_data: &Path) -> String {
+    String::from_utf8(data_store_identifier(app_data).to_vec()).expect("hex is text")
+}
+
+/// A startable world's owned pieces: the two roots (CONFIG store and the
+/// owner-only app data), the shift clock, one scripted dispatcher and the
+/// event log.
+struct Pieces {
+    _dir: owner_only::TempDir,
+    config_root: PathBuf,
+    app_data: PathBuf,
+    clock: Arc<ShiftClock>,
+    dispatcher: Arc<Scripted>,
+    events: EventLog,
+}
+
+fn save_target(ctx: &Context, name: &str) {
+    let store = ctx.store();
+    cli_core::save_target(
+        &store,
+        &cli_core::target::Target {
+            name: name.to_string(),
+            config: cli_core::target::TargetConfig {
+                provider: "hetzner-cloud".into(),
+                region: Some("nbg1".into()),
+                default_tier: Some("solo".into()),
+                ..Default::default()
+            },
+            credentials: cli_core::target::TargetCredentials::default(),
+        },
+    )
+    .expect("the fixture target saves");
+}
+
+/// `with_config_root: false` leaves the CONFIG store missing — the honest
+/// identity refusal's fixture.
+fn pieces(targets: &[&str], with_config_root: bool) -> Pieces {
+    let dir = owner_only::temp_dir("apprafter-wi812-").expect("an owned fixture root");
+    let config_root = dir.path().join("store");
+    let app_data = dir.path().join("appdata");
+    if with_config_root {
+        std::fs::create_dir(&config_root).expect("the config root exists");
+    }
+    owner_only::create_dir(&app_data).expect("the app-data root is owner-only");
+    let ctx = Context::for_desktop(config_root.clone(), "http://127.0.0.1:9");
+    for name in targets {
+        save_target(&ctx, name);
+    }
+    let clock = ShiftClock::new();
+    let dispatcher = Scripted::new(Arc::clone(&clock));
+    Pieces {
+        _dir: dir,
+        config_root,
+        app_data,
+        clock,
+        dispatcher,
+        events: Arc::new(Mutex::new(Vec::new())),
+    }
+}
+
+/// Start a bare runtime over `pieces` with its own scripted registry (the
+/// production shape: the registry is an input). Returns the runtime.
+fn start(pieces: &Pieces) -> Arc<NotifierRuntime> {
+    start_with_registry(
+        pieces,
+        Registry::new(Arc::clone(&pieces.dispatcher) as Arc<dyn Dispatcher>),
+    )
+}
+
+fn start_with_registry(pieces: &Pieces, registry: Arc<Registry>) -> Arc<NotifierRuntime> {
+    let runtime = Arc::new(NotifierRuntime::new());
+    let sink = sink_of(&runtime, pieces.events.clone());
+    runtime
+        .start(RuntimeStart {
+            context: Context::for_desktop(pieces.config_root.clone(), "http://127.0.0.1:9"),
+            registry,
+            app_data_root: pieces.app_data.clone(),
+            clock: pieces.clock.clone(),
+            sink,
+        })
+        .expect("the runtime starts");
+    runtime
+}
+
+fn await_info(
+    what: &str,
+    runtime: &NotifierRuntime,
+    mut ready: impl FnMut(&NotifierInfo) -> bool,
+) -> NotifierInfo {
+    let mut found: Option<NotifierInfo> = None;
+    await_condition(what, || {
+        if let Ok(info) = runtime.info() {
+            if ready(&info) {
+                found = Some(info.clone());
+                return true;
+            }
+        }
+        false
+    });
+    found.expect("the awaited info")
+}
+
+fn await_calls(what: &str, dispatcher: &Scripted, at_least: usize) {
+    await_condition(what, || dispatcher.call_count() >= at_least);
+}
+
+fn await_service(what: &str, runtime: &NotifierRuntime) {
+    await_condition(what, || runtime.service().is_ok());
+}
+
+/// The world over the ACTUAL Shell: its handle is the shell's own, so the
+/// hook, the born state, the recheck wake and `begin_quit` drive the very
+/// runtime the tests start — with a scripted registry, never the shell's
+/// live dispatcher.
+struct ShellWorld {
+    _dir: owner_only::TempDir,
+    config_root: PathBuf,
+    app_data: PathBuf,
+    clock: Arc<ShiftClock>,
+    dispatcher: Arc<Scripted>,
+    shell: Arc<Shell>,
+    runtime: Arc<NotifierRuntime>,
+    events: EventLog,
+    /// The protected store, when the world has one.
+    store: Option<LockedTestStore>,
+}
+
+enum ShellKind {
+    /// Unlocked at start, lock-on-start off.
+    FilesUnlocked,
+    /// Lock on at start with an available authenticator: born locked, files.
+    FilesBornLocked,
+    /// A protected store: born locked, both classes shut.
+    ProtectedBornLocked,
+}
+
+fn secret(store: &LockedTestStore) -> Zeroizing<String> {
+    Zeroizing::new(store.recovery_key().expose().to_string())
+}
+
+fn shell_world(kind: ShellKind, targets: &[&str]) -> ShellWorld {
+    shell_world_of(kind, targets, true, false)
+}
+
+/// `start: false` builds the shell without starting its runtime — the
+/// constructor's own fixture. `hold_gate: true` arms the scripted read gate
+/// BEFORE the start, so the first cycle is held in flight from birth.
+fn shell_world_of(kind: ShellKind, targets: &[&str], start: bool, hold_gate: bool) -> ShellWorld {
+    let dir = owner_only::temp_dir("apprafter-wi812-shell-").expect("an owned fixture root");
+    let config_root = dir.path().join("store");
+    std::fs::create_dir(&config_root).expect("the config root exists");
+    let app_data = dir.path().join("appdata");
+    owner_only::create_dir(&app_data).expect("the app-data root is owner-only");
+    let ctx = Context::for_desktop(config_root.clone(), "http://127.0.0.1:9");
+    for name in targets {
+        save_target(&ctx, name);
+    }
+    let clock = ShiftClock::new();
+    let store = match kind {
+        ShellKind::ProtectedBornLocked => Some(locked_store(&config_root, &[])),
+        _ => None,
+    };
+    let settings = match kind {
+        ShellKind::FilesUnlocked => Settings {
+            lock_on_start: false,
+            ..Settings::default()
+        },
+        _ => Settings::default(),
+    };
+    let settings_store = SettingsStore::load(dir.path(), &*clock);
+    settings_store.set(settings).expect("the settings save");
+    let auth: Arc<dyn Authenticator> = match kind {
+        ShellKind::ProtectedBornLocked => Arc::new(NoAuthenticator),
+        _ => Arc::new(FakeAuthenticator::new()),
+    };
+    // The dispatcher is built BEFORE the shell and injected through the
+    // cfg(test) seam, so the shell's ONE registry — the very one the actual
+    // LockHook, the quit and the recheck drive — is scripted-backed.
+    let dispatcher = Scripted::new(Arc::clone(&clock));
+    if hold_gate {
+        dispatcher.hold_reads();
+    }
+    let shell = Shell::new_with(
+        settings_store,
+        auth,
+        clock.clone(),
+        ctx,
+        ToolSearchPath::known(Default::default(), PathSource::Explicit),
+        false,
+        crate::app::ShellExtras {
+            // The fixtures' own explicit fence allowance (WI-808's existing
+            // seam): the scripted store is the world under test.
+            live_read_permission: Some(Ok(())),
+            dispatcher: Some(Arc::clone(&dispatcher) as Arc<dyn Dispatcher>),
+            ..crate::app::ShellExtras::default()
+        },
+        |_| {},
+    );
+    let runtime = shell.notifier.clone();
+    // The runtime is started with EXACTLY the registry lib.rs hands over.
+    let registry = Arc::clone(&shell.reads);
+    assert!(
+        Arc::ptr_eq(&registry, &shell.reads),
+        "the fixture starts the runtime on the shell's own registry"
+    );
+    let events: EventLog = Arc::new(Mutex::new(Vec::new()));
+    let sink = sink_of(&runtime, events.clone());
+    if start {
+        runtime
+            .start(RuntimeStart {
+                context: shell.context.clone(),
+                registry,
+                app_data_root: app_data.clone(),
+                clock: clock.clone(),
+                sink,
+            })
+            .expect("the runtime starts");
+    } else {
+        drop(sink);
+    }
+    ShellWorld {
+        _dir: dir,
+        config_root,
+        app_data,
+        clock,
+        dispatcher,
+        shell,
+        runtime,
+        events,
+        store,
+    }
+}
+
+/// ── 1: construction starts nothing ──────────────────────────────────────
+
+/// The shell's constructor (and the bare handle's) stays side-effect free
+/// for the notifier: no thread has started anything, the info answers the
+/// safe starting error, the service access answers the same, and no
+/// `notifier` child exists under the app-data root — no store opened, no
+/// lock file.
+#[test]
+fn d5_notifier_runtime_the_shell_and_the_handle_construct_nothing() {
+    let world = shell_world_of(ShellKind::FilesUnlocked, &[TARGET], false, false);
+    let error = world.runtime.info().expect_err("not started yet");
+    assert_eq!(error.code.as_deref(), Some(codes::INTERNAL));
+    assert_eq!(error.message, STARTING_MESSAGE);
+    assert!(world.runtime.service().is_err(), "no service access yet");
+    assert!(
+        !world.app_data.join("notifier").exists(),
+        "construction opened no store and no lock"
+    );
+    let bare = NotifierRuntime::new();
+    assert!(bare.info().is_err() && bare.service().is_err());
+}
+
+/// ── 2: the explicit start opens the canonical layout and persists ───────
+
+/// The start opens the exclusive service on the app-data root under the
+/// CONFIG root's canonical identity (never the app-data identity), and the
+/// first cycle persists the approval row the scripted Core report carried.
+/// The sink told both changes, re-entering the runtime as it did.
+#[test]
+fn d5_notifier_runtime_the_start_opens_the_canonical_layout_and_persists_the_inbox() {
+    let pieces = pieces(&[TARGET], true);
+    pieces.dispatcher.set_plans(true);
+    let runtime = start(&pieces);
+    await_calls("the first cycle reads", &pieces.dispatcher, 1);
+    let info = await_info("the first answer", &runtime, |info| {
+        matches!(info.state, NotifierState::Running)
+    });
+    assert_eq!(info.targets.len(), 1, "the target has its pulse");
+
+    // The exact layout, keyed by the CONFIG root's canonical identity.
+    let hex = identity(&pieces.config_root);
+    let notifier = pieces.app_data.join("notifier");
+    assert!(notifier.join("lock").is_file(), "the exclusive lock file");
+    assert!(
+        notifier.join(format!("inbox-{hex}.json")).is_file(),
+        "the durable inbox file exists under the CONFIG identity"
+    );
+    let wrong = wrong_identity(&pieces.app_data);
+    assert_ne!(
+        hex, wrong,
+        "the identity is the CONFIG root's, never the app-data's"
+    );
+    assert!(
+        !notifier.join(format!("inbox-{wrong}.json")).exists(),
+        "no store under the app-data identity"
+    );
+
+    // The persisted inbox: one approval row, readable through the service.
+    let service = runtime.service().expect("the service is open");
+    let snapshot = service.snapshot(4_000_000).expect("the snapshot answers");
+    assert_eq!(snapshot.items.len(), 1, "the approval row persisted");
+    assert_eq!(snapshot.items[0].kind, InboxKind::Approval);
+
+    // The sink re-entered the runtime and saw the real answers.
+    let events = lock(&pieces.events);
+    assert!(
+        events
+            .iter()
+            .any(|(event, seen)| *event == SinkEvent::Pulse && seen == "running"),
+        "the pulse change was told, and the sink's reentry saw running: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|(event, seen)| *event == SinkEvent::Inbox && seen == "running"),
+        "the inbox change was told: {events:?}"
+    );
+}
+
+/// ── 3: the second instance stands down ──────────────────────────────────
+
+/// While the first runtime holds the exclusive lock, a second runtime on the
+/// same app-data root answers `SecondInstance`, runs no read, exposes no
+/// service, and the first goes on. A started runtime also refuses a second
+/// start explicitly.
+#[test]
+fn d5_notifier_runtime_a_busy_lock_makes_the_second_instance_stand_down() {
+    let pieces = pieces(&[TARGET], true);
+    let first = start(&pieces);
+    await_service("the first instance opens", &first);
+
+    let second = Arc::new(NotifierRuntime::new());
+    let counted = Counting::new();
+    let sink = sink_of(&second, Arc::new(Mutex::new(Vec::new())));
+    second
+        .start(RuntimeStart {
+            context: Context::for_desktop(pieces.config_root.clone(), "http://127.0.0.1:9"),
+            registry: Registry::new(Arc::clone(&counted) as Arc<dyn Dispatcher>),
+            app_data_root: pieces.app_data.clone(),
+            clock: pieces.clock.clone(),
+            sink,
+        })
+        .expect("the second runtime starts");
+    let info = await_info("the second instance's state", &second, |info| {
+        matches!(info.state, NotifierState::SecondInstance)
+    });
+    assert!(
+        matches!(info.state, NotifierState::SecondInstance),
+        "{info:?}"
+    );
+    assert!(second.service().is_err(), "no service behind the first");
+    assert_eq!(counted.call_count(), 0, "the second instance reads nothing");
+    await_info("the first goes on", &first, |info| {
+        matches!(info.state, NotifierState::Running)
+    });
+    let again = first.start(RuntimeStart {
+        context: Context::for_desktop(pieces.config_root.clone(), "http://127.0.0.1:9"),
+        registry: Registry::new(Arc::clone(&pieces.dispatcher) as Arc<dyn Dispatcher>),
+        app_data_root: pieces.app_data.clone(),
+        clock: pieces.clock.clone(),
+        sink: Box::new(|_| {}),
+    });
+    assert!(again.is_err(), "a started runtime refuses a second start");
+}
+
+/// ── 4: a files-store lock keeps the cycles running ──────────────────────
+
+/// A files-store app lock closes the foreground class only; the runtime's
+/// cycles — notifier class — keep running: an aged cadence plus a wake makes
+/// the locked app dispatch again, and the lock still stands.
+#[test]
+fn d5_notifier_runtime_a_files_lock_keeps_the_cycles_running() {
+    let world = shell_world(ShellKind::FilesUnlocked, &[TARGET]);
+    await_calls("the first cycle reads", &world.dispatcher, 1);
+    world.shell.lock_now();
+    assert!(
+        !world
+            .shell
+            .reads
+            .admission_open_for(InterestClass::Foreground),
+        "the files lock shut the foreground class"
+    );
+    assert!(
+        world
+            .shell
+            .reads
+            .admission_open_for(InterestClass::Notifier),
+        "the notifier class stays admitted"
+    );
+    world.clock.advance(61_000);
+    world.runtime.wake();
+    await_calls("the cycle ran during the lock", &world.dispatcher, 2);
+    assert!(world.shell.lock.state().locked, "the lock still stands");
+}
+
+/// ── 5: born-locked starts ───────────────────────────────────────────────
+
+/// Born locked on a protected store: the retained fact replays at attach,
+/// the first cycle pauses without enumerating, and no read runs.
+#[test]
+fn d5_notifier_runtime_a_born_locked_protected_start_pauses_with_no_read() {
+    let world = shell_world(ShellKind::ProtectedBornLocked, &[TARGET]);
+    assert!(world.shell.lock.state().locked, "born locked");
+    let info = await_info("the paused answer", &world.runtime, |info| {
+        matches!(info.state, NotifierState::Paused { .. })
+    });
+    let NotifierState::Paused { since } = info.state else {
+        panic!("{info:?}")
+    };
+    assert!(since > 0, "the pause carries its own historical stamp");
+    assert_eq!(
+        world.dispatcher.call_count(),
+        0,
+        "a paused start reads nothing"
+    );
+}
+
+/// Born locked on a files store: the notifier's admission is open, and the
+/// first cycle reads.
+#[test]
+fn d5_notifier_runtime_a_born_locked_files_start_reads() {
+    let world = shell_world(ShellKind::FilesBornLocked, &[TARGET]);
+    assert!(world.shell.lock.state().locked, "born locked");
+    await_calls("the born-locked files start reads", &world.dispatcher, 1);
+}
+
+/// ── 6: the protected pause and its catch-up ─────────────────────────────
+
+/// Born locked protected, the unlock forces one catch-up read regardless of
+/// freshness, and the runtime comes back Running.
+#[test]
+fn d5_notifier_runtime_an_unlock_after_a_protected_pause_forces_one_catch_up() {
+    let world = shell_world(ShellKind::ProtectedBornLocked, &[TARGET]);
+    let store = world.store.as_ref().expect("the protected store");
+    await_info("paused", &world.runtime, |info| {
+        matches!(info.state, NotifierState::Paused { .. })
+    });
+    assert_eq!(world.dispatcher.call_count(), 0);
+    world
+        .shell
+        .unlock_with_password(secret(store))
+        .expect("the recovery key unlocks");
+    await_calls("the catch-up read", &world.dispatcher, 1);
+    await_info("running again", &world.runtime, |info| {
+        matches!(info.state, NotifierState::Running { .. })
+    });
+}
+
+/// A protected flip heard DURING a read pauses the cycle: the runtime's
+/// borrowed registry — the shell's own — cancels the in-flight read (the
+/// dispatcher observes the actual cancelled token), the stale Running is
+/// never published over the pause, the Paused answer lands promptly (the
+/// mid-cycle wake is not swallowed into the 60 s spacing), and the unlock
+/// forces the catch-up with no stale Paused republished afterwards.
+#[test]
+fn d5_notifier_runtime_a_protected_flip_during_a_read_pauses_and_the_unlock_catches_up() {
+    let world = shell_world_of(ShellKind::FilesUnlocked, &[TARGET], true, true);
+    await_calls("the read is in flight", &world.dispatcher, 1);
+    world.shell.lock_now();
+    let store = locked_store(&world.config_root, &[]);
+    let flipped = Instant::now();
+    world.shell.recheck();
+    await_condition("the cancel reaches the dispatcher", || {
+        world.dispatcher.observed_cancels() == 1
+    });
+    assert_eq!(
+        world.dispatcher.observed_cancels(),
+        1,
+        "the shell's own registry cancelled the runtime's read"
+    );
+    let info = await_info("paused", &world.runtime, |info| {
+        matches!(info.state, NotifierState::Paused { .. })
+    });
+    assert!(
+        matches!(info.state, NotifierState::Paused { .. }),
+        "the flip paused the cycle: {info:?}"
+    );
+    assert!(
+        flipped.elapsed() < Duration::from_secs(30),
+        "the mid-cycle wake published the pause promptly, never after the spacing"
+    );
+    assert_eq!(
+        world.dispatcher.call_count(),
+        1,
+        "the cancelled read was never re-dispatched"
+    );
+    world.dispatcher.release();
+    world
+        .shell
+        .unlock_with_password(secret(&store))
+        .expect("the recovery key unlocks");
+    await_calls("the catch-up read", &world.dispatcher, 2);
+    await_info("running again", &world.runtime, |info| {
+        matches!(info.state, NotifierState::Running { .. })
+    });
+    let events = lock(&world.events);
+    let last_pulse = events
+        .iter()
+        .rev()
+        .find(|(event, _)| *event == SinkEvent::Pulse)
+        .map(|(_, seen)| seen.as_str());
+    assert_eq!(
+        last_pulse,
+        Some("running"),
+        "no stale Paused is republished after the unlock: {events:?}"
+    );
+}
+/// A files-store app lock alone preserves the runtime's in-flight read: the
+/// read is not cancelled (the foreground class closed, the notifier's not),
+/// and after the unlock the held answer completes and is accepted.
+#[test]
+fn d5_notifier_runtime_a_files_lock_preserves_the_in_flight_read() {
+    let world = shell_world_of(ShellKind::FilesUnlocked, &[TARGET], true, true);
+    await_calls("the read is in flight", &world.dispatcher, 1);
+    world.shell.lock_now();
+    assert!(
+        !world
+            .shell
+            .reads
+            .admission_open_for(InterestClass::Foreground),
+        "the files lock shut the foreground class"
+    );
+    world.shell.unlock().expect("the files lock unlocks");
+    world.dispatcher.release();
+    await_info("the held answer was accepted", &world.runtime, |info| {
+        info.targets
+            .first()
+            .is_some_and(|pulse| pulse.checked_at.is_some())
+    });
+    assert_eq!(
+        world.dispatcher.observed_cancels(),
+        0,
+        "a files lock never cancelled the notifier's read"
+    );
+}
+
+/// ── 7: honest refusals, and the store-change retry ──────────────────────
+
+/// A missing CONFIG store is an explicit refusal — the shell goes on — and a
+/// store-change wake makes the runtime retry, open and read once the store
+/// exists.
+#[test]
+fn d5_notifier_runtime_a_missing_store_refuses_and_a_store_change_wake_retries() {
+    let pieces = pieces(&[], false);
+    let runtime = start(&pieces);
+    let info = await_info("the refusal", &runtime, |info| {
+        matches!(info.state, NotifierState::StoreRefused { .. })
+    });
+    let NotifierState::StoreRefused { reason } = &info.state else {
+        panic!("{info:?}")
+    };
+    assert_eq!(reason.code.as_deref(), Some(codes::INTERNAL));
+    assert_eq!(
+        reason.message,
+        "the target store's identity is not readable"
+    );
+    assert!(runtime.service().is_err(), "no service behind a refusal");
+    assert_eq!(
+        pieces.dispatcher.call_count(),
+        0,
+        "no read behind a refusal"
+    );
+
+    // The store appears (the owner configured a target): the store-change
+    // wake — the very call the shell's recheck makes — retries the start.
+    std::fs::create_dir(&pieces.config_root).expect("the store appears");
+    save_target(
+        &Context::for_desktop(pieces.config_root.clone(), "http://127.0.0.1:9"),
+        TARGET,
+    );
+    runtime.wake();
+    await_calls("the retried cycle reads", &pieces.dispatcher, 1);
+    await_service("the service opened on the retry", &runtime);
+}
+
+/// An unusable notifier child (a plain file where the private child must be)
+/// refuses explicitly, and — once the obstacle is gone — a wake retries.
+#[test]
+fn d5_notifier_runtime_an_unusable_notifier_child_refuses_and_a_change_wake_retries() {
+    let pieces = pieces(&[TARGET], true);
+    owner_only::create_new(&pieces.app_data.join("notifier")).expect("the obstacle");
+    let runtime = start(&pieces);
+    let info = await_info("the refusal", &runtime, |info| {
+        matches!(info.state, NotifierState::StoreRefused { .. })
+    });
+    let NotifierState::StoreRefused { reason } = &info.state else {
+        panic!("{info:?}")
+    };
+    assert_eq!(reason.message, "the notifier store could not be opened");
+    std::fs::remove_file(pieces.app_data.join("notifier")).expect("the obstacle goes");
+    runtime.wake();
+    await_calls("the retried cycle reads", &pieces.dispatcher, 1);
+}
+
+/// A refused live-read fence is published as the exact typed error the
+/// registry holds, runs no read, and the shell around it stays usable.
+#[test]
+fn d5_notifier_runtime_a_refused_fence_is_carried_exactly_and_the_shell_stays_usable() {
+    let world = shell_world_of(ShellKind::FilesUnlocked, &[TARGET], false, false);
+    let expected = native_fence::gate(true, Path::new("/never/probed"), None)
+        .expect_err("an unset sandbox refuses");
+    let runtime = Arc::new(NotifierRuntime::new());
+    let sink = sink_of(&runtime, world.events.clone());
+    runtime
+        .start(RuntimeStart {
+            context: world.shell.context.clone(),
+            registry: Registry::with_live_read_permission(
+                Err(expected.clone()),
+                Arc::clone(&world.dispatcher) as Arc<dyn Dispatcher>,
+            ),
+            app_data_root: world.app_data.clone(),
+            clock: world.clock.clone(),
+            sink,
+        })
+        .expect("the runtime starts");
+    let info = await_info("the fence refusal", &runtime, |info| {
+        matches!(info.state, NotifierState::StoreRefused { .. })
+    });
+    let NotifierState::StoreRefused { reason } = info.state else {
+        panic!("{info:?}")
+    };
+    assert_eq!(reason, expected, "the exact fence error, never a rebuild");
+    assert_eq!(world.dispatcher.call_count(), 0, "no read behind the fence");
+    // The shell around the refused notifier goes on.
+    let _ = world.shell.lock.state();
+    let _ = world.shell.recheck();
+}
+
+/// ── 8: the sink, the no-targets honesty, quit ───────────────────────────
+
+/// An empty store is a real answer only once a cycle answered: before the
+/// start the info refuses; after it, the honest NoTargets — and the sink
+/// re-entered the runtime for it without a deadlock.
+#[test]
+fn d5_notifier_runtime_an_empty_store_is_no_targets_and_the_sink_reenters_without_a_deadlock() {
+    let pieces = pieces(&[], true);
+    let runtime = start(&pieces);
+    let info = await_info("the first real answer", &runtime, |info| {
+        !matches!(info.state, NotifierState::StoreRefused { .. })
+    });
+    assert!(
+        matches!(info.state, NotifierState::NoTargets),
+        "an empty store is honestly NoTargets: {info:?}"
+    );
+    let events = lock(&pieces.events);
+    assert!(
+        events
+            .iter()
+            .any(|(event, seen)| *event == SinkEvent::Pulse && seen == "no-targets"),
+        "the sink read the real answer by re-entering: {events:?}"
+    );
+}
+
+/// An idle quit: `begin_quit` is terminal — the thread exits, the exclusive
+/// lock releases (the service's last owner dropped it), the service access
+/// refuses from then on, nothing dispatches again, and no start reopens.
+#[test]
+fn d5_notifier_runtime_an_idle_quit_releases_the_service_and_dispatches_nothing_after() {
+    let world = shell_world(ShellKind::FilesUnlocked, &[TARGET]);
+    await_calls("the first cycle reads", &world.dispatcher, 1);
+    await_service("the service is open", &world.runtime);
+    assert!(world.shell.begin_quit());
+    await_condition("the lock releases", || {
+        WriterLock::acquire(&world.app_data).is_ok()
+    });
+    assert_eq!(
+        world.dispatcher.call_count(),
+        1,
+        "no dispatch after the quit"
+    );
+    assert!(world.runtime.service().is_err(), "the service is gone");
+    let again = world.runtime.start(RuntimeStart {
+        context: world.shell.context.clone(),
+        registry: Registry::new(Arc::clone(&world.dispatcher) as Arc<dyn Dispatcher>),
+        app_data_root: world.app_data.clone(),
+        clock: world.clock.clone(),
+        sink: Box::new(|_| {}),
+    });
+    assert!(again.is_err(), "a quit runtime never reopens");
+}
+
+/// A quit during a read: the registry's terminal cancel reaches the runtime's
+/// borrowed read (the dispatcher observes the cancelled token), the thread
+/// winds down, the lock releases, and no second dispatch happens.
+#[test]
+fn d5_notifier_runtime_a_quit_during_a_read_cancels_it_and_releases_without_a_later_dispatch() {
+    let world = shell_world_of(ShellKind::FilesUnlocked, &[TARGET], true, true);
+    await_calls("the read is in flight", &world.dispatcher, 1);
+    assert!(world.shell.begin_quit());
+    await_condition("the lock releases", || {
+        WriterLock::acquire(&world.app_data).is_ok()
+    });
+    // The gate is still closed: the read can only have ended by the
+    // registry's own cancellation reaching the dispatcher.
+    await_condition("the cancel reaches the dispatcher", || {
+        world.dispatcher.observed_cancels() == 1
+    });
+    assert_eq!(
+        world.dispatcher.observed_cancels(),
+        1,
+        "the quit cancelled the read"
+    );
+    world.dispatcher.release();
+    assert_eq!(
+        world.dispatcher.call_count(),
+        1,
+        "the cancelled read was the only dispatch"
+    );
+    assert_eq!(
+        world.dispatcher.call_count(),
+        1,
+        "the cancelled read was the only dispatch"
+    );
+}
+
+/// ── 9: vanished targets leave the retained pulses too ───────────────────
+
+/// A target removed from the store leaves the retained pulses as well as the
+/// targets, so a paused snapshot taken afterwards cannot resurrect it.
+#[test]
+fn d5_notifier_runtime_vanished_targets_leave_the_retained_pulses_too() {
+    let world = shell_world(ShellKind::FilesUnlocked, &[TARGET, GONE]);
+    await_info("both targets known", &world.runtime, |info| {
+        info.targets.len() == 2
+    });
+    let store = world.shell.context.store();
+    cli_core::remove_target(&store, GONE).expect("the fixture target goes");
+    world.runtime.wake();
+    await_info("the enumeration dropped it", &world.runtime, |info| {
+        info.targets.len() == 1 && info.targets[0].target == TARGET
+    });
+    // Now the pause: its snapshot is built from the retained pulses — the
+    // vanished target must not come back.
+    world.shell.lock_now();
+    world.shell.lock.set_protected(true);
+    let info = await_info("paused", &world.runtime, |info| {
+        matches!(info.state, NotifierState::Paused { .. })
+    });
+    assert_eq!(
+        info.targets
+            .iter()
+            .map(|pulse| pulse.target.as_str())
+            .collect::<Vec<_>>(),
+        vec![TARGET],
+        "the paused snapshot does not resurrect the vanished target"
+    );
+}
+
+/// ── 10: the control's own semantics ─────────────────────────────────────
+
+/// A wake that lands between the generation read and the wait is observed —
+/// `Signal`, never a lost sleep; a past deadline answers at once (checked
+/// subtraction, no wrap); the quit wins every wait; and a repeated fact
+/// never wakes while a changed one does.
+#[test]
+fn d5_notifier_runtime_the_wake_between_the_generation_and_the_wait_is_never_lost() {
+    let now = || SystemClock.now_ms();
+    let control = RuntimeControl::new();
+    let seen = control.generation();
+    control.signal();
+    assert!(
+        matches!(
+            control.wait_until(seen, now() + 3_600_000, now),
+            Wait::Signal
+        ),
+        "a wake before the wait is not lost"
+    );
+    // A past deadline: at once, never a wrap.
+    let seen = control.generation();
+    assert!(matches!(
+        control.wait_until(seen, now() - 1, now),
+        Wait::Deadline
+    ));
+    // The quit wins, even over a past deadline.
+    control.quit();
+    assert!(matches!(
+        control.wait_until(seen, now() - 1, now),
+        Wait::Quit
+    ));
+
+    // A files-store lock alone is no wake; entering and leaving a protected
+    // pause are.
+    let control = RuntimeControl::new();
+    control.apply_lock_state(true, false, 1);
+    let quiet = control.generation();
+    control.apply_lock_state(false, false, 2);
+    assert_eq!(
+        control.generation(),
+        quiet,
+        "files-store lock facts never wake the scheduler"
+    );
+    control.apply_lock_state(true, true, 3);
+    assert_eq!(
+        control.generation(),
+        quiet + 1,
+        "entering a protected pause wakes"
+    );
+    control.apply_lock_state(false, true, 4);
+    assert_eq!(control.generation(), quiet + 2, "leaving it wakes");
+    assert!(!control.paused_now(), "the pause lifted");
+
+    // A repeated fact is no wake; a changed protected one is.
+    let control = RuntimeControl::new();
+    control.apply_lock_state(true, true, 1);
+    let quiet = control.generation();
+    control.apply_lock_state(true, true, 2);
+    assert_eq!(control.generation(), quiet, "a repeated update never wakes");
+    control.apply_lock_state(false, true, 3);
+    assert_eq!(control.generation(), quiet + 1, "a real change wakes");
+    assert!(!control.paused_now(), "the pause lifted");
+}
+
+/// History retention, the reviewer's exact counterexample: 100 protected
+/// lock/unlock pairs overflow the bound, and the queue keeps the FIRST
+/// pause, the FINAL unlock (the current verdict — never deleted) and the
+/// bound, with hook order. A repeated pair is never restamped.
+#[test]
+fn d5_notifier_runtime_a_retained_protected_pause_survives_a_pending_overflow() {
+    let control = RuntimeControl::new();
+    control.apply_lock_state(true, true, 1);
+    control.apply_lock_state(true, true, 5);
+    assert_eq!(
+        control.pending_facts().first(),
+        Some(&(true, true, 1)),
+        "an equal repeat never restamps the first paused since"
+    );
+    for i in 0..100u64 {
+        control.apply_lock_state(true, true, 2 * i + 1);
+        control.apply_lock_state(false, true, 2 * i + 2);
+    }
+    let facts = control.pending_facts();
+    assert_eq!(
+        facts.first(),
+        Some(&(true, true, 1)),
+        "the first protected pause survives: {facts:?}"
+    );
+    assert_eq!(
+        facts.last(),
+        Some(&(false, true, 200)),
+        "the final unlock is the current verdict and is never deleted"
+    );
+    assert!(facts.len() <= 100, "the bound holds: {}", facts.len());
+    assert!(
+        facts.windows(2).all(|pair| pair[0] != pair[1]),
+        "no equal facts stay adjacent"
+    );
+}
+
+/// The refusal spacing is the cycle's own rule around the attempt:
+/// max(start+60s, end+15s).
+#[test]
+fn d5_notifier_runtime_the_refusal_spacing_is_the_cycle_s_rule() {
+    assert_eq!(refusal_deadline(1_000, 2_000), 61_000);
+    assert_eq!(refusal_deadline(1_000, 50_000), 65_000);
+}
+
+/// A REAL attach after the reviewer's 100 protected pairs: the replayed
+/// final unlock opens the cycle and forces exactly one catch-up — the
+/// first cycle reads, and a wake later (the cache still young) reads
+/// nothing more. Mixed files/protected facts behave the same.
+#[test]
+fn d5_notifier_runtime_a_real_attach_after_100_pairs_opens_and_catches_up_exactly_once() {
+    let pieces = pieces(&[TARGET], true);
+    let runtime = Arc::new(NotifierRuntime::new());
+    for i in 0..100u64 {
+        runtime.apply_lock_state(true, true, 2 * i + 1);
+        runtime.apply_lock_state(false, true, 2 * i + 2);
+    }
+    runtime.apply_lock_state(true, false, 999);
+    runtime.apply_lock_state(false, false, 1_000);
+    let sink = sink_of(&runtime, pieces.events.clone());
+    runtime
+        .start(RuntimeStart {
+            context: Context::for_desktop(pieces.config_root.clone(), "http://127.0.0.1:9"),
+            registry: Registry::new(Arc::clone(&pieces.dispatcher) as Arc<dyn Dispatcher>),
+            app_data_root: pieces.app_data.clone(),
+            clock: pieces.clock.clone(),
+            sink,
+        })
+        .expect("the runtime starts");
+    await_calls("the replayed unlock's catch-up read", &pieces.dispatcher, 1);
+    runtime.wake();
+    // A bounded window over the still-young cache: a surviving forced flag
+    // would dispatch again at once; exactly once means it never does.
+    let mut strikes = 0;
+    while strikes < 200 {
+        assert_eq!(
+            pieces.dispatcher.call_count(),
+            1,
+            "a second forced read appeared — not exactly once"
+        );
+        strikes += 1;
+        std::thread::park_timeout(Duration::from_millis(2));
+    }
+    assert_eq!(
+        pieces.dispatcher.call_count(),
+        1,
+        "the catch-up ran exactly once"
+    );
+}
+
+/// The latest locked pair stays paused, with ITS OWN since — the pause was
+/// lifted by the last unlock before it, so its stamp is its own start,
+/// never a restamp of the first pair's.
+#[test]
+fn d5_notifier_runtime_the_latest_locked_pair_stays_paused_with_its_own_since() {
+    let pieces = pieces(&[TARGET], true);
+    let runtime = Arc::new(NotifierRuntime::new());
+    for i in 0..99u64 {
+        runtime.apply_lock_state(true, true, 2 * i + 1);
+        runtime.apply_lock_state(false, true, 2 * i + 2);
+    }
+    runtime.apply_lock_state(true, true, 199);
+    let sink = sink_of(&runtime, pieces.events.clone());
+    runtime
+        .start(RuntimeStart {
+            context: Context::for_desktop(pieces.config_root.clone(), "http://127.0.0.1:9"),
+            registry: Registry::new(Arc::clone(&pieces.dispatcher) as Arc<dyn Dispatcher>),
+            app_data_root: pieces.app_data.clone(),
+            clock: pieces.clock.clone(),
+            sink,
+        })
+        .expect("the runtime starts");
+    let info = await_info("paused", &runtime, |info| {
+        matches!(info.state, NotifierState::Paused { .. })
+    });
+    let NotifierState::Paused { since } = info.state else {
+        panic!("{info:?}")
+    };
+    assert_eq!(since, 199, "the latest pause carries its own start");
+    assert_eq!(
+        pieces.dispatcher.call_count(),
+        0,
+        "no read behind the pause"
+    );
+}
+
+/// A spawn failure leaves the honest fixed refusal in the info AND in the
+/// service access — never "starting" forever.
+#[test]
+fn d5_notifier_runtime_a_spawn_failure_publishes_an_honest_fixed_refusal() {
+    // The store never matters: the failure happens before any spawn.
+    let _pieces = pieces(&[TARGET], true);
+    let runtime = Arc::new(NotifierRuntime::new());
+    let error = runtime.simulated_spawn_failure();
+    assert_eq!(error.to_string(), super::START_FAILED);
+    let info = runtime.info().expect("the failure was published");
+    let NotifierState::StoreRefused { reason } = info.state else {
+        panic!("{info:?}")
+    };
+    assert_eq!(reason.code.as_deref(), Some(codes::INTERNAL));
+    assert_eq!(reason.message, super::START_FAILED);
+    let service = runtime
+        .service()
+        .err()
+        .expect("no service behind the failure");
+    assert_eq!(
+        service.message,
+        super::START_FAILED,
+        "the same honest answer"
+    );
+}
+
+/// A scheduler failure's cleanup: every retained handle goes (the exclusive
+/// lock releases), the control detaches, and the safe fixed refusal is the
+/// published answer — the panic payload never reaches it.
+#[test]
+fn d5_notifier_runtime_a_scheduler_failure_cleans_every_retained_handle() {
+    let pieces = pieces(&[TARGET], true);
+    let runtime = Arc::new(NotifierRuntime::new());
+    let sink = sink_of(&runtime, pieces.events.clone());
+    // A real exclusive service, retained the way the thread retains it.
+    let key = crate::notifier::inbox::StoreKey::from_bytes(
+        &config_store_identifier(&pieces.config_root).expect("the root resolves"),
+    )
+    .expect("a declared key");
+    let service = Arc::new(
+        crate::notifier::service::NotifierService::open(&pieces.app_data, key)
+            .expect("the fixture service opens"),
+    );
+    runtime.retain_service_for_test(Arc::clone(&service));
+    runtime
+        .service()
+        .expect("the retained service is the access");
+    let clock: Arc<dyn Clock> = Arc::clone(&pieces.clock) as Arc<dyn Clock>;
+    runtime.wind_down_failed(&clock, &sink);
+    let info = runtime.info().expect("the failure was published");
+    let NotifierState::StoreRefused { reason } = info.state else {
+        panic!("{info:?}")
+    };
+    assert_eq!(reason.message, super::CYCLE_FAILED);
+    let refused = runtime.service().err().expect("the service handle went");
+    assert_eq!(refused.message, super::CYCLE_FAILED);
+    drop(service);
+    await_condition("the exclusive lock releases", || {
+        WriterLock::acquire(&pieces.app_data).is_ok()
+    });
+}
+
+/// The wait honors clock steps: a step forward past the deadline answers
+/// Deadline at the real span (checked subtraction, no wrap); a step back
+/// re-arms without spinning and a wake still ends it — no long sleeps.
+#[test]
+fn d5_notifier_runtime_the_wait_honors_clock_steps_without_wrap_or_spin() {
+    let base = SystemClock.now_ms();
+    let now = Arc::new(AtomicU64::new(base));
+    // Forward: the deadline lies 150 real ms out; the clock steps far past
+    // it after 50 ms. The wait answers Deadline at its own span, wrapped by
+    // nothing: the re-check reads the stepped clock.
+    let control = RuntimeControl::new();
+    let seen = control.generation();
+    let step = Arc::clone(&now);
+    let began = Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::park_timeout(Duration::from_millis(50));
+            step.fetch_add(10_000, SeqCst);
+        });
+        let wait = control.wait_until(seen, base + 150, || now.load(SeqCst));
+        assert!(matches!(wait, Wait::Deadline), "{wait:?}");
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "the forward step answered at the span, never wrapped"
+        );
+    });
+    // Backward: the deadline is re-armed against a stepped-back clock —
+    // bounded recompute, no wrap, no spin — and a wake still ends the wait
+    // at once instead of sleeping the re-armed span. The clock first reads
+    // its base again: the forward half's step is undone.
+    now.store(base, SeqCst);
+    let control = RuntimeControl::new();
+    let seen = control.generation();
+    let step = Arc::clone(&now);
+    let began = Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::park_timeout(Duration::from_millis(50));
+            step.fetch_sub(10_000, SeqCst);
+        });
+        let control = &control;
+        scope.spawn(move || {
+            std::thread::park_timeout(Duration::from_millis(300));
+            control.signal();
+        });
+        let wait = control.wait_until(seen, base + 150, || now.load(SeqCst));
+        assert!(matches!(wait, Wait::Signal), "{wait:?}");
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "the stepped-back wait stayed bounded and the wake ended it"
+        );
+    });
+}
+
+#[test]
+fn d5_notifier_runtime_a_quit_rejects_an_inbox_commit_too() {
+    let pieces = pieces(&[TARGET], true);
+    let key = super::StoreKey::from_bytes(&config_store_identifier(&pieces.config_root).unwrap())
+        .unwrap();
+    let service = super::NotifierService::open(&pieces.app_data, key).unwrap();
+    let runtime = NotifierRuntime::new();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let received = Arc::clone(&events);
+    let sink: super::NotifierSink = Box::new(move |event| lock(&received).push(event));
+    let clock: Arc<dyn Clock> = pieces.clock.clone();
+    runtime.quit();
+    // Even a valid durable snapshot must not become a new Inbox publication
+    // after quit. Pulse and Inbox share the same linearization boundary.
+    runtime.publish(
+        &clock,
+        Some(&service),
+        Some(NotifierInfo {
+            state: NotifierState::NoTargets,
+            targets: Vec::new(),
+        }),
+        &sink,
+    );
+    assert!(lock(&events).is_empty(), "no post-quit publication");
+    assert!(runtime.info().is_err(), "no pulse committed either");
+}
+
+#[test]
+fn d5_notifier_runtime_files_first_history_preserves_the_protected_catch_up() {
+    let pieces = pieces(&[TARGET], true);
+    let key = super::StoreKey::from_bytes(&config_store_identifier(&pieces.config_root).unwrap())
+        .unwrap();
+    let service = Arc::new(super::NotifierService::open(&pieces.app_data, key).unwrap());
+    let registry = Registry::new(Arc::clone(&pieces.dispatcher) as Arc<dyn Dispatcher>);
+    let clock = Arc::clone(&pieces.clock);
+    let cycle = Arc::new(super::NotifierCycle::new(
+        Context::for_desktop(pieces.config_root.clone(), "http://127.0.0.1:9"),
+        registry,
+        service,
+        Box::new(move || clock.now_ms()),
+    ));
+    cycle.run_cycle().unwrap();
+    assert_eq!(pieces.dispatcher.call_count(), 1);
+    let control = RuntimeControl::new();
+    control.apply_lock_state(false, false, 0);
+    control.apply_lock_state(true, true, 1);
+    control.apply_lock_state(false, true, 2);
+    for i in 0..200 {
+        control.apply_lock_state(i % 2 == 0, false, 10 + i);
+    }
+    let facts = control.pending_facts();
+    assert!(
+        facts.contains(&(true, true, 1)),
+        "the first fact was NOT the pause: {facts:?}"
+    );
+    assert!(facts.len() <= 6, "semantic history stays bounded");
+    control.attach(&cycle);
+    let caught_up = cycle.run_cycle().unwrap();
+    assert_eq!(caught_up.info.state, NotifierState::Running);
+    assert_eq!(
+        pieces.dispatcher.call_count(),
+        2,
+        "history forces the young-cache catch-up"
+    );
+    cycle.run_cycle().unwrap();
+    assert_eq!(pieces.dispatcher.call_count(), 2, "one catch-up only");
+}
+
+#[test]
+fn d5_notifier_runtime_wait_budget_counts_monotonic_time_and_suspend() {
+    struct FixedClock {
+        wall: u64,
+        mono: u64,
+        sleep: u64,
+    }
+    impl Clock for FixedClock {
+        fn now_ms(&self) -> u64 {
+            self.wall
+        }
+        fn monotonic_ms(&self) -> u64 {
+            self.mono
+        }
+        fn with_sleep_ms(&self) -> u64 {
+            self.sleep
+        }
+        fn awake_ms(&self) -> u64 {
+            self.mono
+        }
+    }
+    let began = crate::ops::Stamp {
+        wall_ms: 1_000_000,
+        monotonic_ms: 10,
+    };
+    // No sleeps advance these clocks. In both backward-step cases the full
+    // cycle budget already elapsed, either awake or suspended; wall time
+    // must not re-arm it. A forward wall step also counts in full.
+    for clock in [
+        FixedClock {
+            wall: 1_000,
+            mono: 60_011,
+            sleep: 20,
+        },
+        FixedClock {
+            wall: 1_000,
+            mono: 10,
+            sleep: 60_021,
+        },
+        FixedClock {
+            wall: 1_060_001,
+            mono: 10,
+            sleep: 20,
+        },
+    ] {
+        let runtime = Arc::new(NotifierRuntime::new());
+        let waiting = Arc::clone(&runtime);
+        let clock: Arc<dyn Clock> = Arc::new(clock);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            tx.send(waiting.wait_until(&clock, 0, 1_060_000, (began, 20)))
+                .unwrap();
+        });
+        let answer = rx.recv_timeout(LONG);
+        runtime.quit(); // A broken wait is released before the hang guard fails.
+        thread.join().unwrap();
+        assert_eq!(
+            answer.unwrap(),
+            false,
+            "elapsed budget ends in Deadline, not Quit"
+        );
+    }
+}

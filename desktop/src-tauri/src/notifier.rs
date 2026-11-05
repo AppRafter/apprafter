@@ -23,7 +23,10 @@
 //! service stays unactivated — no runtime task, scheduler or command
 //! handler exists yet. WI-810 mounts the concrete cycle (`cycle`) beside
 //! them: the coordinator the later runtime thread calls, still activated
-//! by nothing.
+//! by nothing. WI-812 mounts the runtime (`runtime`) beside them: the
+//! concrete handle and the one scheduler thread the shell's start launches,
+//! which opens the exclusive service and drives the cycle — still started
+//! by nothing here.
 
 pub mod applications;
 pub mod approvals;
@@ -45,6 +48,7 @@ pub mod reach_gap_checkpoint;
 pub mod reader;
 pub mod record;
 pub mod redact;
+pub mod runtime;
 pub mod service;
 pub mod target_toggles;
 pub mod time;

@@ -88,7 +88,8 @@ use apprafter_core::secrets::{VaultAccess, STORE_FILE};
 use apprafter_core::{Context, CoreError, SecretString, UiError};
 use apprafter_desktop_ipc::{
     AppInfo, LockReason, LockState, OpId, Os, PlanView, Quitting, SecretsInfo, SessionEvents,
-    Settings, SubscriptionId, UnavailableReason, LOCK_CHANGED, QUITTING, STORE_CHANGED,
+    Settings, SubscriptionId, UnavailableReason, INBOX_CHANGED, LOCK_CHANGED, PULSE_CHANGED,
+    QUITTING, STORE_CHANGED,
 };
 use apprafter_os_auth::{Listening, SessionEvent, SessionWatch};
 use tauri::ipc::Invoke;
@@ -105,12 +106,13 @@ use crate::env::ToolSearchPath;
 use crate::errors::{DesktopError, Refusal};
 use crate::lock::{LockChange, LockHook, LockMachine};
 use crate::lock_ops::LockOnTable;
+use crate::notifier::runtime::NotifierRuntime;
 use crate::ops::{
     panic_message, Clock, EventSink, Executor, OperationManager, PlanParts, SecretGesture,
 };
 use crate::protection::Protection;
 use crate::read_registry::Registry;
-use crate::reads::CoreReads;
+use crate::reads::{CoreReads, Dispatcher};
 use crate::secret_clip::{ClipboardMaker, SecretClipboard};
 use crate::settings::SettingsStore;
 use crate::theme::Appearance;
@@ -182,6 +184,12 @@ pub struct ShellExtras {
     /// shell's own store root with no sandbox (`gate(enforced, root, None)`), pass in a
     /// release build. Never an implicit debug bypass.
     pub live_read_permission: Option<Result<(), UiError>>,
+    /// Test-only dispatcher injection (WI-812 fixture seam): when set, the shell's
+    /// ONE registry is built over this scripted dispatcher, so the actual LockHook,
+    /// the quit and a runtime started with `Arc::clone(&shell.reads)` all share the
+    /// SAME registry the tests script. Production builds carry no such field.
+    #[cfg(test)]
+    pub dispatcher: Option<Arc<dyn crate::reads::Dispatcher>>,
 }
 
 impl Default for ShellExtras {
@@ -194,6 +202,8 @@ impl Default for ShellExtras {
             pager: Arc::new(OsPager),
             on_store_change: Box::new(|_| {}),
             live_read_permission: None,
+            #[cfg(test)]
+            dispatcher: None,
         }
     }
 }
@@ -429,6 +439,10 @@ pub struct Shell {
     /// foreground admission only; protected locks close both classes. The hook
     /// follows protection updates too, and quit is terminal.
     pub reads: Arc<Registry>,
+    /// The native notifier's one runtime handle (WI-812): constructed purely,
+    /// driven by the hook, the store-change notice and the quit, and started
+    /// on its one thread by `run` only after this shell is installed.
+    pub notifier: Arc<NotifierRuntime>,
     /// The authenticator, its answer about what it can do kept ([`AuthCache`]).
     pub auth: Arc<AuthCache>,
     /// The core's view of this process: the target store and the provider API. Its tool search
@@ -611,6 +625,8 @@ impl Shell {
         // computed one, or, for a fixture constructor (`None`), the fence asked right
         // here against this very store: fail closed in a development build, pass in a
         // release build. One shared registry, one shared `CoreReads`, as before.
+        // WI-812: a test-injected dispatcher (cfg(test) only) replaces the adapter,
+        // so every fixture shares the shell's ONE registry with the hook.
         let live_read_permission = extras.live_read_permission.clone().unwrap_or_else(|| {
             crate::env::native_fence::gate(
                 crate::env::fence_enforced(),
@@ -618,20 +634,31 @@ impl Shell {
                 None,
             )
         });
+        #[cfg(test)]
+        let injected = extras.dispatcher.clone();
+        #[cfg(not(test))]
+        let injected: Option<Arc<dyn Dispatcher>> = None;
         let reads = Registry::with_live_read_permission(
             live_read_permission,
-            Arc::new(CoreReads::new(context.clone(), {
-                let clock = Arc::clone(&clock);
-                Arc::new(move || clock.now_ms()) as Arc<dyn Fn() -> u64 + Send + Sync>
-            })),
+            injected.unwrap_or_else(|| {
+                Arc::new(CoreReads::new(context.clone(), {
+                    let clock = Arc::clone(&clock);
+                    Arc::new(move || clock.now_ms()) as Arc<dyn Fn() -> u64 + Send + Sync>
+                })) as Arc<dyn Dispatcher>
+            }),
         );
+        // WI-812: the notifier's pure handle — no IO, no thread. The hook
+        // feeds it after the registry (B85), the born state seeds it below,
+        // and only `run` starts its thread.
+        let notifier = Arc::new(NotifierRuntime::new());
         let hook: LockHook = {
-            let (ops, drafts, vault, clipboard, reads) = (
+            let (ops, drafts, vault, clipboard, reads, notifier) = (
                 ops.clone(),
                 drafts.clone(),
                 vault.clone(),
                 clipboard.clone(),
                 reads.clone(),
+                notifier.clone(),
             );
             Box::new(move |state: &LockState, change, protected: bool| {
                 if change == LockChange::Transition {
@@ -647,6 +674,10 @@ impl Shell {
                 // B85: operation manager first, then registry. Updates also sync
                 // protection changes, using the fact already held by the machine.
                 reads.apply_lock_state(state.locked, protected);
+                // The notifier's cycle hears the same historical fact right
+                // after the registry (B85): pure memory, woken only on a real
+                // change, never a re-entry into the machine.
+                notifier.apply_lock_state(state.locked, protected, state.since_ms);
                 if change == LockChange::Transition {
                     drafts.drop_all();
                     ops.drop_all_subscribers();
@@ -667,8 +698,11 @@ impl Shell {
         // left unanswered — closes what the state it starts in closes (no transition
         // will fire for it, so the hook never would): a protected store closes both
         // classes; a files store's lock closes the foreground class and leaves the
-        // notifier's admitted (O-d1).
+        // notifier's admitted (O-d1). WI-812: the same born fact is recorded on the
+        // notifier's handle, retained until its cycle attaches and replayed then.
         if lock.is_locked() {
+            let born = lock.state();
+            notifier.apply_lock_state(true, protection.protected, born.since_ms);
             if protection.protected {
                 reads.pause_and_cancel();
             } else {
@@ -682,6 +716,7 @@ impl Shell {
             ops,
             drafts,
             reads,
+            notifier,
             auth,
             context,
             tools,
@@ -799,6 +834,10 @@ impl Shell {
         };
         if let Some(info) = changed {
             (self.extras.on_store_change)(&info);
+            // WI-812: an actual store change is actual work — the notifier's
+            // scheduler wakes outside the re-read's guards (a refused start
+            // retries, a due cycle runs at once).
+            self.notifier.wake();
         }
         now
     }
@@ -1114,6 +1153,10 @@ impl Shell {
         // one hold, terminal: no later unlock or apply reopens anything, and no
         // answer of its own lands after this.
         self.reads.quit();
+        // WI-812, B85: the registry closed first, the notifier's control is
+        // next — terminal: the thread winds down and releases the exclusive
+        // service when it is its last owner. No join, no wait, no guard held.
+        self.notifier.quit();
         self.ops.drop_all_plans();
         self.drafts.drop_all();
         // D.4a T74: the quit drops the store's key too.
@@ -1353,6 +1396,23 @@ pub fn emit_lock_changed<R: Runtime>(app: &AppHandle<R>, state: &LockState) {
 pub fn emit_store_changed<R: Runtime>(app: &AppHandle<R>) {
     if let Err(e) = app.emit(STORE_CHANGED, ()) {
         tracing::warn!("{STORE_CHANGED} was not delivered: {e}");
+    }
+}
+
+/// The notifier runtime's pulse notice (WI-812): no payload, the page asks
+/// `notifier_info` when its handler lands. Sent by the runtime's own sink,
+/// outside every guard.
+pub fn emit_pulse_changed<R: Runtime>(app: &AppHandle<R>) {
+    if let Err(e) = app.emit(PULSE_CHANGED, ()) {
+        tracing::warn!("{PULSE_CHANGED} was not delivered: {e}");
+    }
+}
+
+/// The notifier's inbox notice (WI-812): no payload, the page asks
+/// `inbox_list`. Sent by the runtime's own sink, outside every guard.
+pub fn emit_inbox_changed<R: Runtime>(app: &AppHandle<R>) {
+    if let Err(e) = app.emit(INBOX_CHANGED, ()) {
+        tracing::warn!("{INBOX_CHANGED} was not delivered: {e}");
     }
 }
 

@@ -374,6 +374,12 @@ impl NotifierCycle {
         state
             .targets
             .retain(|name, _| found.targets.iter().any(|row| row.name == *name));
+        // A vanished target leaves the retained pulses too (WI-812, the named
+        // WI-810 review residual), so a paused snapshot built from them
+        // cannot resurrect it.
+        state
+            .pulses
+            .retain(|name, _| found.targets.iter().any(|row| row.name == *name));
         state.boot = false;
     }
     fn begin_check(&self, name: &str) -> Option<CapturedCause> {

@@ -279,7 +279,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let shell = app::Shell::new_with(
         settings,
         auth,
-        clock,
+        clock.clone(),
         context,
         tools,
         env.test_build(),
@@ -295,6 +295,32 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         move |state| app::emit_lock_changed(&handle, state),
     );
     app::install(&app, &cell, shell.clone())?;
+    // WI-812: the native notifier starts here — its one named thread, only
+    // after the shell is installed and before the event loop runs: the
+    // actual vault-bearing context, the shared registry, the owner-only
+    // app-local-data root prepared above, the app's own clock, and the
+    // payloadless emit sink. A refused or failed start is explicit and never
+    // fatal: the app runs without the notifier.
+    let notifier_handle = app.handle().clone();
+    if let Err(e) = shell
+        .notifier
+        .start(crate::notifier::runtime::RuntimeStart {
+            context: shell.context.clone(),
+            registry: Arc::clone(&shell.reads),
+            app_data_root: local_data.clone(),
+            clock: Arc::clone(&clock),
+            sink: Box::new(move |event| match event {
+                crate::notifier::runtime::SinkEvent::Pulse => {
+                    app::emit_pulse_changed(&notifier_handle)
+                }
+                crate::notifier::runtime::SinkEvent::Inbox => {
+                    app::emit_inbox_changed(&notifier_handle)
+                }
+            }),
+        })
+    {
+        tracing::warn!("the native notifier is not running this start: {e}");
+    }
     // Linux: GTK's own preference for a dark theme before anything sets it, the stored theme
     // on the window before it exists, and the desktop's colour scheme followed from here on.
     #[cfg(target_os = "linux")]
@@ -836,6 +862,55 @@ mod tests {
             decided < registered && registered < built && built < logging && logging < logged,
             "decided at {decided}, registered at {registered}, built at {built}, the log \
              started at {logging}, logged at {logged}"
+        );
+    }
+
+    /// WI-812: the notifier's one thread starts only after the shell is
+    /// installed and before the event loop runs — never in `setup` — with the
+    /// app's own local-data root, clock and the payloadless emit sink named
+    /// at the start.
+    #[test]
+    fn run_starts_the_notifier_after_the_shell_is_installed() {
+        let run = run_fn();
+        let stmts = &run.block.stmts;
+        let install = stmts
+            .iter()
+            .position(|stmt| called(stmt).is_some_and(|(path, _)| path == ["app", "install"]))
+            .expect("run calls app::install");
+        let started = stmts
+            .iter()
+            .position(|stmt| mentions(stmt, "RuntimeStart"))
+            .expect("run starts the notifier runtime");
+        let looped = stmts
+            .iter()
+            .position(|stmt| {
+                matches!(stmt, syn::Stmt::Expr(syn::Expr::MethodCall(call), _)
+                    if call.method == "run")
+            })
+            .expect("run ends in app.run");
+        assert!(
+            install < started && started < looped,
+            "install at {install}, the notifier starts at {started}, app.run at {looped}"
+        );
+        for ident in [
+            "local_data",
+            "clock",
+            "emit_pulse_changed",
+            "emit_inbox_changed",
+        ] {
+            assert!(
+                mentions(&stmts[started], ident),
+                "the notifier's start names {ident}"
+            );
+        }
+        // The setup closure builds the window and starts nothing.
+        let builder_stmt = stmts
+            .iter()
+            .position(|stmt| mentions(stmt, "build_main"))
+            .expect("run builds the window in setup");
+        assert!(
+            !mentions(&stmts[builder_stmt], "RuntimeStart"),
+            "setup starts no notifier"
         );
     }
 
