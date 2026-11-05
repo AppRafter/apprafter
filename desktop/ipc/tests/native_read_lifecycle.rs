@@ -98,12 +98,15 @@ fn await_condition(what: &str, mut ready: impl FnMut() -> bool) {
 /// kind — what every consumer of one read must receive.
 fn answer_of(kind: ReadKind) -> ReadAnswer {
     match kind {
-        ReadKind::Status => ReadAnswer::Status {
-            report: Box::new(
-                fixture_report::status(StatusCase::Healthy, fixed_now()).expect("a fixture report"),
-            ),
-            checked_at: FIXED_EPOCH_MS,
-        },
+        ReadKind::Status => {
+            let mut report =
+                fixture_report::status(StatusCase::Healthy, fixed_now()).expect("a fixture report");
+            report.target.name = "prod".into(); // The target this harness requests.
+            ReadAnswer::Status {
+                report: Box::new(report),
+                checked_at: FIXED_EPOCH_MS,
+            }
+        }
         _ => unreachable!("the fixture joins status reads only"),
     }
 }

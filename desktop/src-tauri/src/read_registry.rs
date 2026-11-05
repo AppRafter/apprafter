@@ -20,6 +20,12 @@
 //! drives `apply_lock_state` without re-entering the lock machine. Reopening waits
 //! for every outstanding dispatcher invalidation; a later close cancels the request.
 //!
+//! Acceptance is also where the accepted status snapshot is retained (WI-809,
+//! B23): one in-memory latest sample per target, fed by every accepted status
+//! answer — foreground and notifier alike — and queried by the runtime without
+//! starting a read or sampling a clock. Its freshness is the shared run epoch's
+//! verdict, never an age.
+//!
 //! Above the lifecycle sits the startup's live-read permission (WI-808, B77): an
 //! immutable verdict decided once at construction, outside `Inner`, that a lock and
 //! its unlock never clear. A refused registry admits no class — `join_class` answers
@@ -30,12 +36,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use apprafter_core::cancel::CancellationToken;
+use apprafter_core::status::StatusReport;
 use apprafter_core::UiError;
 
 use crate::read_admission::Admission;
 use crate::read_interest::{Interest, InterestClass};
 use crate::read_runtime::{trip, trip_all, Answer, Outcome, Run};
-use crate::reads::{Dispatcher, ReadKind};
+use crate::reads::{Dispatcher, ReadAnswer, ReadKind};
 
 /// Shared run epoch×target×kind; class stamps never split this key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -43,6 +50,32 @@ pub(crate) struct ReadKey {
     pub(crate) epoch: u64,
     pub(crate) target: String,
     pub(crate) kind: ReadKind,
+}
+
+/// One accepted status sample kept per target (B23, WI-809): Core's own report
+/// and the read's own instant, with the run epoch the acceptance happened in —
+/// the epoch, never an age, decides freshness at query time.
+#[derive(Debug, Clone)]
+struct AcceptedStatus {
+    report: Box<StatusReport>,
+    checked_at: u64,
+    epoch: u64,
+}
+
+/// One target's retained status snapshot (B23, WI-809): Core's own accepted
+/// report, the read's exact sample instant, and the registry's freshness
+/// verdict. The verdict is the run epoch's alone — a files-store lock and its
+/// unlock leave a sample eligible, a whole-registry close (a protected lock, the
+/// quit) retires it for good and no unlock revives it. Age stays the caller's
+/// decision; this answers no clock and starts no read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatusSnapshot {
+    /// Core's own report, exactly as the accepted read carried it.
+    pub report: Box<StatusReport>,
+    /// The accepted read's own epoch-milliseconds sample, never restamped.
+    pub checked_at: u64,
+    /// Still freshness-eligible: accepted in the run epoch that is current now.
+    pub fresh: bool,
 }
 
 /// State protected by the registry's short-lived lock.
@@ -54,6 +87,9 @@ struct Inner {
     /// lock. An older invalidation's completion cannot overwrite a newer request.
     reopen: Option<(bool, bool)>,
     runs: HashMap<ReadKey, Arc<Run>>,
+    /// One target's latest accepted status answer (WI-809): fed only by
+    /// acceptance, plain data only, never a run or resource object.
+    snapshots: HashMap<String, AcceptedStatus>,
     dispatcher: Arc<dyn Dispatcher>,
 }
 
@@ -100,6 +136,7 @@ impl Registry {
                 invalidations: 0,
                 reopen: None,
                 runs: HashMap::new(),
+                snapshots: HashMap::new(),
                 dispatcher,
             }),
         })
@@ -363,6 +400,21 @@ impl Registry {
         self.lock().admission.open(class)
     }
 
+    /// The target's latest accepted status snapshot, `None` until a read for that
+    /// target has been accepted (B23, WI-809). The sample survives interest drops
+    /// and files-store lock cycles alike; `fresh` says whether the run epoch it
+    /// was accepted in is still the current one. Starts no read, samples no clock:
+    /// age is the caller's decision, against the returned exact instant.
+    pub fn status_snapshot(&self, target: &str) -> Option<StatusSnapshot> {
+        let inner = self.lock();
+        let kept = inner.snapshots.get(target)?;
+        Some(StatusSnapshot {
+            report: kept.report.clone(),
+            checked_at: kept.checked_at,
+            fresh: kept.epoch == inner.admission.run_epoch(),
+        })
+    }
+
     /// The wait's pre-receive check, under the registry guard.
     pub(crate) fn admission_for(&self, class: InterestClass, stamp: u64) -> bool {
         let inner = self.lock();
@@ -370,20 +422,39 @@ impl Registry {
     }
 
     /// Acceptance after receive: the original class stamp must still be admitted
-    /// and the token untripped. Unlock never rehabilitates an old interest.
+    /// and the token untripped. Unlock never rehabilitates an old interest. This
+    /// is also the accepted status sample's only feed (WI-809): a made `Status`
+    /// answer publishes here, under the same hold and after the same checks — so
+    /// a discarded, cancelled, failed, refused or mismatched answer never enters
+    /// the cache. The key's own target routes it, never the report's header; the
+    /// recorded epoch is the run's own.
     pub(crate) fn accept_for(
         &self,
+        key: &ReadKey,
         class: InterestClass,
         stamp: u64,
         token: &CancellationToken,
         outcome: Outcome,
     ) -> Answer {
-        let inner = self.lock();
+        let mut inner = self.lock();
         if !inner.admission.open(class) || inner.admission.stamp(class) != stamp {
             return Answer::Discarded;
         }
         if token.is_cancelled() {
             return Answer::Cancelled;
+        }
+        if let Outcome::Made(Ok(ReadAnswer::Status { report, checked_at })) = &outcome {
+            if report.target.name != key.target || key.kind != ReadKind::Status {
+                return Answer::Discarded;
+            }
+            inner.snapshots.insert(
+                key.target.clone(),
+                AcceptedStatus {
+                    report: report.clone(),
+                    checked_at: *checked_at,
+                    epoch: key.epoch,
+                },
+            );
         }
         drop(inner);
         Answer::Made(outcome)

@@ -148,7 +148,9 @@ impl Interest {
     /// once. What decides ACCEPTANCE is the receive itself: under the registry's
     /// hold, the answer is accepted only if admission is still open on this
     /// interest's generation and this interest is not given up — so an answer whose
-    /// send crossed the lock, or whose consumer gave up, is never shown. The only
+    /// send crossed the lock, or whose consumer gave up, is never shown. An
+    /// accepted status answer also feeds the registry's shared per-target snapshot
+    /// (WI-809), at that same acceptance and under those same checks. The only
     /// waiting is bounded by [`HANG_GUARD`], a generous hang guard; what the wait
     /// returns is decided by the answer, a trip, a give-up or the close — never by
     /// the clock (GOTCHA-332).
@@ -191,9 +193,13 @@ impl Interest {
                 // and an interest given up while this slept wakes it with its `Gone`.
                 Ok(Outcome::Gone) => return Answer::Cancelled,
                 Ok(outcome) => {
-                    return self
-                        .registry
-                        .accept_for(self.class, self.stamp, &self.token, outcome)
+                    return self.registry.accept_for(
+                        &self.key,
+                        self.class,
+                        self.stamp,
+                        &self.token,
+                        outcome,
+                    )
                 }
                 // The guard, not a timing assertion: look once more.
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,

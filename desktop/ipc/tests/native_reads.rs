@@ -98,12 +98,15 @@ fn await_condition(what: &str, mut ready: impl FnMut() -> bool) {
 /// for the same kind — what two consumers of one read must both receive.
 fn answer_of(kind: ReadKind) -> ReadAnswer {
     match kind {
-        ReadKind::Status => ReadAnswer::Status {
-            report: Box::new(
-                fixture_report::status(StatusCase::Healthy, fixed_now()).expect("a fixture report"),
-            ),
-            checked_at: FIXED_EPOCH_MS,
-        },
+        ReadKind::Status => {
+            let mut report =
+                fixture_report::status(StatusCase::Healthy, fixed_now()).expect("a fixture report");
+            report.target.name = "prod".into(); // The target this harness requests.
+            ReadAnswer::Status {
+                report: Box::new(report),
+                checked_at: FIXED_EPOCH_MS,
+            }
+        }
         ReadKind::Top => {
             ReadAnswer::Top(fixture_report::top(TopCase::NoNodes).expect("a fixture read"))
         }
@@ -873,12 +876,12 @@ fn acceptance_is_linearized_under_the_registry_mutex() {
     let a = registry
         .join("prod", ReadKind::Status)
         .expect("admission is open");
-    let (class, stamp) = (a.class, a.stamp);
+    let (key, class, stamp) = (&a.key, a.class, a.stamp);
     let token = a.token().clone();
     let answer = answer_of(ReadKind::Status);
     assert!(
         matches!(
-            registry.accept_for(class, stamp, &token, Outcome::Made(Ok(answer.clone()))),
+            registry.accept_for(key, class, stamp, &token, Outcome::Made(Ok(answer.clone()))),
             Answer::Made(_)
         ),
         "an open world accepts its own answer"
@@ -886,7 +889,7 @@ fn acceptance_is_linearized_under_the_registry_mutex() {
     registry.pause_and_cancel();
     assert!(
         matches!(
-            registry.accept_for(class, stamp, &token, Outcome::Made(Ok(answer.clone()))),
+            registry.accept_for(key, class, stamp, &token, Outcome::Made(Ok(answer.clone()))),
             Answer::Discarded
         ),
         "the same answer received after the lock is refused"
@@ -896,12 +899,12 @@ fn acceptance_is_linearized_under_the_registry_mutex() {
     let b = registry
         .join("prod", ReadKind::Status)
         .expect("admission is open");
-    let (class, stamp) = (b.class, b.stamp);
+    let (key, class, stamp) = (&b.key, b.class, b.stamp);
     let token = b.token().clone();
     token.cancel();
     assert!(
         matches!(
-            registry.accept_for(class, stamp, &token, Outcome::Made(Ok(answer))),
+            registry.accept_for(key, class, stamp, &token, Outcome::Made(Ok(answer))),
             Answer::Cancelled
         ),
         "a given-up interest's answer is its cancellation"
