@@ -32,8 +32,8 @@ use apprafter_core::target::{
 };
 use apprafter_core::tools::{self, ToolchainReport};
 use apprafter_core::{
-    CancellationToken, Context, CoreError, CoreResult, Outcome, Plan, Reporter, SecretString,
-    TargetRef, UiError,
+    CancellationToken, Context, CoreError, CoreResult, Event, Outcome, Plan, Reporter,
+    SecretString, TargetRef, UiError,
 };
 use apprafter_desktop_ipc::{
     CatalogueSourceArg, DraftId, OpId, PlanView, TargetAddArgs, TokenVerified,
@@ -42,7 +42,12 @@ use serde::Serialize;
 
 use crate::app::Shell;
 use crate::errors::DesktopError;
+use crate::notifier::target_toggles::RenameOutcome;
 use crate::ops::{Executor, PlanParts};
+
+#[cfg(test)]
+#[path = "target_rename_tests.rs"]
+mod target_rename_tests;
 
 /// A report as the page receives it. A derived `Serialize` with string keys cannot fail; if it
 /// ever did, the panic is the operation's `internal` error.
@@ -422,15 +427,54 @@ pub fn plan_target_use(shell: &Shell, name: &str) -> Result<PlanView, DesktopErr
     ))
 }
 
+/// The one fixed warning when the rename committed but the notification
+/// preference could not follow it: the outcome is never claimed failed for a
+/// preference, and the sentence names no path, no raw error and no store.
+const RENAME_PREFS_WARNING: &str =
+    "The target was renamed, but its notification preference could not be moved and must be checked.";
+
+/// Plan renaming `from` to `to` (Bounded). After the core's rename actually
+/// completes, the shell's one notifier runtime — captured here, at plan time —
+/// moves the target's saved notification row through the existing service's
+/// `toggle_rename`: flag and known server hint preserved, old name removed;
+/// quiet when nothing was saved or the move was a no-op. A cancelled or
+/// failed rename touches no toggle. A refused move (no service, a
+/// persistence error, a destination that already carries an explicit choice)
+/// reports one fixed warning through the running operation and still returns
+/// the rename's exact completed outcome; the runtime is woken so its
+/// inventory sees the new name at its next cycle.
 pub fn plan_target_rename(shell: &Shell, from: &str, to: &str) -> Result<PlanView, DesktopError> {
     let named = TargetRef::named(&shell.context, from)?;
     let plan = target::plan_rename(&shell.context, &named, to)?;
+    let notifier = Arc::clone(&shell.notifier);
     Ok(register(
         shell,
         plan,
         from.into(),
         "rename",
-        target::execute_rename,
+        move |ctx, plan, reporter, cancel| {
+            let outcome = target::execute_rename(ctx, plan, reporter, cancel)?;
+            // Only a rename that committed moves the row; an Err or a
+            // Cancelled propagates unchanged above, the toggles untouched.
+            if let Outcome::Completed { result } = &outcome {
+                let moved = notifier
+                    .service()
+                    .ok()
+                    .and_then(|service| service.toggle_rename(&result.from, &result.to).ok());
+                // Refresh inventory only after the saved choice has followed
+                // the committed rename (or its refusal has been established).
+                notifier.wake();
+                if !matches!(
+                    moved,
+                    Some(RenameOutcome::Renamed | RenameOutcome::Unchanged)
+                ) {
+                    reporter.report(Event::Warning {
+                        message: RENAME_PREFS_WARNING.to_string(),
+                    });
+                }
+            }
+            Ok(outcome)
+        },
     ))
 }
 
