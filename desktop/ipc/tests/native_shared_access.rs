@@ -24,7 +24,7 @@ use apprafter_core::cancel::CancellationToken;
 use apprafter_core::cluster::NoClusterWhy;
 use apprafter_core::context::Context;
 use apprafter_core::error::CoreError;
-use apprafter_core::fixtures::report::fixed_now;
+use apprafter_core::fixtures::report::FIXED_EPOCH_MS;
 use tempfile::TempDir;
 
 #[path = "../../src-tauri/src/access_cell.rs"]
@@ -849,7 +849,7 @@ fn the_registry_invalidates_its_dispatcher_outside_its_own_guard() {
 fn a_failed_shared_open_moves_whole_and_a_precancelled_read_never_opens() {
     let store = TempDir::new().expect("an owned empty store root");
     let ctx = Context::for_desktop(store.path().to_path_buf(), "http://unused");
-    let reads = CoreReads::new(ctx, Arc::new(fixed_now));
+    let reads = CoreReads::new(ctx, Arc::new(|| FIXED_EPOCH_MS));
     let cancel = CancellationToken::new();
     let error = reads
         .read("ghost", ReadKind::Top, &cancel)

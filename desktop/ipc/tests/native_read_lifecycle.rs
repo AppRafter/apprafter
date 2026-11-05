@@ -44,7 +44,7 @@ use std::time::Duration;
 use apprafter_core::cancel::CancellationToken;
 use apprafter_core::error::CoreError;
 use apprafter_core::fixtures::report as fixture_report;
-use apprafter_core::fixtures::report::{fixed_now, StatusCase};
+use apprafter_core::fixtures::report::{fixed_now, StatusCase, FIXED_EPOCH_MS};
 
 #[path = "../../src-tauri/src/access_cell.rs"]
 pub mod access_cell;
@@ -98,9 +98,12 @@ fn await_condition(what: &str, mut ready: impl FnMut() -> bool) {
 /// kind — what every consumer of one read must receive.
 fn answer_of(kind: ReadKind) -> ReadAnswer {
     match kind {
-        ReadKind::Status => ReadAnswer::Status(Box::new(
-            fixture_report::status(StatusCase::Healthy, fixed_now()).expect("a fixture report"),
-        )),
+        ReadKind::Status => ReadAnswer::Status {
+            report: Box::new(
+                fixture_report::status(StatusCase::Healthy, fixed_now()).expect("a fixture report"),
+            ),
+            checked_at: FIXED_EPOCH_MS,
+        },
         _ => unreachable!("the fixture joins status reads only"),
     }
 }

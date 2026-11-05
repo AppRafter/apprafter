@@ -91,7 +91,6 @@ use apprafter_desktop_ipc::{
     Settings, SubscriptionId, UnavailableReason, LOCK_CHANGED, QUITTING, STORE_CHANGED,
 };
 use apprafter_os_auth::{Listening, SessionEvent, SessionWatch};
-use chrono::{DateTime, Utc};
 use tauri::ipc::Invoke;
 use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Emitter, ExitRequestApi, Manager, Runtime};
@@ -596,14 +595,13 @@ impl Shell {
         // WI-796: the native live-read registry over the shell's own context — its
         // target store (every read names its target against it as it is now), its
         // runtime dir, its vault access (a locked store answers the way the store
-        // answers). The instant a status read reports is the clock's own epoch,
-        // through the WI-712 bridge's conversion, sampled once per read.
+        // answers). The instant a status read reports is the clock's own epoch
+        // milliseconds, sampled once per read; the adapter bridges that same
+        // sample to Core's DateTime (the WI-712 conversion) and carries the exact
+        // value on the answer (WI-807).
         let reads = Registry::new(Arc::new(CoreReads::new(context.clone(), {
             let clock = Arc::clone(&clock);
-            Arc::new(move || {
-                DateTime::from_timestamp_millis(i64::try_from(clock.now_ms()).unwrap_or(0))
-                    .unwrap_or_default()
-            }) as Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>
+            Arc::new(move || clock.now_ms()) as Arc<dyn Fn() -> u64 + Send + Sync>
         })));
         let hook: LockHook = {
             let (ops, drafts, vault, clipboard, reads) = (

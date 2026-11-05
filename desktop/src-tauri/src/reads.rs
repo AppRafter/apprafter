@@ -24,11 +24,13 @@
 //! `kube`. No private kubeconfig copy, no domain/report/health reconstruction:
 //! every report still moves back from Core whole. The pool's generations retire
 //! through the registry's lock seam ([`Dispatcher::invalidate`], outside every
-//! guard); status sampling stays once per read.
+//! guard); status sampling stays once per read, and the sample itself — the
+//! actual instant — rides on the answer, so every coalesced consumer reports
+//! the same report and instant (WI-807).
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use chrono::DateTime;
 
 use apprafter_core::cancel::CancellationToken;
 use apprafter_core::context::Context;
@@ -60,8 +62,17 @@ pub enum ReadKind {
 /// match arm's stack.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ReadAnswer {
-    /// A `status` read's report.
-    Status(Box<StatusReport>),
+    /// A `status` read's report, with the actual epoch-milliseconds instant its
+    /// one sample was taken at (WI-807): the same sample the adapter handed to
+    /// Core for the read, carried whole to every coalesced consumer — never
+    /// stamped at receipt, never resampled for a late joiner.
+    Status {
+        /// Core's own report, moved whole (boxed: the answer moves, it never sits
+        /// in a match arm's stack).
+        report: Box<StatusReport>,
+        /// The very instant (epoch ms) this read was sampled at.
+        checked_at: u64,
+    },
     /// A `top` read's honest outcome (`Report`, `NoNodeList` or `NoNodes`).
     Top(TopRead),
     /// A `platform status` read's report (`stack` honestly `None` before bootstrap).
@@ -94,9 +105,11 @@ pub trait Dispatcher: Send + Sync + 'static {
 pub struct CoreReads {
     ctx: Context,
     /// The instant a status read reports, sampled once per read, before it (the
-    /// sampler's single-sample rule): the shell hands its own clock's answer, already
-    /// bridged to Core's type — this adapter reads no clock of its own.
-    now: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+    /// sampler's single-sample rule): the shell hands its own clock's epoch
+    /// milliseconds — this adapter reads no clock of its own. The exact `u64`
+    /// rides on the answer; the WI-712 `DateTime` bridge runs here, in the one
+    /// place Core's `read_with_opener` needs the typed instant (WI-807).
+    now: Arc<dyn Fn() -> u64 + Send + Sync>,
     /// B83's shared-access pool: one Core `ClusterAccess` per target and generation
     /// for the overlapping reads, opened through Core's own opener on the slot's own
     /// worker, gone with the last active read.
@@ -104,8 +117,9 @@ pub struct CoreReads {
 }
 
 impl CoreReads {
-    /// The adapter over `ctx`, with `now` the instant source for status reads.
-    pub fn new(ctx: Context, now: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>) -> Self {
+    /// The adapter over `ctx`, with `now` the epoch-milliseconds instant source
+    /// for status reads.
+    pub fn new(ctx: Context, now: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         CoreReads {
             pool: AccessPool::new(ctx.clone()),
             ctx,
@@ -153,7 +167,13 @@ impl Dispatcher for CoreReads {
         let target = TargetRef::named(&self.ctx, target).map_err(Arc::new)?;
         match kind {
             ReadKind::Status => {
-                let now = (self.now)();
+                // One sample before the read (the sampler's single-sample rule).
+                // The exact instant rides on the answer; Core receives the WI-712
+                // bridge's `DateTime` of that same sample — the shell's clock, no
+                // second sample, no truncation of the carried `u64`.
+                let checked_at = (self.now)();
+                let now = DateTime::from_timestamp_millis(i64::try_from(checked_at).unwrap_or(0))
+                    .unwrap_or_default();
                 // Core's own order (B83/WI-799): header, a cancel check, the open —
                 // here the pool's shared borrow, inside the opener slot — a cancel
                 // check, the report. The lease rides in `A` through `read_with`, so
@@ -166,7 +186,10 @@ impl Dispatcher for CoreReads {
                     cancel,
                     |_, target: &TargetRef, cancel| self.shared_access(target.name(), cancel),
                 )
-                .map(|report| ReadAnswer::Status(Box::new(report)))
+                .map(|report| ReadAnswer::Status {
+                    report: Box::new(report),
+                    checked_at,
+                })
                 .map_err(Arc::new)
             }
             ReadKind::Top => {

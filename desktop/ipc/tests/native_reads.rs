@@ -41,7 +41,9 @@ use apprafter_core::cancel::CancellationToken;
 use apprafter_core::context::Context;
 use apprafter_core::error::CoreError;
 use apprafter_core::fixtures::report as fixture_report;
-use apprafter_core::fixtures::report::{fixed_now, PlatformCase, StatusCase, TopCase};
+use apprafter_core::fixtures::report::{
+    fixed_now, PlatformCase, StatusCase, TopCase, FIXED_EPOCH_MS,
+};
 use tempfile::TempDir;
 
 #[path = "../../src-tauri/src/access_cell.rs"]
@@ -96,9 +98,12 @@ fn await_condition(what: &str, mut ready: impl FnMut() -> bool) {
 /// for the same kind — what two consumers of one read must both receive.
 fn answer_of(kind: ReadKind) -> ReadAnswer {
     match kind {
-        ReadKind::Status => ReadAnswer::Status(Box::new(
-            fixture_report::status(StatusCase::Healthy, fixed_now()).expect("a fixture report"),
-        )),
+        ReadKind::Status => ReadAnswer::Status {
+            report: Box::new(
+                fixture_report::status(StatusCase::Healthy, fixed_now()).expect("a fixture report"),
+            ),
+            checked_at: FIXED_EPOCH_MS,
+        },
         ReadKind::Top => {
             ReadAnswer::Top(fixture_report::top(TopCase::NoNodes).expect("a fixture read"))
         }
@@ -540,7 +545,7 @@ fn kinds_of_one_target_do_not_coalesce_across() {
         .expect("admission is open");
     script.await_calls(3);
     assert_eq!(script.count(), 3, "three kinds, three reads");
-    let Answer::Made(Outcome::Made(Ok(ReadAnswer::Status(_)))) = a.wait() else {
+    let Answer::Made(Outcome::Made(Ok(ReadAnswer::Status { .. }))) = a.wait() else {
         panic!("the status read answers with a status report");
     };
     let Answer::Made(Outcome::Made(Ok(ReadAnswer::Top(_)))) = b.wait() else {
@@ -590,7 +595,7 @@ fn joining_after_the_answer_shares_it_until_the_last_interest_goes() {
 fn the_real_adapter_names_its_target_against_the_store_for_every_kind() {
     let store = TempDir::new().expect("an owned empty store root");
     let ctx = Context::for_desktop(store.path().to_path_buf(), "http://unused");
-    let reads = CoreReads::new(ctx, Arc::new(fixed_now));
+    let reads = CoreReads::new(ctx, Arc::new(|| FIXED_EPOCH_MS));
     let cancel = CancellationToken::new();
     for kind in [ReadKind::Status, ReadKind::Top, ReadKind::Platform] {
         let error = reads
