@@ -232,7 +232,10 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > (`target ip`, `target domain`, `target cert import` and `target firewall`) and the CLI's other
 > commands arrive with later releases, except shell completion, which stays in the CLI; `init`,
 > which adding a target and provisioning it replace; and `plan`, `login` and `upgrade-tier`, which the CLI itself does not
-> implement yet. No installer is published yet, the cluster screens are still to come, and the
+> implement yet. The Notifications view and unread bell are connected to the native inbox,
+> including read/unread controls and filters. These flows are covered by isolated Shell tests;
+> native end-to-end verification across restart is still pending.
+> No installer is published yet, the cluster screens are still to come, and the
 > system sign-in has not yet been checked by hand on real Windows, Mac and Linux
 > machines. Where a computer does not report screen locks or
 > sleep — Windows Subsystem for Linux, or a Linux desktop without a screen saver or logind —

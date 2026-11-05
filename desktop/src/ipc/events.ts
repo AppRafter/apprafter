@@ -2,8 +2,16 @@
 // What Rust pushes to the page: `lock-changed` on every lock transition, `store-changed` when a
 // re-read finds the target store changed (a terminal's `lock on` or `lock off`, a store root
 // others can now change: D.4a F17), and `quitting` when a quit begins with operations to wait for.
+// `inbox-changed` and `pulse-changed` are the notifier's payloadless hints (WI-812/813): each says
+// only "read again", never carrying the data — `inbox_list` and `notifier_info` are its RPCs.
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { LOCK_CHANGED, QUITTING, STORE_CHANGED } from './generated/events';
+import {
+  INBOX_CHANGED,
+  LOCK_CHANGED,
+  PULSE_CHANGED,
+  QUITTING,
+  STORE_CHANGED,
+} from './generated/events';
 import type { LockState } from './generated/LockState';
 import type { Quitting } from './generated/Quitting';
 
@@ -23,4 +31,20 @@ export function onStoreChanged(handler: () => void): Promise<UnlistenFn> {
 /** Calls `handler` when a quit begins with operations running; resolves with the unlisten. */
 export function onQuitting(handler: (quitting: Quitting) => void): Promise<UnlistenFn> {
   return listen<Quitting>(QUITTING, (event) => handler(event.payload));
+}
+
+/**
+ * Calls `handler` when the notifier appended to or changed the inbox; resolves with the unlisten.
+ * No payload: what changed is `inbox_list`'s to say.
+ */
+export function onInboxChanged(handler: () => void): Promise<UnlistenFn> {
+  return listen(INBOX_CHANGED, () => handler());
+}
+
+/**
+ * Calls `handler` when the notifier re-read its targets' pulses; resolves with the unlisten.
+ * No payload: what changed is `notifier_info`'s to say.
+ */
+export function onPulseChanged(handler: () => void): Promise<UnlistenFn> {
+  return listen(PULSE_CHANGED, () => handler());
 }

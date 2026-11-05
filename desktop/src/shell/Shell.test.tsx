@@ -714,23 +714,20 @@ describe('Shell, the Notifications bell and the Inbox view (WI-793)', () => {
     expect(bell.closest('[inert]')).toBeNull();
   });
 
-  test('the bell opens the Notifications view: honest unavailable copy, no inbox actions, the focus on the title', async () => {
+  test('the bell opens the Notifications view: a refusal with Retry, no invented list, the focus on the title', async () => {
     const user = shell();
     await user.click(screen.getByRole('button', { name: BELL }));
     const title = screen.getByRole('heading', { level: 1, name: 'Notifications' });
     await waitFor(() => expect(document.activeElement === title).toBe(true));
+    // The plain mock answers inbox_list with no list: the page says the refusal in the
+    // producer's own words and offers the Retry — it invents neither rows nor an empty promise.
     expect(
-      screen.getByRole('heading', { level: 2, name: 'Notification service is not connected' }),
+      screen.getByRole('heading', { level: 2, name: 'Notifications could not be read' }),
     ).toBeDefined();
-    expect(
-      screen.getByText(
-        'This build cannot read your saved inbox yet. No notification data has been loaded.',
-      ),
-    ).toBeDefined();
-    // Not the ready page with invented rows: no empty promise, no filter, no mark, no retry.
+    expect(screen.getByText('inbox_list answered no list of entries')).toBeDefined();
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeDefined();
     expect(screen.queryByText('Nothing here.')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Mark all read' })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
     expect(document.querySelector('.inbox-panel')).toBeNull();
   });
 
@@ -785,20 +782,21 @@ describe('Shell, the Notifications bell and the Inbox view (WI-793)', () => {
     expect(screen.getByRole('heading', { level: 1, name: 'Security' })).toBeDefined();
   });
 
-  test('the bell and the Inbox view wake none of the ten dormant D5 commands', async () => {
+  test('the bell opens the Inbox: the two reads wake, and the other eight D5 commands stay dormant', async () => {
     const user = shell();
     await user.click(screen.getByRole('button', { name: BELL }));
     expect(await screen.findByRole('heading', { level: 1, name: 'Notifications' })).toBeDefined();
+    await waitFor(() => expect(calls).toContain('inbox_list'));
     await settleIpc();
+    // The Inbox slice wakes exactly its own pair; reading asks for no write and no live read.
+    expect(calls).toContain('notifier_info');
     const dormant = [
       'cluster_status',
       'cluster_top',
       'platform_show',
       'read_cancel',
       'op_start_node_status',
-      'notifier_info',
       'notifier_set_target',
-      'inbox_list',
       'inbox_mark',
       'inbox_mark_all_read',
     ];
