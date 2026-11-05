@@ -23,10 +23,24 @@
 //! required 1.95, no dependency): `WouldBlock` answers the typed
 //! [`LockError::Busy`] — the documented second-instance state — which is
 //! a variant of its own, never folded into a refusal or an IO error.
-//! Dropping the guard closes the handle and the kernel releases the
-//! lock; the file is NEVER unlinked, replaced, renamed or truncated on
-//! release or on any error, because a replaced inode would license two
-//! writers at once.
+//! Release is owned and explicit: the ACQUIRING process's drop sends the
+//! kernel's unlock (`File::unlock`) before the handle closes, so an
+//! incidental duplicate of the open file description — the kind an
+//! unexec'd `fork` child holds of its parent's every descriptor — cannot
+//! extend the writer's lifetime past the owner's drop (a close-only
+//! release could: the child's inherited reference keeps the description,
+//! and with it the advisory lock, held after both known owners are gone;
+//! that is the deterministic WI-823 mechanism the fork fixture pins). A
+//! guard copy inside such a child is NOT the owner: the acquisition's
+//! process identity is retained in memory only (the file stays
+//! contentless), and a drop that answers a different pid stays
+//! close-only, so it can never unlock a still-live parent's lock through
+//! the shared description. An unlock that itself fails stays fail-closed:
+//! the handle then closes, and a closed last reference releases the lock
+//! while any surviving copy keeps it held — either way no second writer
+//! is ever admitted. The file is NEVER unlinked, replaced, renamed or
+//! truncated on release or on any error, because a replaced inode would
+//! license two writers at once.
 //!
 //! Honesty: between the exclusive create refusing `AlreadyExists`, the
 //! validation and the open, another same-owner process may still swap
@@ -46,6 +60,14 @@ use cli_core::owner_only;
 
 use super::inbox::io::{ensure_confidential, ensure_notifier_dir};
 use super::inbox::InboxError;
+
+// WI-823's fork-inheritance fixture: deterministic, owned, kernel-locked
+// evidence about release completeness under an incidental inherited
+// descriptor. The fork discipline is Unix-only, so the module only exists
+// there.
+#[cfg(all(test, unix))]
+#[path = "instance_lock_fork_tests.rs"]
+mod fork_tests;
 
 /// The trusted root's notifier child: the accepted shared layout.
 const NOTIFIER_DIR: &str = "notifier";
@@ -71,13 +93,25 @@ pub enum LockError {
 }
 
 /// The exclusive notifier writer lock for one data directory, held until
-/// this guard drops: the drop closes the handle, the kernel releases the
-/// lock, and the file is left on disk exactly as it stands.
+/// this guard drops: the acquiring process's drop unlocks the kernel lock
+/// explicitly and the handle then closes; a forked child's guard copy
+/// stays close-only (see the module docs). The file is left on disk
+/// exactly as it stands.
 #[derive(Debug)]
 pub struct WriterLock {
-    /// The locked handle, held on purpose: its close is the whole
-    /// release.
+    /// The locked handle, held on purpose: its close is the release's
+    /// last step.
     _file: File,
+    /// The acquiring process's identity, IN MEMORY ONLY (the lock file
+    /// stays contentless): a fork child shares the locked open file
+    /// description, and an unlock sent through that shared description
+    /// would release the still-live parent's lock — so a drop answering
+    /// a different pid stays close-only. The identity reads through
+    /// `std::process::id`, which answers the real OS pid in an unexec'd
+    /// fork child too; a stale value there would fail OPEN (a copy
+    /// unlocking the live parent), which the child-copy fork fixture
+    /// pins byte-precisely.
+    acquired_by_pid: u32,
 }
 
 impl WriterLock {
@@ -113,9 +147,31 @@ impl WriterLock {
             Err(e) => return Err(LockError::Refused(InboxError::Io(e.kind()))),
         };
         match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
+            Ok(()) => Ok(Self {
+                _file: file,
+                acquired_by_pid: std::process::id(),
+            }),
             Err(TryLockError::WouldBlock) => Err(LockError::Busy),
             Err(TryLockError::Error(e)) => Err(LockError::Refused(InboxError::Io(e.kind()))),
         }
+    }
+}
+
+impl Drop for WriterLock {
+    /// The owned release: the acquiring process sends the kernel's unlock,
+    /// so the lock cannot outlive the guard through an incidental
+    /// duplicated description, and the handle then closes. A fork child's
+    /// copy answers a different pid and stays close-only — through the
+    /// shared description its unlock would kill the live parent's lock.
+    /// An unlock failure is swallowed DELIBERATELY and stays fail-closed:
+    /// with no surviving copy the closing last reference releases the
+    /// lock; with one, the lock stays held and every later acquire answers
+    /// Busy — no path ever admits a second writer. The file is never
+    /// unlinked, replaced or truncated here.
+    fn drop(&mut self) {
+        if std::process::id() != self.acquired_by_pid {
+            return;
+        }
+        let _ = self._file.unlock();
     }
 }
