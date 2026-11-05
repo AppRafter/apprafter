@@ -570,19 +570,43 @@ pub fn data_dir_override(env: &AllowListEnv) -> Result<Option<PathBuf>, DataDirE
     Ok(Some(PathBuf::from(dir)))
 }
 
-/// The override `dir` as every use of it must see it: created when missing, then canonical —
-/// absolute (a relative one against the working directory, as the CLI reads
-/// `APPRAFTER_CONFIG_DIR`), with no `.`, `..`, trailing separator or symbolic link left. So
-/// `x`, `x/`, `x/./` and `y/../x` are one directory, one instance ([`instance_identifier`])
-/// and one set of app directories. On Windows the path keeps its usual `C:\…` form, not the
-/// verbatim `\\?\` one `std::fs::canonicalize` gives (`dunce`, as Tauri resolves its own).
+/// The override `dir` as every use of it must see it: created when missing — only the
+/// missing directories, each owner-only from its creation
+/// ([`native_runtime_privacy::create_missing_tail_private`]; an existing directory,
+/// a `0755` one included, is never chmodded, healed or otherwise touched) — then
+/// canonical: absolute (a relative one against the working directory, as the CLI reads
+/// `APPRAFTER_CONFIG_DIR`), with no `.`, `..`, trailing separator or symbolic link
+/// left. So `x`, `x/`, `x/./` and `y/../x` are one directory, one instance
+/// ([`instance_identifier`]) and one set of app directories; a missing suffix beneath
+/// a valid symlinked parent resolves through that parent and is created privately
+/// under its canonical destination, as it always was resolved. On Windows the path
+/// keeps its usual `C:\…` form, not the verbatim `\\?\` one `std::fs::canonicalize`
+/// gives (`dunce`, as Tauri resolves its own).
 pub fn prepare_data_dir(dir: &Path) -> Result<PathBuf, DataDirError> {
     let unusable = |error| DataDirError::Unusable {
         dir: dir.to_path_buf(),
         error,
     };
-    std::fs::create_dir_all(dir).map_err(unusable)?;
-    dunce::canonicalize(dir).map_err(unusable)
+    let not_a_directory = || io::Error::new(io::ErrorKind::NotADirectory, "not a directory");
+    // What is already there is only ever read: its canonical view, and a check that it
+    // is a directory at all — a file (or a link to one) is no data directory, which
+    // `create_dir_all` refused too. Its mode stays whatever it is.
+    if let Ok(existing) = dunce::canonicalize(dir) {
+        if existing.is_dir() {
+            return Ok(existing);
+        }
+        return Err(unusable(not_a_directory()));
+    }
+    // Missing: only the missing directories are made, privately, in the path's own
+    // spelling, and the whole spelling is resolved once afterwards. Whatever that
+    // cannot resolve — a broken link, a file in the chain, a race — stays this error;
+    // nothing is repaired.
+    crate::native_runtime_privacy::create_missing_tail_private(dir).map_err(unusable)?;
+    let prepared = dunce::canonicalize(dir).map_err(unusable)?;
+    if !prepared.is_dir() {
+        return Err(unusable(not_a_directory()));
+    }
+    Ok(prepared)
 }
 
 /// The identifier the single-instance lock is keyed on: `base` itself, or, with a data-dir
@@ -609,6 +633,19 @@ pub fn instance_identifier(base: &str, data_dir: Option<&Path>) -> String {
 pub fn data_store_identifier(data_dir: &Path) -> [u8; 16] {
     let hash = instance_hash(data_dir);
     std::array::from_fn(|i| HEX_DIGITS[((hash >> (60 - 4 * i)) & 0xf) as usize])
+}
+
+/// The notifier store's identity for the CONFIG root at `config_root` (WI-811): the
+/// same derivation the webview's store uses — `config_root` canonicalized, then
+/// [`data_store_identifier`] over the canonical path's raw OS bytes — as the 16
+/// lowercase hex digits that name the notifier's store files
+/// (`targets-<these digits>.json`). Aliases of one root (a symlinked spelling, a
+/// trailing `.`) are one identity; different roots differ. The root is never created
+/// for hashing: a missing or unresolvable root is this IO error, handed to the future
+/// notifier caller as it is — never a fatal start-up check, so a fresh UI can still
+/// add its first target.
+pub fn config_store_identifier(config_root: &Path) -> io::Result<[u8; 16]> {
+    dunce::canonicalize(config_root).map(|canonical| data_store_identifier(&canonical))
 }
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -1501,6 +1538,252 @@ echo '/opt/homebrew/bin:/usr/bin:/bin'
         let err = prepare_data_dir(&file.join("walk")).unwrap_err();
         assert!(matches!(err, DataDirError::Unusable { .. }), "{err:?}");
         assert!(err.to_string().contains("cannot be used"), "{err}");
+    }
+
+    /// WI-811: a fresh NESTED data root is owner-only through every made level, and
+    /// the ACTUAL notifier service opens on the prepared root alone — the lock exactly
+    /// where the accepted layout names it, `root/notifier/lock`, and nothing else, no
+    /// doubled child. Preparing again, storage or not, is idempotent.
+    #[test]
+    fn d5_data_root_a_fresh_nested_root_is_private_and_the_service_opens_on_it() {
+        use crate::notifier::inbox::StoreKey;
+        use crate::notifier::service::NotifierService;
+
+        let walk = tempfile::tempdir().unwrap();
+        let root = walk.path().join("deep").join("nested").join("root");
+        let prepared = prepare_data_dir(&root).unwrap();
+        assert_eq!(prepared, dunce::canonicalize(&root).unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for made in ["deep", "deep/nested", "deep/nested/root"] {
+                let made = walk.path().join(made);
+                let mode = std::fs::metadata(&made).unwrap().permissions().mode() & 0o7777;
+                assert_eq!(mode, 0o700, "{} is owner-only", made.display());
+            }
+        }
+        let children_of = |dir: &Path| {
+            let mut names: Vec<std::ffi::OsString> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let key = StoreKey::from_bytes(b"0123456789abcdef").unwrap();
+        let service = NotifierService::open(&prepared, key).unwrap();
+        assert_eq!(
+            children_of(&prepared),
+            [std::ffi::OsString::from("notifier")]
+        );
+        assert_eq!(
+            children_of(&prepared.join("notifier")),
+            [std::ffi::OsString::from("lock")]
+        );
+        drop(service);
+        assert_eq!(prepare_data_dir(&prepared).unwrap(), prepared);
+        assert_eq!(
+            children_of(&prepared),
+            [std::ffi::OsString::from("notifier")]
+        );
+    }
+
+    /// WI-811: an existing `0755` root is preserved byte and mode — prepared or not,
+    /// refused or not, nothing is healed — and the ACTUAL service answers the typed
+    /// `NotConfidential` without conjuring its store under a wide root.
+    #[cfg(unix)]
+    #[test]
+    fn d5_data_root_an_existing_0755_root_stands_and_the_service_refuses_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::notifier::inbox::{InboxError, StoreKey};
+        use crate::notifier::instance_lock::LockError;
+        use crate::notifier::service::{NotifierService, ServiceError};
+
+        let mode_of = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let walk = tempfile::tempdir().unwrap();
+        let root = walk.path().join("wide");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("kept"), b"kept bytes").unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let prepared = prepare_data_dir(&root).unwrap();
+        assert_eq!(prepared, dunce::canonicalize(&root).unwrap());
+        assert_eq!(
+            mode_of(&root),
+            0o755,
+            "an existing root's mode is never touched"
+        );
+        assert_eq!(std::fs::read(root.join("kept")).unwrap(), b"kept bytes");
+
+        let key = StoreKey::from_bytes(b"0123456789abcdef").unwrap();
+        let error = match NotifierService::open(&prepared, key) {
+            Err(error) => error,
+            Ok(_) => panic!("the service opened on a 0755 root"),
+        };
+        assert!(
+            matches!(
+                error,
+                ServiceError::Lock(LockError::Refused(InboxError::NotConfidential))
+            ),
+            "{error:?}"
+        );
+        assert_eq!(mode_of(&root), 0o755, "the refused open healed nothing");
+        assert!(
+            !root.join("notifier").exists(),
+            "no store under a wide root"
+        );
+        assert_eq!(prepare_data_dir(&root).unwrap(), prepared);
+        assert_eq!(
+            mode_of(&root),
+            0o755,
+            "the second prepare healed nothing either"
+        );
+    }
+
+    /// WI-811: a missing suffix beneath a valid symlinked parent resolves THROUGH the
+    /// parent — the tail is created privately under the canonical destination — and
+    /// every spelling prepares to the same canonical path, hence one identity.
+    #[cfg(unix)]
+    #[test]
+    fn d5_data_root_a_missing_suffix_beneath_a_symlinked_parent_resolves_privately() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let walk = tempfile::tempdir().unwrap();
+        let canon = dunce::canonicalize(walk.path()).unwrap();
+        std::fs::create_dir(canon.join("real")).unwrap();
+        std::os::unix::fs::symlink(canon.join("real"), canon.join("link")).unwrap();
+
+        let through_link = prepare_data_dir(&canon.join("link").join("walk")).unwrap();
+        assert_eq!(through_link, canon.join("real").join("walk"));
+        let mode = std::fs::metadata(&through_link)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(
+            mode, 0o700,
+            "created privately under the canonical destination"
+        );
+        assert!(
+            !canon.join("walk").exists(),
+            "never created beside the link"
+        );
+        let direct = prepare_data_dir(&canon.join("real").join("walk")).unwrap();
+        assert_eq!(direct, through_link);
+        assert_eq!(
+            instance_identifier(BASE, Some(&direct)),
+            instance_identifier(BASE, Some(&through_link))
+        );
+        assert_eq!(
+            data_store_identifier(&direct),
+            data_store_identifier(&through_link)
+        );
+    }
+
+    /// WI-811: an existing root reached through a symlinked spelling is canonical and
+    /// untouched — the alias resolves to the same prepared directory, the mode stands,
+    /// nothing is created.
+    #[cfg(unix)]
+    #[test]
+    fn d5_data_root_an_existing_symlinked_root_is_canonical_and_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let walk = tempfile::tempdir().unwrap();
+        let canon = dunce::canonicalize(walk.path()).unwrap();
+        std::fs::create_dir(canon.join("real")).unwrap();
+        std::fs::write(canon.join("real").join("kept"), b"kept").unwrap();
+        std::fs::set_permissions(canon.join("real"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        std::os::unix::fs::symlink(canon.join("real"), canon.join("alias")).unwrap();
+
+        let prepared = prepare_data_dir(&canon.join("alias")).unwrap();
+        assert_eq!(prepared, canon.join("real"));
+        let mode = std::fs::metadata(&prepared).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o700, "the existing root's mode is never touched");
+        assert_eq!(std::fs::read(prepared.join("kept")).unwrap(), b"kept");
+        assert_eq!(prepare_data_dir(&canon.join("real")).unwrap(), prepared);
+    }
+
+    /// WI-811: a relative spelling resolves against the working directory, as before —
+    /// `.` is already there, so it is only ever canonicalized, never created.
+    #[test]
+    fn d5_data_root_a_relative_dot_spelling_is_the_working_directory_itself() {
+        let prepared = prepare_data_dir(Path::new(".")).unwrap();
+        assert_eq!(prepared, dunce::canonicalize(".").unwrap());
+        assert!(prepared.is_absolute());
+    }
+
+    /// WI-811: the CONFIG root's identity is canonical — one root, one 16-lower-hex
+    /// identity across its aliases — distinct per root, and a missing or broken root
+    /// fails without the root being conjured for hashing.
+    #[test]
+    fn d5_data_root_config_roots_have_one_identity_per_root_and_are_never_created() {
+        let is_lower_hex = |identity: &[u8; 16]| {
+            identity
+                .iter()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        };
+        let walk = tempfile::tempdir().unwrap();
+        let canon = dunce::canonicalize(walk.path()).unwrap();
+        let a = canon.join("cfg-a");
+        std::fs::create_dir(&a).unwrap();
+        let identity = config_store_identifier(&a).unwrap();
+        assert!(
+            is_lower_hex(&identity),
+            "{:?}",
+            String::from_utf8_lossy(&identity)
+        );
+        // Aliases of the same root: a `.` spelling on every platform, a symlinked one
+        // where a symlink is ours to make.
+        assert_eq!(config_store_identifier(&a.join(".")).unwrap(), identity);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&a, canon.join("alias-a")).unwrap();
+            assert_eq!(
+                config_store_identifier(&canon.join("alias-a")).unwrap(),
+                identity
+            );
+        }
+        // A different owned root is a different identity.
+        let b = canon.join("cfg-b");
+        std::fs::create_dir(&b).unwrap();
+        assert_ne!(config_store_identifier(&b).unwrap(), identity);
+        // A missing root fails and stays missing; a broken link fails too.
+        let missing = canon.join("never-made");
+        assert!(config_store_identifier(&missing).is_err());
+        assert!(!missing.exists(), "never created for hashing");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(canon.join("no-such-target"), canon.join("dangling"))
+                .unwrap();
+            assert!(config_store_identifier(&canon.join("dangling")).is_err());
+        }
+    }
+
+    /// WI-811: a CONFIG root whose path is not valid Unicode still has its identity,
+    /// derived from the canonical path's raw OS bytes — the existing helper's own
+    /// input form.
+    #[cfg(unix)]
+    #[test]
+    fn d5_data_root_a_non_utf8_config_root_hashes_its_raw_canonical_bytes() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let walk = tempfile::tempdir().unwrap();
+        let canon = dunce::canonicalize(walk.path()).unwrap();
+        let mut raw = canon.as_os_str().as_bytes().to_vec();
+        raw.push(b'/');
+        raw.extend_from_slice(b"cfg-\xff");
+        let root = PathBuf::from(OsString::from_vec(raw));
+        std::fs::create_dir(&root).unwrap();
+        let identity = config_store_identifier(&root).unwrap();
+        assert_eq!(
+            identity,
+            data_store_identifier(&dunce::canonicalize(&root).unwrap())
+        );
+        let other = root.parent().unwrap().join("cfg-plain");
+        std::fs::create_dir(&other).unwrap();
+        assert_ne!(config_store_identifier(&other).unwrap(), identity);
     }
 
     #[test]

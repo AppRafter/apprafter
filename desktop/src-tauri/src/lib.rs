@@ -68,7 +68,9 @@ use crate::single_instance::SingleInstance;
 /// test build), the single-instance lock ([`single_instance`]: on Linux only when the session
 /// bus answers; without it the app starts all the same, and its log says why), the app itself
 /// (the lock's plugin first: a second launch only focuses the first window and exits; on
-/// macOS, the app menu), then the log, the settings, the runtime dir's choice with
+/// macOS, the app menu); the app is then built and the app's local-data root is prepared
+/// owner-only when missing ([`env::prepare_data_dir`], WI-811), then the log, the
+/// settings, the runtime dir's choice with
 /// kubectl's cache dir made ready for the start ([`native_runtime_paths`], WI-804), the
 /// core context, the live-only fence's once-at-start line on a refusal (WI-808, B77),
 /// the shell, on Linux the
@@ -93,9 +95,13 @@ use crate::single_instance::SingleInstance;
 /// first lookup of a tool waits for its answer, bounded ([`app::Shell::tool_context`]).
 ///
 /// The log starts once the app is built, so a second launch, which exits while the plugins
-/// start, writes nothing to the running app's log. It is still up before the window: Tauri
-/// runs `setup`, which builds it, on the event loop's first event inside `App::run`, so a
-/// window or webview failure — and the panic Tauri makes of a `setup` error — reach the file.
+/// start, writes nothing to the running app's log — and the app's local-data root is
+/// prepared owner-only the moment the app is built ([`env::prepare_data_dir`], WI-811, the
+/// override's directory being the same one prepared above), before this log, the settings,
+/// the runtime dir or the window's webview storage could name it. The window itself is
+/// built later: Tauri runs `setup`, which builds it, on the event loop's first event inside
+/// `App::run`, so a window or webview failure — and the panic Tauri makes of a `setup`
+/// error — reach the file.
 ///
 /// With an override the webview's storage moves too, except on macOS 13: WKWebView keeps its
 /// own store, given one per override on macOS 14 and later only ([`window::build_main`]).
@@ -175,6 +181,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .menu(menu::app_menu)
         .on_menu_event(|app, event| menu::on_menu_event(app, &event));
     let app = builder.build(tauri_context)?;
+    // WI-811: the platform app-local-data root exists, owner-only, the moment the app
+    // is built — before the log, the settings, the runtime dir or the window's own
+    // webview storage could name it (a first launch would otherwise inherit it from
+    // whichever creator came first, wide). Tauri resolves the path here itself, no
+    // HOME fallback; with an override this is the very directory prepared above, and
+    // [`env::prepare_data_dir`] touches only what is missing. No notifier store is
+    // opened here, and `setup` — which runs only on the event loop's first event —
+    // never creates it.
+    env::prepare_data_dir(&app.path().app_local_data_dir()?)?;
 
     match app.path().app_log_dir() {
         Ok(dir) => {
@@ -544,6 +559,80 @@ mod tests {
         let mut finder = Finder(ident, false);
         syn::visit::visit_stmt(&mut finder, stmt);
         finder.1
+    }
+
+    /// WI-811 / NOTE1351: over run's own statement list — the override is prepared
+    /// before the app is built; the platform local-data root is prepared from Tauri's
+    /// own resolution (never a HOME fallback) immediately after that build, before the
+    /// log, the settings, the runtime dir and the event loop that builds the window;
+    /// and the setup closure prepares nothing itself.
+    #[test]
+    fn run_prepares_the_app_data_roots_before_any_window_storage() {
+        let run = run_fn();
+        let stmts = &run.block.stmts;
+        let override_prep = stmts
+            .iter()
+            .position(|stmt| mentions(stmt, "data_dir_override"))
+            .expect("run prepares the data-dir override");
+        let built = stmts
+            .iter()
+            .position(|stmt| {
+                matches!(stmt, syn::Stmt::Local(local)
+                    if local.init.as_ref().is_some_and(|init| matches!(&*init.expr,
+                        syn::Expr::Try(t) if matches!(&*t.expr, syn::Expr::MethodCall(call) if call.method == "build"))))
+            })
+            .expect("run builds the app");
+        let default_prep = stmts
+            .iter()
+            .position(|stmt| {
+                mentions(stmt, "prepare_data_dir") && mentions(stmt, "app_local_data_dir")
+            })
+            .expect("run prepares the platform local-data root");
+        let logging = stmts
+            .iter()
+            .position(|stmt| {
+                matches!(stmt, syn::Stmt::Expr(syn::Expr::Match(m), _)
+                    if matches!(&*m.expr, syn::Expr::MethodCall(call) if call.method == "app_log_dir"))
+            })
+            .expect("run starts its log on app_log_dir");
+        let settings = stmts
+            .iter()
+            .position(|stmt| mentions(stmt, "app_config_dir"))
+            .expect("run loads the settings from the app config dir");
+        let looped = stmts
+            .iter()
+            .position(|stmt| {
+                matches!(stmt, syn::Stmt::Expr(syn::Expr::MethodCall(call), _)
+                    if call.method == "run")
+            })
+            .expect("run ends in app.run");
+        assert!(
+            override_prep < built,
+            "the override is prepared at {override_prep}, the app is built at {built}"
+        );
+        assert!(
+            default_prep == built + 1,
+            "the local-data root is prepared at {default_prep}, the app is built at \
+             {built}"
+        );
+        assert!(
+            default_prep < logging && logging < settings && settings < looped,
+            "the root is prepared at {default_prep}, the log starts at {logging}, the \
+             settings load at {settings}, the event loop runs at {looped}"
+        );
+        // The setup closure builds the window and nothing else: no preparation there.
+        let builder_stmt = stmts
+            .iter()
+            .position(|stmt| mentions(stmt, "build_main"))
+            .expect("run builds the window in setup");
+        assert!(
+            !mentions(&stmts[builder_stmt], "prepare_data_dir"),
+            "setup prepares nothing: the run body already did"
+        );
+        assert!(
+            !mentions(&stmts[builder_stmt], "app_local_data_dir"),
+            "setup names no local-data path"
+        );
     }
 
     /// WI-804 review: the cache chain's refusal, or an IO failure preparing it, ends the

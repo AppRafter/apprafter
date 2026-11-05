@@ -185,6 +185,37 @@ pub fn firstlaunch_base(base: &Path) -> Result<(), PrivacyStop> {
     Ok(())
 }
 
+/// The missing tail of `dir`, made owner-only through the existing
+/// [`cli_core::owner_only::create_dir`], one component at a time in the path's own
+/// spelling. The data-directory preparation's narrower sibling of
+/// [`firstlaunch_base`]: it never judges an existing entry, because an override's
+/// spelling may legitimately go through an EXISTING symlinked parent — the OS resolves
+/// every name as spelled, so the created tail lands privately under the parent's
+/// canonical destination, and no `..` is ever collapsed lexically. What already exists
+/// is never touched — an existing name answers `AlreadyExists` and is left exactly as
+/// it stands, `0755` included; nothing is tightened, healed, chmodded or deleted here,
+/// and no mode is widened for a moment. The volume and the root are never created, and
+/// the caller re-resolves the path afterwards: a non-directory, a broken link or a
+/// race in the chain surfaces as the mkdir error it causes, never as a repair.
+pub fn create_missing_tail_private(dir: &Path) -> io::Result<()> {
+    use std::path::Component;
+    let mut built = PathBuf::new();
+    for component in dir.components() {
+        built.push(component.as_os_str());
+        match component {
+            // The volume and the root exist by definition; a `.` is its parent.
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => continue,
+            _ => {}
+        }
+        if let Err(e) = cli_core::owner_only::create_dir(&built) {
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The cache is judged whole before anything of it is deleted: every entry, to the last
 /// nested directory, must be a plain file or plain directory of this account, judged
 /// from its own metadata — a link or reparse point refuses before
