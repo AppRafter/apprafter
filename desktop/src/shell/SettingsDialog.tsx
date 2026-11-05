@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
-// Settings (spec §4.6, brief §3), with the rows D.2 and D.4a have something behind: the theme; Lock
-// — how the app locks, and a row that leads to the Security page, where the target store's own
-// protection is (WI-476; LockSettings); the versions and links. Live data, notifications and the
-// tray come with D.5, so those rows are not shown. The toolchain opens beside Settings, never in
+// Settings (spec §4.6, brief §3), with the rows there is something behind: the theme; Live data —
+// the open views' refresh and its minimized pause (D.5-h2; LiveDataSection), the pause offered
+// only while the window-visibility store holds a snapshot that answers minimized as a boolean;
+// Lock — how the app locks, and a row that leads to the Security page, where the target store's
+// own protection is (WI-476; LockSettings); the versions and links. Notifications and the tray
+// come later in D.5, so those rows are not shown. The toolchain opens beside Settings, never in
 // its panel: its layer then covers the window and makes Settings inert, and Esc closes it only.
 // Opening Settings reads app_info again: a session watch that answered late, the authentication
 // Rust found since, a store locked or put back in files from a terminal.
@@ -29,7 +31,9 @@ import type { Theme } from '../ipc/generated/Theme';
 import { ToolchainPanel } from '../screens/toolchain/ToolchainPanel';
 import { osName, rereadAppInfo, usePlatform } from '../state/platform';
 import { useSaveSettings, useSettings } from '../state/settings';
+import { useWindowVisibility } from '../state/windowVisibility';
 import { LINKS, openLink } from './links';
+import { LiveDataSection } from './settings/LiveDataSection';
 import { LockSettings } from './settings/LockSettings';
 import { ThisComputerRow } from './ThisComputer';
 
@@ -79,6 +83,12 @@ function SettingsBody({
 }) {
   const info = usePlatform();
   const save = useSaveSettings();
+  // The minimize capability, as the store reports it: reported only while a snapshot answers
+  // minimized as a boolean (false included); no snapshot or a null answer stays unknown, and
+  // nothing here ever says unsupported.
+  const visibility = useWindowVisibility();
+  const minimizeReporting =
+    visibility !== null && visibility.minimized !== null ? 'reported' : 'unknown';
 
   return (
     <div className="settings">
@@ -100,6 +110,13 @@ function SettingsBody({
             onChange={(theme) => save({ theme })}
           />
         }
+      />
+
+      <LiveDataSection
+        settings={settings}
+        mode={info.secrets.mode}
+        minimizeReporting={minimizeReporting}
+        onSave={save}
       />
 
       <LockSettings settings={settings} onOpenSecurity={onSecurity} />

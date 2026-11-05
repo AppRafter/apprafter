@@ -201,12 +201,15 @@ describe('SettingsDialog', () => {
     ).toBe(false);
   });
 
-  test('rows with nothing behind them yet stay hidden', async () => {
+  test('notifications and the tray stay hidden; Live data is mounted (D.5-h2, WI-824)', async () => {
     await open();
     expect(screen.queryByRole('switch', { name: 'Prefer biometrics' })).toBeNull();
-    for (const name of [/Refresh/, /Pause/, /Notify/, /tray/i]) {
-      expect(screen.queryByText(name)).toBeNull();
-    }
+    // Live data has something behind it now, so its two rows show.
+    expect(screen.getByRole('radiogroup', { name: 'Refresh every' })).toBeDefined();
+    expect(screen.getByRole('switch', { name: 'Pause when minimized' })).toBeDefined();
+    // Notifications and the tray still have nothing behind them.
+    expect(screen.queryByText(/Notify/)).toBeNull();
+    expect(screen.queryByText(/tray/i)).toBeNull();
   });
 
   test('locking with the computer: on while the computer tells both its locks and sleeps', async () => {
