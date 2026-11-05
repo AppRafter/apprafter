@@ -19,11 +19,18 @@
 //! Callbacks, Core reads and deliveries run outside it (B85). The shell's hook
 //! drives `apply_lock_state` without re-entering the lock machine. Reopening waits
 //! for every outstanding dispatcher invalidation; a later close cancels the request.
+//!
+//! Above the lifecycle sits the startup's live-read permission (WI-808, B77): an
+//! immutable verdict decided once at construction, outside `Inner`, that a lock and
+//! its unlock never clear. A refused registry admits no class — `join_class` answers
+//! the exact typed refusal before any run exists; [`Registry::admission_open`] and its
+//! class query stay lifecycle-only, saying nothing about the fence.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use apprafter_core::cancel::CancellationToken;
+use apprafter_core::UiError;
 
 use crate::read_admission::Admission;
 use crate::read_interest::{Interest, InterestClass};
@@ -52,20 +59,42 @@ struct Inner {
 
 /// Shared native reads on the Shell's context, driven by its lock hook.
 pub struct Registry {
+    /// The startup's verdict on the context these reads open (B77, WI-808), decided
+    /// once at construction and immutable for the registry's whole life.
+    permission: Result<(), UiError>,
     inner: Mutex<Inner>,
 }
 
 /// Admission refusal, before any read starts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JoinError {
     /// Admission is closed (locked or quitting); join again after the unlock.
     Closed,
+    /// The startup's live-only fence refused this store (B77, WI-808): the exact
+    /// typed refusal, never reconstructed. Static — no lock state clears it.
+    Refused(UiError),
 }
 
 impl Registry {
-    /// Both classes start admitted; the Shell applies its initial lock state.
+    /// The fixture constructor: both classes start admitted and the fence passes,
+    /// whatever the store is — the mounted harnesses pin the fence itself, so a test
+    /// never joins the ambient store. Production builds through
+    /// [`Self::with_live_read_permission`].
     pub fn new(dispatcher: Arc<dyn Dispatcher>) -> Arc<Self> {
+        Self::with_live_read_permission(Ok(()), dispatcher)
+    }
+
+    /// The guarded constructor (WI-808): `permission` is the startup's verdict —
+    /// `env::live_read_permission` — on the context `dispatcher` reads through. A
+    /// refused registry admits no class: [`Self::join_class`] answers the exact typed
+    /// refusal before any run is created, registered or spawned. The lock lifecycle
+    /// below it is unchanged, and nothing clears the verdict.
+    pub fn with_live_read_permission(
+        permission: Result<(), UiError>,
+        dispatcher: Arc<dyn Dispatcher>,
+    ) -> Arc<Self> {
         Arc::new(Registry {
+            permission,
             inner: Mutex::new(Inner {
                 admission: Admission::fresh(),
                 invalidations: 0,
@@ -74,6 +103,12 @@ impl Registry {
                 dispatcher,
             }),
         })
+    }
+
+    /// The startup's verdict, for the native node's and notifier's startup gates
+    /// (WI-808): the same policy the joins enforce, answered without starting a read.
+    pub fn live_read_permission(&self) -> Result<(), UiError> {
+        self.permission.clone()
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -97,6 +132,13 @@ impl Registry {
             let mut inner = self.lock();
             if !inner.admission.open(class) {
                 return Err(JoinError::Closed);
+            }
+            // The static fence (B77): a refused store admits no read — before any run
+            // is created, registered or spawned, and before any Core target lookup.
+            // `Closed` may answer first (a locked app refuses for its own reason); the
+            // fence itself no lock state clears.
+            if let Err(refused) = &self.permission {
+                return Err(JoinError::Refused(refused.clone()));
             }
             let stamp = inner.admission.stamp(class);
             let key = ReadKey {
@@ -308,12 +350,15 @@ impl Registry {
         }
     }
 
-    /// Whether a foreground join would be admitted, without starting a read.
+    /// Whether a foreground join would be admitted, without starting a read. The lock
+    /// lifecycle only: a registry whose startup fence refused the store can read open
+    /// here while every join is refused (WI-808) — a query never starts work.
     pub fn admission_open(&self) -> bool {
         self.admission_open_for(InterestClass::Foreground)
     }
 
-    /// Side-effect-free admission query for either class.
+    /// Side-effect-free admission query for either class. Lifecycle only, as
+    /// [`Self::admission_open`]: it says nothing about the fence.
     pub fn admission_open_for(&self, class: InterestClass) -> bool {
         self.lock().admission.open(class)
     }

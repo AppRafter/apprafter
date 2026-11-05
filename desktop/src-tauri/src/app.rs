@@ -85,7 +85,7 @@ use apprafter_core::lock::limits::{
 };
 use apprafter_core::lock::{HolderHardening, UnlockWindow};
 use apprafter_core::secrets::{VaultAccess, STORE_FILE};
-use apprafter_core::{Context, CoreError, SecretString};
+use apprafter_core::{Context, CoreError, SecretString, UiError};
 use apprafter_desktop_ipc::{
     AppInfo, LockReason, LockState, OpId, Os, PlanView, Quitting, SecretsInfo, SessionEvents,
     Settings, SubscriptionId, UnavailableReason, LOCK_CHANGED, QUITTING, STORE_CHANGED,
@@ -176,6 +176,12 @@ pub struct ShellExtras {
     /// (D.4a F17; [`Shell::recheck`]): the app emits [`STORE_CHANGED`]. Never under the lock
     /// machine's lock, nor under the re-read's own: it may call into the shell.
     pub on_store_change: StoreNotice,
+    /// The startup's live-read permission (B77, WI-808), computed once in `run` against
+    /// the context it actually built. `None` — every fixture constructor's default —
+    /// resolves at shell construction: fail closed in a development build, against the
+    /// shell's own store root with no sandbox (`gate(enforced, root, None)`), pass in a
+    /// release build. Never an implicit debug bypass.
+    pub live_read_permission: Option<Result<(), UiError>>,
 }
 
 impl Default for ShellExtras {
@@ -187,6 +193,7 @@ impl Default for ShellExtras {
             clipboard: None,
             pager: Arc::new(OsPager),
             on_store_change: Box::new(|_| {}),
+            live_read_permission: None,
         }
     }
 }
@@ -599,10 +606,25 @@ impl Shell {
         // milliseconds, sampled once per read; the adapter bridges that same
         // sample to Core's DateTime (the WI-712 conversion) and carries the exact
         // value on the answer (WI-807).
-        let reads = Registry::new(Arc::new(CoreReads::new(context.clone(), {
-            let clock = Arc::clone(&clock);
-            Arc::new(move || clock.now_ms()) as Arc<dyn Fn() -> u64 + Send + Sync>
-        })));
+        //
+        // WI-808 (B77): the registry is guarded by the startup's verdict — the extras'
+        // computed one, or, for a fixture constructor (`None`), the fence asked right
+        // here against this very store: fail closed in a development build, pass in a
+        // release build. One shared registry, one shared `CoreReads`, as before.
+        let live_read_permission = extras.live_read_permission.clone().unwrap_or_else(|| {
+            crate::env::native_fence::gate(
+                crate::env::fence_enforced(),
+                context.config_root(),
+                None,
+            )
+        });
+        let reads = Registry::with_live_read_permission(
+            live_read_permission,
+            Arc::new(CoreReads::new(context.clone(), {
+                let clock = Arc::clone(&clock);
+                Arc::new(move || clock.now_ms()) as Arc<dyn Fn() -> u64 + Send + Sync>
+            })),
+        );
         let hook: LockHook = {
             let (ops, drafts, vault, clipboard, reads) = (
                 ops.clone(),
@@ -1535,6 +1557,7 @@ mod tests {
     use crate::ops::test_wait::{within, YEAR};
     use crate::ops::{EventSink, Executor, PlanParts, PLAN_TTL_MS};
     use crate::read_interest::InterestClass;
+    use crate::read_registry::{JoinError, Registry};
     use crate::settings::SettingsStore;
 
     const T0: u64 = 1_700_000_000_000;
@@ -3421,5 +3444,152 @@ mod tests {
         assert!(r.shell.lock.state().locked);
         assert!(!r.shell.reads.admission_open_for(InterestClass::Foreground));
         assert!(r.shell.reads.admission_open_for(InterestClass::Notifier));
+    }
+
+    /// WI-808's counting fixture dispatcher: records each dispatch, answers at once
+    /// with Core's typed empty-node answer. Enough to prove an allowed registry runs
+    /// its scripted read — and a refused one never reaches it at all.
+    struct Counting(Arc<AtomicUsize>);
+
+    impl crate::reads::Dispatcher for Counting {
+        fn read(
+            &self,
+            _target: &str,
+            _kind: crate::reads::ReadKind,
+            _cancel: &CancellationToken,
+        ) -> Result<crate::reads::ReadAnswer, Arc<CoreError>> {
+            self.0.fetch_add(1, SeqCst);
+            Ok(crate::reads::ReadAnswer::Top(
+                apprafter_core::top::TopRead::NoNodes,
+            ))
+        }
+    }
+
+    /// WI-808 (B77), the guarded registry itself: a refused registry refuses a live
+    /// join of BOTH classes before any dispatch (the counter stays at zero), hands
+    /// back the exact typed refusal — never a rebuilt error — keeps it through a lock
+    /// and its unlock, answers it again at [`Registry::live_read_permission`] (the
+    /// native node's and notifier's future gate), and an allowed registry runs its
+    /// scripted read once.
+    #[test]
+    fn d5_live_fence_a_refused_registry_refuses_both_classes_and_an_allowed_one_reads() {
+        let expected =
+            crate::env::native_fence::gate(true, std::path::Path::new("/never/probed"), None)
+                .expect_err("an unset sandbox refuses");
+        let zero = Arc::new(AtomicUsize::new(0));
+        let refused = Registry::with_live_read_permission(
+            Err(expected.clone()),
+            Arc::new(Counting(Arc::clone(&zero))),
+        );
+        for class in [InterestClass::Foreground, InterestClass::Notifier] {
+            match refused.join_class(class, "prod", crate::reads::ReadKind::Status) {
+                Err(JoinError::Refused(got)) => assert_eq!(got, expected),
+                Err(other) => panic!("class {class:?} refused with {other:?}, not the fence"),
+                Ok(_) => panic!("class {class:?} admitted a live read"),
+            }
+        }
+        assert_eq!(
+            refused.live_read_permission(),
+            Err(expected.clone()),
+            "the startup gate reads the same typed verdict"
+        );
+        // The lifecycle query stays lifecycle-only: open, and having started nothing.
+        assert!(refused.admission_open());
+        assert_eq!(zero.load(SeqCst), 0, "a refusal precedes every dispatch");
+        // A lock and its unlock clear no refusal.
+        refused.close_foreground();
+        refused.resume_foreground();
+        match refused.join("prod", crate::reads::ReadKind::Status) {
+            Err(JoinError::Refused(got)) => assert_eq!(got, expected),
+            Err(other) => panic!("the unlock answered {other:?}, not the fence"),
+            Ok(_) => panic!("the unlock rehabilitated a refused store"),
+        }
+
+        let counted = Arc::new(AtomicUsize::new(0));
+        let allowed =
+            Registry::with_live_read_permission(Ok(()), Arc::new(Counting(Arc::clone(&counted))));
+        let interest = allowed
+            .join("prod", crate::reads::ReadKind::Top)
+            .expect("an allowed registry admits");
+        assert!(matches!(
+            interest.wait(),
+            crate::read_runtime::Answer::Made(crate::read_runtime::Outcome::Made(Ok(
+                crate::reads::ReadAnswer::Top(apprafter_core::top::TopRead::NoNodes)
+            )))
+        ));
+        assert_eq!(counted.load(SeqCst), 1, "exactly one scripted read");
+    }
+
+    /// WI-808 (B77), the actual Shell: a development build's fixture constructor
+    /// (`None` in the extras — never an implicit bypass) fails closed against the
+    /// shell's own store, refuses a live join of BOTH classes before any run, and
+    /// keeps the typed refusal through a lock and its unlock — while the general
+    /// shell stays fully usable: its settings, its store answer and its admission
+    /// queries all work as always.
+    #[test]
+    fn d5_live_fence_a_refused_shell_refuses_joins_and_stays_usable() {
+        let r = rig(unlocked_at_start(), fake());
+        let expected = crate::env::native_fence::gate(true, r.shell.context.config_root(), None)
+            .expect_err("this test build is enforced and no sandbox is set");
+        assert_eq!(
+            r.shell.reads.live_read_permission(),
+            Err(expected.clone()),
+            "the shell carries the fence's exact refusal"
+        );
+        for class in [InterestClass::Foreground, InterestClass::Notifier] {
+            match r
+                .shell
+                .reads
+                .join_class(class, "prod", crate::reads::ReadKind::Status)
+            {
+                Err(JoinError::Refused(got)) => assert_eq!(got, expected),
+                Err(other) => panic!("class {class:?} refused with {other:?}, not the fence"),
+                Ok(_) => panic!("class {class:?} admitted a live read"),
+            }
+        }
+        // A lock and its unlock clear no refusal: the fence is static, above the
+        // lock lifecycle.
+        r.shell.reads.close_foreground();
+        r.shell.reads.resume_foreground();
+        match r.shell.reads.join("prod", crate::reads::ReadKind::Status) {
+            Err(JoinError::Refused(got)) => assert_eq!(got, expected),
+            Err(other) => panic!("the unlock answered {other:?}, not the fence"),
+            Ok(_) => panic!("the unlock rehabilitated a refused store"),
+        }
+        // The general shell is untouched: its settings and its own store answer.
+        assert!(!r.shell.settings.get().lock_on_start);
+        let _now = r.shell.recheck();
+    }
+
+    /// WI-808: an explicitly allowed permission installed through the extras reaches
+    /// the shell's registry — the native node's and notifier's future gate reads the
+    /// same typed verdict — and the lifecycle query stays what it was: open, and free
+    /// of any started work (this shell keeps Core's own dispatcher, so nothing ever
+    /// joins it here).
+    #[test]
+    fn d5_live_fence_an_explicitly_allowed_permission_reaches_the_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::at(T0));
+        let store = SettingsStore::load(dir.path(), &*clock);
+        store.set(unlocked_at_start()).unwrap();
+        let shell = Shell::new_with(
+            store,
+            fake(),
+            clock,
+            Context::for_desktop(dir.path().join("store"), "http://127.0.0.1:9"),
+            ToolSearchPath::known(Default::default(), PathSource::Explicit),
+            false,
+            super::ShellExtras {
+                live_read_permission: Some(Ok(())),
+                ..super::ShellExtras::default()
+            },
+            |_| {},
+        );
+        assert!(shell.auth.settled(LONG));
+        assert!(
+            shell.reads.live_read_permission().is_ok(),
+            "the allowed permission is installed"
+        );
+        assert!(shell.reads.admission_open(), "lifecycle admission is open");
     }
 }

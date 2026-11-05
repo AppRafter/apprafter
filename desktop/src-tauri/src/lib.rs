@@ -70,7 +70,8 @@ use crate::single_instance::SingleInstance;
 /// (the lock's plugin first: a second launch only focuses the first window and exits; on
 /// macOS, the app menu), then the log, the settings, the runtime dir's choice with
 /// kubectl's cache dir made ready for the start ([`native_runtime_paths`], WI-804), the
-/// core context, the shell, on Linux the
+/// core context, the live-only fence's once-at-start line on a refusal (WI-808, B77),
+/// the shell, on Linux the
 /// window's theme and the desktop's colour scheme ([`theme::start`]), the tickers, the sweep of
 /// the kubeconfig copies a crash left in the runtime dir ([`app::sweep_runtime_dir`], on a
 /// thread of its own; on Linux, the old local-data runtime's copies too), the
@@ -249,6 +250,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     }
     let host = env::desktop_host(&tools, chosen_runtime.dir);
     let context = env::desktop_context(&env, host)?.with_kube_cache_dir(kube_cache);
+    // WI-808 (B77): the live-only fence, asked once on the context the app actually
+    // built. A refusal is a development build's degraded start, said once, here — the
+    // exact line, no paths, no variables — while every general operation continues and
+    // the shell's live-read registry refuses each join with the typed refusal.
+    let live_read_permission = env::live_read_permission(&env, context.config_root());
+    if live_read_permission.is_err() {
+        tracing::warn!("{}", env::native_fence::LIVE_READS_OFF);
+    }
     let handle = app.handle().clone();
     // D.4a F17: a re-read that finds the store changed tells the page, locked or not.
     let store_handle = app.handle().clone();
@@ -265,6 +274,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             ssh_agent: env::ssh_agent(&env),
             clipboard: Some(secret_clip::SystemClipboard::maker()),
             on_store_change: Box::new(move |_| app::emit_store_changed(&store_handle)),
+            live_read_permission: Some(live_read_permission),
             ..app::ShellExtras::default()
         },
         move |state| app::emit_lock_changed(&handle, state),

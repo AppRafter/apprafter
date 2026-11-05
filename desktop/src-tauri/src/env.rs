@@ -499,16 +499,24 @@ pub fn fence_enforced() -> bool {
     cfg!(debug_assertions) || cfg!(feature = "test-build")
 }
 
-/// The context a LIVE READ opens (D.5, B77): [`desktop_context`], refused first — the typed
-/// [`native_fence::OUTSIDE_SANDBOX`] — unless this is a release build ([`fence_enforced`])
-/// or the store root resolves inside `APPRAFTER_SANDBOX`. The settings, target, security
+/// Whether a live read may open on the store at `store` (B77, WI-808): `Ok(())`, or the
+/// typed [`native_fence::OUTSIDE_SANDBOX`] refusal. The one authority: the compile-time
+/// flavour ([`fence_enforced`]) meets [`native_fence::gate`] here, and — only when the
+/// fence is enforced — the raw `APPRAFTER_SANDBOX` value ([`AllowListEnv::sandbox`],
+/// never `var_os`), so a release build probes neither a variable nor a path. The
+/// startup (`run`, WI-808) asks this once on the context it actually built, and
+/// [`desktop_live_context`] asks the same before any live context materializes.
+pub fn live_read_permission(env: &AllowListEnv, store: &Path) -> Result<(), UiError> {
+    let enforced = fence_enforced();
+    let sandbox = enforced.then(|| env.sandbox()).flatten();
+    native_fence::gate(enforced, store, sandbox.as_deref())
+}
+
+/// The context a LIVE READ opens (D.5, B77): [`desktop_context`], refused first by
+/// [`live_read_permission`] — the typed [`native_fence::OUTSIDE_SANDBOX`] — unless the
+/// store root resolves inside `APPRAFTER_SANDBOX`. The settings, target, security
 /// and every existing non-live operation keep [`desktop_context`] and never reach this:
 /// the fence scopes live reads, the node status and the notifier, nothing else.
-///
-/// Ahead of its consumer, and honest about it: the supervisor wires the accepted reads
-/// adapter to this seam at the native activation (WI-532), and that activation owns the
-/// once-at-start emission of [`native_fence::LIVE_READS_OFF`]. Until then nothing calls
-/// this, and nothing logs the line.
 pub fn desktop_live_context(env: &AllowListEnv, host: DesktopHost) -> Result<Context, UiError> {
     let store =
         cli_core::target::config_root_from_override(env.var(CONFIG_DIR_ENV)).map_err(|_| {
@@ -517,12 +525,7 @@ pub fn desktop_live_context(env: &AllowListEnv, host: DesktopHost) -> Result<Con
                  APPRAFTER_CONFIG_DIR and no platform config directory)",
             )
         })?;
-    // Only a development build looks at the fence — and then, through [`AllowListEnv::
-    // sandbox`], at nothing but the one name it must see. A release build keeps
-    // [`desktop_context`] untouched.
-    let enforced = fence_enforced();
-    let sandbox = enforced.then(|| env.sandbox()).flatten();
-    native_fence::gate(enforced, &store, sandbox.as_deref())?;
+    live_read_permission(env, &store)?;
     desktop_context(env, host).map_err(|error| UiError::from(&error))
 }
 

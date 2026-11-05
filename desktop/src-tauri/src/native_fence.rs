@@ -15,9 +15,11 @@
 //! `canonicalize` on those two injected paths is all it touches — it never opens a store,
 //! a cluster or any other host resource.
 //!
-//! Not wired yet, and honest about it: nothing in the app calls [`gate`] yet, and the
-//! once-at-start emission of [`LIVE_READS_OFF`] belongs to the accepted reads adapter the
-//! native activation (WI-532) will integrate. Until then, nothing logs the line.
+//! WI-808 consumes it: the app's startup computes the permission once, through
+//! `env::live_read_permission` (the same authority `env::desktop_live_context` asks),
+//! hands the verdict to the native read registry — whose admission refuses every join
+//! with this exact typed refusal — and logs [`LIVE_READS_OFF`] once at start, only on
+//! a refusal.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -31,8 +33,8 @@ use cli_core::CONFIG_DIR_ENV;
 pub const OUTSIDE_SANDBOX: &str = "apprafter::desktop::outside_sandbox";
 
 /// The one line a development build logs once at start, while its live reads and
-/// notifications stay behind the fence. The consumer at the native activation emits it;
-/// this leaf only holds the exact wording.
+/// notifications stay behind the fence. The app's startup emits it (WI-808); this
+/// leaf only holds the exact wording.
 pub const LIVE_READS_OFF: &str = "live reads and notifications are off: this development \
      build reads clusters only of a store inside APPRAFTER_SANDBOX";
 
