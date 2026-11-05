@@ -30,6 +30,9 @@
 #[path = "service_observation.rs"]
 mod observation;
 
+#[path = "service_contact.rs"]
+mod contact;
+
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 

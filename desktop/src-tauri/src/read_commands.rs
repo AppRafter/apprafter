@@ -22,6 +22,7 @@
 
 use std::sync::Arc;
 
+use apprafter_core::cluster::ClusterReach;
 use apprafter_core::error::CoreError;
 use apprafter_core::platform::PlatformReport;
 use apprafter_core::status::StatusReport;
@@ -133,8 +134,31 @@ fn live_read<T>(
     }
     match interest.wait() {
         // The run answered: the envelope's `at` is THIS instant — the caller's
-        // receipt on the shell's clock, never the read's dispatch sample.
-        Answer::Made(Outcome::Made(made)) => envelope(made, shell.now_ms()),
+        // receipt on the shell's clock, never the read's dispatch sample. The
+        // same instant stamps the narrow contact record (B24) when the
+        // accepted answer's Core-classified evidence proves cluster contact.
+        Answer::Made(Outcome::Made(made)) => {
+            let at = shell.now_ms();
+            // The ORIGINAL admission is re-proven immediately before any
+            // persistence: a cancel tripped at the answer or an admission
+            // retired while the read ran leaves no contact — the genuine
+            // answer still returns whole. Both checks are pure memory; no
+            // registry guard is held over the record's own IO.
+            if !guard.cancelled() && shell.reads.foreground_ticket_valid(guard.stamp()) {
+                // Acceptance is this made-answer arm itself: a cancelled or
+                // discarded read never reaches it. The contact stamp is the
+                // read's own accepted sample — a status' genuine checked_at —
+                // never the later coalesced receipt, which stays LiveRead::at.
+                if matches!(&made, Ok(answer) if read_proves_contact(answer)) {
+                    let stamp = match &made {
+                        Ok(ReadAnswer::Status { checked_at, .. }) => *checked_at,
+                        _ => at,
+                    };
+                    record_cluster_contact(shell, target, stamp);
+                }
+            }
+            envelope(made, at)
+        }
         // A lost or panicked worker is the read failing to run: never a healthy
         // reach, never a report.
         Answer::Made(Outcome::Failed(what)) => Err(internal(&what)),
@@ -143,6 +167,36 @@ fn live_read<T>(
         // wait: nothing was accepted, nothing is shown.
         Answer::Discarded => Err(closed(shell)),
     }
+}
+
+/// Whether one accepted foreground read's answer proves cluster API contact
+/// (B24): Core's own explicit classification, never a desktop-side one.
+/// Status counts only an explicitly `Reached` report — the very rule the
+/// notifier's cycle already applies, so Unreachable, Unauthorized, Failed,
+/// no-cluster, store-refused and tool-missing answers never fabricate
+/// contact. Top's three honest outcomes and Platform's two all mean the
+/// cluster answered (the envelope itself says so — `Reached`, the empty
+/// cases included, and `NotBootstrapped` is "the cluster answered", B78).
+/// A failed or cancelled read answers through the other arms and never
+/// records.
+fn read_proves_contact(answer: &ReadAnswer) -> bool {
+    match answer {
+        ReadAnswer::Status { report, .. } => matches!(report.reach, ClusterReach::Reached),
+        ReadAnswer::Top(_) => true,
+        ReadAnswer::Platform(_) => true,
+    }
+}
+
+/// The narrow contact record (B24): the runtime's one exclusive service,
+/// Status's checked_at (other reads' receipt), monotone against the durable stamp.
+/// The genuine Core result always returns; a refused record is the
+/// runtime's own typed refusal, traced once — no retry, no second writer,
+/// never a silent swallow.
+fn record_cluster_contact(shell: &Shell, target: &str, stamp: u64) {
+    // A refused record is the runtime's own observable refusal — its
+    // published hint carries the story — so the genuine Core result
+    // returns whole with no second warning and no retry.
+    let _ = shell.notifier.record_contact(target, stamp);
 }
 
 /// A `status` read's envelope, or the shared failure's classification: Core's own

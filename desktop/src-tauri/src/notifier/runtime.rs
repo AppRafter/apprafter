@@ -106,10 +106,27 @@ struct RuntimeInner {
     /// Set while the one thread lives; a second `start` is an explicit error.
     started: bool,
     service: Option<Arc<NotifierService>>,
+    /// The start's app clock, kept so an op executor can stamp a read's
+    /// contact without reading a clock of its own (WI-817).
+    clock: Option<Arc<dyn Clock>>,
+    /// The start's emit sink, shared with the thread: a contact record's
+    /// pulse hint goes through the actual sink, outside every guard.
+    sink: Option<Arc<dyn Fn(SinkEvent) + Send + Sync>>,
 }
 
 /// The honest fixed refusal when the thread itself could not be started.
 const START_FAILED: &str = "the notifier's thread could not be started";
+/// The contact-only commits' restore gate: the cycle's own positive
+/// spacing — the declared cadence is the caller's number, never history.
+const CONTACT_CADENCE_MS: u64 = 60_000;
+/// The one refusal when the store would not record a contact.
+const CONTACT_REFUSED: &str = "the notifier store refused this contact";
+/// The one refusal when no app clock exists to stamp a read's contact:
+/// the pure handle before `start` — never a system-clock stamp.
+const CONTACT_UNSTAMPED: &str = "the read's contact has no app clock to stamp it";
+/// The one refusal when the app is quitting: no store write while the
+/// runtime retains the service.
+const CONTACT_QUITTING: &str = "the app is quitting; no contact is recorded";
 
 fn ui_error(message: &str) -> UiError {
     UiError {
@@ -137,6 +154,8 @@ impl NotifierRuntime {
             inner: Mutex::new(RuntimeInner {
                 started: false,
                 service: None,
+                clock: None,
+                sink: None,
             }),
         }
     }
@@ -169,6 +188,71 @@ impl NotifierRuntime {
         }
     }
 
+    /// The foreground read's contact record (B24): the caller's explicit
+    /// app-clock stamp (a status' genuine checked_at or the receipt), the
+    /// one exclusive service, and — when the presented pulse changes — the
+    /// payloadless pulse event through the ACTUAL sink, outside every
+    /// guard. Terminal quit writes nothing; the durable stamp is monotone;
+    /// a refused record is the runtime's own observable refusal (one
+    /// published hint, one warn) and never hides behind the caller's
+    /// genuine Core result.
+    pub fn record_contact(&self, target: &str, at_ms: u64) -> Result<bool, UiError> {
+        // Admission/quit linearization (sequential admission evidence): the
+        // quit verdict is sampled FIRST, so a refused call makes no lookup
+        // and no IO at all; a call admitted before the quit may finish its
+        // atomic commit whole — no publication and no newly admitted write
+        // happen after quit (evidence:
+        // d5_notifier_runtime_b24_sequential_quit_admission_evidence_for_the_contact_write).
+        if self.control.quitting() {
+            return Err(ui_error(CONTACT_QUITTING));
+        }
+        let service = self.service()?;
+        let contact = match service.record_contact(target, CONTACT_CADENCE_MS, at_ms) {
+            Ok(contact) => contact,
+            Err(error) => {
+                tracing::warn!(?error, "the notifier store refused a contact record");
+                let reason = ui_error(CONTACT_REFUSED);
+                let info = self.state_info(NotifierState::StoreRefused {
+                    reason: reason.clone(),
+                });
+                for event in self.control.commit(Some(info), None) {
+                    self.emit(event);
+                }
+                return Err(reason);
+            }
+        };
+        let events = self.control.present_contact(target, contact);
+        let presented = !events.is_empty();
+        for event in events {
+            self.emit(event);
+        }
+        Ok(presented)
+    }
+
+    /// The one sink emission, after every guard has dropped: the
+    /// start-retained sink, the very one the cycle's publications use.
+    fn emit(&self, event: SinkEvent) {
+        // The Arc leaves the guard in its own scoped statement: the sink
+        // runs OUTSIDE every guard and may re-enter the runtime freely.
+        let sink = self.hold().sink.clone();
+        if let Some(sink) = sink {
+            sink(event);
+        }
+    }
+
+    /// The op-executor's contact record (B24, the node reads): the stamp is
+    /// the runtime's own start-supplied app clock — no executor reads a
+    /// clock of its own — and an absent clock (the pure handle before
+    /// `start`) refuses honestly instead of stamping a system clock.
+    pub fn record_read_contact(&self, target: &str) -> Result<bool, UiError> {
+        let clock = self
+            .hold()
+            .clock
+            .clone()
+            .ok_or_else(|| ui_error(CONTACT_UNSTAMPED))?;
+        self.record_contact(target, clock.now_ms())
+    }
+
     /// The lock hook's fact (and a born-locked start's): pure memory through
     /// the control, woken only on a real change.
     pub fn apply_lock_state(&self, locked: bool, protected: bool, at_ms: u64) {
@@ -191,6 +275,16 @@ impl NotifierRuntime {
     /// an explicit error, as is a spawn failure — which resets the flag and
     /// publishes the honest fixed refusal (see `fail_start`).
     pub fn start(self: &Arc<Self>, input: RuntimeStart) -> io::Result<()> {
+        // The sink moves into ONE Arc the thread and the handle share, so a
+        // contact record's hint goes through the actual sink (WI-817).
+        let RuntimeStart {
+            context,
+            registry,
+            app_data_root,
+            clock,
+            sink,
+        } = input;
+        let sink: Arc<dyn Fn(SinkEvent) + Send + Sync> = Arc::from(sink);
         {
             let mut inner = self.hold();
             if inner.started {
@@ -200,10 +294,12 @@ impl NotifierRuntime {
                 return Err(io::Error::other("the notifier runtime was quit for good"));
             }
             inner.started = true;
+            inner.clock = Some(Arc::clone(&clock));
+            inner.sink = Some(Arc::clone(&sink));
         }
         let spawned = std::thread::Builder::new().name(THREAD_NAME.into()).spawn({
             let runtime = Arc::clone(self);
-            move || runtime.serve(input)
+            move || runtime.serve(context, registry, app_data_root, clock, sink)
         });
         spawned.map(|_| ()).map_err(|_| self.fail_start())
     }
@@ -251,7 +347,11 @@ impl NotifierRuntime {
     /// A failed scheduler's wind-down: every retained handle goes (the
     /// exclusive lock releases with them, the control detaches) and one
     /// safe fixed refusal publishes — the panic payload never logged.
-    fn wind_down_failed(&self, clock: &Arc<dyn Clock>, sink: &NotifierSink) {
+    fn wind_down_failed(
+        &self,
+        clock: &Arc<dyn Clock>,
+        sink: &Arc<dyn Fn(SinkEvent) + Send + Sync>,
+    ) {
         let service = self.hold().service.take();
         drop(service);
         self.control.detach();
@@ -268,14 +368,14 @@ impl NotifierRuntime {
 
     /// The scheduler's whole life: a panic anywhere in it is never caught
     /// into a reused half-completed cycle — it winds down once.
-    fn serve(self: Arc<Self>, input: RuntimeStart) {
-        let RuntimeStart {
-            context,
-            registry,
-            app_data_root,
-            clock,
-            sink,
-        } = input;
+    fn serve(
+        self: Arc<Self>,
+        context: Context,
+        registry: Arc<Registry>,
+        app_data_root: PathBuf,
+        clock: Arc<dyn Clock>,
+        sink: Arc<dyn Fn(SinkEvent) + Send + Sync>,
+    ) {
         let driven = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.drive(context, registry, app_data_root, &clock, &sink);
         }));
@@ -290,7 +390,7 @@ impl NotifierRuntime {
         registry: Arc<Registry>,
         app_data_root: PathBuf,
         clock: &Arc<dyn Clock>,
-        sink: &NotifierSink,
+        sink: &Arc<dyn Fn(SinkEvent) + Send + Sync>,
     ) {
         let cycle_clock = {
             let clock = Arc::clone(clock);
@@ -448,7 +548,7 @@ impl NotifierRuntime {
         clock: &Arc<dyn Clock>,
         service: Option<&NotifierService>,
         info: Option<NotifierInfo>,
-        sink: &NotifierSink,
+        sink: &Arc<dyn Fn(SinkEvent) + Send + Sync>,
     ) {
         // The durable snapshot first, under no runtime guard.
         let snapshot = service.and_then(|service| service.snapshot(clock.now_ms()).ok());

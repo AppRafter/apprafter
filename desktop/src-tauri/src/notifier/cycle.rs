@@ -303,6 +303,23 @@ impl NotifierCycle {
         }
         let end = self.now();
         let deadline = plus(start, CADENCE_MS).max(plus(end, CATCH_UP_DELAY_MS));
+        // The pulse's contact stamp is the DURABLE one (B24), read fresh
+        // from the service per row — enabled or not — so a foreground
+        // contact recorded after the last sample is exposed at once and an
+        // older cached sample never rewinds it. A refused read is the
+        // cycle's own store refusal: the state says StoreRefused and the
+        // row keeps its last presented stamp — never a fabricated None.
+        let mut contacts: BTreeMap<String, Option<Option<u64>>> = BTreeMap::new();
+        for row in &found.targets {
+            if let Ok(durable) = self.service.observation(&row.name, CADENCE_MS) {
+                contacts.insert(row.name.clone(), Some(durable.and_then(|d| d.last_contact)));
+            }
+        }
+        if contacts.len() != found.targets.len() && work.refusal.is_none() {
+            work.refusal = Some(store_refusal());
+            self.hold()
+                .capture_cause(CapturedCause::capture_store_refused());
+        }
         let mut pulses = Vec::new();
         {
             let mut state = self.hold();
@@ -312,17 +329,28 @@ impl NotifierCycle {
                     Some(entry) if row.enabled => (true, entry.backoff_until.or(Some(deadline))),
                     _ => (row.enabled, None),
                 };
+                // Absent from the map is the store's refusal for this row
+                // (the presented stamp stands); present is the durable
+                // answer verbatim — `None` a genuine never-contacted.
+                let contact = match contacts.get(&row.name) {
+                    Some(Some(contact)) => *contact,
+                    _ => state
+                        .pulses
+                        .get(&row.name)
+                        .and_then(|known| known.last_contact),
+                };
                 let pulse = match work.samples.get(&row.name) {
-                    Some((sample, contact)) => {
-                        targets::pulse(&row.name, enabled, next_check, *contact, Some(sample))
+                    Some((sample, _)) => {
+                        targets::pulse(&row.name, enabled, next_check, contact, Some(sample))
                     }
                     None => match state.pulses.get(&row.name) {
                         Some(known) => TargetPulse {
                             enabled,
                             next_check,
+                            last_contact: contact,
                             ..known.clone()
                         },
-                        None => targets::pulse(&row.name, enabled, next_check, None, None),
+                        None => targets::pulse(&row.name, enabled, next_check, contact, None),
                     },
                 };
                 state.pulses.insert(row.name.clone(), pulse.clone());

@@ -34,6 +34,7 @@ use crate::app::Shell;
 use crate::auth::{Authenticator, FakeAuthenticator, NoAuthenticator};
 use crate::env::{config_store_identifier, data_store_identifier, native_fence, ToolSearchPath};
 use crate::notifier::instance_lock::WriterLock;
+use crate::ops::test_wait::within;
 use crate::ops::{Clock, SystemClock};
 use crate::read_interest::InterestClass;
 use crate::read_registry::Registry;
@@ -241,15 +242,16 @@ fn state_name(state: &NotifierState) -> &'static str {
     }
 }
 
-/// What the sink saw: each event, and the info the sink read by re-entering
-/// the runtime — every mount's sink re-enters, so every pass doubles as the
-/// reentry-without-deadlock proof.
+/// What the sink saw after re-entering both RuntimeInner (`service`) and
+/// RuntimeControl (`info`). A service may honestly be absent, but looking
+/// it up must never deadlock against the emitting caller's guard.
 type EventLog = Arc<Mutex<Vec<(SinkEvent, String)>>>;
 
 fn sink_of(runtime: &Arc<NotifierRuntime>, events: EventLog) -> super::NotifierSink {
     let handle = Arc::downgrade(runtime);
     Box::new(move |event| {
         if let Some(runtime) = handle.upgrade() {
+            let _service = runtime.service();
             let seen = runtime
                 .info()
                 .map(|info| state_name(&info.state).to_string())
@@ -1229,7 +1231,8 @@ fn d5_notifier_runtime_a_spawn_failure_publishes_an_honest_fixed_refusal() {
 fn d5_notifier_runtime_a_scheduler_failure_cleans_every_retained_handle() {
     let pieces = pieces(&[TARGET], true);
     let runtime = Arc::new(NotifierRuntime::new());
-    let sink = sink_of(&runtime, pieces.events.clone());
+    let sink: Arc<dyn Fn(SinkEvent) + Send + Sync> =
+        Arc::from(sink_of(&runtime, pieces.events.clone()));
     // A real exclusive service, retained the way the thread retains it.
     let key = crate::notifier::inbox::StoreKey::from_bytes(
         &config_store_identifier(&pieces.config_root).expect("the root resolves"),
@@ -1321,7 +1324,10 @@ fn d5_notifier_runtime_a_quit_rejects_an_inbox_commit_too() {
     let runtime = NotifierRuntime::new();
     let events = Arc::new(Mutex::new(Vec::new()));
     let received = Arc::clone(&events);
-    let sink: super::NotifierSink = Box::new(move |event| lock(&received).push(event));
+    let sink: Arc<dyn Fn(SinkEvent) + Send + Sync> = Arc::from(Box::new(move |event| {
+        lock(&received).push(event);
+    })
+        as Box<dyn Fn(SinkEvent) + Send + Sync>);
     let clock: Arc<dyn Clock> = pieces.clock.clone();
     runtime.quit();
     // Even a valid durable snapshot must not become a new Inbox publication
@@ -1442,4 +1448,144 @@ fn d5_notifier_runtime_wait_budget_counts_monotonic_time_and_suspend() {
             "elapsed budget ends in Deadline, not Quit"
         );
     }
+}
+
+#[test]
+fn d5_notifier_runtime_b24_a_foreground_contact_reenters_service_and_hints_once() {
+    let pieces = pieces(&["prod"], true);
+    let runtime = start(&pieces);
+    await_condition("the first pulse", || {
+        runtime
+            .info()
+            .is_ok_and(|info| info.targets.iter().any(|row| row.target == "prod"))
+    });
+    let before = lock(&pieces.events).len();
+    // The actual started sink calls service() before logging the hint.
+    // Holding RuntimeInner across emit would deadlock this call; the
+    // existing event-driven guard fails it after LONG instead of hanging.
+    let recorded = within("the contact sink re-entering service", {
+        let runtime = Arc::clone(&runtime);
+        move || runtime.record_contact("prod", 9_000_000_000_000)
+    });
+    assert_eq!(
+        recorded.expect("recorded"),
+        true,
+        "the presented contact changed"
+    );
+    let info = runtime.info().expect("published");
+    let row = info
+        .targets
+        .iter()
+        .find(|row| row.target == "prod")
+        .expect("the row");
+    assert_eq!(row.last_contact, Some(9_000_000_000_000));
+    let events_after = lock(&pieces.events).len();
+    assert_eq!(
+        events_after,
+        before + 1,
+        "exactly one payloadless pulse hint: {events_after} after {before}"
+    );
+    // An older stamp is a monotone no-op: no rewind, no second hint.
+    assert_eq!(
+        runtime
+            .record_contact("prod", 8_000_000_000_000)
+            .expect("recorded"),
+        false
+    );
+    let events_after = lock(&pieces.events).len();
+    assert_eq!(events_after, before + 1);
+    runtime.quit();
+}
+
+#[test]
+fn d5_notifier_runtime_b24_a_disabled_target_still_exposes_the_persisted_contact() {
+    let pieces = pieces(&["prod"], true);
+    let runtime = start(&pieces);
+    await_condition("the first pulse", || {
+        runtime
+            .info()
+            .is_ok_and(|info| info.targets.iter().any(|row| row.target == "prod"))
+    });
+    let service = runtime.service().expect("the exclusive service");
+    service.toggle_set("prod", None, false).expect("the toggle");
+    runtime
+        .record_contact("prod", 9_000_000_000_000)
+        .expect("recorded");
+    runtime.wake();
+    await_condition("the disabled pulse keeps the durable contact", || {
+        runtime.info().is_ok_and(|info| {
+            info.targets.iter().any(|row| {
+                row.target == "prod" && !row.enabled && row.last_contact == Some(9_000_000_000_000)
+            })
+        })
+    });
+}
+
+#[test]
+fn d5_notifier_runtime_b24_the_presented_contact_never_rewinds_under_the_control_guard() {
+    // Deterministic reverse publication, guard-bounded: A commits 100 and
+    // presents, B commits 200 and presents, A's late presents-100 lands —
+    // the published stamp stays 200 and the older answer emits nothing.
+    let control = RuntimeControl::new();
+    let row = apprafter_desktop_ipc::TargetPulse {
+        target: "prod".into(),
+        health: apprafter_core::status::Health::Unknown,
+        approvals: None,
+        approvals_unknown_reason: None,
+        reach: None,
+        platform_version: None,
+        checked_at: None,
+        last_contact: None,
+        next_check: None,
+        enabled: true,
+    };
+    control.commit(
+        Some(NotifierInfo {
+            state: NotifierState::Running,
+            targets: vec![row],
+        }),
+        None,
+    );
+    assert_eq!(
+        control.present_contact("prod", Some(100)),
+        vec![SinkEvent::Pulse]
+    );
+    assert_eq!(
+        control.present_contact("prod", Some(200)),
+        vec![SinkEvent::Pulse]
+    );
+    assert!(
+        control.present_contact("prod", Some(100)).is_empty(),
+        "the late presents-100 rewinds nothing and emits nothing"
+    );
+    let info = control.info().expect("published");
+    assert_eq!(info.targets[0].last_contact, Some(200));
+}
+
+#[test]
+fn d5_notifier_runtime_b24_sequential_quit_admission_evidence_for_the_contact_write() {
+    let pieces = pieces(&[TARGET], true);
+    let runtime = start(&pieces);
+    await_condition("the first pulse", || {
+        runtime
+            .info()
+            .is_ok_and(|info| info.targets.iter().any(|row| row.target == TARGET))
+    });
+    let service = runtime.service().expect("the exclusive service");
+    assert_eq!(
+        runtime
+            .record_contact(TARGET, 9_000_000_000_000)
+            .expect("recorded"),
+        true
+    );
+    runtime.quit();
+    // Past the quit's own verdict no call attempts a lookup or IO: the
+    // typed refusal answers and the durable frame holds exactly the
+    // pre-quit commit (a held commit lands whole, never partially).
+    assert!(runtime.record_contact(TARGET, 9_500_000_000_000).is_err());
+    let saved = service
+        .observation(TARGET, 60_000)
+        .expect("readable")
+        .expect("a frame");
+    assert_eq!(saved.last_contact, Some(9_000_000_000_000));
 }

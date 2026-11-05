@@ -37,6 +37,10 @@ use crate::settings::SettingsStore;
 
 use super::{cluster_status, platform_show, read_cancel};
 
+#[cfg(test)]
+#[path = "read_commands_node_contact_tests.rs"]
+mod node_contact;
+
 /// Where the fixtures' clocks start: the shell's receipt instants are measured
 /// against moves of this clock, never a wall clock.
 const T0: u64 = 1_700_000_000_000;
@@ -995,4 +999,268 @@ fn d5_command_the_inbox_survives_a_restart_with_its_read_state() {
     reopened
         .mark(&[InboxId("absent".into())], true, 1_700_000_400_001)
         .expect("an unknown id is a no-op");
+}
+
+#[test]
+fn d5_command_b24_an_accepted_top_read_records_the_durable_contact() {
+    let rig = rig(1_000);
+    let root = cli_core::owner_only::temp_dir("b24-command-top-contact").expect("an owned root");
+    let service = Arc::new(
+        crate::notifier::service::NotifierService::open(
+            root.path(),
+            crate::notifier::inbox::StoreKey::from_bytes(&SERVICE_KEY).unwrap(),
+        )
+        .expect("the owned root's service"),
+    );
+    rig.shell
+        .notifier
+        .retain_service_for_test(Arc::clone(&service));
+    let id = ReadId(31);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || crate::read_commands::cluster_top(&shell, "prod".into(), id)
+    });
+    entered(&rig);
+    rig.clock.set(5_000);
+    rig.scripted.release();
+    let answer = page.recv_timeout(LONG).expect("the read finished");
+    let Ok(envelope) = answer else {
+        panic!("the top read answered {answer:?}");
+    };
+    // The receipt instant is the stamp, and the dispatcher's NoNodes answer
+    // is one of Top's three honest answered outcomes (B24).
+    assert_eq!(envelope.at, 5_000);
+    let saved = service
+        .observation("prod", 60_000)
+        .expect("readable")
+        .expect("the contact frame");
+    assert_eq!(saved.last_contact, Some(5_000));
+    assert_eq!(saved.checked_at, None, "a contact is not an actual check");
+    // The same owned store reopens with the contact the COMMAND recorded.
+    drop(service);
+    rig.shell.notifier.release_service_for_test();
+    let reopened = crate::notifier::service::NotifierService::open(
+        root.path(),
+        crate::notifier::inbox::StoreKey::from_bytes(&SERVICE_KEY).unwrap(),
+    )
+    .expect("the reopened service");
+    let saved = reopened
+        .observation("prod", 60_000)
+        .expect("readable")
+        .expect("the frame survived");
+    assert_eq!(saved.last_contact, Some(5_000));
+}
+
+#[test]
+fn d5_command_b24_contact_classification_follows_core_explicit_reach() {
+    use apprafter_core::cluster::ClusterReach;
+    use apprafter_core::platform::PlatformReport;
+    use apprafter_core::top::TopRead;
+    use apprafter_core::UiError;
+    let ui = || UiError {
+        code: None,
+        message: String::new(),
+        help: None,
+        causes: Vec::new(),
+        fields: Default::default(),
+    };
+    // Status: only an explicitly Reached report is contact — the cycle's
+    // own B24 rule; Unreachable and Failed never fabricate it.
+    assert!(crate::read_commands::read_proves_contact(
+        &ReadAnswer::Status {
+            report: Box::new(status_report_with(ClusterReach::Reached, Health::Unknown)),
+            checked_at: 1,
+        }
+    ));
+    assert!(!crate::read_commands::read_proves_contact(
+        &ReadAnswer::Status {
+            report: Box::new(status_report_with(
+                ClusterReach::Unreachable { error: ui() },
+                Health::Failing,
+            )),
+            checked_at: 1,
+        }
+    ));
+    assert!(!crate::read_commands::read_proves_contact(
+        &ReadAnswer::Status {
+            report: Box::new(status_report_with(
+                ClusterReach::Failed { error: ui() },
+                Health::Unknown
+            )),
+            checked_at: 1,
+        }
+    ));
+    // Top's three honest outcomes and Platform's two all mean the cluster
+    // answered (the envelope says so; NotBootstrapped is "answered", B78).
+    assert!(crate::read_commands::read_proves_contact(&ReadAnswer::Top(
+        TopRead::NoNodes
+    )));
+    assert!(crate::read_commands::read_proves_contact(
+        &ReadAnswer::Platform(Box::new(PlatformReport { stack: None }))
+    ));
+}
+
+#[test]
+fn d5_command_b24_a_status_contact_stamps_the_callers_sample_not_the_receipt() {
+    let rig = rig(1_000);
+    let root = cli_core::owner_only::temp_dir("b24-command-status-stamp").expect("an owned root");
+    let service = Arc::new(
+        crate::notifier::service::NotifierService::open(
+            root.path(),
+            crate::notifier::inbox::StoreKey::from_bytes(&SERVICE_KEY).unwrap(),
+        )
+        .expect("the owned root's service"),
+    );
+    rig.shell
+        .notifier
+        .retain_service_for_test(Arc::clone(&service));
+    let id = ReadId(41);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || crate::read_commands::cluster_status(&shell, "prod".into(), id)
+    });
+    entered(&rig);
+    rig.clock.set(5_000);
+    rig.scripted.release();
+    let answer = page.recv_timeout(LONG).expect("the read finished");
+    let Ok(envelope) = answer else {
+        panic!("the status read answered {answer:?}");
+    };
+    // The receipt stays LiveRead::at; the contact stamp is the sample's own.
+    assert_eq!(envelope.at, 5_000);
+    let saved = service
+        .observation("prod", 60_000)
+        .expect("readable")
+        .expect("the contact frame");
+    assert_eq!(
+        saved.last_contact,
+        Some(1_000),
+        "the genuine checked_at stamps"
+    );
+    assert_eq!(saved.checked_at, None);
+}
+
+#[test]
+fn d5_command_b24_an_accepted_platform_read_records_the_durable_contact() {
+    let rig = rig(1_000);
+    let root = cli_core::owner_only::temp_dir("b24-command-platform").expect("an owned root");
+    let service = Arc::new(
+        crate::notifier::service::NotifierService::open(
+            root.path(),
+            crate::notifier::inbox::StoreKey::from_bytes(&SERVICE_KEY).unwrap(),
+        )
+        .expect("the owned root's service"),
+    );
+    rig.shell
+        .notifier
+        .retain_service_for_test(Arc::clone(&service));
+    let id = ReadId(43);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || crate::read_commands::platform_show(&shell, "prod".into(), id)
+    });
+    entered(&rig);
+    rig.clock.set(5_000);
+    rig.scripted.release();
+    let answer = page.recv_timeout(LONG).expect("the read finished");
+    let Ok(envelope) = answer else {
+        panic!("the platform read answered {answer:?}");
+    };
+    // The receipt is the stamp: a platform answer carries no sample stamp,
+    // and `NotBootstrapped` (no stack) is still "the cluster answered".
+    assert_eq!(envelope.at, 5_000);
+    let saved = service
+        .observation("prod", 60_000)
+        .expect("readable")
+        .expect("the contact frame");
+    assert_eq!(saved.last_contact, Some(5_000));
+    assert_eq!(saved.checked_at, None);
+}
+
+#[test]
+fn d5_command_b24_a_held_read_cancelled_by_the_lock_records_no_contact() {
+    let rig = rig(1_000);
+    let root = cli_core::owner_only::temp_dir("b24-command-held-cancel").expect("an owned root");
+    let service = Arc::new(
+        crate::notifier::service::NotifierService::open(
+            root.path(),
+            crate::notifier::inbox::StoreKey::from_bytes(&SERVICE_KEY).unwrap(),
+        )
+        .expect("the owned root's service"),
+    );
+    rig.shell
+        .notifier
+        .retain_service_for_test(Arc::clone(&service));
+    let id = ReadId(45);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || crate::read_commands::cluster_status(&shell, "prod".into(), id)
+    });
+    entered(&rig);
+    // The lock's act while the read is HELD: the admission retires and the
+    // interest goes — the answer is the cancelled error, never a report.
+    rig.shell.reads.close_foreground();
+    let answer = page.recv_timeout(LONG).expect("the read finished");
+    let Err(ui) = answer else {
+        panic!("a cancelled held read answered {answer:?}");
+    };
+    // The closed world answers the lock's own word (cancelled or locked —
+    // the close both trips the interest and drops the run): either way the
+    // read never showed a report and records nothing.
+    assert!(
+        ui.code.as_deref() == Some(cancelled_code())
+            || ui.code.as_deref() == Some("apprafter::desktop::locked"),
+        "{ui:?}"
+    );
+    rig.scripted.release();
+    assert!(
+        service
+            .observation("prod", 60_000)
+            .expect("readable")
+            .is_none(),
+        "a cancelled held read records nothing, durable and published"
+    );
+}
+
+#[test]
+fn d5_command_b24_a_queued_cancelled_read_records_no_contact() {
+    let rig = rig(1_000);
+    let root = cli_core::owner_only::temp_dir("b24-command-queued-cancel").expect("an owned root");
+    let service = Arc::new(
+        crate::notifier::service::NotifierService::open(
+            root.path(),
+            crate::notifier::inbox::StoreKey::from_bytes(&SERVICE_KEY).unwrap(),
+        )
+        .expect("the owned root's service"),
+    );
+    rig.shell
+        .notifier
+        .retain_service_for_test(Arc::clone(&service));
+    let id = ReadId(47);
+    reserve_at_dispatch(&rig, id);
+    rig.shell.page_reads.cancel(id);
+    let answer = within("the queued read", {
+        let shell = Arc::clone(&rig.shell);
+        move || crate::read_commands::cluster_status(&shell, "prod".into(), id)
+    });
+    let Err(ui) = answer else {
+        panic!("a queued-cancelled read answered {answer:?}");
+    };
+    assert_eq!(ui.code.as_deref(), Some(cancelled_code()), "{ui:?}");
+    assert_eq!(
+        rig.scripted.reads.load(SeqCst),
+        0,
+        "the cancelled read never started"
+    );
+    assert!(
+        service
+            .observation("prod", 60_000)
+            .expect("readable")
+            .is_none(),
+        "a queued-cancelled read records nothing"
+    );
 }

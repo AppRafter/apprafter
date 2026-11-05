@@ -160,6 +160,28 @@ impl RuntimeControl {
         let paused_now = state.attached && state.fact == Some((true, true));
         if let Some(info) = info {
             let paused_info = matches!(info.state, NotifierState::Paused { .. });
+            // A publication never rewinds a presented contact below what a
+            // newer accepted durable record already showed (B24): the
+            // presented stamp is monotone per target, so an older cached
+            // sample published between a record and this guard merges up.
+            let mut info = info;
+            if let Some(published) = state.info.as_ref() {
+                for row in &mut info.targets {
+                    if let Some(known) = published
+                        .targets
+                        .iter()
+                        .find(|known| known.target == row.target)
+                    {
+                        match (known.last_contact, row.last_contact) {
+                            (Some(presented), None) => row.last_contact = Some(presented),
+                            (Some(presented), Some(row_stamp)) if presented > row_stamp => {
+                                row.last_contact = Some(presented);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
             if (!state.attached || paused_now == paused_info) && state.info.as_ref() != Some(&info)
             {
                 state.info = Some(info);
@@ -172,6 +194,39 @@ impl RuntimeControl {
                 events.push(SinkEvent::Inbox);
             }
         }
+        events
+    }
+
+    /// The foreground record's contact presentation (B24): ONLY the named
+    /// target's stamp moves, in place under this ONE guard — a concurrent
+    /// cycle publication or another record can never be overwritten by a
+    /// stale cloned info. Answers the payloadless pulse events to emit
+    /// outside the guard; a quitting runtime or an unpublished answer
+    /// presents nothing.
+    pub(super) fn present_contact(&self, target: &str, contact: Option<u64>) -> Vec<SinkEvent> {
+        let mut state = self.hold();
+        let mut events = Vec::new();
+        if state.quitting {
+            return events;
+        }
+        let Some(info) = state.info.as_mut() else {
+            return events;
+        };
+        let Some(row) = info.targets.iter_mut().find(|row| row.target == target) else {
+            return events;
+        };
+        if row.last_contact == contact {
+            return events;
+        }
+        // Merge max under THIS guard: a caller whose commit predates a
+        // newer presented record (A commits 100 and presents, B commits
+        // 200 and presents, A presents 100 late) never rewinds the
+        // published stamp — and an older or equal answer emits no event.
+        if matches!(row.last_contact, Some(presented) if contact < Some(presented)) {
+            return events;
+        }
+        row.last_contact = contact;
+        events.push(SinkEvent::Pulse);
         events
     }
 

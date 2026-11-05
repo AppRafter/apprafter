@@ -305,6 +305,72 @@ pub fn start_whoami(shell: &Shell) -> Result<OpId, DesktopError> {
     )
 }
 
+/// Whether a node read's own typed API answer proves cluster contact (B24):
+/// `None` (the cluster answered the node list), `Forbidden` (it answered
+/// 403) and `NoNode` (it answered and lists no node) are contact — Core
+/// distinguishes them from `NotReached`, whose reach never proves the API
+/// answered. SSH success alone, the provider address alone and `NoAddress`
+/// (no read at all) never prove it.
+fn api_contact(api_unread: &Option<apprafter_core::node::ApiUnread>) -> bool {
+    match api_unread {
+        None => true,
+        Some(apprafter_core::node::ApiUnread::Forbidden { .. })
+        | Some(apprafter_core::node::ApiUnread::NoNode) => true,
+        Some(apprafter_core::node::ApiUnread::NotReached { .. }) => false,
+    }
+}
+
+/// The read executor's admission gate (B24): the typed API contact the
+/// caller classified, re-proven on the ORIGINAL admission — the ticket
+/// still valid, no cancel tripped — AFTER Core and BEFORE any persistence.
+/// Pure memory: no registry guard is held over the record's own IO.
+fn contact_admission_stands(
+    api_unread: &Option<apprafter_core::node::ApiUnread>,
+    reads: &crate::read_registry::Registry,
+    stamp: u64,
+    cancel: &CancellationToken,
+) -> bool {
+    api_contact(api_unread) && reads.foreground_ticket_valid(stamp) && cancel.check().is_ok()
+}
+
+#[cfg(test)]
+mod d5_node_contact_classification {
+    use apprafter_core::cluster::ClusterReach;
+    use apprafter_core::node::ApiUnread;
+    use apprafter_core::UiError;
+
+    use super::api_contact;
+
+    fn ui_error() -> UiError {
+        UiError {
+            code: None,
+            message: String::new(),
+            help: None,
+            causes: Vec::new(),
+            fields: Default::default(),
+        }
+    }
+
+    #[test]
+    fn d5_node_b24_api_unread_shapes_decide_contact_typedly() {
+        assert!(api_contact(&None), "the cluster answered the node list");
+        assert!(
+            api_contact(&Some(ApiUnread::NoNode)),
+            "the API answered: no node"
+        );
+        assert!(
+            api_contact(&Some(ApiUnread::Forbidden { error: ui_error() })),
+            "the API answered 403"
+        );
+        assert!(
+            !api_contact(&Some(ApiUnread::NotReached {
+                reach: ClusterReach::Unreachable { error: ui_error() }
+            })),
+            "no answer is no contact"
+        );
+    }
+}
+
 /// `node status` on the named target (overview §4.12): an operation the page follows
 /// (`op_subscribe`) and cancels (`op_cancel`), over Core's own [`node::status`] with
 /// the shell's [`SshShells`] — the CLI's one reader, no second engine, no new SSH
@@ -317,7 +383,9 @@ pub fn start_whoami(shell: &Shell) -> Result<OpId, DesktopError> {
 /// cancellation again before the named target and Core. A lock that closed and, if
 /// it reopened, reopened between capture and execution rejects its own ticket; the
 /// hook cancels every operation registered before the lock. `TargetRef` resolves at
-/// execution, against the store as it is then.
+/// execution, against the store as it is then. The read's typed API contact (B24)
+/// rides the runtime's one exclusive service, stamped by the runtime's own
+/// start-supplied app clock — nothing touches the OpEvent sink.
 pub fn start_node_status(shell: &Shell, name: String) -> Result<OpId, UiError> {
     let stamp = shell.reads.foreground_ticket().map_err(|why| match why {
         crate::read_registry::JoinError::Refused(refused) => refused,
@@ -327,6 +395,7 @@ pub fn start_node_status(shell: &Shell, name: String) -> Result<OpId, UiError> {
     })?;
     let reads = Arc::clone(&shell.reads);
     let context = shell.tool_context_later();
+    let notifier = Arc::clone(&shell.notifier);
     let title = format!("Node status · {name}");
     let node_name = name.clone();
     let executor: Executor = Box::new(move |_reporter, cancel| {
@@ -341,6 +410,18 @@ pub fn start_node_status(shell: &Shell, name: String) -> Result<OpId, UiError> {
         let named = TargetRef::named(&ctx, &node_name)?;
         let shells = SshShells::new(&ctx);
         let report = node::status(&ctx, &named, &shells, cancel)?;
+        // ONLY typed API contact is recorded (B24); the genuine report is
+        // never lost to a refused record.
+        if let apprafter_core::node::NodeStatus::Read { report } = &report {
+            // Admission is re-proven AFTER Core and BEFORE the record: a
+            // lock that retired the read or a tripped cancel stamps
+            // nothing, while the genuine report still returns whole.
+            if contact_admission_stands(&report.api_unread, &reads, stamp, cancel) {
+                // A refused record is the runtime's observable refusal;
+                // no second warning, no retry, nothing swallowed.
+                let _ = notifier.record_read_contact(&node_name);
+            }
+        }
         Ok(Outcome::Completed {
             result: to_json(&report),
         })
@@ -1921,5 +2002,75 @@ mod tests {
         locked_store(&root, &[("prod", None)]);
         let e = start_doctor(&shell, "prod".into()).unwrap_err();
         assert!(matches!(e, DesktopError::Locked), "{e:?}");
+    }
+}
+
+#[cfg(test)]
+mod d5_node_contact_admission {
+    use std::sync::Arc;
+
+    use apprafter_core::cluster::ClusterReach;
+    use apprafter_core::node::ApiUnread;
+    use apprafter_core::{CancellationToken, CoreError, UiError};
+
+    use super::contact_admission_stands;
+    use crate::read_registry::Registry;
+    use crate::reads::{Dispatcher, ReadAnswer, ReadKind};
+
+    struct NoReads;
+
+    impl Dispatcher for NoReads {
+        fn read(
+            &self,
+            _target: &str,
+            _kind: ReadKind,
+            _cancel: &CancellationToken,
+        ) -> Result<ReadAnswer, Arc<CoreError>> {
+            Err(Arc::new(CoreError::Cancelled))
+        }
+    }
+
+    fn ui_error() -> UiError {
+        UiError {
+            code: None,
+            message: String::new(),
+            help: None,
+            causes: Vec::new(),
+            fields: Default::default(),
+        }
+    }
+
+    /// The executor's actual decision, over the REAL ticket and cancellation
+    /// machinery: only a typed-API answer on a standing admission decides a
+    /// record — SSH-only (`NotReached`), a retired admission and a tripped
+    /// cancel decide nothing.
+    #[test]
+    fn d5_node_b24_the_executor_records_only_typed_api_contact_with_a_live_admission() {
+        let registry = Registry::new(Arc::new(NoReads) as Arc<dyn Dispatcher>);
+        let stamp = registry.foreground_ticket().expect("admitted");
+        let cancel = CancellationToken::new();
+        assert!(
+            contact_admission_stands(&Some(ApiUnread::NoNode), &registry, stamp, &cancel),
+            "the API answered: no node"
+        );
+        assert!(contact_admission_stands(&None, &registry, stamp, &cancel));
+        assert!(!contact_admission_stands(
+            &Some(ApiUnread::NotReached {
+                reach: ClusterReach::Unreachable { error: ui_error() }
+            }),
+            &registry,
+            stamp,
+            &cancel,
+        ));
+        cancel.cancel();
+        assert!(
+            !contact_admission_stands(&None, &registry, stamp, &cancel),
+            "a tripped cancel stamps nothing"
+        );
+        registry.close_foreground();
+        assert!(
+            !contact_admission_stands(&None, &registry, stamp, &cancel),
+            "a retired admission stamps nothing"
+        );
     }
 }

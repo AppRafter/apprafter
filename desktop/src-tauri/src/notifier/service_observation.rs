@@ -114,12 +114,21 @@ impl NotifierService {
             ObservationMode::ActualCheck { .. } => Some(input.sampled.checked_at),
             ObservationMode::ProvidedView => saved.as_ref().and_then(|s| s.checked_at),
         };
+        // The caller's stamp rides only forward: merged with the FRESH
+        // durable contact under this same hold, an older caller value (its
+        // own durable read predating a foreground contact) never rewinds
+        // the persisted stamp (B24).
+        let durable_contact = saved.as_ref().and_then(|saved| saved.last_contact);
+        let last_contact = match (input.last_contact, durable_contact) {
+            (Some(caller), Some(durable)) => Some(caller.max(durable)),
+            (caller, durable) => caller.or(durable),
+        };
         let commit = ObservationCommit {
             target,
             effective_cadence_ms: input.effective_cadence_ms,
             checkpoint: &checkpoint,
             checked_at,
-            last_contact: input.last_contact,
+            last_contact,
             expected_epoch: saved.as_ref().map(|s| s.epoch),
         };
         inner
