@@ -27,6 +27,7 @@ import type { LockState } from '../ipc/generated/LockState';
 import { authPrompt, authRefusal, retryLine, useRetryCountdown } from '../state/auth';
 import { useLockActions } from '../state/lock';
 import { lockFooter, storeProblemOf, storeProblemReason } from '../state/lockText';
+import { notifierLockPolicyCopy } from '../state/notifierCopy';
 import { osName, usePlatform } from '../state/platform';
 import { StoreSecretForm } from './StoreSecretForm';
 
@@ -190,7 +191,18 @@ export function LockScreen({ state }: LockScreenProps) {
         {info.testBuild && <Tag tone="warn">TEST BUILD</Tag>}
       </div>
       <footer className="lock-footer">
-        {lockFooter(info.secrets.mode, info.secrets.problem !== null)}
+        {/* The footer's own line, then the store's standing notification policy beside it — a
+            sentence of its own (WI-826), from the reported AppInfo only, and never where the
+            store's lock state cannot be used: there the repair footer owns the screen, and
+            nothing promises notification checks. No notifier is asked; this is policy, not
+            state. */}
+        <span>{lockFooter(info.secrets.mode, info.secrets.problem !== null)}</span>
+        {info.secrets.problem === null && (
+          <>
+            <br />
+            <span>{notifierLockPolicyCopy(info.secrets.mode)}</span>
+          </>
+        )}
       </footer>
     </main>
   );

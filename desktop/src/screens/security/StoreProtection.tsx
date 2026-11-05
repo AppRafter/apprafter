@@ -38,6 +38,7 @@ import {
   terminalsLine,
   unlockNote,
 } from '../../state/lockText';
+import { NOTIFICATION_PRIVACY } from '../../state/notifierCopy';
 
 /**
  * What lock_info answers (the IPC type `LockSectionInfo`, d4a-g Task 11): the report, this
@@ -140,6 +141,11 @@ export function StoreProtection(p: StoreProtectionProps) {
       )}
 
       <div className="lock-limits-head">{LIMITS_TITLE}</div>
+      {/* What the notifier keeps at rest (WI-826), before anything lock_info says: the owner-only
+          file is not encrypted, and a program running as the owner reads it even while the store
+          is locked. Static words, shown while lock_info loads, when it answers, and when it
+          cannot — the limits and their errors follow, unchanged. */}
+      <p className="lock-notes">{NOTIFICATION_PRIVACY}</p>
       {p.error !== null ? (
         <ErrorPanel error={p.error} />
       ) : p.info === null ? (

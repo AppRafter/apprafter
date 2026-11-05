@@ -62,3 +62,13 @@ export function notifierGapReasonCopy(reason: GapReason): string {
       return 'Notifications were off for this target';
   }
 }
+
+/**
+ * What the notifier keeps at rest, said in one sentence on the Security page (WI-826; overview
+ * Q3, B51, B94): the metadata and message-heads it holds, that it holds no credential, and that
+ * the owner-only file is not encrypted — programs running as the owner read it even while the
+ * target store is locked. Static words about the file's standing contents: never the notifier's
+ * current state, and no target, application or approval is named here.
+ */
+export const NOTIFICATION_PRIVACY =
+  'Notifications keep target, application and approval names and the start of failure messages in a file in AppRafter’s data folder; it holds no credential. This owner-only file is not encrypted; programs running as you can read it even while the target store is locked.';
