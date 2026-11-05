@@ -23,7 +23,7 @@ use super::InboxError;
 fn required_nullable_u64<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<u64>, D::Error> {
-    Ok(Option::<u64>::deserialize(deserializer)?)
+    Option::<u64>::deserialize(deserializer)
 }
 
 /// The saved observation's on-disk shape as written: borrowed values under

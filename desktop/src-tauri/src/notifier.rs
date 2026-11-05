@@ -21,13 +21,16 @@
 //! WI-805 mounts the exclusive one-writer primitive (`instance_lock`) and
 //! its concrete consumer (`service`) beside the leaves they own; the
 //! service stays unactivated — no runtime task, scheduler or command
-//! handler exists yet.
+//! handler exists yet. WI-810 mounts the concrete cycle (`cycle`) beside
+//! them: the coordinator the later runtime thread calls, still activated
+//! by nothing.
 
 pub mod applications;
 pub mod approvals;
 pub mod backup_completion;
 pub mod backup_health;
 pub mod backup_integrity;
+pub mod cycle;
 pub mod engine;
 pub mod gaps;
 pub mod identity;

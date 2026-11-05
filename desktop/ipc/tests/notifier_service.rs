@@ -465,8 +465,7 @@ fn service_gap_check_attaches_the_story_and_read_states_stay_distinct() {
                 mode: engine::ObservationMode::ActualCheck {
                     effective_cadence_ms: CADENCE,
                 },
-                cause: Some(gaps::CapturedCause::capture_lock_pause(Some(true)))
-                    .expect("a protected pause mints the locked cause"),
+                cause: gaps::CapturedCause::capture_lock_pause(Some(true)),
                 last_contact: Some(301_000),
             },
         )
