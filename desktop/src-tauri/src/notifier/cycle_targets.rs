@@ -35,13 +35,13 @@ use apprafter_core::target;
 use apprafter_core::{Context, CoreError, TargetRef, UiError};
 use apprafter_desktop_ipc::TargetPulse;
 pub(super) const BACKOFF_MS: u64 = 300_000;
-pub(super) struct EnumeratedTarget {
-    pub(super) name: String,
-    pub(super) enabled: bool,
+pub(crate) struct EnumeratedTarget {
+    pub(crate) name: String,
+    pub(crate) enabled: bool,
 }
-pub(super) struct Enumerated {
-    pub(super) settings_unreadable: bool,
-    pub(super) targets: Vec<EnumeratedTarget>,
+pub(crate) struct Enumerated {
+    pub(crate) settings_unreadable: bool,
+    pub(crate) targets: Vec<EnumeratedTarget>,
 }
 #[derive(Debug)]
 pub(super) enum WorkFailure {
@@ -51,7 +51,7 @@ pub(super) enum WorkFailure {
     CoreRefused(Box<UiError>),
     Store,
 }
-pub(super) fn enumerate(
+pub(crate) fn enumerate(
     ctx: &Context,
     toggles: &TargetTogglesSnapshot,
 ) -> Result<Enumerated, CoreError> {
@@ -60,15 +60,9 @@ pub(super) fn enumerate(
     let mut targets: Vec<EnumeratedTarget> = report
         .targets
         .iter()
-        .map(|summary| {
-            let hint = TargetRef::named(ctx, &summary.name)
-                .ok()
-                .and_then(|reference| target::provisioned(ctx, &reference).ok().flatten())
-                .map(|server| server.server_id);
-            EnumeratedTarget {
-                name: summary.name.clone(),
-                enabled: !settings_unreadable && toggles.enabled(&summary.name, hint),
-            }
+        .map(|summary| EnumeratedTarget {
+            name: summary.name.clone(),
+            enabled: resolved_enabled(ctx, toggles, &summary.name),
         })
         .collect();
     targets.extend(report.unreadable.iter().map(|row| EnumeratedTarget {
@@ -79,6 +73,21 @@ pub(super) fn enumerate(
         settings_unreadable,
         targets,
     })
+}
+/// One target's resolved enabled verdict (WI-819): the exact rule the
+/// enumeration applies — unreadable settings answer off for any name; the
+/// local provisioned id is the rename hint — shared by the pause's row
+/// refresh and the toggle write's own refresh, so every verdict comes from
+/// ONE resolution and none is re-derived.
+pub(super) fn resolved_enabled(ctx: &Context, toggles: &TargetTogglesSnapshot, name: &str) -> bool {
+    if toggles.settings_unreadable() {
+        return false;
+    }
+    let hint = TargetRef::named(ctx, name)
+        .ok()
+        .and_then(|reference| target::provisioned(ctx, &reference).ok().flatten())
+        .map(|server| server.server_id);
+    toggles.enabled(name, hint)
 }
 pub(super) fn pulse(
     name: &str,

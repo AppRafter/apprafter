@@ -33,6 +33,11 @@ mod tests;
 #[path = "runtime_control.rs"]
 mod control;
 
+#[path = "runtime_toggle.rs"]
+mod toggle;
+
+pub(crate) use toggle::toggle_verdict;
+
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -215,7 +220,7 @@ impl NotifierRuntime {
                 let info = self.state_info(NotifierState::StoreRefused {
                     reason: reason.clone(),
                 });
-                for event in self.control.commit(Some(info), None) {
+                for event in self.control.commit(Some(info), None, None) {
                     self.emit(event);
                 }
                 return Err(reason);
@@ -313,6 +318,7 @@ impl NotifierRuntime {
                 reason: ui_error(START_FAILED),
             })),
             None,
+            None,
         );
         io::Error::other(START_FAILED)
     }
@@ -362,6 +368,7 @@ impl NotifierRuntime {
             Some(self.state_info(NotifierState::StoreRefused {
                 reason: ui_error(CYCLE_FAILED),
             })),
+            None,
             sink,
         );
     }
@@ -400,7 +407,7 @@ impl NotifierRuntime {
         // the exact typed refusal, terminal — no store opened, no read runs.
         if let Err(refused) = registry.live_read_permission() {
             let info = self.state_info(NotifierState::StoreRefused { reason: refused });
-            self.publish(clock, None, Some(info), sink);
+            self.publish(clock, None, Some(info), None, sink);
             return;
         }
         let (service, cycle) = loop {
@@ -436,6 +443,7 @@ impl NotifierRuntime {
                         clock,
                         None,
                         Some(self.state_info(NotifierState::SecondInstance)),
+                        None,
                         sink,
                     );
                     return;
@@ -447,6 +455,7 @@ impl NotifierRuntime {
                         Some(self.state_info(NotifierState::StoreRefused {
                             reason: ui_error(message),
                         })),
+                        None,
                         sink,
                     );
                     // The attempt's span: began before the identity/open
@@ -466,9 +475,19 @@ impl NotifierRuntime {
             // Sampled before the cycle (see the establish loop): never lost.
             let seen = self.control.generation();
             let began = (Stamp::now(&**clock), clock.with_sleep_ms());
+            // The toggle verdict the cycle is about to compute from (WI-819):
+            // sampled immediately BEFORE `run_cycle`, so a write committed
+            // while it ran refuses this whole report at its publication.
+            let toggles_epoch = self.control.toggle_epoch();
             let deadline = match cycle.run_cycle() {
                 Ok(report) => {
-                    self.publish(clock, Some(&service), Some(report.info), sink);
+                    self.publish(
+                        clock,
+                        Some(&service),
+                        Some(report.info),
+                        Some(toggles_epoch),
+                        sink,
+                    );
                     report.deadline_ms
                 }
                 Err(refusal) => {
@@ -477,7 +496,7 @@ impl NotifierRuntime {
                         CycleRefusal::Core(error) => UiError::from(&*error),
                     };
                     let info = self.state_info(NotifierState::StoreRefused { reason });
-                    self.publish(clock, Some(&service), Some(info), sink);
+                    self.publish(clock, Some(&service), Some(info), Some(toggles_epoch), sink);
                     refusal_deadline(began.0.wall_ms, clock.now_ms())
                 }
             };
@@ -542,17 +561,20 @@ impl NotifierRuntime {
     /// Publish one runtime answer. The stale/quit verdict and the info
     /// store are ONE atomic step under the control's guard — the hook's and
     /// the quit's own — for both the pulse and Inbox. The sink runs outside
-    /// every guard, delivering only hints committed before the quit.
+    /// every guard, delivering only hints committed before the quit. A
+    /// cycle report's `epoch` is the toggle verdict it was computed under;
+    /// every other publisher passes `None` (always current).
     fn publish(
         &self,
         clock: &Arc<dyn Clock>,
         service: Option<&NotifierService>,
         info: Option<NotifierInfo>,
+        epoch: Option<u64>,
         sink: &Arc<dyn Fn(SinkEvent) + Send + Sync>,
     ) {
         // The durable snapshot first, under no runtime guard.
         let snapshot = service.and_then(|service| service.snapshot(clock.now_ms()).ok());
-        let events = self.control.commit(info, snapshot);
+        let events = self.control.commit(info, snapshot, epoch);
         for event in events {
             sink(event);
         }

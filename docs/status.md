@@ -235,8 +235,10 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > implement yet. The Notifications view and unread bell are connected to the native inbox,
 > including read/unread controls and filters. Target tabs now show Overview, Nodes and Platform
 > through the native read commands, with live/manual refresh and native window-visibility gates.
-> Isolated Shell tests and browser tests over generated report fixtures cover these flows;
-> native application end-to-end verification across restart is still pending.
+> Each Target page also has a Notifications switch backed by its saved native preference;
+> native handler and mounted Shell tests cover saving and reading it back. The read screens
+> are covered by isolated Shell tests and browser tests over generated report fixtures.
+> Native application end-to-end verification across restart is still pending.
 > No installer is published yet, and the
 > system sign-in has not yet been checked by hand on real Windows, Mac and Linux
 > machines. Where a computer does not report screen locks or

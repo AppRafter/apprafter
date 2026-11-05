@@ -1339,6 +1339,7 @@ fn d5_notifier_runtime_a_quit_rejects_an_inbox_commit_too() {
             state: NotifierState::NoTargets,
             targets: Vec::new(),
         }),
+        None,
         &sink,
     );
     assert!(lock(&events).is_empty(), "no post-quit publication");
@@ -1545,6 +1546,7 @@ fn d5_notifier_runtime_b24_the_presented_contact_never_rewinds_under_the_control
             targets: vec![row],
         }),
         None,
+        None,
     );
     assert_eq!(
         control.present_contact("prod", Some(100)),
@@ -1588,4 +1590,341 @@ fn d5_notifier_runtime_b24_sequential_quit_admission_evidence_for_the_contact_wr
         .expect("readable")
         .expect("a frame");
     assert_eq!(saved.last_contact, Some(9_000_000_000_000));
+}
+
+// ── WI-819: the toggle write's acknowledgement ───────────────────────────
+//
+// The REAL handler's proofs (NOTE-1492): a durable write merges its fresh
+// verdict into the CURRENTLY published info under the control's one guard,
+// ordered by the service's own write sequence, with the toggle epoch
+// refusing every cycle report still in flight. No status read runs for an
+// ack; failed writes, unknown targets, settings-unreadable stores and a
+// quitting runtime stay honest.
+
+/// The toggle file's exact path for a world's CONFIG identity.
+fn toggle_file_of(world: &ShellWorld) -> std::path::PathBuf {
+    let key = super::StoreKey::from_bytes(
+        &config_store_identifier(&world.config_root).expect("the root resolves"),
+    )
+    .expect("the key validates");
+    world
+        .app_data
+        .join("notifier")
+        .join(format!("targets-{}.json", key.hex()))
+}
+
+#[test]
+fn d5_notifier_toggle_readback_the_real_handler_publishes_the_new_verdict() {
+    let world = shell_world(ShellKind::FilesUnlocked, &[TARGET]);
+    let first = await_info("the first cycle", &world.runtime, |info| {
+        matches!(info.state, NotifierState::Running)
+    });
+    let pulse = first
+        .targets
+        .iter()
+        .find(|row| row.target == TARGET)
+        .expect("the target's pulse");
+    assert!(pulse.enabled, "the default-on verdict");
+    assert_eq!(world.dispatcher.call_count(), 1, "one read for one target");
+
+    // OFF through the REAL handler: the ack merges the fresh verdict and
+    // hints it, and the woken catch-up runs no read for it.
+    crate::read_commands::notifier_set_target(&world.shell, TARGET.into(), false)
+        .expect("the durable write");
+    let off = await_info("the OFF ack", &world.runtime, |info| {
+        matches!(info.state, NotifierState::NoTargets)
+            && info.targets.iter().all(|row| !row.enabled)
+    });
+    assert!(
+        off.targets.iter().any(|row| row.target == TARGET),
+        "the disabled row stays published, not dropped"
+    );
+
+    // ON again: the verdict returns through the same handler.
+    crate::read_commands::notifier_set_target(&world.shell, TARGET.into(), true)
+        .expect("the durable write");
+    await_info("the ON ack", &world.runtime, |info| {
+        matches!(info.state, NotifierState::Running)
+            && info
+                .targets
+                .iter()
+                .any(|row| row.target == TARGET && row.enabled)
+    });
+    assert_eq!(
+        world.dispatcher.call_count(),
+        1,
+        "no cluster read ran for either ack or catch-up"
+    );
+}
+
+#[test]
+fn d5_notifier_toggle_readback_a_held_cycle_publication_cannot_overwrite_the_fresh_verdict() {
+    let world = shell_world(ShellKind::FilesUnlocked, &[TARGET]);
+    let _ = await_info("the first cycle", &world.runtime, |info| {
+        matches!(info.state, NotifierState::Running)
+    });
+    // The next cycle wakes on the aged deadline and holds INSIDE its read —
+    // its report is computed under the old verdict and still in flight.
+    world.dispatcher.hold_reads();
+    world.clock.advance(60_001);
+    world.runtime.wake();
+    await_calls("the held cycle entered its read", &world.dispatcher, 2);
+
+    // The write lands mid-flight: the fresh verdict publishes at once.
+    crate::read_commands::notifier_set_target(&world.shell, TARGET.into(), false)
+        .expect("the durable write");
+    let fresh = await_info("the OFF verdict while held", &world.runtime, |info| {
+        matches!(info.state, NotifierState::NoTargets)
+            && info.targets.iter().all(|row| !row.enabled)
+    });
+
+    // The held read answers: the stale report is refused whole, and the
+    // woken re-run — never a read, the target is disabled — publishes the
+    // world's newer facts around the same verdict.
+    let events_at = lock(&world.events).len();
+    world.dispatcher.release();
+    await_condition("the woken cycle republished", || {
+        lock(&world.events).len() > events_at
+    });
+    let settled = world.runtime.info().expect("the settled answer");
+    assert!(
+        matches!(settled.state, NotifierState::NoTargets)
+            && settled.targets.iter().all(|row| !row.enabled),
+        "the stale ON verdict never landed: {settled:?}"
+    );
+    assert_eq!(
+        world.dispatcher.call_count(),
+        2,
+        "the held read and no further one"
+    );
+    assert!(
+        settled
+            .targets
+            .iter()
+            .find(|row| row.target == TARGET)
+            .and_then(|row| row.last_contact)
+            .unwrap_or(0)
+            >= fresh
+                .targets
+                .iter()
+                .find(|row| row.target == TARGET)
+                .and_then(|row| row.last_contact)
+                .unwrap_or(0),
+        "the newer contact stamp around the same verdict survived"
+    );
+}
+
+#[test]
+fn d5_notifier_toggle_readback_two_writers_publish_in_durable_order() {
+    let world = shell_world(ShellKind::FilesUnlocked, &[TARGET]);
+    let _ = await_info("the first cycle", &world.runtime, |info| {
+        matches!(info.state, NotifierState::Running)
+    });
+    // Two REAL durable writes on the one exclusive service; their verdicts
+    // are each read right after their own write, as the handler does.
+    let service = world.runtime.service().expect("the attached service");
+    let off = service
+        .toggle_set(TARGET, None, false)
+        .expect("the OFF write");
+    let ctx = world.shell.context.clone();
+    let verdict_off = super::toggle_verdict(&ctx, &service).expect("the OFF verdict");
+    let on = service
+        .toggle_set(TARGET, None, true)
+        .expect("the ON write");
+    let verdict_on = super::toggle_verdict(&ctx, &service).expect("the ON verdict");
+    assert!(off < on, "the sequences order the writes");
+
+    // The acks race: the LATER durable write's commit lands first, then the
+    // stale one arrives. The stale sequence is dropped — the durable ON
+    // stands, published.
+    world.runtime.refresh_toggles(on, Some(verdict_on));
+    world.runtime.refresh_toggles(off, Some(verdict_off));
+    let info = world.runtime.info().expect("the answer");
+    assert!(
+        matches!(info.state, NotifierState::Running)
+            && info
+                .targets
+                .iter()
+                .any(|row| row.target == TARGET && row.enabled),
+        "the stale OFF commit never rewound the durable ON: {info:?}"
+    );
+    assert!(
+        service.toggle_snapshot().enabled(TARGET, None),
+        "the durable verdict is the later write's"
+    );
+}
+
+#[test]
+fn d5_notifier_toggle_readback_a_refused_write_publishes_nothing() {
+    let world = shell_world(ShellKind::FilesUnlocked, &[TARGET]);
+    let _ = await_info("the first cycle", &world.runtime, |info| {
+        matches!(info.state, NotifierState::Running)
+    });
+    let file = toggle_file_of(&world);
+    std::fs::write(&file, b"not json").expect("the corrupt bytes");
+    let events_before = lock(&world.events).len();
+
+    // The REAL handler answers the store's own refusal and publishes nothing.
+    let error = crate::read_commands::notifier_set_target(&world.shell, TARGET.into(), false)
+        .expect_err("the corrupt store refuses");
+    assert_eq!(error.code.as_deref(), Some(codes::INTERNAL), "{error:?}");
+    let info = world.runtime.info().expect("the answer stands");
+    assert!(
+        matches!(info.state, NotifierState::Running)
+            && info
+                .targets
+                .iter()
+                .any(|row| row.target == TARGET && row.enabled),
+        "the refused write changed nothing: {info:?}"
+    );
+    assert_eq!(
+        lock(&world.events).len(),
+        events_before,
+        "no hint for a refused write"
+    );
+
+    // The corrupt file's own verdict, from the woken cycle past its deadline:
+    // all-off.
+    world.clock.advance(70_000);
+    world.runtime.wake();
+    let unreadable = await_info("the settings-unreadable cycle", &world.runtime, |info| {
+        matches!(info.state, NotifierState::SettingsUnreadable)
+    });
+    assert!(
+        unreadable.targets.iter().all(|row| !row.enabled),
+        "every target answers off: {unreadable:?}"
+    );
+    assert_eq!(
+        world.dispatcher.call_count(),
+        1,
+        "an all-off world reads nothing more"
+    );
+    // No auto-repair: the user's bytes stand and the handler still refuses.
+    assert_eq!(
+        std::fs::read(&file).expect("the bytes").as_slice(),
+        b"not json",
+        "the corrupt file was left alone"
+    );
+    assert!(
+        crate::read_commands::notifier_set_target(&world.shell, TARGET.into(), true).is_err(),
+        "the store still refuses mutations"
+    );
+}
+
+#[test]
+fn d5_notifier_toggle_readback_an_unknown_target_is_never_invented() {
+    let world = shell_world(ShellKind::FilesUnlocked, &[TARGET]);
+    let before = await_info("the first cycle", &world.runtime, |info| {
+        matches!(info.state, NotifierState::Running)
+    });
+    // The store takes any name; the inventory does not list this one.
+    crate::read_commands::notifier_set_target(&world.shell, "ghost".into(), false)
+        .expect("the preference persists");
+    let info = world.runtime.info().expect("the answer");
+    assert!(
+        info.targets.iter().all(|row| row.target != "ghost"),
+        "no row was invented for the unknown name: {info:?}"
+    );
+    assert_eq!(info.targets.len(), before.targets.len(), "nothing added");
+    // The persisted preference is real, but the next natural cycle still
+    // lists only the inventory, with its verdict unchanged.
+    let service = world.runtime.service().expect("the attached service");
+    assert!(!service.toggle_snapshot().enabled("ghost", None));
+    world.clock.advance(70_000);
+    let later = await_info("the natural cycle", &world.runtime, |info| {
+        info.targets.iter().all(|row| row.target != "ghost")
+    });
+    assert!(
+        later
+            .targets
+            .iter()
+            .any(|row| row.target == TARGET && row.enabled),
+        "the known target's verdict stands: {later:?}"
+    );
+}
+
+#[test]
+fn d5_notifier_toggle_readback_a_quitting_runtime_writes_nothing_more() {
+    let world = shell_world(ShellKind::FilesUnlocked, &[TARGET]);
+    let _ = await_info("the first cycle", &world.runtime, |info| {
+        matches!(info.state, NotifierState::Running)
+    });
+    assert!(world.shell.begin_quit());
+    let error = crate::read_commands::notifier_set_target(&world.shell, TARGET.into(), false)
+        .expect_err("the quit refuses further work");
+    assert_eq!(
+        error.code.as_deref(),
+        Some("apprafter::desktop::closing"),
+        "{error:?}"
+    );
+    // Once the thread has released the store, the durable truth shows no
+    // preference: the refused write never happened.
+    let key = super::StoreKey::from_bytes(
+        &config_store_identifier(&world.config_root).expect("the root resolves"),
+    )
+    .expect("the key validates");
+    await_condition("the store reopens after the quit", || {
+        super::NotifierService::open(&world.app_data, key.clone()).is_ok()
+    });
+    let reopened = super::NotifierService::open(&world.app_data, key).expect("the reopened store");
+    assert!(
+        reopened.toggle_snapshot().enabled(TARGET, None),
+        "no OFF row was persisted past the quit"
+    );
+}
+
+#[test]
+fn d5_notifier_toggle_readback_a_disabled_target_is_never_read_until_the_write_wakes_it() {
+    // OFF with no first Status: the preference is seeded through the REAL
+    // store before the runtime opens, so the very first cycle answers a
+    // disabled world without reading anything.
+    let world = shell_world_of(ShellKind::FilesUnlocked, &[TARGET], false, false);
+    let key = super::StoreKey::from_bytes(
+        &config_store_identifier(&world.config_root).expect("the root resolves"),
+    )
+    .expect("the key validates");
+    let seeder = super::NotifierService::open(&world.app_data, key).expect("the store opens");
+    seeder
+        .toggle_set(TARGET, None, false)
+        .expect("the seeded preference");
+    drop(seeder);
+    let sink = sink_of(&world.runtime, world.events.clone());
+    world
+        .runtime
+        .start(RuntimeStart {
+            context: world.shell.context.clone(),
+            registry: Arc::clone(&world.shell.reads),
+            app_data_root: world.app_data.clone(),
+            clock: world.clock.clone(),
+            sink,
+        })
+        .expect("the runtime starts");
+    let first = await_info("the first cycle", &world.runtime, |info| {
+        matches!(info.state, NotifierState::NoTargets)
+    });
+    assert!(
+        first
+            .targets
+            .iter()
+            .any(|row| row.target == TARGET && !row.enabled),
+        "the disabled row publishes: {first:?}"
+    );
+    assert_eq!(world.dispatcher.call_count(), 0, "no status ever ran");
+
+    // The REAL handler turns it ON: the woken catch-up reads the target once.
+    crate::read_commands::notifier_set_target(&world.shell, TARGET.into(), true)
+        .expect("the durable write");
+    await_info("the ON verdict", &world.runtime, |info| {
+        matches!(info.state, NotifierState::Running)
+            && info
+                .targets
+                .iter()
+                .any(|row| row.target == TARGET && row.enabled)
+    });
+    await_calls("the woken catch-up read", &world.dispatcher, 1);
+    assert_eq!(
+        world.dispatcher.call_count(),
+        1,
+        "exactly the woken catch-up's one read"
+    );
 }

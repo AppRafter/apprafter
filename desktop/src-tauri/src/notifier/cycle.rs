@@ -26,6 +26,8 @@
 //! windows, oldest first. The per-target half is the `cycle_targets` child.
 #[path = "cycle_targets.rs"]
 mod targets;
+
+// The acknowledgement leaf's input (WI-819): one enumeration, one resolution.
 use super::gaps::CapturedCause;
 use super::reader::SampledReport;
 use super::service::NotifierService;
@@ -36,6 +38,7 @@ use apprafter_desktop_ipc::errors as codes;
 use apprafter_desktop_ipc::{NotifierInfo, NotifierState, TargetPulse};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+pub(crate) use targets::enumerate;
 const CADENCE_MS: u64 = 60_000;
 const CATCH_UP_DELAY_MS: u64 = 15_000;
 const UNREACHABLE_LIMIT: u32 = 10;
@@ -208,9 +211,24 @@ impl NotifierCycle {
         }
         let held = self.hold();
         let paused = held.paused;
-        let known = held.pulses.values().cloned().collect::<Vec<_>>();
         drop(held);
         if let Some((since, _)) = paused {
+            // The pause's own verdict stands, but the rows' enabled values
+            // re-resolve from the ACTUAL toggles (WI-819): a preference
+            // written mid-pause must publish with the pause and survive the
+            // pause's own re-publications, instead of being overwritten by
+            // the paused snapshot's stale map until the unlock.
+            let toggles = self.service.toggle_snapshot();
+            let known = self
+                .hold()
+                .pulses
+                .values()
+                .map(|pulse| {
+                    let mut row = pulse.clone();
+                    row.enabled = targets::resolved_enabled(&self.ctx, &toggles, &pulse.target);
+                    row
+                })
+                .collect::<Vec<_>>();
             return Ok(CycleReport {
                 info: NotifierInfo {
                     state: NotifierState::Paused { since },

@@ -306,9 +306,15 @@ pub(crate) fn notifier_info(shell: &Shell) -> Result<NotifierInfo, UiError> {
     shell.notifier.info()
 }
 
-/// Enable or disable one notifier target (§4.6): an explicit preference in the
-/// toggle store, keyed by the exact name, with the provisioned server id from the
-/// LOCAL store as the rename hint — never a provider lookup.
+/// Enable or disable one notifier target (§4.6, WI-819): an explicit
+/// preference in the toggle store, keyed by the exact name, with the
+/// provisioned server id from the LOCAL store as the rename hint — never a
+/// provider lookup. The durable write's own sequence orders the
+/// acknowledgement: the verdict read fresh from the actual toggles and the
+/// local inventory merges into the currently published info under the
+/// control's one guard (no stale whole-info, no racing writer out of durable
+/// order, no in-flight cycle overwriting it), and the existing scheduler
+/// wakes for its own catch-up — no read for the ack, no second writer.
 pub(crate) fn notifier_set_target(
     shell: &Shell,
     target: String,
@@ -326,9 +332,12 @@ pub(crate) fn notifier_set_target(
                 .flatten()
         })
         .map(|server| server.server_id);
-    service
+    let write = service
         .toggle_set(&target, server_id, enabled)
-        .map_err(store_refused)
+        .map_err(store_refused)?;
+    let verdict = crate::notifier::runtime::toggle_verdict(&shell.context, &service);
+    shell.notifier.refresh_toggles(write, verdict);
+    Ok(())
 }
 
 /// The whole inbox, read entries included (§4.12): the service's rendered snapshot

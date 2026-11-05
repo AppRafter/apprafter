@@ -66,6 +66,9 @@ pub enum ServiceError {
 struct Inner {
     inbox: InboxStore,
     toggles: TargetToggleStore,
+    /// The toggle writes' sequence (WI-819): one more on every successful
+    /// `toggle_set`, the ordering token its acknowledgement carries.
+    toggle_writes: u64,
 }
 
 /// The native runtime's single notifier persistence owner: the exclusive
@@ -89,7 +92,11 @@ impl NotifierService {
         let toggles = TargetToggleStore::new(root, key);
         Ok(Self {
             _lock,
-            inner: Mutex::new(Inner { inbox, toggles }),
+            inner: Mutex::new(Inner {
+                inbox,
+                toggles,
+                toggle_writes: 0,
+            }),
         })
     }
 
@@ -146,17 +153,27 @@ impl NotifierService {
         self.hold().toggles.snapshot()
     }
 
-    /// Records one explicit notification preference.
+    /// Records one explicit notification preference and answers the write's
+    /// SEQUENCE (WI-819): the internal mutex serializes every toggle write,
+    /// so the returned number orders this durable write against every
+    /// concurrent writer's. The acknowledgement carries it to the runtime's
+    /// control, which drops commits a later write has already passed —
+    /// durable order, published order. A no-op write (the same saved choice)
+    /// takes a sequence too: its acknowledgement merges nothing but still
+    /// orders.
     pub fn toggle_set(
         &self,
         name: &str,
         server_id: Option<u64>,
         enabled: bool,
-    ) -> Result<(), ServiceError> {
-        self.hold()
+    ) -> Result<u64, ServiceError> {
+        let mut inner = self.hold();
+        inner
             .toggles
             .set_target(name, server_id, enabled)
-            .map_err(ServiceError::Store)
+            .map_err(ServiceError::Store)?;
+        inner.toggle_writes += 1;
+        Ok(inner.toggle_writes)
     }
 
     /// The app's logical rename over the toggle file only.

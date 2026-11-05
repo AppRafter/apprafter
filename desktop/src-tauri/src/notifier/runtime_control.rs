@@ -21,6 +21,7 @@ use apprafter_desktop_ipc::{NotifierInfo, NotifierState};
 use crate::notifier::cycle::NotifierCycle;
 use crate::notifier::inbox::InboxSnapshot;
 
+use super::toggle::ToggleVerdict;
 use super::SinkEvent;
 
 /// One lock hook fact, exactly as the machine held it: the state's verdict,
@@ -64,6 +65,14 @@ struct ControlState {
     gen: u64,
     quitting: bool,
     attached: bool,
+    /// The toggle epoch (WI-819): advanced by every ordered successful
+    /// write's acknowledgement, so a cycle report computed under an older
+    /// verdict is refused whole at its publication.
+    toggles: u64,
+    /// The service's last applied toggle-write sequence (WI-819): commits a
+    /// later durable write has already passed are dropped, ordering
+    /// concurrent writers' acknowledgements by their durable writes.
+    toggle_seq: u64,
     /// The last applied `(locked, protected)` pair.
     fact: Option<(bool, bool)>,
     /// The PUBLISHED info lives under this same guard (WI-812 review): the
@@ -83,6 +92,8 @@ impl RuntimeControl {
                 gen: 0,
                 quitting: false,
                 attached: false,
+                toggles: 0,
+                toggle_seq: 0,
                 fact: None,
                 info: None,
                 snapshot: None,
@@ -142,15 +153,19 @@ impl RuntimeControl {
     /// a quitting runtime publishes nothing, and a report whose pause
     /// verdict disagrees with the current fact is stale in EITHER direction
     /// — a Running computed before a pause, or a Paused computed before an
-    /// unlock. An actual change stores atomically and asks for one
-    /// payloadless pulse event; the caller emits it outside every guard.
-    /// The delivery is a hint: a commit that beat the quit to this hold is
-    /// delivered even if the quit lands before the sink — but nothing NEW
-    /// publishes after the quit.
+    /// unlock. A cycle report also carries the toggle epoch it was computed
+    /// under: when a toggle-refresh has committed meanwhile (WI-819), the
+    /// whole report is stale and its info is dropped — the refresh's own
+    /// verdict stands until the woken cycle re-runs. An actual change stores
+    /// atomically and asks for one payloadless pulse event; the caller emits
+    /// it outside every guard. The delivery is a hint: a commit that beat
+    /// the quit to this hold is delivered even if the quit lands before the
+    /// sink — but nothing NEW publishes after the quit.
     pub(super) fn commit(
         &self,
         info: Option<NotifierInfo>,
         snapshot: Option<InboxSnapshot>,
+        epoch: Option<u64>,
     ) -> Vec<SinkEvent> {
         let mut state = self.hold();
         let mut events = Vec::new();
@@ -158,34 +173,15 @@ impl RuntimeControl {
             return events;
         }
         let paused_now = state.attached && state.fact == Some((true, true));
-        if let Some(info) = info {
+        if let Some(mut info) = info {
             let paused_info = matches!(info.state, NotifierState::Paused { .. });
-            // A publication never rewinds a presented contact below what a
-            // newer accepted durable record already showed (B24): the
-            // presented stamp is monotone per target, so an older cached
-            // sample published between a record and this guard merges up.
-            let mut info = info;
-            if let Some(published) = state.info.as_ref() {
-                for row in &mut info.targets {
-                    if let Some(known) = published
-                        .targets
-                        .iter()
-                        .find(|known| known.target == row.target)
-                    {
-                        match (known.last_contact, row.last_contact) {
-                            (Some(presented), None) => row.last_contact = Some(presented),
-                            (Some(presented), Some(row_stamp)) if presented > row_stamp => {
-                                row.last_contact = Some(presented);
-                            }
-                            _ => {}
-                        }
-                    }
+            let stale_toggles = matches!(epoch, Some(seen) if seen != state.toggles);
+            if !stale_toggles && (!state.attached || paused_now == paused_info) {
+                merge_contacts(&mut info, &state.info);
+                if state.info.as_ref() != Some(&info) {
+                    state.info = Some(info);
+                    events.push(SinkEvent::Pulse);
                 }
-            }
-            if (!state.attached || paused_now == paused_info) && state.info.as_ref() != Some(&info)
-            {
-                state.info = Some(info);
-                events.push(SinkEvent::Pulse);
             }
         }
         if let Some(snapshot) = snapshot {
@@ -195,6 +191,86 @@ impl RuntimeControl {
             }
         }
         events
+    }
+
+    /// The toggle write's own publication (WI-819, NOTE-1492): the durable
+    /// write's sequence orders the commit — a commit a later write has
+    /// already passed is dropped, so two concurrent writers publish in
+    /// durable order however their acknowledgements race — and EVERY ordered
+    /// commit advances the toggle epoch, so any cycle report still in flight
+    /// was computed under an older verdict and is refused whole at its own
+    /// publication. The verdict then merges INTO the info that is published
+    /// right now, in place under this one guard: only the resolved enabled
+    /// flags move (and the Running/NoTargets/SettingsUnreadable word
+    /// recomputes for a word that is the rows' to decide) — a concurrent
+    /// cycle's newer health, reach, times or paused/refused word is never
+    /// rewound. An unchanged merge emits nothing; a real change asks for one
+    /// payloadless pulse event, which the caller emits outside every guard.
+    /// A quitting runtime publishes nothing.
+    pub(super) fn commit_toggle(
+        &self,
+        seq: u64,
+        verdict: Option<&ToggleVerdict>,
+    ) -> Vec<SinkEvent> {
+        let mut state = self.hold();
+        if state.quitting || seq <= state.toggle_seq {
+            return Vec::new();
+        }
+        state.toggle_seq = seq;
+        state.toggles += 1;
+        let mut events = Vec::new();
+        let Some(verdict) = verdict else {
+            return events;
+        };
+        let Some(info) = state.info.as_mut() else {
+            return events;
+        };
+        let mut changed = false;
+        if verdict.settings_unreadable {
+            for row in &mut info.targets {
+                if row.enabled {
+                    row.enabled = false;
+                    changed = true;
+                }
+            }
+        } else {
+            for (name, enabled) in &verdict.enabled {
+                if let Some(row) = info.targets.iter_mut().find(|row| row.target == *name) {
+                    if row.enabled != *enabled {
+                        row.enabled = *enabled;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        let word_is_rows = matches!(
+            info.state,
+            NotifierState::Running | NotifierState::NoTargets | NotifierState::SettingsUnreadable
+        );
+        if word_is_rows {
+            let word = if verdict.settings_unreadable {
+                NotifierState::SettingsUnreadable
+            } else if info.targets.iter().any(|row| row.enabled) {
+                NotifierState::Running
+            } else {
+                NotifierState::NoTargets
+            };
+            if info.state != word {
+                info.state = word;
+                changed = true;
+            }
+        }
+        if changed {
+            events.push(SinkEvent::Pulse);
+        }
+        events
+    }
+
+    /// The toggle epoch a cycle's publication is checked against: the
+    /// runtime samples it immediately before `run_cycle`, so a report is
+    /// refused when a write committed while that cycle ran (WI-819).
+    pub(super) fn toggle_epoch(&self) -> u64 {
+        self.hold().toggles
     }
 
     /// The foreground record's contact presentation (B24): ONLY the named
@@ -365,6 +441,31 @@ impl RuntimeControl {
             // everything before waiting again — never a spin.
             if timed_out.timed_out() && deadline_ms <= now_ms() {
                 return Wait::Deadline;
+            }
+        }
+    }
+}
+
+/// A publication never rewinds a presented contact below what a newer
+/// accepted durable record already showed (B24): the presented stamp is
+/// monotone per target, so an older cached sample published between a
+/// record and this guard merges up. Shared by `commit` and `commit_toggle`.
+fn merge_contacts(info: &mut NotifierInfo, published: &Option<NotifierInfo>) {
+    let Some(published) = published else {
+        return;
+    };
+    for row in &mut info.targets {
+        if let Some(known) = published
+            .targets
+            .iter()
+            .find(|known| known.target == row.target)
+        {
+            match (known.last_contact, row.last_contact) {
+                (Some(presented), None) => row.last_contact = Some(presented),
+                (Some(presented), Some(row_stamp)) if presented > row_stamp => {
+                    row.last_contact = Some(presented);
+                }
+                _ => {}
             }
         }
     }

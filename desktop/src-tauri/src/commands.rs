@@ -637,24 +637,20 @@ pub async fn notifier_info(shell: ShellState<'_>) -> Result<NotifierInfo, UiErro
     on_shell_ui(&shell, |shell| read_commands::notifier_info(shell)).await
 }
 
-/// Enable or disable one notifier target; the page hears `pulse-changed` only on a
-/// real preference, and the runtime's cycle wakes to honor it.
+/// Enable or disable one notifier target (WI-819): the handler acknowledges
+/// the durable write through the runtime's own publication — the merged
+/// verdict and the pulse hint go once, through the start's sink, and the
+/// scheduler wakes for its catch-up. No duplicate wake or hint here.
 #[tauri::command]
-pub async fn notifier_set_target<R: Runtime>(
-    app: AppHandle<R>,
+pub async fn notifier_set_target(
     shell: ShellState<'_>,
     target: String,
     enabled: bool,
 ) -> Result<(), UiError> {
-    let notifier = Arc::clone(&shell.notifier);
     on_shell_ui(&shell, move |shell| {
         read_commands::notifier_set_target(shell, target, enabled)
     })
     .await
-    .inspect(|_| {
-        notifier.wake();
-        app::emit_pulse_changed(&app);
-    })
 }
 
 /// The whole inbox, read entries included.

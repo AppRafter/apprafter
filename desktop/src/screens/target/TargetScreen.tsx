@@ -29,6 +29,7 @@ import { useTargetFlows } from '../flows';
 import { useTargetActions } from './actions';
 import { DangerZone } from './DangerZone';
 import { TargetDetails } from './TargetDetails';
+import { TargetNotifications } from './TargetNotifications';
 
 export interface TargetScreenProps {
   readonly name: string;
@@ -120,6 +121,7 @@ export function TargetScreen({ name, onRenamed, onRemoved, onChangeMachine }: Ta
                 }}
                 onChangeMachine={changeMachine === undefined ? null : fresh(changeMachine)}
               />
+              <TargetNotifications key={name} target={name} secretsMode={info.secrets.mode} />
               <DangerZone onRemove={fresh(actions.remove)} />
             </>
           }
