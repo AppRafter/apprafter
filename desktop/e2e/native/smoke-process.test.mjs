@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
 // WI-837 owned-helper regressions (smoke-process.test.mjs), run FOCUSED via
 // `bun e2e/native/smoke-process.test.mjs` from desktop/ (bun test ignores e2e/** by design).
-// Covers waitFor's false-then-true semantics and stopGroup's fd-closure/no-signal guarantees
-// on an invalid pid, a recorded spawn failure and a non-ESRCH probe error. process.kill is
-// STUBBED for every call — no apps, no Xvfb, no host processes, no real signals are ever
+// Covers waitFor's false-then-true semantics, stopGroup's fd-closure/no-signal guarantees
+// on an invalid pid, a recorded spawn failure and a non-ESRCH probe error, and (WI-843) the
+// launch-wrapper/pidfile contract: the wrapper records $$ then execs the shell-quoted real
+// binary with argv preserved, and parsePid accepts only positive safe integers. process.kill
+// is STUBBED for every call — no apps, no Xvfb, no host processes, no real signals are ever
 // sent. The temporary log fd lives under the owned .artifacts base and is removed at the end.
 import fs from 'node:fs';
 import path from 'node:path';
+import { appWrapperScript, parsePid } from './native-session.mjs';
 import { stopGroup, waitFor } from './smoke-process.mjs';
 
 const ARTIFACTS = path.join(import.meta.dir, '.artifacts');
@@ -130,12 +133,38 @@ async function stopGroupProbeErrorAggregated() {
   assertThrows('log fd', () => fs.closeSync(fd));
 }
 
+/** WI-843: the wrapper's whole contract, with a hostile quote in the binary path. */
+function wrapperScriptContract() {
+  const script = appWrapperScript('/bin/sh', "/opt/my'app/binary", '/owned/dir/app.pid');
+  const lines = script.split('\n');
+  assert(lines[0] === '#!/bin/sh', `shebang wrong: ${lines[0]}`);
+  assert(lines[1] === 'umask 077', `umask line wrong: ${lines[1]}`);
+  assert(
+    lines[2] === `printf '%s\\n' "$$" > '/owned/dir/app.pid'`,
+    `pidfile line wrong: ${lines[2]}`,
+  );
+  assert(lines[3] === `exec '/opt/my'\\''app/binary' "$@"`, `exec line wrong: ${lines[3]}`);
+  assert(lines.length === 5 && lines[4] === '', `unexpected trailing content: ${lines[4]}`);
+}
+
+/** WI-843: only a positive safe integer is an app pid; everything else is a retryable false. */
+function parsePidPositiveOnly() {
+  const junk = ['', '  ', 'abc', '12x', '-7', '0', '00', '9'.repeat(30), null, 42, undefined];
+  for (const value of junk) {
+    assert(parsePid(value) === false, `accepted junk pid: ${JSON.stringify(value)}`);
+  }
+  assert(parsePid('4242\n') === 4242, 'rejected a plain positive pid');
+  assert(parsePid(' 4242 ') === 4242, 'rejected a padded positive pid');
+}
+
 const tests = [
   ['waitFor retries false then passes non-false', waitForRetriesFalse],
   ['waitFor times out on a value that stays false', waitForTimesOutOnFalse],
   ['stopGroup invalid pid: record, no signal, close fd', stopGroupInvalidPid],
   ['stopGroup spawn failure: no signal, close fd', stopGroupSpawnFailureNoSignal],
   ['stopGroup non-ESRCH probe error: aggregate, close fd', stopGroupProbeErrorAggregated],
+  ['wrapper script: shebang/umask/record $$ /exec quoted binary', wrapperScriptContract],
+  ['parsePid accepts only positive safe integers', parsePidPositiveOnly],
 ];
 
 let failed = 0;
