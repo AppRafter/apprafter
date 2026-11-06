@@ -227,8 +227,14 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > three systems in CI, and both clients read one target store. Seven of the target commands —
 > `target add`, `list`, `show`, `use`, `rename`, `remove` and `machine` — are in the app, as are
 > `doctor` and `whoami`. The store lock is in the app too: its Security page protects a target
-> store's secrets in the same encrypted vault as `apprafter lock on`, and Settings › Lock keeps
-> the app's lock settings on while they are protected. The remaining target commands
+> store's secrets in the same encrypted vault as `apprafter lock on`, Settings › Lock keeps
+> the app's lock settings on while they are protected, and Settings › Live data sets how often
+> the open views poll and whether that pauses while the window is minimized — the pause offered
+> only once the app has a window-visibility answer for this computer. The Security page also
+> discloses, in every store state, what the notifier keeps at rest — target, application and
+> approval names and the heads of failure messages, in an owner-only unencrypted file that
+> holds no credential — and the lock screen adds the store's standing notification policy
+> beside its unlock line. The remaining target commands
 > (`target ip`, `target domain`, `target cert import` and `target firewall`) and the CLI's other
 > commands arrive with later releases, except shell completion, which stays in the CLI; `init`,
 > which adding a target and provisioning it replace; and `plan`, `login` and `upgrade-tier`, which the CLI itself does not
@@ -237,8 +243,12 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > through the native read commands, with live/manual refresh and native window-visibility gates.
 > Each Target page also has a Notifications switch backed by its saved native preference;
 > native handler and mounted Shell tests cover saving and reading it back. The read screens
-> are covered by isolated Shell tests and browser tests over generated report fixtures.
-> Native application end-to-end verification across restart is still pending.
+> are covered by isolated Shell tests and browser tests over generated report fixtures, and
+> the notifier's single-writer lock releases in its owning process, so a fork-inherited copy
+> of its file handle can no longer keep the lock held after the app is gone.
+> None of that is native-app acceptance: the actual checks in the native WebView — the Inbox
+> and read state, and behaviour across a process restart — are still pending, as are the
+> targets' pulse presentation and the tray and OS notifications.
 > No installer is published yet, and the
 > system sign-in has not yet been checked by hand on real Windows, Mac and Linux
 > machines. Where a computer does not report screen locks or
