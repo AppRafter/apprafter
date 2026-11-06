@@ -40,6 +40,24 @@
 //! use, so a later `Command::current_dir` cannot silently redirect the marker; an unanchored
 //! relative root is refused. No command consumer wires this in yet: integration snapshots the
 //! choice from the environment at context creation in a later step.
+//!
+//! The location policy and the environment-input API in this file are free of environment
+//! reads; the preparation layer performs the marker's filesystem work. The one door to the
+//! ambient process environment on the marker's behalf — the snapshot of the legacy inputs
+//! and the prepared-command factory a legacy kubectl site calls — lives in [`process_env`],
+//! which resolves its locations only through the functions here and never re-reads what it
+//! has snapshotted. `apprafter-core/tests/guards.rs` forbids the shared core from naming it
+//! — permanently, after any consumer integration too: consumers reach the marker through
+//! `Context`, and the legacy CLI sites are the boundary's intended callers.
+
+/// The explicit legacy acquisition boundary (WI-866, ADR 0072): the snapshot
+/// ([`process_env::snapshot_location`]) and the prepared-command factory
+/// ([`process_env::command`]) a legacy kubectl site may call. Impure by design — one
+/// `APPRAFTER_CONFIG_DIR` read, the working-directory capture and the Windows machine-local
+/// lookup — with every failure typed and every location resolved through this module's pure
+/// policy. Not re-exported; the core may never name it — before or after consumer
+/// integration.
+pub mod process_env;
 
 use std::io;
 use std::path::{Path, PathBuf};

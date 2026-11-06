@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
 //! The lookups the shared core may reach, each sanctioned for named context builders only
 //! (`apprafter-core/tests/guards.rs`): the home directory, for `Context::from_cli_env` and
-//! `from_desktop_env`; the local data directory, for the CLI's Windows runtime dir (D.4a T44);
-//! and macOS's per-user temporary directory, for `from_cli_env` (D.4a T49). Also the pure `~/`
-//! rendering both clients show.
+//! `from_desktop_env`; the local data directory, for the CLI's Windows runtime dir (D.4a T44)
+//! and the desktop's Windows platform-default kubectl no-cache marker (WI-866); macOS's
+//! per-user temporary directory, for `from_cli_env` (D.4a T49); and the process's current
+//! working directory, for the CLI's legacy relative-root anchoring (WI-866) and the context
+//! builders' later marker integration. Also the pure `~/` rendering both clients show.
 
 use std::path::{Path, PathBuf};
 
@@ -18,6 +20,15 @@ pub fn home_dir() -> Option<PathBuf> {
 /// when no store variable is set (D.4a T44).
 pub fn local_data_dir() -> Option<PathBuf> {
     dirs::data_local_dir()
+}
+
+/// The process's current working directory, as [`std::env::current_dir`] reads it. The shared
+/// core's one ambient working-directory lookup: the explicit legacy kubectl acquisition
+/// boundary ([`crate::kubectl_cache::process_env`]) captures it only when the resolved
+/// configuration root is relative, and the context builders may reach it under their
+/// `apprafter-core/tests/guards.rs` sanction for the marker's later integration.
+pub fn current_dir() -> std::io::Result<PathBuf> {
+    std::env::current_dir()
 }
 
 /// `path` with a leading `home` collapsed to `~/`; unchanged when it is not under `home` or

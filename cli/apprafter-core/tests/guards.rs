@@ -74,12 +74,16 @@ use syn::{Attribute, Expr, ImplItem, Item, Meta, Stmt, TraitItem, UseTree};
 
 /// Production env reads ([`Kind::EnvRead`] and [`Kind::Dirs`]) in
 /// [`RATCHETED_CRATES`]. Re-measure, with a per-crate and per-callee
-/// breakdown, with `cargo test -p apprafter-core --test guards -- --nocapture`. 49 since
+/// breakdown, with `cargo test -p apprafter-core --test guards -- --nocapture`. 51 since
+/// WI-866: the explicit legacy kubectl acquisition boundary's one `APPRAFTER_CONFIG_DIR`
+/// read (cli-core `kubectl_cache::process_env::snapshot_location`) and its working-directory
+/// capture behind the new `cli_core::paths::current_dir` wrapper — the two authorized
+/// boundary reads; 49 since
 /// d5-f: `node status`'s `APPRAFTER_SKIP_NODE_SWAP`, read by the CLI's context
 /// builder (B15); 50 since
 /// d4a-e: `cli_core::paths::darwin_user_temp_dir`, the holder's last macOS base (T49, W5); 49
 /// since d4a-d: `cli_core::paths::local_data_dir`, the CLI's Windows runtime dir (T44).
-const ENV_READ_BASELINE: usize = 49;
+const ENV_READ_BASELINE: usize = 51;
 
 /// The crates the core builds on, and the CLI.
 const RATCHETED_CRATES: &[&str] = &["cli-core", "cli-state", "cli-providers", "platform-cli"];
@@ -168,6 +172,13 @@ const FORBIDDEN_CALLEES: &[&str] = &[
     // `APPRAFTER_SKIP_NODE_SWAP`.
     "cli_providers::hetzner_cloud::user_data::swap_eligible_from_env",
     "cli_providers::hetzner_cloud::swap_eligible_from_env",
+    // The explicit legacy kubectl acquisition boundary (WI-866, ADR 0072): it reads
+    // `APPRAFTER_CONFIG_DIR`, resolves the configuration root through `dirs`, and captures
+    // the current directory and the Windows machine-local data dir. Legacy CLI sites are the
+    // intended consumers. Core callers may never call it — permanently, after the marker's
+    // integration too: integration goes through `Context`, never through these functions.
+    "cli_core::kubectl_cache::process_env::snapshot_location",
+    "cli_core::kubectl_cache::process_env::command",
 ];
 
 /// Callees the core may reach from the functions paired with them, and from
@@ -206,6 +217,18 @@ const SANCTIONED: &[(&str, &str)] = &[
     (
         "cli_core::paths::darwin_user_temp_dir",
         "Context::from_cli_env",
+    ),
+    // The legacy kubectl marker's working-directory capture (WI-866): each context builder
+    // may reach it when the marker's integration lands (a relative root is anchored once,
+    // at snapshot time), and nowhere else may.
+    ("cli_core::paths::current_dir", "Context::from_cli_env"),
+    ("cli_core::paths::current_dir", "Context::from_desktop_env"),
+    // `dirs::data_local_dir`: the desktop's Windows platform-default marker needs the
+    // machine-local data dir as its declared base (WI-866); the CLI's runtime-dir sanction
+    // above stands unchanged.
+    (
+        "cli_core::paths::local_data_dir",
+        "Context::from_desktop_env",
     ),
 ];
 
