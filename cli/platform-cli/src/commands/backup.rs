@@ -70,6 +70,7 @@ use backup_core::restore::{resolve_latest_snapshot, UnfinishedRun};
 use backup_core::{KubeExec, ResticRunner, StagingMode, SubprocessRestic};
 use base64::Engine as _;
 use cli_core::diagnose::{classify_restic, ResticFailure};
+use cli_core::kubectl_cache::process_env;
 use cli_core::tools::{preflight_tools, KUBECTL, RESTIC};
 use cli_core::{CliError, Result};
 use cli_providers::backup::extract::run_extraction;
@@ -831,6 +832,30 @@ pub(crate) fn read_platform_version(kubeconfig: &Path) -> Result<String> {
     Ok(platform_version_of(ps.as_ref()))
 }
 
+/// The literal `kubectl` command of [`read_cluster_uid`], built through the
+/// shared prepared factory (ADR 0072): the ambient snapshot and the marker
+/// preparation happen before this returns, so the command already carries
+/// exactly one nonempty `--cache-dir` pair when the caller's arguments and
+/// `KUBECONFIG` are appended. The literal program is kept exactly as given.
+/// Extracted so a test can inspect the production-built command without
+/// launching it; there is no second, test-only builder.
+fn cluster_uid_command(
+    kubeconfig: &Path,
+) -> std::result::Result<Command, process_env::ProcessEnvError> {
+    let mut command = process_env::command("kubectl")?;
+    command
+        .args([
+            "get",
+            "namespace",
+            IDENTITY_NAMESPACE,
+            "-o",
+            "json",
+            IDENTITY_REQUEST_TIMEOUT_ARG,
+        ])
+        .env("KUBECONFIG", kubeconfig);
+    Ok(command)
+}
+
 /// This cluster's MACHINE key: the `kube-system` namespace UID (E1).
 ///
 /// The de-facto standard cluster identifier — it exists on every cluster
@@ -853,16 +878,12 @@ pub(crate) fn read_platform_version(kubeconfig: &Path) -> Result<String> {
 /// cluster gone. A bounded wait keeps the attribution and keeps that fast.
 pub(crate) fn read_cluster_uid(kubeconfig: &Path) -> Result<String> {
     helper_interrupt::refuse_if_interrupted()?;
-    let out = Command::new("kubectl")
-        .args([
-            "get",
-            "namespace",
-            IDENTITY_NAMESPACE,
-            "-o",
-            "json",
-            IDENTITY_REQUEST_TIMEOUT_ARG,
-        ])
-        .env("KUBECONFIG", kubeconfig)
+    let out = cluster_uid_command(kubeconfig)
+        .map_err(|e| {
+            CliError::Other(identity_read_error(&format!(
+                "prepare the kubectl no-cache marker: {e}"
+            )))
+        })?
         .output()
         .noted()
         .map_err(|e| CliError::Other(identity_read_error(&format!("spawn kubectl: {e}"))))?;
@@ -1207,7 +1228,8 @@ impl KubectlExec {
             args.push("--save-config");
         }
         args.extend(["-f", "-", "-n", ns, "-o", "jsonpath={.metadata.uid}"]);
-        let mut apply_child = Command::new(&self.kubectl_bin)
+        let mut apply_child = process_env::command(&self.kubectl_bin)
+            .map_err(|e| CliError::Other(format!("prepare the kubectl no-cache marker: {e}")))?
             .args(&args)
             .env("KUBECONFIG", &self.kubeconfig)
             .stdin(Stdio::piped())
@@ -1299,7 +1321,8 @@ impl KubectlExec {
     /// The pod `name` in `ns` as JSON, or `None` when there is none
     /// (`--ignore-not-found`: kubectl then prints nothing and exits 0).
     fn get_pod_if_present(&self, name: &str, ns: &str) -> Result<Option<serde_json::Value>> {
-        let out = Command::new(&self.kubectl_bin)
+        let out = process_env::command(&self.kubectl_bin)
+            .map_err(|e| CliError::Other(format!("prepare the kubectl no-cache marker: {e}")))?
             .args([
                 "get",
                 "pod",
@@ -1512,7 +1535,8 @@ impl KubectlExec {
     /// --wait` watches the pod until it has).
     fn delete_and_wait_gone(&self, name: &str, ns: &str) -> Result<()> {
         let bound = backup_core::helper_pod::STALE_POD_GONE_WITHIN.as_secs();
-        let out = Command::new(&self.kubectl_bin)
+        let out = process_env::command(&self.kubectl_bin)
+            .map_err(|e| CliError::Other(format!("prepare the kubectl no-cache marker: {e}")))?
             .args([
                 "delete",
                 "pod",
@@ -1576,7 +1600,8 @@ impl KubeExec for KubectlExec {
         first_output_within: Option<Duration>,
     ) -> Result<()> {
         self.refuse_if_interrupted()?;
-        let mut cmd = Command::new(&self.kubectl_bin);
+        let mut cmd = process_env::command(&self.kubectl_bin)
+            .map_err(|e| CliError::Other(format!("prepare the kubectl no-cache marker: {e}")))?;
         cmd.arg("exec")
             .arg(pod)
             .arg("-n")
@@ -1664,7 +1689,8 @@ impl KubeExec for KubectlExec {
         in_path: &Path,
     ) -> Result<()> {
         self.refuse_if_interrupted()?;
-        let mut cmd = Command::new(&self.kubectl_bin);
+        let mut cmd = process_env::command(&self.kubectl_bin)
+            .map_err(|e| CliError::Other(format!("prepare the kubectl no-cache marker: {e}")))?;
         cmd.arg("exec")
             .arg("-i")
             .arg(pod)
@@ -1728,7 +1754,14 @@ impl KubeExec for KubectlExec {
         if self.interrupted() {
             return;
         }
-        let deleted = Command::new(&self.kubectl_bin)
+        let mut prepared = match process_env::command(&self.kubectl_bin) {
+            Ok(prepared) => prepared,
+            // No marker, no launch (ADR 0072): the delete never ran, so the
+            // pod stays recorded below — exactly as a delete that failed or
+            // died of the same Ctrl-C does — for the interrupt's cleanup.
+            Err(_) => return,
+        };
+        let deleted = prepared
             .args([
                 "delete",
                 "pod",
@@ -1753,7 +1786,8 @@ impl KubeExec for KubectlExec {
 
     fn get_secret_key(&self, secret: &str, ns: &str, key: &str) -> Result<String> {
         self.refuse_if_interrupted()?;
-        let out = Command::new(&self.kubectl_bin)
+        let out = process_env::command(&self.kubectl_bin)
+            .map_err(|e| CliError::Other(format!("prepare the kubectl no-cache marker: {e}")))?
             .args([
                 "get",
                 "secret",
@@ -1796,7 +1830,8 @@ impl KubeExec for KubectlExec {
 
     fn get_json(&self, args: &[&str]) -> Result<Option<serde_json::Value>> {
         self.refuse_if_interrupted()?;
-        let mut c = Command::new(&self.kubectl_bin);
+        let mut c = process_env::command(&self.kubectl_bin)
+            .map_err(|e| CliError::Other(format!("prepare the kubectl no-cache marker: {e}")))?;
         c.args(args).env("KUBECONFIG", &self.kubeconfig);
 
         let out = c
@@ -3094,13 +3129,19 @@ fn format_elapsed(secs: u64) -> String {
     }
 }
 
-/// Print the tail of a failed Job's log, best-effort.
-///
-/// Best-effort on purpose: the Job's failure is the finding, and a pod that
-/// was already garbage-collected must not turn a clear "the backup failed"
-/// into an error about fetching logs.
-fn print_job_log_tail(name: &str, kubeconfig: &Path) {
-    let out = Command::new("kubectl")
+/// The literal `kubectl` command of [`print_job_log_tail`], built through the
+/// shared prepared factory (ADR 0072): the ambient snapshot and the marker
+/// preparation happen before this returns, and the command already carries
+/// exactly one nonempty `--cache-dir` pair ahead of the arguments appended
+/// here. The literal program is kept exactly as given. Extracted so a test
+/// can inspect the production-built command without launching it; there is no
+/// second, test-only builder.
+fn job_log_tail_command(
+    name: &str,
+    kubeconfig: &Path,
+) -> std::result::Result<Command, process_env::ProcessEnvError> {
+    let mut command = process_env::command("kubectl")?;
+    command
         .args([
             "logs",
             &format!("job/{name}"),
@@ -3108,8 +3149,23 @@ fn print_job_log_tail(name: &str, kubeconfig: &Path) {
             PLATFORMSTACK_NAMESPACE,
             "--tail=30",
         ])
-        .env("KUBECONFIG", kubeconfig)
-        .output();
+        .env("KUBECONFIG", kubeconfig);
+    Ok(command)
+}
+
+/// Print the tail of a failed Job's log, best-effort.
+///
+/// Best-effort on purpose: the Job's failure is the finding, and a pod that
+/// was already garbage-collected must not turn a clear "the backup failed"
+/// into an error about fetching logs.
+fn print_job_log_tail(name: &str, kubeconfig: &Path) {
+    let mut prepared = match job_log_tail_command(name, kubeconfig) {
+        Ok(prepared) => prepared,
+        // No marker, no launch (ADR 0072): a diagnostic that cannot start
+        // prints nothing, exactly as a log read that fails does.
+        Err(_) => return,
+    };
+    let out = prepared.output();
     if let Ok(out) = out {
         let text = String::from_utf8_lossy(&out.stdout);
         if !text.trim().is_empty() {
@@ -6481,6 +6537,26 @@ fn enable_success_report(
     )
 }
 
+/// The literal `kubectl` command of [`apply_sealed_secret_manifest`], built
+/// through the shared prepared factory (ADR 0072): the ambient snapshot and
+/// the marker preparation happen before this returns, and the command already
+/// carries exactly one nonempty `--cache-dir` pair ahead of the arguments
+/// appended here. The literal program is kept exactly as given. Extracted so
+/// a test can inspect the production-built command without launching it;
+/// there is no second, test-only builder.
+fn sealed_secret_apply_command(
+    kubeconfig_path: &Path,
+    file: &Path,
+) -> std::result::Result<Command, process_env::ProcessEnvError> {
+    let mut command = process_env::command("kubectl")?;
+    command
+        .arg("apply")
+        .arg("-f")
+        .arg(file)
+        .env("KUBECONFIG", kubeconfig_path);
+    Ok(command)
+}
+
 /// Apply a `SealedSecret` manifest via `kubectl apply -f <tempfile>`.
 /// Reuses the same approach as `commands::secret::apply_manifest` but is
 /// inlined here to avoid a cross-module private function reference.
@@ -6491,11 +6567,8 @@ fn apply_sealed_secret_manifest(manifest: &Value, kubeconfig_path: &Path) -> Res
     let file = cli_core::owner_only::write_temp_file("apprafter-sealed-", ".json", &body)
         .map_err(|e| CliError::Other(format!("write SealedSecret tempfile: {e}")))?;
 
-    let out = std::process::Command::new("kubectl")
-        .arg("apply")
-        .arg("-f")
-        .arg(file.path())
-        .env("KUBECONFIG", kubeconfig_path)
+    let out = sealed_secret_apply_command(kubeconfig_path, file.path())
+        .map_err(|e| CliError::Other(format!("prepare the kubectl no-cache marker: {e}")))?
         .output()
         .map_err(|e| CliError::Other(format!("spawn kubectl apply (SealedSecret): {e}")))?;
     if !out.status.success() {
@@ -7284,6 +7357,226 @@ pub fn run_backup_status() -> Result<()> {
 // ---------------------------------------------------------------------------
 // Tests (pure helpers — the tested core)
 // ---------------------------------------------------------------------------
+
+/// The owned-child harness every test that reaches the production kubectl
+/// factory runs through (WI-863, ADR 0072). The factory reads
+/// `APPRAFTER_CONFIG_DIR` and prepares the retained marker there, so a test
+/// that drives it runs in a child process of its own — this same test binary,
+/// re-executed `--exact` — carrying an owned absolute config root under a
+/// fresh scratch tree. "Never the parent's environment" means the parent's
+/// environment is never MUTATED: the child inherits it as it stands, with the
+/// explicit overrides below set for the child alone; there is no real default
+/// store and no `HOME`/`PATH` override anywhere.
+#[cfg(test)]
+pub(crate) mod no_cache_scenario {
+    use std::path::{Path, PathBuf};
+
+    /// Names the scenario a child process runs. Set on the child alone (an
+    /// explicit environment for a child process, never a parent write).
+    pub(crate) const SCENARIO_VAR: &str = "APPRAFTER_NO_CACHE_SCENARIO";
+    /// The owned scratch root a scenario's child uses.
+    pub(crate) const SCRATCH_VAR: &str = "APPRAFTER_NO_CACHE_SCRATCH";
+
+    /// The child's owned config root: `<scratch>/config-root`, absolute like
+    /// every scratch root, so the factory never needs the working directory.
+    pub(crate) fn config_root(scratch: &Path) -> PathBuf {
+        scratch.join("config-root")
+    }
+
+    /// The marker path the factory prepares under that root.
+    pub(crate) fn marker_path(scratch: &Path) -> PathBuf {
+        config_root(scratch).join("run").join("kubectl-no-cache")
+    }
+
+    /// The scratch root when this process IS `scenario`'s child; `None` in the
+    /// parent, which must spawn the child instead.
+    pub(crate) fn scenario_scratch(scenario: &str) -> Option<PathBuf> {
+        if std::env::var(SCENARIO_VAR).as_deref() != Ok(scenario) {
+            return None;
+        }
+        Some(PathBuf::from(
+            std::env::var_os(SCRATCH_VAR).expect("a scenario child carries its scratch root"),
+        ))
+    }
+
+    /// The finite outer deadline for one scenario child. Margin: the longest
+    /// inner bound any selected scenario sets on itself is 20 s (the stream
+    /// watchdogs and the Ready wait); the deadline sits six times above that
+    /// and far below a CI hang. It bounds THIS harness's wait only — kill and
+    /// reap through [`OwnedChild`] — and claims no universal bounded OS wait,
+    /// no process group and no descendant quiescence.
+    pub(crate) const CHILD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+
+    /// A scenario child, owned: when the guard drops while the child is
+    /// still live — on a deadline, an error, or an unwind — a kill and a
+    /// wait are ATTEMPTED best-effort. Best-effort only: the one direct
+    /// child's kill is attempted and its exit waited for, the drop discards
+    /// the result, and no never-hangs or never-leaks guarantee is claimed.
+    pub(crate) struct OwnedChild {
+        child: Option<std::process::Child>,
+    }
+
+    impl OwnedChild {
+        /// Wraps a child this module did not spawn (the deadline
+        /// regression's stdin-blocked child) under the same guard.
+        pub(crate) fn new(child: std::process::Child) -> Self {
+            Self { child: Some(child) }
+        }
+
+        /// Takes whatever is left, kills it, and waits for the exit: the
+        /// reaped status when there was a child, `None` when it was already
+        /// reaped.
+        pub(crate) fn kill_and_reap(&mut self) -> Option<std::process::ExitStatus> {
+            let mut child = self.child.take()?;
+            let _ = child.kill();
+            child.wait().ok()
+        }
+    }
+
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            let _ = self.kill_and_reap();
+        }
+    }
+
+    /// Spawns `scenario`'s child — this test binary, `--exact`, with
+    /// `APPRAFTER_CONFIG_DIR` at an owned root fresh under `scratch`, stdin
+    /// null and both stdios on owned fixture log files under the same tree.
+    /// The child inherits the test process's environment as it stands, with
+    /// explicit overrides set for it alone (the scenario keys and the config
+    /// root); nothing is written to the parent's environment, and
+    /// `HOME`/`PATH` are not overridden.
+    pub(crate) fn spawn(scenario: &str, exact_name: &str, scratch: &Path) -> OwnedChild {
+        let stdout_log = std::fs::File::create(scratch.join("child-stdout.log"))
+            .expect("the child's stdout log file");
+        let stderr_log = std::fs::File::create(scratch.join("child-stderr.log"))
+            .expect("the child's stderr log file");
+        let root = config_root(scratch);
+        std::fs::create_dir_all(&root).expect("owned config root");
+        let child = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args(["--exact", exact_name, "--nocapture", "--test-threads=1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(stdout_log))
+            .stderr(std::process::Stdio::from(stderr_log))
+            .env(SCENARIO_VAR, scenario)
+            .env(SCRATCH_VAR, scratch)
+            .env("APPRAFTER_CONFIG_DIR", &root)
+            .spawn()
+            .expect("spawn the scenario child");
+        OwnedChild { child: Some(child) }
+    }
+
+    /// The bounded outer wait: polls `try_wait` until the child exits inside
+    /// `deadline` (its status) or the deadline passes (`None`). Nothing is
+    /// killed here — [`OwnedChild::kill_and_reap`] does that, on a deadline
+    /// as on an unwind.
+    pub(crate) fn wait_bounded(
+        child: &mut OwnedChild,
+        deadline: std::time::Instant,
+    ) -> Option<std::process::ExitStatus> {
+        let inner = child
+            .child
+            .as_mut()
+            .expect("wait_bounded on a reaped child");
+        loop {
+            match inner.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) if std::time::Instant::now() >= deadline => return None,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(e) => panic!("scenario child try_wait failed: {e}"),
+            }
+        }
+    }
+
+    /// The log files a child's output lands in, for failure diagnostics.
+    fn log_locations(scratch: &Path) -> String {
+        format!(
+            "{} / {}",
+            scratch.join("child-stdout.log").display(),
+            scratch.join("child-stderr.log").display()
+        )
+    }
+
+    /// Runs `scenario`'s child on a fresh scratch tree and panics on any
+    /// child failure, naming the owned log files; a child that runs past
+    /// [`CHILD_DEADLINE`] has a best-effort kill and wait attempted (the
+    /// observed reaped status `Option` is in the panic, `None` honestly
+    /// reported when the wait yields nothing), and its logs are named. The
+    /// child's cache pair names exactly [`marker_path`] of that tree.
+    pub(crate) fn run(scenario: &str, exact_name: &str) -> tempfile::TempDir {
+        let scratch = tempfile::tempdir().expect("scenario scratch");
+        let mut child = spawn(scenario, exact_name, scratch.path());
+        let deadline = std::time::Instant::now() + CHILD_DEADLINE;
+        let status = match wait_bounded(&mut child, deadline) {
+            Some(status) => status,
+            None => {
+                let reaped = child.kill_and_reap();
+                panic!(
+                    "scenario {scenario} ran past {CHILD_DEADLINE:?}: cleanup attempted \
+                     (best-effort kill + wait), observed reaped status {reaped:?}; its \
+                     logs: {}",
+                    log_locations(scratch.path())
+                );
+            }
+        };
+        assert!(
+            status.success(),
+            "scenario {scenario} failed its child ({status}); its logs: {}",
+            log_locations(scratch.path())
+        );
+        scratch
+    }
+
+    /// The marker an scenario child must leave behind: an empty ordinary
+    /// file, retained — the parent's proof the production factory really
+    /// prepared it under the owned root.
+    pub(crate) fn assert_marker_prepared(scratch: &Path) {
+        let marker = marker_path(scratch);
+        let meta = std::fs::symlink_metadata(&marker)
+            .unwrap_or_else(|e| panic!("no marker at {}: {e}", marker.display()));
+        assert!(
+            meta.is_file(),
+            "the marker at {} is not an ordinary file",
+            marker.display()
+        );
+        assert_eq!(
+            meta.len(),
+            0,
+            "the marker at {} is not empty",
+            marker.display()
+        );
+    }
+
+    /// The exact argv a production-built command must lead with: the one
+    /// mandatory `--cache-dir <marker>` pair (ADR 0072). Asserts the pair —
+    /// exactly one, a nonempty absolute marker path — and returns the rest of
+    /// the argv as owned strings for the caller's site-specific assertions.
+    pub(crate) fn assert_cache_pair<'a, I>(args: I, marker: &Path) -> Vec<String>
+    where
+        I: IntoIterator<Item = &'a std::ffi::OsStr>,
+    {
+        let args: Vec<String> = args
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.len() >= 2,
+            "a prepared command carries at least the cache pair: {args:?}"
+        );
+        assert_eq!(
+            args.iter().filter(|a| a.starts_with("--cache-dir")).count(),
+            1,
+            "exactly one cache flag is stamped: {args:?}"
+        );
+        assert_eq!(args[0], "--cache-dir", "the pair leads the argv: {args:?}");
+        assert_eq!(
+            args[1],
+            marker.to_string_lossy().into_owned().as_str(),
+            "the pair names the owned root's marker: {args:?}"
+        );
+        args.into_iter().skip(2).collect()
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -12438,9 +12731,22 @@ mod tests {
     fn stub_kubectl(dir: &tempfile::TempDir, body: &str) -> KubectlExec {
         use std::os::unix::fs::PermissionsExt as _;
         let path = dir.path().join("kubectl-stub");
+        // The mandatory cache pair leads every production argv (ADR 0072).
+        // The fake asserts it — exactly one flag, a marker file behind it —
+        // before it shifts the pair off and runs `body` against the verbs,
+        // exactly as the old bodies did.
+        let pair_guard = "if [ \"$1\" != \"--cache-dir\" ]; then\n  \
+             echo 'the mandatory --cache-dir pair did not lead the arguments' >&2\n  \
+             exit 1\nfi\n\
+             [ -f \"$2\" ] || { echo 'the cache pair names no marker file' >&2; exit 1; }\n\
+             shift 2\n";
         std::fs::write(
             &path,
-            format!("#!/bin/sh\ncase \"$1\" in __probe) exit 0;; esac\n{body}\n"),
+            format!(
+                "#!/bin/sh\ncase \"$1\" in __probe) exit 0;; esac\n\
+                 echo \"$@\" >> \"{raw}\"\n{pair_guard}{body}\n",
+                raw = dir.path().join("argv-raw").display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -12467,6 +12773,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn exec_stream_to_file_writes_the_pods_stdout_to_the_target_path() {
+        let Some(marker) = scenario_marker(stringify!(
+            exec_stream_to_file_writes_the_pods_stdout_to_the_target_path
+        )) else {
+            return;
+        };
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("argv");
         let k = stub_kubectl(
@@ -12482,6 +12793,15 @@ mod tests {
 
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "DUMPBYTES");
         let argv = std::fs::read_to_string(&log).unwrap();
+        // The stub logs the RAW argv — the mandatory pair included — before
+        // it asserts and shifts it; the pair is asserted on that record, and
+        // the body log stays the post-shift argv the old assertions read.
+        let raw = std::fs::read_to_string(dir.path().join("argv-raw")).unwrap();
+        assert_eq!(raw.matches("--cache-dir").count(), 1, "{raw}");
+        assert!(
+            raw.starts_with(&format!("--cache-dir {} exec pg-0", marker.display())),
+            "{raw}"
+        );
         // `--` separates kubectl's own flags from the in-pod command; without
         // it kubectl parses `-Fc` as its own.
         assert!(argv.contains("exec pg-0 -n prod -- pg_dump -Fc"), "{argv}");
@@ -12494,6 +12814,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_failed_exec_surfaces_the_last_stderr_lines_and_never_the_partial_file() {
+        let Some(_) = scenario_marker(stringify!(
+            a_failed_exec_surfaces_the_last_stderr_lines_and_never_the_partial_file
+        )) else {
+            return;
+        };
         let dir = tempfile::tempdir().unwrap();
         let k = stub_kubectl(&dir, "echo 'pg_dump: server version mismatch' >&2\nexit 7");
         let err = k
@@ -12532,6 +12857,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_command_that_writes_nothing_within_the_bound_is_abandoned() {
+        let Some(_) = scenario_marker(stringify!(
+            a_command_that_writes_nothing_within_the_bound_is_abandoned
+        )) else {
+            return;
+        };
         // The shape of a pg_dump waiting on a lock during its schema read:
         // alive, silent, and not about to change.
         let dir = tempfile::tempdir().unwrap();
@@ -12560,6 +12890,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_bound_times_only_the_first_byte() {
+        let Some(_) = scenario_marker(stringify!(the_bound_times_only_the_first_byte)) else {
+            return;
+        };
         // Writing at once and then going quiet for longer than the bound is a
         // dump copying a large table: it must run to the end.
         let dir = tempfile::tempdir().unwrap();
@@ -12578,6 +12911,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_first_byte_that_arrives_inside_the_bound_is_kept() {
+        let Some(_) = scenario_marker(stringify!(
+            a_first_byte_that_arrives_inside_the_bound_is_kept
+        )) else {
+            return;
+        };
         let dir = tempfile::tempdir().unwrap();
         let k = stub_kubectl(&dir, "sleep 1\nprintf 'PGDMP'");
         let out = dir.path().join("out");
@@ -12594,6 +12932,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_bounded_command_that_fails_before_writing_reports_its_own_error() {
+        let Some(_) = scenario_marker(stringify!(
+            a_bounded_command_that_fails_before_writing_reports_its_own_error
+        )) else {
+            return;
+        };
         // A pg_dump whose TABLE lock wait ran out exits before the first-output
         // bound: its own error, not the bound's, is what must come back.
         let dir = tempfile::tempdir().unwrap();
@@ -12612,6 +12955,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn exec_stream_from_file_feeds_the_file_on_the_childs_stdin() {
+        let Some(marker) = scenario_marker(stringify!(
+            exec_stream_from_file_feeds_the_file_on_the_childs_stdin
+        )) else {
+            return;
+        };
         let dir = tempfile::tempdir().unwrap();
         let sink = dir.path().join("received");
         let log = dir.path().join("argv");
@@ -12632,12 +12980,26 @@ mod tests {
         // `-i` is what keeps stdin attached; without it the payload is
         // written into a closed pipe and the load silently restores nothing.
         let argv = std::fs::read_to_string(&log).unwrap();
+        // The pair is asserted on the stub's RAW argv record (logged before
+        // the stub asserts and shifts it), exactly once, at the owned root's
+        // marker; the body log stays the post-shift argv.
+        let raw = std::fs::read_to_string(dir.path().join("argv-raw")).unwrap();
+        assert_eq!(raw.matches("--cache-dir").count(), 1, "{raw}");
+        assert!(
+            raw.starts_with(&format!("--cache-dir {} exec -i", marker.display())),
+            "{raw}"
+        );
         assert!(argv.contains("exec -i pg-0 -n prod -- psql"), "{argv}");
     }
 
     #[cfg(unix)]
     #[test]
     fn a_consumer_that_stops_reading_early_is_not_a_restore_failure() {
+        let Some(_) = scenario_marker(stringify!(
+            a_consumer_that_stops_reading_early_is_not_a_restore_failure
+        )) else {
+            return;
+        };
         // `psql` legitimately exits 0 on a `\q` before EOF. The resulting
         // EPIPE on our side is not an error — reporting one would fail a
         // restore that actually succeeded.
@@ -12663,6 +13025,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn apply_and_wait_pod_ready_pipes_the_spec_in_and_then_waits_for_ready() {
+        let Some(marker) = scenario_marker(stringify!(
+            apply_and_wait_pod_ready_pipes_the_spec_in_and_then_waits_for_ready
+        )) else {
+            return;
+        };
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("argv");
         let seen = dir.path().join("spec.json");
@@ -12698,6 +13065,32 @@ mod tests {
             .lines()
             .map(str::to_string)
             .collect();
+        // The stub logs the RAW argv — the mandatory pair included — before
+        // it asserts and shifts it: the pair is asserted on that record,
+        // exactly once per call at the owned root's marker, and the body log
+        // (post-shift) is the argv the flow below has always read.
+        let raw = std::fs::read_to_string(dir.path().join("argv-raw")).unwrap();
+        let raw_lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(raw_lines.len(), 3, "three recorded calls: {raw}");
+        let marker_arg = marker.to_string_lossy().into_owned();
+        for raw_line in &raw_lines {
+            assert_eq!(
+                raw_line.matches("--cache-dir").count(),
+                1,
+                "exactly one cache flag per recorded call: {raw_line}"
+            );
+            let mut parts = raw_line.split(' ');
+            assert_eq!(
+                parts.next(),
+                Some("--cache-dir"),
+                "the pair leads: {raw_line}"
+            );
+            assert_eq!(
+                parts.next(),
+                Some(marker_arg.as_str()),
+                "the pair names the owned root's marker: {raw_line}"
+            );
+        }
         // Read (no pod), created — the apiserver's answer names the pod it
         // made — then read until Ready: readiness, not existence — a Pod that
         // exists but is not Ready cannot be exec'd into, which is the only
@@ -12760,12 +13153,184 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn calls(log: &Path) -> Vec<String> {
-        std::fs::read_to_string(log)
+    fn calls(raw: &Path, log: &Path, marker: &Path) -> Vec<String> {
+        let recorded = std::fs::read_to_string(log).unwrap();
+        assert!(
+            !recorded.is_empty(),
+            "the stub recorded no calls: {}",
+            log.display()
+        );
+        // The retained marker is still an empty ordinary file, and every
+        // recorded call leads with exactly one mandatory cache pair naming
+        // its absolute path (ADR 0072) — read off the stub's RAW argv record
+        // (logged before the stub asserts and shifts the pair), then the
+        // verbs come from the body log the flow assertions have always read.
+        let meta = std::fs::symlink_metadata(marker).expect("the marker is retained");
+        assert!(
+            meta.is_file(),
+            "the marker at {} is an ordinary file",
+            marker.display()
+        );
+        assert_eq!(meta.len(), 0, "the marker at {} is empty", marker.display());
+        let marker_arg = marker.to_string_lossy().into_owned();
+        assert!(
+            Path::new(&marker_arg).is_absolute(),
+            "the stamped marker path is absolute: {marker_arg}"
+        );
+        let raw_lines: Vec<String> = std::fs::read_to_string(raw)
             .unwrap()
             .lines()
-            .map(|l| l.split(' ').next().unwrap().to_string())
-            .collect()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            raw_lines.len(),
+            recorded.lines().count(),
+            "one raw record per call: raw {raw_lines:#?} vs {recorded}"
+        );
+        let mut verbs = Vec::new();
+        for (i, raw_line) in raw_lines.iter().enumerate() {
+            assert_eq!(
+                raw_line.matches("--cache-dir").count(),
+                1,
+                "exactly one cache flag per recorded call: {raw_line}"
+            );
+            let mut parts = raw_line.split(' ');
+            assert_eq!(
+                parts.next(),
+                Some("--cache-dir"),
+                "the pair leads: {raw_line}"
+            );
+            assert_eq!(
+                parts.next(),
+                Some(marker_arg.as_str()),
+                "the pair names the owned root's marker: {raw_line}"
+            );
+            verbs.push(
+                recorded
+                    .lines()
+                    .nth(i)
+                    .unwrap()
+                    .split(' ')
+                    .next()
+                    .expect("a verb follows the pair")
+                    .to_string(),
+            );
+        }
+        verbs
+    }
+
+    /// Runs `scenario`'s child when this process is the parent — asserting
+    /// the marker the child's factory prepared on its owned root — and hands
+    /// the child its marker path when this process IS the child. `None` in
+    /// the parent: the work happened in the child.
+    fn scenario_marker(scenario: &str) -> Option<PathBuf> {
+        match no_cache_scenario::scenario_scratch(scenario) {
+            Some(scratch) => Some(no_cache_scenario::marker_path(&scratch)),
+            None => {
+                let scratch = no_cache_scenario::run(
+                    scenario,
+                    &format!("commands::backup::tests::{scenario}"),
+                );
+                no_cache_scenario::assert_marker_prepared(scratch.path());
+                None
+            }
+        }
+    }
+
+    /// Like [`scenario_marker`], for a scenario whose child ends in a
+    /// refusal: the parent runs the child and asserts nothing about the
+    /// marker (the child's own assertions cover the refused entry it
+    /// planted), the child still gets its marker path to plant at.
+    fn scenario_refusal(scenario: &str) -> Option<PathBuf> {
+        match no_cache_scenario::scenario_scratch(scenario) {
+            Some(scratch) => Some(no_cache_scenario::marker_path(&scratch)),
+            None => {
+                no_cache_scenario::run(scenario, &format!("commands::backup::tests::{scenario}"));
+                None
+            }
+        }
+    }
+
+    /// The runner's outer deadline is real, shown as an observed kill and
+    /// reap: a scenario child blocked forever on its own stdin pipe (the
+    /// parent holds the pipe open, so no read can end it) is still running
+    /// past a SHORT deadline, [`no_cache_scenario::wait_bounded`] reports the
+    /// timeout, and [`no_cache_scenario::OwnedChild::kill_and_reap`] observes
+    /// the reaped exit status of the killed child — while the marker a clean
+    /// exit would have written never appears. The child is this test binary
+    /// in its blocked mode: no product binary, no sleep probe.
+    #[test]
+    fn a_scenario_child_past_its_deadline_is_killed_and_reaped() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = no_cache_scenario::config_root(scratch.path());
+        std::fs::create_dir_all(&root).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "commands::backup::tests::stdin_blocked_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .env(no_cache_scenario::SCRATCH_VAR, scratch.path())
+            .env("APPRAFTER_CONFIG_DIR", &root)
+            .spawn()
+            .unwrap();
+        // The parent holds the pipe: the child's read cannot reach EOF, so
+        // the child cannot end on its own — exactly the hang the deadline
+        // exists to contain.
+        let stdin = child.stdin.take().expect("the blocked child's stdin pipe");
+        let mut owned = no_cache_scenario::OwnedChild::new(child);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        assert!(
+            no_cache_scenario::wait_bounded(&mut owned, deadline).is_none(),
+            "the blocked child exited on its own before the deadline"
+        );
+        let reaped = owned
+            .kill_and_reap()
+            .expect("the killed child is reaped: its exit status is observed");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt as _;
+            assert_eq!(
+                reaped.signal(),
+                Some(9),
+                "the child died of the kill: {reaped}"
+            );
+        }
+        assert!(
+            !scratch.path().join("child-done").exists(),
+            "a clean exit would have written the marker; the kill came first"
+        );
+        // The child is gone, so the pipe drops freely and the owned scratch
+        // tree cleans up behind the kill.
+        drop(stdin);
+        let path = scratch.path().to_path_buf();
+        drop(scratch);
+        assert!(
+            !path.exists(),
+            "the owned scratch tree cleans up after the kill"
+        );
+    }
+
+    /// The blocked child of the deadline regression, and nothing else: it
+    /// reads its stdin to EOF and writes `child-done` into its scratch root —
+    /// the clean-exit proof the regression asserts never appears. Run on its
+    /// own it hangs until its stdin ends.
+    #[test]
+    #[ignore = "the blocked child of a_scenario_child_past_its_deadline_is_killed_and_reaped"]
+    fn stdin_blocked_child() {
+        let mut text = String::new();
+        let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut text);
+        if let Some(scratch) = std::env::var_os(no_cache_scenario::SCRATCH_VAR) {
+            let _ = std::fs::write(
+                std::path::PathBuf::from(scratch).join("child-done"),
+                b"done",
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -12777,6 +13342,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_ended_leftover_helper_is_deleted_and_created_again() {
+        let Some(marker) = scenario_marker(stringify!(
+            an_ended_leftover_helper_is_deleted_and_created_again
+        )) else {
+            return;
+        };
         let dir = tempfile::tempdir().unwrap();
         let (k, log) = stateful_stub(
             &dir,
@@ -12786,7 +13356,10 @@ mod tests {
         let spec: Value = serde_json::from_str(HELPER).unwrap();
         k.apply_and_wait_pod_ready(&spec).unwrap();
 
-        assert_eq!(calls(&log), vec!["get", "delete", "create", "get"]);
+        assert_eq!(
+            calls(&dir.path().join("argv-raw"), &log, &marker),
+            vec!["get", "delete", "create", "get"]
+        );
         let argv = std::fs::read_to_string(&log).unwrap();
         assert!(
             argv.contains("get pod helper -n prod --ignore-not-found -o json"),
@@ -12808,6 +13381,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_running_helper_of_the_same_spec_is_applied_over_not_replaced() {
+        let Some(marker) = scenario_marker(stringify!(
+            a_running_helper_of_the_same_spec_is_applied_over_not_replaced
+        )) else {
+            return;
+        };
         let dir = tempfile::tempdir().unwrap();
         let (k, log) = stateful_stub(
             &dir,
@@ -12816,7 +13394,10 @@ mod tests {
         );
         let spec: Value = serde_json::from_str(HELPER).unwrap();
         k.apply_and_wait_pod_ready(&spec).unwrap();
-        assert_eq!(calls(&log), vec!["get", "apply", "get"]);
+        assert_eq!(
+            calls(&dir.path().join("argv-raw"), &log, &marker),
+            vec!["get", "apply", "get"]
+        );
     }
 
     /// The six-hour helper a command applies, and the same pod as `kubectl
@@ -12842,22 +13423,38 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_running_leftover_with_hours_of_its_keep_alive_used_is_replaced() {
+        let Some(marker) = scenario_marker(stringify!(
+            a_running_leftover_with_hours_of_its_keep_alive_used_is_replaced
+        )) else {
+            return;
+        };
         let dir = tempfile::tempdir().unwrap();
         let (spec, pod) = six_hour_helper(Duration::from_secs(5 * 3600));
         let (k, log) = stateful_stub(&dir, &pod, "cat >/dev/null; exit 0");
         k.apply_and_wait_pod_ready(&spec).unwrap();
-        assert_eq!(calls(&log), vec!["get", "delete", "create", "get"]);
+        assert_eq!(
+            calls(&dir.path().join("argv-raw"), &log, &marker),
+            vec!["get", "delete", "create", "get"]
+        );
     }
 
     /// One another command created moments ago is used as it is.
     #[cfg(unix)]
     #[test]
     fn a_running_helper_started_moments_ago_is_used_as_it_is() {
+        let Some(marker) = scenario_marker(stringify!(
+            a_running_helper_started_moments_ago_is_used_as_it_is
+        )) else {
+            return;
+        };
         let dir = tempfile::tempdir().unwrap();
         let (spec, pod) = six_hour_helper(Duration::from_secs(10));
         let (k, log) = stateful_stub(&dir, &pod, "cat >/dev/null; exit 0");
         k.apply_and_wait_pod_ready(&spec).unwrap();
-        assert_eq!(calls(&log), vec!["get", "apply", "get"]);
+        assert_eq!(
+            calls(&dir.path().join("argv-raw"), &log, &marker),
+            vec!["get", "apply", "get"]
+        );
     }
 
     /// A leftover whose spec cannot be applied over — an older CLI's or
@@ -12867,6 +13464,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_leftover_whose_spec_cannot_change_in_place_is_replaced() {
+        let Some(marker) = scenario_marker(stringify!(
+            a_leftover_whose_spec_cannot_change_in_place_is_replaced
+        )) else {
+            return;
+        };
         let dir = tempfile::tempdir().unwrap();
         let refused = dir.path().join("refused-once");
         let (k, log) = stateful_stub(
@@ -12887,7 +13489,10 @@ mod tests {
         );
         let spec: Value = serde_json::from_str(HELPER).unwrap();
         k.apply_and_wait_pod_ready(&spec).unwrap();
-        assert_eq!(calls(&log), vec!["get", "apply", "delete", "create", "get"]);
+        assert_eq!(
+            calls(&dir.path().join("argv-raw"), &log, &marker),
+            vec!["get", "apply", "delete", "create", "get"]
+        );
     }
 
     /// A backup helper pod spec, as the builders stamp it: the interrupt
@@ -12903,6 +13508,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn each_helper_put_records_whether_it_created_its_pod() {
+        let Some(_) = scenario_marker(stringify!(
+            each_helper_put_records_whether_it_created_its_pod
+        )) else {
+            return;
+        };
         use helper_interrupt::Origin;
         let spec: Value = serde_json::from_str(LABELLED_HELPER).unwrap();
 
@@ -12959,6 +13569,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_pod_another_run_created_after_the_read_is_not_taken_for_this_ones() {
+        let Some(marker) = scenario_marker(stringify!(
+            a_pod_another_run_created_after_the_read_is_not_taken_for_this_ones
+        )) else {
+            return;
+        };
         use helper_interrupt::Origin;
         let spec: Value = serde_json::from_str(LABELLED_HELPER).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -12988,7 +13603,10 @@ mod tests {
             ),
         );
         k.apply_and_wait_pod_ready(&spec).unwrap();
-        assert_eq!(calls(&log), vec!["get", "create", "get", "apply", "get"]);
+        assert_eq!(
+            calls(&dir.path().join("argv-raw"), &log, &marker),
+            vec!["get", "create", "get", "apply", "get"]
+        );
         assert_eq!(
             k.helpers.origin_of("prod", "helper"),
             Some(Origin::Reused("u-theirs".into()))
@@ -13008,6 +13626,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_refused_create_or_update_leaves_no_record() {
+        let Some(marker) = scenario_marker(stringify!(a_refused_create_or_update_leaves_no_record))
+        else {
+            return;
+        };
         let spec: Value = serde_json::from_str(LABELLED_HELPER).unwrap();
         // AlreadyExists, then the second read fails.
         let dir = tempfile::tempdir().unwrap();
@@ -13026,7 +13648,10 @@ mod tests {
             ),
         );
         k.apply_and_wait_pod_ready(&spec).unwrap_err();
-        assert_eq!(calls(&log), vec!["get", "create", "get"]);
+        assert_eq!(
+            calls(&dir.path().join("argv-raw"), &log, &marker),
+            vec!["get", "create", "get"]
+        );
         assert_eq!(k.helpers.origin_of("prod", "helper"), None);
 
         // Refused as an immutable update, then the old pod will not go.
@@ -13047,7 +13672,10 @@ mod tests {
             ),
         );
         k.apply_and_wait_pod_ready(&spec).unwrap_err();
-        assert_eq!(calls(&log), vec!["get", "apply", "delete"]);
+        assert_eq!(
+            calls(&dir.path().join("argv-raw"), &log, &marker),
+            vec!["get", "apply", "delete"]
+        );
         assert_eq!(k.helpers.origin_of("prod", "helper"), None);
     }
 
@@ -13058,6 +13686,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_put_without_a_telling_answer_stays_unconfirmed() {
+        let Some(_) = scenario_marker(stringify!(a_put_without_a_telling_answer_stays_unconfirmed))
+        else {
+            return;
+        };
         use helper_interrupt::Origin;
         let spec: Value = serde_json::from_str(LABELLED_HELPER).unwrap();
 
@@ -13114,6 +13746,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_helper_is_forgotten_only_once_its_delete_went_through() {
+        let Some(_) = scenario_marker(stringify!(
+            a_helper_is_forgotten_only_once_its_delete_went_through
+        )) else {
+            return;
+        };
         use helper_interrupt::Origin;
         let spec: Value = serde_json::from_str(LABELLED_HELPER).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -13219,6 +13856,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_helper_whose_credential_secret_is_missing_fails_the_wait_with_the_kubelets_words() {
+        let Some(_) = scenario_marker(stringify!(
+            a_helper_whose_credential_secret_is_missing_fails_the_wait_with_the_kubelets_words
+        )) else {
+            return;
+        };
         let dir = tempfile::tempdir().unwrap();
         let blocked = json!({
             "metadata": {"name": "helper", "uid": "u-1"},
@@ -13262,6 +13904,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn another_apply_failure_deletes_nothing() {
+        let Some(marker) = scenario_marker(stringify!(another_apply_failure_deletes_nothing))
+        else {
+            return;
+        };
         let dir = tempfile::tempdir().unwrap();
         let (k, log) = stateful_stub(
             &dir,
@@ -13271,7 +13917,10 @@ mod tests {
         let spec: Value = serde_json::from_str(HELPER).unwrap();
         let msg = k.apply_and_wait_pod_ready(&spec).unwrap_err().to_string();
         assert!(msg.contains("metadata.name"), "{msg}");
-        assert_eq!(calls(&log), vec!["get", "apply"]);
+        assert_eq!(
+            calls(&dir.path().join("argv-raw"), &log, &marker),
+            vec!["get", "apply"]
+        );
     }
 
     /// A stale pod that will not go — its node unreachable — stops the step
@@ -13279,6 +13928,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_stale_helper_that_will_not_go_fails_with_the_way_out() {
+        let Some(marker) = scenario_marker(stringify!(
+            a_stale_helper_that_will_not_go_fails_with_the_way_out
+        )) else {
+            return;
+        };
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("argv");
         let k = stub_kubectl(
@@ -13302,7 +13956,10 @@ mod tests {
         );
         assert!(msg.contains("--force --grace-period=0"), "{msg}");
         assert!(msg.contains("timed out waiting for the condition"), "{msg}");
-        assert_eq!(calls(&log), vec!["get", "delete"]);
+        assert_eq!(
+            calls(&dir.path().join("argv-raw"), &log, &marker),
+            vec!["get", "delete"]
+        );
     }
 
     /// Real-apiserver proof of the same replacement through `kubectl`: the
@@ -13654,6 +14311,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_pod_that_never_becomes_ready_is_reported_as_a_timeout_not_an_apply_failure() {
+        let Some(_) = scenario_marker(stringify!(
+            a_pod_that_never_becomes_ready_is_reported_as_a_timeout_not_an_apply_failure
+        )) else {
+            return;
+        };
         let dir = tempfile::tempdir().unwrap();
         let spec = json!({"metadata": {"name": "helper", "namespace": "prod"}});
 
@@ -13710,6 +14372,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_kubectl_that_dies_before_reading_the_spec_reports_its_own_complaint() {
+        let Some(_) = scenario_marker(stringify!(
+            a_kubectl_that_dies_before_reading_the_spec_reports_its_own_complaint
+        )) else {
+            return;
+        };
         // The failure this guards is a diagnosis being replaced by a symptom.
         // kubectl that exits before touching stdin — an unreadable kubeconfig,
         // a denied RBAC rule, a bad flag — leaves the parent's `write_all`
@@ -13758,6 +14425,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn get_secret_key_base64_decodes_the_jsonpath_output() {
+        let Some(marker) = scenario_marker(stringify!(
+            get_secret_key_base64_decodes_the_jsonpath_output
+        )) else {
+            return;
+        };
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("argv");
         // `echo` appends a newline, exactly as a shell pipeline would; the
@@ -13774,6 +14446,18 @@ mod tests {
             "hello world"
         );
         let argv = std::fs::read_to_string(&log).unwrap();
+        // The pair is asserted on the stub's RAW argv record (logged before
+        // the stub asserts and shifts it), exactly once, at the owned root's
+        // marker; the body log stays the post-shift argv.
+        let raw = std::fs::read_to_string(dir.path().join("argv-raw")).unwrap();
+        assert_eq!(raw.matches("--cache-dir").count(), 1, "{raw}");
+        assert!(
+            raw.starts_with(&format!(
+                "--cache-dir {} get secret pg-app",
+                marker.display()
+            )),
+            "{raw}"
+        );
         assert!(
             argv.contains("get secret pg-app -n prod -o jsonpath={.data.password}"),
             "{argv}"
@@ -13783,6 +14467,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn get_secret_key_reports_a_non_base64_value_rather_than_returning_junk() {
+        let Some(_) = scenario_marker(stringify!(
+            get_secret_key_reports_a_non_base64_value_rather_than_returning_junk
+        )) else {
+            return;
+        };
         let dir = tempfile::tempdir().unwrap();
         let k = stub_kubectl(&dir, "echo 'this is not base64!!'");
         let msg = format!("{}", k.get_secret_key("s", "ns", "k").unwrap_err());
@@ -13798,6 +14487,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn get_json_treats_notfound_as_absence_and_everything_else_as_failure() {
+        let Some(_) = scenario_marker(stringify!(
+            get_json_treats_notfound_as_absence_and_everything_else_as_failure
+        )) else {
+            return;
+        };
         // The distinction the whole backup sweep rests on: a Secret that does
         // not exist is a skipped item; an unreachable apiserver is a failed
         // backup. Collapsing them yields a backup missing whatever the
@@ -13839,6 +14533,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn deleting_a_helper_pod_does_not_wait_and_does_not_fail_the_run() {
+        let Some(marker) = scenario_marker(stringify!(
+            deleting_a_helper_pod_does_not_wait_and_does_not_fail_the_run
+        )) else {
+            return;
+        };
         // This runs in the cleanup path of a backup that already produced its
         // data. Blocking on termination would add a minute per claim; failing
         // would discard a good backup over a leftover Pod.
@@ -13850,10 +14549,156 @@ mod tests {
         );
         k.delete_pod_best_effort("helper", "prod");
         let argv = std::fs::read_to_string(&log).unwrap();
+        // The pair is asserted on the stub's RAW argv record (logged before
+        // the stub asserts and shifts it), exactly once, at the owned root's
+        // marker; the body log stays the post-shift argv.
+        let raw = std::fs::read_to_string(dir.path().join("argv-raw")).unwrap();
+        assert_eq!(raw.matches("--cache-dir").count(), 1, "{raw}");
+        assert!(
+            raw.starts_with(&format!("--cache-dir {} delete pod", marker.display())),
+            "{raw}"
+        );
         assert!(
             argv.contains("delete pod helper -n prod --ignore-not-found --wait=false"),
             "{argv}"
         );
+    }
+
+    /// The literal `kubectl` of [`read_cluster_uid`], inspected without being
+    /// launched: the production builder's command keeps the literal program
+    /// and this site's exact arguments, carries `KUBECONFIG`, leaves the
+    /// stdios unset — and leads with exactly one mandatory cache pair naming
+    /// the owned root's marker, which the factory prepared as a retained
+    /// empty ordinary file before any of it.
+    #[cfg(unix)]
+    #[test]
+    fn the_identity_read_command_carries_the_mandatory_cache_pair() {
+        let Some(marker) = scenario_marker(stringify!(
+            the_identity_read_command_carries_the_mandatory_cache_pair
+        )) else {
+            return;
+        };
+        let kubeconfig = tempfile::NamedTempFile::new().unwrap();
+        let command = cluster_uid_command(kubeconfig.path()).expect("the prepared command");
+        assert_eq!(
+            command.get_program(),
+            "kubectl",
+            "the literal is kept as given"
+        );
+        let rest = no_cache_scenario::assert_cache_pair(command.get_args(), &marker);
+        assert_eq!(
+            rest,
+            vec![
+                "get",
+                "namespace",
+                IDENTITY_NAMESPACE,
+                "-o",
+                "json",
+                IDENTITY_REQUEST_TIMEOUT_ARG,
+            ]
+        );
+        let kubeconfig_env = command
+            .get_envs()
+            .find(|(key, _)| *key == std::ffi::OsStr::new("KUBECONFIG"))
+            .and_then(|(_, value)| value)
+            .expect("the command targets the caller's cluster");
+        assert_eq!(kubeconfig_env, kubeconfig.path().as_os_str());
+        // (std exposes no stable getters for the stdios; the builder sets
+        // none, and the read runs through `output()`'s pipes as before.)
+    }
+
+    /// An unsafe entry at the marker path refuses the whole acquisition: the
+    /// production builder yields an error whose cause is the marker's typed
+    /// refusal, the unsafe entry is left exactly as it was — and no command
+    /// exists to launch (the builder spawns nothing by construction).
+    #[cfg(unix)]
+    #[test]
+    fn the_identity_read_refuses_without_its_marker_and_launches_nothing() {
+        let Some(marker) = scenario_refusal(stringify!(
+            the_identity_read_refuses_without_its_marker_and_launches_nothing
+        )) else {
+            return;
+        };
+        // Owned unsafe fixture, checked first: a directory (never a legal
+        // marker) with content no preparation may touch.
+        std::fs::create_dir_all(&marker).unwrap();
+        let inside = marker.join("content");
+        std::fs::write(&inside, b"untouched").unwrap();
+        assert!(
+            marker.is_dir(),
+            "the unsafe fixture is in place: {marker:?}"
+        );
+
+        let kubeconfig = tempfile::NamedTempFile::new().unwrap();
+        let refused = cluster_uid_command(kubeconfig.path())
+            .expect_err("an unsafe marker refuses the acquisition");
+        let msg = format!("{refused}");
+        assert!(
+            msg.contains("kubectl no-cache marker"),
+            "the refusal names the marker: {msg}"
+        );
+        assert!(
+            msg.contains("a directory"),
+            "the typed cause is preserved: {msg}"
+        );
+        assert!(marker.is_dir(), "the unsafe entry is left as it stands");
+        assert_eq!(
+            std::fs::read(&inside).unwrap(),
+            b"untouched",
+            "its content is untouched"
+        );
+    }
+
+    /// A custom-binary run whose marker preparation fails launches nothing:
+    /// `get_json` returns the existing `CliError::Other` carrying the
+    /// preparation cause's formatted text (that variant records no typed
+    /// source) with the fake's log still empty, and the best-effort cleanup
+    /// keeps the pod recorded for the interrupt's cleanup, exactly as a
+    /// delete that failed does.
+    #[cfg(unix)]
+    #[test]
+    fn a_custom_run_without_its_marker_launches_nothing_and_keeps_its_record() {
+        let Some(marker) = scenario_refusal(stringify!(
+            a_custom_run_without_its_marker_launches_nothing_and_keeps_its_record
+        )) else {
+            return;
+        };
+        std::fs::create_dir_all(&marker).unwrap();
+        assert!(
+            marker.is_dir(),
+            "the unsafe fixture is in place: {marker:?}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("argv");
+        let k = stub_kubectl(
+            &dir,
+            &format!("echo \"$@\" >> {log}\nexit 0", log = log.display()),
+        );
+        let refused = k
+            .get_json(&["get", "pods", "-n", "prod"])
+            .expect_err("an unsafe marker refuses the read");
+        let msg = format!("{refused}");
+        assert!(
+            msg.contains("prepare the kubectl no-cache marker"),
+            "the refusal carries the preparation cause's text (CliError::Other \
+             records no typed source): {msg}"
+        );
+        assert!(!log.exists(), "nothing was launched: the fake never ran");
+
+        use helper_interrupt::Origin;
+        let created = k
+            .helpers
+            .begin_apply(&k.kubeconfig, "prod", "helper")
+            .unwrap();
+        created.answered(Origin::Created("u-1".into()));
+        k.delete_pod_best_effort("helper", "prod");
+        assert_eq!(
+            k.helpers.origin_of("prod", "helper"),
+            Some(Origin::Created("u-1".into())),
+            "the best-effort cleanup keeps the pod recorded when it cannot run"
+        );
+        assert!(!log.exists(), "the cleanup launched nothing either");
     }
 
     /// An `ExitStatus` that exited with `code`, on either platform.

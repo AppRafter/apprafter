@@ -18,7 +18,7 @@ mod common;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chrono::{Duration, SecondsFormat, Utc};
 use common::spawn::Spawn;
@@ -143,12 +143,7 @@ impl Sandbox {
                 )),
             }
         }
-        let script = format!(
-            "#!/bin/sh\necho \"$*\" >> '{log}'\ncase \"$*\" in\n{arms}  *)\n    \
-             echo 'Error from server (NotFound): the server could not find the requested \
-             resource' >&2\n    exit 1 ;;\nesac\n",
-            log = self.path("kubectl.log").display()
-        );
+        let script = kubectl_script(&self.path("kubectl.log"), &arms);
         let kubectl = bin.join("kubectl");
         fs::write(&kubectl, script).unwrap();
         fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o755)).unwrap();
@@ -169,13 +164,102 @@ impl Sandbox {
         )
     }
 
+    /// The recorded calls, normalized through the actual normalizer against
+    /// this child's owned store marker: the pair is validated no-follow,
+    /// pinned to exactly `store/run/kubectl-no-cache`, and both cache tokens
+    /// are consumed — what comes back is the argv the scenarios have always
+    /// matched.
     fn kubectl_calls(&self) -> Vec<String> {
+        let expected = self.spawn.store().join("run").join("kubectl-no-cache");
         fs::read_to_string(self.path("kubectl.log"))
             .unwrap_or_default()
             .lines()
-            .map(str::to_string)
+            .map(|line| normalized_call(line, &expected))
             .collect()
     }
+}
+
+/// The actual normalizer, shared by [`Sandbox::kubectl_calls`] and the
+/// direct owned-fake verification below: `raw_line` must lead with exactly
+/// one `--cache-dir` pair naming `expected_marker` — read no-follow and
+/// validated as the ordinary empty absolute file by [`retained_marker`],
+/// then pinned to the independently known expected path — and the returned
+/// argv has BOTH cache tokens consumed, leaving the verbs and arguments the
+/// scenarios have always matched, unchanged.
+fn normalized_call(raw_line: &str, expected_marker: &Path) -> String {
+    let marker = retained_marker(raw_line);
+    assert_eq!(
+        marker,
+        expected_marker,
+        "the recorded pair must name the expected marker ({}): {raw_line}",
+        expected_marker.display()
+    );
+    let mut parts = raw_line.split(' ');
+    assert_eq!(
+        parts.next(),
+        Some("--cache-dir"),
+        "the pair leads: {raw_line}"
+    );
+    parts.next(); // the marker path: exactly the second cache token leaves
+    parts.collect::<Vec<_>>().join(" ")
+}
+
+/// The marker behind a recorded cache pair, checked for real: the recorded
+/// path must be absolute and — read no-follow through `symlink_metadata`,
+/// which a shell `[ -f ]` inside the fake is not — an ordinary, empty,
+/// retained file (ADR 0072). Returns the recorded marker path for the
+/// caller's pin; the pin itself lives in [`normalized_call`].
+fn retained_marker(raw_line: &str) -> PathBuf {
+    assert_eq!(
+        raw_line.matches("--cache-dir").count(),
+        1,
+        "exactly one cache flag per recorded call: {raw_line}"
+    );
+    let mut parts = raw_line.split(' ');
+    assert_eq!(
+        parts.next(),
+        Some("--cache-dir"),
+        "the pair leads: {raw_line}"
+    );
+    let recorded = parts
+        .next()
+        .expect("the pair names a marker path: {raw_line}");
+    let path = PathBuf::from(recorded);
+    assert!(
+        path.is_absolute(),
+        "the stamped marker path is absolute: {recorded}"
+    );
+    let meta = std::fs::symlink_metadata(&path)
+        .unwrap_or_else(|e| panic!("the marker at {recorded} cannot be read no-follow: {e}"));
+    assert!(
+        !meta.file_type().is_symlink(),
+        "the marker at {recorded} is a link, not an ordinary file"
+    );
+    assert!(
+        meta.file_type().is_file(),
+        "the marker at {recorded} is not an ordinary file"
+    );
+    assert_eq!(meta.len(), 0, "the marker at {recorded} is not empty");
+    path
+}
+
+/// The fake kubectl's shell text: the raw argv — the mandatory cache pair
+/// included — is logged first, then the pair is asserted (exactly one flag, a
+/// marker file behind it) and shifted off, so the scenario arms match the
+/// verbs they always matched (ADR 0072, the CLI's no-cache marker).
+fn kubectl_script(log: &Path, arms: &str) -> String {
+    format!(
+        "#!/bin/sh\necho \"$*\" >> '{log}'\n\
+         if [ \"$1\" != \"--cache-dir\" ] || [ $# -lt 3 ]; then\n    \
+         echo 'the mandatory --cache-dir pair did not lead the arguments' >&2\n    \
+         exit 1\nfi\n\
+         [ -f \"$2\" ] || {{ echo 'the cache pair names no marker file' >&2; exit 1; }}\n\
+         shift 2\ncase \"$*\" in\n{arms}  *)\n    \
+         echo 'Error from server (NotFound): the server could not find the requested \
+         resource' >&2\n    exit 1 ;;\nesac\n",
+        log = log.display(),
+        arms = arms,
+    )
 }
 
 fn rfc3339(at: chrono::DateTime<Utc>) -> String {
@@ -481,4 +565,167 @@ fn app_status_is_quiet_once_the_provisioner_has_written_the_claims_status_since(
         at(APP_CLAIMS).is_some() && at(APP_CLAIMS) < at(APP_CLAIM_EVENTS),
         "the claims, then their Events: {calls:#?}"
     );
+}
+
+/// The adapted fake itself, verified without the Spawn suite: the generated
+/// script insists on the mandatory cache pair (ADR 0072) — the raw argv is
+/// logged with the pair, a call without the pair refuses before any scenario
+/// arm matches, and the pair is shifted off so the arms see the verbs. The
+/// script is run by its owned absolute path; no app, no HOME or PATH change.
+#[test]
+fn the_fake_kubectl_insists_on_the_mandatory_cache_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("kubectl.log");
+    let marker = dir
+        .path()
+        .join("apprafter-config")
+        .join("run")
+        .join("kubectl-no-cache");
+    fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    fs::write(&marker, b"").unwrap();
+    let fake = dir.path().join("kubectl");
+    fs::write(
+        &fake,
+        kubectl_script(&log, "  'get events')\n    echo '[]'\n    exit 0 ;;\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let with_pair = std::process::Command::new(&fake)
+        .arg("--cache-dir")
+        .arg(&marker)
+        .args(["get", "events"])
+        .output()
+        .unwrap();
+    assert!(
+        with_pair.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&with_pair.stdout),
+        String::from_utf8_lossy(&with_pair.stderr)
+    );
+    let logged = fs::read_to_string(&log).unwrap();
+    // One recorded line: the line-oriented normalizer takes it without the
+    // file's trailing newline.
+    let logged = logged.trim_end();
+    assert!(
+        logged.starts_with(&format!("--cache-dir {} get events", marker.display())),
+        "the raw argv is logged with the pair: {logged}"
+    );
+    // The actual normalizer runs against the fake's record: the marker it
+    // names is the owned, absolute, no-follow ordinary empty file, and the
+    // normalized argv is EXACTLY the verbs — both cache tokens consumed.
+    assert_eq!(retained_marker(&logged), marker);
+    assert_eq!(normalized_call(&logged, &marker), "get events");
+
+    fs::write(&log, b"").unwrap();
+    let without_pair = std::process::Command::new(&fake)
+        .args(["get", "events"])
+        .output()
+        .unwrap();
+    assert!(
+        !without_pair.status.success(),
+        "a call without the pair is refused"
+    );
+    assert!(
+        String::from_utf8_lossy(&without_pair.stderr)
+            .contains("the mandatory --cache-dir pair did not lead the arguments"),
+        "the refusal names the missing pair: {}",
+        String::from_utf8_lossy(&without_pair.stderr)
+    );
+    // The raw argv is logged BEFORE the pair check (log-then-assert), so a
+    // refused call leaves its pair-less argv on the record — which is what
+    // `kubectl_calls` would refuse when reading it back.
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        "get events\n",
+        "the refused call is logged raw, without any pair"
+    );
+
+    // Meaningful negatives through the same helper, each against an OWNED
+    // unsafe entry whose bytes stay untouched:
+    // 1. a symlink at the marker path — no-follow is the whole point.
+    let target = dir.path().join("link-target");
+    fs::write(&target, b"real").unwrap();
+    fs::remove_file(&marker).unwrap();
+    std::os::unix::fs::symlink(&target, &marker).unwrap();
+    let refused = refused_retained_marker(&logged);
+    assert!(
+        refused.contains("is a link"),
+        "the link is refused no-follow: {refused}"
+    );
+    assert!(
+        marker.symlink_metadata().unwrap().file_type().is_symlink(),
+        "the owned symlink stands as it was"
+    );
+    assert_eq!(
+        fs::read(&target).unwrap(),
+        b"real",
+        "the target's bytes are untouched"
+    );
+
+    // 2. a nonempty ordinary file — the empty predicate refuses it.
+    fs::remove_file(&marker).unwrap();
+    fs::write(&marker, b"left in place").unwrap();
+    let refused = refused_retained_marker(&logged);
+    assert!(refused.contains("is not empty"), "{refused}");
+    assert_eq!(
+        fs::read(&marker).unwrap(),
+        b"left in place",
+        "the refused entry's bytes are untouched"
+    );
+
+    // 3. a DIFFERENT owned empty ordinary marker does not satisfy the
+    // expected root: the actual normalizer refuses the pin, and both
+    // fixtures are untouched.
+    fs::write(&marker, b"").unwrap();
+    let wrong_root = dir.path().join("other-config").join("run");
+    fs::create_dir_all(&wrong_root).unwrap();
+    let wrong = wrong_root.join("kubectl-no-cache");
+    fs::write(&wrong, b"").unwrap();
+    let refused = refused_normalized(&logged, &wrong);
+    assert!(
+        refused.contains("the expected marker"),
+        "a wrong owned empty marker is refused by the pin: {refused}"
+    );
+    assert_eq!(
+        fs::read(&wrong).unwrap(),
+        b"",
+        "the wrong fixture is untouched"
+    );
+    assert_eq!(
+        fs::read(&marker).unwrap(),
+        b"",
+        "the real marker is untouched"
+    );
+}
+
+/// [`retained_marker`]'s panic message for an entry it must refuse — the
+/// negative-proof form of the same assertion (a refusal, never a repair).
+fn refused_retained_marker(raw_line: &str) -> String {
+    refusal_of(|| retained_marker(raw_line).to_string_lossy().into_owned())
+}
+
+/// [`normalized_call`]'s panic message when the expected-marker pin must
+/// refuse — the negative-proof form of the shared normalizer.
+fn refused_normalized(raw_line: &str, expected: &Path) -> String {
+    refusal_of(|| normalized_call(raw_line, expected))
+}
+
+/// Runs `try_it` expecting its panic: the refusal text is the proof, and a
+/// run that does NOT panic fails the caller ("refused, not accepted").
+fn refusal_of(try_it: impl FnOnce() -> String) -> String {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(try_it))
+        .err()
+        .map(|payload| {
+            payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| {
+                    payload
+                        .downcast_ref::<&'static str>()
+                        .map(|s| (*s).to_string())
+                })
+                .unwrap_or_else(|| "an unnamed refusal".to_string())
+        })
+        .expect("the unsafe marker must be refused, not accepted")
 }

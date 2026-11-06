@@ -50,6 +50,7 @@ use backup_core::helper_pod::{
 };
 use backup_core::KubeExec;
 use base64::Engine as _;
+use cli_core::kubectl_cache::process_env;
 use cli_core::{CliError, Result};
 use cli_providers::backup::images::{pg_helper_image, VOLUME_IMAGE};
 use cli_providers::backup::manifest::BackupManifest;
@@ -2679,6 +2680,26 @@ fn run_pg_restore(
     Ok(())
 }
 
+/// The literal `kubectl` command of [`wait_pg_reachable`]'s probe, built
+/// through the shared prepared factory (ADR 0072): the ambient snapshot and
+/// the marker preparation happen before this returns, so the command already
+/// carries exactly one nonempty `--cache-dir` pair when the caller's
+/// arguments and `KUBECONFIG` are appended. The literal program is kept
+/// exactly as given. Extracted so a test can inspect the production-built
+/// command without launching it; there is no second, test-only builder.
+fn psql_probe_command(
+    pod: &str,
+    ns: &str,
+    conn: &PgConnection,
+    kubeconfig: &Path,
+) -> std::result::Result<std::process::Command, process_env::ProcessEnvError> {
+    let mut command = process_env::command("kubectl")?;
+    command
+        .args(psql_probe_args(pod, ns, conn))
+        .env("KUBECONFIG", kubeconfig);
+    Ok(command)
+}
+
 /// Poll a real connection to the TARGET database inside an already-running
 /// helper pod until it succeeds, or a bounded timeout elapses. `PGPASSWORD` is
 /// already in the pod env (read from the connection Secret by reference).
@@ -2693,11 +2714,14 @@ fn wait_pg_reachable(pod: &str, ns: &str, conn: &PgConnection, kubeconfig: &Path
     const MAX_ATTEMPTS: u32 = 90; // ~3 min at 2s spacing
     const SPACING: std::time::Duration = std::time::Duration::from_secs(2);
     poll_pg_reachable(MAX_ATTEMPTS, SPACING, conn, &mut || {
-        let out = std::process::Command::new("kubectl")
-            .args(psql_probe_args(pod, ns, conn))
-            .env("KUBECONFIG", kubeconfig)
-            .output()
-            .noted();
+        let out = psql_probe_command(pod, ns, conn, kubeconfig)
+            .map_err(|e| format!("the kubectl no-cache marker could not be prepared: {e}"))
+            .and_then(|mut prepared| {
+                prepared
+                    .output()
+                    .noted()
+                    .map_err(|e| format!("kubectl exec psql failed to spawn: {e}"))
+            });
         match out {
             Ok(o) if o.status.success() => Ok(()),
             Ok(o) => Err(format!(
@@ -2705,7 +2729,7 @@ fn wait_pg_reachable(pod: &str, ns: &str, conn: &PgConnection, kubeconfig: &Path
                 String::from_utf8_lossy(&o.stdout),
                 String::from_utf8_lossy(&o.stderr)
             )),
-            Err(e) => Err(format!("kubectl exec psql failed to spawn: {e}")),
+            Err(e) => Err(e),
         }
     })
 }
@@ -6957,6 +6981,53 @@ mod tests {
             db: "claim_demo_db".into(),
             secret: "db-conn".into(),
         }
+    }
+
+    /// The literal `kubectl` of [`wait_pg_reachable`]'s probe, inspected
+    /// without being launched: the production builder's command keeps the
+    /// literal program and this probe's exact arguments, carries
+    /// `KUBECONFIG` — and leads with exactly one mandatory cache pair naming
+    /// the owned root's prepared marker (ADR 0072). The child process of the
+    /// shared owned-root harness carries `APPRAFTER_CONFIG_DIR`; the parent
+    /// asserts the marker the factory prepared there.
+    #[test]
+    fn the_psql_probe_command_carries_the_mandatory_cache_pair() {
+        use crate::commands::backup::no_cache_scenario;
+        let scenario = stringify!(the_psql_probe_command_carries_the_mandatory_cache_pair);
+        let marker = match no_cache_scenario::scenario_scratch(scenario) {
+            Some(scratch) => no_cache_scenario::marker_path(&scratch),
+            None => {
+                let scratch = no_cache_scenario::run(
+                    scenario,
+                    &format!("commands::restore::tests::{scenario}"),
+                );
+                no_cache_scenario::assert_marker_prepared(scratch.path());
+                return;
+            }
+        };
+        let conn = pg_conn();
+        let kubeconfig = tempfile::NamedTempFile::new().unwrap();
+        let command = psql_probe_command("ld-pg-db", "demo", &conn, kubeconfig.path())
+            .expect("the prepared command");
+        assert_eq!(
+            command.get_program(),
+            "kubectl",
+            "the literal is kept as given"
+        );
+        let rest = no_cache_scenario::assert_cache_pair(command.get_args(), &marker);
+        assert_eq!(
+            rest,
+            psql_probe_args("ld-pg-db", "demo", &conn)
+                .iter()
+                .map(|arg| (*arg).to_string())
+                .collect::<Vec<_>>()
+        );
+        let kubeconfig_env = command
+            .get_envs()
+            .find(|(key, _)| *key == std::ffi::OsStr::new("KUBECONFIG"))
+            .and_then(|(_, value)| value)
+            .expect("the probe targets the caller's cluster");
+        assert_eq!(kubeconfig_env, kubeconfig.path().as_os_str());
     }
 
     /// L3: the connection Secret name comes from the REGENERATED claim. A claim

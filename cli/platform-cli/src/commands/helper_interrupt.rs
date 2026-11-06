@@ -125,7 +125,7 @@ use std::io::Write as _;
 use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{ExitStatus, Output, Stdio};
 #[cfg(unix)]
 use std::sync::atomic::AtomicPtr;
 #[cfg(windows)]
@@ -137,6 +137,7 @@ use std::sync::{Arc, LazyLock, Mutex, Once};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use cli_core::kubectl_cache::process_env;
 use cli_core::{CliError, Result};
 
 /// The most the whole stop may take, from the signal to the exit.
@@ -530,7 +531,18 @@ fn kubectl_bounded(
     if left.is_zero() {
         return None;
     }
-    let mut child = Command::new(kubectl)
+    // The one acquisition boundary (ADR 0072): the ambient snapshot and the
+    // marker preparation happen before anything is spawned, and the command
+    // already carries exactly one nonempty `--cache-dir` pair when this
+    // caller's arguments, environment and streams are appended. The program —
+    // the caller's custom or resolved binary — is kept exactly as given.
+    let mut child = match process_env::command(kubectl) {
+        Ok(prepared) => prepared,
+        // No marker, no launch: the run never started, which reads below
+        // exactly as the kubectl that could not be started always did.
+        Err(_) => return None,
+    };
+    let mut child = child
         .args(args)
         .arg(format!("--request-timeout={}s", left.as_secs().max(1)))
         .env("KUBECONFIG", kubeconfig)
@@ -1203,6 +1215,7 @@ fn private_copy(bytes: &[u8]) -> std::io::Result<PrivateCopy> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     fn kubeconfig() -> tempfile::NamedTempFile {
         let f = tempfile::NamedTempFile::new().unwrap();
@@ -1370,11 +1383,20 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let path = dir.path().join("kubectl-stub");
         let log = dir.path().join("log");
+        // The mandatory cache pair leads every production argv (ADR 0072).
+        // The fake asserts it — exactly one flag, a marker file behind it —
+        // before it shifts the pair off and matches the verbs, and the raw
+        // argv is logged before either, so assertions see the pair.
         std::fs::write(
             &path,
             format!(
                 "#!/bin/sh\ncase \"$1\" in __probe) exit 0;; esac\n\
                  echo \"$@\" >> {log}\n\
+                 if [ \"$1\" != \"--cache-dir\" ] || [ $# -lt 3 ]; then\n\
+                 echo 'the mandatory --cache-dir pair did not lead the arguments' >&2\n\
+                 exit 1\nfi\n\
+                 [ -f \"$2\" ] || {{ echo 'the cache pair names no marker file' >&2; exit 1; }}\n\
+                 shift 2\n\
                  case \"$1\" in\n\
                  delete) cat >> {log}; echo >> {log}; {delete_answer};;\n\
                  esac",
@@ -1403,9 +1425,51 @@ mod tests {
         Instant::now() + Duration::from_secs(10)
     }
 
+    /// This module's factory-reaching scenarios run through the shared
+    /// owned-root harness (`backup::no_cache_scenario`): this same test
+    /// binary re-executed `--exact`, with `APPRAFTER_CONFIG_DIR` at an owned
+    /// absolute root — never the parent's environment, never a real default
+    /// store. The parent asserts the marker the child's factory prepared.
+    fn scenario_marker(scenario: &str) -> Option<std::path::PathBuf> {
+        use crate::commands::backup::no_cache_scenario;
+        match no_cache_scenario::scenario_scratch(scenario) {
+            Some(scratch) => Some(no_cache_scenario::marker_path(&scratch)),
+            None => {
+                let scratch = no_cache_scenario::run(
+                    scenario,
+                    &format!("commands::helper_interrupt::tests::{scenario}"),
+                );
+                no_cache_scenario::assert_marker_prepared(scratch.path());
+                None
+            }
+        }
+    }
+
+    /// Like [`scenario_marker`], for a scenario whose child ends in a typed
+    /// refusal: the parent runs the child and asserts nothing about the
+    /// marker (the child plants and checks the unsafe fixture itself).
+    fn scenario_refusal(scenario: &str) -> Option<std::path::PathBuf> {
+        use crate::commands::backup::no_cache_scenario;
+        match no_cache_scenario::scenario_scratch(scenario) {
+            Some(scratch) => Some(no_cache_scenario::marker_path(&scratch)),
+            None => {
+                no_cache_scenario::run(
+                    scenario,
+                    &format!("commands::helper_interrupt::tests::{scenario}"),
+                );
+                None
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_created_pod_is_deleted_by_uid_without_being_read() {
+        let Some(marker) = scenario_marker(stringify!(
+            a_created_pod_is_deleted_by_uid_without_being_read
+        )) else {
+            return;
+        };
         let dir = tempfile::tempdir().unwrap();
         let kubectl = stub(&dir, "exit 0");
         let kc = kubeconfig();
@@ -1420,10 +1484,16 @@ mod tests {
         assert_eq!(line, "  deleted helper pod demo/bk-pg-db");
         let log = log(&dir);
         assert!(!log.contains("get pod"), "{log}");
+        // The mandatory cache pair leads the recorded argv, exactly once, at
+        // the owned root's marker (ADR 0072); asserted, then read past for
+        // this site's own delete shape.
+        assert_eq!(log.matches("--cache-dir").count(), 1, "{log}");
         assert!(
-            log.starts_with(
-                "delete --raw /api/v1/namespaces/demo/pods/bk-pg-db -f - --request-timeout="
-            ),
+            log.starts_with(&format!(
+                "--cache-dir {} delete --raw /api/v1/namespaces/demo/pods/bk-pg-db \
+                 -f - --request-timeout=",
+                marker.display()
+            )),
             "{log}"
         );
         let body: serde_json::Value = serde_json::from_str(log.lines().nth(1).unwrap()).unwrap();
@@ -1482,6 +1552,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_delete_refused_by_its_precondition_or_of_a_gone_pod_is_reported_as_such() {
+        let Some(_) = scenario_marker(stringify!(
+            a_delete_refused_by_its_precondition_or_of_a_gone_pod_is_reported_as_such
+        )) else {
+            return;
+        };
         let kc = kubeconfig();
         let dir = tempfile::tempdir().unwrap();
         let kubectl = stub(
@@ -1542,6 +1617,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_kubectl_that_hangs_is_killed_at_the_deadline() {
+        let Some(_) = scenario_marker(stringify!(a_kubectl_that_hangs_is_killed_at_the_deadline))
+        else {
+            return;
+        };
         let kc = kubeconfig();
         let dir = tempfile::tempdir().unwrap();
         let kubectl = stub(&dir, "exec sleep 30");
@@ -1772,6 +1851,11 @@ mod tests {
         wait_until_executable(&bin.join("kubectl"));
         let kc = dir.path().join("kubeconfig");
         std::fs::write(&kc, "apiVersion: v1\nkind: Config\n").unwrap();
+        // The child owns its config root: the stop's kubectl run goes through
+        // the production factory, whose marker is prepared there — never in a
+        // real default store, never in the parent's environment.
+        let config_root = dir.path().join("config-root");
+        std::fs::create_dir_all(&config_root).unwrap();
 
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -1782,6 +1866,7 @@ mod tests {
                 "--test-threads=1",
             ])
             .env("APPRAFTER_INTERRUPT_CHILD_KUBECONFIG", &kc)
+            .env("APPRAFTER_CONFIG_DIR", &config_root)
             .env("TMPDIR", tmp.path())
             .env(
                 "PATH",
@@ -1852,10 +1937,15 @@ mod tests {
         );
         assert_eq!(copies(), Vec::<String>::new(), "{stderr}");
         // The stop was in its delete, through the copy, when the second
-        // signal came.
+        // signal came: the mandatory cache pair led the recorded argv, at the
+        // child's owned root (ADR 0072).
         let log = log(&stub_dir);
+        let marker = config_root.join("run").join("kubectl-no-cache");
         assert!(
-            log.starts_with("delete --raw /api/v1/namespaces/demo/pods/bk-pg-db -f -"),
+            log.starts_with(&format!(
+                "--cache-dir {} delete --raw /api/v1/namespaces/demo/pods/bk-pg-db -f -",
+                marker.display()
+            )),
             "{log}"
         );
     }
@@ -1869,6 +1959,53 @@ mod tests {
                 _ => break,
             }
         }
+    }
+
+    /// A cleanup whose marker preparation fails launches nothing: the fake's
+    /// log stays empty, the pod is named for deleting by hand with the same
+    /// wording a kubectl that could not be started always produced, and the
+    /// unsafe owned entry is left exactly as it was (ADR 0072: no launch
+    /// without its blocker).
+    #[cfg(unix)]
+    #[test]
+    fn a_cleanup_without_its_marker_launches_nothing_and_leaves_the_pod() {
+        let Some(marker) = scenario_refusal(stringify!(
+            a_cleanup_without_its_marker_launches_nothing_and_leaves_the_pod
+        )) else {
+            return;
+        };
+        // Owned unsafe fixture, checked first: a directory (never a legal
+        // marker) with content no preparation may touch.
+        std::fs::create_dir_all(&marker).unwrap();
+        let inside = marker.join("content");
+        std::fs::write(&inside, b"untouched").unwrap();
+        assert!(
+            marker.is_dir(),
+            "the unsafe fixture is in place: {marker:?}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let kubectl = stub(&dir, "exit 0");
+        let kc = kubeconfig();
+        let line = clean_one(
+            &kubectl,
+            kc.path(),
+            "demo",
+            "bk-pg-db",
+            &Origin::Created("u-1".into()),
+            soon(),
+        );
+        assert!(
+            line.starts_with("  ran out of time deleting helper pod demo/bk-pg-db"),
+            "{line}"
+        );
+        assert_eq!(log(&dir), "", "nothing was launched");
+        assert!(marker.is_dir(), "the unsafe entry is left as it stands");
+        assert_eq!(
+            std::fs::read(&inside).unwrap(),
+            b"untouched",
+            "its content is untouched"
+        );
     }
 
     /// The child process of the test above, and nothing else: it installs
@@ -1899,6 +2036,11 @@ mod tests {
     fn console_child(name: &str, tmp: &Path, env: &[(&str, &Path)]) -> std::process::Child {
         use std::os::windows::process::CommandExt as _;
         use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
+        // The child owns its config root: any kubectl its stop runs goes
+        // through the production factory's marker there, never in a real
+        // default store.
+        let config_root = tmp.join("config-root");
+        std::fs::create_dir_all(&config_root).unwrap();
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .args([
@@ -1910,6 +2052,7 @@ mod tests {
             ])
             .env("TMP", tmp)
             .env("TEMP", tmp)
+            .env("APPRAFTER_CONFIG_DIR", &config_root)
             .creation_flags(CREATE_NEW_PROCESS_GROUP)
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
