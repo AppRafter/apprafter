@@ -15,6 +15,7 @@ import { PageHeader } from '../../components/PageHeader';
 import { StatePanel } from '../../components/StatePanel';
 import { uiErrorOf } from '../../ipc/api';
 import type { TargetListReport } from '../../ipc/generated/TargetListReport';
+import type { TargetPulse } from '../../ipc/generated/TargetPulse';
 import {
   SECURITY_LINK,
   SECURITY_LINK_NAME,
@@ -37,9 +38,21 @@ export interface TargetsPageProps {
   readonly onRemoved: (name: string) => void;
   /** Shows the Security page: the line's link (WI-476). */
   readonly onSecurity: () => void;
+  /**
+   * The notifier's pulse per target (WI-839), from the Shell's one query; absent while that
+   * query has not answered in this session. Matched to each card by the target's name; no
+   * pulse is ever asked for, subscribed or derived here.
+   */
+  readonly pulses?: readonly TargetPulse[] | undefined;
 }
 
-export function TargetsPage({ onOpen, openTargets, onRemoved, onSecurity }: TargetsPageProps) {
+export function TargetsPage({
+  onOpen,
+  openTargets,
+  onRemoved,
+  onSecurity,
+  pulses,
+}: TargetsPageProps) {
   const list = useTargetList();
   const [failure, showFailure] = useShownFailure();
   const makeDefault = useMakeDefault(showFailure);
@@ -76,6 +89,7 @@ export function TargetsPage({ onOpen, openTargets, onRemoved, onSecurity }: Targ
         <Store
           report={list.data}
           openTargets={openTargets}
+          pulses={pulses}
           onOpen={onOpen}
           onMakeDefault={onMakeDefault}
           onRemove={onRemove}
@@ -88,12 +102,14 @@ export function TargetsPage({ onOpen, openTargets, onRemoved, onSecurity }: Targ
 function Store({
   report,
   openTargets,
+  pulses,
   onOpen,
   onMakeDefault,
   onRemove,
 }: {
   report: TargetListReport;
   openTargets: ReadonlySet<string>;
+  pulses?: readonly TargetPulse[] | undefined;
   onOpen: (name: string) => void;
   onMakeDefault: (name: string) => void;
   onRemove: (name: string) => void;
@@ -128,6 +144,7 @@ function Store({
             key={target.name}
             target={target}
             open={openTargets.has(target.name)}
+            pulse={pulses?.find((pulse) => pulse.target === target.name)}
             onOpen={onOpen}
             onMakeDefault={onMakeDefault}
           />

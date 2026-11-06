@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
 // The open targets as tabs (brief §2): health dot (unknown until the notifier measures it,
-// D.5), name, approvals badge (hidden at zero), close; and "+" for the Targets view. A spinner
-// replaces the dot while an operation runs on that target.
+// D.5), name, approvals badge (hidden at zero, ? when the count is unknown), close; and "+"
+// for the Targets view. A spinner replaces the dot while an operation runs on that target;
+// the badge stands beside it (WI-839). The pulse facts arrive as props from the Shell's one
+// notifier query, matched by the target's name — never the tab key — and none are derived
+// here. The projection runs even when the Shell has no answer: a missing pulse is projected
+// too, so silence is never read as a healthy zero or a badge-less tab. The tab's accessible
+// name stays the target's name, pinned by aria-label, while its accessible description
+// (aria-describedby, a stable id from the tab key) says the projected pulse — or the running
+// operation — the exact approval count, reason, or its absence, and the native last check;
+// the same sentence is the pointer's title. A live fact never renames a tab, it describes it.
 //
 // A tab is 184px and shrinks to 96px when the strip is full; past that the strip scrolls
 // sideways, and the shown tab is scrolled into view, so every tab stays reachable and its close
@@ -12,17 +20,37 @@
 // it for the last, "+" for the only one). Mod+W is not offered: on macOS the app menu's Close
 // Window holds it. Each tab controls its view, the tab panel with tabPanelId(key).
 import { type KeyboardEvent, useEffect, useRef } from 'react';
-import { Badge } from '../components/Badge';
+import { ApprovalsBadge } from '../components/ApprovalsBadge';
 import { Dot } from '../components/Dot';
 import { IconButton } from '../components/IconButton';
 import { PlusIcon, SpinnerGapIcon, XIcon } from '../components/icons';
 import type { Os } from '../ipc/generated/Os';
+import type { TargetPulse } from '../ipc/generated/TargetPulse';
+import { projectTargetPulse, type TargetPulseView } from '../state/pulsePresentation';
 import type { TargetTab, View } from '../state/session';
 import { shortcutHint } from '../state/shortcuts';
 
-/** The id of a tab's tab element, and of the panel (its view) it controls. */
+/** The id of a tab's tab element, its description, and of the panel (its view) it controls. */
 export const tabId = (key: string) => `tab-${key}`;
+export const tabDescId = (key: string) => `tab-desc-${key}`;
 export const tabPanelId = (key: string) => `tabpanel-${key}`;
+
+/**
+ * The tab's whole native sentence (WI-839): the projected pulse — or, while an operation
+ * runs, the spinner in its place — then the approval count exactly as known, named, or
+ * unavailable (a known zero is said, its badge stays hidden), and the native last check.
+ * Every word is the projection's or the producer's; nothing is inferred, timed or derived.
+ */
+const tabDescription = (running: boolean, pulseView: TargetPulseView): string => {
+  const status = running ? 'An operation is running' : pulseView.label;
+  const approvals =
+    pulseView.approvals === null
+      ? (pulseView.approvalsUnknownReason ?? 'Approval count unavailable')
+      : pulseView.approvals > 0
+        ? `${pulseView.approvals} approvals waiting`
+        : 'no approvals waiting';
+  return `${status} · ${approvals} · ${pulseView.checkedAtLabel}`;
+};
 
 export interface TabStripProps {
   tabs: readonly TargetTab[];
@@ -30,8 +58,12 @@ export interface TabStripProps {
   os: Os;
   /** Targets with an operation running. */
   running: ReadonlySet<string>;
-  /** Approvals waiting per target (the notifier, D.5); none until then. */
-  approvals?: (target: string) => number;
+  /**
+   * The notifier's pulse per target (WI-839), from the Shell's one query; absent while that
+   * query has not answered in this session. The projection runs regardless: a missing pulse
+   * is projected too, so silence never reads as a healthy zero.
+   */
+  pulses?: readonly TargetPulse[] | undefined;
   onShow: (view: View) => void;
   onClose: (key: string) => void;
   onNewTab: () => void;
@@ -44,7 +76,7 @@ export function TabStrip({
   view,
   os,
   running,
-  approvals = () => 0,
+  pulses,
   onShow,
   onClose,
   onNewTab,
@@ -99,6 +131,13 @@ export function TabStrip({
       <div className="tabs" role="tablist" aria-label="Open clusters">
         {tabs.map((tab, index) => {
           const selected = tab.key === shown;
+          // The pulse is matched by the target's name; a tab keeps its identity when the
+          // name it shows changes, and the pulse follows the name, never the key (WI-839).
+          // A missing pulse is projected too: unavailable stays visible, never a healthy 0.
+          const pulse = pulses?.find((candidate) => candidate.target === tab.target);
+          const pulseView = projectTargetPulse(pulse);
+          const busy = running.has(tab.target);
+          const description = tabDescription(busy, pulseView);
           return (
             <div key={tab.key} className="tab" data-selected={selected || undefined}>
               <button
@@ -109,6 +148,9 @@ export function TabStrip({
                 type="button"
                 role="tab"
                 id={tabId(tab.key)}
+                aria-label={tab.target}
+                aria-describedby={tabDescId(tab.key)}
+                title={description}
                 aria-selected={selected}
                 aria-controls={tabPanelId(tab.key)}
                 tabIndex={tab.key === stop ? 0 : -1}
@@ -116,15 +158,21 @@ export function TabStrip({
                 onClick={() => onShow({ kind: 'tab', key: tab.key })}
                 onKeyDown={(event) => onKeyDown(event, index)}
               >
-                {running.has(tab.target) ? (
+                {busy ? (
                   <span className="tab-status" role="img" aria-label="An operation is running">
                     <SpinnerGapIcon className="spin" aria-hidden="true" />
                   </span>
                 ) : (
-                  <Dot />
+                  <Dot tone={pulseView.tone} label={pulseView.label} />
                 )}
                 <span className="tab-name">{tab.target}</span>
-                <Badge count={approvals(tab.target)} label="approvals waiting" />
+                <ApprovalsBadge
+                  count={pulseView.approvals}
+                  reason={pulseView.approvalsUnknownReason}
+                />
+                <span id={tabDescId(tab.key)} className="sr-only">
+                  {description}
+                </span>
               </button>
               <IconButton
                 label={`Close ${tab.target}`}

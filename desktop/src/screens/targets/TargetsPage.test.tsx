@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
 // The Targets page on the mock IPC: target_list, the reversible use plan run at once, and an
-// unreadable target's removal through the destructive plan (WI-458).
+// unreadable target's removal through the destructive plan (WI-458). WI-839: pulses handed in
+// as props reach the cards matched by the target's name; a target without one stays honestly
+// unavailable, and the page itself runs no notifier read of its own.
 import { afterEach, beforeEach, expect, mock, test } from 'bun:test';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { act, screen, waitFor, within } from '@testing-library/react';
 import * as api from '../../ipc/api';
 import { endedAwaySnapshot, resetEndedAway } from '../../ipc/away';
+import type { TargetPulse } from '../../ipc/generated/TargetPulse';
 import { resetLifecycle, sessionLocked } from '../../ipc/lifecycle';
 import { installMockIpc, mockTargetStore } from '../../ipc/mock';
 import { resetOperations } from '../../ipc/operations';
@@ -15,6 +18,21 @@ import { renderScreen } from '../../test/screens';
 import { settleIpc } from '../../test/settle';
 import { tabHost } from '../../test/tab';
 import { TargetsPage } from './TargetsPage';
+
+/** A never-read pulse as the native mock builds one, with every fact the test overrides. */
+const pulse = (over: Partial<TargetPulse> = {}): TargetPulse => ({
+  target: 'prod-eu',
+  health: 'unknown',
+  approvals: null,
+  approvalsUnknownReason: null,
+  reach: null,
+  platformVersion: null,
+  checkedAt: null,
+  lastContact: null,
+  nextCheck: null,
+  enabled: true,
+  ...over,
+});
 
 beforeEach(async () => {
   installMockIpc({ opDelayMs: 0 });
@@ -471,3 +489,51 @@ test.each(STORE_NOT_PRIVATE)(
     expect(onSecurity).toHaveBeenCalledTimes(1);
   },
 );
+
+// WI-839: the page matches the delivered pulses to the cards by the target's name and passes
+// each card its own pulse; it never asks, subscribes or derives one. A target the notifier
+// does not know shows the missing-pulse projection, still distinct from notifications-off.
+test('WI-839: delivered pulses reach the cards by name; an unknown target stays unavailable', async () => {
+  const asks: string[] = [];
+  const internals = (
+    window as unknown as {
+      __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown, options?: unknown) => unknown };
+    }
+  ).__TAURI_INTERNALS__;
+  const invoke = internals.invoke;
+  internals.invoke = (cmd, args, options) => {
+    if (cmd === 'notifier_info') asks.push(cmd);
+    return invoke(cmd, args, options);
+  };
+  try {
+    renderScreen(
+      <TargetsPage
+        onSecurity={() => {}}
+        onOpen={() => {}}
+        openTargets={new Set()}
+        onRemoved={() => {}}
+        pulses={[
+          pulse({ target: 'staging', health: 'ok', approvals: 1 }),
+          pulse({ target: 'lab', health: 'failing', enabled: false, approvals: null }),
+        ]}
+      />,
+    );
+    const staging = await screen.findByRole('article', { name: 'staging' });
+    expect(within(staging).getByRole('img', { name: 'Healthy (last reported)' })).toBeDefined();
+    expect(within(staging).getByText('1')).toBeDefined();
+    expect(within(staging).queryByText('Notifications off')).toBeNull();
+    const prod = screen.getByRole('article', { name: 'prod-eu' });
+    expect(within(prod).getByRole('img', { name: 'Status unavailable' })).toBeDefined();
+    expect(within(prod).queryByText('Notifications off')).toBeNull();
+    const lab = screen.getByRole('article', { name: 'lab' });
+    expect(within(lab).getByText('Notifications off')).toBeDefined();
+    expect(
+      within(lab).getByRole('img', { name: 'Notifications off · Failing (last reported)' }),
+    ).toBeDefined();
+    expect(within(lab).getByText('Approval count unavailable')).toBeDefined();
+    // The page itself ran no notifier read: the pulses came through the props alone.
+    expect(asks).toEqual([]);
+  } finally {
+    internals.invoke = invoke;
+  }
+});

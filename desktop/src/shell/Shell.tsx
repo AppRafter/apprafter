@@ -101,6 +101,11 @@ export function Shell() {
   // The Inbox's own navigation goes through the same wrapper, so an entry that opens a
   // target's tab allocates its read owner exactly like a card or the tab strip would.
   const inbox = useShellInbox();
+  // The session's one notifier answer (WI-839): its pulses go to the Targets page and the tab
+  // strip as plain props, matched downstream by the target's name. While this session's owner
+  // has not answered — or a lock has ended it — there are no pulses at all: the screens show
+  // their own honest unavailable display, and no child of Shell reads, asks or subscribes.
+  const pulses = inbox.notifier.isSuccess ? inbox.notifier.data.targets : undefined;
   const { showInbox, openEntry } = useInboxActions(dispatch, session.tabs, app.open);
   const bell = <ShellInboxBell count={inbox.unreadCount} inert={app.open} onOpen={showInbox} />;
   // Each request to show the Security view counts, and the page is keyed by the count: every
@@ -205,6 +210,7 @@ export function Shell() {
             view={session.view}
             os={os}
             running={running}
+            pulses={pulses}
             inert={app.open}
             onShow={(view) => {
               if (!app.open) dispatch({ type: 'show', view });
@@ -241,6 +247,7 @@ export function Shell() {
               <main className="main">
                 <TargetsPage
                   openTargets={openTargets}
+                  pulses={pulses}
                   onSecurity={showSecurity}
                   onOpen={(target) =>
                     dispatch({ type: 'openTarget', target, key: crypto.randomUUID() })

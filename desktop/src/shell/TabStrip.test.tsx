@@ -1,14 +1,35 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// The strip's pulse facts (WI-839): a delivered TargetPulse lights the tab by its target NAME,
+// never the tab key; missing, unknown-count, zero, off and a running operation each keep their
+// own honest display. The tab's accessible name stays the target's name, while the computed
+// accessible description carries the projected pulse, the exact approval count or reason, and
+// the native last check — asserted through role options, not hidden-DOM presence.
 import { describe, expect, mock, test } from 'bun:test';
 import { cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import type { TargetPulse } from '../ipc/generated/TargetPulse';
 import type { TargetTab, View } from '../state/session';
-import { TabStrip, type TabStripProps, tabId, tabPanelId } from './TabStrip';
+import { TabStrip, type TabStripProps, tabDescId, tabId, tabPanelId } from './TabStrip';
 
 const TABS: TargetTab[] = [
   { key: 'a', target: 'prod-eu', section: 'overview' },
   { key: 'b', target: 'staging', section: 'apps' },
 ];
+
+/** A never-read pulse as the native mock builds one, with every fact the test overrides. */
+const pulse = (over: Partial<TargetPulse> = {}): TargetPulse => ({
+  target: 'prod-eu',
+  health: 'unknown',
+  approvals: null,
+  approvalsUnknownReason: null,
+  reach: null,
+  platformVersion: null,
+  checkedAt: null,
+  lastContact: null,
+  nextCheck: null,
+  enabled: true,
+  ...over,
+});
 
 function strip(view: View, more: Partial<TabStripProps> = {}) {
   const onShow = mock();
@@ -53,7 +74,10 @@ describe('TabStrip', () => {
   test('one tab per open target; the shown one is selected', () => {
     strip({ kind: 'tab', key: 'b' });
     const tabs = within(screen.getByRole('tablist')).getAllByRole('tab');
-    expect(tabs.map((t) => t.textContent)).toEqual(['prod-eu', 'staging']);
+    expect(tabs.map((t) => t.querySelector('.tab-name')?.textContent)).toEqual([
+      'prod-eu',
+      'staging',
+    ]);
     expect(tabs.map((t) => t.getAttribute('aria-selected'))).toEqual(['false', 'true']);
   });
 
@@ -81,11 +105,11 @@ describe('TabStrip', () => {
     expect(onNewTab).toHaveBeenCalledTimes(1);
   });
 
-  test('a tab shows unknown health, and no approvals badge at zero', () => {
+  test('a tab shows unavailable status, and ? for the count the Shell cannot say yet', () => {
     strip({ kind: 'tab', key: 'a' });
     const tab = screen.getByRole('tab', { name: 'prod-eu' });
     expect(tab.querySelector('.dot')?.getAttribute('data-tone')).toBe('unknown');
-    expect(tab.querySelector('.badge')).toBeNull();
+    expect(tab.querySelector('.badge')?.textContent).toContain('?');
   });
 
   test('each tab has an id and controls its panel', () => {
@@ -183,5 +207,198 @@ describe('TabStrip', () => {
     expect(busy.querySelector('.dot')).toBeNull();
     expect(within(busy).getByRole('img', { name: 'An operation is running' })).toBeDefined();
     expect(screen.getByRole('tab', { name: 'prod-eu' }).querySelector('.dot')).not.toBeNull();
+  });
+
+  test('a delivered pulse lights its tab by the target NAME, never the tab key (WI-839)', () => {
+    // staging's pulse only, though prod-eu holds the first key: the match is by name.
+    strip(
+      { kind: 'tab', key: 'a' },
+      { pulses: [pulse({ target: 'staging', health: 'attention', approvals: 2 })] },
+    );
+    const lit = screen.getByRole('tab', { name: 'staging' });
+    expect(lit.querySelector('.dot')?.getAttribute('data-tone')).toBe('warn');
+    expect(within(lit).getByRole('img', { name: 'Needs attention (last reported)' })).toBeDefined();
+    expect(lit.querySelector('.badge')?.textContent).toContain('2');
+    const missing = screen.getByRole('tab', { name: 'prod-eu' });
+    expect(missing.querySelector('.dot')?.getAttribute('data-tone')).toBe('unknown');
+    expect(within(missing).getByRole('img', { name: 'Status unavailable' })).toBeDefined();
+    expect(missing.querySelector('.badge')?.getAttribute('title')).toBe(
+      'Approval count unavailable',
+    );
+  });
+
+  test('the tab keeps its identity while its pulse follows a rename of the target it shows', () => {
+    const onShow = mock();
+    const base = (tabs: readonly TargetTab[], pulses: readonly TargetPulse[]) => ({
+      tabs,
+      view: { kind: 'tab', key: 'a' } as View,
+      os: 'windows' as const,
+      running: new Set<string>(),
+      pulses,
+      onShow,
+      onClose: mock(),
+      onNewTab: mock(),
+    });
+    const { rerender } = render(
+      <TabStrip {...base([TABS[0] as TargetTab], [pulse({ health: 'ok' })])} />,
+    );
+    expect(
+      within(screen.getByRole('tab', { name: 'prod-eu' })).getByRole('img', {
+        name: 'Healthy (last reported)',
+      }),
+    ).toBeDefined();
+    // Same key, new name: the tab is stable, the pulse follows the new target string.
+    rerender(
+      <TabStrip
+        {...base(
+          [{ key: 'a', target: 'prod-eu2', section: 'overview' }],
+          [pulse({ target: 'prod-eu2', health: 'failing', approvals: 1 })],
+        )}
+      />,
+    );
+    const renamed = screen.getByRole('tab', { name: 'prod-eu2' });
+    expect(renamed.id).toBe(tabId('a'));
+    expect(within(renamed).getByRole('img', { name: 'Failing (last reported)' })).toBeDefined();
+    expect(renamed.querySelector('.badge')?.textContent).toContain('1');
+  });
+
+  test('a pulse that cannot count says ? and names the native reason, or its lack', () => {
+    strip(
+      { kind: 'tab', key: 'a' },
+      { pulses: [pulse({ approvalsUnknownReason: 'no kubectl on this computer' })] },
+    );
+    const said = screen.getByRole('tab', { name: 'prod-eu' }).querySelector('.badge');
+    expect(said?.getAttribute('title')).toBe('no kubectl on this computer');
+    expect(said?.textContent).toContain('no kubectl on this computer');
+    cleanup();
+    strip({ kind: 'tab', key: 'a' }, { pulses: [pulse()] });
+    const bare = screen.getByRole('tab', { name: 'prod-eu' }).querySelector('.badge');
+    expect(bare?.getAttribute('title')).toBe('Approval count unavailable');
+    expect(bare?.textContent).toContain('Approval count unavailable');
+  });
+
+  test('a known zero count shows nothing visually, but the description says it', () => {
+    strip({ kind: 'tab', key: 'a' }, { pulses: [pulse({ approvals: 0 })] });
+    expect(screen.getByRole('tab', { name: 'prod-eu' }).querySelector('.badge')).toBeNull();
+    expect(
+      screen.getByRole('tab', {
+        name: 'prod-eu',
+        description: 'Health unavailable · no approvals waiting · Last check unavailable',
+      }),
+    ).toBeDefined();
+  });
+
+  test.each([
+    [
+      'a delivered pulse',
+      { health: 'attention', approvals: 2, checkedAt: 1_762_368_000_000 } as Partial<TargetPulse>,
+      'Needs attention (last reported) · 2 approvals waiting · Last check 2025-11-05T18:40:00.000Z',
+    ],
+    [
+      'an unknown count with a native reason',
+      {
+        approvals: null,
+        approvalsUnknownReason: 'no kubectl on this computer',
+      } as Partial<TargetPulse>,
+      'Health unavailable · no kubectl on this computer · Last check unavailable',
+    ],
+    [
+      'a missing pulse',
+      null,
+      'Status unavailable · Approval count unavailable · Last check unavailable',
+    ],
+  ] as const)(
+    'WI-839: the tab description computes %s from the actual pulse',
+    (_what, over, wanted) => {
+      strip({ kind: 'tab', key: 'a' }, { pulses: over === null ? undefined : [pulse(over)] });
+      const tab = screen.getByRole('tab', { name: 'prod-eu', description: wanted });
+      expect(tab.getAttribute('aria-describedby')).toBe(tabDescId('a'));
+      // The pointer's title is the same native sentence.
+      expect(tab.getAttribute('title')).toBe(wanted);
+      expect(document.getElementById(tabDescId('a'))?.textContent).toBe(wanted);
+    },
+  );
+
+  test('WI-839: a running operation takes the description slot the pulse holds, count stays exact', () => {
+    strip(
+      { kind: 'tab', key: 'a' },
+      { running: new Set(['prod-eu']), pulses: [pulse({ approvals: 3 })] },
+    );
+    expect(
+      screen.getByRole('tab', {
+        name: 'prod-eu',
+        description: 'An operation is running · 3 approvals waiting · Last check unavailable',
+      }),
+    ).toBeDefined();
+  });
+
+  test('WI-839: the description follows a rename by target string on the same stable tab', () => {
+    const onShow = mock();
+    const base = (tabs: readonly TargetTab[], pulses: readonly TargetPulse[]) => ({
+      tabs,
+      view: { kind: 'tab', key: 'a' } as View,
+      os: 'windows' as const,
+      running: new Set<string>(),
+      pulses,
+      onShow,
+      onClose: mock(),
+      onNewTab: mock(),
+    });
+    const { rerender } = render(
+      <TabStrip {...base([TABS[0] as TargetTab], [pulse({ health: 'ok' })])} />,
+    );
+    expect(
+      screen.getByRole('tab', {
+        name: 'prod-eu',
+        description:
+          'Healthy (last reported) · Approval count unavailable · Last check unavailable',
+      }),
+    ).toBeDefined();
+    rerender(
+      <TabStrip
+        {...base(
+          [{ key: 'a', target: 'prod-eu2', section: 'overview' }],
+          [pulse({ target: 'prod-eu2', health: 'failing', approvals: 1 })],
+        )}
+      />,
+    );
+    expect(
+      screen.getByRole('tab', {
+        name: 'prod-eu2',
+        description: 'Failing (last reported) · 1 approvals waiting · Last check unavailable',
+      }),
+    ).toBeDefined();
+    expect(screen.getByRole('tab', { name: 'prod-eu2' }).getAttribute('aria-describedby')).toBe(
+      tabDescId('a'),
+    );
+  });
+
+  test('notifications off keep the health fact, say the switch, and keep the tone', () => {
+    strip({ kind: 'tab', key: 'a' }, { pulses: [pulse({ enabled: false, health: 'failing' })] });
+    const tab = screen.getByRole('tab', { name: 'prod-eu' });
+    expect(
+      within(tab).getByRole('img', { name: 'Notifications off · Failing (last reported)' }),
+    ).toBeDefined();
+    expect(tab.querySelector('.dot')?.getAttribute('data-tone')).toBe('err');
+  });
+
+  test('a running operation replaces the dot alone; the approval badge stands', () => {
+    strip(
+      { kind: 'tab', key: 'a' },
+      { running: new Set(['prod-eu']), pulses: [pulse({ approvals: 3 })] },
+    );
+    const busy = screen.getByRole('tab', { name: 'prod-eu' });
+    expect(busy.querySelector('.dot')).toBeNull();
+    expect(within(busy).getByRole('img', { name: 'An operation is running' })).toBeDefined();
+    expect(busy.querySelector('.badge')?.textContent).toContain('3');
+  });
+
+  test('with no pulse answer yet, the tab still projects the missing pulse, never a healthy zero', () => {
+    strip({ kind: 'tab', key: 'a' });
+    const tab = screen.getByRole('tab', { name: 'prod-eu' });
+    const dot = tab.querySelector('.dot');
+    expect(dot?.getAttribute('data-tone')).toBe('unknown');
+    expect(within(tab).getByRole('img', { name: 'Status unavailable' })).toBeDefined();
+    expect(tab.querySelector('.badge')?.getAttribute('title')).toBe('Approval count unavailable');
   });
 });
