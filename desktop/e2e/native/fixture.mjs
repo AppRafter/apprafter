@@ -24,6 +24,15 @@
 //! (v1alpha1, namespaced); anything else answers 404 with a Kubernetes Status
 //! AND is recorded as an unexpected route.
 //!
+//! WI-845 adds a controlled phase for the apprafter ApplicationList read:
+//! createFixture({applicationState}) starts "healthy" (shop/shop-1
+//! Ready=True) or the accepted default "held" (Ready=False), and the
+//! returned setApplicationState() flips the phase in memory only — there is
+//! no HTTP control route. applicationReads records {state, ordinal} for
+//! every served apprafter ApplicationList; the application identity
+//! (metadata, no uid, no registration labels) and the FIXTURE_TIME mark are
+//! phase-invariant and never mutated across reads.
+//!
 //! This module is the FACTORY alone: importing it defines the factory and
 //! never starts a server, a check or a child process — those live in the
 //! standalone check, `cd desktop && bun e2e/native/fixture-check.mjs`, which
@@ -86,6 +95,15 @@ const HELD_APPLICATION = {
     ],
   },
 };
+// The healthy twin serves the EXACT same identity — it shares the held app's
+// metadata object (no uid, no registration labels: shop/shop-1) and flips
+// only the Ready condition. Nothing here is mutated after module load, so
+// the held reason/message and the stable FIXTURE_TIME mark survive any
+// number of phase switches and repeated held reads.
+const HEALTHY_APPLICATION = {
+  ...HELD_APPLICATION,
+  status: { conditions: [condition('Ready', 'True')] },
+};
 const list = (group, kind, items) => ({
   apiVersion: `${group}/${VERSION}`,
   kind,
@@ -93,16 +111,22 @@ const list = (group, kind, items) => ({
   items,
 });
 const HELD_APPLICATIONS = list('apprafter.io', 'ApplicationList', [HELD_APPLICATION]);
+const APPLICATION_LISTS = {
+  healthy: list('apprafter.io', 'ApplicationList', [HEALTHY_APPLICATION]),
+  held: HELD_APPLICATIONS,
+};
 const ARGO_APPLICATIONS = list('argoproj.io', 'ApplicationList', []);
 const MIGRATION_PLANS = list('apprafter.io', 'MigrationPlanList', []);
 
-// Exact resource paths of the four status reads, per the CRDs' scope.
+// Exact resource paths of the four status reads, per the CRDs' scope. The
+// apprafter ApplicationList is phase-dependent (APPLICATION_LISTS, chosen
+// per request from the current in-memory state), so it is matched by path.
 const RESOURCES = {
   '/apis/apprafter.io/v1alpha1/namespaces/apprafter-system/platformstacks/default': PLATFORM_STACK,
-  '/apis/apprafter.io/v1alpha1/applications': HELD_APPLICATIONS,
   '/apis/argoproj.io/v1alpha1/namespaces/argocd/applications': ARGO_APPLICATIONS,
   '/apis/apprafter.io/v1alpha1/migrationplans': MIGRATION_PLANS,
 };
+const APPLICATION_READ_PATH = '/apis/apprafter.io/v1alpha1/applications';
 const VERSION_INFO = { major: '1', minor: '31', gitVersion: 'v1.31.0-fixture' };
 
 const apiGroup = (group) => ({
@@ -123,7 +147,7 @@ const resourceList = (group) => ({
   })),
 });
 
-const servedBody = (pathname, baseURL) => {
+const servedBody = (pathname, baseURL, applicationList) => {
   const address = { clientCIDR: '0.0.0.0/0', serverAddress: baseURL.slice('http://'.length) };
   if (pathname === '/api')
     return { kind: 'APIVersions', versions: ['v1'], serverAddressByClientCIDRs: [address] };
@@ -137,6 +161,7 @@ const servedBody = (pathname, baseURL) => {
     [`/apis/${g.name}`, `/apis/${g.name}/${VERSION}`].includes(pathname),
   );
   if (group) return pathname === `/apis/${group.name}` ? apiGroup(group) : resourceList(group);
+  if (pathname === APPLICATION_READ_PATH) return applicationList;
   return RESOURCES[pathname] ?? null;
 };
 
@@ -196,7 +221,22 @@ const seedStore = (storeRoot, kubeconfig) => {
   privateFile(statePath, `${JSON.stringify(state, null, 2)}\n`);
 };
 
-export async function createFixture() {
+// Exactly two phases, validated BEFORE any resource is created — at
+// construction (a bad name must not build even the artifacts dir or a root)
+// and at every in-memory switch (a rejected switch must leave the current
+// phase serving).
+const assertApplicationState = (state) => {
+  if (state !== 'healthy' && state !== 'held') {
+    throw new TypeError(
+      `applicationState must be "healthy" or "held", got ${JSON.stringify(state)}`,
+    );
+  }
+};
+
+export async function createFixture({ applicationState = 'held' } = {}) {
+  assertApplicationState(applicationState); // before even the artifacts dir
+  let state = applicationState; // read per request: a switch affects only later responses
+  const applicationReads = []; // { state, ordinal } — the apprafter ApplicationList ledger
   fs.mkdirSync(ARTIFACTS_DIR, { recursive: true });
   fs.chmodSync(ARTIFACTS_DIR, 0o700);
   const root = fs.mkdtempSync(join(ARTIFACTS_DIR, 'fixture-'));
@@ -206,9 +246,14 @@ export async function createFixture() {
   const routes = [];
   const server = createServer((req, res) => {
     const { pathname } = new URL(req.url, 'http://127.0.0.1');
-    const body = servedBody(pathname, baseURL);
+    const body = servedBody(pathname, baseURL, APPLICATION_LISTS[state]);
     const status = body === null ? 404 : 200;
     routes.push({ method: req.method ?? 'GET', path: pathname, status });
+    // Read ledger: ONLY the actual apprafter ApplicationList route, stamped
+    // with the phase that produced THIS response.
+    if (pathname === APPLICATION_READ_PATH) {
+      applicationReads.push({ state, ordinal: applicationReads.length + 1 });
+    }
     res.writeHead(status, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(body ?? kubernetesFailure()));
   });
@@ -234,5 +279,21 @@ export async function createFixture() {
     await Promise.race([stopped, bound]);
     fs.rmSync(root, { recursive: true, force: true });
   };
-  return { root, storeRoot, dataRoot, kubeconfigPath, baseURL, port, routes, close };
+  return {
+    root,
+    storeRoot,
+    dataRoot,
+    kubeconfigPath,
+    baseURL,
+    port,
+    routes,
+    applicationReads,
+    // In-memory phase switch only: no HTTP control route, no product write.
+    // Invalid names throw and leave the current phase serving.
+    setApplicationState(next) {
+      assertApplicationState(next);
+      state = next;
+    },
+    close,
+  };
 }
