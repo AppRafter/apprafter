@@ -127,6 +127,41 @@
         # other pin below keep `pkgs` (nixos-26.05) untouched.
         desktopPkgs = nixpkgs-desktop.legacyPackages.${system};
 
+        # tauri-driver (WI-829): gone from nixpkgs — removed alongside
+        # webkitgtk 4.0/libsoup 2.4 (cargo-tauri_1's removal throw), so
+        # NEITHER locked pin carries it and it cannot be taken from `packages`
+        # the way xvfb-run is. Tauri's WebDriver tests still need it: it
+        # speaks WebDriver to WebKitWebDriver (in this shell via
+        # webkitgtk_4_1) with the Tauri-specific options e2e tooling passes.
+        # Built from the crates.io release INSIDE the existing desktop pin's
+        # toolchain (desktopPkgs.rustPlatform — the same 26.11 world that
+        # builds the app), no new nixpkgs input. 2.1.0 is the latest stable
+        # (the 3.0 line is alpha; rust-version 1.90 sits under this pin's
+        # rustc); the fetchCrate hash verifies the fetched artifact and
+        # cargoHash pins the vendored dependency closure from that source's
+        # Cargo.lock. Consumed ONLY by desktopShell, like desktopPkgs itself.
+        tauriDriver = desktopPkgs.rustPlatform.buildRustPackage {
+          pname = "tauri-driver";
+          version = "2.1.0";
+          src = desktopPkgs.fetchCrate {
+            pname = "tauri-driver";
+            version = "2.1.0";
+            # TWO hashes describe the SAME pinned 2.1.0 artifact. crates.io's
+            # published cksum for the .crate FILE is
+            # 2f2e29bd…b0c1953 (hex) = sha256-Ly4pvWkA+3GN/cBvLno3HWCHwIXar4NwmEfvPmsMGVM=
+            # — independently confirmed by curl download + sha256sum and by
+            # crates.io's registry index. But fetchCrate at this pin defaults
+            # to unpack=true (it is a fetchzip), so its `hash` verifies the
+            # UNPACKED tree, which is sha256-Ttik3t/IUnze3SHcpH9zPS1UwW9B/V70Wvel+eBHhOE=
+            # — recorded from the sandbox fetch and reproducible.
+            hash = "sha256-Ttik3t/IUnze3SHcpH9zPS1UwW9B/V70Wvel+eBHhOE=";
+          };
+          # Vendored dependency closure of the source's Cargo.lock (WI-829),
+          # discovered from the fixed-output vendor fetch. The intentional
+          # fakeHash discovery failure was recorded once.
+          cargoHash = "sha256-x7cz2KLNLJRlPqahV/BwyYJcncfUyhIp6/gORhvudZI=";
+        };
+
         # AppRafter Desktop (ADR 0067). A SEPARATE shell so the default one does not
         # pull a WebKitGTK/GTK closure. x86_64-linux only — macOS/Windows desktop work
         # uses rustup + bun (design spec §6.1). The Tauri CLI comes from desktop/bun.lock
@@ -160,7 +195,9 @@
             webkitgtk_4_1 gtk3 libsoup_3 librsvg glib-networking
             gsettings-desktop-schemas dbus linux-pam
           ];
-          packages = with pkgs; [ cuePinned just jq git xvfb-run ];
+          packages = with pkgs; [
+            cuePinned just jq git xvfb-run tauriDriver
+          ];
           # Rust >= 1.90 links x86_64-linux-gnu with its bundled rust-lld;
           # pointing cargo at THIS shell's cc gives the binary the desktop
           # glibc's loader/PT_INTERP (verified on the actual build). It does
