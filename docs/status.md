@@ -242,13 +242,19 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > including read/unread controls and filters. Target tabs now show Overview, Nodes and Platform
 > through the native read commands, with live/manual refresh and native window-visibility gates.
 > Each Target page also has a Notifications switch backed by its saved native preference;
-> native handler and mounted Shell tests cover saving and reading it back. The read screens
-> are covered by isolated Shell tests and browser tests over generated report fixtures, and
+> native handler and mounted Shell tests cover saving and reading it back. Each target's pulse
+> is shown natively too: a status dot on the target's card and beside its tab, plus a badge
+> for approvals waiting. Unknown stays unknown — the dot names the last reported verdict or
+> says the status is unavailable, an approval count it cannot say shows ? with the reason,
+> and a known zero is shown as nothing rather than dressed up; a target the notifier does not
+> read is marked Notifications off rather than presumed healthy, and while an operation is
+> running its tab still announces that instead of the pulse. The read screens are covered by
+> isolated Shell tests and browser tests over generated report fixtures, and
 > the notifier's single-writer lock releases in its owning process, so a fork-inherited copy
 > of its file handle can no longer keep the lock held after the app is gone.
 > None of that is native-app acceptance: the actual checks in the native WebView — the Inbox
 > and read state, and behaviour across a process restart — are still pending, as are the
-> targets' pulse presentation and the tray and OS notifications.
+> tray and OS notifications.
 > No installer is published yet, and the
 > system sign-in has not yet been checked by hand on real Windows, Mac and Linux
 > machines. Where a computer does not report screen locks or
