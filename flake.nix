@@ -203,6 +203,11 @@
             # tool on the old pin, per the policy above, never a runtime
             # dependency of the app.
             kubectl
+            # openssl (WI-855): test-only CLI that issues the self-signed
+            # certificate for the owned loopback HTTPS fixture (WI-854); the
+            # app never runs it. From the existing locked desktop input
+            # (desktopPkgs) — no new input, no lockfile change.
+            desktopPkgs.openssl
           ];
           # Rust >= 1.90 links x86_64-linux-gnu with its bundled rust-lld;
           # pointing cargo at THIS shell's cc gives the binary the desktop
