@@ -16,9 +16,10 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// `FILE_ATTRIBUTE_REPARSE_POINT` (winnt.h), as std reports it.
+/// `FILE_ATTRIBUTE_REPARSE_POINT` (winnt.h), as std reports it. Shared, narrowly, with the
+/// retirement checks' Windows file judgement (the same no-follow attribute read).
 #[cfg(windows)]
-const REPARSE_POINT: u32 = 0x0000_0400;
+pub(crate) const REPARSE_POINT: u32 = 0x0000_0400;
 
 /// Which part of the chain a refusal names: the Tauri base, the app's own child of it,
 /// the runtime dir, or the cache root.
@@ -77,7 +78,9 @@ pub enum Boundary {
 
 /// Whether the metadata carries a link: a symlink on every platform, a reparse point
 /// added on Windows — all from the entry's own metadata, before any helper follows it.
-fn carries_link(meta: &std::fs::Metadata) -> bool {
+/// Shared, narrowly, with the retirement sibling (`native_kube_cache_retirement`),
+/// whose judgements are the same no-follow ones.
+pub(crate) fn carries_link(meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }

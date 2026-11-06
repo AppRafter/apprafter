@@ -779,8 +779,11 @@ pub fn validate_existing_marker(path: &Path) -> Result<(), MarkerValidateError> 
 /// windows-sys FileSystem `GetFileInformationByHandle` — std's metadata has no stable link
 /// count there. The count is widened to `u64` at the boundary, losslessly: `nNumberOfLinks`
 /// is a `u32` while the refusal's `MultipleLinks.links` is the Unix `nlink` width.
+/// Shared, narrowly, with the desktop legacy-cache sweep's file judgement (ADR 0072),
+/// whose hardlink and reparse refusals read the same probe the tombstone validator reads,
+/// so the two never drift apart. Windows-only; there is no non-Windows fallback.
 #[cfg(windows)]
-fn windows_entry_links_and_attributes(path: &Path) -> io::Result<(u64, u32)> {
+pub fn windows_entry_links_and_attributes(path: &Path) -> io::Result<(u64, u32)> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::HANDLE;
