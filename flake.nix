@@ -197,6 +197,12 @@
           ];
           packages = with pkgs; [
             cuePinned just jq git xvfb-run tauriDriver
+            # kubectl (WI-835): native Core drives its unmodified kubectl
+            # subprocess path against the owned loopback fixture from THIS
+            # shell. Same nixos-26.05 kubectl as the default shell — a leaf
+            # tool on the old pin, per the policy above, never a runtime
+            # dependency of the app.
+            kubectl
           ];
           # Rust >= 1.90 links x86_64-linux-gnu with its bundled rust-lld;
           # pointing cargo at THIS shell's cc gives the binary the desktop
