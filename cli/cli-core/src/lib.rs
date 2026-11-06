@@ -6,6 +6,7 @@ pub mod cue;
 pub mod diagnose;
 pub mod error;
 pub mod fsutil;
+pub mod kubectl_cache;
 pub mod logging;
 pub mod manifest;
 pub mod owner_only;
