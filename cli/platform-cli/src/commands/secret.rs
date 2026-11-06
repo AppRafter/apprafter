@@ -7,8 +7,8 @@
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::path::Path;
-use std::process::Command;
 
+use cli_core::kubectl_cache::process_env;
 use cli_core::{CliError, Result};
 use cli_providers::k8s::kubectl::KubectlCli;
 use cli_providers::k8s::sealing::{build_sealed_secret, fetch_controller_public_key};
@@ -96,7 +96,10 @@ pub fn namespace_decision(exists: bool, yes: bool, is_tty: bool) -> NamespaceDec
 /// `kubectl create namespace <ns>`. Only reached once a
 /// [`NamespaceDecision`] has authorised it.
 fn create_namespace(namespace: &str, kubeconfig_path: &Path) -> Result<()> {
-    let out = Command::new("kubectl")
+    // The shared no-cache factory first (ADR 0072): no prepared command, no launch.
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    let out = command
         .args(["create", "namespace", namespace])
         .env("KUBECONFIG", kubeconfig_path)
         .output()
@@ -357,7 +360,10 @@ fn apply_manifest(manifest: &Value, kubeconfig_path: &Path) -> Result<()> {
     let file = cli_core::owner_only::write_temp_file("apprafter-sealed-", ".json", &body)
         .map_err(|e| CliError::Other(format!("write SealedSecret tempfile: {e}")))?;
 
-    let out = Command::new("kubectl")
+    // The shared no-cache factory first (ADR 0072): no prepared command, no launch.
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    let out = command
         .arg("apply")
         .arg("-f")
         .arg(file.path())
@@ -486,7 +492,10 @@ pub fn run_remove(name: &str, namespace: &str, yes: bool) -> Result<()> {
     // owned Secret), then the Secret explicitly for a plain/un-owned one.
     let mut deleted_any = false;
     for kind in ["sealedsecret", "secret"] {
-        let out = Command::new("kubectl")
+        // The shared no-cache factory first (ADR 0072): no prepared command, no launch.
+        let mut command = process_env::command("kubectl")
+            .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+        let out = command
             .args(delete_args(kind, name, namespace))
             .env("KUBECONFIG", probe.path())
             .output()

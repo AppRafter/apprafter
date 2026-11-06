@@ -7,8 +7,8 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::process::Command;
 
+use cli_core::kubectl_cache::process_env;
 use cli_core::timefmt::format_timestamp;
 use cli_core::{CliError, Result};
 use serde_json::{json, Value};
@@ -332,7 +332,10 @@ fn merge_patch_allowed_domains(domains: &[Value], kc: &Path) -> Result<()> {
 
 /// `kubectl get applications.apprafter.io -A -o json` → parsed list JSON.
 fn list_applications(kc: &Path) -> Result<Value> {
-    let out = Command::new("kubectl")
+    // The shared no-cache factory first (ADR 0072): no prepared command, no launch.
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    let out = command
         .arg("get")
         .arg("applications.apprafter.io")
         .arg("-A")

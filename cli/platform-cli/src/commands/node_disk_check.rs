@@ -35,6 +35,8 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use cli_core::kubectl_cache::process_env;
+use cli_core::{CliError, Result};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
@@ -122,25 +124,45 @@ fn resolve_pressure_with(
     message
 }
 
+/// The exact `kubectl` command [`probe_cluster`] runs: the shared no-cache factory (ADR 0072)
+/// stamps the retained marker first — a preparation failure builds no command and nothing is
+/// launched — then the site adds only its read arguments. No environment is set, so the
+/// probe keeps its ambient-kubeconfig semantics untouched. Extracted as the diagnostic-site
+/// seam (WI-862): the no-cache access harness inspects this production-built command without
+/// launching it.
+pub(crate) fn probe_command() -> Result<Command> {
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    command.args([
+        "get",
+        "platformstack",
+        "default",
+        "-n",
+        "apprafter-system",
+        "-o",
+        "json",
+    ]);
+    Ok(command)
+}
+
 /// Read `NodeDiskPressure` off the PlatformStack singleton.
 ///
 /// Uses the ambient kubeconfig rather than resolving the CLI's own target
 /// store: this runs before any command has decided which target it is
 /// operating on, and reaching into the state store here would both cost
 /// more and be wrong for a command that carries an explicit `--target`.
-fn probe_cluster() -> Option<String> {
-    let out = Command::new("kubectl")
-        .args([
-            "get",
-            "platformstack",
-            "default",
-            "-n",
-            "apprafter-system",
-            "-o",
-            "json",
-        ])
-        .output()
-        .ok()?;
+pub(crate) fn probe_cluster() -> Option<String> {
+    // The shared no-cache factory first (ADR 0072): an unavailable marker skips this
+    // optional diagnostic the same way an unspawnable kubectl always has — reported at
+    // debug, never worked around with an unprotected launch.
+    let mut command = match probe_command() {
+        Ok(command) => command,
+        Err(error) => {
+            debug!("node-disk check: kubectl no-cache marker unavailable: {error}");
+            return None;
+        }
+    };
+    let out = command.output().ok()?;
     if !out.status.success() {
         debug!("node-disk check: kubectl get platformstack did not succeed");
         return None;
@@ -369,5 +391,62 @@ mod tests {
             { "type": "NodeDiskPressure", "status": "True" }
         ]}});
         assert!(pressure_message(&v).is_none());
+    }
+}
+
+/// The no-cache access proofs for the disk probe (WI-862, ADR 0072): the production builder
+/// under an owned child root keeps its ambient-kubeconfig shape while carrying the stamp,
+/// and an unsafe marker skips the optional diagnostic without launching anything.
+#[cfg(all(test, unix))]
+mod no_cache_access_tests {
+    use std::fs;
+
+    use crate::commands::app::no_cache_access_harness::run;
+
+    fn fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("owned fixture");
+        fs::write(dir.path().join("kubeconfig"), "").expect("owned kubeconfig");
+        dir
+    }
+
+    #[test]
+    fn the_probe_stays_ambient_and_stamps_the_marker() {
+        let dir = fixture();
+        let marker = dir.path().join("run").join("kubectl-no-cache");
+        let lines = run("node_probe", dir.path(), &[]);
+        let expected = vec![
+            "program kubectl".to_string(),
+            "arg --cache-dir".to_string(),
+            format!("arg {}", marker.display()),
+            "arg get".to_string(),
+            "arg platformstack".to_string(),
+            "arg default".to_string(),
+            "arg -n".to_string(),
+            "arg apprafter-system".to_string(),
+            "arg -o".to_string(),
+            "arg json".to_string(),
+            // `envs 0` is `get_envs`' explicit-delta count: the site adds and removes
+            // nothing — no `KUBECONFIG` override is configured. The spawned kubectl still
+            // inherits the CLI process's ambient environment (the ambient-kubeconfig
+            // channel this probe has always used); inherited entries are not enumerated.
+            "envs 0".to_string(),
+            format!("marker {}", marker.display()),
+            "marker_exists true".to_string(),
+        ];
+        assert_eq!(
+            lines, expected,
+            "the production probe command under an owned root"
+        );
+    }
+
+    /// A directory squats the marker path: the optional diagnostic skips — reported at
+    /// debug, `None` to the caller — and nothing is ever launched unprotected.
+    #[test]
+    fn a_refused_marker_skips_the_probe_without_launching_it() {
+        let dir = fixture();
+        let squat = dir.path().join("run").join("kubectl-no-cache");
+        fs::create_dir_all(&squat).expect("the unsafe squatter");
+        let lines = run("node_probe_refused", dir.path(), &[]);
+        assert_eq!(lines, vec!["probe none", "squat_intact true"]);
     }
 }

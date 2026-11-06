@@ -31,6 +31,7 @@ use std::path::Path;
 use std::process::Command;
 
 use apprafter_core::rollup::{age_secs, live_problems, LedgerProblem};
+use cli_core::kubectl_cache::process_env;
 use cli_core::style;
 use cli_core::{CliError, Result};
 use serde_json::{json, Value};
@@ -1021,18 +1022,31 @@ fn sanitise_for_dns_1123(raw: &str) -> String {
     }
 }
 
+/// The exact `kubectl` command [`list`] runs: the shared no-cache factory (ADR 0072) first —
+/// a preparation failure builds no command and nothing is launched — then the site's
+/// arguments and its kubeconfig tempfile. Extracted as the literal-site seam (WI-862): the
+/// no-cache access tests inspect this production-built command's program, arguments,
+/// environment and streams without spawning kubectl or touching `PATH`.
+fn list_command(args: Vec<String>, kubeconfig: &Path) -> Result<Command> {
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    command.args(args).env("KUBECONFIG", kubeconfig);
+    Ok(command)
+}
+
 pub fn list(project: &str, all_projects: bool, all_managed: bool) -> Result<()> {
     let kc = ensure_kubeconfig_tempfile()?;
 
-    let out = Command::new("kubectl")
-        .args(kubectl_list_args(
+    let out = list_command(
+        kubectl_list_args(
             "application.argoproj.io",
             ARGOCD_NAMESPACE,
             list_label_selector(all_managed),
-        ))
-        .env("KUBECONFIG", kc.path())
-        .output()
-        .map_err(|e| CliError::Other(format!("spawn kubectl: {e}")))?;
+        ),
+        kc.path(),
+    )?
+    .output()
+    .map_err(|e| CliError::Other(format!("spawn kubectl: {e}")))?;
     if !out.status.success() {
         return Err(CliError::Other(format!(
             "kubectl get applications failed (exit {:?}): {}",
@@ -2734,7 +2748,10 @@ fn list_pods_for_apprafter_app(
     namespace: &str,
     kubeconfig: &Path,
 ) -> Result<Vec<PodSummary>> {
-    let out = Command::new("kubectl")
+    // The shared no-cache factory first (ADR 0072): no prepared command, no launch.
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    let out = command
         .args(kubectl_list_args(
             "pods",
             namespace,
@@ -3160,7 +3177,10 @@ fn list_services_for_apprafter_app(
     namespace: &str,
     kubeconfig: &Path,
 ) -> Result<Vec<ServiceSummary>> {
-    let out = Command::new("kubectl")
+    // The shared no-cache factory first (ADR 0072): no prepared command, no launch.
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    let out = command
         .args(kubectl_list_args(
             "services",
             namespace,
@@ -3381,7 +3401,10 @@ fn list_resource_claim_payload(
     if show_managed_fields {
         args.insert(2, "--show-managed-fields".to_string());
     }
-    let out = Command::new("kubectl")
+    // The shared no-cache factory first (ADR 0072): no prepared command, no launch.
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    let out = command
         .args(args)
         .env("KUBECONFIG", kubeconfig)
         .output()
@@ -3982,9 +4005,7 @@ pub fn logs(
     let target = build_kubectl_logs_target(&inner, pod.as_deref());
     let args = build_kubectl_logs_args(&target, &workload_ns, follow, tail, container.as_deref());
 
-    let status = Command::new("kubectl")
-        .args(&args)
-        .env("KUBECONFIG", kc.path())
+    let status = logs_command(&args, kc.path())?
         .status()
         .map_err(|e| CliError::Other(format!("spawn kubectl logs: {e}")))?;
     if !status.success() {
@@ -3994,6 +4015,18 @@ pub fn logs(
         )));
     }
     Ok(())
+}
+
+/// The exact `kubectl logs` command [`logs`] runs: the shared no-cache factory (ADR 0072)
+/// first — a preparation failure builds no command and nothing is launched — then the
+/// computed log arguments and the kubeconfig tempfile. The command's streams stay untouched,
+/// so `status()` still streams the log in the terminal's own stdio. Extracted as the
+/// literal-site seam (WI-862) beside [`list_command`].
+fn logs_command(args: &[String], kubeconfig: &Path) -> Result<Command> {
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    command.args(args).env("KUBECONFIG", kubeconfig);
+    Ok(command)
 }
 
 /// Pure — the line `app logs` prints before an interleaved stream, or
@@ -5694,7 +5727,10 @@ fn delete_registration(
 
     // Delete the Argo CD Application. It carries the cascade finalizer
     // (set at `app add`), so Argo cascade-prunes the synced AppRafter CR.
-    let out = Command::new("kubectl")
+    // The shared no-cache factory first (ADR 0072): no prepared command, no launch.
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    let out = command
         .args(kubectl_delete_argo_app_args(argo_app_name))
         .env("KUBECONFIG", kubeconfig_path)
         .output()
@@ -6624,7 +6660,10 @@ fn apply_application_manifest(manifest: &Value, kubeconfig_path: &Path) -> Resul
     let file = cli_core::owner_only::write_temp_file("apprafter-app-", ".json", &body)
         .map_err(|e| CliError::Other(format!("write app manifest tempfile: {e}")))?;
 
-    let out = Command::new("kubectl")
+    // The shared no-cache factory first (ADR 0072): no prepared command, no launch.
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    let out = command
         .arg("apply")
         .arg("-f")
         .arg(file.path())
@@ -13730,4 +13769,425 @@ Resource provisioning (landing):
 Secrets (landing/landing-web):
   ENV          SECRET/KEY  (SCOPE)
   SESSION_KEY  landing-web-session/key  (base)";
+}
+
+/// The no-cache access harness (WI-862, ADR 0072): the platform-CLI site builders run in a
+/// child of this test binary whose `APPRAFTER_CONFIG_DIR` the parent controls — set on the
+/// child alone through `Command::env`, always naming an owned fixture — so the production
+/// ambient factory never touches a real or default store, and the parent's own environment
+/// is never read or written. The child runs in the environment it is given — the sandbox's
+/// ambient environment plus those explicit overrides — and is waited bounded and
+/// killed-and-waited on every other path. Direct-child cleanup only: no process groups, no
+/// host probes, no claim about descendants.
+#[cfg(all(test, unix))]
+pub(crate) mod no_cache_access_harness {
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    /// Child-only harness keys: directive, result file, spawn fake. Test-only, spelled here
+    /// alone; the parent sets them on the child alone and no production code reads them.
+    pub(crate) const HARNESS_FAKE: &str = "APPRAFTER_WI862_SITE_HARNESS_FAKE";
+    const HARNESS_KEY: &str = "APPRAFTER_WI862_SITE_HARNESS";
+    const HARNESS_OUT: &str = "APPRAFTER_WI862_SITE_HARNESS_OUT";
+    /// The child test's full path, run `--exact`.
+    const HARNESS_TEST: &str = "commands::app::no_cache_access_harness::subprocess_harness";
+
+    /// The outer deadline for a harness child. It exceeds every inner deadline below.
+    const CHILD_LIMIT_SECS: u64 = 60;
+    /// The inner deadline for an owned fake child (the port-forward lifetime proof).
+    const FAKE_LIMIT_SECS: u64 = 15;
+
+    /// An owned child cleaned up on every path: bounded wait, kill-and-wait at the deadline
+    /// and on drop. Direct-child best effort only — the fakes here spawn no children.
+    struct OwnedChild(std::process::Child);
+
+    impl OwnedChild {
+        fn spawn(command: &mut Command, label: &'static str) -> Self {
+            Self(
+                command
+                    .spawn()
+                    .unwrap_or_else(|error| panic!("{label} failed to spawn: {error}")),
+            )
+        }
+
+        fn wait_bounded(
+            &mut self,
+            limit: Duration,
+            label: &'static str,
+        ) -> std::process::ExitStatus {
+            let deadline = Instant::now() + limit;
+            loop {
+                match self.0.try_wait() {
+                    Ok(Some(status)) => return status,
+                    Ok(None) if Instant::now() >= deadline => {
+                        let cleanup = self.kill_and_wait();
+                        panic!("{label} exceeded the {limit:?} deadline; cleanup: {cleanup}");
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                    Err(error) => {
+                        let cleanup = self.kill_and_wait();
+                        panic!("{label} status poll failed: {error}; cleanup: {cleanup}");
+                    }
+                }
+            }
+        }
+
+        fn kill_and_wait(&mut self) -> String {
+            let mut report = String::from("kill ");
+            match self.0.kill() {
+                Ok(()) => report.push_str("ok"),
+                Err(error) => report.push_str(&format!("failed: {error}")),
+            }
+            match self.0.wait() {
+                Ok(status) => report.push_str(&format!("; wait ok: {status}")),
+                Err(error) => report.push_str(&format!("; wait failed: {error}")),
+            }
+            report
+        }
+    }
+
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None) | Err(_)) {
+                eprintln!("owned child cleaned up on drop: {}", self.kill_and_wait());
+            }
+        }
+    }
+
+    /// Runs the harness child for `directive` over `fixture` (an owned absolute root the
+    /// caller created) and returns the lines the child wrote to its result file. `extra`
+    /// carries optional child-only keys, e.g. the spawn fake's path.
+    pub(crate) fn run(directive: &str, fixture: &Path, extra: &[(&str, &Path)]) -> Vec<String> {
+        let out = fixture.join("harness-out");
+        let exe = std::env::current_exe().expect("this test binary");
+        let log = std::fs::File::create(fixture.join("harness-child.log")).expect("harness log");
+        let mut child = Command::new(exe);
+        child
+            .args(["--exact", HARNESS_TEST, "--nocapture", "--test-threads=1"])
+            .env(HARNESS_KEY, directive)
+            .env(HARNESS_OUT, &out)
+            // The child's whole configuration root: the owned fixture, on the child alone.
+            .env("APPRAFTER_CONFIG_DIR", fixture)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log.try_clone().expect("harness log clone")))
+            .stderr(Stdio::from(log));
+        for (key, path) in extra {
+            child.env(key, path);
+        }
+        let status = OwnedChild::spawn(&mut child, "harness child")
+            .wait_bounded(Duration::from_secs(CHILD_LIMIT_SECS), "harness child");
+        assert!(
+            status.success(),
+            "the harness child failed ({status}); its log is in the fixture"
+        );
+        std::fs::read_to_string(&out)
+            .expect("the harness child wrote its result file")
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The production-built command's observable shape: program, every argument and the
+    /// command's explicit environment deltas — `get_envs` enumerates only the overrides and
+    /// removals the site configured, never the inherited ambient environment — plus the
+    /// stamped marker and its presence. (This
+    /// toolchain's std exposes no configured-stdio reader on `Command`; the stream proofs
+    /// live where the streams are observable — the spawned child in the port-forward test.)
+    fn inspect_lines(command: &Command, marker: &Path) -> String {
+        let mut lines = vec![format!(
+            "program {}",
+            command.get_program().to_string_lossy()
+        )];
+        let args: Vec<_> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        lines.extend(args.iter().map(|a| format!("arg {a}")));
+        let envs: Vec<_> = command.get_envs().collect();
+        lines.push(format!("envs {}", envs.len()));
+        for (key, value) in envs {
+            if let Some(value) = value {
+                lines.push(format!(
+                    "env {} {}",
+                    key.to_string_lossy(),
+                    value.to_string_lossy()
+                ));
+            }
+        }
+        lines.push(format!("marker {}", marker.display()));
+        lines.push(format!("marker_exists {}", marker.is_file()));
+        lines.join("\n")
+    }
+
+    /// The refusal of an unsafe marker at `marker`: the builder's typed error and the proof
+    /// the unsafe entry is untouched — no command existed, so nothing was executed.
+    fn refused_lines(built: cli_core::Result<Command>, marker: &Path) -> String {
+        match built {
+            Ok(_) => "error none".to_string(),
+            Err(error) => format!(
+                "error {error}\nsquat_intact {}",
+                std::fs::symlink_metadata(marker)
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false)
+            ),
+        }
+    }
+
+    /// The retained marker's shape, read NO-FOLLOW at the entry itself: an ordinary,
+    /// non-link, EMPTY file exactly where the stamp points.
+    pub(crate) fn empty_ordinary(path: &Path) -> bool {
+        std::fs::symlink_metadata(path)
+            .map(|meta| meta.file_type().is_file() && meta.len() == 0)
+            .unwrap_or(false)
+    }
+
+    /// The subprocess harness. In the normal suite (no key) it returns at once; re-invoked
+    /// by [`run`] with the harness key, it builds through the production sites under the
+    /// ambient environment the parent gave it and writes the result lines to the file.
+    #[test]
+    fn subprocess_harness() {
+        let Ok(directive) = std::env::var(HARNESS_KEY) else {
+            return;
+        };
+        let out = PathBuf::from(std::env::var(HARNESS_OUT).expect("harness out path"));
+        let fixture = out
+            .parent()
+            .expect("the result file sits in the fixture")
+            .to_path_buf();
+        let kubeconfig = fixture.join("kubeconfig");
+        let marker = fixture.join("run").join("kubectl-no-cache");
+        let payload = match directive.as_str() {
+            "list" => {
+                let command = super::list_command(
+                    vec![
+                        "get".into(),
+                        "application.argoproj.io".into(),
+                        "-n".into(),
+                        "argocd".into(),
+                        "-o".into(),
+                        "json".into(),
+                    ],
+                    &kubeconfig,
+                )
+                .expect("the site command builds under the owned root");
+                inspect_lines(&command, &marker)
+            }
+            "logs" => {
+                let command =
+                    super::logs_command(&["logs".to_string(), "-f".to_string()], &kubeconfig)
+                        .expect("the site command builds under the owned root");
+                inspect_lines(&command, &marker)
+            }
+            "list_refused" => refused_lines(
+                super::list_command(vec!["get".into()], &kubeconfig),
+                &marker,
+            ),
+            "port_forward" => {
+                let fake = PathBuf::from(
+                    std::env::var(super::no_cache_access_harness::HARNESS_FAKE)
+                        .expect("harness fake path"),
+                );
+                match crate::commands::port_forward::kubectl_port_forward_command(
+                    fake.as_os_str(),
+                    "svc/web",
+                    "web",
+                    8080,
+                    8443,
+                    &kubeconfig,
+                ) {
+                    Err(error) => format!("error {error}"),
+                    Ok(mut command) => {
+                        // The stamp's shape is known before anything runs: the built
+                        // command carries exactly these seven arguments.
+                        const FAKE_ARG_COUNT: usize = 7;
+                        assert_eq!(
+                            command.get_args().count(),
+                            FAKE_ARG_COUNT,
+                            "the production port-forward command's argument count, before spawn"
+                        );
+                        // The handshake pipe is this test's control channel to the fake and
+                        // the only stdin configuration here: the production builder leaves
+                        // stdin untouched, and stdout/stderr stay as it configured them
+                        // (piped, for the drainers).
+                        command.stdin(Stdio::piped());
+                        let mut child = OwnedChild::spawn(&mut command, "owned fake child");
+                        let piped = child.0.stdout.is_some() && child.0.stderr.is_some();
+                        let mut control = child.0.stdin.take().expect("the handshake pipe");
+                        let argv_out = fixture.join("port-forward-argv.log");
+                        let deadline = Instant::now() + Duration::from_secs(FAKE_LIMIT_SECS);
+                        // Readiness is the fake having FINISHED writing: the exact expected
+                        // line count, every line newline-terminated — not merely a file
+                        // that exists or is non-empty. Poll on until then, bounded.
+                        let argv = loop {
+                            match std::fs::read_to_string(&argv_out) {
+                                Ok(text)
+                                    if text.ends_with('\n')
+                                        && text.lines().count() == FAKE_ARG_COUNT =>
+                                {
+                                    break text
+                                }
+                                _ if Instant::now() >= deadline => panic!(
+                                    "the fake child's argv never reached {FAKE_ARG_COUNT} \
+                                     terminated lines in time"
+                                ),
+                                _ => std::thread::sleep(Duration::from_millis(20)),
+                            }
+                        };
+                        // The fake is parked on its stdin read: it is ACTUALLY still
+                        // running — `try_wait` says None — not merely assumed from a clock.
+                        let child_running = matches!(child.0.try_wait(), Ok(None));
+                        // No-follow while the child waits: the retained marker is still an
+                        // ordinary, non-link, EMPTY file exactly where the stamp points.
+                        let alive_marker = empty_ordinary(&marker);
+                        // The release line (and the closing pipe behind it) ends the fake.
+                        let _ = std::io::Write::write_all(&mut control, b"release\n");
+                        let _ = std::io::Write::flush(&mut control);
+                        drop(control);
+                        let status = child
+                            .wait_bounded(Duration::from_secs(FAKE_LIMIT_SECS), "owned fake child");
+                        // The marker outlives the returned child — and keeps its shape.
+                        let after_marker = empty_ordinary(&marker);
+                        let mut lines: Vec<_> =
+                            argv.lines().map(|line| format!("argv {line}")).collect();
+                        lines.push(format!("child_piped {piped}"));
+                        lines.push(format!("child_running {child_running}"));
+                        lines.push(format!("alive_marker {alive_marker}"));
+                        lines.push(format!(
+                            "exit {}",
+                            status
+                                .code()
+                                .map_or_else(|| "signal".to_string(), |c| c.to_string())
+                        ));
+                        lines.push(format!("after_marker {after_marker}"));
+                        lines.join("\n")
+                    }
+                }
+            }
+            "port_forward_refused" => {
+                let fake = PathBuf::from(
+                    std::env::var(super::no_cache_access_harness::HARNESS_FAKE)
+                        .expect("harness fake path"),
+                );
+                refused_lines(
+                    crate::commands::port_forward::kubectl_port_forward_command(
+                        fake.as_os_str(),
+                        "svc/web",
+                        "web",
+                        8080,
+                        8443,
+                        &kubeconfig,
+                    ),
+                    &marker,
+                )
+            }
+            "node_probe" => {
+                let command = crate::commands::node_disk_check::probe_command()
+                    .expect("the probe command builds under the owned root");
+                inspect_lines(&command, &marker)
+            }
+            "node_probe_refused" => match crate::commands::node_disk_check::probe_cluster() {
+                Some(message) => format!("probe some {message}"),
+                None => format!(
+                    "probe none\nsquat_intact {}",
+                    std::fs::symlink_metadata(&marker)
+                        .map(|m| m.is_dir())
+                        .unwrap_or(false)
+                ),
+            },
+            other => format!("error unknown harness directive {other}"),
+        };
+        std::fs::write(&out, payload).expect("harness result written");
+    }
+}
+
+/// The no-cache access proofs for this module's two literal kubectl sites (WI-862, ADR 0072):
+/// the production builders under an owned child root, and the refusal before any launch.
+#[cfg(all(test, unix))]
+mod no_cache_access_tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::no_cache_access_harness::run;
+
+    /// An owned fixture: the child's whole configuration root, plus a kubeconfig to name.
+    fn fixture() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("owned fixture");
+        let kubeconfig = dir.path().join("kubeconfig");
+        fs::write(&kubeconfig, "").expect("owned kubeconfig");
+        (dir, kubeconfig)
+    }
+
+    #[test]
+    fn list_command_stamps_the_shared_marker_and_keeps_the_site_arguments() {
+        let (dir, kubeconfig) = fixture();
+        let marker = dir.path().join("run").join("kubectl-no-cache");
+        let lines = run("list", dir.path(), &[]);
+        let expected = vec![
+            "program kubectl".to_string(),
+            "arg --cache-dir".to_string(),
+            format!("arg {}", marker.display()),
+            "arg get".to_string(),
+            "arg application.argoproj.io".to_string(),
+            "arg -n".to_string(),
+            "arg argocd".to_string(),
+            "arg -o".to_string(),
+            "arg json".to_string(),
+            "envs 1".to_string(),
+            format!("env KUBECONFIG {}", kubeconfig.display()),
+            format!("marker {}", marker.display()),
+            "marker_exists true".to_string(),
+        ];
+        assert_eq!(
+            lines, expected,
+            "the production `app list` command, built under an owned root"
+        );
+    }
+
+    /// The streaming site's argv/env proof: the production builder stamps the marker and
+    /// names exactly one explicit environment entry, the site's own `KUBECONFIG`.
+    #[test]
+    fn logs_command_stamps_the_marker_and_names_only_the_kubeconfig_env() {
+        let (dir, kubeconfig) = fixture();
+        let marker = dir.path().join("run").join("kubectl-no-cache");
+        let lines = run("logs", dir.path(), &[]);
+        let expected = vec![
+            "program kubectl".to_string(),
+            "arg --cache-dir".to_string(),
+            format!("arg {}", marker.display()),
+            "arg logs".to_string(),
+            "arg -f".to_string(),
+            "envs 1".to_string(),
+            format!("env KUBECONFIG {}", kubeconfig.display()),
+            // Untouched terminal streams are a SOURCE-verified property, not one this test
+            // proves at runtime: the builder makes no `.stdout`/`.stderr`/`.stdin` call, so
+            // `Command::status()`'s documented default — inherited stdio — streams the log
+            // on the terminal exactly as before the stamp existed.
+            format!("marker {}", marker.display()),
+            "marker_exists true".to_string(),
+        ];
+        assert_eq!(
+            lines, expected,
+            "the production `app logs` streaming command, built under an owned root"
+        );
+    }
+
+    /// A directory squats the marker path: the actual production builder refuses, and with
+    /// `?` between builder and `.output()` in [`super::list`], nothing was executed.
+    #[test]
+    fn an_unsafe_marker_refuses_the_site_command_before_any_launch() {
+        let (dir, kubeconfig) = fixture();
+        let squat = dir.path().join("run").join("kubectl-no-cache");
+        fs::create_dir_all(&squat).expect("the unsafe squatter");
+        let lines = run("list_refused", dir.path(), &[]);
+        assert!(
+            lines[0].starts_with("error ") && lines[0].contains("kubectl no-cache marker"),
+            "the refusal names the marker: {lines:?}"
+        );
+        assert_eq!(
+            lines[1], "squat_intact true",
+            "the unsafe entry is left as it was"
+        );
+        let _ = kubeconfig;
+    }
 }

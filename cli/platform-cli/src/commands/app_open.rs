@@ -43,9 +43,10 @@
 
 use std::net::TcpListener;
 use std::path::Path;
-use std::process::Command;
 
+use cli_core::kubectl_cache::process_env;
 use cli_core::{CliError, Result};
+
 use inquire::Confirm;
 use serde_json::Value;
 
@@ -259,7 +260,10 @@ fn list_services_for_apprafter_app(
     kubeconfig: &Path,
 ) -> Result<Vec<ServiceInfo>> {
     let selector = format!("app.kubernetes.io/name={apprafter_app_name}");
-    let out = Command::new("kubectl")
+    // The shared no-cache factory first (ADR 0072): no prepared command, no launch.
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    let out = command
         .arg("get")
         .arg("svc")
         .arg("-n")

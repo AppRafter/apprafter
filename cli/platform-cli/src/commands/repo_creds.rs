@@ -19,8 +19,8 @@
 use std::collections::BTreeMap;
 use std::io::{self, IsTerminal};
 use std::path::Path;
-use std::process::Command;
 
+use cli_core::kubectl_cache::process_env;
 use cli_core::{CliError, Result};
 use cli_providers::k8s::kubectl::KubectlCli;
 use cli_providers::k8s::sealing::{build_sealed_secret, fetch_controller_public_key};
@@ -746,7 +746,10 @@ fn apply_manifest(manifest: &Value, kubeconfig_path: &Path) -> Result<()> {
     let file = cli_core::owner_only::write_temp_file("apprafter-srccred-", ".json", &body)
         .map_err(|e| CliError::Other(format!("write manifest tempfile: {e}")))?;
 
-    let out = Command::new("kubectl")
+    // The shared no-cache factory first (ADR 0072): no prepared command, no launch.
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    let out = command
         .arg("apply")
         .arg("-f")
         .arg(file.path())
@@ -764,7 +767,10 @@ fn apply_manifest(manifest: &Value, kubeconfig_path: &Path) -> Result<()> {
 }
 
 fn kubectl_delete(kind: &str, name: &str, namespace: &str, kubeconfig_path: &Path) -> Result<()> {
-    let out = Command::new("kubectl")
+    // The shared no-cache factory first (ADR 0072): no prepared command, no launch.
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    let out = command
         .arg("delete")
         .arg(kind)
         .arg(name)
@@ -789,7 +795,10 @@ fn kubectl_delete_ignore_missing(
     namespace: &str,
     kubeconfig_path: &Path,
 ) -> Result<()> {
-    let out = Command::new("kubectl")
+    // The shared no-cache factory first (ADR 0072): no prepared command, no launch.
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    let out = command
         .arg("delete")
         .arg(kind)
         .arg(name)
@@ -816,7 +825,10 @@ pub(crate) fn fetch_source_credentials_public(kubeconfig_path: &Path) -> Result<
 }
 
 fn fetch_source_credentials(kubeconfig_path: &Path) -> Result<Vec<Value>> {
-    let out = Command::new("kubectl")
+    // The shared no-cache factory first (ADR 0072): no prepared command, no launch.
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    let out = command
         .arg("get")
         .arg("sourcecredential")
         .arg("-n")
@@ -881,7 +893,10 @@ fn git_valid_is_true(cred: &Value) -> bool {
 }
 
 fn find_dependent_applications(url_prefix: &str, kubeconfig_path: &Path) -> Result<Vec<String>> {
-    let out = Command::new("kubectl")
+    // The shared no-cache factory first (ADR 0072): no prepared command, no launch.
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    let out = command
         .arg("get")
         .arg("application.argoproj.io")
         .arg("-n")
