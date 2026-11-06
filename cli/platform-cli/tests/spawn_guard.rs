@@ -344,6 +344,13 @@ const ALLOWED: &[(&str, &str, Rule)] = &[
         "start",
         Rule::InSession,
     ),
+    // The kubectl no-cache process harness (WI-866): re-runs this test binary itself — no
+    // apprafter — with the child's APPRAFTER_CONFIG_DIR naming an owned fixture, waited bounded.
+    (
+        "cli-core/tests/kubectl_cache_process_env_test.rs",
+        "run_harness",
+        Rule::CurrentExe,
+    ),
 ];
 
 /// One rule broken at one line.
