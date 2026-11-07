@@ -2207,38 +2207,582 @@ fn lost_key_sandbox(server: &mockito::Server) -> (Sandbox, age::x25519::Identity
 
 /// The stand-ins, alone on `PATH`: the nodes — `ssh … root@203.0.113.10 cat
 /// /etc/rancher/k3s/k3s.yaml` (or `.11`, `staging`'s) prints [`NODE_KUBECONFIG`] — and the
-/// cluster — `kubectl get secret
-/// argocd-initial-admin-secret -n argocd …` prints the password `new-password`, base64 as the
-/// API holds it. Each logs its calls to `<sandbox>/<tool>.log`; anything else exits non-zero.
+/// cluster — `kubectl`, over its mandatory leading no-cache pair (ADR 0072), reads `get
+/// secret argocd-initial-admin-secret -n argocd …` and prints the password `new-password`,
+/// base64 as the API holds it. Each logs its calls to `<sandbox>/<tool>.log`; anything
+/// else exits non-zero.
 fn stand_in_tools(sb: &Sandbox) -> PathBuf {
     let bin = sb.path("tools-bin");
     fs::create_dir_all(&bin).expect("tools bin");
     let body: String = NODE_KUBECONFIG.lines().map(|l| format!(" '{l}'")).collect();
-    for (tool, call, answer) in [
+    common::stand_in::script(
+        &bin.join("ssh"),
+        &format!(
+            "echo \"$*\" >> '{log}'\n\
+             case \"$*\" in\n\
+             *' root@203.0.113.1'[01]' cat /etc/rancher/k3s/k3s.yaml') printf '%s\\n'{body} ;;\n\
+             *) echo \"ssh stand-in: unexpected arguments: $*\" >&2; exit 2 ;;\n\
+             esac",
+            log = sb.path("ssh.log").display()
+        ),
+    );
+    // ADR 0072: the argocd secret read reaches the stand-in with the mandatory leading
+    // no-cache pair. The raw argv is logged first (evidence), then the pair is judged —
+    // leading, an absolute retained empty ordinary marker, and EXACTLY this sandbox
+    // store's own marker path, with any second cache flag counted as exact argument
+    // tokens — before the two tokens shift off and the arm answers the verbs it always
+    // matched.
+    let expected_marker = store_marker(&sb.path("apprafter-config"));
+    common::stand_in::script(
+        &bin.join("kubectl"),
+        &kubectl_stand_in_script(&sb.path("kubectl.log"), &expected_marker, ARGOCD_SECRET_ARM),
+    );
+    bin
+}
+
+/// The argocd secret read the stand-in answers: its arm's pattern and answer text,
+/// unchanged from the verbs-only case it always matched — the cache pair never reaches
+/// it (it is shifted off after it is proved).
+const ARGOCD_SECRET_ARM: &str = "'get secret argocd-initial-admin-secret -n argocd -o jsonpath={.data.password}') printf '%s' 'bmV3LXBhc3N3b3Jk'";
+
+/// `path` as exactly one single-quoted shell word: an embedded single quote becomes the
+/// standard `'\''` escape, so an owned path holding spaces or quotes never becomes shell
+/// syntax.
+fn shell_quoted_path(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+}
+
+/// The fake kubectl's shell text for the argocd secret read (ADR 0072). The raw argv —
+/// the mandatory cache pair included — is logged first; then the pair is judged BEFORE
+/// the tokens shift and any arm answers: it must lead the arguments, its marker must be
+/// an absolute, retained, empty ordinary file AND exactly `expected_marker` — the
+/// independently expected store path (a pure comparison, the pair's own word quoted by
+/// [`shell_quoted_path`]); a wrong but existing, empty, ordinary marker at another path
+/// is refused right here. Duplicate cache flags are counted as EXACT argument tokens
+/// (`--cache-dir` or `--cache-dir=…`) over the whole `$@`, never as `$*` substring text,
+/// so an owned root whose name holds `--cache-dir` does not fail. Only then do exactly
+/// the two tokens shift off, and the scenario arms match the verbs they always matched.
+/// A call any gate refuses grants no arm and names the gate. The shell's `[-f]` follows
+/// links, so it is only the first gate: the authoritative no-follow judgement and the
+/// exact-path pin live in [`validated_kubectl_call`] too, which the caller assertions and
+/// the direct regressions run. A pure builder with owned path inputs: the direct
+/// regressions run this actual text without Spawn, HOME or PATH changes.
+fn kubectl_stand_in_script(log: &Path, expected_marker: &Path, arms: &str) -> String {
+    let log = shell_quoted_path(log);
+    let marker = shell_quoted_path(expected_marker);
+    format!(
+        "echo \"$*\" >> {log}\n\
+         if [ \"$1\" != \"--cache-dir\" ] || [ $# -lt 3 ]; then\n\
+         echo 'the mandatory --cache-dir pair did not lead the arguments' >&2\n\
+         exit 1\n\
+         fi\n\
+         case \"$2\" in /*) ;; *) echo 'the cache pair names no absolute marker' >&2; exit 1 ;; esac\n\
+         if [ ! -f \"$2\" ] || [ -L \"$2\" ] || [ -s \"$2\" ]; then\n\
+         echo 'the cache pair names no retained empty ordinary marker file' >&2\n\
+         exit 1\n\
+         fi\n\
+         if [ \"$2\" != {marker} ]; then\n\
+         echo 'the cache pair names another marker than the expected store path' >&2\n\
+         exit 1\n\
+         fi\n\
+         seen=0\n\
+         for arg in \"$@\"; do\n\
+         case \"$arg\" in --cache-dir|--cache-dir=*) seen=$((seen + 1)) ;; esac\n\
+         done\n\
+         if [ \"$seen\" -gt 1 ]; then\n\
+         echo 'a second cache flag reached the arguments' >&2\n\
+         exit 1\n\
+         fi\n\
+         shift 2\n\
+         case \"$*\" in\n\
+         {arms} ;;\n\
+         *) echo \"kubectl stand-in: unexpected arguments: $*\" >&2; exit 2 ;;\n\
+         esac",
+        arms = arms,
+    )
+}
+
+/// The sandbox store's shared no-cache marker (ADR 0072): the path this sandbox's own
+/// configuration dir names — known independently of any recorded line, which the recorded
+/// pair is pinned against.
+fn store_marker(store: &Path) -> PathBuf {
+    store.join("run").join("kubectl-no-cache")
+}
+
+/// The marker behind a recorded cache pair, checked for real at the independently expected
+/// path: absolute by construction, read no-follow through `symlink_metadata` — which a
+/// shell `[ -f ]` inside the stand-in is not — and judged as the ordinary, empty,
+/// retained file ADR 0072 retains. A link, a directory, a missing or a non-empty file at
+/// the path is a refused pair, before any token of the line is consumed.
+fn validate_retained_marker(expected_marker: &Path) {
+    assert!(
+        !expected_marker.as_os_str().is_empty(),
+        "the expected marker path is nonempty"
+    );
+    assert!(
+        expected_marker.is_absolute(),
+        "the expected marker path is absolute: {}",
+        expected_marker.display()
+    );
+    let meta = std::fs::symlink_metadata(expected_marker).unwrap_or_else(|e| {
+        panic!(
+            "the marker at {} cannot be read no-follow: {e}",
+            expected_marker.display()
+        )
+    });
+    assert!(
+        !meta.file_type().is_symlink(),
+        "the marker at {} is a link, not an ordinary file",
+        expected_marker.display()
+    );
+    assert!(
+        meta.file_type().is_file(),
+        "the marker at {} is not an ordinary file",
+        expected_marker.display()
+    );
+    assert_eq!(
+        meta.len(),
+        0,
+        "the marker at {} is not empty",
+        expected_marker.display()
+    );
+}
+
+/// The recorded `$*` line of one `kubectl` start, judged by the mandatory no-cache pair
+/// (ADR 0072) BEFORE anything is consumed: the pair is identified POSITIONALLY — the
+/// leading flag token followed by exactly `expected_marker`, the independently expected
+/// store path (asserted nonempty and absolute) — never guessed by splitting the line on
+/// spaces and never scanned as flag text, so an owned root holding spaces or even the
+/// flag's own text in its name cannot fail. `Some`: the arguments after the pair is
+/// consumed; their tokens must carry no further cache flag in either exact form. `None`:
+/// the line leads with no pinned pair and carries no cache flag text at all — a plain
+/// unstamped call and a plain non-match. Any other shape — a misplaced flag, the equals
+/// spelling, a wrong or unsafe marker, a second flag — is a refused record that panics,
+/// naming the raw line. (A `$*` join gives no argv-boundary proof; the token checks are
+/// on our own known verb tokens.)
+fn validated_kubectl_call<'a>(raw_line: &'a str, expected_marker: &Path) -> Option<&'a str> {
+    assert!(
+        !expected_marker.as_os_str().is_empty(),
+        "the expected marker path is nonempty"
+    );
+    assert!(
+        expected_marker.is_absolute(),
+        "the expected marker path is absolute: {}",
+        expected_marker.display()
+    );
+    let stamped = format!("--cache-dir {} ", expected_marker.display());
+    let Some(rest) = raw_line.strip_prefix(&stamped) else {
+        if raw_line.contains("--cache-dir") {
+            panic!(
+                "the recorded pair must lead, naming exactly the expected marker ({}): {raw_line}",
+                expected_marker.display()
+            )
+        }
+        return None;
+    };
+    assert!(
+        !rest
+            .split_whitespace()
+            .any(|t| t == "--cache-dir" || t.starts_with("--cache-dir=")),
+        "a second cache flag reached the verbs: {raw_line}"
+    );
+    validate_retained_marker(expected_marker);
+    Some(rest)
+}
+
+/// An owned no-secret fixture store: `<dir>/<tag>/run/kubectl-no-cache`, created as the
+/// ordinary empty file the marker's preparation retains. `tag` may hold spaces — and even
+/// the flag's own text: the validator must never scan the marker's path as flag tokens.
+fn owned_marker(dir: &Path, tag: &str) -> PathBuf {
+    let marker = store_marker(&dir.join(tag));
+    fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    fs::write(&marker, b"").unwrap();
+    marker
+}
+
+/// Runs the owned fake by its ABSOLUTE path and waits BOUNDED: the fake is builtins-only
+/// and must exit at once; a child still running at the deadline is killed and waited
+/// (single PID only — no process-group claim) instead of hanging the test. stdout and
+/// stderr are FILE-backed under the owned fixture dir, so output volume can never fill a
+/// pipe. No environment is set or overridden.
+fn run_bounded(
+    fake: &Path,
+    args: &[std::ffi::OsString],
+    out_dir: &Path,
+) -> (std::process::ExitStatus, String, String) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let stdout_path = out_dir.join("bounded-stdout");
+    let stderr_path = out_dir.join("bounded-stderr");
+    let stdout = fs::File::create(&stdout_path).expect("bounded stdout file");
+    let stderr = fs::File::create(&stderr_path).expect("bounded stderr file");
+    let mut child = std::process::Command::new(fake)
+        .args(args)
+        .stdout(std::process::Stdio::from(stdout))
+        .stderr(std::process::Stdio::from(stderr))
+        .spawn()
+        .expect("spawn the owned fake");
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return (
+                    status,
+                    fs::read_to_string(&stdout_path).expect("bounded stdout"),
+                    fs::read_to_string(&stderr_path).expect("bounded stderr"),
+                );
+            }
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                // Deadline reached with no exit: kill, then reap — every outcome
+                // reported literally. A kill failure is NEVER followed by a wait (no
+                // unbounded wait after a known kill failure); any cleanup failure fails
+                // the test explicitly instead of passing.
+                match child.kill() {
+                    Ok(()) => match child.wait() {
+                        Ok(killed_status) => panic!(
+                            "the owned fake did not exit within 10 s; killed and reaped \
+                             (final exit {killed_status:?})"
+                        ),
+                        Err(wait_error) => panic!(
+                            "the owned fake did not exit within 10 s; the kill succeeded \
+                             but reaping it failed: {wait_error}"
+                        ),
+                    },
+                    Err(kill_error) => panic!(
+                        "the owned fake did not exit within 10 s and kill failed \
+                         ({kill_error}); no wait is attempted after a known kill failure"
+                    ),
+                }
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Err(wait_error) => {
+                // The wait itself failed. Attempt to leave no unreaped child — kill
+                // and, if the kill succeeded, reap — then fail with the ORIGINAL wait
+                // error and the literal kill/reap outcomes.
+                let kill_outcome = child.kill();
+                let reap_outcome = match kill_outcome {
+                    Ok(()) => Some(child.wait()),
+                    Err(_) => None,
+                };
+                panic!(
+                    "could not wait for the owned fake (original wait error: \
+                     {wait_error}); kill outcome: {kill_outcome:?}; reap outcome: \
+                     {reap_outcome:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The adapted kubectl stand-in, verified without the Spawn suite: the generated script
+/// logs the raw argv with the pair first, then judges the pair — it leads, the marker is
+/// an absolute retained empty ordinary file AND exactly the expected store path, and no
+/// second cache flag rides along as an exact argument token — before the two tokens shift
+/// off and the arm answers. A call any gate refuses (no pair, wrong existing marker,
+/// duplicate flags, unsafe marker) names the gate, answers nothing, and still leaves its
+/// raw argv on the record. The scripts run by their owned absolute paths (builtins only,
+/// bounded waits, file-backed output; no product binary, no HOME or PATH change).
+#[test]
+fn the_argocd_kubectl_stand_in_insists_on_the_mandatory_leading_cache_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = owned_marker(dir.path(), "apprafter-config");
+    let log = dir.path().join("kubectl.log");
+    let fake = dir.path().join("kubectl");
+    // The same installer the fixture uses: shebang, the `__probe` guard, chmod, warm.
+    common::stand_in::script(
+        &fake,
+        &kubectl_stand_in_script(&log, &marker, ARGOCD_SECRET_ARM),
+    );
+    let secret_read = [
+        "get",
+        "secret",
+        "argocd-initial-admin-secret",
+        "-n",
+        "argocd",
+        "-o",
+        "jsonpath={.data.password}",
+    ];
+    let stamped = |marker_at: &Path, verbs: &[&str]| -> Vec<std::ffi::OsString> {
+        let mut args = vec![std::ffi::OsString::from("--cache-dir")];
+        args.push(marker_at.as_os_str().to_os_string());
+        args.extend(verbs.iter().map(std::ffi::OsString::from));
+        args
+    };
+    let bare = |verbs: &[&str]| -> Vec<std::ffi::OsString> {
+        verbs.iter().map(std::ffi::OsString::from).collect()
+    };
+
+    // The stamped read is answered: the pair proved, shifted, the arm's own answer.
+    let (status, stdout, stderr) = run_bounded(&fake, &stamped(&marker, &secret_read), dir.path());
+    assert!(status.success(), "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(stdout, "bmV3LXBhc3N3b3Jk", "the arm's answer");
+    let logged = fs::read_to_string(&log).unwrap();
+    let logged = logged.trim_end();
+    assert!(
+        logged.starts_with(&format!("--cache-dir {} get secret", marker.display())),
+        "the raw argv is logged with the pair: {logged}"
+    );
+    // The actual normalizer runs against the stand-in's record: the marker it names is
+    // the owned, absolute, no-follow ordinary empty file — exactly the expected one — and
+    // the normalized argv is EXACTLY the argocd secret read, both tokens consumed.
+    assert_eq!(
+        validated_kubectl_call(logged, &marker),
+        Some(secret_read.join(" ").as_str())
+    );
+
+    // Without the pair: refused before any arm, and the raw argv stays on the record.
+    fs::write(&log, b"").unwrap();
+    let (status, stdout, stderr) = run_bounded(&fake, &bare(&secret_read), dir.path());
+    assert!(!status.success(), "a call without the pair is refused");
+    assert!(
+        stderr.contains("the mandatory --cache-dir pair did not lead the arguments"),
+        "the refusal names the missing pair: {stderr}"
+    );
+    assert_eq!(stdout, "", "a refused call answers nothing");
+    assert_eq!(
+        fs::read_to_string(&log).unwrap().trim_end(),
+        secret_read.join(" "),
+        "the refused call's pair-less argv is on the record"
+    );
+
+    // A second cache flag is counted as an exact argument token and refused after the
+    // pair is proved, before any arm — both spellings.
+    fs::write(&log, b"").unwrap();
+    let mut duplicated = stamped(&marker, &["get", "secret"]);
+    duplicated.push(std::ffi::OsString::from("--cache-dir"));
+    duplicated.push(marker.as_os_str().to_os_string());
+    let (status, stdout, stderr) = run_bounded(&fake, &duplicated, dir.path());
+    assert!(!status.success(), "a duplicated flag is refused");
+    assert_eq!(stdout, "", "a refused call answers nothing");
+    assert!(
+        stderr.contains("a second cache flag reached the arguments"),
+        "{stderr}"
+    );
+    fs::write(&log, b"").unwrap();
+    let mut equals_second = stamped(&marker, &["get", "secret"]);
+    equals_second.push(std::ffi::OsString::from("--cache-dir=/run/elsewhere"));
+    let (status, stdout, stderr) = run_bounded(&fake, &equals_second, dir.path());
+    assert!(
+        !status.success(),
+        "an equals-spelled second flag is refused"
+    );
+    assert_eq!(stdout, "", "a refused call answers nothing");
+    assert!(
+        stderr.contains("a second cache flag reached the arguments"),
+        "{stderr}"
+    );
+
+    // A marker that is no absolute, retained, empty ordinary file is refused.
+    for (marker_at, stderr_gate) in [
         (
-            "ssh",
-            "*' root@203.0.113.1'[01]' cat /etc/rancher/k3s/k3s.yaml'",
-            format!("printf '%s\\n'{body}"),
+            dir.path().join("no-such-marker").display().to_string(),
+            "the cache pair names no retained empty ordinary marker file",
         ),
         (
-            "kubectl",
-            "'get secret argocd-initial-admin-secret -n argocd -o jsonpath={.data.password}'",
-            "printf '%s' 'bmV3LXBhc3N3b3Jk'".to_string(),
+            "relative-marker".to_string(),
+            "the cache pair names no absolute marker",
         ),
     ] {
-        common::stand_in::script(
-            &bin.join(tool),
-            &format!(
-                "echo \"$*\" >> '{log}'\n\
-                 case \"$*\" in\n\
-                 {call}) {answer} ;;\n\
-                 *) echo \"{tool} stand-in: unexpected arguments: $*\" >&2; exit 2 ;;\n\
-                 esac",
-                log = sb.path(&format!("{tool}.log")).display()
-            ),
+        fs::write(&log, b"").unwrap();
+        let (status, stdout, stderr) = run_bounded(
+            &fake,
+            &stamped(Path::new(&marker_at), &["get", "secret"]),
+            dir.path(),
         );
+        assert!(!status.success(), "{marker_at} is refused");
+        assert_eq!(stdout, "", "a refused call answers nothing");
+        assert!(stderr.contains(stderr_gate), "{stderr_gate}: {stderr}");
     }
-    bin
+
+    // A WRONG but existing, empty, ordinary marker at another path passes every shape
+    // gate and is refused by the exact expected-path pin — before any arm, with no
+    // answer, its raw argv on the record, and both marker files untouched.
+    let wrong = owned_marker(dir.path(), "another-store");
+    fs::write(&log, b"").unwrap();
+    let (status, stdout, stderr) = run_bounded(&fake, &stamped(&wrong, &secret_read), dir.path());
+    assert!(
+        !status.success(),
+        "a wrong existing marker is refused by the pin"
+    );
+    assert_eq!(stdout, "", "a refused call answers nothing");
+    assert!(
+        stderr.contains("another marker than the expected store path"),
+        "{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&log).unwrap().trim_end(),
+        format!("--cache-dir {} {}", wrong.display(), secret_read.join(" ")),
+        "the refused call's raw argv is on the record"
+    );
+    assert_eq!(
+        fs::read(&marker).unwrap(),
+        b"",
+        "the expected marker is untouched"
+    );
+    assert_eq!(
+        fs::read(&wrong).unwrap(),
+        b"",
+        "the wrong marker is untouched"
+    );
+
+    // An owned root holding spaces AND the flag's own text: the pin compares the pair's
+    // word exactly, so such a path passes and answers — its own script instance pinned to
+    // it, same builder.
+    let spaces_marker = owned_marker(dir.path(), "an owned --cache-dir root with spaces");
+    let spaces_log = dir.path().join("kubectl-spaces.log");
+    let spaces_fake = dir.path().join("kubectl-spaces");
+    common::stand_in::script(
+        &spaces_fake,
+        &kubectl_stand_in_script(&spaces_log, &spaces_marker, ARGOCD_SECRET_ARM),
+    );
+    let (status, stdout, stderr) = run_bounded(
+        &spaces_fake,
+        &stamped(&spaces_marker, &secret_read),
+        dir.path(),
+    );
+    assert!(status.success(), "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(
+        stdout, "bmV3LXBhc3N3b3Jk",
+        "the arm's answer, over a spacy root"
+    );
+
+    // A validating call that matches no arm still grants no arbitrary verb.
+    fs::write(&log, b"").unwrap();
+    let (status, stdout, stderr) =
+        run_bounded(&fake, &stamped(&marker, &["get", "secrets"]), dir.path());
+    assert_eq!(
+        status.code(),
+        Some(2),
+        "unexpected verbs are refused as ever: {stderr}"
+    );
+    assert_eq!(stdout, "", "a refused call answers nothing");
+    assert!(
+        stderr.contains("kubectl stand-in: unexpected arguments: get secrets"),
+        "{stderr}"
+    );
+
+    // A symlinked marker is refused at the shell's gate too (`[-L]`), and the refusal
+    // leaves the link standing with its target until the test itself unlinks it below.
+    fs::remove_file(&marker).unwrap();
+    let target = dir.path().join("elsewhere");
+    fs::write(&target, b"").unwrap();
+    std::os::unix::fs::symlink(&target, &marker).unwrap();
+    let (status, stdout, stderr) =
+        run_bounded(&fake, &stamped(&marker, &["get", "secret"]), dir.path());
+    assert!(!status.success(), "a symlinked marker is refused: {stderr}");
+    assert_eq!(stdout, "", "a refused call answers nothing");
+    assert!(
+        std::fs::symlink_metadata(&marker)
+            .expect("the link stands")
+            .file_type()
+            .is_symlink(),
+        "the link still stands"
+    );
+    assert_eq!(
+        std::fs::read_link(&marker).expect("the same target"),
+        target,
+        "the link still names its target"
+    );
+    assert_eq!(
+        fs::read(&target).unwrap(),
+        b"",
+        "the target's bytes are untouched"
+    );
+
+    // A non-empty marker is refused, byte for byte untouched: the gates read, they never
+    // write.
+    fs::remove_file(&marker).unwrap();
+    fs::write(&marker, b"cached").unwrap();
+    let (status, stdout, stderr) =
+        run_bounded(&fake, &stamped(&marker, &["get", "secret"]), dir.path());
+    assert!(!status.success(), "a nonempty marker is refused: {stderr}");
+    assert_eq!(stdout, "", "a refused call answers nothing");
+    assert_eq!(fs::read(&marker).unwrap(), b"cached", "bytes untouched");
+}
+
+/// The ACTUAL Rust normalizer's refusals, on golden's own helper (not startup's): a line
+/// with no pair at all is a plain non-match; a wrong marker, an equals-spelled flag, a
+/// second flag after the pinned pair and a non-empty marker are refused records.
+#[test]
+fn the_kubectl_call_validator_refuses_missing_wrong_duplicate_and_nonempty_markers() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = owned_marker(dir.path(), "apprafter-config");
+    let wrong = owned_marker(dir.path(), "another-store");
+    let verbs = "get secret argocd-initial-admin-secret -n argocd -o jsonpath={.data.password}";
+    // missing pair: a plain non-match, no refusal
+    assert_eq!(validated_kubectl_call(verbs, &marker), None);
+    // wrong marker: pinned independently, refused
+    let wrong_line = format!("--cache-dir {} {verbs}", wrong.display());
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        validated_kubectl_call(&wrong_line, &marker)
+    }));
+    assert!(refused.is_err(), "a wrong marker is refused");
+    // equals spelling: refused
+    let equals_line = format!("--cache-dir={} {verbs}", marker.display());
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        validated_kubectl_call(&equals_line, &marker)
+    }));
+    assert!(refused.is_err(), "an equals-spelled flag is refused");
+    // second flag after the pinned pair: refused
+    let duplicate_line = format!("--cache-dir {} --cache-dir {verbs}", marker.display());
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        validated_kubectl_call(&duplicate_line, &marker)
+    }));
+    assert!(refused.is_err(), "a second flag is refused");
+    // non-empty marker: refused, bytes untouched
+    fs::write(&marker, b"cached").unwrap();
+    let stamped_line = format!("--cache-dir {} {verbs}", marker.display());
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        validated_kubectl_call(&stamped_line, &marker)
+    }));
+    assert!(refused.is_err(), "a non-empty marker is refused");
+    assert_eq!(fs::read(&marker).unwrap(), b"cached", "bytes untouched");
+}
+
+/// No-follow refusal with retention: a symlink AT the expected marker path is refused by
+/// the ACTUAL Rust normalizer, and the refusal changes nothing — the link still stands
+/// with the same `read_link` target and the target's bytes are untouched (the validator
+/// reads; it never repairs, rewrites or removes).
+#[test]
+fn a_refused_symlink_marker_stands_retained_with_its_target_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = owned_marker(dir.path(), "apprafter-config");
+    let target = dir.path().join("link-target");
+    fs::write(&target, b"the link's target").unwrap();
+    fs::remove_file(&marker).unwrap();
+    std::os::unix::fs::symlink(&target, &marker).unwrap();
+    let line = format!(
+        "--cache-dir {} get secret argocd-initial-admin-secret -n argocd -o jsonpath={{.data.password}}",
+        marker.display()
+    );
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        validated_kubectl_call(&line, &marker)
+    }));
+    assert!(refused.is_err(), "a symlinked marker is refused no-follow");
+    let link_type = std::fs::symlink_metadata(&marker)
+        .expect("the link stands")
+        .file_type();
+    assert!(link_type.is_symlink(), "the link still stands");
+    assert_eq!(
+        std::fs::read_link(&marker).expect("the same target"),
+        target,
+        "the link still names its target"
+    );
+    assert_eq!(
+        fs::read(&target).unwrap(),
+        b"the link's target",
+        "the target's bytes are untouched"
+    );
+}
+
+/// The exact pinned prefix handles an owned root whose name holds spaces AND the flag's
+/// own text: the marker path is never guessed by splitting and never scanned as flag
+/// tokens.
+#[test]
+fn a_marker_from_an_owned_root_holding_spaces_and_flag_text_normalizes() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = owned_marker(dir.path(), "an owned --cache-dir root with spaces");
+    let verbs = "get secret argocd-initial-admin-secret -n argocd -o jsonpath={.data.password}";
+    let line = format!("--cache-dir {} {verbs}", marker.display());
+    assert_eq!(validated_kubectl_call(&line, &marker), Some(verbs));
 }
 
 fn age_key(sb: &Sandbox) -> PathBuf {
@@ -2443,6 +2987,16 @@ fn kubeconfig_refresh_yes_recovers_from_a_lost_age_key() {
         1,
         "the password is read once"
     );
+    // The one read carried the mandatory leading no-cache pair naming the store's own
+    // marker: validated no-follow, pinned independently, then the two tokens consumed —
+    // the verbs left are the arm's exact read.
+    assert_eq!(
+        validated_kubectl_call(
+            calls("kubectl").trim_end(),
+            &store_marker(&sb.path("apprafter-config"))
+        ),
+        Some("get secret argocd-initial-admin-secret -n argocd -o jsonpath={.data.password}"),
+    );
     let key = cli_core::secrets::load_identity(&age_key(&sb))
         .expect("readable")
         .expect("a new key");
@@ -2508,6 +3062,18 @@ fn argocd_password_creates_the_key_on_a_first_use() {
     );
     let kubectl = fs::read_to_string(sb.path("kubectl.log")).expect("kubectl is called");
     assert_eq!(kubectl.lines().count(), 1, "{kubectl}");
+    // The one recorded call is the raw argv, pair included: the mandatory leading no-cache
+    // pair is validated no-follow and pinned to the store's own marker BEFORE the two
+    // tokens are consumed, and what remains is exactly the argocd secret read the arm
+    // answers.
+    assert_eq!(
+        validated_kubectl_call(
+            kubectl.trim_end(),
+            &store_marker(&sb.path("apprafter-config"))
+        ),
+        Some("get secret argocd-initial-admin-secret -n argocd -o jsonpath={.data.password}"),
+        "{kubectl}"
+    );
     let key = cli_core::secrets::load_identity(&age_key(&sb))
         .expect("readable")
         .expect("the first use creates the key");

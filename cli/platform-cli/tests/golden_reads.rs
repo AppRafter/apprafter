@@ -1845,6 +1845,7 @@ mod node {
     use crate::common::fake_kube::{self, key, FakeKubectl, REFUSED};
     use crate::common::fake_ssh::{self, FakeSsh};
     use apprafter_core::fixtures::node::{self as fxn, remote};
+    use std::path::{Path, PathBuf};
 
     const CONFIGZ: [&str; 3] = ["get", "--raw", "/api/v1/nodes/solo-1/proxy/configz"];
     /// `kubectl get nodes -o json`: the node list d5-f's core reads (B66), its kubelet
@@ -1922,6 +1923,283 @@ mod node {
         fake_ssh::assert_all_answered(sb);
     }
 
+    /// The sandbox store's shared no-cache marker (ADR 0072): the path this sandbox's own
+    /// configuration dir names — known independently of any recorded argv, which is what
+    /// every recorded cache pair is pinned against.
+    fn expected_store_marker(sb: &Sandbox) -> PathBuf {
+        sb.path("apprafter-config")
+            .join("run")
+            .join("kubectl-no-cache")
+    }
+
+    /// One managed read's mandatory no-cache pair (ADR 0072), judged BEFORE anything is
+    /// consumed: exactly one `--cache-dir` flag and no equals spelling beside it, sitting at
+    /// an edge of the argv — leading (a legacy factory's stamp) or trailing (Core's LAST argv
+    /// mutation) — naming a nonempty absolute path that is FIRST pinned to exactly
+    /// `expected` (the independently expected store path — a pure comparison; the recorded
+    /// path is never opened, so no untrusted outside path is looked up), and only THEN, on
+    /// that owned expected path, read no-follow through `symlink_metadata` (which a shell
+    /// `[ -f ]` is not) and judged the ordinary empty file the marker's preparation retains.
+    /// Only afterwards do exactly the two cache tokens leave; every other argument keeps
+    /// its place.
+    fn stripped_no_cache_pair<'a>(call: &'a [String], expected: &Path) -> Vec<&'a str> {
+        assert!(
+            !expected.as_os_str().is_empty(),
+            "the expected marker path is nonempty"
+        );
+        assert!(
+            expected.is_absolute(),
+            "the expected marker path is absolute: {}",
+            expected.display()
+        );
+        let flags = call.iter().filter(|a| a.as_str() == "--cache-dir").count();
+        let equals = call
+            .iter()
+            .filter(|a| a.starts_with("--cache-dir="))
+            .count();
+        assert_eq!(
+            flags, 1,
+            "exactly one cache flag per managed read: {call:?}"
+        );
+        assert_eq!(
+            equals, 0,
+            "no equals-spelled cache flag beside the pair: {call:?}"
+        );
+        let at = call
+            .iter()
+            .position(|a| a.as_str() == "--cache-dir")
+            .expect("the flag the count found");
+        assert!(
+            at == 0 || at + 2 == call.len(),
+            "the cache pair leads or trails the managed read: {call:?}"
+        );
+        assert!(
+            at + 1 < call.len(),
+            "the pair is not truncated before its marker path: {call:?}"
+        );
+        let marker = &call[at + 1];
+        assert!(!marker.is_empty(), "the pair names a marker path: {call:?}");
+        let marker_path = Path::new(marker);
+        assert!(
+            marker_path.is_absolute(),
+            "the stamped marker path is absolute: {marker}"
+        );
+        assert_eq!(
+            marker_path,
+            expected,
+            "the pair names exactly the expected marker ({}): {call:?}",
+            expected.display()
+        );
+        let meta = std::fs::symlink_metadata(expected).unwrap_or_else(|e| {
+            panic!(
+                "the marker at {} cannot be read no-follow: {e}",
+                expected.display()
+            )
+        });
+        assert!(
+            !meta.file_type().is_symlink(),
+            "the marker at {} is a link, not an ordinary file",
+            expected.display()
+        );
+        assert!(
+            meta.file_type().is_file(),
+            "the marker at {} is not an ordinary file",
+            expected.display()
+        );
+        assert_eq!(
+            meta.len(),
+            0,
+            "the marker at {} is not empty",
+            expected.display()
+        );
+        if at == 0 {
+            call[2..].iter().map(|a| a.as_str()).collect()
+        } else {
+            call[..call.len() - 2].iter().map(|a| a.as_str()).collect()
+        }
+    }
+
+    /// An owned no-secret marker fixture: `<dir>/<tag>/run/kubectl-no-cache`, created as
+    /// the ordinary empty file the marker's preparation retains. Pure fixture paths — no
+    /// Sandbox, no Spawn, no mockito, no real tools.
+    fn owned_read_marker(dir: &Path, tag: &str) -> PathBuf {
+        let marker = dir.join(tag).join("run").join("kubectl-no-cache");
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, b"").unwrap();
+        marker
+    }
+
+    /// THIS actual helper's acceptance, on owned fixtures alone: the pair may lead or
+    /// trail, and in both orders every other argument — client flags, the request timeout
+    /// and the call's own verbs — is preserved exactly.
+    #[test]
+    fn the_managed_read_pair_validator_accepts_the_expected_marker_in_both_orders() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = owned_read_marker(dir.path(), "apprafter-config");
+        let client = vec![
+            "--kubeconfig".to_string(),
+            dir.path()
+                .join("run/kubeconfig-1-2-0.yaml")
+                .display()
+                .to_string(),
+            "--request-timeout=10s".to_string(),
+        ];
+        let verbs = ["get", "nodes", "-o", "json"];
+        let mut want = client.clone();
+        want.extend(verbs.iter().map(|v| v.to_string()));
+        let mut leading = vec!["--cache-dir".to_string(), marker.display().to_string()];
+        leading.extend(client.iter().cloned());
+        leading.extend(verbs.iter().map(|v| v.to_string()));
+        let rest = stripped_no_cache_pair(&leading, &marker);
+        assert_eq!(rest, want, "the leading pair leaves every other argument");
+        let mut trailing = client.clone();
+        trailing.extend(verbs.iter().map(|v| v.to_string()));
+        trailing.push("--cache-dir".to_string());
+        trailing.push(marker.display().to_string());
+        let rest = stripped_no_cache_pair(&trailing, &marker);
+        assert_eq!(rest, want, "the trailing pair leaves every other argument");
+    }
+
+    /// THIS actual helper's refusals, on owned fixtures alone: a missing pair, both
+    /// duplicate spellings, a truncated pair and a wrong-but-existing ordinary empty
+    /// marker are all refused — the wrong marker by the independent pin, which compares
+    /// the supplied path BEFORE any filesystem look at it.
+    #[test]
+    fn the_managed_read_pair_validator_refuses_wrong_duplicate_and_unsafe_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = owned_read_marker(dir.path(), "apprafter-config");
+        let wrong = owned_read_marker(dir.path(), "another-store");
+        let refused = |call: Vec<String>| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                stripped_no_cache_pair(&call, &marker)
+            }))
+            .is_err()
+        };
+        // a wrong, existing, ordinary, empty marker: refused by the independent pin
+        let call = vec![
+            "--kubeconfig".to_string(),
+            "/run/kc".to_string(),
+            "--request-timeout=10s".to_string(),
+            "get".to_string(),
+            "nodes".to_string(),
+            "-o".to_string(),
+            "json".to_string(),
+            "--cache-dir".to_string(),
+            wrong.display().to_string(),
+        ];
+        assert!(refused(call), "a wrong existing marker is refused");
+        // a duplicated flag — same spelling
+        let call = vec![
+            "--cache-dir".to_string(),
+            marker.display().to_string(),
+            "--kubeconfig".to_string(),
+            "/run/kc".to_string(),
+            "--request-timeout=10s".to_string(),
+            "get".to_string(),
+            "nodes".to_string(),
+            "-o".to_string(),
+            "json".to_string(),
+            "--cache-dir".to_string(),
+            marker.display().to_string(),
+        ];
+        assert!(refused(call), "a duplicated flag is refused");
+        // a duplicated flag — the equals spelling
+        let call = vec![
+            "--cache-dir".to_string(),
+            marker.display().to_string(),
+            "--kubeconfig".to_string(),
+            "/run/kc".to_string(),
+            "--request-timeout=10s".to_string(),
+            "get".to_string(),
+            "nodes".to_string(),
+            "-o".to_string(),
+            "json".to_string(),
+            "--cache-dir=/run/elsewhere".to_string(),
+        ];
+        assert!(refused(call), "an equals-spelled second flag is refused");
+        // a truncated pair
+        assert!(
+            refused(vec!["--cache-dir".to_string()]),
+            "a truncated pair is refused"
+        );
+        // a missing pair entirely
+        let call = vec![
+            "--kubeconfig".to_string(),
+            "/run/kc".to_string(),
+            "--request-timeout=10s".to_string(),
+            "get".to_string(),
+            "nodes".to_string(),
+            "-o".to_string(),
+            "json".to_string(),
+        ];
+        assert!(refused(call), "a missing pair is refused");
+    }
+
+    /// Refused unsafe markers are left byte for byte untouched, and a refused symlink
+    /// still stands with its target: the helper reads, it never repairs, rewrites or
+    /// removes.
+    #[test]
+    fn a_refused_managed_read_marker_is_left_byte_for_byte_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = owned_read_marker(dir.path(), "apprafter-config");
+        let call = |marker_at: &Path| {
+            vec![
+                "--kubeconfig".to_string(),
+                "/run/kc".to_string(),
+                "--request-timeout=10s".to_string(),
+                "get".to_string(),
+                "nodes".to_string(),
+                "-o".to_string(),
+                "json".to_string(),
+                "--cache-dir".to_string(),
+                marker_at.display().to_string(),
+            ]
+        };
+        // a non-empty marker: refused, bytes untouched. The argv is bound OUTSIDE the
+        // caught closure and the closure returns UNIT: nothing borrowed from the
+        // temporary escapes the catch_unwind boundary.
+        std::fs::write(&marker, b"cached").unwrap();
+        let argv = call(&marker);
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            stripped_no_cache_pair(&argv, &marker);
+        }));
+        assert!(refused.is_err(), "a non-empty marker is refused");
+        assert_eq!(
+            std::fs::read(&marker).unwrap(),
+            b"cached",
+            "bytes untouched"
+        );
+        // a symlink AT the expected marker path: refused no-follow, and the refusal
+        // leaves the link and its target exactly as they were. Unit-returning closure
+        // again: no borrow escapes.
+        let target = dir.path().join("link-target");
+        std::fs::write(&target, b"the link's target").unwrap();
+        std::fs::remove_file(&marker).unwrap();
+        std::os::unix::fs::symlink(&target, &marker).unwrap();
+        let argv = call(&marker);
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            stripped_no_cache_pair(&argv, &marker);
+        }));
+        assert!(refused.is_err(), "a symlinked marker is refused no-follow");
+        assert!(
+            std::fs::symlink_metadata(&marker)
+                .expect("the link stands")
+                .file_type()
+                .is_symlink(),
+            "the link still stands"
+        );
+        assert_eq!(
+            std::fs::read_link(&marker).expect("the same target"),
+            target,
+            "the link still names its target"
+        );
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"the link's target",
+            "the target's bytes are untouched"
+        );
+    }
+
     #[test]
     fn status_swap_active() {
         let mut server = mockito::Server::new();
@@ -1930,14 +2208,38 @@ mod node {
         route.assert();
         assert_eq!(fake_kube::calls(&sb), [key(&NODES), key(&CONFIGZ)]);
         assert_eq!(fake_ssh::calls(&sb), remote::ALL);
-        // B8 (4): every kube read carries the request timeout; the CLI passes no cache dir
-        // (B73).
-        for call in fake_kube::argv(&sb) {
+        // B8 (4): every kube read carries the request timeout; and (ADR 0072) exactly one
+        // mandatory no-cache pair naming this sandbox store's own `run/kubectl-no-cache` —
+        // validated no-follow and pinned to the independently expected path BEFORE the two
+        // cache tokens are consumed. The pair may trail (Core's last argv mutation) or lead
+        // (a legacy factory's stamp); either way every other argument keeps its place.
+        let expected_marker = expected_store_marker(&sb);
+        let kube_argv = fake_kube::argv(&sb);
+        assert_eq!(
+            kube_argv.len(),
+            2,
+            "the two managed reads' raw argv: {kube_argv:?}"
+        );
+        for (call, verbs) in [(&kube_argv[0], &NODES[..]), (&kube_argv[1], &CONFIGZ[..])] {
+            let rest = stripped_no_cache_pair(call, &expected_marker);
             assert!(
-                call.iter().any(|a| a == "--request-timeout=10s"),
-                "{call:?}"
+                rest.contains(&"--request-timeout=10s"),
+                "the read keeps its request timeout: {rest:?}"
             );
-            assert!(!call.iter().any(|a| a == "--cache-dir"), "{call:?}");
+            assert!(
+                rest.ends_with(verbs),
+                "the call's own arguments survive the pair: {rest:?}"
+            );
+            assert_eq!(
+                rest.first().copied(),
+                Some("--kubeconfig"),
+                "the read names the kubeconfig it materialised: {rest:?}"
+            );
+            assert!(
+                Path::new(rest[1]).starts_with(sb.root()),
+                "the kubeconfig is this sandbox's own: {}",
+                rest[1]
+            );
         }
         // B68's baseline: the CLI's ssh argv, which d5-f keeps exactly.
         let first: Vec<String> = fake_ssh::argv(&sb)[0]
