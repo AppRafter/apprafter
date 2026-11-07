@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
-//! D.5-b: `Kube::{get, list, raw}` (overview §3.1; B1, B2, B70–B73). What kubectl is given —
-//! the client's flags, then today's argv, the materialised file and nothing ambient — on the
-//! shell fake (Unix); the three reading rules, the error shapes, the cancel and our own
-//! deadline on `FakeKube` (every OS) and the shell fake. No test measures time (GOTCHA-332): a
-//! hung fake blocks on a FIFO nobody writes, and a test waits for the fake's own marker.
+//! D.5-b: `Kube::{get, list, raw}` (overview §3.1; B1, B2, B70–B73) and ADR 0072's
+//! mandatory shared no-cache marker: what kubectl is given — the client's flags, today's
+//! argv, the materialised file, nothing ambient, and the decoration's appended
+//! `--cache-dir` pair as the final argv entries — on the shell fake (Unix); the three
+//! reading rules, the error shapes, the cancel and our own deadline on `FakeKube` (every
+//! OS) and the shell fake. No test measures time (GOTCHA-332): a hung fake blocks on a FIFO
+//! nobody writes, and a test waits for the fake's own marker.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use cli_core::kubectl_cache::MarkerLocationError;
 use serde_json::json;
 
 use super::*;
@@ -138,11 +141,11 @@ fn each_read_builds_todays_argv_for_its_scope() {
     );
 }
 
-/// B1, B73: every call names the materialised file and the request timeout; `--cache-dir` only
-/// when the client chose one — the desktop's runtime dir — so the CLI's kubectl keeps its own
-/// cache under HOME, as today.
+/// ADR 0072: the client flags are the materialised file and the request timeout only — the
+/// cache pair is no longer a client argument. The mandatory marker is the decoration of
+/// the resolved command (the real-path tests below), never an optional client choice.
 #[test]
-fn the_client_flags_name_the_file_and_the_timeout_and_a_cache_only_when_chosen() {
+fn client_args_carry_no_cache_flag_the_marker_is_the_decoration() {
     let r = rig(Duration::from_secs(7));
     inert_kubectl(&r.bin);
     let flags = |kube: KubectlKube| -> Vec<String> {
@@ -156,19 +159,17 @@ fn the_client_flags_name_the_file_and_the_timeout_and_a_cache_only_when_chosen()
         flags(r.kube()),
         ["--kubeconfig", path.as_str(), "--request-timeout=7s"]
     );
-    let cache = r.dir.path().join("kube-cache");
-    let ctx = r.ctx.clone().with_kube_cache_dir(cache.clone());
-    let desktop = KubectlKube::new(&ctx, &r.file).unwrap();
-    let cache = cache.display().to_string();
+    // And the context the rig builds snapshots the marker under its own config root: the
+    // decoration reads that snapshot, never an ambient choice.
     assert_eq!(
-        flags(desktop),
-        [
-            "--kubeconfig",
-            path.as_str(),
-            "--request-timeout=7s",
-            "--cache-dir",
-            cache.as_str()
-        ]
+        r.ctx.marker_location().unwrap().path(),
+        r.dir
+            .path()
+            .join("config")
+            .join("run")
+            .join("kubectl-no-cache"),
+        "{:?}",
+        r.ctx.marker_location()
     );
 }
 
@@ -198,6 +199,16 @@ fn a_get_runs_kubectl_with_the_client_flags_then_todays_argv() {
     );
     let argv = std::fs::read_to_string(r.bin.join("argv")).unwrap();
     let path = r.path();
+    let marker = r
+        .dir
+        .path()
+        .join("config")
+        .join("run")
+        .join("kubectl-no-cache")
+        .display()
+        .to_string();
+    // ADR 0072: the mandatory pair trails — the client's flags and the call's own argv
+    // first, exactly one appended cache pair naming the context's snapshot.
     assert_eq!(
         argv.lines().collect::<Vec<_>>(),
         [
@@ -208,7 +219,9 @@ fn a_get_runs_kubectl_with_the_client_flags_then_todays_argv() {
             "platformstack",
             "apprafter",
             "-o",
-            "json"
+            "json",
+            "--cache-dir",
+            marker.as_str()
         ]
     );
     assert_eq!(
@@ -228,9 +241,11 @@ fn a_list_and_a_raw_read_put_the_same_flags_in_front() {
         concat!(
             "printf '%s\\n' \"$@\" . >> \"${0%/*}/argv\"\n",
             "case \"$*\" in\n",
-            "  *' get pods -l app=web -n apps -o json') printf '%s' ",
+            // The decoration appends the cache pair after the call's own argv, so the
+            // patterns tolerate (and the assertions below pin) exactly one trailing pair.
+            "  *' get pods -l app=web -n apps -o json'*) printf '%s' ",
             "'{\"items\":[{\"metadata\":{\"name\":\"a\"}},{\"metadata\":{\"name\":\"b\"}}]}' ;;\n",
-            "  *' get --raw /healthz') printf '%s' '{\"ok\":true}' ;;\n",
+            "  *' get --raw /healthz'*) printf '%s' '{\"ok\":true}' ;;\n",
             "  *) printf 'unexpected: %s\\n' \"$*\" >&2; exit 9 ;;\n",
             "esac",
         ),
@@ -265,11 +280,23 @@ fn a_list_and_a_raw_read_put_the_same_flags_in_front() {
     }
     let with_flags = |rest: &[&str]| -> Vec<String> {
         let path = r.path();
-        ["--kubeconfig", path.as_str(), "--request-timeout=2s"]
+        let marker = r
+            .dir
+            .path()
+            .join("config")
+            .join("run")
+            .join("kubectl-no-cache")
+            .display()
+            .to_string();
+        let mut expected: Vec<String> = ["--kubeconfig", path.as_str(), "--request-timeout=2s"]
             .iter()
             .chain(rest)
-            .map(|a| a.to_string())
-            .collect()
+            .map(|a| (*a).to_string())
+            .collect();
+        // ADR 0072: the decoration appends exactly one trailing cache pair.
+        expected.push("--cache-dir".to_string());
+        expected.push(marker);
+        expected
     };
     assert_eq!(
         calls,
@@ -277,6 +304,244 @@ fn a_list_and_a_raw_read_put_the_same_flags_in_front() {
             with_flags(&["get", "pods", "-l", "app=web", "-n", "apps", "-o", "json"]),
             with_flags(&["get", "--raw", "/healthz"]),
         ]
+    );
+}
+
+/// ADR 0072: the marker the real path appends is the context's snapshot — a retained,
+/// empty, ordinary, owner-only file at `<config root>/run/kubectl-no-cache` — unchanged by
+/// a successful read through an owned absolute fake (never a real kubectl, never a host
+/// resolution). The pair is the decoration's append: the LAST two argv entries.
+#[cfg(unix)]
+#[test]
+fn the_real_path_appends_the_snapshotted_marker_and_retains_it_empty_and_ordinary() {
+    let r = rig(Duration::from_secs(1));
+    super::tests::fake_kubectl(
+        &r.bin,
+        concat!(
+            "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"${0%/*}/argv\"\n",
+            "printf '%s' '{\"items\":[]}'",
+        ),
+    );
+    let marker = r
+        .dir
+        .path()
+        .join("config")
+        .join("run")
+        .join("kubectl-no-cache");
+    r.kube().get(&nodes(), &CancellationToken::new()).unwrap();
+    // The appended pair names exactly the snapshotted path, as the final two argv entries.
+    let argv = std::fs::read_to_string(r.bin.join("argv")).unwrap();
+    let lines: Vec<&str> = argv.lines().collect();
+    let marker_text = marker.display().to_string();
+    assert_eq!(
+        lines[lines.len() - 2..],
+        ["--cache-dir", marker_text.as_str()],
+        "the trailing pair names the snapshot, not an ambient choice"
+    );
+    // Retained after the run: still there, still an empty ordinary owner-only file that
+    // passes the shared validation — nothing truncated, replaced or unlinked.
+    let metadata = std::fs::metadata(&marker).unwrap();
+    assert!(metadata.is_file(), "{marker:?}");
+    assert_eq!(metadata.len(), 0, "{marker:?}");
+    cli_core::kubectl_cache::validate_existing_marker(&marker)
+        .unwrap_or_else(|e| panic!("{marker:?}: {e}"));
+}
+
+/// ADR 0072: an unsafe entry at the marker path — here a directory — refuses the managed
+/// command BEFORE any child: the error is the preparation's own contextual one, the fake
+/// never runs, and the unsafe entry is left exactly as it was (never healed, truncated or
+/// replaced).
+#[cfg(unix)]
+#[test]
+fn an_unsafe_existing_marker_refuses_the_command_before_any_child() {
+    let r = rig(Duration::from_secs(1));
+    super::tests::fake_kubectl(
+        &r.bin,
+        "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"${0%/*}/argv\"\n",
+    );
+    let marker = r
+        .dir
+        .path()
+        .join("config")
+        .join("run")
+        .join("kubectl-no-cache");
+    std::fs::create_dir(&marker).unwrap();
+    match r.kube().get(&nodes(), &CancellationToken::new()) {
+        Err(CoreError::Kube {
+            kind: KubeErrorKind::Other,
+            detail,
+        }) => {
+            assert!(
+                detail.contains("prepare kubectl (no-cache marker)"),
+                "{detail}"
+            );
+        }
+        other => panic!("expected the marker preparation refusal, got {other:?}"),
+    }
+    // The refusal happened before any spawn: the fake's log was never written.
+    assert!(
+        !r.bin.join("argv").exists(),
+        "nothing may run behind a refused marker"
+    );
+    // The unsafe entry is retained as it was — a directory, never healed or replaced.
+    assert!(marker.is_dir(), "{marker:?} must be left untouched");
+}
+
+/// ADR 0072 through the real public API: a `KubeGet` whose dynamic resource field carries a
+/// duplicate cache flag in the equals spelling reaches a FULLY configured command, whose
+/// decoration must refuse it BEFORE any managed child — the fake's argv log is never
+/// written, and the run's own marker stays valid, empty and retained.
+#[cfg(unix)]
+#[test]
+fn a_public_get_refuses_a_duplicate_cache_flag_in_the_equals_spelling_before_any_child() {
+    let r = rig(Duration::from_secs(1));
+    super::tests::fake_kubectl(
+        &r.bin,
+        "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"${0%/*}/argv\"\n",
+    );
+    let q = KubeGet {
+        resource: "--cache-dir=/owned-other",
+        name: None,
+        scope: KubeScope::Default,
+    };
+    let marker = r
+        .dir
+        .path()
+        .join("config")
+        .join("run")
+        .join("kubectl-no-cache");
+    match r.kube().get(&q, &CancellationToken::new()) {
+        Err(CoreError::Kube {
+            kind: KubeErrorKind::Other,
+            detail,
+        }) => {
+            assert!(
+                detail.contains("decorate kubectl (no-cache marker)"),
+                "{detail}"
+            );
+        }
+        other => panic!("expected the decoration refusal, got {other:?}"),
+    }
+    assert!(
+        !r.bin.join("argv").exists(),
+        "nothing may run behind the refusal"
+    );
+    // The run's own marker was prepared and stays valid, empty, retained.
+    assert!(marker.is_file(), "{marker:?}");
+    assert_eq!(std::fs::metadata(&marker).unwrap().len(), 0);
+    cli_core::kubectl_cache::validate_existing_marker(&marker)
+        .unwrap_or_else(|e| panic!("{marker:?}: {e}"));
+}
+
+/// ADR 0072 through the real public API: the split spelling — `--cache-dir` naming a value
+/// in the next argument — is refused by the complete-argv decoration before any managed
+/// child, exactly like the equals spelling.
+#[cfg(unix)]
+#[test]
+fn a_public_get_refuses_a_split_cache_flag_pair_before_any_child() {
+    let r = rig(Duration::from_secs(1));
+    super::tests::fake_kubectl(
+        &r.bin,
+        "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"${0%/*}/argv\"\n",
+    );
+    let q = KubeGet {
+        resource: "--cache-dir",
+        name: Some("/owned-other"),
+        scope: KubeScope::Default,
+    };
+    match r.kube().get(&q, &CancellationToken::new()) {
+        Err(CoreError::Kube {
+            kind: KubeErrorKind::Other,
+            detail,
+        }) => {
+            assert!(
+                detail.contains("decorate kubectl (no-cache marker)"),
+                "{detail}"
+            );
+        }
+        other => panic!("expected the decoration refusal, got {other:?}"),
+    }
+    assert!(
+        !r.bin.join("argv").exists(),
+        "nothing may run behind the refusal"
+    );
+}
+
+/// ADR 0072 through the real public API: a standalone `--` in the configured argv is
+/// refused — everything after it is positional payload, so a stamp appended there would
+/// reach kubectl as payload, not as a global flag.
+#[cfg(unix)]
+#[test]
+fn a_public_get_refuses_a_standalone_positional_separator_before_any_child() {
+    let r = rig(Duration::from_secs(1));
+    super::tests::fake_kubectl(
+        &r.bin,
+        "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"${0%/*}/argv\"\n",
+    );
+    let q = KubeGet {
+        resource: "--",
+        name: None,
+        scope: KubeScope::Default,
+    };
+    match r.kube().get(&q, &CancellationToken::new()) {
+        Err(CoreError::Kube {
+            kind: KubeErrorKind::Other,
+            detail,
+        }) => {
+            assert!(
+                detail.contains("decorate kubectl (no-cache marker)"),
+                "{detail}"
+            );
+        }
+        other => panic!("expected the decoration refusal, got {other:?}"),
+    }
+    assert!(
+        !r.bin.join("argv").exists(),
+        "nothing may run behind the refusal"
+    );
+}
+
+/// The typed relative-root refusal is retained in the context AND fires on the actual
+/// managed read: no marker location, no managed child, no ambient default fallback, and
+/// no relative filesystem creation anywhere.
+#[cfg(unix)]
+#[test]
+fn a_relative_context_refuses_the_managed_read_with_no_child_and_no_relative_creation() {
+    let r = rig(Duration::from_secs(1));
+    super::tests::fake_kubectl(
+        &r.bin,
+        "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"${0%/*}/argv\"\n",
+    );
+    // The context's explicit root is relative on purpose; the kubeconfig fixture is the
+    // absolute rig's (materialised through the absolute context).
+    let relative = Context::for_desktop(PathBuf::from("relative/store"), "http://127.0.0.1:1")
+        .with_tool_search_path(r.bin.clone().into_os_string(), PathSource::Explicit);
+    match relative.marker_location() {
+        Err(MarkerLocationError::RelativeRootUnanchored { .. }) => {}
+        other => panic!("the typed refusal must sit in the context: {other:?}"),
+    }
+    // The real command path, driven directly: fields are the kube module's own, and this
+    // child module drives the actual `run` path, not a mirror of it.
+    let kube = KubectlKube {
+        ctx: relative,
+        kubeconfig: r.file.path().to_path_buf(),
+    };
+    match kube.get(&nodes(), &CancellationToken::new()) {
+        Err(CoreError::Kube {
+            kind: KubeErrorKind::Other,
+            detail,
+        }) => {
+            assert!(
+                detail.contains("kubectl no-cache marker location"),
+                "{detail}"
+            );
+        }
+        other => panic!("expected the location refusal before any child, got {other:?}"),
+    }
+    assert!(!r.bin.join("argv").exists(), "no managed child may run");
+    assert!(
+        !Path::new("relative/store").exists(),
+        "no relative filesystem creation"
     );
 }
 
@@ -654,5 +919,113 @@ fn kubectls_detail_is_its_first_line_cut_to_300_or_how_it_ended() {
     assert_eq!(
         kubectl_detail("  \n", None),
         "kubectl was stopped by a signal"
+    );
+}
+
+// ==== WI-846: the kubectl CHILD creates its cache owner-private, whatever the umask the
+// ==== surrounding process carries (the desktop restart finding: a cache tree made under a
+// ==== permissive umask fails the strict cache-ownership guard on the next start).
+
+/// Unix: the actual `KubectlKube` command path is driven in a child of this test binary
+/// whose umask is the controlled permissive 002 (a shared-group scenario), and the fake
+/// kubectl creates kubectl's own cache shape — a nested discovery directory with a regular
+/// file — in the scratch it is handed. The kubectl CHILD (and every descendant it spawns,
+/// the fake's `mkdir` helper included) must run with umask 077, so what it creates is
+/// owner-private: file 0600, directory 0700 — and THIS test process's own umask must stay
+/// the controlled 002, asserted inside the child after the real command path has run.
+/// The outer ordinary test is only the seam's invoker: it holds no umask assertion of its
+/// own (an unsafe raw peek here would momentarily set 077 under sibling test threads).
+/// RED before the production `pre_exec`, GREEN after.
+#[cfg(unix)]
+#[test]
+fn the_kubectl_child_creates_owner_private_cache_under_a_permissive_parent_umask() {
+    let scratch = tempfile::tempdir().unwrap();
+    cli_core::owner_only::under_umask::run(
+        "kube::reads_tests::the_kubectl_child_under_its_own_077_umask",
+        0o002,
+        scratch.path(),
+    );
+}
+
+/// The child half of the producer regression above: permissive 002 confirmed, the real
+/// command path driven against the shell fake, the created cache tree owner-private, and
+/// this process's own umask still 002 after the run — the correction lives in the kubectl
+/// child's `pre_exec`, never here.
+#[cfg(unix)]
+#[test]
+#[ignore = "runs only inside the_kubectl_child_creates_owner_private_cache_under_a_permissive_parent_umask"]
+fn the_kubectl_child_under_its_own_077_umask() {
+    use cli_core::owner_only::under_umask;
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        under_umask::mask(),
+        0o002,
+        "the controlled permissive umask"
+    );
+    let scratch = under_umask::scratch();
+    let cache = scratch.join("kube-cache");
+    let r = rig(Duration::from_secs(2));
+    // The fake kubectl's nested-directory creation goes through a `mkdir` helper in `bin`
+    // (the child's whole PATH): a `/bin/sh` script exec'ing an absolute `mkdir` resolved
+    // from the TEST process's own PATH, so it is a DESCENDANT of the kubectl child and
+    // inherits its `pre_exec` umask — the same inheritance the real kubectl uses when it
+    // builds its cache tree itself. The helper is probe-executed (its own exec must have
+    // succeeded) exactly like `fake_kubectl`'s ETXTBSY drain.
+    let mkdir_bin = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("mkdir"))
+        .find(|p| p.is_file())
+        .expect("a `mkdir` on the test process's own PATH");
+    let mkdir = r.bin.join("mkdir");
+    std::fs::write(
+        &mkdir,
+        format!(
+            "#!/bin/sh\nexec '{}' \"$@\"\n",
+            mkdir_bin.display().to_string().replace('\'', "'\\''")
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mkdir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for _ in 0..200 {
+        match std::process::Command::new(&mkdir).status() {
+            Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(Duration::from_millis(5)),
+            _ => break,
+        }
+    }
+    let discovery = cache.join("discovery").join("127.0.0.1_45949");
+    super::tests::fake_kubectl(
+        &r.bin,
+        &format!(
+            "mkdir -p '{d}'\nprintf '{{}}' > '{d}/servergroups.json'\nprintf '%s' '{{\"major\":\"1\",\"minor\":\"31\",\"gitVersion\":\"v1.31.0+k3s1\"}}'\n",
+            d = discovery.display()
+        ),
+    );
+    // ADR 0072 retired the client-chosen cache dir: the real command path now stamps the
+    // context's shared no-cache marker, and the fake's tree below is created at its own
+    // scripted scratch path — what this producer regression pins is the kubectl CHILD's
+    // umask, which is independent of where that tree is named.
+    let version = KubectlKube::new(&r.ctx, &r.file)
+        .unwrap()
+        .server_version(&CancellationToken::new())
+        .unwrap();
+    assert_eq!(version.git_version, "v1.31.0+k3s1");
+    // The `pre_exec` belongs to the kubectl child alone: THIS process's own umask is still
+    // the controlled 002 after the real command path has run (re-read via the seam, which
+    // sets and restores around its check).
+    assert_eq!(
+        under_umask::mask(),
+        0o002,
+        "this child's own umask must be unchanged after the kubectl run"
+    );
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(
+        mode(&discovery),
+        0o700,
+        "the kubectl child's created directory must be 0700: {discovery:?}"
+    );
+    let created = discovery.join("servergroups.json");
+    assert_eq!(
+        mode(&created),
+        0o600,
+        "the kubectl child's created file must be 0600: {created:?}"
     );
 }

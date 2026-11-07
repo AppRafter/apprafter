@@ -15,6 +15,7 @@ pub mod harden;
 pub mod lock;
 pub mod lock_ops;
 pub mod menu;
+pub mod native_kube_cache_retirement;
 pub mod native_runtime_paths;
 pub mod native_runtime_privacy;
 pub mod notifier;
@@ -73,9 +74,8 @@ use crate::single_instance::SingleInstance;
 /// (the lock's plugin first: a second launch only focuses the first window and exits; on
 /// macOS, the app menu); the app is then built and the app's local-data root is prepared
 /// owner-only when missing ([`env::prepare_data_dir`], WI-811), then the log, the
-/// settings, the runtime dir's choice with
-/// kubectl's cache dir made ready for the start ([`native_runtime_paths`], WI-804), the
-/// core context, the live-only fence's once-at-start line on a refusal (WI-808, B77),
+/// settings, the runtime dir's choice with the ADR 0072 no-cache startup
+/// ([`native_runtime_paths`], WI-804/WI-868), the core context, the live-only fence's once-at-start line on a refusal (WI-808, B77),
 /// the shell, on Linux the
 /// window's theme and the desktop's colour scheme ([`theme::start`]), the tickers, the sweep of
 /// the kubeconfig copies a crash left in the runtime dir ([`app::sweep_runtime_dir`], on a
@@ -86,11 +86,14 @@ use crate::single_instance::SingleInstance;
 /// The core context is built once the app is: its runtime dir is chosen then from the
 /// bases Tauri resolves only then — the override included — the session's runtime dir on
 /// Linux (the app's own child of it, an override instance its own), the app's local data
-/// dir without one, the choice logged once ([`native_runtime_paths::choose_runtime`]), and
-/// kubectl's cache inside it is prepared before any live read, the whole chain to it
-/// judged ours ([`native_runtime_paths::prepare_kube_cache`]): a chain that cannot be
-/// guaranteed ours, or an IO failure there, ends the start with the reason named, before
-/// any context is built. So a refused
+/// dir without one, the choice logged once ([`native_runtime_paths::choose_runtime`]); the
+/// context is construction, not installation, and before anything live the ADR 0072
+/// startup runs ([`native_runtime_paths::prepare_no_cache_startup`]): the chosen
+/// runtime's own chain is ours (no cache directory is made — the cache is retired, not
+/// reused), the current runtime's legacy cache is retired to a retained tombstone, the
+/// known fallback's is retired when distinct, and the shared no-cache marker stands.
+/// Any stage's refusal or IO failure ends the start with its stage and path named,
+/// before any context is installed. So a refused
 /// `APPRAFTER_HCLOUD_BASE_URL` (a test build only) stops the start after the single-instance
 /// plugin has registered, when the lock is on. On macOS the login shell is asked for the tools'
 /// `PATH` once the log is up, on a thread of its own ([`env::tool_search_path`]): nothing on the
@@ -250,30 +253,36 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "no session runtime dir: the app's local data dir is the core's for this start"
         ),
     }
-    // B73: kubectl's cache inside the chosen runtime, and the whole chain to it judged
-    // ours before anything of the app's uses it. A refusal or an IO failure ends the
-    // start here, naming its reason, before the context that would carry the cache is
-    // installed — never a log that says ready when it is not.
-    let kube_cache = native_runtime_paths::kube_cache_path(&chosen_runtime);
-    match native_runtime_paths::prepare_kube_cache(&chosen_runtime) {
-        Ok(native_runtime_paths::CachePrep::Ready { removed }) => {
-            tracing::info!(cache = %kube_cache.display(), removed, "kubectl's cache dir is ready")
-        }
-        Ok(native_runtime_paths::CachePrep::Refused(refusal)) => {
+    // ADR 0072: the context is built from the chosen runtime host — construction is not
+    // installation — and then the one startup helper ([`native_runtime_paths::
+    // prepare_no_cache_startup`]) runs ADR 0072's order before anything live: the chosen
+    // runtime's own chain is prepared (no kube-cache directory is made — the cache is
+    // retired, not reused), the CURRENT runtime's legacy cache is retired to a retained
+    // tombstone, the KNOWN fallback's legacy cache is retired when its path is distinct
+    // (a missing fallback stays absent), and the SHARED no-cache marker is prepared from
+    // the context's immutable snapshot. Any stage's refusal or error ends the start
+    // naming its stage and path — never a readiness log before full success, never a
+    // live context installed behind an unprepared start.
+    // `desktop_host` takes the runtime dir by value; the chosen runtime (its base and
+    // dir are named in the log above and in the startup error below) stays available.
+    let host = env::desktop_host(&tools, chosen_runtime.dir.clone());
+    let context = env::desktop_context(&env, host)?;
+    match native_runtime_paths::prepare_no_cache_startup(&chosen_runtime, &local_data, &context) {
+        Ok(prep) => tracing::info!(
+            runtime = %chosen_runtime.dir.display(),
+            current = ?prep.current,
+            fallback = ?prep.fallback,
+            marker = %prep.marker_path.display(),
+            "the no-cache startup is ready: the runtime chain is ours, the legacy caches \
+             are retired, the shared marker stands"
+        ),
+        Err(stop) => {
             return Err(std::io::Error::other(format!(
-                "kubectl's cache dir {kube_cache:?} cannot be guaranteed ours: {refusal:?}"
-            ))
-            .into());
-        }
-        Err(e) => {
-            return Err(std::io::Error::other(format!(
-                "kubectl's cache dir could not be prepared: {e}"
+                "the ADR 0072 no-cache startup refused: {stop:?}"
             ))
             .into());
         }
     }
-    let host = env::desktop_host(&tools, chosen_runtime.dir);
-    let context = env::desktop_context(&env, host)?.with_kube_cache_dir(kube_cache);
     // WI-808 (B77): the live-only fence, asked once on the context the app actually
     // built. A refusal is a development build's degraded start, said once, here — the
     // exact line, no paths, no variables — while every general operation continues and
@@ -670,12 +679,13 @@ mod tests {
         );
     }
 
-    /// WI-804 review: the cache chain's refusal, or an IO failure preparing it, ends the
-    /// start before the context that would carry the cache is built — `desktop_context`
-    /// is never reached on a chain that cannot be guaranteed ours — and of the
-    /// preparation's three arms only the `Ready` one stays, to log ready.
+    /// ADR 0072 (WI-868): the startup helper runs after the context is constructed
+    /// (construction is not installation) and before anything live — the live-read
+    /// fence, the shell's install, the notifier. Its `Ok` arm only logs verified
+    /// success; its `Err` arm returns (the start ends, no context installed); and no
+    /// retired cache-dir setter is named anywhere in `run`.
     #[test]
-    fn run_fails_startup_when_the_cache_chain_cannot_be_trusted() {
+    fn run_fails_startup_when_the_no_cache_startup_cannot_complete() {
         struct Returns(bool);
         impl<'ast> syn::visit::Visit<'ast> for Returns {
             fn visit_expr_return(&mut self, _: &'ast syn::ExprReturn) {
@@ -684,46 +694,63 @@ mod tests {
         }
         let run = run_fn();
         let stmts = &run.block.stmts;
-        /// The idents a match arm's pattern names: `Ready`, `Refused`, `Err`.
+        /// The idents a match arm's pattern names.
         struct PatIdents(Vec<String>);
         impl<'ast> syn::visit::Visit<'ast> for PatIdents {
             fn visit_ident(&mut self, ident: &'ast proc_macro2::Ident) {
                 self.0.push(ident.to_string());
             }
         }
-        let prepared = stmts
-            .iter()
-            .position(|stmt| mentions(stmt, "prepare_kube_cache"))
-            .expect("run prepares the kube cache");
         let context = stmts
             .iter()
             .position(|stmt| mentions(stmt, "desktop_context"))
             .expect("run builds the desktop context");
+        let prepared = stmts
+            .iter()
+            .position(|stmt| mentions(stmt, "prepare_no_cache_startup"))
+            .expect("run runs the no-cache startup helper");
+        let live = stmts
+            .iter()
+            .position(|stmt| mentions(stmt, "live_read_permission"))
+            .expect("run asks the live-read fence");
+        let install = stmts
+            .iter()
+            .position(|stmt| called(stmt).is_some_and(|(path, _)| path == ["app", "install"]))
+            .expect("run installs the shell");
         assert!(
-            prepared < context,
-            "prepare at {prepared}, desktop_context at {context}"
+            context < prepared && prepared < live && live < install,
+            "context at {context}, the no-cache startup at {prepared}, the live fence at \
+             {live}, the install at {install}"
+        );
+        // The retired setter is never named, in run or anywhere in this file.
+        assert!(
+            !run.block
+                .stmts
+                .iter()
+                .any(|stmt| mentions(stmt, "with_kube_cache_dir")),
+            "run carries no retired kube-cache-dir setter"
         );
         let syn::Stmt::Expr(syn::Expr::Match(arms), _) = &stmts[prepared] else {
-            panic!("run's cache preparation is a match");
+            panic!("run's no-cache startup is a match");
         };
         let mut returning = 0;
-        let mut ready = 0;
+        let mut ok = 0;
         for arm in &arms.arms {
             let mut returns = Returns(false);
             syn::visit::visit_arm(&mut returns, arm);
             let mut idents = PatIdents(Vec::new());
             syn::visit::visit_pat(&mut idents, &arm.pat);
-            if idents.0.iter().any(|ident| ident == "Ready") {
-                assert!(!returns.0, "the Ready arm stays");
-                ready += 1;
+            if idents.0.iter().any(|ident| ident == "Ok") {
+                assert!(!returns.0, "the Ok arm stays to log verified success");
+                ok += 1;
             } else {
                 assert!(returns.0, "the arm naming {:?} returns", idents.0);
                 returning += 1;
             }
         }
-        assert_eq!(arms.arms.len(), 3, "Ready, Refused and Err");
-        assert_eq!(returning, 2, "the Refused and Err arms return");
-        assert_eq!(ready, 1, "only the Ready arm stays to log ready");
+        assert_eq!(arms.arms.len(), 2, "Ok and Err");
+        assert_eq!(returning, 1, "the Err arm returns");
+        assert_eq!(ok, 1, "only the Ok arm stays to log");
     }
 
     /// R9: the kubeconfig copies a crash left in the runtime dir go at start,

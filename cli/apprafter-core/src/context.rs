@@ -33,6 +33,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use cli_core::kubectl_cache::{
+    marker_location_for_explicit_root, resolve_marker_location, ConfigRootProvenance,
+    MarkerLocation, MarkerLocationError,
+};
 use cli_core::target::TargetStorePaths;
 use cli_providers::hetzner_cloud::kubeconfig::SSH_PRIVATE_KEY_ENV;
 use cli_providers::hetzner_cloud::HetznerCloudClient;
@@ -224,6 +228,18 @@ fn is_port(digits: &str) -> bool {
             .is_ok_and(|p| (1..=65535).contains(&p))
 }
 
+/// The resolved-or-refused ADR-0072 marker location a builder snapshots: the immutable
+/// input every managed kubectl command's preparation judges before spawn.
+type MarkerSnapshot = Result<MarkerLocation, MarkerLocationError>;
+
+/// What a builder resolves once from its sanctioned inputs and hands to
+/// [`Context::assemble`]: where short-lived files live, and where the shared no-cache
+/// marker was snapshotted (or why its resolution refused).
+struct Snapshot {
+    runtime_dir: PathBuf,
+    marker_location: MarkerSnapshot,
+}
+
 /// Everything a core operation may read besides its own arguments.
 #[derive(Debug, Clone)]
 pub struct Context {
@@ -236,10 +252,14 @@ pub struct Context {
     age_key_path: PathBuf,
     runtime_dir: PathBuf,
     request_timeout: Duration,
-    /// kubectl's discovery and HTTP cache, `--cache-dir` on every kubectl call (B73): the
-    /// desktop's, in its runtime dir (d5-i); `None` — kubectl's own `~/.kube/cache` — for the
-    /// CLI, as today.
-    kube_cache_dir: Option<PathBuf>,
+    /// kubectl's cache, as ADR-0072's shared no-cache marker: the immutable location
+    /// resolved once here at builder time from the sanctioned inputs — `Ok`, the retained
+    /// marker path (`<config root>/run/kubectl-no-cache`; the Windows platform default
+    /// under LocalAppData's store tag); `Err`, the typed reason a managed kubectl
+    /// command's preparation refuses with. Runtime, holder and tool overrides never move
+    /// or recompute it, and there is no optional unprotected command: a refused location
+    /// refuses every managed command.
+    marker_location: MarkerSnapshot,
     no_ping: bool,
     /// Whether `ssh` may use an agent (B15, B68): the CLI's builder sets `Inherit`; every
     /// other builder leaves `Withhold`.
@@ -299,8 +319,43 @@ impl Context {
     /// The home directory comes from `cli_core::paths::home_dir()`; the
     /// runtime dir is `<config_root>/run`.
     pub fn from_cli_env(env: &dyn EnvSource) -> CoreResult<Self> {
-        let config_root =
-            cli_core::target::config_root_from_override(env.var(cli_core::CONFIG_DIR_ENV))?;
+        // ADR 0072: the raw override is captured once; its presence is the marker's
+        // provenance, collapsed exactly as `config_root_from_override` collapses it — no
+        // override or an empty one is the platform default, a non-empty one is verbatim.
+        let raw_config_dir = env.var(cli_core::CONFIG_DIR_ENV);
+        let config_root = cli_core::target::config_root_from_override(raw_config_dir.clone())?;
+        let provenance = match raw_config_dir.as_deref() {
+            None | Some("") => ConfigRootProvenance::PlatformDefault,
+            Some(_) => ConfigRootProvenance::NonEmptyOverride,
+        };
+        // The marker's Windows platform default needs the machine-local data dir as its
+        // declared base (WI-866); captured once here and reused by the runtime-dir
+        // calculation below, whose semantics are unchanged.
+        #[cfg(windows)]
+        let windows_local_data_dir = if provenance == ConfigRootProvenance::PlatformDefault {
+            cli_core::paths::local_data_dir()
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        let windows_local_data_dir: Option<PathBuf> = None;
+        // A relative root is anchored once, at snapshot time, against the current
+        // directory (the sanctioned boundary; WI-866): a lookup failure propagates —
+        // there is no fallback location.
+        let working_dir = if config_root.is_absolute() {
+            None
+        } else {
+            Some(
+                cli_core::paths::current_dir()
+                    .map_err(|e| CoreError::from(cli_core::CliError::Io(e)))?,
+            )
+        };
+        let marker_location = resolve_marker_location(
+            &config_root,
+            provenance,
+            windows_local_data_dir.as_deref(),
+            working_dir.as_deref(),
+        );
         let hcloud_base_url = env
             .var(HCLOUD_BASE_URL_ENV)
             .unwrap_or_else(|| cli_providers::hetzner_cloud::DEFAULT_BASE_URL.to_string());
@@ -316,12 +371,10 @@ impl Context {
         };
         let home_dir = cli_core::paths::home_dir();
         // D.4a T44: on Windows, with no store variable, under Local AppData (never roamed or
-        // redirected to a share), one directory per store root; else `<root>/run`.
+        // redirected to a share), one directory per store root; else `<root>/run`. The
+        // machine-local data dir was captured once above for the marker's platform default.
         #[cfg(windows)]
-        let runtime_dir = match (
-            env.var(cli_core::CONFIG_DIR_ENV),
-            cli_core::paths::local_data_dir(),
-        ) {
+        let runtime_dir = match (raw_config_dir.as_deref(), windows_local_data_dir.as_ref()) {
             (None, Some(local)) => {
                 use sha2::{Digest, Sha256};
                 let digest = Sha256::digest(config_root.as_os_str().to_string_lossy().as_bytes());
@@ -344,7 +397,10 @@ impl Context {
             home_dir,
             env.var_os(PATH_ENV).unwrap_or_default(),
             PathSource::Environment,
-            runtime_dir,
+            Snapshot {
+                runtime_dir,
+                marker_location,
+            },
         );
         // D.4a T23: a feature build creates a password slot only under the CLI's fence; a
         // release build reads nothing here, and its list stays empty.
@@ -386,8 +442,39 @@ impl Context {
         policy: DesktopPolicy,
         host: DesktopHost,
     ) -> CoreResult<Self> {
-        let config_root =
-            cli_core::target::config_root_from_override(env.var(cli_core::CONFIG_DIR_ENV))?;
+        // ADR 0072: the raw override is captured once and its provenance collapsed exactly
+        // as `config_root_from_override` collapses it; the marker's Windows platform
+        // default reuses the machine-local data dir (WI-866), and a relative root anchors
+        // against the current directory once — a lookup failure propagates without
+        // fallback. The desktop's runtime dir stays the host's, untouched by any of this.
+        let raw_config_dir = env.var(cli_core::CONFIG_DIR_ENV);
+        let config_root = cli_core::target::config_root_from_override(raw_config_dir.clone())?;
+        let provenance = match raw_config_dir.as_deref() {
+            None | Some("") => ConfigRootProvenance::PlatformDefault,
+            Some(_) => ConfigRootProvenance::NonEmptyOverride,
+        };
+        #[cfg(windows)]
+        let windows_local_data_dir = if provenance == ConfigRootProvenance::PlatformDefault {
+            cli_core::paths::local_data_dir()
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        let windows_local_data_dir: Option<PathBuf> = None;
+        let working_dir = if config_root.is_absolute() {
+            None
+        } else {
+            Some(
+                cli_core::paths::current_dir()
+                    .map_err(|e| CoreError::from(cli_core::CliError::Io(e)))?,
+            )
+        };
+        let marker_location = resolve_marker_location(
+            &config_root,
+            provenance,
+            windows_local_data_dir.as_deref(),
+            working_dir.as_deref(),
+        );
         let inherited_base = if policy.loopback_api_base {
             env.var(HCLOUD_BASE_URL_ENV)
         } else {
@@ -413,7 +500,10 @@ impl Context {
             home_dir,
             host.tool_search_path,
             host.tool_search_path_source,
-            host.runtime_dir,
+            Snapshot {
+                runtime_dir: host.runtime_dir,
+                marker_location,
+            },
         );
         // D.4a T8: the desktop's test build creates a password slot only under its fence,
         // which its allow-list answers in a test build alone. The name is asked for only under
@@ -441,6 +531,11 @@ impl Context {
     /// the app itself uses [`Context::from_desktop_env`].
     pub fn for_desktop(config_root: PathBuf, hcloud_base_url: impl Into<String>) -> Self {
         let runtime_dir = config_root.join("run");
+        // ADR 0072: the explicit-root marker, computed purely from the given root — no
+        // ambient lookup of any kind. A relative unanchored root stays a typed refusal in
+        // the field until a cluster command's preparation refuses with it; this
+        // constructor remains pure and infallible.
+        let marker_location = marker_location_for_explicit_root(&config_root, None);
         Self::assemble(
             config_root,
             hcloud_base_url.into(),
@@ -448,7 +543,10 @@ impl Context {
             None,
             OsString::new(),
             PathSource::Explicit,
-            runtime_dir,
+            Snapshot {
+                runtime_dir,
+                marker_location,
+            },
         )
     }
 
@@ -459,7 +557,7 @@ impl Context {
         home_dir: Option<PathBuf>,
         tool_search_path: OsString,
         tool_search_path_source: PathSource,
-        runtime_dir: PathBuf,
+        snapshot: Snapshot,
     ) -> Self {
         let age_key_path =
             cli_core::secrets::age_key_path_from(overrides.age_key.as_deref(), home_dir.as_deref());
@@ -471,9 +569,9 @@ impl Context {
             tool_search_path,
             tool_search_path_source,
             age_key_path,
-            runtime_dir,
+            runtime_dir: snapshot.runtime_dir,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            kube_cache_dir: None,
+            marker_location: snapshot.marker_location,
             no_ping: false,
             // The strict pair unless the CLI's builder says otherwise: a context built any other
             // way never lets ssh use an agent or write a host key.
@@ -522,14 +620,6 @@ impl Context {
 
     pub fn with_runtime_dir(mut self, dir: PathBuf) -> Self {
         self.runtime_dir = dir;
-        self
-    }
-
-    /// kubectl's discovery and HTTP cache (B73): `--cache-dir <dir>` on every kubectl call, so a
-    /// read writes nothing under the home directory. The desktop sets `<runtime dir>/kube-cache`
-    /// (d5-i); the CLI keeps kubectl's default.
-    pub fn with_kube_cache_dir(mut self, dir: PathBuf) -> Self {
-        self.kube_cache_dir = Some(dir);
         self
     }
 
@@ -650,9 +740,12 @@ impl Context {
         &self.runtime_dir
     }
 
-    /// kubectl's cache dir when the client chose one ([`Context::with_kube_cache_dir`]).
-    pub fn kube_cache_dir(&self) -> Option<&Path> {
-        self.kube_cache_dir.as_deref()
+    /// The ADR-0072 shared no-cache marker's snapshot ([`Context`]): the immutable
+    /// location a managed kubectl command prepares and stamps (`--cache-dir <path>`
+    /// leading every argv), or the typed reason its preparation refuses with before any
+    /// child. Runtime, holder and tool overrides never move or recompute it.
+    pub fn marker_location(&self) -> Result<&MarkerLocation, &MarkerLocationError> {
+        self.marker_location.as_ref()
     }
 
     /// Where this CLI's terminal holders keep their endpoints (D.4a T49); `None` on Windows and
@@ -929,6 +1022,103 @@ mod tests {
         );
         assert!(ctx.tool_search_path().is_empty());
         assert_eq!(ctx.runtime_dir(), Path::new("/s/run"));
+    }
+
+    /// ADR 0072: the marker's location is snapshotted under the configuration root —
+    /// `<root>/run/kubectl-no-cache` — from an owned absolute store root. Provenance
+    /// collapses exactly as `config_root_from_override` collapses it: an empty override is
+    /// the platform default, whose Windows marker needs the account's Known Folder — a
+    /// machine fact these portable assertions never promise; an unusable folder
+    /// legitimately refuses there, and the shared layer's pure explicit-root policy tests
+    /// cover that branch exhaustively.
+    #[test]
+    fn the_marker_snapshot_sits_under_the_config_root() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("store");
+        let ctx = Context::from_cli_env(
+            &MapEnv::new().with("APPRAFTER_CONFIG_DIR", store.display().to_string().as_str()),
+        )
+        .unwrap();
+        let location = ctx.marker_location().unwrap();
+        assert_eq!(
+            location.path(),
+            store.join("run").join("kubectl-no-cache"),
+            "{location:?}"
+        );
+        assert_eq!(location.base(), store.as_path());
+        assert_eq!(
+            location.kind(),
+            cli_core::kubectl_cache::MarkerRootKind::ConfigRoot
+        );
+        // An empty override is the platform default, exactly as the store root treats it.
+        // No Known Folder availability promise: on Windows either Ok (folder resolved) or
+        // the typed refusal — both honest.
+        let empty = Context::from_cli_env(&MapEnv::new().with("APPRAFTER_CONFIG_DIR", "")).unwrap();
+        #[cfg(not(windows))]
+        {
+            let location = empty.marker_location().unwrap();
+            assert!(
+                location.path().ends_with("kubectl-no-cache"),
+                "{location:?}"
+            );
+            assert_eq!(
+                location.kind(),
+                cli_core::kubectl_cache::MarkerRootKind::ConfigRoot
+            );
+        }
+        #[cfg(windows)]
+        {
+            let _ = empty.marker_location();
+        }
+    }
+
+    /// One shared marker, one policy, both clients: the desktop's builder snapshots the
+    /// same location from the same owned store root as the CLI's.
+    #[test]
+    fn the_desktop_builder_snapshots_the_marker_like_the_cli() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("store");
+        let env = MapEnv::new().with("APPRAFTER_CONFIG_DIR", store.display().to_string().as_str());
+        let cli = Context::from_cli_env(&env).unwrap();
+        let desk = Context::from_desktop_env(&env, DesktopPolicy::RELEASE, host()).unwrap();
+        assert_eq!(cli.marker_location(), desk.marker_location());
+    }
+
+    /// The snapshot is immutable from builder time on: runtime, tool and home overrides —
+    /// all owned directories — never move or recompute the marker.
+    #[test]
+    fn runtime_overrides_never_move_the_marker_location() {
+        let root = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let ctx = Context::from_cli_env(&MapEnv::new().with(
+            "APPRAFTER_CONFIG_DIR",
+            root.path().join("store").display().to_string().as_str(),
+        ))
+        .unwrap();
+        let before = ctx.marker_location().cloned();
+        let moved = ctx
+            .clone()
+            .with_runtime_dir(home.path().join("elsewhere-run"))
+            .with_tool_search_path(
+                home.path().join("bin").into_os_string(),
+                PathSource::Explicit,
+            )
+            .with_request_timeout(Duration::from_secs(99))
+            .with_home_dir(Some(home.path().to_path_buf()));
+        assert_eq!(moved.marker_location().cloned(), before);
+    }
+
+    /// An explicit relative root is a typed refusal in the field — the constructor stays
+    /// infallible, and no ambient current directory is consulted for it.
+    #[test]
+    fn an_explicit_relative_root_keeps_a_typed_refusal_until_command_use() {
+        let ctx = Context::for_desktop(PathBuf::from("relative/store"), "http://127.0.0.1:1");
+        match ctx.marker_location() {
+            Err(MarkerLocationError::RelativeRootUnanchored { root }) => {
+                assert_eq!(root, Path::new("relative/store"))
+            }
+            other => panic!("expected the typed relative refusal, got {other:?}"),
+        }
     }
 
     #[test]

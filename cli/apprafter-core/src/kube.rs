@@ -15,6 +15,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use cli_core::diagnose::{classify_kubectl, interpret_get_json_output, interpret_list_json_output};
+use cli_core::kubectl_cache::prepare_marker;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -185,12 +186,16 @@ pub trait Kube: Send + Sync {
     fn raw(&self, path: &str, cancel: &CancellationToken) -> CoreResult<Result<Value, String>>;
 }
 
-/// [`Kube`] over `kubectl` (spec §3.1: the one implementation). Every call names the
-/// materialised kubeconfig with `--kubeconfig` and `KUBECONFIG` — never the ambient one —
-/// passes the context's request timeout (`--request-timeout`) and, when the client chose one,
-/// kubectl's cache dir (`--cache-dir`, B73), and runs with the resolver's `PATH`, bounded by
-/// that timeout plus a grace. The caller keeps the [`MaterialisedKubeconfig`] alive while it
-/// uses this value (`ClusterAccess` does).
+/// [`Kube`] over `kubectl` (spec §3.1: the one implementation). Every call is a managed
+/// cluster contact: the resolved command is configured completely (client flags, the call's
+/// own argv, the materialised kubeconfig named by `--kubeconfig` and `KUBECONFIG` — never
+/// the ambient one — the context's request timeout and stdin), and the shared no-cache
+/// marker's decoration is then the LAST argv mutation (ADR 0072): it validates the
+/// complete argv and appends exactly one explicit, nonempty `--cache-dir <marker path>`
+/// pair, which naturally trails Core's argv. The run uses the resolver's `PATH`, bounded
+/// by that timeout plus a grace. A refused marker location, preparation or decoration is
+/// a contextual error before spawn: there is no fallback command. The caller keeps the
+/// [`MaterialisedKubeconfig`] alive while it uses this value (`ClusterAccess` does).
 #[derive(Debug, Clone)]
 pub struct KubectlKube {
     ctx: Context,
@@ -216,20 +221,27 @@ impl KubectlKube {
         })
     }
 
-    /// `--kubeconfig <file> --request-timeout=<n>s`, then `--cache-dir <dir>` when the client
-    /// chose one (B73): in front of every call (B1).
+    /// `--kubeconfig <file> --request-timeout=<n>s` — in front of every call's own argv
+    /// (B1). The cache pair is not a client argument (ADR 0072): the mandatory marker
+    /// decoration appends `--cache-dir <marker path>` as the LAST argv mutation, after the
+    /// fully configured command has been validated.
     fn client_args(&self) -> Vec<OsString> {
         let secs = self.ctx.request_timeout().as_secs().max(1);
-        let mut args = vec![
+        vec![
             OsString::from("--kubeconfig"),
             self.kubeconfig.clone().into_os_string(),
             OsString::from(format!("--request-timeout={secs}s")),
-        ];
-        if let Some(dir) = self.ctx.kube_cache_dir() {
-            args.push(OsString::from("--cache-dir"));
-            args.push(dir.as_os_str().to_os_string());
+        ]
+    }
+
+    /// A refused marker snapshot, preparation or decoration as this read's own contextual
+    /// error: it fired before any child, so nothing ran and nothing is classified as
+    /// kubectl's own failure (ADR 0072 — no fallback command).
+    fn marker_error(detail: String) -> CoreError {
+        CoreError::Kube {
+            kind: KubeErrorKind::Other,
+            detail,
         }
-        args
     }
 
     /// One kubectl run under our own deadline (the request timeout plus a grace): `Err` for a
@@ -243,10 +255,57 @@ impl KubectlKube {
     ) -> CoreResult<Result<Finished, io::Error>> {
         cancel.check()?;
         let mut cmd = self.ctx.tools().command(ToolId::Kubectl)?;
+        // The SAME Tools-resolved command is configured completely FIRST — the client's
+        // flags, this call's own argv, `KUBECONFIG`, stdin — with the resolver's environment
+        // and every field preserved; nothing is rebuilt for the marker.
         cmd.args(self.client_args())
             .args(args)
             .env("KUBECONFIG", &self.kubeconfig)
             .stdin(Stdio::null());
+        // ADR 0072: the shared no-cache marker is mandatory, and its decoration is the
+        // LAST argv mutation on this fully configured command: it validates the COMPLETE
+        // argv — refusing a duplicate `--cache-dir` in either spelling or a standalone
+        // `--` that the call's own fields may have introduced — and then appends exactly
+        // one explicit, nonempty, absolute `--cache-dir <marker path>` pair, which
+        // naturally trails Core's argv. The context's immutable snapshot and the shared
+        // preparation are judged BEFORE spawn — a refused location (a relative root left
+        // unanchored) or an unsafe entry at the path is a contextual error, never a
+        // fallback command.
+        let marker = match self.ctx.marker_location() {
+            Ok(location) => location,
+            Err(e) => {
+                return Err(Self::marker_error(format!(
+                    "kubectl no-cache marker location: {e}"
+                )))
+            }
+        };
+        let prepared = prepare_marker(marker)
+            .map_err(|e| Self::marker_error(format!("prepare kubectl (no-cache marker): {e}")))?;
+        prepared
+            .decorate(&mut cmd)
+            .map_err(|e| Self::marker_error(format!("decorate kubectl (no-cache marker): {e}")))?;
+        // The kubectl CHILD runs with umask 077 (WI-846's child-only correction): a
+        // `pre_exec` closure registered after the command is fully built and before
+        // `run_bounded` (which adds its own `setsid` hook; both run in the child at exec,
+        // in registration order). It restricts the child's umask-respecting DEFAULT
+        // creation to owner-private results, and nothing more — no guarantee for
+        // arbitrary writes or for creations that hardcode their own modes (kubectl's
+        // native chmod 0660 cache files), and no claim about any persistent cache. With
+        // ADR 0072's marker stamped above, kubectl should create no cache tree at all.
+        // The parent's umask is never read or changed; the seeded archive history of this
+        // correction is retained externally, unchanged.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: `umask(2)` is async-signal-safe and cannot fail; the closure touches
+            // nothing else of this process — no allocation, no locks, no environment.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::umask(0o077);
+                    Ok(())
+                });
+            }
+        }
         let deadline = self.ctx.request_timeout() + KUBECTL_GRACE;
         let out = match run_bounded(cmd, deadline, cancel) {
             Ok(out) => out,
@@ -429,6 +488,17 @@ pub(crate) mod tests {
         target: TargetRef,
     }
 
+    impl Setup {
+        /// The context's snapshotted marker path: `<config root>/run/kubectl-no-cache`.
+        fn marker(&self) -> PathBuf {
+            self._dir
+                .path()
+                .join("config")
+                .join("run")
+                .join("kubectl-no-cache")
+        }
+    }
+
     /// Target `prod` caching a plaintext kubeconfig (no key needed), and a context whose only
     /// tool directory is `bin`.
     fn setup(timeout: Duration) -> Setup {
@@ -515,7 +585,7 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn server_version_runs_kubectl_with_the_materialised_kubeconfig_only() {
+    fn server_version_appends_the_no_cache_pair_after_the_complete_argv() {
         let s = setup(Duration::from_secs(1));
         fake_kubectl(
             &s.bin,
@@ -534,6 +604,9 @@ pub(crate) mod tests {
         assert_eq!(v.git_version, "v1.31.0+k3s1");
         let argv = std::fs::read_to_string(s.bin.join("argv")).unwrap();
         let path = file.path().display().to_string();
+        let marker = s.marker().display().to_string();
+        // ADR 0072: the fully configured argv — client flags, then the call's own — with
+        // the mandatory pair appended LAST, naming the context's snapshotted marker.
         assert_eq!(
             argv.lines().collect::<Vec<_>>(),
             [
@@ -542,9 +615,17 @@ pub(crate) mod tests {
                 "--request-timeout=1s",
                 "get",
                 "--raw",
-                "/version"
+                "/version",
+                "--cache-dir",
+                marker.as_str()
             ]
         );
+        // The prepared marker is a real, empty, ordinary file at the stamped path, and it
+        // is retained after the run (never unlinked).
+        let metadata = std::fs::metadata(s.marker()).unwrap();
+        assert!(metadata.is_file(), "{:?}", s.marker());
+        assert_eq!(metadata.len(), 0, "{:?}", s.marker());
+        cli_core::kubectl_cache::validate_existing_marker(&s.marker()).unwrap();
         // Never the ambient KUBECONFIG: the child sees exactly the materialised file.
         assert_eq!(
             std::fs::read_to_string(s.bin.join("kubeconfig-env")).unwrap(),
