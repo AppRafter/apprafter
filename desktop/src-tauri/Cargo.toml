@@ -106,6 +106,10 @@ futures-lite = "2"
 # The bound on the session bus check before the single-instance plugin (src/single_instance.rs):
 # the timer of the executor zbus runs on, the version zbus already pulls in.
 async-io = "2"
+# The Linux tray's StatusNotifierItem (WI-894, ADR 0073): no default features, so no tokio —
+# ksni's async-io feature runs on the executor zbus already pulls in, against the same zbus
+# defaults the portal reads with; no AppIndicator, no tray-icon, no new Tauri dbus surface.
+ksni = { version = "~0.3.6", default-features = false, features = ["async-io"] }
 
 [target.'cfg(windows)'.dependencies]
 # D.4a T77: the process DACL, the fault dialog and the key's page (src/harden.rs). The version
