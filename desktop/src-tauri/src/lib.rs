@@ -37,6 +37,7 @@ pub mod signals;
 pub mod single_instance;
 pub mod target_ops;
 pub mod theme;
+pub mod tray;
 pub mod vault_access;
 pub mod window;
 pub mod window_visibility;
