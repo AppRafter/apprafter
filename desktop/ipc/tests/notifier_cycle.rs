@@ -1593,3 +1593,123 @@ fn cycle_a_post_acceptance_pause_survives_a_commit_with_an_older_cause() {
         Some(600_000)
     );
 }
+
+// ── 19: one protected unlock catches up every enabled target exactly once
+
+/// Two enabled targets and one disabled one, stored through the service's
+/// own toggle API: the baseline reads only the enabled pair, once each. A
+/// protected pause reads nothing and keeps every known pulse. The
+/// protected unlock while the baseline is still FRESH (age 9s < 30s — the
+/// young cached view an ordinary cycle defers) must override the cache and
+/// force exactly one read per enabled target, never the disabled one. The
+/// short pause (span ≤ three cadences) is no gap and mints no row; the
+/// spent catch-up never repeats: the young caches defer, the frames stand.
+#[test]
+fn cycle_protected_unlock_catches_up_every_enabled_target_once() {
+    let parts = mount(&["t0", "t1", "off"]);
+    parts.service.toggle_set("off", None, false).expect("off");
+
+    // The accepted baseline: each enabled target read exactly once.
+    let first = run(&parts);
+    assert_eq!(first.info.state, NotifierState::Running);
+    assert_eq!(calls_for(&parts, "t0"), 1, "the baseline read t0");
+    assert_eq!(calls_for(&parts, "t1"), 1, "the baseline read t1");
+    assert_eq!(
+        calls_for(&parts, "off"),
+        0,
+        "a disabled target is never dispatched"
+    );
+    for target in ["t0", "t1"] {
+        let frame = parts
+            .service
+            .observation(target, CADENCE)
+            .expect("answers")
+            .expect("the baseline frame");
+        assert_eq!(
+            frame.checked_at,
+            Some(1_000),
+            "{target}: the baseline stamped"
+        );
+    }
+    assert!(
+        parts
+            .service
+            .observation("off", CADENCE)
+            .expect("answers")
+            .is_none(),
+        "the disabled target was never observed"
+    );
+
+    // The protected pause: no reads, Paused on its own stamp, every known
+    // pulse preserved verbatim — the disabled one still named, still off.
+    parts.cycle.apply_lock_state(true, true, 2_000);
+    let paused = run(&parts);
+    assert!(matches!(
+        paused.info.state,
+        NotifierState::Paused { since } if since == 2_000
+    ));
+    assert_eq!(paused.info.targets.len(), 3, "all three known pulses kept");
+    assert!(!pulse_of(&paused, "off").enabled);
+    assert_eq!(pulse_of(&paused, "t0").checked_at, Some(1_000));
+    assert_eq!(pulse_of(&paused, "t1").checked_at, Some(1_000));
+    assert_eq!(calls_for(&parts, "t0"), 1, "a pause reads nothing");
+    assert_eq!(calls_for(&parts, "t1"), 1);
+    assert_eq!(calls_for(&parts, "off"), 0);
+
+    // The protected unlock while the baseline is still fresh: the catch-up
+    // overrides the young cached views and reads EVERY enabled target
+    // exactly once; the disabled one stays unread.
+    parts.clock.store(10_000, SeqCst);
+    parts.cycle.apply_lock_state(false, true, 10_000);
+    let catch_up = run(&parts);
+    assert_eq!(catch_up.info.state, NotifierState::Running);
+    assert_eq!(calls_for(&parts, "t0"), 2, "one forced catch-up read");
+    assert_eq!(calls_for(&parts, "t1"), 2, "one forced catch-up read");
+    assert_eq!(calls_for(&parts, "off"), 0, "still never read");
+    assert!(catch_up.failures.is_empty(), "{:?}", catch_up.failures);
+    for target in ["t0", "t1"] {
+        let frame = parts
+            .service
+            .observation(target, CADENCE)
+            .expect("answers")
+            .expect("the catch-up frame");
+        assert_eq!(
+            frame.checked_at,
+            Some(10_000),
+            "{target}: the catch-up stamped"
+        );
+        assert_eq!(pulse_of(&catch_up, target).checked_at, Some(10_000));
+    }
+    // The short pause's span is no gap whatever the captured cause: no row
+    // is invented, and the disabled target stays unobserved.
+    assert!(snapshot(&parts).items.is_empty());
+    assert!(parts
+        .service
+        .observation("off", CADENCE)
+        .expect("answers")
+        .is_none());
+
+    // The next cycle at the unchanged clock: the catch-up was spent once,
+    // the young cached views defer, nothing repeats and nothing restamps.
+    let quiet = run(&parts);
+    assert_eq!(quiet.info.state, NotifierState::Running);
+    assert_eq!(calls_for(&parts, "t0"), 2, "no repeated catch-up");
+    assert_eq!(calls_for(&parts, "t1"), 2, "no repeated catch-up");
+    assert_eq!(calls_for(&parts, "off"), 0);
+    assert!(quiet.failures.is_empty(), "{:?}", quiet.failures);
+    assert!(
+        snapshot(&parts).items.is_empty(),
+        "the ProvidedView duplicates nothing"
+    );
+    for target in ["t0", "t1"] {
+        let frame = parts
+            .service
+            .observation(target, CADENCE)
+            .expect("answers")
+            .expect("the frame stands");
+        assert_eq!(frame.checked_at, Some(10_000), "{target}: never restamped");
+        assert_eq!(pulse_of(&quiet, target).checked_at, Some(10_000));
+    }
+    assert!(!pulse_of(&quiet, "off").enabled);
+    assert_eq!(pulse_of(&quiet, "off").checked_at, None);
+}
