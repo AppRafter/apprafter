@@ -1781,6 +1781,20 @@ const REAL_ENV_TESTS: &[(&str, &str)] = &[
         "apprafter-core/src/context.rs",
         "each_client_gets_its_ssh_policy",
     ),
+    // ADR 0072: marker snapshots built from MapEnv; compare paths and values only,
+    // including default-path resolution. No marker, cache or secret store is opened.
+    (
+        "apprafter-core/src/context.rs",
+        "the_marker_snapshot_sits_under_the_config_root",
+    ),
+    (
+        "apprafter-core/src/context.rs",
+        "the_desktop_builder_snapshots_the_marker_like_the_cli",
+    ),
+    (
+        "apprafter-core/src/context.rs",
+        "runtime_overrides_never_move_the_marker_location",
+    ),
     // whoami pings with the stored token, not the CLI override: the override needs the CLI's
     // builder; the store is a tempdir it names.
     (

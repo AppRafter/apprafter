@@ -1228,4 +1228,470 @@ mod tests {
         #[cfg(windows)]
         assert_eq!(md.len(), 8, "{md:?}");
     }
+
+    // ---- WI-870 driver: the REAL Core and legacy reads against the owned HTTPS fixture ----
+    //
+    // Never run by the normal suite (`#[ignore]`, Linux-only): the orchestrator invokes
+    // this one test with `--ignored --exact`, handing it ONE descriptor through the
+    // child-only `APPRAFTER_WI870_INPUT`; without it the test fails HERE, before any
+    // filesystem or product call. Everything that runs is the product path
+    // (`Context::for_desktop` + pinned resolver, `KubectlKube::list` with the product
+    // prepare/decorate, the real `kubectl_get_json_by_selector`); the case root derives
+    // from the closed route/mode and is cross-checked against the child's
+    // `APPRAFTER_CONFIG_DIR`; the marker is only ever OBSERVED, no-follow.
+
+    /// The child-only descriptor variable; never an ambient parent-level contract.
+    #[cfg(target_os = "linux")]
+    const WI870_INPUT_ENV: &str = "APPRAFTER_WI870_INPUT";
+    /// The pinned kubectl: the resolver must yield exactly this canonical store path.
+    #[cfg(target_os = "linux")]
+    const WI870_PINNED_KUBECTL: &str =
+        "/nix/store/f0qglbl215mx82aai5c7rs2w93ki7g58-kubectl-1.36.3/bin/kubectl";
+    /// The one clearly synthetic, nonsecret bearer token the owned fixture accepts.
+    #[cfg(target_os = "linux")]
+    const WI870_SYNTHETIC_TOKEN: &str = "wi870-synthetic-nonsecret-token";
+
+    /// The closed acceptance route; there is no third route and no stringly-typed one.
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Wi870Route {
+        Core,
+        Legacy,
+    }
+    /// A product read's outcome WITH its kind: only the typed no-cache marker refusal
+    /// (Core `CoreError::Kube{Other}` / legacy flattened `CliError::Other`, both naming
+    /// the marker) classifies as "refused"; every other product error is unexpected.
+    #[cfg(target_os = "linux")]
+    enum Wi870Read {
+        Items(Vec<serde_json::Value>),
+        MarkerRefusal(&'static str, String),
+        Unexpected(&'static str, String),
+    }
+
+    /// The actual acceptance read (or refusal) for one route, through the one product path.
+    #[cfg(target_os = "linux")]
+    fn wi870_read(
+        route: Wi870Route,
+        ctx: &apprafter_core::Context,
+        kubeconfig: &apprafter_core::runtime::MaterialisedKubeconfig,
+    ) -> Wi870Read {
+        match route {
+            Wi870Route::Core => {
+                use apprafter_core::kube::{Kube as _, KubeErrorKind};
+                let read = (|| {
+                    let kube = apprafter_core::kube::KubectlKube::new(ctx, kubeconfig)?;
+                    kube.list(
+                        &apprafter_core::kube::KubeList {
+                            resource: "application.apprafter.io",
+                            selector: "",
+                            scope: apprafter_core::kube::KubeScope::AllNamespaces,
+                        },
+                        &apprafter_core::CancellationToken::new(),
+                    )
+                })();
+                match read {
+                    Ok(items) => Wi870Read::Items(items),
+                    Err(apprafter_core::CoreError::Kube {
+                        kind: KubeErrorKind::Other,
+                        detail,
+                    }) if detail.contains("no-cache marker") => {
+                        Wi870Read::MarkerRefusal("CoreKubeOther", detail)
+                    }
+                    Err(e) => Wi870Read::Unexpected("CoreUnexpected", e.to_string()),
+                }
+            }
+            Wi870Route::Legacy => match kubectl_get_json_by_selector(
+                "application.apprafter.io",
+                "",
+                None,
+                kubeconfig.path(),
+            ) {
+                Ok(items) => Wi870Read::Items(items),
+                Err(cli_core::CliError::Other(text)) if text.contains("no-cache marker") => {
+                    Wi870Read::MarkerRefusal("CliOther", text)
+                }
+                Err(e) => Wi870Read::Unexpected("CliUnexpected", e.to_string()),
+            },
+        }
+    }
+
+    /// Observe the marker WITHOUT following links: only a true ENOENT is absence (any
+    /// other stat error fails), filetype and permissions (`mode() & 0o777`) stay apart,
+    /// and a symlink records its target STRING only — an arbitrary target is never
+    /// stat'd or read here; the probe compares its own known sentinel bytes.
+    #[cfg(target_os = "linux")]
+    fn wi870_marker_record(path: &Path) -> serde_json::Value {
+        use std::os::unix::fs::MetadataExt as _;
+        let md = match std::fs::symlink_metadata(path) {
+            Ok(md) => md,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return serde_json::Value::Null,
+            Err(e) => panic!("wi870 driver gate: stat marker {path:?}: {e}"),
+        };
+        let read_target = if md.file_type().is_symlink() {
+            // read_link errors FAIL here — never silently discarded as ".ok()".
+            Some(
+                std::fs::read_link(path)
+                    .unwrap_or_else(|e| panic!("wi870 driver gate: read_link {path:?}: {e}"))
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        } else {
+            None
+        };
+        serde_json::json!({
+            "isSymlink": md.file_type().is_symlink(),
+            "isFile": md.is_file(),
+            "size": md.len(),
+            "uid": md.uid(),
+            "mode": format!("0o{:o}", md.mode() & 0o777),
+            "nlink": md.nlink(),
+            "dev": md.dev(),
+            "ino": md.ino(),
+            "readTarget": read_target,
+        })
+    }
+
+    /// Fence the descriptor: normalized absolute exact shape — DIRECTLY under a
+    /// `fixture-wi870-*` child of this worktree's native `.artifacts`, no traversal or
+    /// non-normalized segments — then verify the TRUSTED chain itself (every component
+    /// lstat'd no-link/dir, worktree anchor canonically identical) and stat-fence the
+    /// result: no-link ordinary single-link 0600 file owned by THIS effective UID, under
+    /// a real owned 0700 root. Returns the descriptor path and that fixture root.
+    #[cfg(target_os = "linux")]
+    fn wi870_fenced_descriptor(raw: &str, own_uid: u32) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::MetadataExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = PathBuf::from(raw);
+        assert!(
+            path.is_absolute(),
+            "wi870 driver gate: absolute path required: {raw:?}"
+        );
+        // Path::components silently normalizes '.' segments away — reject the raw
+        // string's non-normalized shapes explicitly, then the traversal components.
+        assert!(
+            !raw.contains("/./")
+                && !raw.contains("/../")
+                && !raw.ends_with("/.")
+                && !raw.ends_with("/.."),
+            "wi870 driver gate: the raw path must be normalized: {raw:?}"
+        );
+        assert!(
+            !raw.contains("//"),
+            "wi870 driver gate: no doubled separators allowed: {raw:?}"
+        );
+        let components: Vec<_> = path.components().collect();
+        assert!(
+            components.iter().all(|c| !matches!(
+                c,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )),
+            "wi870 driver gate: no traversal components allowed: {path:?}"
+        );
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let worktree = manifest
+            .ancestors()
+            .nth(2)
+            .expect("wi870 driver gate: the worktree root above cli/platform-cli");
+        let artifacts = worktree.join("desktop/e2e/native/.artifacts");
+        // Only this FIXED trusted chain is looked up — never a descriptor-selected path.
+        let mut trusted = vec![worktree.to_path_buf(), worktree.join("cli/platform-cli")];
+        let mut chain = worktree.to_path_buf();
+        for part in ["desktop", "e2e", "native", ".artifacts"] {
+            chain = chain.join(part);
+            trusted.push(chain.clone());
+        }
+        for entry in &trusted {
+            let md = std::fs::symlink_metadata(entry)
+                .unwrap_or_else(|e| panic!("wi870 driver gate: stat trusted chain {entry:?}: {e}"));
+            assert!(
+                !md.is_symlink() && md.is_dir(),
+                "wi870 driver gate: trusted chain entries must be real no-link directories: {entry:?}"
+            );
+        }
+        assert_eq!(
+            std::fs::canonicalize(manifest).expect("wi870 driver gate: canonicalize the anchor"),
+            worktree.join("cli/platform-cli"),
+            "wi870 driver gate: the worktree anchor must be canonically identical, not a symlinked lookalike"
+        );
+        assert_eq!(
+            std::fs::canonicalize(&artifacts).expect("wi870 driver gate: canonicalize artifacts"),
+            artifacts,
+            "wi870 driver gate: the artifacts chain must be canonically identical"
+        );
+        let artifact_components: Vec<_> = artifacts.components().collect();
+        assert!(
+            components.len() == artifact_components.len() + 2
+                && components[..artifact_components.len()] == artifact_components[..],
+            "wi870 driver gate: the descriptor must be <.artifacts>/fixture-wi870-*/<case>.json exactly: {path:?}"
+        );
+        let utf8 = |c: &std::path::Component| c.as_os_str().to_str().map(str::to_owned);
+        let fixture_name = utf8(&components[artifact_components.len()])
+            .unwrap_or_else(|| panic!("wi870 driver gate: UTF-8 fixture dir required: {path:?}"));
+        assert!(
+            fixture_name.starts_with("fixture-wi870-"),
+            "wi870 driver gate: the fixture dir must be named fixture-wi870-*: {fixture_name}"
+        );
+        let fixture_root = artifacts.join(&fixture_name);
+        let descriptor_name = utf8(components.last().expect("at least one component"))
+            .unwrap_or_else(|| {
+                panic!("wi870 driver gate: UTF-8 descriptor name required: {path:?}")
+            });
+        assert!(
+            descriptor_name.ends_with(".json"),
+            "wi870 driver gate: the descriptor must be a .json file: {descriptor_name}"
+        );
+        let root_md = std::fs::symlink_metadata(&fixture_root).unwrap_or_else(|e| {
+            panic!("wi870 driver gate: stat fixture root {fixture_root:?}: {e}")
+        });
+        assert!(
+            !root_md.is_symlink() && root_md.is_dir(),
+            "real dir required: {root_md:?}"
+        );
+        assert_eq!(
+            root_md.uid(),
+            own_uid,
+            "wi870 driver gate: the fixture root must be owned by this effective UID"
+        );
+        assert_eq!(
+            root_md.permissions().mode() & 0o777,
+            0o700,
+            "wi870 driver gate: the fixture root must be private 0700"
+        );
+        let md = std::fs::symlink_metadata(&path)
+            .unwrap_or_else(|e| panic!("wi870 driver gate: stat descriptor {path:?}: {e}"));
+        assert!(
+            !md.is_symlink() && md.is_file(),
+            "ordinary no-link file required: {md:?}"
+        );
+        assert_eq!(
+            md.uid(),
+            own_uid,
+            "wi870 driver gate: the descriptor must be owned by this effective UID"
+        );
+        assert_eq!(
+            md.permissions().mode() & 0o777,
+            0o600,
+            "wi870 driver gate: the descriptor must be private 0600"
+        );
+        assert_eq!(
+            md.nlink(),
+            1,
+            "wi870 driver gate: a single-link descriptor: {md:?}"
+        );
+        (path, fixture_root)
+    }
+
+    /// The acceptance driver: one descriptor, one product read or refusal, the marker
+    /// observed before and after, the result written `create_new` 0600 beside it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires owned WI-870 HTTPS fixture"]
+    fn wi870_product_no_cache_driver() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        // The effective UID is acquired FIRST so every fence asserts ownership against it
+        // before any descriptor content is read or anything is materialised.
+        // SAFETY: `geteuid(2)` cannot fail and touches nothing but its return value.
+        let own_uid = unsafe { libc::geteuid() };
+        let raw = std::env::var(WI870_INPUT_ENV).unwrap_or_else(|_| {
+            panic!("wi870 driver gate: {WI870_INPUT_ENV} is missing — invoke only via --ignored --exact")
+        });
+        let (descriptor, fixture_root) = wi870_fenced_descriptor(&raw, own_uid);
+        let descriptor_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&descriptor)
+                .unwrap_or_else(|e| panic!("wi870 driver gate: read {descriptor:?}: {e}")),
+        )
+        .unwrap_or_else(|e| panic!("wi870 driver gate: parse {descriptor:?}: {e}"));
+        let route = match descriptor_json["route"].as_str() {
+            Some("core") => Wi870Route::Core,
+            Some("legacy") => Wi870Route::Legacy,
+            other => panic!("wi870 driver gate: closed route enum violated: {other:?}"),
+        };
+        let refusal = descriptor_json["refusal"]
+            .as_bool()
+            .unwrap_or_else(|| panic!("wi870 driver gate: the refusal flag must be a bool"));
+        let port = descriptor_json["port"]
+            .as_u64()
+            .and_then(|p| u16::try_from(p).ok())
+            .unwrap_or_else(|| panic!("wi870 driver gate: the loopback port must be a u16"));
+        assert!(
+            port != 0,
+            "wi870 driver gate: the loopback port must be nonzero"
+        );
+        let ca_data = descriptor_json["caBase64"]
+            .as_str()
+            .filter(|ca| !ca.is_empty())
+            .expect(
+                "wi870 driver gate: the descriptor must carry a nonempty inline test CA (base64)",
+            )
+            .to_owned();
+
+        // The case root derives from THIS process's inputs, never the descriptor's say-so,
+        // and is validated — with an existing run/ beneath it — BEFORE any materialise.
+        let case_root = fixture_root.join(match (route, refusal) {
+            (Wi870Route::Core, false) => "core",
+            (Wi870Route::Legacy, false) => "legacy",
+            (Wi870Route::Core, true) => "core-refusal",
+            (Wi870Route::Legacy, true) => "legacy-refusal",
+        });
+        {
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+            let case_md = std::fs::symlink_metadata(&case_root)
+                .unwrap_or_else(|e| panic!("wi870 driver gate: stat case root {case_root:?}: {e}"));
+            assert!(
+                !case_md.is_symlink() && case_md.is_dir(),
+                "real dir required: {case_md:?}"
+            );
+            assert_eq!(
+                case_md.uid(),
+                own_uid,
+                "wi870 driver gate: the case root must be owned by this effective UID"
+            );
+            assert_eq!(
+                case_md.permissions().mode() & 0o777,
+                0o700,
+                "wi870 driver gate: the case root must be private 0700"
+            );
+            match std::fs::symlink_metadata(case_root.join("run")) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => panic!("wi870 driver gate: stat run/: {e}"),
+                Ok(run_md) => {
+                    assert!(
+                        !run_md.is_symlink() && run_md.is_dir(),
+                        "real dir required: {run_md:?}"
+                    );
+                    assert_eq!(
+                        run_md.uid(),
+                        own_uid,
+                        "wi870 driver gate: an existing run/ must be owned by this effective UID"
+                    );
+                    assert_eq!(
+                        run_md.permissions().mode() & 0o777,
+                        0o700,
+                        "wi870 driver gate: an existing run/ must be private 0700"
+                    );
+                }
+            }
+        }
+        let config_dir = PathBuf::from(
+            std::env::var("APPRAFTER_CONFIG_DIR")
+                .expect("wi870 driver gate: the child APPRAFTER_CONFIG_DIR must be set"),
+        );
+        assert_eq!(
+            config_dir, case_root,
+            "wi870 driver gate: the child APPRAFTER_CONFIG_DIR must equal the derived case root"
+        );
+
+        // Product context: explicit owned root, five-second deadline, the UNCHANGED
+        // inherited devshell PATH — never a manual PATH/HOME override.
+        let ctx = apprafter_core::Context::for_desktop(case_root.clone(), "https://127.0.0.1:1")
+            .with_request_timeout(std::time::Duration::from_secs(5))
+            .with_tool_search_path(
+                std::env::var_os("PATH").unwrap_or_default(),
+                apprafter_core::PathSource::Explicit,
+            );
+        let expected_marker = case_root
+            .join("run")
+            .join(cli_core::kubectl_cache::MARKER_FILE_NAME);
+        let marker = ctx
+            .marker_location()
+            .expect("wi870 driver gate: the marker snapshot must resolve")
+            .path()
+            .to_path_buf();
+        assert_eq!(
+            marker, expected_marker,
+            "wi870 driver gate: the product Context itself must select the expected marker root"
+        );
+
+        // The pinned binary, via the product resolver: mismatch is a refusal, no fallback.
+        let resolved = ctx
+            .tools()
+            .resolve(apprafter_core::tools::ToolId::Kubectl)
+            .expect("wi870 driver gate: kubectl must resolve");
+        let canonical = std::fs::canonicalize(&resolved)
+            .unwrap_or_else(|e| panic!("wi870 driver gate: canonicalize {resolved:?}: {e}"));
+        assert_eq!(
+            canonical,
+            Path::new(WI870_PINNED_KUBECTL),
+            "wi870 driver gate: the resolver must yield the pinned kubectl: {canonical:?}"
+        );
+        // The synthetic kubeconfig: a FIXED serde_json schema serialized to JSON (valid
+        // kubeconfig YAML, so descriptor values cannot inject YAML fields) — one
+        // cluster/context/user, inline CA, fixed token, loopback HTTPS server only.
+        let body = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Config",
+            "clusters": [{"name": "wi870-fixture", "cluster": {
+                "server": format!("https://127.0.0.1:{port}"),
+                "certificate-authority-data": ca_data,
+            }}],
+            "contexts": [{"name": "wi870",
+                "context": {"cluster": "wi870-fixture", "user": "wi870-token"}}],
+            "current-context": "wi870",
+            "users": [{"name": "wi870-token", "user": {"token": WI870_SYNTHETIC_TOKEN}}],
+        })
+        .to_string();
+        let kubeconfig = apprafter_core::runtime::materialise(&ctx, &body)
+            .unwrap_or_else(|e| panic!("wi870 driver gate: materialise the kubeconfig: {e}"));
+        let kubeconfig_path = kubeconfig.path().to_path_buf();
+        assert!(
+            kubeconfig_path.starts_with(&case_root),
+            "wi870 driver gate: kubeconfig stays in the owned case root: {kubeconfig_path:?}"
+        );
+
+        // The ACTUAL product read (or refusal) through `wi870_read`, the marker observed
+        // around it, then the dropped kubeconfig's true ENOENT established — never
+        // exists(), which would swallow stat errors.
+        let marker_before = wi870_marker_record(&marker);
+        let read = wi870_read(route, &ctx, &kubeconfig);
+        let marker_after = wi870_marker_record(&marker);
+        drop(kubeconfig);
+        match std::fs::symlink_metadata(&kubeconfig_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("wi870 driver gate: stat dropped kubeconfig {kubeconfig_path:?}: {e}"),
+            Ok(md) => panic!("wi870 driver gate: kubeconfig survived its drop: {md:?}"),
+        }
+        let (outcome, error_kind, error_text, items) = match read {
+            Wi870Read::Items(items) => {
+                assert!(
+                    !items.is_empty(),
+                    "wi870 driver gate: a read must decode a nonempty list"
+                );
+                ("ok", None, None, Some(items))
+            }
+            Wi870Read::MarkerRefusal(kind, text) => ("refused", Some(kind), Some(text), None),
+            Wi870Read::Unexpected(kind, text) => {
+                ("unexpected-product-error", Some(kind), Some(text), None)
+            }
+        };
+        let result = serde_json::json!({
+            "route": match route { Wi870Route::Core => "core", Wi870Route::Legacy => "legacy" },
+            "mode": if refusal { "refusal" } else { "read" },
+            "descriptor": descriptor,
+            "caseRoot": case_root,
+            "expectedMarker": expected_marker,
+            "ownUid": own_uid,
+            "kubectl": canonical,
+            "kubeconfigPath": kubeconfig_path,
+            "kubeconfigDeleted": true, // established by the ENOENT match above, not exists()
+            "markerBefore": marker_before,
+            "markerAfter": marker_after,
+            "outcome": outcome,
+            "errorKind": error_kind,
+            "error": error_text,
+            "items": items,
+        });
+        let output = descriptor.with_extension("result.json");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&output)
+            .unwrap_or_else(|e| panic!("wi870 driver gate: create_new {output:?}: {e}"));
+        file.write_all(result.to_string().as_bytes())
+            .unwrap_or_else(|e| panic!("wi870 driver gate: write {output:?}: {e}"));
+        if outcome == "unexpected-product-error" {
+            panic!("wi870 driver gate: unexpected product error, result saved to {output:?}: {error_text:?}");
+        }
+    }
 }
