@@ -252,9 +252,13 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > isolated Shell tests and browser tests over generated report fixtures, and
 > the notifier's single-writer lock releases in its owning process, so a fork-inherited copy
 > of its file handle can no longer keep the lock held after the app is gone.
-> None of that is native-app acceptance: the actual checks in the native WebView — the Inbox
-> and read state, and behaviour across a process restart — are still pending, as are the
-> tray and OS notifications.
+> Native-app acceptance now covers the Inbox and read state on Linux: in an actual
+> Tauri WebView build making real reads through kubectl against a Kubernetes API served
+> on a loopback fixture, with a synthetic target store rather than a live cluster or
+> real credentials, an event marked read in the visible Inbox stays read — with no
+> duplicate entry and the unread bell still at zero — after the app process exits and a
+> fresh process reads it again. The tray and OS notifications are still pending, as are
+> the same native checks on macOS and Windows.
 > No installer is published yet, and the
 > system sign-in has not yet been checked by hand on real Windows, Mac and Linux
 > machines. Where a computer does not report screen locks or
