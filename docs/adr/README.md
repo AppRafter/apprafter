@@ -103,6 +103,7 @@ ADRs are never deleted; supersession preserves the historical record.
 | 0069 | [Store-lock everyday slots, slot management and key rotation](./0069-store-lock-everyday-slots-and-key-rotation.md) | Accepted |
 | 0071 | [Atomic desktop notifier state — one owner-only frame for the Inbox and the engine checkpoints](./0071-atomic-desktop-notifier-state.md) | Accepted |
 | 0072 | [Disable disk caching for AppRafter-managed kubectl](./0072-kubectl-no-disk-cache.md) | Accepted |
+| 0073 | [Linux desktop tray through KSNI](./0073-linux-desktop-tray-ksni.md) | Accepted |
 
 ## Writing a new record
 
