@@ -19,6 +19,7 @@ import { refreshList, resetOperations } from '../ipc/operations';
 import { NO_AUTH_PROTECTED_NOTICE } from '../state/lockText';
 import { PlatformContext } from '../state/platform';
 import { createQueryClient } from '../state/queryClient';
+import { resetWindowVisibility } from '../state/windowVisibility';
 import { lockState, settings, targetSummary } from '../test/fixtures';
 import { whoamiReport } from '../test/flows';
 import { settleIpc } from '../test/settle';
@@ -81,6 +82,10 @@ let stored: Settings;
 let appInfoNow: AppInfo;
 
 beforeEach(() => {
+  // This file's simple mock answers every D5 read with null, so a stale window-visibility
+  // fact from a previous file must never open the read gate here: unknown answers closed,
+  // as the OS not having spoken (B81). Defense beside Shell.reads' own producer cleanup.
+  resetWindowVisibility();
   calls = [];
   summaries = [];
   stored = settings();

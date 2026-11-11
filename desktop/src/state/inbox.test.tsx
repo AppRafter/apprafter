@@ -16,6 +16,7 @@ import type { InboxId } from '../ipc/generated/InboxId';
 import type { InboxItem } from '../ipc/generated/InboxItem';
 import type { NotifierInfo } from '../ipc/generated/NotifierInfo';
 import { resetLifecycle, sessionLocked } from '../ipc/lifecycle';
+import { settleIpc } from '../test/settle';
 import { type ShellInbox, useShellInbox } from './inbox';
 import { dropUnlockedData } from './lock';
 import { createQueryClient } from './queryClient';
@@ -106,8 +107,9 @@ beforeEach(() => {
   );
 });
 
-afterEach(() => {
+afterEach(async () => {
   cleanup();
+  await settleIpc();
   resetLifecycle();
   clearMocks();
 });

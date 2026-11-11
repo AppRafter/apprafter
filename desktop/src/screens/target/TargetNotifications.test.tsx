@@ -19,6 +19,7 @@ import { installMockIpc } from '../../ipc/mock';
 import { NOTIFIER_INFO_KEY } from '../../state/inbox';
 import { createQueryClient } from '../../state/queryClient';
 import { ScopeContext } from '../../state/scope';
+import { settleIpc } from '../../test/settle';
 import { TargetNotifications } from './TargetNotifications';
 
 const REFUSAL = {
@@ -36,6 +37,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   cleanup();
+  await settleIpc();
   resetLifecycle();
   clearMocks();
 });

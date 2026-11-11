@@ -18,6 +18,7 @@ import { ToastProvider, ToastViewport } from '../components/Toast';
 import { PULSE_CHANGED } from '../ipc/generated/events';
 import type { NotifierInfo } from '../ipc/generated/NotifierInfo';
 import { resetLifecycle, sessionLocked } from '../ipc/lifecycle';
+import { settleIpc } from '../test/settle';
 import { useShellInbox } from './inbox';
 import { dropUnlockedData } from './lock';
 import { type TargetNotificationsState, useTargetNotifications } from './notifier';
@@ -117,8 +118,9 @@ beforeEach(() => {
   );
 });
 
-afterEach(() => {
+afterEach(async () => {
   cleanup();
+  await settleIpc();
   resetLifecycle();
   clearMocks();
 });

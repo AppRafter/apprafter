@@ -4,6 +4,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { emit } from '@tauri-apps/api/event';
 import { clearMocks, mockIPC, mockWindows } from '@tauri-apps/api/mocks';
+import { settleIpc } from '../test/settle';
 import { onInboxChanged, onPulseChanged, onWindowVisibility } from './events';
 import { INBOX_CHANGED, PULSE_CHANGED, WINDOW_VISIBILITY } from './generated/events';
 import type { WindowVisibility } from './generated/WindowVisibility';
@@ -13,7 +14,10 @@ describe('the notifier hint events (WI-815)', () => {
     mockWindows('main');
     mockIPC(() => null, { shouldMockEvents: true });
   });
-  afterEach(() => clearMocks());
+  afterEach(async () => {
+    await settleIpc();
+    clearMocks();
+  });
 
   test('inbox-changed reaches the handler; the unlisten stops it', async () => {
     let inboxHints = 0;
@@ -45,7 +49,10 @@ describe('the window-visibility event (WI-816, §4.12 B81)', () => {
     mockWindows('main');
     mockIPC(() => null, { shouldMockEvents: true });
   });
-  afterEach(() => clearMocks());
+  afterEach(async () => {
+    await settleIpc();
+    clearMocks();
+  });
 
   test('every native snapshot reaches the handler whole; the unlisten stops it', async () => {
     const seen: WindowVisibility[] = [];

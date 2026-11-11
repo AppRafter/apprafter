@@ -129,10 +129,13 @@ export function useTargetNotifications(): TargetNotificationsState {
             .getQueryData<NotifierInfo>(NOTIFIER_INFO_KEY)
             ?.targets.find((row) => row.target === target);
           if (pulse?.enabled !== enabled) {
-            toast({ message: UNCONFIRMED, icon: WarningCircleIcon });
+            // The save ended, unconfirmed: the report survives a lock (D.4a N5).
+            toast({ message: UNCONFIRMED, icon: WarningCircleIcon, end: 'done' });
           }
         } catch (reason) {
-          if (alive()) toast({ message: uiErrorOf(reason).message, icon: WarningCircleIcon });
+          // The save the user asked for ended refused: the report survives a lock (D.4a N5).
+          if (alive())
+            toast({ message: uiErrorOf(reason).message, icon: WarningCircleIcon, end: 'failed' });
         } finally {
           writing.current = false;
           if (alive()) setBusy(false);

@@ -148,7 +148,9 @@ export function useShellInbox(): ShellInbox {
           await ask();
           await fresh(INBOX_LIST_KEY, alive);
         } catch (reason) {
-          if (alive()) toast({ message: uiErrorOf(reason).message, icon: WarningCircleIcon });
+          // The mark the user asked for ended refused: the report survives a lock (D.4a N5).
+          if (alive())
+            toast({ message: uiErrorOf(reason).message, icon: WarningCircleIcon, end: 'failed' });
         } finally {
           writing.current = false;
           if (alive()) setBusy(false);

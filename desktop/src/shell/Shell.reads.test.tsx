@@ -64,6 +64,9 @@ beforeEach(() => {
 afterEach(async () => {
   cleanup();
   await settleIpc();
+  // This file's last test leaves visible facts on the module singleton: clean the producer,
+  // so no later file inherits an OS report this file invented.
+  resetWindowVisibility();
   resetOperations();
   clearMocks();
 });

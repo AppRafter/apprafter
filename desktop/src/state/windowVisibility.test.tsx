@@ -10,7 +10,7 @@ import { act, cleanup, render, screen } from '@testing-library/react';
 import { StrictMode } from 'react';
 import { WINDOW_VISIBILITY } from '../ipc/generated/events';
 import type { WindowVisibility } from '../ipc/generated/WindowVisibility';
-import { until } from '../test/settle';
+import { settleIpc, until } from '../test/settle';
 import {
   resetWindowVisibility,
   startWindowVisibility,
@@ -37,6 +37,9 @@ afterEach(async () => {
   await act(async () => {
     await Promise.resolve();
   });
+  await settleIpc();
+  // This file sets the module's own facts: leave none behind for a later file.
+  resetWindowVisibility();
   clearMocks();
 });
 
