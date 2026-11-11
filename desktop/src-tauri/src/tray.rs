@@ -94,3 +94,41 @@ pub mod sni;
 /// outcomes that never claim more than was observed.
 #[cfg(target_os = "linux")]
 pub mod native_io;
+
+/// The serialized KSNI controller (WI-915, ADR 0073): the production
+/// Linux [`policy::NativeSeam`] — a pure constructor, an explicit one-shot
+/// start with a one-start guard, and one Primary-gated worker thread
+/// owning the one retained connection, the one spawn attempt and every
+/// native ask; loss invalidated at callback receipt, fresh same-identity
+/// proofs before each close permit, immediate policy-plus-watch-plus-
+/// worker-liveness validation, coalesced one-bit wakeups with no
+/// unbounded backlog, slice-raced busy-IO liveness, a genuinely
+/// nonblocking close future, and a stop that answers at once while the
+/// bounded cleanup certifies nothing. Linux only, as KSNI is.
+#[cfg(target_os = "linux")]
+pub mod linux;
+
+/// The controller's bridge to the accepted siblings (WI-915): the
+/// [`linux_native::Face`] contract every serialized native ask rides,
+/// the [`linux_native::Observer`] watch-liveness contract, the
+/// production [`linux_native::NativeFace`] over the accepted
+/// [`native_io`] and one owned connection, and the whole-operation
+/// slice-racer. Internal to the controller; Linux only.
+/// The controller's shared core (WI-915): the portable-policy truth
+/// holder, the latest-wins presentation slot, the watch slot, the
+/// coalesced one-bit mailbox with its one absolute-deadline close
+/// request, the close answer slot and the worker's terminal cell — one
+/// lock at a time, never external code under a held lock. Internal to
+/// the controller; Linux only.
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_core;
+
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_native;
+
+/// The controller worker's serialized IO driver and control scheduling
+/// (WI-915): coalesced sweeps, guarded operation boundaries, slice-raced
+/// bounded awaits with a liveness guard during busy IO, and the worker's
+/// own sink-free terminal record. Internal to the controller; Linux only.
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_worker;
