@@ -65,6 +65,17 @@ pub mod policy_seam;
 /// KSNI adapter re-exports its extracted types.
 pub mod contract;
 
+/// The pure presentation producer (WI-918): one accepted
+/// [`NotifierSnapshot`][crate::notifier::cycle::freshness::NotifierSnapshot]
+/// beside the tray-badge setting, the caller's current
+/// [`LockMenu`][contract::LockMenu] and the owned emblem, composed into the
+/// portable [`Presentation`][contract::Presentation] through the accepted
+/// [`model::view`] and [`icon::render`] alone — no freshness TTL, ownership
+/// or lock policy of its own, no Shell field, no sink, no timer and no
+/// native work: the caller supplies the atomic snapshot and the instant,
+/// and a `SecondInstance` answer keeps the model's honest absence.
+pub mod presentation;
+
 /// The portable capability policy (WI-910): explicit ownership, the
 /// single spawn attempt, monotonic generations, sequenced one-use check
 /// tickets and the opaque close permits, over portable typed facts — no
