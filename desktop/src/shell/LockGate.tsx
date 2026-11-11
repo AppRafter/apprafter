@@ -15,7 +15,9 @@
 // typed into kept meanwhile, and when Rust says the store changed (STORE_CHANGED), the field
 // withheld until app_info answers: what it answers is in question. Every unlock reads it again
 // too, before the shell follows anything, so the first views after it are not what the lock
-// screen was shown.
+// screen was shown. Unlocked, interaction inside the tray close notice's modal layer stays out
+// of the activity above: answering the notice's close is not use of the app, and the close it
+// answers must not reset the idle timer (WI-911).
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -42,6 +44,22 @@ export interface LockGateProps {
   children: ReactNode;
   /** The clock the activity pings are throttled by; tests pass their own. */
   now?: () => number;
+}
+
+/**
+ * Whether an event landed in the tray close notice's whole modal layer. The notice (the shell's
+ * `[data-tray-close-notice]`, WI-907) answers the native close, and answering it is not
+ * activity: the close must not extend the idle deadline. The marker alone is not the scope —
+ * Esc lands on the panel when the focus is parked there, and the backdrop is the layer itself,
+ * both outside the marker — so the check goes from where the event happened up to the
+ * enclosing `.modal-layer` (ModalFrame's layer, the innermost one the event sat in) and holds
+ * only when that layer is the notice's. Every dialog sits in its own layer: events outside any
+ * layer, and in layers without the notice, stay ordinary activity.
+ */
+function inTrayNoticeLayer(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  const layer = target.closest('.modal-layer');
+  return layer !== null && layer.querySelector('[data-tray-close-notice]') !== null;
 }
 
 export function LockGate({ children, now = Date.now }: LockGateProps) {
@@ -104,7 +122,11 @@ export function LockGate({ children, now = Date.now }: LockGateProps) {
   useEffect(() => {
     if (locked !== false) return;
     let last = Number.NEGATIVE_INFINITY;
-    const ping = () => {
+    const ping = (event: Event) => {
+      // An answer to the tray close notice (its button, Esc on the panel, its backdrop, a wheel
+      // over it) is not activity; anything outside that one layer, and everything once it is
+      // gone, counts as before.
+      if (inTrayNoticeLayer(event.target)) return;
       const at = now();
       if (at - last < ACTIVITY_INTERVAL_MS) return;
       last = at;

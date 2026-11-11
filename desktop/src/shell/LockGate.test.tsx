@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
 import {
   defaultScheduler,
   notifyManager,
@@ -10,7 +10,8 @@ import { emit } from '@tauri-apps/api/event';
 import { clearMocks, mockIPC, mockWindows } from '@tauri-apps/api/mocks';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { useEffect } from 'react';
+import { type ReactNode, useEffect } from 'react';
+import { ModalFrame } from '../components/Modal';
 import { ToastProvider } from '../components/Toast';
 import type { AppInfo } from '../ipc/generated/AppInfo';
 import { LOCK_CHANGED, STORE_CHANGED } from '../ipc/generated/events';
@@ -26,6 +27,7 @@ import { settleIpc } from '../test/settle';
 import { LockGate } from './LockGate';
 import { PlatformGate } from './PlatformGate';
 import { Shell } from './Shell';
+import { TrayCloseNotice } from './TrayCloseNotice';
 
 let calls: string[];
 let status: LockState;
@@ -538,5 +540,110 @@ describe('LockGate around the real Shell: the bell and the Inbox view live and d
     await user.click(screen.getByRole('button', { name: 'Unlock' }));
     expect(await screen.findByRole('heading', { name: 'Open a cluster' })).toBeDefined();
     expect(screen.queryByRole('heading', { level: 1, name: 'Notifications' })).toBeNull();
+  });
+});
+
+// WI-911: the tray close notice (WI-907) answers the native close, and answering it must not
+// count as activity — a close that reset the idle timer would lock the app the moment its user
+// had said to keep running in the tray. WI-898 will render the notice outside the gate, so the
+// tests do too: the gate's capture listeners hear the whole window, and leave exactly the
+// notice's own modal layer out — its panel and its backdrop sit outside the inner marker.
+describe('LockGate beside the tray close notice: answering the notice is not activity', () => {
+  const pings = () => calls.filter((c) => c === 'activity').length;
+  const button = (name: string) => screen.getByRole('button', { name });
+
+  /**
+   * The gate unlocked, with `beside` mounted next to it as its own render — the notice, or an
+   * unrelated dialog. Two renders give them separate containers, siblings under the body:
+   * neither inerts the other, and the gate's window listeners still hear both.
+   */
+  async function unlockedWith(beside: ReactNode, clock: () => number) {
+    status = lockState({ locked: false });
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <PlatformContext value={appInfo()}>
+          <LockGate now={clock}>
+            <ShellProbe />
+          </LockGate>
+        </PlatformContext>
+      </QueryClientProvider>,
+    );
+    await screen.findByText('the shell');
+    const view = render(beside);
+    return { user: userEvent.setup(), view };
+  }
+
+  /** The pure notice over mocked choice callbacks that change nothing on their own. */
+  function noticeNode() {
+    const onContinue = mock(() => {});
+    const onCancel = mock(() => {});
+    const node = (
+      <TrayCloseNotice
+        settings={settings()}
+        mode="files"
+        locked={false}
+        onContinue={onContinue}
+        onCancel={onCancel}
+      />
+    );
+    return { onContinue, onCancel, node };
+  }
+
+  test('its button, Esc on the panel, its backdrop, and a wheel over it ping nothing and spend no idle time', async () => {
+    const clock = 1_000_000;
+    const { onContinue, onCancel, node } = noticeNode();
+    const { user } = await unlockedWith(node, () => clock);
+    const panel = screen.getByRole('dialog');
+
+    await user.click(button('Keep running'));
+    expect(pings()).toBe(0);
+    // The focus parked on the panel itself: Esc lands on the layer's dialog, outside the
+    // inner marker.
+    panel.focus();
+    await user.keyboard('{Escape}');
+    expect(pings()).toBe(0);
+    await user.click(document.querySelector('.modal-layer') as HTMLElement);
+    expect(pings()).toBe(0);
+    await act(async () => {
+      panel.dispatchEvent(new WheelEvent('wheel', { deltaY: 40, bubbles: true }));
+      await settle();
+    });
+    expect(pings()).toBe(0);
+    // The choices still went out — continue once, cancel twice.
+    expect(onContinue).toHaveBeenCalledTimes(1);
+    expect(onCancel).toHaveBeenCalledTimes(2);
+    // None of it was activity, so none of it moved the throttle: the first use outside the
+    // notice pings at once, though the clock has not moved a millisecond.
+    await user.click(screen.getByText('the shell'));
+    expect(pings()).toBe(1);
+  });
+
+  test('an unrelated dialog is ordinary activity: its panel and its backdrop both ping', async () => {
+    let clock = 1_000_000;
+    const { user } = await unlockedWith(
+      <ModalFrame labelledBy="unrelated-title" width={320} onClose={() => {}} dismissOnBackdrop>
+        <div>an unrelated dialog</div>
+      </ModalFrame>,
+      () => clock,
+    );
+    await user.click(screen.getByRole('dialog'));
+    expect(pings()).toBe(1);
+    clock += ACTIVITY_INTERVAL_MS;
+    await user.click(document.querySelector('.modal-layer') as HTMLElement);
+    expect(pings()).toBe(2);
+  });
+
+  test('once the notice is gone, interacting beside it counts again', async () => {
+    const clock = 1_000_000;
+    const { onContinue, onCancel, node } = noticeNode();
+    const { user, view } = await unlockedWith(node, () => clock);
+    await user.click(button('Keep running'));
+    expect(pings()).toBe(0);
+    expect(onContinue).toHaveBeenCalledTimes(1);
+    expect(onCancel).not.toHaveBeenCalled();
+    view.unmount();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    await user.click(screen.getByText('the shell'));
+    expect(pings()).toBe(1);
   });
 });
