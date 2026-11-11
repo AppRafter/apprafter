@@ -19,19 +19,47 @@
 //! [`set`](SettingsStore::set) writes the whole file through [`cli_core::atomic_replace`] (a
 //! reader sees the old file or the new one, never a partial write) with mode 0600, as pretty
 //! JSON with a trailing newline, always under [`Settings::CURRENT_VERSION`].
+//!
+//! Beside those settings the file carries one field of this store's own, `closeToTrayNoticeSeen`
+//! (default false): the first-close explanation was acknowledged. It is internal on purpose —
+//! no user preference, no part of the frozen [`Settings`] wire type, never sent to or read from
+//! the webview; see [`Stored`]. [`set`](SettingsStore::set) keeps the flag it already holds,
+//! and [`acknowledge_close_to_tray_notice`](SettingsStore::acknowledge_close_to_tray_notice)
+//! turns it on with the same lock, the same atomic replace and the same all-or-nothing rule as
+//! a preference save. While the load left a [`notice`](SettingsStore::notice) — a newer, an
+//! unreadable or an unreadable-at-all file — the file in place is not the settings in use, so
+//! the mark refuses rather than replace those bytes; an explicit [`set`](SettingsStore::set),
+//! which replaces the file and clears the notice, is what lets it through again.
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use apprafter_desktop_ipc::Settings;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::errors::DesktopError;
 use crate::ops::Clock;
 
 /// The file's name inside the data directory.
 pub const FILE_NAME: &str = "settings.json";
+
+/// What the file holds: the settings the webview knows, flattened at the top level exactly as
+/// [`Settings`] writes them, plus one field of this store's own.
+///
+/// `closeToTrayNoticeSeen` is internal — no user preference, no part of the frozen wire type,
+/// never sent to or read from the webview. A file without it is simply unmarked (the default),
+/// which is why an older `settings.json` loads without a notice and without a write.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Stored {
+    #[serde(flatten)]
+    settings: Settings,
+    /// The first-close explanation was acknowledged; kept beside the settings, so it survives
+    /// restarts and preference saves without widening [`Settings`].
+    #[serde(default)]
+    close_to_tray_notice_seen: bool,
+}
 
 pub struct SettingsStore {
     path: PathBuf,
@@ -40,6 +68,10 @@ pub struct SettingsStore {
 
 struct Inner {
     current: Settings,
+    /// Internal only: the first-close explanation was acknowledged. Kept beside `current`,
+    /// which cannot carry it: [`SettingsStore::set`] writes it back unchanged, whatever the
+    /// webview's stale [`Settings`] say.
+    notice_seen: bool,
     /// What the owner should know about the file as it was loaded; cleared once a change
     /// has replaced that file.
     notice: Option<String>,
@@ -48,7 +80,7 @@ struct Inner {
 /// What reading the file found.
 enum Read {
     Missing,
-    Loaded(Settings),
+    Loaded(Stored),
     Newer(u64),
     /// Read, but not as settings: why.
     Unreadable(String),
@@ -60,11 +92,12 @@ impl SettingsStore {
     /// Read `<dir>/settings.json`. `clock` names the file an unreadable one is moved to.
     pub fn load(dir: &Path, clock: &dyn Clock) -> Self {
         let path = dir.join(FILE_NAME);
-        let (current, notice) = match read(&path) {
-            Read::Missing => (Settings::default(), None),
-            Read::Loaded(settings) => (settings, None),
+        let (current, notice_seen, notice) = match read(&path) {
+            Read::Missing => (Settings::default(), false, None),
+            Read::Loaded(stored) => (stored.settings, stored.close_to_tray_notice_seen, None),
             Read::Newer(version) => (
                 Settings::default(),
+                false,
                 Some(format!(
                     "{FILE_NAME} is version {version}, newer than this AppRafter reads \
                      (version {}); defaults are in use and the file is left as it is until \
@@ -85,11 +118,12 @@ impl SettingsStore {
                          overwrites it."
                     ),
                 };
-                (Settings::default(), Some(notice))
+                (Settings::default(), false, Some(notice))
             }
             // Not moved: nothing says the settings in it are bad.
             Read::Inaccessible(error) => (
                 Settings::default(),
+                false,
                 Some(format!(
                     "{FILE_NAME} could not be read ({error}); defaults are in use. The file was \
                      left in place, and the next change overwrites it."
@@ -98,7 +132,11 @@ impl SettingsStore {
         };
         Self {
             path,
-            inner: Mutex::new(Inner { current, notice }),
+            inner: Mutex::new(Inner {
+                current,
+                notice_seen,
+                notice,
+            }),
         }
     }
 
@@ -107,21 +145,64 @@ impl SettingsStore {
     }
 
     /// Save `settings` and make them current; on an error neither the file nor the current
-    /// settings change. The `version` given is ignored: this build writes its own.
+    /// settings change. The `version` given is ignored: this build writes its own. The
+    /// internal `closeToTrayNoticeSeen` is the one the store already holds — a `Settings`
+    /// cannot carry it — so the webview's stale copy never clears the acknowledgement.
     pub fn set(&self, settings: Settings) -> Result<(), DesktopError> {
         let settings = Settings {
             version: Settings::CURRENT_VERSION,
             ..settings
         };
-        let mut bytes = serde_json::to_vec_pretty(&settings)
+        // Held across the serialise and the write, so the file and `current` always agree,
+        // and a concurrent mark cannot be lost between reading the flag and writing.
+        let mut inner = self.lock();
+        let stored = Stored {
+            settings,
+            close_to_tray_notice_seen: inner.notice_seen,
+        };
+        let mut bytes = serde_json::to_vec_pretty(&stored)
             .map_err(|e| DesktopError::Internal(format!("settings did not serialise: {e}")))?;
         bytes.push(b'\n');
-        // Held across the write, so the file and `current` always agree.
-        let mut inner = self.lock();
         save(&self.path, &bytes)
             .map_err(|e| DesktopError::SettingsIo(format!("{}: {e}", self.path.display())))?;
-        inner.current = settings;
+        inner.current = stored.settings;
         inner.notice = None;
+        Ok(())
+    }
+
+    /// Whether the first-close explanation has been acknowledged; false until
+    /// [`acknowledge_close_to_tray_notice`](Self::acknowledge_close_to_tray_notice) has
+    /// succeeded, or a file that said so was loaded.
+    pub fn close_to_tray_notice_seen(&self) -> bool {
+        self.lock().notice_seen
+    }
+
+    /// Mark the first-close explanation as acknowledged: `closeToTrayNoticeSeen: true`
+    /// beside the settings as they are now, written through the same atomic replace, under
+    /// the same lock and with the same rule as [`set`](Self::set) — on an error neither the
+    /// file nor the flag change, so a failed save never marks anything in memory.
+    ///
+    /// While the load left a [`notice`](Self::notice), the file in place is not the settings
+    /// in use (a newer, an unreadable or an unreadable-at-all file): the mark refuses rather
+    /// than replace those bytes, and stays an error until an explicit [`set`](Self::set) —
+    /// which replaces the file and clears the notice — has happened.
+    pub fn acknowledge_close_to_tray_notice(&self) -> Result<(), DesktopError> {
+        let mut inner = self.lock();
+        if let Some(notice) = inner.notice.as_ref() {
+            return Err(DesktopError::SettingsIo(format!(
+                "the first-close notice was not marked: {notice}"
+            )));
+        }
+        let stored = Stored {
+            settings: inner.current.clone(),
+            close_to_tray_notice_seen: true,
+        };
+        let mut bytes = serde_json::to_vec_pretty(&stored)
+            .map_err(|e| DesktopError::Internal(format!("settings did not serialise: {e}")))?;
+        bytes.push(b'\n');
+        save(&self.path, &bytes)
+            .map_err(|e| DesktopError::SettingsIo(format!("{}: {e}", self.path.display())))?;
+        inner.notice_seen = true;
         Ok(())
     }
 
@@ -155,11 +236,14 @@ fn read(path: &Path) -> Read {
             return Read::Newer(version);
         }
     }
-    match Settings::deserialize(&value) {
+    match Stored::deserialize(&value) {
         // There is no older format: what this build reads is the current one.
-        Ok(settings) => Read::Loaded(Settings {
-            version: Settings::CURRENT_VERSION,
-            ..settings
+        Ok(stored) => Read::Loaded(Stored {
+            settings: Settings {
+                version: Settings::CURRENT_VERSION,
+                ..stored.settings
+            },
+            close_to_tray_notice_seen: stored.close_to_tray_notice_seen,
         }),
         Err(e) => Read::Unreadable(e.to_string()),
     }
@@ -179,7 +263,7 @@ mod tests {
 
     use apprafter_desktop_ipc::{AutoLock, Settings, Theme};
 
-    use super::{SettingsStore, FILE_NAME};
+    use super::{SettingsStore, Stored, FILE_NAME};
     use crate::errors::DesktopError;
     use crate::ops::test_clock::ManualClock;
 
@@ -402,7 +486,14 @@ mod tests {
         let text = fs::read_to_string(dir.join(FILE_NAME)).unwrap();
         assert_eq!(
             text,
-            format!("{}\n", serde_json::to_string_pretty(&changed()).unwrap()),
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&Stored {
+                    settings: changed(),
+                    close_to_tray_notice_seen: false,
+                })
+                .unwrap()
+            ),
             "pretty JSON with a trailing newline"
         );
         let reloaded = load(&dir);
@@ -461,3 +552,7 @@ mod tests {
         assert_eq!(store.get(), Settings::default());
     }
 }
+
+#[cfg(test)]
+#[path = "settings_tray_notice_tests.rs"]
+mod settings_tray_notice_tests;
