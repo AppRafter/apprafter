@@ -16,3 +16,9 @@ pub mod model;
 #[cfg(test)]
 #[path = "tray/model_tests.rs"]
 mod tests;
+
+/// The Linux face of the same view: [`sni`] is the KSNI presentation
+/// adapter (WI-903) — pixmaps, menu and activation only. ksni is a Linux
+/// dependency, so nothing here exists on the other OSes yet.
+#[cfg(target_os = "linux")]
+pub mod sni;
