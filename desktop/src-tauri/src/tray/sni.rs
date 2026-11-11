@@ -16,7 +16,7 @@ use std::sync::Arc;
 use ksni::menu::{MenuItem, StandardItem};
 use ksni::{Icon, OfflineReason, ToolTip, Tray};
 
-use crate::{PRODUCT_NAME, tray::model::TrayView};
+use crate::{tray::model::TrayView, PRODUCT_NAME};
 
 /// One menu decision handed to the injected sink; the receiver owns it all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,7 +58,13 @@ impl SniTray {
         sink: ActionSink,
         on_loss: Option<LossSink>,
     ) -> Self {
-        Self { view, icons, lock, sink, on_loss }
+        Self {
+            view,
+            icons,
+            lock,
+            sink,
+            on_loss,
+        }
     }
 }
 
@@ -76,8 +82,12 @@ impl Tray for SniTray {
     }
 
     fn tool_tip(&self) -> ToolTip {
-        let body: Vec<String> =
-            self.view.tooltip_body.iter().map(|l| escape_markup(l)).collect();
+        let body: Vec<String> = self
+            .view
+            .tooltip_body
+            .iter()
+            .map(|l| escape_markup(l))
+            .collect();
         ToolTip {
             icon_name: String::new(),
             icon_pixmap: self.icons.clone(),
@@ -104,7 +114,11 @@ impl Tray for SniTray {
                 ..StandardItem::default()
             }),
             MenuItem::Separator,
-            MenuItem::Standard(item(format!("Open {PRODUCT_NAME}"), &self.sink, TrayAction::Open)),
+            MenuItem::Standard(item(
+                format!("Open {PRODUCT_NAME}"),
+                &self.sink,
+                TrayAction::Open,
+            )),
             MenuItem::Standard(StandardItem {
                 label: lock_label,
                 enabled: matches!(self.lock, LockMenu::Eligible),
@@ -134,7 +148,9 @@ impl Tray for SniTray {
 /// The tooltip's markup escaped: `&`, `<`, `>` become entities, so no target
 /// name or reason is lost or turns a line into malformed markup.
 fn escape_markup(text: &str) -> String {
-    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 /// A menu label: a literal `_` doubles, or the host eats it as access key.
@@ -169,8 +185,16 @@ mod tests {
 
     fn icons() -> Vec<Icon> {
         vec![
-            Icon { width: 1, height: 1, data: vec![0, 0, 0, 255] },
-            Icon { width: 2, height: 2, data: vec![7; 16] },
+            Icon {
+                width: 1,
+                height: 1,
+                data: vec![0, 0, 0, 255],
+            },
+            Icon {
+                width: 2,
+                height: 2,
+                data: vec![7; 16],
+            },
         ]
     }
 
@@ -210,12 +234,14 @@ mod tests {
             sink,
             None,
         );
-        assert_eq!((tray.id().as_str(), tray.title().as_str()), ("apprafter", "AppRafter"));
+        assert_eq!(
+            (tray.id().as_str(), tray.title().as_str()),
+            ("apprafter", "AppRafter")
+        );
         let tip = tray.tool_tip();
         assert_eq!(tip.title, "AppRafter");
         assert_eq!(
-            tip.description,
-            "approvals &amp; counts\nt1 &lt;unknown: why_y&gt;",
+            tip.description, "approvals &amp; counts\nt1 &lt;unknown: why_y&gt;",
             "markup escapes; the literal words, underscore included, stay"
         );
         let pixmap = tray.icon_pixmap();
@@ -266,7 +292,9 @@ mod tests {
         let mut tray = SniTray::new(
             view("AppRafter is locked; waiting", &[]),
             icons(),
-            LockMenu::Ineligible { reason: "already_unlocked &shown".into() },
+            LockMenu::Ineligible {
+                reason: "already_unlocked &shown".into(),
+            },
             Arc::clone(&sink),
             None,
         );
@@ -296,8 +324,14 @@ mod tests {
             Some(on_loss),
         );
         tray.watcher_online();
-        assert!(sent(&log).is_empty() && *losses.lock().unwrap() == 0, "marks nothing");
-        assert!(tray.watcher_offline(OfflineReason::No), "the service stays up");
+        assert!(
+            sent(&log).is_empty() && *losses.lock().unwrap() == 0,
+            "marks nothing"
+        );
+        assert!(
+            tray.watcher_offline(OfflineReason::No),
+            "the service stays up"
+        );
         assert_eq!(*losses.lock().unwrap(), 1, "the loss sink is told at once");
         assert!(sent(&log).is_empty(), "a loss is not an action");
     }

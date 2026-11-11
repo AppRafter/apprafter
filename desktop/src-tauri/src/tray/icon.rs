@@ -183,7 +183,7 @@ impl Canvas {
     /// panicked — clipping is refused upstream, this is the last guard.
     fn put(&mut self, x: u32, y: u32, pixel: [u8; 4]) {
         if x < self.size && y < self.size {
-            self.pixels[(y as usize * self.size as usize + x as usize)] = pixel;
+            self.pixels[y as usize * self.size as usize + x as usize] = pixel;
         }
     }
 
