@@ -51,6 +51,7 @@ use crate::env;
 use crate::ops::{Clock, Stamp};
 use crate::read_registry::Registry;
 
+use super::cycle::freshness::{Freshness, NotifierSnapshot};
 use super::cycle::{CycleRefusal, NotifierCycle};
 use super::inbox::StoreKey;
 use super::instance_lock::LockError;
@@ -177,6 +178,23 @@ impl NotifierRuntime {
             .ok_or_else(|| ui_error(STARTING_MESSAGE))
     }
 
+    /// The tray's atomic native snapshot (WI-902): the published info and
+    /// its fresh target names from ONE authoritative published generation —
+    /// both answered under the control's single guard — judged at the
+    /// caller's explicit `now_ms`. No IO, no registry read, no new poll, no
+    /// thread and no clock read of its own; before any answer, the honest
+    /// starting error. The fresh set applies the generation's own rule: a
+    /// paused, refused, unreadable or pause-overtaken generation has none,
+    /// and a disabled target is never in it.
+    pub fn tray_snapshot(&self, now_ms: u64) -> Result<NotifierSnapshot, UiError> {
+        let (info, freshness) = self.control.published();
+        let info = info.ok_or_else(|| ui_error(STARTING_MESSAGE))?;
+        Ok(NotifierSnapshot {
+            fresh_targets: freshness.fresh_targets(&info, now_ms),
+            info,
+        })
+    }
+
     /// The exclusive service once it is open — the inbox handlers' access.
     /// With no service, an honestly published refusal is the answer (never
     /// "starting" forever); before any answer, the starting error is.
@@ -220,7 +238,12 @@ impl NotifierRuntime {
                 let info = self.state_info(NotifierState::StoreRefused {
                     reason: reason.clone(),
                 });
-                for event in self.control.commit(Some(info), None, None) {
+                // A refusal is not numeric-current: the freshness goes with
+                // it (WI-902).
+                for event in self
+                    .control
+                    .commit(Some(info), Freshness::Unknown, None, None, None)
+                {
                     self.emit(event);
                 }
                 return Err(reason);
@@ -317,6 +340,8 @@ impl NotifierRuntime {
             Some(self.state_info(NotifierState::StoreRefused {
                 reason: ui_error(START_FAILED),
             })),
+            Freshness::Unknown,
+            None,
             None,
             None,
         );
@@ -368,6 +393,8 @@ impl NotifierRuntime {
             Some(self.state_info(NotifierState::StoreRefused {
                 reason: ui_error(CYCLE_FAILED),
             })),
+            Some(Freshness::Unknown),
+            None,
             None,
             sink,
         );
@@ -407,7 +434,15 @@ impl NotifierRuntime {
         // the exact typed refusal, terminal — no store opened, no read runs.
         if let Err(refused) = registry.live_read_permission() {
             let info = self.state_info(NotifierState::StoreRefused { reason: refused });
-            self.publish(clock, None, Some(info), None, sink);
+            self.publish(
+                clock,
+                None,
+                Some(info),
+                Some(Freshness::Unknown),
+                None,
+                None,
+                sink,
+            );
             return;
         }
         let (service, cycle) = loop {
@@ -443,6 +478,8 @@ impl NotifierRuntime {
                         clock,
                         None,
                         Some(self.state_info(NotifierState::SecondInstance)),
+                        Some(Freshness::Unknown),
+                        None,
                         None,
                         sink,
                     );
@@ -455,6 +492,8 @@ impl NotifierRuntime {
                         Some(self.state_info(NotifierState::StoreRefused {
                             reason: ui_error(message),
                         })),
+                        Some(Freshness::Unknown),
+                        None,
                         None,
                         sink,
                     );
@@ -477,15 +516,21 @@ impl NotifierRuntime {
             let began = (Stamp::now(&**clock), clock.with_sleep_ms());
             // The toggle verdict the cycle is about to compute from (WI-819):
             // sampled immediately BEFORE `run_cycle`, so a write committed
-            // while it ran refuses this whole report at its publication.
+            // while it ran refuses this whole report at its publication. The
+            // protected-pause epoch is sampled the same way (WI-902): a
+            // pause entered while the cycle ran demotes its freshness at
+            // the publication, however the lock facts moved meanwhile.
             let toggles_epoch = self.control.toggle_epoch();
+            let fresh_epoch = self.control.pause_epoch();
             let deadline = match cycle.run_cycle() {
                 Ok(report) => {
                     self.publish(
                         clock,
                         Some(&service),
                         Some(report.info),
+                        Some(report.freshness),
                         Some(toggles_epoch),
+                        Some(fresh_epoch),
                         sink,
                     );
                     report.deadline_ms
@@ -496,7 +541,15 @@ impl NotifierRuntime {
                         CycleRefusal::Core(error) => UiError::from(&*error),
                     };
                     let info = self.state_info(NotifierState::StoreRefused { reason });
-                    self.publish(clock, Some(&service), Some(info), Some(toggles_epoch), sink);
+                    self.publish(
+                        clock,
+                        Some(&service),
+                        Some(info),
+                        Some(Freshness::Unknown),
+                        Some(toggles_epoch),
+                        None,
+                        sink,
+                    );
                     refusal_deadline(began.0.wall_ms, clock.now_ms())
                 }
             };
@@ -558,23 +611,35 @@ impl NotifierRuntime {
         )
     }
 
-    /// Publish one runtime answer. The stale/quit verdict and the info
-    /// store are ONE atomic step under the control's guard — the hook's and
-    /// the quit's own — for both the pulse and Inbox. The sink runs outside
-    /// every guard, delivering only hints committed before the quit. A
-    /// cycle report's `epoch` is the toggle verdict it was computed under;
-    /// every other publisher passes `None` (always current).
+    /// Publish one runtime answer. The stale/quit verdict, the info and
+    /// its freshness are ONE atomic step under the control's guard — the
+    /// hook's and the quit's own — for both the pulse and Inbox. The sink
+    /// runs outside every guard, delivering only hints committed before
+    /// the quit. A cycle report's `epoch` is the toggle verdict it was
+    /// computed under; every other publisher passes `None` (always
+    /// current). `freshness` is the report's own presentation metadata
+    /// (WI-902), `fresh_epoch` the protected-pause epoch it was sampled
+    /// under — `None` for every non-report publisher, whose answer is
+    /// never numeric-current.
     fn publish(
         &self,
         clock: &Arc<dyn Clock>,
         service: Option<&NotifierService>,
         info: Option<NotifierInfo>,
+        freshness: Option<Freshness>,
         epoch: Option<u64>,
+        fresh_epoch: Option<u64>,
         sink: &Arc<dyn Fn(SinkEvent) + Send + Sync>,
     ) {
         // The durable snapshot first, under no runtime guard.
         let snapshot = service.and_then(|service| service.snapshot(clock.now_ms()).ok());
-        let events = self.control.commit(info, snapshot, epoch);
+        let events = self.control.commit(
+            info,
+            freshness.unwrap_or(Freshness::Unknown),
+            snapshot,
+            epoch,
+            fresh_epoch,
+        );
         for event in events {
             sink(event);
         }

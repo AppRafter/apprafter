@@ -12,6 +12,7 @@
 //! Named `d5_notifier_runtime_*` throughout, so the scoped check
 //! (`cargo test --lib d5_notifier_runtime`) selects exactly this suite.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -23,16 +24,17 @@ use apprafter_core::error::CoreError;
 use apprafter_core::fixtures::report::{fixed_now, status as fixture_status, StatusCase};
 use apprafter_core::migration::{PendingPlan, PendingPlans};
 use apprafter_core::secrets::testing::{locked_store, LockedTestStore};
-use apprafter_core::status::Section;
-use apprafter_core::{CancellationToken, PathSource};
+use apprafter_core::status::{Health, Section};
+use apprafter_core::{CancellationToken, PathSource, UiError};
 use apprafter_desktop_ipc::errors as codes;
-use apprafter_desktop_ipc::{InboxKind, NotifierInfo, NotifierState, Settings};
+use apprafter_desktop_ipc::{InboxKind, NotifierInfo, NotifierState, Settings, TargetPulse};
 use cli_core::owner_only;
 use zeroize::Zeroizing;
 
 use crate::app::Shell;
 use crate::auth::{Authenticator, FakeAuthenticator, NoAuthenticator};
 use crate::env::{config_store_identifier, data_store_identifier, native_fence, ToolSearchPath};
+use crate::notifier::cycle::freshness::{Freshness, NotifierSnapshot};
 use crate::notifier::instance_lock::WriterLock;
 use crate::ops::test_wait::within;
 use crate::ops::{Clock, SystemClock};
@@ -1332,6 +1334,7 @@ fn d5_notifier_runtime_a_quit_rejects_an_inbox_commit_too() {
     runtime.quit();
     // Even a valid durable snapshot must not become a new Inbox publication
     // after quit. Pulse and Inbox share the same linearization boundary.
+    // A post-quit publication is no answer at all: nothing fresh.
     runtime.publish(
         &clock,
         Some(&service),
@@ -1339,6 +1342,8 @@ fn d5_notifier_runtime_a_quit_rejects_an_inbox_commit_too() {
             state: NotifierState::NoTargets,
             targets: Vec::new(),
         }),
+        None,
+        None,
         None,
         &sink,
     );
@@ -1545,6 +1550,8 @@ fn d5_notifier_runtime_b24_the_presented_contact_never_rewinds_under_the_control
             state: NotifierState::Running,
             targets: vec![row],
         }),
+        Freshness::Unknown,
+        None,
         None,
         None,
     );
@@ -1926,5 +1933,480 @@ fn d5_notifier_toggle_readback_a_disabled_target_is_never_read_until_the_write_w
         world.dispatcher.call_count(),
         1,
         "exactly the woken catch-up's one read"
+    );
+}
+
+// ── WI-902: the authoritative freshness snapshot for the tray ────────────
+//
+// The published generation's own presentation validity, judged at explicit
+// times: the accessor never polls, never reads a store, and never samples
+// a clock of its own. Every pass here reads the SAME published generation
+// the cycle committed — info and fresh set from one guard.
+
+/// A minimal pulse with only the fields freshness reads.
+fn pulse_of(target: &str, enabled: bool, checked_at: Option<u64>) -> TargetPulse {
+    TargetPulse {
+        target: target.to_string(),
+        health: Health::Unknown,
+        approvals: None,
+        approvals_unknown_reason: None,
+        reach: None,
+        platform_version: None,
+        checked_at,
+        last_contact: None,
+        next_check: None,
+        enabled,
+    }
+}
+
+fn running_info(stamp: u64) -> NotifierInfo {
+    NotifierInfo {
+        state: NotifierState::Running,
+        targets: vec![pulse_of(TARGET, true, Some(stamp))],
+    }
+}
+
+fn paused_info(since: u64) -> NotifierInfo {
+    NotifierInfo {
+        state: NotifierState::Paused { since },
+        targets: vec![pulse_of(TARGET, true, Some(1_000))],
+    }
+}
+
+fn current_freshness(cadence: u64) -> Freshness {
+    Freshness::Current(BTreeMap::from([(TARGET.to_string(), cadence)]))
+}
+
+fn snap_at(runtime: &NotifierRuntime, now_ms: u64) -> NotifierSnapshot {
+    runtime
+        .tray_snapshot(now_ms)
+        .expect("the published snapshot answers")
+}
+
+fn unreachable_error() -> UiError {
+    UiError {
+        code: Some(codes::INTERNAL.to_string()),
+        message: "fixture unreachable".into(),
+        help: None,
+        causes: Vec::new(),
+        fields: BTreeMap::new(),
+    }
+}
+
+/// The normal 60 s cadence stays fresh well past one cadence (31 s and
+/// 61 s), expires only strictly after three of its own cadences, and the
+/// accessor answers from the published generation alone: no new poll, no
+/// second dispatch, whatever the asked time.
+#[test]
+fn d5_notifier_freshness_a_running_generation_stays_fresh_past_one_cadence_and_expires_strictly_after_three(
+) {
+    let pieces = pieces(&[TARGET], true);
+    let runtime = start(&pieces);
+    let info = await_info("the first cycle", &runtime, |info| {
+        matches!(info.state, NotifierState::Running)
+    });
+    let stamp = info.targets[0]
+        .checked_at
+        .expect("the first cycle's sampled stamp");
+    for (age, fresh) in [
+        (31_000u64, true),
+        (61_000, true),
+        (180_000, true),
+        (180_001, false),
+    ] {
+        let snap = snap_at(&runtime, stamp.saturating_add(age));
+        assert_eq!(
+            snap.info.state, info.state,
+            "the snapshot carries the published generation's own info"
+        );
+        assert_eq!(
+            snap.fresh_targets.contains(TARGET),
+            fresh,
+            "age {age} ms: {snap:?}"
+        );
+        if fresh {
+            assert_eq!(
+                snap.fresh_targets.len(),
+                1,
+                "the enabled target is the whole fresh set: {snap:?}"
+            );
+        }
+    }
+    assert_eq!(
+        pieces.dispatcher.call_count(),
+        1,
+        "no snapshot read re-polled the target"
+    );
+}
+
+/// A real 300 s backoff maps to its own cadence: the fresh window is three
+/// of THOSE, never a duration guessed from the pulse's next_check, and the
+/// backoff itself reads nothing while it stands.
+#[test]
+fn d5_notifier_freshness_a_real_backoff_maps_to_the_300s_window_not_a_next_check_guess() {
+    let pieces = pieces(&[TARGET], true);
+    let runtime = start(&pieces);
+    let _ = await_info("the reached first cycle", &runtime, |info| {
+        matches!(info.state, NotifierState::Running)
+    });
+    *lock(&pieces.dispatcher.reach) = ClusterReach::Unreachable {
+        error: unreachable_error(),
+    };
+    for expected in 2..=12 {
+        pieces.clock.advance(61_000);
+        runtime.wake();
+        await_calls("the unreachable streak", &pieces.dispatcher, expected);
+    }
+    // The eleventh unreachable check armed the backoff: its publication is
+    // the arming cycle's own.
+    let armed_at = 11 * 61_000;
+    let armed = await_info("the arming cycle's publication", &runtime, |info| {
+        matches!(info.state, NotifierState::Running)
+            && info
+                .targets
+                .first()
+                .and_then(|row| row.checked_at)
+                .is_some_and(|stamp| stamp >= armed_at)
+    });
+    let stamp = armed.targets[0]
+        .checked_at
+        .expect("the arming cycle's sampled stamp");
+    // While the backoff stands the deferred cycle reads nothing: a read
+    // attempt would count itself before its gate wait.
+    pieces.dispatcher.hold_reads();
+    pieces.clock.advance(61_000);
+    runtime.wake();
+    std::thread::park_timeout(Duration::from_millis(200));
+    assert_eq!(
+        pieces.dispatcher.call_count(),
+        12,
+        "the armed backoff defers its read"
+    );
+    pieces.dispatcher.release();
+    // The window is three of the target's OWN 300 s cadence — far past one.
+    for (age, fresh) in [(31_000u64, true), (900_000, true), (900_001, false)] {
+        let snap = snap_at(&runtime, stamp.saturating_add(age));
+        assert_eq!(
+            snap.fresh_targets.contains(TARGET),
+            fresh,
+            "age {age} ms under the 300 s cadence: {snap:?}"
+        );
+    }
+    let snap = snap_at(&runtime, stamp.saturating_add(310_000));
+    assert!(
+        snap.fresh_targets.contains(TARGET),
+        "310 s stays fresh: the cadence is the metadata's, not the next_check's"
+    );
+}
+
+/// A protected pause's entry invalidates the fresh set before the paused
+/// world renders; the unlock restores nothing — the set stays empty until
+/// the forced catch-up's own genuine publication lands.
+#[test]
+fn d5_notifier_freshness_a_protected_pause_invalidates_and_the_unlock_stays_unknown_until_the_catchup(
+) {
+    let world = shell_world_of(ShellKind::FilesUnlocked, &[TARGET], true, false);
+    let first = await_info("the first cycle", &world.runtime, |info| {
+        matches!(info.state, NotifierState::Running)
+    });
+    let stamp = first.targets[0]
+        .checked_at
+        .expect("the first cycle's sampled stamp");
+    assert!(
+        snap_at(&world.runtime, stamp.saturating_add(31_000))
+            .fresh_targets
+            .contains(TARGET),
+        "the running generation is fresh"
+    );
+    // The protected flip: the lock lands, the protected store appears, the
+    // recheck hears the protection.
+    world.shell.lock_now();
+    let store = locked_store(&world.config_root, &[]);
+    world.shell.recheck();
+    let paused = await_info("paused", &world.runtime, |info| {
+        matches!(info.state, NotifierState::Paused { .. })
+    });
+    let NotifierState::Paused { since } = paused.state else {
+        panic!("{paused:?}")
+    };
+    assert!(since > 0, "the pause carries its own historical stamp");
+    assert!(
+        snap_at(&world.runtime, stamp.saturating_add(31_000))
+            .fresh_targets
+            .is_empty(),
+        "the pre-protected-lock stamps present nothing fresh"
+    );
+    // The unlock's forced catch-up, held in flight: still nothing fresh.
+    world.dispatcher.hold_reads();
+    world
+        .shell
+        .unlock_with_password(secret(&store))
+        .expect("the recovery key unlocks");
+    await_calls("the held catch-up read", &world.dispatcher, 2);
+    assert!(
+        snap_at(&world.runtime, stamp.saturating_add(31_000))
+            .fresh_targets
+            .is_empty(),
+        "the unlock stays unknown until the catch-up publishes"
+    );
+    world.dispatcher.release();
+    let again = await_info("running again", &world.runtime, |info| {
+        matches!(info.state, NotifierState::Running)
+    });
+    let stamp_again = again.targets[0]
+        .checked_at
+        .expect("the catch-up's sampled stamp");
+    assert!(
+        snap_at(&world.runtime, stamp_again.saturating_add(31_000))
+            .fresh_targets
+            .contains(TARGET),
+        "the genuine catch-up's generation is fresh again"
+    );
+}
+
+/// A files-store app lock pauses nothing and invalidates nothing (owner
+/// O-d1): the fresh set stands through the lock, and the lock's own cycles
+/// republish fresh generations as before.
+#[test]
+fn d5_notifier_freshness_a_files_lock_preserves_the_presentation() {
+    let world = shell_world(ShellKind::FilesUnlocked, &[TARGET]);
+    let first = await_info("the first cycle", &world.runtime, |info| {
+        matches!(info.state, NotifierState::Running)
+    });
+    let stamp = first.targets[0]
+        .checked_at
+        .expect("the first cycle's sampled stamp");
+    world.shell.lock_now();
+    assert!(world.shell.lock.state().locked, "the files lock stands");
+    assert!(
+        snap_at(&world.runtime, stamp.saturating_add(31_000))
+            .fresh_targets
+            .contains(TARGET),
+        "a files lock invalidates no presentation"
+    );
+    world.clock.advance(61_000);
+    world.runtime.wake();
+    await_calls("the cycle ran during the lock", &world.dispatcher, 2);
+    let later = await_info("the locked cycle's publication", &world.runtime, |info| {
+        matches!(info.state, NotifierState::Running)
+            && info
+                .targets
+                .first()
+                .and_then(|row| row.checked_at)
+                .is_some_and(|seen| seen >= 61_000)
+    });
+    let stamp2 = later.targets[0]
+        .checked_at
+        .expect("the locked cycle's sampled stamp");
+    assert!(
+        snap_at(&world.runtime, stamp2.saturating_add(31_000))
+            .fresh_targets
+            .contains(TARGET),
+        "the locked cycle's own generation is fresh"
+    );
+}
+
+/// The held publication/lock race, at the control itself: a Running report
+/// computed before a protected pause lands after the unlock — its info is
+/// accepted (the existing verdict), its freshness demotes to Unknown; only
+/// a report sampled after the pause's epoch restores the fresh set.
+#[test]
+fn d5_notifier_freshness_a_held_report_computed_before_a_pause_cannot_resurrect_freshness() {
+    let control = RuntimeControl::new();
+    let events = control.commit(
+        Some(running_info(1_000)),
+        current_freshness(60_000),
+        None,
+        None,
+        Some(0),
+    );
+    assert!(!events.is_empty(), "the first answer publishes");
+    let (info, fresh) = control.published();
+    assert_eq!(
+        fresh
+            .fresh_targets(info.as_ref().expect("the info"), 31_000)
+            .len(),
+        1
+    );
+    // The pause entry invalidates under the same hold and bumps the epoch.
+    control.apply_lock_state(true, true, 2_000);
+    let (_, fresh) = control.published();
+    assert_eq!(fresh, Freshness::Unknown, "the pause invalidates at once");
+    assert_eq!(control.pause_epoch(), 1);
+    // The paused publication stores, and stays Unknown.
+    let events = control.commit(
+        Some(paused_info(2_000)),
+        Freshness::Unknown,
+        None,
+        None,
+        None,
+    );
+    assert!(!events.is_empty(), "the paused answer publishes");
+    // The unlock restores nothing.
+    control.apply_lock_state(false, false, 3_000);
+    assert_eq!(control.pause_epoch(), 1, "an unlock is not a pause entry");
+    let (_, fresh) = control.published();
+    assert_eq!(fresh, Freshness::Unknown);
+    // The held pre-pause report lands after the unlock: accepted info,
+    // demoted freshness — the race cannot resurrect.
+    let events = control.commit(
+        Some(running_info(1_000)),
+        current_freshness(60_000),
+        None,
+        None,
+        Some(0),
+    );
+    assert!(!events.is_empty(), "the held info itself lands");
+    let (info, fresh) = control.published();
+    assert!(matches!(
+        info.expect("the accepted info").state,
+        NotifierState::Running
+    ));
+    assert_eq!(
+        fresh,
+        Freshness::Unknown,
+        "a stale-epoch freshness can never land"
+    );
+    // The genuine catch-up, sampled after the pause's epoch, lands current.
+    let events = control.commit(
+        Some(running_info(9_000)),
+        current_freshness(60_000),
+        None,
+        None,
+        Some(1),
+    );
+    assert!(!events.is_empty(), "the catch-up publishes");
+    let (info, fresh) = control.published();
+    assert_eq!(
+        fresh
+            .fresh_targets(info.as_ref().expect("the info"), 31_000)
+            .len(),
+        1,
+        "the genuine publication is fresh"
+    );
+}
+
+/// A disabled target is absent from the fresh set — and returns when the
+/// durable preference re-enables it, its still-young observation standing.
+#[test]
+fn d5_notifier_freshness_a_disabled_target_is_absent_from_the_fresh_set() {
+    let world = shell_world(ShellKind::FilesUnlocked, &[TARGET]);
+    let first = await_info("the first cycle", &world.runtime, |info| {
+        matches!(info.state, NotifierState::Running)
+    });
+    let stamp = first.targets[0]
+        .checked_at
+        .expect("the first cycle's sampled stamp");
+    crate::read_commands::notifier_set_target(&world.shell, TARGET.into(), false)
+        .expect("the durable write");
+    let _ = await_info("the OFF verdict", &world.runtime, |info| {
+        matches!(info.state, NotifierState::NoTargets)
+            && info.targets.iter().all(|row| !row.enabled)
+    });
+    assert!(
+        snap_at(&world.runtime, stamp.saturating_add(31_000))
+            .fresh_targets
+            .is_empty(),
+        "the disabled row is absent"
+    );
+    crate::read_commands::notifier_set_target(&world.shell, TARGET.into(), true)
+        .expect("the durable write");
+    let _ = await_info("the ON verdict", &world.runtime, |info| {
+        matches!(info.state, NotifierState::Running)
+            && info
+                .targets
+                .iter()
+                .any(|row| row.target == TARGET && row.enabled)
+    });
+    assert!(
+        snap_at(&world.runtime, stamp.saturating_add(31_000))
+            .fresh_targets
+            .contains(TARGET),
+        "the re-enabled row's still-young observation stands"
+    );
+}
+
+/// Refusal answers are never numeric-current: the missing-store refusal
+/// and a second instance publish snapshots with nothing fresh.
+#[test]
+fn d5_notifier_freshness_refusal_answers_are_never_numeric_current() {
+    let refused = pieces(&[], false);
+    let runtime = start(&refused);
+    let _ = await_info("the refusal", &runtime, |info| {
+        matches!(info.state, NotifierState::StoreRefused { .. })
+    });
+    assert!(
+        snap_at(&runtime, SystemClock.now_ms().saturating_add(31_000))
+            .fresh_targets
+            .is_empty(),
+        "a store refusal claims nothing fresh"
+    );
+    let pieces = pieces(&[TARGET], true);
+    let first = start(&pieces);
+    await_service("the first instance opens", &first);
+    let second = Arc::new(NotifierRuntime::new());
+    let counted = Counting::new();
+    let sink = sink_of(&second, Arc::new(Mutex::new(Vec::new())));
+    second
+        .start(RuntimeStart {
+            context: Context::for_desktop(pieces.config_root.clone(), "http://127.0.0.1:9"),
+            registry: Registry::new(Arc::clone(&counted) as Arc<dyn Dispatcher>),
+            app_data_root: pieces.app_data.clone(),
+            clock: pieces.clock.clone(),
+            sink,
+        })
+        .expect("the second runtime starts");
+    let _ = await_info("the second instance's state", &second, |info| {
+        matches!(info.state, NotifierState::SecondInstance)
+    });
+    assert!(
+        snap_at(&second, pieces.clock.now_ms())
+            .fresh_targets
+            .is_empty(),
+        "a second instance claims nothing fresh"
+    );
+}
+
+/// A settings-unreadable word is never numeric-current, and a target whose
+/// read failed this generation has no stamp: nothing fresh.
+#[test]
+fn d5_notifier_freshness_unreadable_settings_and_absent_stamps_claim_nothing_fresh() {
+    let world = shell_world(ShellKind::FilesUnlocked, &[TARGET]);
+    let _ = await_info("the first cycle", &world.runtime, |info| {
+        matches!(info.state, NotifierState::Running)
+    });
+    let file = toggle_file_of(&world);
+    std::fs::write(&file, b"not json").expect("the corrupt bytes");
+    world.clock.advance(70_000);
+    world.runtime.wake();
+    let _ = await_info("the settings-unreadable cycle", &world.runtime, |info| {
+        matches!(info.state, NotifierState::SettingsUnreadable)
+    });
+    assert!(
+        snap_at(&world.runtime, world.clock.now_ms())
+            .fresh_targets
+            .is_empty(),
+        "the unreadable-settings word claims nothing fresh"
+    );
+    // A target whose read failed this generation: the row publishes with no
+    // stamp at all — never fresh, whatever the time.
+    let pieces = pieces(&[TARGET], true);
+    let counted = Counting::new();
+    let runtime = start_with_registry(
+        &pieces,
+        Registry::new(Arc::clone(&counted) as Arc<dyn Dispatcher>),
+    );
+    let info = await_info("the failed-read answer", &runtime, |info| {
+        matches!(info.state, NotifierState::Running)
+    });
+    assert!(
+        info.targets[0].checked_at.is_none(),
+        "the failed read left no stamp: {info:?}"
+    );
+    assert!(
+        snap_at(&runtime, SystemClock.now_ms())
+            .fresh_targets
+            .is_empty(),
+        "an absent stamp is never fresh"
     );
 }

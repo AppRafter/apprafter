@@ -23,9 +23,16 @@
 //! `max(start + 60s, end + 15s)`. Requests carry generations; each target
 //! retains the first cause before its check and the first during it. A
 //! successful check consumes only the former; a failed check merges both
-//! windows, oldest first. The per-target half is the `cycle_targets` child.
+//! windows, oldest first. The per-target half is the `cycle_targets`
+//! child; the report's private presentation freshness (WI-902) is the
+//! `freshness` child this module mounts and fills.
 #[path = "cycle_targets.rs"]
 mod targets;
+
+#[path = "freshness.rs"]
+pub mod freshness;
+
+use self::freshness::Freshness;
 
 // The acknowledgement leaf's input (WI-819): one enumeration, one resolution.
 use super::gaps::CapturedCause;
@@ -39,6 +46,7 @@ use apprafter_desktop_ipc::{NotifierInfo, NotifierState, TargetPulse};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 pub(crate) use targets::enumerate;
+
 const CADENCE_MS: u64 = 60_000;
 const CATCH_UP_DELAY_MS: u64 = 15_000;
 const UNREACHABLE_LIMIT: u32 = 10;
@@ -62,6 +70,12 @@ pub struct TargetFailure {
 #[derive(Debug, Clone)]
 pub struct CycleReport {
     pub info: NotifierInfo,
+    /// The report's own presentation freshness (WI-902): per sampled
+    /// enabled target, the target's effective cadence at this publication
+    /// — [`Freshness::Unknown`] for the paused (pre-protected-lock)
+    /// answer, a `SettingsUnreadable` or `StoreRefused` word. The runtime
+    /// commits it atomically beside the info.
+    pub(crate) freshness: Freshness,
     pub deadline_ms: u64,
     pub failures: Vec<TargetFailure>,
 }
@@ -234,6 +248,9 @@ impl NotifierCycle {
                     state: NotifierState::Paused { since },
                     targets: known,
                 },
+                // The pause's answer re-publishes the pre-protected-lock
+                // pulses: not numeric-current, whatever their stamps say.
+                freshness: Freshness::Unknown,
                 deadline_ms: plus(start, CADENCE_MS),
                 failures: Vec::new(),
             });
@@ -339,10 +356,22 @@ impl NotifierCycle {
                 .capture_cause(CapturedCause::capture_store_refused());
         }
         let mut pulses = Vec::new();
+        // The generation's own freshness (WI-902), built where the target's
+        // effective cadence is already decided for this publication: per
+        // enabled target with a sample this cycle, the cadence the SCHEDULE
+        // now runs it at — the armed verdict beside next_check, never a
+        // read-time leftover (the arming cycle itself read at ordinary
+        // cadence before its backoff stood) and never an inferred
+        // next_check duration.
+        let mut sampled = BTreeMap::new();
         {
             let mut state = self.hold();
             for row in &found.targets {
                 let entry = state.targets.get(&row.name);
+                let cadence = match entry {
+                    Some(entry) if entry.backoff_until.is_some() => targets::BACKOFF_MS,
+                    _ => CADENCE_MS,
+                };
                 let (enabled, next_check) = match entry {
                     Some(entry) if row.enabled => (true, entry.backoff_until.or(Some(deadline))),
                     _ => (row.enabled, None),
@@ -359,6 +388,9 @@ impl NotifierCycle {
                 };
                 let pulse = match work.samples.get(&row.name) {
                     Some((sample, _)) => {
+                        if row.enabled {
+                            sampled.insert(row.name.clone(), cadence);
+                        }
                         targets::pulse(&row.name, enabled, next_check, contact, Some(sample))
                     }
                     None => match state.pulses.get(&row.name) {
@@ -390,11 +422,23 @@ impl NotifierCycle {
         } else {
             NotifierState::Running
         };
+        // The generation's freshness word (WI-902): what this cycle actually
+        // observed. A refusal word or an unreadable settings store is not
+        // numeric-current at all, so the whole generation demotes.
+        let freshness = if matches!(
+            state_word,
+            NotifierState::StoreRefused { .. } | NotifierState::SettingsUnreadable
+        ) {
+            Freshness::Unknown
+        } else {
+            Freshness::Current(sampled)
+        };
         Ok(CycleReport {
             info: NotifierInfo {
                 state: state_word,
                 targets: pulses,
             },
+            freshness,
             deadline_ms: deadline,
             failures: work.failures,
         })

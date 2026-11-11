@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use apprafter_desktop_ipc::{NotifierInfo, NotifierState};
 
+use crate::notifier::cycle::freshness::Freshness;
 use crate::notifier::cycle::NotifierCycle;
 use crate::notifier::inbox::InboxSnapshot;
 
@@ -79,6 +80,14 @@ struct ControlState {
     /// hook and the quit take only this lock, so a publication's stale/quit
     /// verdict and its store are one atomic step against them.
     info: Option<NotifierInfo>,
+    /// The published generation's own freshness (WI-902), committed beside
+    /// the info under this one guard: info and fresh set always answer
+    /// from the SAME generation. A refusal publication clears it.
+    freshness: Freshness,
+    /// Bumped on every protected-pause ENTRY (WI-902): a report whose
+    /// freshness was sampled before that entry demotes to Unknown at its
+    /// commit — the held publication/lock race cannot resurrect freshness.
+    pause_epoch: u64,
     snapshot: Option<InboxSnapshot>,
     /// Facts retained while no cycle is attached, hook order, oldest first.
     pending: Vec<LockFact>,
@@ -96,6 +105,8 @@ impl RuntimeControl {
                 toggle_seq: 0,
                 fact: None,
                 info: None,
+                freshness: Freshness::Unknown,
+                pause_epoch: 0,
                 snapshot: None,
                 pending: Vec::new(),
                 cycle: None,
@@ -120,6 +131,17 @@ impl RuntimeControl {
         let was_paused = matches!(state.fact, Some((true, true)));
         state.fact = Some((locked, protected));
         let is_paused = locked && protected;
+        // A protected pause's ENTRY invalidates the published freshness
+        // under this same hold (WI-902) — before anything renders the
+        // paused world — and bumps the epoch every in-flight report's
+        // freshness is sampled against. An unlock restores nothing: the
+        // fresh set stays empty until the forced catch-up's own genuine
+        // publication lands. A files-store lock pauses nothing and keeps
+        // both polling and presentation (owner O-d1): no invalidation.
+        if is_paused && was_paused != is_paused {
+            state.freshness = Freshness::Unknown;
+            state.pause_epoch += 1;
+        }
         let cycle = if state.attached {
             state.cycle.clone()
         } else {
@@ -161,11 +183,22 @@ impl RuntimeControl {
     /// it outside every guard. The delivery is a hint: a commit that beat
     /// the quit to this hold is delivered even if the quit lands before the
     /// sink — but nothing NEW publishes after the quit.
+    ///
+    /// The freshness (WI-902) is stored under this very hold, atomically
+    /// with the info it belongs to: a refused report refuses its freshness
+    /// too, and a numeric freshness whose `fresh_epoch` no longer matches
+    /// — a protected pause entered after the report's sampling — demotes
+    /// to Unknown, so a held publication landing after an unlock cannot
+    /// resurrect pre-pause freshness. A non-report publication (a refusal
+    /// word) replaces the stored freshness with Unknown: never
+    /// numeric-current.
     pub(super) fn commit(
         &self,
         info: Option<NotifierInfo>,
+        freshness: Freshness,
         snapshot: Option<InboxSnapshot>,
         epoch: Option<u64>,
+        fresh_epoch: Option<u64>,
     ) -> Vec<SinkEvent> {
         let mut state = self.hold();
         let mut events = Vec::new();
@@ -179,7 +212,14 @@ impl RuntimeControl {
             if !stale_toggles && (!state.attached || paused_now == paused_info) {
                 merge_contacts(&mut info, &state.info);
                 if state.info.as_ref() != Some(&info) {
+                    let freshness = match freshness {
+                        Freshness::Current(_) if fresh_epoch != Some(state.pause_epoch) => {
+                            Freshness::Unknown
+                        }
+                        other => other,
+                    };
                     state.info = Some(info);
+                    state.freshness = freshness;
                     events.push(SinkEvent::Pulse);
                 }
             }
@@ -309,6 +349,19 @@ impl RuntimeControl {
     /// The published info, if any answer exists yet.
     pub(super) fn info(&self) -> Option<NotifierInfo> {
         self.hold().info.clone()
+    }
+
+    /// The published info AND its freshness of the same generation (WI-902):
+    /// one hold, so the tray's snapshot can never mix generations.
+    pub(super) fn published(&self) -> (Option<NotifierInfo>, Freshness) {
+        let state = self.hold();
+        (state.info.clone(), state.freshness.clone())
+    }
+
+    /// The protected-pause epoch a cycle's freshness is sampled against
+    /// (WI-902): the runtime reads it immediately before `run_cycle`.
+    pub(super) fn pause_epoch(&self) -> u64 {
+        self.hold().pause_epoch
     }
 
     /// The cycle attaches once the exclusive service is open: every retained
