@@ -77,9 +77,10 @@ use apprafter_desktop_ipc::{
     LockOnPlan, LockReason, LockSectionInfo, LockState, Navigate, NavigationSection, NotifierInfo,
     NotifierState, OpEvent, OpId, OpState, OpSummary, Os, OutputStream, PlanView, Quitting, ReadId,
     Refresh, SecretsInfo, SessionEvents, Settings, Subscribed, SubscriptionId, TargetAddArgs,
-    TargetPulse, Theme, TokenVerified, UiError, UnavailableReason, WindowVisibility,
-    ALLOWED_WHILE_LOCKED, COMMANDS, INBOX_CHANGED, LOCK_CHANGED, NAVIGATE, PULSE_CHANGED, QUITTING,
-    STORE_CHANGED, WINDOW_VISIBILITY,
+    TargetPulse, Theme, TokenVerified, TrayCapability, TrayCloseNotice, TrayInfo, TrayNoticeChoice,
+    UiError, UnavailableReason, WindowVisibility, ALLOWED_WHILE_LOCKED, COMMANDS, INBOX_CHANGED,
+    LOCK_CHANGED, NAVIGATE, PULSE_CHANGED, QUITTING, STORE_CHANGED, TRAY_CHANGED,
+    WINDOW_VISIBILITY,
 };
 use cli_core::Tier;
 use ts_rs::TS;
@@ -387,9 +388,11 @@ fn preview_d5_bindings_manifest() {
             );
         }
     }
-    // Seven event declarations, exact: the three old ones and the four dormant
-    // notifier/shell names stage B adds to `events_ts` (frozen; nothing emits them yet).
-    // Set equality refuses an eighth name; the counted declarations refuse a duplicate.
+    // Eight event declarations, exact: the three old ones, the four dormant
+    // notifier/shell names stage B adds to `events_ts` (frozen; nothing emits
+    // them yet) and the dormant tray hint (WI-905; no publisher exists yet).
+    // Set equality refuses a ninth name; the counted declarations refuse a
+    // duplicate.
     let events = fs::read_to_string(kept_root.join("events.ts")).unwrap();
     let expected: BTreeSet<&str> = BTreeSet::from([
         "export const LOCK_CHANGED = 'lock-changed' as const;",
@@ -399,6 +402,7 @@ fn preview_d5_bindings_manifest() {
         "export const INBOX_CHANGED = 'inbox-changed' as const;",
         "export const WINDOW_VISIBILITY = 'window-visibility' as const;",
         "export const NAVIGATE = 'navigate' as const;",
+        "export const TRAY_CHANGED = 'tray-changed' as const;",
     ]);
     let declarations: Vec<&str> = events
         .lines()
@@ -407,8 +411,8 @@ fn preview_d5_bindings_manifest() {
         .collect();
     assert_eq!(
         declarations.len(),
-        7,
-        "events.ts does not declare exactly seven events:\n{events}"
+        8,
+        "events.ts does not declare exactly eight events:\n{events}"
     );
     let observed: BTreeSet<&str> = declarations.into_iter().collect();
     assert_eq!(observed, expected);
@@ -462,6 +466,124 @@ fn export_d5_reach_fixtures_selective() {
 
     // The whole committed set is exactly the fresh render's: no old output lost, no
     // stray, and every committed byte — old and new — identical to the render's.
+    let committed = files_under(&dest);
+    assert_eq!(
+        committed, files,
+        "the committed set drifted from the render"
+    );
+    for file in &files {
+        let rendered = fs::read(tmp.path().join(file)).unwrap();
+        let written = fs::read(dest.join(file)).unwrap();
+        assert_eq!(
+            rendered,
+            written,
+            "{}: committed bytes differ from the render",
+            file.display()
+        );
+    }
+}
+
+/// The selective committed writer for the tray contracts (WI-905) — the same
+/// safe seam as `export_d5_reach_fixtures_selective`, never the unfiltered
+/// suite: it renders the whole surface into an owned tempdir and copies ONLY the
+/// four new tray outputs plus the one regenerated constant file (`events.ts`)
+/// over the committed tree. `events.ts` may be written because its whole
+/// intended diff is checked first: the committed file declares exactly the old
+/// seven (the update is still to do) or exactly those seven plus the dormant
+/// `TRAY_CHANGED` (a previous run already landed it), the render exactly the
+/// eight, and its bytes are written only when they differ. The four new outputs
+/// are copied only when absent, never overwritten; afterwards the whole
+/// committed set is proved byte-identical to
+/// the fresh render, so the old outputs stay frozen and exactly the new files
+/// were added. Every written byte is a rendered byte; nothing is hand-authored.
+#[test]
+fn export_tray_types_selective() {
+    let _serial = writes();
+    let tmp = tempfile::tempdir().unwrap();
+    let files = render_into(tmp.path());
+
+    let dest = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("src/ipc/generated");
+    let new_files = [
+        Path::new("TrayCapability.ts"),
+        Path::new("TrayInfo.ts"),
+        Path::new("TrayCloseNotice.ts"),
+        Path::new("TrayNoticeChoice.ts"),
+    ];
+    // The one regenerated existing output; its permission to change is the
+    // declaration check below, and no other old output may differ at all.
+    let events = Path::new("events.ts");
+
+    // The writer adds, never surprises: every rendered file is one of the new
+    // four, the regenerated events.ts, or an old output the committed tree
+    // already holds.
+    for file in &files {
+        assert!(
+            new_files.contains(&file.as_path()) || *file == events || dest.join(file).exists(),
+            "{}: neither a new output nor an existing committed file",
+            file.display()
+        );
+    }
+
+    // events.ts's whole intended diff is one dormant line: the committed file
+    // declares exactly the old seven, the render exactly those plus
+    // TRAY_CHANGED.
+    let old_seven: BTreeSet<String> = [
+        "export const LOCK_CHANGED = 'lock-changed' as const;",
+        "export const STORE_CHANGED = 'store-changed' as const;",
+        "export const QUITTING = 'quitting' as const;",
+        "export const PULSE_CHANGED = 'pulse-changed' as const;",
+        "export const INBOX_CHANGED = 'inbox-changed' as const;",
+        "export const WINDOW_VISIBILITY = 'window-visibility' as const;",
+        "export const NAVIGATE = 'navigate' as const;",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let mut with_tray = old_seven.clone();
+    with_tray.insert("export const TRAY_CHANGED = 'tray-changed' as const;".to_string());
+    let declarations = |path: &Path| -> BTreeSet<String> {
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("export const "))
+            .map(String::from)
+            .collect()
+    };
+    let committed_declarations = declarations(&dest.join(events));
+    assert!(
+        committed_declarations == old_seven || committed_declarations == with_tray,
+        "the committed events.ts drifted: {committed_declarations:?}"
+    );
+    assert_eq!(
+        declarations(&tmp.path().join(events)),
+        with_tray,
+        "the rendered events.ts is not the seven plus TRAY_CHANGED"
+    );
+
+    // A new output is copied only when absent; an existing one is checked
+    // byte-for-byte below and never touched again.
+    for file in &new_files {
+        let to = dest.join(file);
+        if to.exists() {
+            continue;
+        }
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::copy(tmp.path().join(file), &to).unwrap();
+    }
+    // events.ts is the one regenerated existing output: the declaration-checked
+    // one-line diff above is the whole permission to write it, and only when
+    // its bytes differ.
+    if fs::read(tmp.path().join(events)).unwrap() != fs::read(dest.join(events)).unwrap() {
+        fs::copy(tmp.path().join(events), dest.join(events)).unwrap();
+    }
+
+    // The whole committed set is exactly the fresh render's: no old output lost,
+    // no stray, and every committed byte — old and new — identical to the
+    // render's.
     let committed = files_under(&dest);
     assert_eq!(
         committed, files,
@@ -537,6 +659,10 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         Outcome<NodeStatus>, NodeStatus, ClusterReach, Health, StatusReport, TopRead,
         PlatformReport, Line, LineView, NotifierState, NotifierInfo, TargetPulse, InboxId,
         InboxKind, GapReason, CheckGap, InboxItem, NavigationSection, WindowVisibility, Navigate,
+        // tray.rs (WI-905): the tray capability and first-close notice contracts. `TrayInfo`
+        // pulls the capability and the notice as dependencies; all four are rooted so each
+        // keeps its own file even after a dependency change.
+        TrayCapability, TrayCloseNotice, TrayInfo, TrayNoticeChoice,
         // The test-only fixture packs (WI-663, WI-665, WI-670, WI-685, WI-689): the
         // types the paired `fixtures/d5-reports.ts`, `fixtures/h1-access.ts`,
         // `fixtures/h1-screens.ts`, `fixtures/d5-matrix.ts` and `fixtures/d5-reach.ts`
@@ -944,7 +1070,8 @@ fn ui_errors_json() -> String {
 
 fn events_ts() -> String {
     format!(
-        "// Generated from desktop/ipc/src/lock.rs, app_info.rs, quit.rs and notifier.rs by `just \
+        "// Generated from desktop/ipc/src/lock.rs, app_info.rs, quit.rs, notifier.rs and tray.rs \
+         by `just \
          desktop-ipc-types`. Do not edit.\n\
          \n\
          /** Emitted on every lock transition, with the new `LockState`. */\n\
@@ -971,7 +1098,11 @@ fn events_ts() -> String {
          \n\
          /** The shell should navigate, with `Navigate`. Dormant: the name is frozen; nothing \
          emits it yet. */\n\
-         export const NAVIGATE = {} as const;\n",
+         export const NAVIGATE = {} as const;\n\
+         \n\
+         /** The tray's cached state changed; no payload: read `tray_info` when its handler \
+         lands. Dormant: the name is frozen; no publisher exists yet. */\n\
+         export const TRAY_CHANGED = {} as const;\n",
         ts_string(LOCK_CHANGED),
         ts_string(STORE_CHANGED),
         ts_string(QUITTING),
@@ -979,6 +1110,7 @@ fn events_ts() -> String {
         ts_string(INBOX_CHANGED),
         ts_string(WINDOW_VISIBILITY),
         ts_string(NAVIGATE),
+        ts_string(TRAY_CHANGED),
     )
 }
 
