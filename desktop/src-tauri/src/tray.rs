@@ -20,9 +20,31 @@
 //! and the opaque close permits — over portable typed facts, with the
 //! Shell-facing [`policy::NativeSeam`] seam and its honest default in
 //! [`policy_seam`].
+//! On Linux [`monitor`] watches the watcher's owner, host property and
+//! host signals on a caller-owned connection, feeding losses, direct
+//! replacements and stream ends to the lifecycle as typed events —
+//! subscribe first, trust proofs only after.
 
 pub mod icon;
 pub mod model;
+
+/// The Linux loss monitor (WI-914, NOTE 2213): on a caller-owned
+/// connection it subscribes to the watcher's owner changes, its host
+/// property and its host signals *before* any proof may be trusted,
+/// then feeds every loss, direct replacement, host change and stream
+/// end to its owner as a typed event — a recovery hint never reads as a
+/// registration, and no generation policy lives here. The bus
+/// subscriptions and their shaping live in [`monitor_bus`]. Linux only,
+/// as KSNI is.
+#[cfg(target_os = "linux")]
+pub mod monitor;
+
+/// The Linux monitor's bus adaptation (WI-914 continuation): the
+/// subscription and stream-shaping half of [`monitor`], internal to the
+/// tray — the monitor's public paths are unchanged. Linux only, as KSNI
+/// is.
+#[cfg(target_os = "linux")]
+pub(crate) mod monitor_bus;
 
 /// The Linux registration probe (WI-904, ADR 0073): typed preflight and
 /// own-item proof for the single-handle controller, never a tray start.
