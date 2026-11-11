@@ -10,7 +10,10 @@
 //! process's own registered item on a caller-provided connection. The probe
 //! reads the bus and a monotonic clock for its deadline only when awaited;
 //! it starts no KSNI service or runtime task of its own. The model and icon
-//! modules are pure; the coming shell owns the real tray's lifecycle.
+//! modules are pure; the coming shell owns the real tray's lifecycle. On
+//! Linux [`native_io`] adds the bounded single-handle operations layer the
+//! controller calls over that face and probe — one marked spawn attempt,
+//! bounded updates, honest proofs — no policy and no controller itself.
 //! [`contract`] holds the portable shared types (WI-910) every backend
 //! hangs off, and [`policy`] adds the portable capability policy —
 //! explicit ownership, the single spawn attempt, sequenced check tickets
@@ -59,3 +62,13 @@ mod tests;
 /// dependency, so nothing here exists on the other OSes yet.
 #[cfg(target_os = "linux")]
 pub mod sni;
+
+/// The bounded single-handle KSNI native IO (WI-913, ADR 0073): the
+/// Linux operations layer the controller calls — the one marked spawn
+/// attempt, bounded coalesced updates, honest preflights and own-item
+/// proofs on a caller-supplied connection — composing the accepted
+/// [`sni`] face and [`probe`] verdicts into the portable [`policy`]
+/// facts. One operation per call, at most one retained handle, typed
+/// outcomes that never claim more than was observed.
+#[cfg(target_os = "linux")]
+pub mod native_io;
