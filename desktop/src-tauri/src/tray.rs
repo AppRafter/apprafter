@@ -11,6 +11,12 @@
 //! reads the bus and a monotonic clock for its deadline only when awaited;
 //! it starts no KSNI service or runtime task of its own. The model and icon
 //! modules are pure; the coming shell owns the real tray's lifecycle.
+//! [`contract`] holds the portable shared types (WI-910) every backend
+//! hangs off, and [`policy`] adds the portable capability policy —
+//! explicit ownership, the single spawn attempt, sequenced check tickets
+//! and the opaque close permits — over portable typed facts, with the
+//! Shell-facing [`policy::NativeSeam`] seam and its honest default in
+//! [`policy_seam`].
 
 pub mod icon;
 pub mod model;
@@ -20,6 +26,29 @@ pub mod model;
 /// Linux only, as KSNI is (ADR 0073).
 #[cfg(target_os = "linux")]
 pub mod probe;
+
+/// The Shell-facing tray seam (WI-910): the dyn-compatible
+/// [`policy_seam::NativeSeam`] contract the Shell injects, the
+/// permit-carrying [`policy_seam::CloseCheck`] result and the honest
+/// no-I/O [`policy_seam::UnimplementedSeam`] default — split from the
+/// policy along the Shell-facing/backend-internal boundary, and
+/// re-exported from [`policy`] so every existing path stays stable.
+pub mod policy_seam;
+
+/// The portable contract (WI-910): the shared action, menu-eligibility,
+/// sink and presentation types every backend hangs off, ksni-free — the
+/// KSNI adapter re-exports its extracted types.
+pub mod contract;
+
+/// The portable capability policy (WI-910): explicit ownership, the
+/// single spawn attempt, monotonic generations, sequenced one-use check
+/// tickets and the opaque close permits, over portable typed facts — no
+/// Linux probe types here; WI-896 converts the probe's verdicts into
+/// facts and implements the dyn-compatible [`policy::NativeSeam`] the
+/// Shell injects (`Arc<dyn NativeSeam>`, boxed futures, no
+/// `async_trait`, no new dependency), with the honest no-I/O
+/// [`policy::UnimplementedSeam`] as the unimplemented platforms' default.
+pub mod policy;
 
 #[cfg(test)]
 #[path = "tray/model_tests.rs"]

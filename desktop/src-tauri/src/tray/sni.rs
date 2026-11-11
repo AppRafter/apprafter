@@ -18,27 +18,9 @@ use ksni::{Icon, OfflineReason, ToolTip, Tray};
 
 use crate::{tray::model::TrayView, PRODUCT_NAME};
 
-/// One menu decision handed to the injected sink; the receiver owns it all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrayAction {
-    Open,
-    Lock,
-    Quit,
-}
-
-/// The Lock item's truth, explicit: [`LockMenu::Eligible`] may dispatch;
-/// [`LockMenu::Ineligible`] shows disabled, its reason in the label.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LockMenu {
-    Eligible,
-    Ineligible { reason: String },
-}
-
-/// The action sink: send and return, never wait — blocking freezes the menu.
-pub type ActionSink = Arc<dyn Fn(TrayAction) + Send + Sync>;
-
-/// The host-loss signal; the lifecycle invalidates its capability with it.
-pub type LossSink = Arc<dyn Fn() + Send + Sync>;
+// The portable contract's own types (WI-910), extracted there and
+// re-exported under the same paths every existing face and test uses.
+pub use crate::tray::contract::{ActionSink, LockMenu, LossSink, TrayAction};
 
 /// The tray's KSNI face; building it starts nothing, tests need no bus.
 pub struct SniTray {
