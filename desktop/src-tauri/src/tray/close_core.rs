@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
-//! The dormant close identity/deadline core (WI-938, S1a1). One
+//! The dormant close identity core (WI-938, S1a1; WI-939, S1a2). One
 //! [`CloseCore`] owns a single private leaf (`Mutex<LeafState>`): checked
 //! epoch/token/op counters, a terminal latch, the current pipeline's epoch
 //! with its retained optional notice token, and the one expected
 //! operation's full identity (epoch, op, phase, token) plus its
-//! once-stamped optional deadline. Every API runs under that one guard —
+//! once-stamped optional deadline, and one authoritative owner stamp per
+//! physical job kind. Every API runs under that one guard —
 //! no `MutexGuard` escapes and no foreign payload, callback, clock, I/O or
 //! native effect lives here; outcomes are owned in-memory data for the
 //! later S1b policy. Settlement is one-shot and identity-first: the
@@ -12,9 +13,11 @@
 //! deadline comparison — a mismatch settles `Dead` untouched, a full match
 //! settles exactly once, and any checked counter or deadline-arithmetic
 //! exhaustion closes admission terminally and invalidates pipeline and
-//! expectation atomically.
+//! expectation atomically. A reserved operation additionally requires
+//! its physical slot: only the checked admission boundary settles it,
+//! and only its owning guard's actual drop releases the stamp.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// The phase tag one issued operation carries — data only, no authority.
@@ -24,6 +27,16 @@ pub(crate) enum ClosePhase {
     Persisting,
     Proof2,
     MainQueued,
+}
+
+/// The physical job kind one authoritative slot holds: at most one
+/// persistence job and one main job exist for the whole core lifetime,
+/// across every logical cancellation, invalidation and new pipeline,
+/// until the job's actual owning guard is dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SlotKind {
+    Persist,
+    Main,
 }
 
 /// Opaque identity of one begun pipeline (its checked epoch); a stale
@@ -57,11 +70,47 @@ struct OpIdentity {
     token: Option<u32>,
 }
 
-/// The one expected operation: identity plus its once-stamped deadline.
+/// The one expected operation: identity, its once-stamped deadline and
+/// the physical kind its reservation requires (`None` for the primitive
+/// unreserved plumbing).
 #[derive(Clone, Copy, Debug)]
 struct Expected {
     identity: OpIdentity,
     deadline: Option<Instant>,
+    required: Option<SlotKind>,
+}
+
+/// Move-only owning guard for the one reserved persistence job: it
+/// holds the same core Arc and the exact owner stamp installed at
+/// reserve time, and is moved INTO the queued job before dispatch —
+/// the caller and every observer retain no owning copy. Dropping it
+/// releases the slot only while that exact stamp still owns it, so a
+/// stale or duplicate release can never erase a newer occupant.
+/// Construction starts nothing.
+pub(crate) struct PersistReservation {
+    core: Arc<CloseCore>,
+    stamp: u64,
+}
+
+impl Drop for PersistReservation {
+    fn drop(&mut self) {
+        self.core.release_slot(SlotKind::Persist, self.stamp);
+    }
+}
+
+/// Move-only owning guard for the one reserved main job, symmetric with
+/// [`PersistReservation`]: normal completion, unwind, a synchronous
+/// dispatch refusal and a returned unaccepted closure each drop it
+/// exactly once, outside every surrounding guard.
+pub(crate) struct MainReservation {
+    core: Arc<CloseCore>,
+    stamp: u64,
+}
+
+impl Drop for MainReservation {
+    fn drop(&mut self) {
+        self.core.release_slot(SlotKind::Main, self.stamp);
+    }
 }
 
 /// The whole core state behind the single mutex. Data only.
@@ -73,15 +122,35 @@ struct LeafState {
     current_epoch: Option<u64>,
     current_token: Option<u32>,
     expected: Option<Expected>,
+    persist_slot: Option<u64>,
+    main_slot: Option<u64>,
 }
 
 impl LeafState {
     /// Latches terminal closure and clears every live identity at once.
+    /// The physical slots are deliberately untouched: logical authority
+    /// retires, occupancy stays until the actual guards drop.
     fn close_terminally(&mut self) {
         self.terminal = true;
         self.current_epoch = None;
         self.current_token = None;
         self.expected = None;
+    }
+
+    /// Reads the exact stamp currently owning the named slot.
+    fn slot(&self, kind: SlotKind) -> Option<u64> {
+        match kind {
+            SlotKind::Persist => self.persist_slot,
+            SlotKind::Main => self.main_slot,
+        }
+    }
+
+    /// Installs or clears the named slot's owner stamp in place.
+    fn set_slot(&mut self, kind: SlotKind, stamp: Option<u64>) {
+        match kind {
+            SlotKind::Persist => self.persist_slot = stamp,
+            SlotKind::Main => self.main_slot = stamp,
+        }
     }
 }
 
@@ -97,10 +166,12 @@ pub(crate) enum SettleOutcome {
     Dead,
 }
 
-/// Why an admission was refused: `Closed` implies a terminally closed core, `NoPipeline` open.
+/// Why an admission was refused: a terminally closed core (`Closed`), no
+/// current pipeline (`NoPipeline`) or an occupied physical kind (`Busy`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CloseRefusal {
     NoPipeline,
+    Busy,
     Closed,
 }
 
@@ -111,9 +182,10 @@ pub(crate) struct CloseCore {
 }
 
 impl CloseCore {
-    /// A new empty core: counters at zero, nothing current or expected.
-    pub(crate) fn new() -> Self {
-        Self {
+    /// A new empty core: counters at zero, nothing current or expected,
+    /// every physical slot free; the constructor starts nothing.
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
             leaf: Mutex::new(LeafState {
                 epoch_counter: 0,
                 token_counter: 0,
@@ -122,13 +194,30 @@ impl CloseCore {
                 current_epoch: None,
                 current_token: None,
                 expected: None,
+                persist_slot: None,
+                main_slot: None,
             }),
-        }
+        })
     }
 
     /// Locks the leaf, recovering a poisoned guard by its inner data.
     fn lock(&self) -> MutexGuard<'_, LeafState> {
         self.leaf.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The exact compare-and-clear a dropped owning guard performs:
+    /// releases the named slot only while `stamp` still owns it, so a
+    /// stale or duplicate release can never erase a newer occupant.
+    /// Callers acquire the leaf only after every surrounding guard is
+    /// gone.
+    fn release_slot(&self, kind: SlotKind, stamp: u64) -> bool {
+        let mut leaf = self.lock();
+        if leaf.slot(kind) == Some(stamp) {
+            leaf.set_slot(kind, None);
+            true
+        } else {
+            false
+        }
     }
 
     /// Begins a new pipeline: mints the next checked epoch, publishes it
@@ -212,8 +301,121 @@ impl CloseCore {
             phase,
             token: leaf.current_token,
         };
-        leaf.expected = Some(Expected { identity, deadline });
+        leaf.expected = Some(Expected {
+            identity,
+            deadline,
+            required: None,
+        });
         Ok(OpHandle { identity })
+    }
+
+    /// Reserves the one persistence slot and issues its `Persisting`
+    /// operation atomically under one guard: the terminal latch, the
+    /// current pipeline and the physical slot are validated before
+    /// anything is minted, so a busy or refused request replaces no
+    /// legitimate expectation; the retained notice token is copied FROM
+    /// the leaf and no deadline is stamped — blocking persistence
+    /// carries no invented wall-time promise. Checked op exhaustion
+    /// closes admission terminally. The returned guard is moved into
+    /// the queued job before dispatch.
+    pub(crate) fn reserve_persist(
+        core: &Arc<Self>,
+        pipeline: &Pipeline,
+    ) -> Result<(PersistReservation, OpHandle), CloseRefusal> {
+        let mut leaf = core.lock();
+        if leaf.terminal {
+            return Err(CloseRefusal::Closed);
+        }
+        let epoch = match leaf.current_epoch {
+            Some(epoch) if epoch == pipeline.epoch => epoch,
+            _ => return Err(CloseRefusal::NoPipeline),
+        };
+        if leaf.persist_slot.is_some() {
+            return Err(CloseRefusal::Busy);
+        }
+        let Some(op) = leaf.op_counter.checked_add(1) else {
+            leaf.close_terminally();
+            return Err(CloseRefusal::Closed);
+        };
+        leaf.op_counter = op;
+        let identity = OpIdentity {
+            epoch,
+            op,
+            phase: ClosePhase::Persisting,
+            token: leaf.current_token,
+        };
+        leaf.expected = Some(Expected {
+            identity,
+            deadline: None,
+            required: Some(SlotKind::Persist),
+        });
+        leaf.persist_slot = Some(op);
+        Ok((
+            PersistReservation {
+                core: Arc::clone(core),
+                stamp: op,
+            },
+            OpHandle { identity },
+        ))
+    }
+
+    /// Reserves the one main slot and issues its `MainQueued` operation
+    /// atomically under one guard, returning the owning guard, the
+    /// operation handle and the once-stamped checked deadline. The
+    /// terminal latch, current pipeline and physical slot are validated
+    /// before anything is minted, so a busy or refused request replaces
+    /// no legitimate expectation; deadline or op exhaustion closes
+    /// admission terminally instead of stamping an unusable budget.
+    /// The guard moves INTO the dispatched closure before submission.
+    pub(crate) fn reserve_main(
+        core: &Arc<Self>,
+        pipeline: &Pipeline,
+        budget: Duration,
+        now: Instant,
+    ) -> Result<(MainReservation, OpHandle, Instant), CloseRefusal> {
+        let mut leaf = core.lock();
+        if leaf.terminal {
+            return Err(CloseRefusal::Closed);
+        }
+        let epoch = match leaf.current_epoch {
+            Some(epoch) if epoch == pipeline.epoch => epoch,
+            _ => return Err(CloseRefusal::NoPipeline),
+        };
+        if leaf.main_slot.is_some() {
+            return Err(CloseRefusal::Busy);
+        }
+        let deadline = match now.checked_add(budget) {
+            Some(deadline) => deadline,
+            None => {
+                leaf.close_terminally();
+                return Err(CloseRefusal::Closed);
+            }
+        };
+        let Some(op) = leaf.op_counter.checked_add(1) else {
+            leaf.close_terminally();
+            return Err(CloseRefusal::Closed);
+        };
+        leaf.op_counter = op;
+        let identity = OpIdentity {
+            epoch,
+            op,
+            phase: ClosePhase::MainQueued,
+            token: leaf.current_token,
+        };
+        leaf.expected = Some(Expected {
+            identity,
+            deadline: Some(deadline),
+            required: Some(SlotKind::Main),
+        });
+        leaf.main_slot = Some(op);
+        Ok((
+            MainReservation {
+                core: Arc::clone(core),
+                stamp: op,
+            },
+            OpHandle { identity },
+            deadline,
+        ))
     }
 
     /// Settles one sample under one guard, validating the terminal latch
@@ -227,11 +429,51 @@ impl CloseCore {
         }
         let Some(expected) = leaf
             .expected
-            .filter(|expected| expected.identity == handle.identity)
+            .filter(|expected| expected.identity == handle.identity && expected.required.is_none())
         else {
             return SettleOutcome::Dead;
         };
         leaf.expected = None;
+        match expected.deadline {
+            Some(deadline) if now >= deadline => SettleOutcome::Expired { deadline },
+            _ => SettleOutcome::Current,
+        }
+    }
+
+    /// The checked admission boundary for a reserved operation's
+    /// completion, returning data only: under one guard it validates
+    /// the terminal latch, the FULL expected identity (epoch, op,
+    /// phase, token), the required physical kind and the exact owner
+    /// stamp BEFORE any deadline classification. A wrong phase, kind
+    /// or stamp, or a missing slot, is `Dead` even if expired and
+    /// leaves the real operation untouched; a full match consumes the
+    /// expectation exactly once (`Current` or `Expired`) and frees no
+    /// physical slot — only the owning guard's actual drop releases
+    /// it. A cancellation committed after deadline observation wins by
+    /// clearing the expectation this boundary then finds gone.
+    pub(crate) fn admit_reserved(
+        &self,
+        handle: &OpHandle,
+        kind: SlotKind,
+        now: Instant,
+    ) -> SettleOutcome {
+        let mut leaf = self.lock();
+        if leaf.terminal {
+            return SettleOutcome::Dead;
+        }
+        let Some(expected) = leaf.expected.as_ref() else {
+            return SettleOutcome::Dead;
+        };
+        if expected.identity != handle.identity
+            || expected.required != Some(kind)
+            || leaf.slot(kind) != Some(expected.identity.op)
+        {
+            return SettleOutcome::Dead;
+        }
+        let expected = leaf
+            .expected
+            .take()
+            .expect("the matched expectation is present");
         match expected.deadline {
             Some(deadline) if now >= deadline => SettleOutcome::Expired { deadline },
             _ => SettleOutcome::Current,
@@ -300,6 +542,18 @@ impl CloseCore {
         leaf.token_counter = token;
         leaf.op_counter = op;
     }
+
+    /// Test-only exact-stamp release hook for the stale/duplicate
+    /// release fixtures; production release happens only in the owning
+    /// guards' Drop.
+    pub(crate) fn test_release_stamp(&self, kind: SlotKind, stamp: u64) -> bool {
+        self.release_slot(kind, stamp)
+    }
+
+    /// Test-only readback of the named slot's actual owner stamp.
+    pub(crate) fn test_slot_stamp(&self, kind: SlotKind) -> Option<u64> {
+        self.lock().slot(kind)
+    }
 }
 
 #[cfg(test)]
@@ -339,3 +593,7 @@ impl OpHandle {
 #[cfg(test)]
 #[path = "close_core_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "close_reservation_tests.rs"]
+mod reservation_tests;
