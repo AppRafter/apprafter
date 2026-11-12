@@ -439,6 +439,17 @@ impl LoopOwner {
         self.spawn_hook = Some(hook);
     }
 
+    /// Test-only sibling helper (WI-928 delivery fixtures): installs an
+    /// always-failing spawn hook into the EXISTING production start
+    /// handling, with a signature naming no private type. cfg(test)
+    /// support only; no production lifecycle change.
+    #[cfg(test)]
+    pub(crate) fn fail_spawn_for_test(&mut self) {
+        self.spawn_hook = Some(Box::new(|_leaf, _callbacks| {
+            Err(io::Error::other("spawn refused by the fixture"))
+        }));
+    }
+
     /// Clones a leaf-only wake handle, available before Shell or
     /// LockMachine exist.
     pub fn wake_handle(&self) -> TrayWake {

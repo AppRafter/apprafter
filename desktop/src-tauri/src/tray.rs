@@ -97,6 +97,21 @@ pub mod refresh_presenter;
 /// portable, with no Shell, native backend or delivery of its own.
 pub mod runner;
 
+/// The tray delivery over that runner (WI-925 Slice B, WI-928): one
+/// non-`Clone` [`delivery::TrayDelivery`] owning a [`runner::LoopOwner`]
+/// and a shared state whose drain/terminal callbacks capture only the
+/// state — callback → state → leaf, no cycle. Facts are bound exactly
+/// once at an explicit start and sampled on EVERY admitted drain;
+/// `SourceGone` stops the loop; the occupied one-time descriptor (seam,
+/// hint, temporarily-taken presenter) is the install marker and keeps
+/// the seam stoppable even mid-sample; the exposed capability is
+/// terminal-honest `Unknown { reason: None }` at admission close,
+/// commits require non-terminal core AND open leaf admission, and the
+/// clonable [`delivery::DeliveryHandle`] reads capability, installs and
+/// hands out the owned seam without borrowing the mutable owner. No
+/// TTL, no menu policy, no native factory here.
+pub mod delivery;
+
 /// The portable capability policy (WI-910): explicit ownership, the
 /// single spawn attempt, monotonic generations, sequenced one-use check
 /// tickets and the opaque close permits, over portable typed facts — no
