@@ -38,6 +38,7 @@ use futures_lite::future::poll_fn;
 
 use crate::tray::contract::{ActionSink, LossSink, Presentation};
 use crate::tray::policy::{NativeSeam, Ownership, Permit, ProofFact};
+use crate::tray::policy_seam::CheckOrigin;
 
 #[cfg(test)]
 pub(crate) use crate::tray::linux_core::{
@@ -179,7 +180,15 @@ impl NativeSeam for LinuxController {
         // ineligible requests with their fixed words at once.
         let ticket = match self.shared.core.mint_close() {
             Ok(ticket) => ticket,
-            Err(fact) => return Box::pin(std::future::ready(CloseCheck { fact, permit: None })),
+            // The policy gate's own refusal, answered at once: this
+            // check's current settlement.
+            Err(fact) => {
+                return Box::pin(std::future::ready(CloseCheck {
+                    fact,
+                    permit: None,
+                    origin: CheckOrigin::Current,
+                }))
+            }
         };
         // A dead worker can never carry a minted ticket to the bus: the
         // ticket is consumed honestly and the refusal is final.
@@ -196,6 +205,10 @@ impl NativeSeam for LinuxController {
                     reason: WORDS_WORKER_GONE,
                 },
                 permit: answer.permit,
+                // The dead worker's refusal is THIS check's settlement:
+                // current even though the policy rejected the folded
+                // ticket whole (the era moved first).
+                origin: CheckOrigin::Current,
             }));
         }
         let slot = CloseSlot::new();
@@ -216,6 +229,9 @@ impl NativeSeam for LinuxController {
                     reason: WORDS_SUPERSEDED,
                 },
                 permit: None,
+                // This answer settles the REPLACED request, not the
+                // newer one now pending.
+                origin: CheckOrigin::Superseded,
             });
         }
         self.wake(WAKE_CLOSE);
@@ -319,6 +335,9 @@ pub(crate) async fn cancelable_close(
                 reason: WORDS_CHECK_TIMEOUT,
             },
             permit: None,
+            // The deadline is this check's own settlement — a timeout,
+            // not a caller cancellation, and current for that.
+            origin: CheckOrigin::Current,
         }
     };
     let check = futures_lite::future::or(wait, timed_out).await;

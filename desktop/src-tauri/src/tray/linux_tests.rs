@@ -31,9 +31,10 @@ use zbus::names::{OwnedUniqueName, UniqueName};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath};
 
 use super::{
-    bounded_watch, cancelable_close, refused_fact, CancelGuard, CloseCheck, CloseRequest,
-    CloseSlot, Core, Face, LinuxController, Mailbox, Shared, Timed, WorkerCell, WorkerState,
-    WAKE_CHECK, WAKE_CLOSE, WAKE_STOP, WAKE_UPDATE, WORDS_ITEM_MOVED, WORDS_SUPERSEDED,
+    bounded_watch, cancelable_close, refused_fact, CancelGuard, CheckOrigin, CloseCheck,
+    CloseRequest, CloseSlot, Core, Face, LinuxController, Mailbox, Shared, Timed, WorkerCell,
+    WorkerState, WAKE_CHECK, WAKE_CLOSE, WAKE_STOP, WAKE_UPDATE, WORDS_ITEM_MOVED,
+    WORDS_SUPERSEDED,
 };
 use crate::tray::contract::{ActionSink, LockMenu, LossSink, Presentation};
 use crate::tray::icon::{self, BaseImage};
@@ -720,6 +721,11 @@ fn superseded_and_out_of_order_answers_are_refused() {
         check.permit.is_some(),
         "only the one outstanding close check delivers the permit"
     );
+    assert_eq!(
+        check.origin,
+        CheckOrigin::Current,
+        "the accepted settlement (proved) is this check's own, not a replaced one"
+    );
 }
 
 #[test]
@@ -753,13 +759,20 @@ fn one_pending_close_request_and_its_explicit_supersession() {
             reason: WORDS_SUPERSEDED,
         },
         permit: None,
+        origin: CheckOrigin::Superseded,
     });
+    let settled = old.slot.take_answer().expect("settled");
     assert_eq!(
-        old.slot.take_answer().expect("settled").fact,
+        settled.fact,
         ProofFact::Unknown {
             reason: WORDS_SUPERSEDED,
         },
         "the superseded future resolves refused immediately"
+    );
+    assert_eq!(
+        settled.origin,
+        CheckOrigin::Superseded,
+        "the replaced request's refusal names Superseded provenance"
     );
     // The worker takes exactly the latest, and a dead-watch gate asks
     // no IO for it: the ticket is consumed honestly instead.
@@ -1179,6 +1192,7 @@ fn the_close_future_never_blocks_on_its_first_poll() {
     slot.post(CloseCheck {
         fact: ProofFact::Proved,
         permit: None,
+        origin: CheckOrigin::Current,
     });
     assert!(
         matches!(fut.as_mut().poll(&mut context), Poll::Ready(_)),
@@ -1520,6 +1534,11 @@ fn the_controller_constructs_pure_and_starts_exactly_once() {
         "the refused check names the ownership gate"
     );
     assert!(check.permit.is_none());
+    assert_eq!(
+        check.origin,
+        CheckOrigin::Current,
+        "the gate's mint refusal is this check's current settlement"
+    );
     controller.start().expect("the first start wins");
     assert_eq!(controller.worker_state(), WorkerState::Running);
     assert!(
@@ -1669,6 +1688,7 @@ fn the_close_slot_locks_are_free_when_a_reentrant_waker_wakes() {
     slot.post(CloseCheck {
         fact: ProofFact::Proved,
         permit: None,
+        origin: CheckOrigin::Current,
     });
     assert_eq!(
         *seen.lock().unwrap(),
@@ -2091,6 +2111,11 @@ fn an_expiry_during_proof_refuses_the_late_answer_without_promoting() {
         answer.permit.is_none(),
         "an expired proof delivers no permit"
     );
+    assert_eq!(
+        answer.origin,
+        CheckOrigin::Current,
+        "the applied negative settlement is this check's own answer, not a replaced one"
+    );
     assert!(
         controller.shared.core.mint_close().is_ok(),
         "the expired ticket was consumed exactly once"
@@ -2154,6 +2179,11 @@ fn a_new_valid_proof_is_not_damaged_by_an_old_cancellation() {
         newer_answer.fact,
         ProofFact::Proved,
         "the newer close check answered whole"
+    );
+    assert_eq!(
+        newer_answer.origin,
+        CheckOrigin::Current,
+        "the newer proof's settlement is its own, never the cancelled older ask's"
     );
     let permit = newer_answer
         .permit
@@ -2285,6 +2315,11 @@ fn a_dead_worker_refuses_a_fresh_close_and_invalidates_the_cache() {
         "the fresh close names the dead worker"
     );
     assert!(check.permit.is_none(), "a dead worker delivers no permit");
+    assert_eq!(
+        check.origin,
+        CheckOrigin::Current,
+        "the dead worker's refusal is THIS check's settlement, though the policy rejected the ticket whole"
+    );
     // A later close check is refused all the same.
     let again = block_on(controller.fresh_close_check(Duration::from_secs(1)));
     assert_eq!(
@@ -2295,6 +2330,11 @@ fn a_dead_worker_refuses_a_fresh_close_and_invalidates_the_cache() {
         "every later fresh close stays refused"
     );
     assert!(again.permit.is_none());
+    assert_eq!(
+        again.origin,
+        CheckOrigin::Current,
+        "and each later refusal is that later check's current settlement"
+    );
     controller.stop_request();
 }
 
@@ -2392,4 +2432,183 @@ fn a_close_whose_install_is_held_past_its_deadline_refuses_and_never_promotes() 
 /// The controller's own shared core, for fixture assertions.
 fn core_of_controller(controller: &LinuxController) -> &Core {
     &controller.shared.core
+}
+
+#[test]
+fn a_replaced_queued_request_resolves_superseded() {
+    // No worker at all: two PUBLIC close futures race only the mailbox
+    // queue, so the older one is replaced while still queued — the
+    // controller's own explicit Superseded answer, deterministically.
+    let controller = LinuxController::new(Ownership::Primary, None, recorded_sink(), None);
+    // Spend the one attempt so close minting is eligible, without any
+    // worker sweep (the same setup the unpolled-drop fixture uses).
+    let _ = controller.shared.core.admit(&PreflightFact::HostReady);
+    let old = controller.fresh_close_check(Duration::from_secs(30));
+    let newer = controller.fresh_close_check(Duration::from_secs(30));
+    let answer = block_on(old);
+    assert_eq!(
+        answer.fact,
+        ProofFact::Unknown {
+            reason: WORDS_SUPERSEDED,
+        },
+        "the replaced queued request resolves with the supersession words"
+    );
+    assert!(answer.permit.is_none(), "a replaced request grants nothing");
+    assert_eq!(
+        answer.origin,
+        CheckOrigin::Superseded,
+        "the replaced request's answer carries Superseded provenance"
+    );
+    drop(newer); // the newer future cancels its own request: no reply
+    controller.stop_request();
+}
+
+#[test]
+fn the_timeout_answer_is_current_and_cancels_its_slot() {
+    // The close future itself, at an already-past deadline: the timeout
+    // is THIS check's own settlement (Current), and the slot is marked
+    // cancelled so a late worker result can never be applied.
+    let slot = CloseSlot::new();
+    let check = block_on(cancelable_close(
+        CancelGuard {
+            slot: Arc::clone(&slot),
+            defused: false,
+        },
+        Arc::clone(&slot),
+        Instant::now() - Duration::from_millis(1),
+    ));
+    assert_eq!(
+        check.fact,
+        ProofFact::Unknown {
+            reason: "the tray check did not finish in its time",
+        },
+        "the deadline names the honest timeout words"
+    );
+    assert!(check.permit.is_none(), "a timeout delivers no permit");
+    assert_eq!(
+        check.origin,
+        CheckOrigin::Current,
+        "a timeout is this check's own settlement, not a caller cancellation"
+    );
+    assert!(
+        slot.is_cancelled(),
+        "the timeout cancels the slot before returning"
+    );
+    assert!(
+        slot.take_answer().is_none(),
+        "no fabricated reply is posted for the timeout"
+    );
+}
+
+#[test]
+fn a_rejected_proof_settles_superseded_without_permit() {
+    // The worker proves a ticket the policy has already replaced: the
+    // late Proved outcome is rejected whole, settles the slot with NO
+    // permit, and its provenance names Superseded.
+    let mut face = DoubleFace::scripted(
+        Some(TestObserver::new()),
+        vec![
+            ProofOutcome::Anchored(ProofFact::Proved),
+            ProofOutcome::Anchored(ProofFact::Proved), // what the stale ask WOULD answer
+        ],
+        vec![SpawnOutcome::Spawned],
+    );
+    let core = core_with(
+        Ownership::Primary,
+        Some(presentation("1 approval pending")),
+        None,
+    );
+    let (mut state, _mailbox) = harness(Arc::clone(&core));
+    state.check(&mut face);
+    assert_eq!(core.capability(), TrayCapability::Available);
+    // The stale refresh ticket is superseded by the fresh close mint.
+    let (stale, slot) = {
+        let mut policy = core.policy_lock();
+        policy.refresh_requested();
+        let stale = policy.take_refresh().expect("the coalesced refresh mints");
+        let _fresh = policy
+            .close_check_requested()
+            .expect("the close check supersedes it");
+        (stale, CloseSlot::new())
+    };
+    state.prove(
+        &mut face,
+        stale,
+        Some(Arc::clone(&slot)),
+        super::PROBE_TIMEOUT,
+    );
+    let check = slot.take_answer().expect("the rejected answer was posted");
+    assert_eq!(
+        check.fact,
+        ProofFact::Proved,
+        "the folded answer carries what the face observed"
+    );
+    assert!(
+        check.permit.is_none(),
+        "a rejected late proof delivers no permit"
+    );
+    assert_eq!(
+        check.origin,
+        CheckOrigin::Superseded,
+        "the whole-rejected settlement names Superseded provenance"
+    );
+    assert_eq!(
+        core.capability(),
+        TrayCapability::Available,
+        "a superseded answer changes nothing, even proved"
+    );
+}
+
+#[test]
+fn the_terminal_settlement_of_a_pending_close_is_current() {
+    // A pending close ask left queued behind the stop: serve's terminal
+    // sweep settles it with the honest timeout words and Current
+    // provenance, after the era already moved.
+    let face = DoubleFace::default();
+    let calls = Arc::clone(&face.calls);
+    let core = core(Ownership::Primary);
+    let mailbox = Arc::new(Mailbox::new());
+    let _ = core.admit(&PreflightFact::HostReady); // the attempt spent: minting eligible
+    let (ticket, slot) = (core.mint_close().expect("minted"), CloseSlot::new());
+    mailbox
+        .offer_close(CloseRequest {
+            ticket,
+            deadline: Instant::now() + Duration::from_secs(30),
+            slot: Arc::clone(&slot),
+        })
+        .is_none()
+        .then_some(())
+        .expect("the queue was empty: this request pends");
+    core.halt(); // the worker exits at its first gate, serving nothing
+    let shared = shared_of(&core, &mailbox);
+    let (done, done_rx) = channel::<()>();
+    thread::spawn(move || {
+        super::serve(shared, face);
+        let _ = done.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the worker ends bounded");
+    let check = slot.take_answer().expect("the pending ask was settled");
+    assert_eq!(
+        check.fact,
+        ProofFact::Unknown {
+            reason: "the tray check did not finish in its time",
+        },
+        "the terminal sweep settles with the honest timeout words"
+    );
+    assert!(
+        check.permit.is_none(),
+        "a terminal settlement grants nothing"
+    );
+    assert_eq!(
+        check.origin,
+        CheckOrigin::Current,
+        "the terminal sweep's answer is the pending ask's own settlement"
+    );
+    assert_eq!(
+        *calls.lock().unwrap(),
+        ["shutdown"],
+        "only the bounded cleanup ran: no proof ask, no respawn"
+    );
 }

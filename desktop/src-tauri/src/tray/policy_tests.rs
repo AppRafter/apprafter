@@ -29,6 +29,7 @@ use crate::tray::policy::{
     CloseCheck, NativeSeam, Ownership, Permit, Policy, PreflightFact, ProofFact, Spawn,
     SpawnPermit, UnimplementedSeam,
 };
+use crate::tray::policy_seam::CheckOrigin;
 
 /// The preflight answer that may let a spawn begin.
 fn host_ready() -> PreflightFact {
@@ -119,6 +120,7 @@ impl NativeSeam for TestSeam {
         Box::pin(std::future::ready(CloseCheck {
             fact: self.fact,
             permit: None,
+            origin: CheckOrigin::Current,
         }))
     }
 
@@ -587,11 +589,21 @@ fn the_honest_default_seam_works_through_a_dyn_object() {
         check.permit.is_none(),
         "the honest default never grants a permit"
     );
+    assert_eq!(
+        check.origin,
+        CheckOrigin::Current,
+        "the stand-in's own honest refusal is the asked check's settlement"
+    );
     seam.stop_request();
     let after = block_on(seam.fresh_close_check(Duration::from_millis(1)));
     assert!(
         !after.fact.proved() && after.permit.is_none(),
         "and after the stop it stays exactly as honest"
+    );
+    assert_eq!(
+        after.origin,
+        CheckOrigin::Current,
+        "and its provenance stays current for the ask it settles"
     );
 
     // The same contract behind a canned test seam: the owned
@@ -618,5 +630,10 @@ fn the_honest_default_seam_works_through_a_dyn_object() {
     assert!(
         check.permit.is_none(),
         "the test seam itself grants nothing — permits come from the policy's proof"
+    );
+    assert_eq!(
+        check.origin,
+        CheckOrigin::Current,
+        "the canned seam answers the asked check itself"
     );
 }

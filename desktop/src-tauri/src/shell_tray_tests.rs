@@ -41,7 +41,7 @@ use crate::settings::SettingsStore;
 use crate::tray::contract::{LockMenu, Presentation};
 use crate::tray::delivery::{HintSink, Sample};
 use crate::tray::policy::{Permit, ProofFact};
-use crate::tray::policy_seam::{CloseCheck, NativeSeam};
+use crate::tray::policy_seam::{CheckOrigin, CloseCheck, NativeSeam};
 use crate::tray::refresh_presenter::Emblem;
 use crate::tray::runner::Phase;
 use apprafter_core::secrets::testing::locked_store;
@@ -431,6 +431,7 @@ impl NativeSeam for ScriptedSeam {
                 reason: "the fixture proves nothing",
             },
             permit: None,
+            origin: CheckOrigin::Current,
         }))
     }
 

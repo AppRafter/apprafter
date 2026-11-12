@@ -58,6 +58,27 @@ pub trait NativeSeam: Send + Sync {
     fn stop_request(&self);
 }
 
+/// Where one [`CloseCheck`]'s settlement came from: the backend's own
+/// provenance word for the ask it settled. [`CheckOrigin::Current`]
+/// names a settlement this very check earned — the policy gate's
+/// refusal at mint, a dead worker's refusal, a deadline reached, the
+/// terminal sweep's answer, or an answer the policy actually applied
+/// (positive or negative). [`CheckOrigin::Superseded`] names a
+/// settlement of a request that was replaced meanwhile — the older ask
+/// resolves because a newer one took its place. Provenance only: it is
+/// NOT hide authority — a permit still needs a fresh `admits`, a
+/// current coordinator identity, and a `Current` reply can still be
+/// stale by the caller's epoch. There is deliberately NO cancelled
+/// shape: a dropped future cancels its own close slot and publishes
+/// nothing — no [`CloseCheck`] is ever fabricated for cancellation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckOrigin {
+    /// The settlement of the check it was asked for.
+    Current,
+    /// The settlement of a request a newer one replaced.
+    Superseded,
+}
+
 /// The Shell-facing result of one bounded fresh-close check: the portable
 /// fact the backend observed and the opaque permit the policy delivered
 /// for it, if this was the fresh requested close check and it proved.
@@ -67,6 +88,8 @@ pub struct CloseCheck {
     pub fact: ProofFact,
     /// The permit, present only for a fresh granted close check.
     pub permit: Option<Permit>,
+    /// The settlement's provenance — which ask this answer settles.
+    pub origin: CheckOrigin,
 }
 
 /// The honest no-I/O stand-in, usable as the default on platforms whose
@@ -119,7 +142,13 @@ impl NativeSeam for UnimplementedSeam {
                 .map(|ticket| policy.proof(ticket, fact).permit)
                 .flatten()
         };
-        Box::pin(std::future::ready(CloseCheck { fact, permit }))
+        Box::pin(std::future::ready(CloseCheck {
+            fact,
+            permit,
+            // The stand-in's own honest refusal, answered at once: the
+            // settlement of this very check.
+            origin: CheckOrigin::Current,
+        }))
     }
 
     fn admits(&self, permit: &Permit) -> bool {

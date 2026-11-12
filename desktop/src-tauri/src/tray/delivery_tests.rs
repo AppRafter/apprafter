@@ -26,7 +26,7 @@ use super::{FactSource, HintSink, InstallError, Sample, TrayDelivery};
 use crate::notifier::cycle::freshness::{Freshness, NotifierSnapshot};
 use crate::tray::contract::{LockMenu, Presentation};
 use crate::tray::policy::{Permit, ProofFact};
-use crate::tray::policy_seam::{CloseCheck, NativeSeam};
+use crate::tray::policy_seam::{CheckOrigin, CloseCheck, NativeSeam};
 use crate::tray::refresh_presenter::Emblem;
 use crate::tray::runner::{
     Completion, NoThread, Phase, StartError, TerminalCause, TerminalState, TrayWake,
@@ -448,6 +448,7 @@ impl NativeSeam for ScriptedSeam {
                 reason: "delivery fixtures never close-check",
             },
             permit: None,
+            origin: CheckOrigin::Current,
         }))
     }
 

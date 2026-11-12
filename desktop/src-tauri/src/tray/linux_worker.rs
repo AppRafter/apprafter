@@ -34,8 +34,27 @@ use crate::tray::monitor::{Demand, EventSink};
 use crate::tray::native_io::{
     ProofOutcome, SpawnOutcome, UpdateOutcome, SHUTDOWN_BUDGET, SPAWN_BUDGET, UPDATE_BUDGET,
 };
-use crate::tray::policy::{Ownership, PreflightFact, ProofFact, Spawn, SpawnPermit, Ticket};
+use crate::tray::policy::{
+    Ownership, PreflightFact, ProofFact, ProofReply, Spawn, SpawnPermit, Ticket,
+};
+use crate::tray::policy_seam::CheckOrigin;
 use crate::tray::probe::PROBE_TIMEOUT;
+
+/// The serialized worker's own provenance word for an applied
+/// settlement: an accepted answer IS the check's settlement (`Current`),
+/// while a whole-rejected one — superseded ticket, replayed sequence,
+/// era moved — describes a request the policy no longer owns
+/// (`Superseded`). This rule is scoped to these apply_proof settlement
+/// posts; the controller's own gate, dead-worker, timeout and terminal
+/// settlements in [`super::linux`] and [`serve`](fn@serve) keep their
+/// own site words and are never routed through here.
+pub(crate) fn settlement_origin(answer: &ProofReply) -> CheckOrigin {
+    if answer.accepted {
+        CheckOrigin::Current
+    } else {
+        CheckOrigin::Superseded
+    }
+}
 
 /// The worker's state over the shared core and mailbox; the face is
 /// borrowed for each sweep so a panic cannot strand it. The fixtures
@@ -233,9 +252,11 @@ impl RunState {
         if !self.guarded() {
             let answer = self.core.apply_proof(ticket, fallback);
             if let Some(slot) = slot {
+                let origin = settlement_origin(&answer);
                 slot.post(CloseCheck {
                     fact: fallback,
                     permit: answer.permit,
+                    origin,
                 });
             }
             return;
@@ -244,9 +265,11 @@ impl RunState {
             let fact = ProofFact::Unknown { reason };
             let answer = self.core.apply_proof(ticket, fact);
             if let Some(slot) = slot {
+                let origin = settlement_origin(&answer);
                 slot.post(CloseCheck {
                     fact,
                     permit: answer.permit,
+                    origin,
                 });
             }
             self.core.drain_reveal();
@@ -257,9 +280,11 @@ impl RunState {
         if !self.guarded() {
             let answer = self.core.apply_proof(ticket, fallback);
             if let Some(slot) = slot {
+                let origin = settlement_origin(&answer);
                 slot.post(CloseCheck {
                     fact: fallback,
                     permit: answer.permit,
+                    origin,
                 });
             }
             return;
@@ -298,9 +323,11 @@ impl RunState {
         };
         if let Some(slot) = slot {
             if !slot.is_cancelled() {
+                let origin = settlement_origin(&answer);
                 slot.post(CloseCheck {
                     fact,
                     permit: answer.permit,
+                    origin,
                 });
             }
         }
@@ -329,9 +356,11 @@ impl RunState {
             };
             let answer = self.core.apply_proof(request.ticket, fact);
             if !request.slot.is_cancelled() {
+                let origin = settlement_origin(&answer);
                 request.slot.post(CloseCheck {
                     fact,
                     permit: answer.permit,
+                    origin,
                 });
             }
             return;
@@ -517,6 +546,10 @@ pub(crate) fn serve(shared: Arc<Shared>, face: impl Face) {
                     reason: WORDS_CHECK_TIMEOUT,
                 },
                 permit: None,
+                // The terminal sweep settles the pending ask itself —
+                // the worker's own honest answer, current for that ask
+                // even though the era already moved.
+                origin: CheckOrigin::Current,
             });
         }
     }
