@@ -76,6 +76,17 @@ pub mod contract;
 /// and a `SecondInstance` answer keeps the model's honest absence.
 pub mod presentation;
 
+/// The pure refresh presenter (WI-924): one bounded semantic comparison
+/// cache over the accepted [`presentation::compose`] — the caller's own
+/// snapshot, instant, badge setting and [`contract::LockMenu`] arrive at
+/// every observation, the semantic view is recomputed for exactly those
+/// inputs and compared with the carried menu, and the one current
+/// produced presentation is recomposed only when that answer changed.
+/// Owned validated emblem, fixed for the instance; only produced data is
+/// ever cached (never a native acknowledgement), and no freshness,
+/// ownership or lock policy lives here.
+pub mod refresh_presenter;
+
 /// The portable capability policy (WI-910): explicit ownership, the
 /// single spawn attempt, monotonic generations, sequenced one-use check
 /// tickets and the opaque close permits, over portable typed facts — no
