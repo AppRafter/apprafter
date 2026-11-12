@@ -33,6 +33,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use apprafter_desktop_ipc::Settings;
@@ -61,9 +62,33 @@ struct Stored {
     close_to_tray_notice_seen: bool,
 }
 
+/// The two tray close facts, one coherent copy: whether close-to-tray is on, and whether
+/// the first-close explanation was acknowledged. Rust-only — nothing on the wire; the
+/// tray reads it without the store's mutex, the file or an allocation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TrayCloseSettings {
+    /// Close hides the window instead of quitting (the `closeToTray` preference).
+    pub enabled: bool,
+    /// The first-close explanation was acknowledged.
+    pub notice_seen: bool,
+}
+
+/// Bit 0 of the store's packed projection: close-to-tray is on.
+const TRAY_ENABLED: u8 = 1;
+/// Bit 1: the first-close explanation was acknowledged.
+const TRAY_NOTICE_SEEN: u8 = 2;
+
+/// The two bits as the store's packed projection keeps them.
+fn packed(enabled: bool, notice_seen: bool) -> u8 {
+    u8::from(enabled) & TRAY_ENABLED | u8::from(notice_seen) << 1
+}
+
 pub struct SettingsStore {
     path: PathBuf,
     inner: Mutex<Inner>,
+    /// The packed projection of `inner`, published only by committed writes under the
+    /// writer mutex; [`SettingsStore::tray_close_snapshot`] reads it without the lock.
+    tray_close: AtomicU8,
 }
 
 struct Inner {
@@ -130,6 +155,9 @@ impl SettingsStore {
                 )),
             ),
         };
+        // The projection starts as what this load actually found, before the fields move
+        // into the guarded `Inner`.
+        let tray_close = packed(current.close_to_tray, notice_seen);
         Self {
             path,
             inner: Mutex::new(Inner {
@@ -137,6 +165,7 @@ impl SettingsStore {
                 notice_seen,
                 notice,
             }),
+            tray_close: AtomicU8::new(tray_close),
         }
     }
 
@@ -167,6 +196,12 @@ impl SettingsStore {
             .map_err(|e| DesktopError::SettingsIo(format!("{}: {e}", self.path.display())))?;
         inner.current = stored.settings;
         inner.notice = None;
+        // The one publication of this committed save, still inside the writer mutex: the
+        // last writer to leave the section is the one whose projection stays published.
+        self.tray_close.store(
+            packed(inner.current.close_to_tray, inner.notice_seen),
+            Ordering::Release,
+        );
         Ok(())
     }
 
@@ -175,6 +210,20 @@ impl SettingsStore {
     /// succeeded, or a file that said so was loaded.
     pub fn close_to_tray_notice_seen(&self) -> bool {
         self.lock().notice_seen
+    }
+
+    /// The tray's close facts as one coherent read — the projection the load found or
+    /// the last committed write published. No mutex, no file, no allocation: a close
+    /// handler may call it while a save holds the writer lock, and it still answers,
+    /// with a complete older-or-newer pair, never a mix of two commits — every
+    /// publication happens inside the writer's critical section, so the mutex orders
+    /// the publications and this acquire load reads one of them whole.
+    pub fn tray_close_snapshot(&self) -> TrayCloseSettings {
+        let bits = self.tray_close.load(Ordering::Acquire);
+        TrayCloseSettings {
+            enabled: bits & TRAY_ENABLED != 0,
+            notice_seen: bits & TRAY_NOTICE_SEEN != 0,
+        }
     }
 
     /// Mark the first-close explanation as acknowledged: `closeToTrayNoticeSeen: true`
@@ -203,6 +252,12 @@ impl SettingsStore {
         save(&self.path, &bytes)
             .map_err(|e| DesktopError::SettingsIo(format!("{}: {e}", self.path.display())))?;
         inner.notice_seen = true;
+        // The one publication of this committed mark, under the same writer mutex as
+        // [`SettingsStore::set`]'s: a refused or failed mark never reaches here.
+        self.tray_close.store(
+            packed(inner.current.close_to_tray, inner.notice_seen),
+            Ordering::Release,
+        );
         Ok(())
     }
 
@@ -556,3 +611,7 @@ mod tests {
 #[cfg(test)]
 #[path = "settings_tray_notice_tests.rs"]
 mod settings_tray_notice_tests;
+
+#[cfg(test)]
+#[path = "settings_tray_snapshot_tests.rs"]
+mod settings_tray_snapshot_tests;
