@@ -118,14 +118,16 @@ impl RunState {
         }
     }
 
-    /// Idle-time observation: a watch that silently died is invalidated
-    /// at observation, the recheck armed, the reveal delivered, and the
-    /// pre-spawn retry clock runs its bounded course.
+    /// Idle-time observation: a watch that silently died is taken BY
+    /// IDENTITY at observation (the removed watch destroyed outside
+    /// every guard), the era invalidated, the recheck armed, the reveal
+    /// delivered, and the pre-spawn retry clock runs its bounded
+    /// course. Only the actual take reports the silent death.
     pub(crate) fn observe(&mut self, face: &mut impl Face) {
-        if self.core.observer_installed_and_dead() {
+        if let Some(dead) = self.core.take_dead_observer() {
             self.core.invalidate();
-            self.core.set_observer(None);
             self.core.request_refresh();
+            drop(dead);
         }
         self.core.drain_reveal();
         if self.retry_due() {
@@ -423,10 +425,13 @@ impl RunState {
         if self.core.observer_live() {
             return None;
         }
-        if self.core.observer_installed_and_dead() {
+        // The dead watch is taken BY IDENTITY, invalidated and armed
+        // guard-free; the removed watch is destroyed before the native
+        // install ask starts, never under a guard.
+        if let Some(dead) = self.core.take_dead_observer() {
             self.core.invalidate();
-            self.core.set_observer(None);
             self.core.request_refresh();
+            drop(dead);
         }
         match face.install_observer(self.watch_sink()) {
             Ok(observer) => {

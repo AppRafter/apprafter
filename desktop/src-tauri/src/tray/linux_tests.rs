@@ -2612,3 +2612,6 @@ fn the_terminal_settlement_of_a_pending_close_is_current() {
         "only the bounded cleanup ran: no proof ask, no respawn"
     );
 }
+
+#[path = "linux_observer_tests.rs"]
+mod observer_tests;

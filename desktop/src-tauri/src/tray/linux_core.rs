@@ -210,28 +210,61 @@ impl Core {
         self.latest.lock().unwrap().is_none()
     }
 
-    /// Whether an installed watch still observes.
+    /// Whether an installed watch still observes. The Arc is cloned
+    /// under the slot guard and the liveness ask runs guard-free — a
+    /// foreign or reentrant liveness never runs under a shared lock.
     pub(crate) fn observer_live(&self) -> bool {
-        self.observer
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|observer| observer.observation_live())
+        let snapshot = self.observer.lock().unwrap().as_ref().map(Arc::clone);
+        snapshot.is_some_and(|observer| observer.observation_live())
     }
 
     /// Whether a watch is installed but no longer observes: the silent
-    /// observation loss no event may have announced.
+    /// observation loss no event may have announced. The liveness ask
+    /// runs guard-free, exactly like [`Core::observer_live`].
     pub(crate) fn observer_installed_and_dead(&self) -> bool {
-        self.observer
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|observer| !observer.observation_live())
+        let snapshot = self.observer.lock().unwrap().as_ref().map(Arc::clone);
+        snapshot.is_some_and(|observer| !observer.observation_live())
     }
 
     /// Swaps the installed watch (install before trust; `None` drops).
+    /// The replaced watch's Arc is released AFTER the slot guard — an
+    /// Arc destruction never runs under a shared lock — and the swap
+    /// semantics are unchanged: the new value is installed under the
+    /// guard, nothing is stopped here.
     pub(crate) fn set_observer(&self, observer: Option<Arc<dyn Observer>>) {
-        *self.observer.lock().unwrap() = observer;
+        let replaced = {
+            let mut slot = self.observer.lock().unwrap();
+            std::mem::replace(&mut *slot, observer)
+        };
+        drop(replaced);
+    }
+
+    /// Removes a silently dead watch BY IDENTITY, without ever erasing
+    /// a concurrent live replacement: the current Arc is sampled under
+    /// the slot guard, the guard drops, the liveness ask runs on the
+    /// snapshot guard-free, and a dead snapshot is taken only if it is
+    /// STILL the installed one. Missing, live, or replaced in the
+    /// meantime — `None`, and nothing is erased. The caller owns the
+    /// removed Arc: drop or stop it only after every guard is released
+    /// (the `stop_observer` take-then-stop-outside-the-guard rule).
+    pub(crate) fn take_dead_observer(&self) -> Option<Arc<dyn Observer>> {
+        let snapshot = self.observer.lock().unwrap().clone();
+        let dead = snapshot
+            .as_ref()
+            .is_some_and(|observer| !observer.observation_live());
+        if !dead {
+            return None;
+        }
+        let mut slot = self.observer.lock().unwrap();
+        let sampled = match (slot.as_ref(), snapshot.as_ref()) {
+            (Some(current), Some(snapshot)) => Arc::ptr_eq(current, snapshot),
+            _ => false,
+        };
+        if sampled {
+            slot.take()
+        } else {
+            None
+        }
     }
 
     /// Ends the installed watch bounded. The slot is released FIRST —
@@ -256,29 +289,42 @@ impl Core {
     }
 
     /// The busy-IO liveness guard, run inside every native await's
-    /// slice: a watch that silently died is invalidated AT OBSERVATION,
-    /// the recheck armed, and the reveal demand delivered — all with one
-    /// lock at a time, so the serialized operation can keep running
-    /// while the world is already told the truth.
+    /// slice: a watch that silently died is taken BY IDENTITY at
+    /// observation, the era invalidated, the recheck armed, and the
+    /// reveal demand delivered — all with one lock at a time, and the
+    /// removed watch destroyed only after every guard is released, so
+    /// the serialized operation can keep running while the world is
+    /// already told the truth. Only the actual take reports the death.
     pub(crate) fn guard_tick(&self) {
-        if self.observer_installed_and_dead() {
+        if let Some(dead) = self.take_dead_observer() {
             self.invalidate();
-            self.set_observer(None);
             self.request_refresh();
+            drop(dead);
         }
         self.drain_reveal();
     }
 
     /// Immediate permit validation for the hide: the policy's own gate
-    /// AND the watch's liveness. The watch is read FIRST, the policy
-    /// second — never a nested lock, never a helper under a held lock —
-    /// and a watch that died without our stop invalidates the cached
-    /// capability and this permit right here. Non-blocking.
+    /// AND the watch's liveness. A silently dead watch is taken BY
+    /// IDENTITY first — before the policy lock, the liveness ask
+    /// guard-free — and a successful take invalidates the era and arms
+    /// the refresh even when the supplied permit is already stale,
+    /// while this validation answers false; the removed watch is
+    /// destroyed only after every lock is released. With nothing taken,
+    /// the original fail-closed behavior stands: the policy gate
+    /// refuses a stale permit, a live watch admits, and a missing or
+    /// dying watch refuses with the loss. Never a nested lock, never a
+    /// helper under a held lock. Non-blocking.
     pub(crate) fn admits(&self, permit: &Permit) -> bool {
+        let dead = self.take_dead_observer();
         let live = self.observer_live();
         let refused = {
             let mut policy = self.policy.lock().unwrap();
-            if !policy.admits(permit) {
+            if dead.is_some() {
+                // The dead slot moved the era (below); this validation
+                // answers false whatever the permit's own era says.
+                true
+            } else if !policy.admits(permit) {
                 true
             } else if live {
                 false
@@ -287,6 +333,11 @@ impl Core {
                 true
             }
         };
+        if dead.is_some() {
+            self.invalidate();
+            self.request_refresh();
+        }
+        drop(dead);
         !refused
     }
 
