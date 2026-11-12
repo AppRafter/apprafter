@@ -87,6 +87,16 @@ pub mod presentation;
 /// ownership or lock policy lives here.
 pub mod refresh_presenter;
 
+/// The owned coalesced wake loop (WI-925 Slice A): one non-`Clone`
+/// [`runner::LoopOwner`] owning a single spawned thread, a retained
+/// [`JoinHandle`], one coalesced ask bit behind the clonable leaf-only
+/// [`runner::TrayWake`], a fixed 5-second monotonic backstop, an
+/// exactly-once terminal callback fired outside every guard, and a
+/// bounded completion observation that distinguishes stop, drain stop,
+/// panic, loop end, terminal completion and the actual joined thread —
+/// portable, with no Shell, native backend or delivery of its own.
+pub mod runner;
+
 /// The portable capability policy (WI-910): explicit ownership, the
 /// single spawn attempt, monotonic generations, sequenced one-use check
 /// tickets and the opaque close permits, over portable typed facts — no
