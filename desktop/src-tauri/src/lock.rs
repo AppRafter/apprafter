@@ -110,6 +110,27 @@ pub enum LockChange {
     Update,
 }
 
+/// Whether a manual lock — [`LockMachine::lock`] with [`LockReason::Manual`], the tray's
+/// Lock now — would fire, and when it would not, why: one owned sample of the machine,
+/// not a [`LockState`] plus a separately read settings copy. It is what
+/// [`manual_lock_availability`](LockMachine::manual_lock_availability) returns, decided
+/// with the manual lock's own policy (the cached [`AuthInfo`] and `in_effect` over the
+/// settings in use, protection included), so the menu's words cannot drift from the lock's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockAvailability {
+    /// Locked already: a manual lock would keep the reason it locked with (and close an
+    /// open unlock prompt).
+    AlreadyLocked,
+    /// Unlocked, the lock in effect: a manual lock would fire.
+    Eligible,
+    /// Unlocked, the saved switch off and the store not protected: a manual lock would do
+    /// nothing.
+    Disabled,
+    /// Unlocked, the saved switch on, but the cached answer says nothing can verify the
+    /// owner here: a manual lock would do nothing — a lock nobody could open is no lock.
+    AuthenticationUnavailable,
+}
+
 pub struct LockMachine {
     auth: Arc<AuthCache>,
     clock: Arc<dyn Clock>,
@@ -374,6 +395,31 @@ impl LockMachine {
     /// the lock not in effect it does nothing: there would be no way to unlock.
     pub fn lock(&self, reason: LockReason) {
         self.lock_if(reason, |_| true);
+    }
+
+    /// Whether a manual lock would fire now, and when it would not, why
+    /// ([`LockAvailability`]). One sample, read as `lock_if` reads its inputs: the
+    /// [`AuthCache`]'s cached answer first, then the machine's lock — no guard held
+    /// across the other, no lock edge added, and the same `in_effect` policy (and
+    /// protection, and pins) the actual manual lock applies; a manual lock wants no
+    /// setting, so `in_effect` alone decides. A read: it asks the OS nothing, reports
+    /// nothing to the hook, restarts no idle time and touches no prompt, key or settings.
+    /// Samples taken apart are each the truth of their own moment, not one atomic
+    /// snapshot of the machine; a menu that acts on one re-reads the truth when it acts.
+    pub fn manual_lock_availability(&self) -> LockAvailability {
+        let info = self.auth.info();
+        let inner = self.lock_inner();
+        if inner.reason.is_some() {
+            return LockAvailability::AlreadyLocked;
+        }
+        if in_effect(&inner.settings, &info, inner.protected) {
+            return LockAvailability::Eligible;
+        }
+        if inner.settings.lock_enabled {
+            LockAvailability::AuthenticationUnavailable
+        } else {
+            LockAvailability::Disabled
+        }
     }
 
     /// The OS session locked or is going to sleep (`apprafter_os_auth::SessionEvent`): with the
@@ -837,6 +883,10 @@ fn state_of(inner: &Inner) -> LockState {
         seq: inner.seq,
     }
 }
+
+#[cfg(test)]
+#[path = "lock_menu_tests.rs"]
+mod lock_menu_tests;
 
 #[cfg(test)]
 mod tests {
