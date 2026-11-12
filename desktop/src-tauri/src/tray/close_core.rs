@@ -152,6 +152,67 @@ impl LeafState {
             SlotKind::Main => self.main_slot = stamp,
         }
     }
+
+    /// Leaf half of [`CloseCore::begin_pipeline`] for a caller that
+    /// already holds the leaf guard: identical checks and transitions,
+    /// no locking.
+    fn begin_pipeline(&mut self) -> Result<Pipeline, CloseRefusal> {
+        if self.terminal {
+            return Err(CloseRefusal::Closed);
+        }
+        let Some(epoch) = self.epoch_counter.checked_add(1) else {
+            self.close_terminally();
+            return Err(CloseRefusal::Closed);
+        };
+        self.epoch_counter = epoch;
+        self.current_epoch = Some(epoch);
+        self.current_token = None;
+        self.expected = None;
+        Ok(Pipeline { epoch })
+    }
+
+    /// Leaf half of [`CloseCore::issue`] for a caller that already holds
+    /// the leaf guard: identical validation order, checked arithmetic and
+    /// terminal transitions, no locking.
+    fn issue(
+        &mut self,
+        pipeline: &Pipeline,
+        phase: ClosePhase,
+        budget: Option<Duration>,
+        now: Instant,
+    ) -> Result<OpHandle, CloseRefusal> {
+        if self.terminal {
+            return Err(CloseRefusal::Closed);
+        }
+        let epoch = match self.current_epoch {
+            Some(epoch) if epoch == pipeline.epoch => epoch,
+            _ => return Err(CloseRefusal::NoPipeline),
+        };
+        let deadline = match budget.map(|budget| now.checked_add(budget)) {
+            Some(None) => {
+                self.close_terminally();
+                return Err(CloseRefusal::Closed);
+            }
+            stamped => stamped.flatten(),
+        };
+        let Some(op) = self.op_counter.checked_add(1) else {
+            self.close_terminally();
+            return Err(CloseRefusal::Closed);
+        };
+        self.op_counter = op;
+        let identity = OpIdentity {
+            epoch,
+            op,
+            phase,
+            token: self.current_token,
+        };
+        self.expected = Some(Expected {
+            identity,
+            deadline,
+            required: None,
+        });
+        Ok(OpHandle { identity })
+    }
 }
 
 /// Data-only verdict for settling one [`OpHandle`].
@@ -225,18 +286,7 @@ impl CloseCore {
     /// token and expected operation; epoch exhaustion closes terminally.
     pub(crate) fn begin_pipeline(&self) -> Result<Pipeline, CloseRefusal> {
         let mut leaf = self.lock();
-        if leaf.terminal {
-            return Err(CloseRefusal::Closed);
-        }
-        let Some(epoch) = leaf.epoch_counter.checked_add(1) else {
-            leaf.close_terminally();
-            return Err(CloseRefusal::Closed);
-        };
-        leaf.epoch_counter = epoch;
-        leaf.current_epoch = Some(epoch);
-        leaf.current_token = None;
-        leaf.expected = None;
-        Ok(Pipeline { epoch })
+        leaf.begin_pipeline()
     }
 
     /// Mints — or idempotently re-returns — the current pipeline's nonzero
@@ -276,37 +326,7 @@ impl CloseCore {
         now: Instant,
     ) -> Result<OpHandle, CloseRefusal> {
         let mut leaf = self.lock();
-        if leaf.terminal {
-            return Err(CloseRefusal::Closed);
-        }
-        let epoch = match leaf.current_epoch {
-            Some(epoch) if epoch == pipeline.epoch => epoch,
-            _ => return Err(CloseRefusal::NoPipeline),
-        };
-        let deadline = match budget.map(|budget| now.checked_add(budget)) {
-            Some(None) => {
-                leaf.close_terminally();
-                return Err(CloseRefusal::Closed);
-            }
-            stamped => stamped.flatten(),
-        };
-        let Some(op) = leaf.op_counter.checked_add(1) else {
-            leaf.close_terminally();
-            return Err(CloseRefusal::Closed);
-        };
-        leaf.op_counter = op;
-        let identity = OpIdentity {
-            epoch,
-            op,
-            phase,
-            token: leaf.current_token,
-        };
-        leaf.expected = Some(Expected {
-            identity,
-            deadline,
-            required: None,
-        });
-        Ok(OpHandle { identity })
+        leaf.issue(pipeline, phase, budget, now)
     }
 
     /// Reserves the one persistence slot and issues its `Persisting`
@@ -597,3 +617,7 @@ mod tests;
 #[cfg(test)]
 #[path = "close_reservation_tests.rs"]
 mod reservation_tests;
+
+#[cfg(test)]
+#[path = "close_leaf_tests.rs"]
+mod leaf_tests;
