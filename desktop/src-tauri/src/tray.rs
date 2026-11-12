@@ -179,3 +179,10 @@ pub(crate) mod linux_native;
 /// own sink-free terminal record. Internal to the controller; Linux only.
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_worker;
+
+/// The dormant close identity/deadline core (WI-938, S1a1): one
+/// mutex-guarded private leaf of checked counters, terminal latch,
+/// retained notice token and the expected operation's full identity with
+/// its once-stamped deadline — pure data outcomes; S1a2 extends the same
+/// leaf with physical slots and WI-937 owns the policy above it.
+pub(crate) mod close_core;
