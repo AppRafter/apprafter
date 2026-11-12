@@ -2410,3 +2410,10 @@ fn d5_notifier_freshness_unreadable_settings_and_absent_stamps_claim_nothing_fre
         "an absent stamp is never fresh"
     );
 }
+
+/// WI-917's establishment/ownership fixtures: one coherent suite for the
+/// accessor over the retained exclusive-service facts, a child of this
+/// module so the shared rigs (the real service, the real registry joins,
+/// the shift clock) serve it unchanged.
+#[path = "runtime_ownership_tests.rs"]
+mod ownership_tests;

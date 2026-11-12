@@ -103,6 +103,32 @@ enum Established {
     Refused(&'static str),
 }
 
+/// The runtime's authoritative establishment fact (WI-917): what the actual
+/// exclusive-service lifecycle says about THIS runtime's ownership of the
+/// notifier — the tray startup's gate truth, never a presentation label and
+/// never inferred from a published word alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Establishment {
+    /// No exclusive fact yet: the pure handle before any start, an
+    /// establish attempt under way, a refused open being retried at the
+    /// spacing, or a thread already ended by a pre-open refusal. Never
+    /// permission.
+    Pending,
+    /// The exclusive service is retained by this runtime: the process owns
+    /// the notifier. A post-establishment refusal — a cycle or contact
+    /// refusal published while the service stays retained — is presentation
+    /// and does not revoke this.
+    Primary,
+    /// The establish loop met the typed busy lock (`LockError::Busy`) and
+    /// stood down: another instance owns the notifier; this one never
+    /// does.
+    SecondInstance,
+    /// Terminal: quit was asked, or the scheduler failed and wound down.
+    /// The runtime admits no new work from the fact's own instant — even
+    /// while its cleanup still retains the service — and never owns again.
+    Ended,
+}
+
 pub struct NotifierRuntime {
     control: RuntimeControl,
     inner: Mutex<RuntimeInner>,
@@ -112,6 +138,11 @@ struct RuntimeInner {
     /// Set while the one thread lives; a second `start` is an explicit error.
     started: bool,
     service: Option<Arc<NotifierService>>,
+    /// The scheduler's terminal failure (a caught panic's wind-down),
+    /// retained BEFORE any handle goes: the ownership read refuses new work
+    /// from the failure's own instant, even while the cleanup below still
+    /// retains the service. Monotone — the thread never runs again.
+    scheduler_failed: bool,
     /// The start's app clock, kept so an op executor can stamp a read's
     /// contact without reading a clock of its own (WI-817).
     clock: Option<Arc<dyn Clock>>,
@@ -160,6 +191,7 @@ impl NotifierRuntime {
             inner: Mutex::new(RuntimeInner {
                 started: false,
                 service: None,
+                scheduler_failed: false,
                 clock: None,
                 sink: None,
             }),
@@ -209,6 +241,57 @@ impl NotifierRuntime {
             }) => Err(reason),
             _ => Err(ui_error(STARTING_MESSAGE)),
         }
+    }
+
+    /// The tray startup's authoritative establishment fact (WI-917): the
+    /// runtime's OWN exclusive-service lifecycle, not a presentation label.
+    /// [`Primary`](Establishment::Primary) rests on the retained service
+    /// handle alone — the newest published word is presentation, and a
+    /// post-establishment refusal (`StoreRefused` published while the cycle
+    /// still runs, or a contact refusal) never revokes it. Nothing else
+    /// ever grants it: constructing, establishing, a refused or retried
+    /// open answer `Pending`; the typed busy verdict answers
+    /// `SecondInstance`; a quit — or the scheduler's terminal failure —
+    /// answers `Ended` from the fact's own instant, even while the
+    /// wind-down still retains the service. A stale published `Running`
+    /// proves nothing here.
+    ///
+    /// Linearization: one read samples the inner facts (the retained
+    /// service, the failure flag) under the inner guard, DROPS it, then
+    /// reads the control's quit fact and, if needed, its published word —
+    /// the existing `service()` discipline, inner → control, with no
+    /// nested guards. An observed quit or failure answers `Ended`.
+    /// Otherwise `Primary` linearizes at the INNER sample: the service
+    /// was retained and the failure flag was false then; a later false
+    /// quit sample also excludes an earlier quit because quit is
+    /// monotone. A failure between those samples may already have taken
+    /// the service, so this read does not promise continuous retention
+    /// through its return. The failure flag and take share one inner
+    /// critical section; a later reader observes `Ended`. No IO, no store
+    /// or bus open, no native
+    /// startup, and no second lock: the existing guards, in the existing
+    /// order.
+    pub fn establishment(&self) -> Establishment {
+        let (retained, failed) = {
+            let inner = self.hold();
+            (inner.service.is_some(), inner.scheduler_failed)
+        };
+        if failed || self.control.quitting() {
+            return Establishment::Ended;
+        }
+        if retained {
+            return Establishment::Primary;
+        }
+        if matches!(
+            self.control.info(),
+            Some(NotifierInfo {
+                state: NotifierState::SecondInstance,
+                ..
+            })
+        ) {
+            return Establishment::SecondInstance;
+        }
+        Establishment::Pending
     }
 
     /// The foreground read's contact record (B24): the caller's explicit
@@ -375,15 +458,22 @@ impl NotifierRuntime {
         drop(service);
     }
 
-    /// A failed scheduler's wind-down: every retained handle goes (the
-    /// exclusive lock releases with them, the control detaches) and one
-    /// safe fixed refusal publishes — the panic payload never logged.
+    /// A failed scheduler's wind-down: the terminal failure is retained
+    /// under ONE hold before any handle goes — from that instant the
+    /// ownership read refuses new work, though the cleanup below may still
+    /// retain the service for a while — then every retained handle goes
+    /// (the exclusive lock releases with them, the control detaches) and
+    /// one safe fixed refusal publishes — the panic payload never logged.
     fn wind_down_failed(
         &self,
         clock: &Arc<dyn Clock>,
         sink: &Arc<dyn Fn(SinkEvent) + Send + Sync>,
     ) {
-        let service = self.hold().service.take();
+        let service = {
+            let mut inner = self.hold();
+            inner.scheduler_failed = true;
+            inner.service.take()
+        };
         drop(service);
         self.control.detach();
         tracing::error!("the notifier's scheduler panicked; it will not run again this start");
