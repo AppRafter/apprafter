@@ -89,7 +89,7 @@ use apprafter_core::{Context, CoreError, SecretString, UiError};
 use apprafter_desktop_ipc::{
     AppInfo, LockReason, LockState, OpId, Os, PlanView, Quitting, ReadId, SecretsInfo,
     SessionEvents, Settings, SubscriptionId, UnavailableReason, INBOX_CHANGED, LOCK_CHANGED,
-    PULSE_CHANGED, QUITTING, STORE_CHANGED,
+    PULSE_CHANGED, QUITTING, STORE_CHANGED, TRAY_CHANGED,
 };
 use apprafter_os_auth::{Listening, SessionEvent, SessionWatch};
 use serde::Deserialize;
@@ -105,7 +105,7 @@ use crate::commands;
 use crate::drafts::DraftStore;
 use crate::env::ToolSearchPath;
 use crate::errors::{DesktopError, Refusal};
-use crate::lock::{LockChange, LockHook, LockMachine};
+use crate::lock::{LockAvailability, LockChange, LockHook, LockMachine};
 use crate::lock_ops::LockOnTable;
 use crate::notifier::runtime::NotifierRuntime;
 use crate::ops::{
@@ -118,6 +118,9 @@ use crate::reads::{CoreReads, Dispatcher};
 use crate::secret_clip::{ClipboardMaker, SecretClipboard};
 use crate::settings::SettingsStore;
 use crate::theme::Appearance;
+use crate::tray::contract::LockMenu;
+use crate::tray::delivery::{DeliveryHandle, FactSource, Sample, TrayDelivery};
+use crate::tray::runner::{Completion, StartError, TrayStop, TrayWake};
 use crate::vault_access::{DesktopVaultAccess, OpenedSlot, OsPager, Pager, StoreSecretGesture};
 
 /// How long a quit waits for cancelled operations to stop before it exits anyway: the CLI's
@@ -499,6 +502,16 @@ pub struct Shell {
     /// The store's `SecretsInfo` as the page was last told it (at start: as the first read
     /// found it); a re-read that finds another tells the page ([`ShellExtras::on_store_change`]).
     reported: Mutex<SecretsInfo>,
+    /// The tray's owned coalesced refresh (WI-926): the leaf-only wake the hooks and saves
+    /// ask (a machine/settings lock → leaf edge, one-way, never the reverse), the mutable
+    /// owner in a slot taken out only for its start and exit observation, the state-only
+    /// handle (capability/install/seam access), and the quit-side stop handle that closes
+    /// admission without the slot. Pure construction: no thread and no native work until
+    /// [`Shell::tray_start`](Self::tray_start) from `run`.
+    tray_wake: TrayWake,
+    tray: Mutex<Option<TrayDelivery>>,
+    tray_handle: DeliveryHandle,
+    tray_stop: TrayStop,
 }
 
 /// The tickers' stop signal: a ticker waits on it between ticks, so stopping wakes it at once.
@@ -670,8 +683,15 @@ impl Shell {
         // The shell's own clock (WI-813): the commands' receipt instants and the
         // notifier marks' now. Kept beside the managers that already hold clones.
         let clock_for_shell = Arc::clone(&clock);
+        // WI-926: the tray's owned delivery is PURE — no thread, no native work — and
+        // its leaf wake exists before the lock hook below does, so every hook ask is
+        // an enqueue into an existing leaf. Only `run` starts the loop.
+        let tray = TrayDelivery::new();
+        let tray_wake = tray.wake_handle();
+        let tray_handle = tray.handle();
+        let tray_stop = tray.stop_handle();
         let hook: LockHook = {
-            let (ops, drafts, vault, clipboard, reads, notifier, page_reads) = (
+            let (ops, drafts, vault, clipboard, reads, notifier, page_reads, tray_wake) = (
                 ops.clone(),
                 drafts.clone(),
                 vault.clone(),
@@ -679,6 +699,7 @@ impl Shell {
                 reads.clone(),
                 notifier.clone(),
                 page_reads.clone(),
+                tray_wake.clone(),
             );
             Box::new(move |state: &LockState, change, protected: bool| {
                 if change == LockChange::Transition {
@@ -702,6 +723,11 @@ impl Shell {
                 // after the registry (B85): pure memory, woken only on a real
                 // change, never a re-entry into the machine.
                 notifier.apply_lock_state(state.locked, protected, state.since_ms);
+                // WI-926: after B85 the tray's owned refresh is asked — on updates
+                // AND transitions. Enqueue-only under the machine's lock: a leaf
+                // write and a notify, never a synchronous call back into the
+                // machine or the tray's facts.
+                tray_wake.wake();
                 if change == LockChange::Transition {
                     drafts.drop_all();
                     ops.drop_all_subscribers();
@@ -757,6 +783,10 @@ impl Shell {
             extras,
             store_seen,
             reported,
+            tray_wake,
+            tray: Mutex::new(Some(tray)),
+            tray_handle,
+            tray_stop,
             vault,
             lock_ons: LockOnTable::default(),
             clipboard,
@@ -866,6 +896,10 @@ impl Shell {
             // scheduler wakes outside the re-read's guards (a refused start
             // retries, a due cycle runs at once).
             self.notifier.wake();
+            // WI-926: the tray's owned refresh is asked by the same actual change,
+            // in this same outside-the-guards spot (after `rechecks` and
+            // `reported` have both been let go).
+            self.tray_wake.wake();
         }
         now
     }
@@ -1070,6 +1104,10 @@ impl Shell {
             self.auth.apply_settings(new);
             Ok(())
         })?;
+        // WI-926: the tray's refresh is asked only after a successful save/apply —
+        // a failed save enqueues nothing. The machine's settings write is released
+        // by now; the ask is the same short leaf write the hooks make.
+        self.tray_wake.wake();
         Ok(self.settings.get())
     }
 
@@ -1201,6 +1239,11 @@ impl Shell {
         // next — terminal: the thread winds down and releases the exclusive
         // service when it is its last owner. No join, no wait, no guard held.
         self.notifier.quit();
+        // WI-926: the tray's independent stop handle closes the runner's
+        // authoritative leaf at once — admission, the terminal capability and
+        // the installed seam's nonblocking stop do not wait for the owner slot,
+        // and nothing here waits for them either.
+        self.tray_stop.stop_request();
         self.ops.drop_all_plans();
         self.drafts.drop_all();
         // D.4a T74: the quit drops the store's key too.
@@ -1285,6 +1328,188 @@ impl Shell {
     /// The event loop exited: the tickers stop now.
     pub fn stop_tickers(&self) {
         self.stop.stop();
+    }
+
+    /// The tray's leaf-only wake, for callers outside this module that ask
+    /// the owned refresh (WI-926): `run`'s notifier sink captures one, so a
+    /// Pulse asks the tray. Cloning the leaf handle is the whole cost; the
+    /// fields themselves stay private.
+    pub fn tray_wake(&self) -> TrayWake {
+        self.tray_wake.clone()
+    }
+
+    /// Binds the tray's fact source ONCE and starts its owned loop (WI-926).
+    /// Called from `run` only, after the shell is installed and the notifier
+    /// has started. The production adapter: a `Weak<Shell>` short upgrade per
+    /// sample — dropped before the sample returns — reading ONE clock
+    /// instant for both the authoritative snapshot and the sample itself, the
+    /// saved `tray_badge`, and the machine's own manual-lock availability
+    /// mapped to the menu words. No TTL, deadline or lock policy is invented
+    /// here; the delivery adds none either. A refusal is logged and honest —
+    /// the app runs without the tray's refresh — and a busy owner is not
+    /// claimed to be any kind of start.
+    pub fn tray_start(self: &Arc<Self>) -> Result<(), TrayStartRefusal> {
+        if self.quitting() {
+            tracing::warn!("no tray refresh start: the app is quitting");
+            return Err(TrayStartRefusal::Quitting);
+        }
+        let shell = Arc::downgrade(self);
+        let source: FactSource = Box::new(move || {
+            let Some(shell) = shell.upgrade() else {
+                return Sample::SourceGone;
+            };
+            let now_ms = shell.now_ms();
+            let sample = Sample::Facts {
+                now_ms,
+                snapshot: shell.notifier.tray_snapshot(now_ms).ok(),
+                badge: shell.settings.get().tray_badge,
+                menu: tray_lock_menu(shell.lock.manual_lock_availability()),
+            };
+            #[cfg(test)]
+            shell_tray_tests::tap_sample(&sample);
+            drop(shell);
+            sample
+        });
+        let extracted = extract_tray_owner(&self.tray);
+        let Some(mut restore) = extracted.map(|owner| SlotRestore {
+            slot: &self.tray,
+            owner: Some(owner),
+        }) else {
+            tracing::warn!("no tray refresh start: the owner was held elsewhere");
+            return Err(TrayStartRefusal::OwnerBusy);
+        };
+        match restore.owner().start(source) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                tracing::warn!("the tray refresh loop did not start: {error:?}");
+                Err(TrayStartRefusal::Start(error))
+            }
+        }
+    }
+
+    /// One bounded, nonwaiting observation of the tray's loop at exit
+    /// (WI-926): a single `try_lock` on the owner slot. Held or empty
+    /// answers [`TrayExitObservation::OwnerBusy`] — the holder may be
+    /// starting, not observing, so nothing is claimed about completion and
+    /// no wait is made for it; it is never reported as
+    /// `NoThread(NeverStarted)`. An acquired owner is observed with one
+    /// absolute budget and restored even on an unwind. The observation
+    /// never joins: `Completion::ClosureFinished` proves only the loop
+    /// closure's end — TLS destructors, native teardown and OS-thread
+    /// completion stay unobserved — and no destructor wait is disguised as
+    /// observation. Used by the quit drain and by [`Shell::on_exit`]; a
+    /// second call never waits for the first caller's slot.
+    pub fn tray_observe_exit(&self, budget: Duration) -> TrayExitObservation {
+        let extracted = extract_tray_owner(&self.tray);
+        let Some(mut restore) = extracted.map(|owner| SlotRestore {
+            slot: &self.tray,
+            owner: Some(owner),
+        }) else {
+            tracing::warn!("tray owner held elsewhere; completion not observed");
+            return TrayExitObservation::OwnerBusy;
+        };
+        let completion = restore.owner().observe_within(budget);
+        match completion {
+            Completion::TimedOut => {
+                tracing::warn!("the tray loop did not end within {budget:?}; exiting anyway")
+            }
+            Completion::ThreadPending => {
+                tracing::warn!("the tray loop's closure is still finishing; exiting anyway")
+            }
+            Completion::ClosureFinished => tracing::info!(
+                "the tray loop's closure ended; its thread's destructors are unobserved"
+            ),
+            Completion::Joined(_) => {
+                tracing::info!("the tray loop's thread had already been joined")
+            }
+            Completion::NoThread(_) => tracing::info!("the tray loop never started"),
+        }
+        TrayExitObservation::Observed(completion)
+    }
+}
+
+/// Why [`Shell::tray_start`] refused (WI-926): the quit has begun; the owner
+/// was out of its slot (busy — a statement about the slot, never proof that a
+/// start did or did not succeed); or the delivery/runner refused. A closed or
+/// failed start is terminal; a duplicate start's refusal is not an implicit
+/// stop and erases nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayStartRefusal {
+    /// The quit has begun; no tray work starts after it.
+    Quitting,
+    /// The owner was held elsewhere; no wait was made.
+    OwnerBusy,
+    /// The delivery/runner refused; the cause is the runner's own typed one.
+    Start(StartError),
+}
+
+/// What one bounded exit observation of the tray's owner answered (WI-926).
+/// `OwnerBusy` says completion was NOT observed — nothing more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayExitObservation {
+    /// The owner was observed within the budget; the completion is the
+    /// runner's own honest answer.
+    Observed(Completion),
+    /// The one try_lock found the owner held elsewhere; no wait was made.
+    OwnerBusy,
+}
+
+/// Panic-safe restoration of an extracted tray owner (WI-926): the owner
+/// returns to its slot even when its holder unwinds, and the drop runs with
+/// no other guard held — an owner's own `Drop` may fire the tray's terminal
+/// callback (GOTCHA-704), so it never happens under a slot, machine or
+/// config lock.
+struct SlotRestore<'a> {
+    slot: &'a Mutex<Option<TrayDelivery>>,
+    owner: Option<TrayDelivery>,
+}
+
+impl SlotRestore<'_> {
+    /// The extracted owner, for guard-free mutable use.
+    fn owner(&mut self) -> &mut TrayDelivery {
+        self.owner
+            .as_mut()
+            .expect("the extracted owner is held until restore")
+    }
+}
+
+impl Drop for SlotRestore<'_> {
+    fn drop(&mut self) {
+        *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = self.owner.take();
+    }
+}
+
+/// One short cooperative take of the tray owner out of its slot (WI-926):
+/// a standard mutex acquisition — short and cooperative, not a timed or
+/// wait-free bound — answered `None` when the mutex is held (`WouldBlock`)
+/// or the slot is already empty (another holder has the owner out); a
+/// poisoned lock is recovered with its recorded state.
+fn extract_tray_owner(slot: &Mutex<Option<TrayDelivery>>) -> Option<TrayDelivery> {
+    let mut slot = match slot.try_lock() {
+        Ok(slot) => slot,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    slot.take()
+}
+
+/// The Lock item's menu truth from the machine's own availability sample
+/// (WI-926): the words are presentation only — a menu dispatch re-checks the
+/// current truth on the main thread — and the reasons are the honest fixed
+/// words for why a manual lock would not fire. No machine, auth or OS call
+/// lives here.
+fn tray_lock_menu(availability: LockAvailability) -> LockMenu {
+    match availability {
+        LockAvailability::Eligible => LockMenu::Eligible,
+        LockAvailability::AlreadyLocked => LockMenu::Ineligible {
+            reason: "already locked".into(),
+        },
+        LockAvailability::Disabled => LockMenu::Ineligible {
+            reason: "lock is off in settings".into(),
+        },
+        LockAvailability::AuthenticationUnavailable => LockMenu::Ineligible {
+            reason: "authentication unavailable".into(),
+        },
     }
 }
 
@@ -1559,6 +1784,38 @@ pub fn emit_pulse_changed<R: Runtime>(app: &AppHandle<R>) {
 pub fn emit_inbox_changed<R: Runtime>(app: &AppHandle<R>) {
     if let Err(e) = app.emit(INBOX_CHANGED, ()) {
         tracing::warn!("{INBOX_CHANGED} was not delivered: {e}");
+    }
+}
+
+/// The notifier sink's tray routing (WI-926): a Pulse emits its payloadless
+/// notice and THEN asks the tray's owned refresh; an Inbox only emits. The
+/// runtime fires the returned sink outside every of its guards, so the ask
+/// is the same guard-free leaf write the hooks make. Pure over its inputs:
+/// `run` hands it the real AppHandle emitters, a headless fixture records
+/// ones — the SAME closure either way, never a parallel route.
+pub fn notifier_sink(
+    pulse_emit: impl Fn() + Send + Sync + 'static,
+    inbox_emit: impl Fn() + Send + Sync + 'static,
+    wake: TrayWake,
+) -> crate::notifier::runtime::NotifierSink {
+    use crate::notifier::runtime::SinkEvent;
+    Box::new(move |event| match event {
+        SinkEvent::Pulse => {
+            pulse_emit();
+            wake.wake();
+        }
+        SinkEvent::Inbox => inbox_emit(),
+    })
+}
+
+/// The tray's capability-change notice (WI-926): payloadless, the page asks
+/// `tray_info` when its consumer lands (WI-898). Sent by the delivery's own
+/// hint ONLY on an actual cached-capability change, outside every guard; the
+/// WI-920 install wires that closure around an AppHandle alone — nothing
+/// here reads capability or keeps a delivery reference.
+pub fn emit_tray_changed<R: Runtime>(app: &AppHandle<R>) {
+    if let Err(e) = app.emit(TRAY_CHANGED, ()) {
+        tracing::warn!("{TRAY_CHANGED} was not delivered: {e}");
     }
 }
 
@@ -3799,3 +4056,7 @@ mod tests {
         assert!(shell.reads.admission_open(), "lifecycle admission is open");
     }
 }
+
+#[cfg(test)]
+#[path = "shell_tray_tests.rs"]
+mod shell_tray_tests;

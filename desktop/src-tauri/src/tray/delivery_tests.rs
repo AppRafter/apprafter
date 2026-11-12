@@ -1099,6 +1099,12 @@ fn hook_hint_panic_still_stops_seam_and_records_failed() {
         || wake.phase() == Phase::Closed(TerminalCause::LoopPanic),
         "the panicking hint closes the admission",
     );
+    // The phase closes BEFORE the terminal hook runs; `Running` is the
+    // honest answer while the hook is still in progress. The bounded
+    // completion observation returns only once the loop closure — and with
+    // it the hook's `Failed` recording — has finished, so every hook-effect
+    // assertion below reads final state, not a mid-callback snapshot.
+    observe_until_finished(&mut delivery);
     assert_eq!(seam.stops.get(), 1, "the seam stop was still attempted");
     assert!(hints.get() >= 2, "the hint was attempted in drain and hook");
     assert_eq!(wake.terminal_state(), TerminalState::Failed);
@@ -1106,7 +1112,6 @@ fn hook_hint_panic_still_stops_seam_and_records_failed() {
         handle.capability(),
         TrayCapability::Unknown { reason: None }
     );
-    observe_until_finished(&mut delivery);
 }
 
 #[test]

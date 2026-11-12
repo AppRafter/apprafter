@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use super::{
     fire_terminal, spawn_loop, Completion, DrainControl, Leaf, LoopOwner, NoThread, Phase,
-    StartError, TerminalCause, TerminalState, ThreadEnd, TrayWake,
+    StartError, TerminalCause, TerminalState, ThreadEnd, TrayStop, TrayWake,
 };
 
 /// A short positive test-only backstop for the periodic fixtures.
@@ -1209,5 +1209,221 @@ fn drain_panic_reclaims_callbacks_and_leaf() {
     assert_eq!(
         causes.lock().expect("causes").as_slice(),
         &[TerminalCause::LoopPanic]
+    );
+}
+
+// WI-926: the quit-side stop handle. The same authoritative leaf, a weak
+// edge to the callbacks, the EXISTING fire_terminal — proven on the real
+// loop, including the outliving-owner degradation and a stop captured
+// inside a callback.
+
+#[test]
+fn a_stop_handle_closes_admission_and_fires_the_terminal_once_like_the_owner() {
+    let causes = causes_recorder();
+    let mut owner = LoopOwner::with_interval(
+        drain_counting(Counter::new()),
+        terminal_recording(causes.clone()),
+        IDLE_INTERVAL,
+    );
+    let stop = owner.stop_handle();
+    let wake = owner.wake_handle();
+    let weak_leaf = Arc::downgrade(&owner.leaf);
+    owner.start().expect("start");
+    // The handle closes the SAME leaf: asks refuse, admission reads closed.
+    stop.stop_request();
+    assert!(!wake.admission_open(), "the handle closed the shared leaf");
+    assert_eq!(owner.phase(), Phase::Closed(TerminalCause::StopRequested));
+    assert_eq!(
+        observe_until_joined(&mut owner),
+        Completion::Joined(ThreadEnd::Clean)
+    );
+    assert_eq!(
+        causes.lock().expect("causes").as_slice(),
+        &[TerminalCause::StopRequested],
+        "the existing terminal hook fired exactly once"
+    );
+    // A second handle stop is the once-guard's no-op; the owner's own stop
+    // neither re-fires nor changes the first cause.
+    stop.stop_request();
+    owner.stop_request();
+    assert_eq!(
+        causes.lock().expect("causes").as_slice(),
+        &[TerminalCause::StopRequested]
+    );
+    // The handle holds the leaf strongly: only after it is dropped too does
+    // the leaf go, with the callbacks already reclaimed by the join.
+    drop(owner);
+    drop(wake);
+    assert!(
+        weak_leaf.upgrade().is_some(),
+        "the handle's strong leaf edge keeps the leaf readable"
+    );
+    drop(stop);
+    assert!(
+        weak_leaf.upgrade().is_none(),
+        "the leaf survived every edge"
+    );
+}
+
+#[test]
+fn a_stop_handle_before_start_refuses_the_start_and_fires_the_terminal() {
+    let causes = causes_recorder();
+    let mut owner = LoopOwner::with_interval(
+        drain_counting(Counter::new()),
+        terminal_recording(causes.clone()),
+        IDLE_INTERVAL,
+    );
+    let stop = owner.stop_handle();
+    stop.stop_request();
+    assert_eq!(
+        owner.start(),
+        Err(StartError::AdmissionClosed),
+        "a pre-start handle stop refuses any later start"
+    );
+    assert_eq!(
+        causes.lock().expect("causes").as_slice(),
+        &[TerminalCause::StopRequested],
+        "the pre-start terminal fired once"
+    );
+    assert_eq!(
+        owner.observe_within(HANG_GUARD),
+        Completion::NoThread(NoThread::NeverStarted)
+    );
+}
+
+#[test]
+fn a_stop_handle_racing_a_reserved_start_still_ends_the_loop_at_its_boundary() {
+    let causes = causes_recorder();
+    let mut owner = LoopOwner::with_interval(
+        drain_counting(Counter::new()),
+        terminal_recording(causes.clone()),
+        IDLE_INTERVAL,
+    );
+    let stop = owner.stop_handle();
+    // The reservation wins the race in this interleaving: the handle is
+    // still retained, and the loop observes the closure at its first
+    // boundary instead of running forever.
+    owner
+        .start()
+        .expect("the reserved start kept its retained handle");
+    stop.stop_request();
+    assert_eq!(
+        observe_until_joined(&mut owner),
+        Completion::Joined(ThreadEnd::Clean),
+        "the loop ended through the normal boundary, not a second algorithm"
+    );
+    assert_eq!(
+        causes.lock().expect("causes").as_slice(),
+        &[TerminalCause::StopRequested]
+    );
+}
+
+#[test]
+fn a_stop_captured_inside_a_drain_closes_admission_exactly_once() {
+    let causes = causes_recorder();
+    let stops = Arc::new(AtomicUsize::new(0));
+    let drain_stops = Arc::clone(&stops);
+    let stop_cell: Arc<OnceLock<TrayStop>> = Arc::new(OnceLock::new());
+    let cell_for_owner = Arc::clone(&stop_cell);
+    let mut owner = LoopOwner::with_interval(
+        move || {
+            if let Some(stop) = cell_for_owner.get() {
+                drain_stops.fetch_add(1, Ordering::SeqCst);
+                stop.stop_request();
+            }
+            DrainControl::Continue
+        },
+        terminal_recording(causes.clone()),
+        IDLE_INTERVAL,
+    );
+    let stop = owner.stop_handle();
+    stop_cell
+        .set(stop.clone())
+        .expect("one stop handle into the capture cell");
+    let wake = owner.wake_handle();
+    owner.start().expect("start");
+    wake.wake();
+    assert_eq!(
+        observe_until_joined(&mut owner),
+        Completion::Joined(ThreadEnd::Clean)
+    );
+    assert_eq!(
+        owner.phase(),
+        Phase::Closed(TerminalCause::StopRequested),
+        "the captured handle closed the same authoritative leaf"
+    );
+    assert_eq!(stops.load(Ordering::SeqCst), 1, "the drain stopped once");
+    assert_eq!(
+        causes.lock().expect("causes").as_slice(),
+        &[TerminalCause::StopRequested],
+        "the terminal fired once despite owner, handle and captured-handle stops"
+    );
+    owner.stop_request();
+    stop.stop_request();
+    assert_eq!(
+        causes.lock().expect("causes").as_slice(),
+        &[TerminalCause::StopRequested]
+    );
+}
+
+#[test]
+fn a_stop_handle_outliving_the_owner_degrades_to_the_leaf_closure_alone() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let causes = causes_recorder();
+    let weak_callbacks: Arc<OnceLock<std::sync::Weak<super::Callbacks>>> =
+        Arc::new(OnceLock::new());
+    let callbacks_cell = Arc::clone(&weak_callbacks);
+    let mut owner = LoopOwner::with_interval(
+        {
+            let sentinel = Sentinel(Arc::clone(&drops));
+            move || {
+                let _ = &sentinel;
+                DrainControl::Continue
+            }
+        },
+        sentinel_terminal(causes.clone(), Arc::clone(&drops)),
+        IDLE_INTERVAL,
+    );
+    let stop = owner.stop_handle();
+    let leaf_for_weak = Arc::downgrade(&owner.leaf);
+    owner.start().expect("start");
+    // Hand the fixture the callbacks' weakness AFTER they exist (the owner
+    // built them at construction; the thread holds them while it runs).
+    callbacks_cell
+        .set(Arc::downgrade(&owner.callbacks))
+        .expect("one callbacks weakness into the cell");
+    // Owner drop runs the terminal cleanup itself; the thread then ends and
+    // releases the callbacks. Bounded poll: a timeout is a failure.
+    drop(owner);
+    let deadline = Instant::now() + HANG_GUARD;
+    while drops.load(Ordering::SeqCst) < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the owner's own teardown never reclaimed the callbacks"
+        );
+        thread::sleep(POLL_STEP);
+    }
+    assert!(
+        callbacks_cell
+            .get()
+            .is_some_and(|weak| weak.upgrade().is_none()),
+        "the callbacks are gone while the handle's leaf edge lives on"
+    );
+    // The degraded stop: the leaf closure stands (first cause OwnerDropped),
+    // the weak upgrade fails, and no second terminal algorithm runs.
+    stop.stop_request();
+    assert_eq!(
+        causes.lock().expect("causes").as_slice(),
+        &[TerminalCause::OwnerDropped],
+        "the handle never re-fires or rewrites the first cause"
+    );
+    assert!(
+        leaf_for_weak.upgrade().is_some(),
+        "the handle holds the leaf"
+    );
+    drop(stop);
+    assert!(
+        leaf_for_weak.upgrade().is_none(),
+        "the leaf went with the handle"
     );
 }

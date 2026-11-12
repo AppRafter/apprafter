@@ -321,6 +321,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // payloadless emit sink. A refused or failed start is explicit and never
     // fatal: the app runs without the notifier.
     let notifier_handle = app.handle().clone();
+    let inbox_handle = notifier_handle.clone();
+    // WI-926: the tray's leaf wake rides the notifier's sink — a Pulse emits
+    // its payloadless notice and then asks the tray's owned refresh (the
+    // shared production routing helper; the sink runs outside every runtime
+    // guard).
+    let tray_wake = shell.tray_wake();
     if let Err(e) = shell
         .notifier
         .start(crate::notifier::runtime::RuntimeStart {
@@ -328,17 +334,20 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             registry: Arc::clone(&shell.reads),
             app_data_root: local_data.clone(),
             clock: Arc::clone(&clock),
-            sink: Box::new(move |event| match event {
-                crate::notifier::runtime::SinkEvent::Pulse => {
-                    app::emit_pulse_changed(&notifier_handle)
-                }
-                crate::notifier::runtime::SinkEvent::Inbox => {
-                    app::emit_inbox_changed(&notifier_handle)
-                }
-            }),
+            sink: app::notifier_sink(
+                move || app::emit_pulse_changed(&notifier_handle),
+                move || app::emit_inbox_changed(&inbox_handle),
+                tray_wake,
+            ),
         })
     {
         tracing::warn!("the native notifier is not running this start: {e}");
+    }
+    // WI-926: the tray's owned refresh loop starts explicitly here — the only
+    // start — after the shell is installed and the notifier has started. A
+    // refusal is logged and honest: the app runs without the tray's refresh.
+    if let Err(refusal) = shell.tray_start() {
+        tracing::warn!("the tray refresh loop did not start: {refusal:?}");
     }
     // Linux: GTK's own preference for a dark theme before anything sets it, the stored theme
     // on the window before it exists, and the desktop's colour scheme followed from here on.
@@ -948,6 +957,48 @@ mod tests {
         assert!(
             !mentions(&stmts[builder_stmt], "RuntimeStart"),
             "setup starts no notifier"
+        );
+    }
+
+    /// WI-926: the tray's owned refresh loop starts only after the shell is
+    /// installed and the notifier has started — never in `setup` — and the
+    /// notifier's sink carries the tray wake, so a Pulse asks the refresh.
+    #[test]
+    fn run_starts_the_tray_after_the_notifier_and_its_sink_asks_it() {
+        let run = run_fn();
+        let stmts = &run.block.stmts;
+        let install = stmts
+            .iter()
+            .position(|stmt| called(stmt).is_some_and(|(path, _)| path == ["app", "install"]))
+            .expect("run calls app::install");
+        let started = stmts
+            .iter()
+            .position(|stmt| mentions(stmt, "RuntimeStart"))
+            .expect("run starts the notifier runtime");
+        let tray_started = stmts
+            .iter()
+            .position(|stmt| mentions(stmt, "tray_start"))
+            .expect("run starts the tray refresh");
+        assert!(
+            install < started && started < tray_started,
+            "install at {install}, the notifier starts at {started}, the tray starts at \
+             {tray_started}"
+        );
+        assert!(
+            mentions(&stmts[started], "tray_wake"),
+            "the notifier's sink carries the tray wake"
+        );
+        assert!(
+            mentions(&stmts[started], "notifier_sink"),
+            "the sink rides the shared production routing helper"
+        );
+        let builder_stmt = stmts
+            .iter()
+            .position(|stmt| mentions(stmt, "build_main"))
+            .expect("run builds the window in setup");
+        assert!(
+            !mentions(&stmts[builder_stmt], "tray_start"),
+            "setup starts no tray loop"
         );
     }
 

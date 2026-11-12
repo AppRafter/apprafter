@@ -51,7 +51,7 @@
 
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, WaitTimeoutResult};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, WaitTimeoutResult, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -355,6 +355,52 @@ impl TrayWake {
     }
 }
 
+/// The quit-side stop handle (WI-926): a clonable handle over the SAME
+/// authoritative leaf, holding only a WEAK reference to the shared
+/// callbacks. The Shell keeps one beside the owner slot, so a quit closes
+/// admission and stops the installed seam at once even while the mutable
+/// owner is out of the slot for a start or an observation — the lost-stop
+/// race the extract-restore rule alone cannot close. The weak edge cannot
+/// retain callback storage: a handle that outlives the owner and the
+/// thread finds the callbacks gone (their terminal cleanup already ran
+/// under the owner's own teardown) and its [`TrayStop::stop_request`]
+/// degrades honestly to the leaf closure alone, and a stop handle
+/// captured inside a callback cannot pin the callbacks through itself.
+/// First cause, the once-only claim and the
+/// [`TerminalState::Running`]/`Done`/`Failed` outcomes are the existing
+/// [`fire_terminal`]'s, unchanged; there is no new thread, callback
+/// storage, terminal algorithm or lifetime owner here.
+#[derive(Clone)]
+pub struct TrayStop {
+    leaf: Arc<Leaf>,
+    callbacks: Weak<Callbacks>,
+}
+
+impl std::fmt::Debug for TrayStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrayStop").finish_non_exhaustive()
+    }
+}
+
+impl TrayStop {
+    /// Closes the leaf with [`TerminalCause::StopRequested`] — new asks
+    /// refuse, [`TrayWake::admission_open`] turns false and the
+    /// delivery's capability answers terminal `Unknown` immediately —
+    /// then fires the still-pending terminal callback outside every
+    /// guard, exactly as [`LoopOwner::stop_request`] does, if the shared
+    /// callbacks are still alive. Already-closed admission is a no-op:
+    /// the first cause stands and the once-guard never re-fires.
+    pub fn stop_request(&self) {
+        self.leaf.close(TerminalCause::StopRequested, false);
+        // Tried with no guard held; the upgraded Arc drops at this
+        // function's scope end, outside every lock (GOTCHA-704): callback
+        // storage is never retained or destroyed under one.
+        if let Some(callbacks) = self.callbacks.upgrade() {
+            fire_terminal(&self.leaf, &callbacks);
+        }
+    }
+}
+
 /// The single mutable owner of the tray wake loop. Not `Clone`: exactly
 /// one leaf, one reservation, one shared-callbacks object and one
 /// retained [`JoinHandle`] belong to it, and `&mut self` statically
@@ -455,6 +501,17 @@ impl LoopOwner {
     pub fn wake_handle(&self) -> TrayWake {
         TrayWake {
             leaf: Arc::clone(&self.leaf),
+        }
+    }
+
+    /// Clones the quit-side stop handle (WI-926): the same authoritative
+    /// leaf with only a weak edge to the shared callbacks — see
+    /// [`TrayStop`]. Pure; available from construction on, so the Shell
+    /// can hold it independently of its owner slot.
+    pub fn stop_handle(&self) -> TrayStop {
+        TrayStop {
+            leaf: Arc::clone(&self.leaf),
+            callbacks: Arc::downgrade(&self.callbacks),
         }
     }
 

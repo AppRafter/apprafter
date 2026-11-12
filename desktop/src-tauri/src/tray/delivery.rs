@@ -51,7 +51,7 @@ use crate::tray::contract::{LockMenu, Presentation};
 use crate::tray::policy_seam::NativeSeam;
 use crate::tray::refresh_presenter::{Emblem, RefreshPresenter};
 use crate::tray::runner::{
-    Completion, DrainControl, LoopOwner, StartError, TerminalCause, TrayWake,
+    Completion, DrainControl, LoopOwner, StartError, TerminalCause, TrayStop, TrayWake,
 };
 
 /// What one sample of the once-bound fact source answers.
@@ -440,6 +440,16 @@ impl TrayDelivery {
         DeliveryHandle {
             state: Arc::clone(&self.state),
         }
+    }
+
+    /// The quit-side stop handle over the REAL owner (WI-926): the Shell
+    /// keeps it independently of this delivery's owner slot, so a quit
+    /// closes admission and stops the installed seam even while the owner
+    /// is out of the slot for a start or an observation. No stop handle
+    /// and no callbacks live in [`DeliveryState`]; see
+    /// [`runner::TrayStop`] for the weak-callback contract.
+    pub fn stop_handle(&self) -> TrayStop {
+        self.owner.stop_handle()
     }
 
     /// The leaf-only wake, available before Shell or LockMachine exist.
