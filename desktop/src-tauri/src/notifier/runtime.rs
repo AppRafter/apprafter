@@ -36,7 +36,18 @@ mod control;
 #[path = "runtime_toggle.rs"]
 mod toggle;
 
+#[path = "runtime_lifetime.rs"]
+mod lifetime;
+
+#[cfg(test)]
+#[path = "runtime_lifetime_tests.rs"]
+mod lifetime_tests;
+
 pub(crate) use toggle::toggle_verdict;
+
+pub use lifetime::{
+    AlreadyBound, DeliveryObservation, NotifierTrayOwner, OwnerUnavailable, TerminalHook,
+};
 
 use std::collections::BTreeMap;
 use std::io;
@@ -131,6 +142,10 @@ pub enum Establishment {
 
 pub struct NotifierRuntime {
     control: RuntimeControl,
+    /// The ONE terminal signal (WI-933), minted exactly once in `new`: the
+    /// quit and wind-down producers' admission/delivery pair and the owner
+    /// lease's pairing anchor — one Arc for the whole runtime's life.
+    terminal: Arc<lifetime::EndSignal>,
     inner: Mutex<RuntimeInner>,
 }
 
@@ -188,6 +203,9 @@ impl NotifierRuntime {
     pub fn new() -> Self {
         Self {
             control: RuntimeControl::new(),
+            // The private Arc<EndSignal>, minted here exactly once (WI-933):
+            // never re-minted, never fabricated anywhere else.
+            terminal: Arc::new(lifetime::EndSignal::new()),
             inner: Mutex::new(RuntimeInner {
                 started: false,
                 service: None,
@@ -294,6 +312,50 @@ impl NotifierRuntime {
         Establishment::Pending
     }
 
+    /// The terminal hook's once-only registration (WI-933): the shell's
+    /// teardown entry, bound before `start` in the production order.
+    /// Binding delivers nothing on its own authority — it answers the
+    /// current fact: `Pending` before any producer's release, the delivered
+    /// outcome when a release already landed, `AlreadyBound` on a second
+    /// bind. The hook stays a pure Rust-native registration here; what the
+    /// shell's wiring will call it for belongs to separately agreed
+    /// interfaces, never this slice — no tray installation, no hide
+    /// interception, no IPC event.
+    pub fn bind_terminal(&self, hook: TerminalHook) -> Result<DeliveryObservation, AlreadyBound> {
+        self.terminal.bind(hook)
+    }
+
+    /// The tray startup's OWNED service lease (WI-933) — off-main startup
+    /// access only. Clones the REAL exclusive service first, under the same
+    /// inner hold as `service()`, then inspects the terminal admission and
+    /// the establishment fact, so a successful return pairs the actual
+    /// service with the ONE signal minted at construction. The typed
+    /// refusals stay exact: no exclusive fact yet answers `Pending` —
+    /// including a missing service beside a later primary sample, because
+    /// the acquisition linearizes at the clone and the bounded installer
+    /// may retry; the typed busy verdict answers `SecondInstance`, never a
+    /// parsed reason; quit or a failed scheduler answers `Ended` from the
+    /// terminal's own instant, even while cleanup retains the service. A
+    /// post-establishment `StoreRefused` closes nothing: the retained
+    /// service stays primary and the lease answers. The pairing holds the
+    /// writer lock through the lease's own life but promises no future
+    /// lifecycle: a terminal after acquisition only turns `live` false.
+    pub fn tray_owner(&self) -> Result<NotifierTrayOwner, OwnerUnavailable> {
+        let service = self.hold().service.clone();
+        if self.terminal.is_closed() {
+            return Err(OwnerUnavailable::Ended);
+        }
+        match self.establishment() {
+            Establishment::Ended => Err(OwnerUnavailable::Ended),
+            Establishment::SecondInstance => Err(OwnerUnavailable::SecondInstance),
+            Establishment::Pending => Err(OwnerUnavailable::Pending),
+            Establishment::Primary => match service {
+                Some(service) => Ok(NotifierTrayOwner::pair(service, Arc::clone(&self.terminal))),
+                None => Err(OwnerUnavailable::Pending),
+            },
+        }
+    }
+
     /// The foreground read's contact record (B24): the caller's explicit
     /// app-clock stamp (a status' genuine checked_at or the receipt), the
     /// one exclusive service, and — when the presented pulse changes — the
@@ -376,10 +438,14 @@ impl NotifierRuntime {
         self.control.signal();
     }
 
-    /// The terminal quit: wakes and stops the thread; the service releases
-    /// when the thread is its last owner, and nothing reopens.
+    /// The terminal quit (WI-933): the producer's exact phase order —
+    /// admission marked first (state only), then the control's own
+    /// terminal transition, THEN the delivery after `control.quit`
+    /// returns, holding no guard across the hook: fired exactly once.
     pub fn quit(&self) {
+        self.terminal.mark_closed();
         self.control.quit();
+        self.terminal.release_delivery();
     }
 
     /// Start the one named thread. An already-started (or quit) runtime is
@@ -472,8 +538,15 @@ impl NotifierRuntime {
         let service = {
             let mut inner = self.hold();
             inner.scheduler_failed = true;
+            // Admission in the SAME existing hold (WI-933): state only, no
+            // callback ever under the guard.
+            self.terminal.mark_closed();
             inner.service.take()
         };
+        // The hold is RELEASED: delivery precedes the local service's drop
+        // and the slower cleanup/publication, exactly the corrected
+        // contract's order, guard-free.
+        self.terminal.release_delivery();
         drop(service);
         self.control.detach();
         tracing::error!("the notifier's scheduler panicked; it will not run again this start");
