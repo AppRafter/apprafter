@@ -63,7 +63,10 @@ fn await_condition(what: &str, mut ready: impl FnMut() -> bool) {
     while !ready() {
         std::thread::park_timeout(Duration::from_millis(5));
         strikes += 1;
-        assert!(strikes < 2_000, "{what} never happened — deadlock?");
+        assert!(
+            strikes < 2_000,
+            "{what} never happened (polls {strikes}) — deadlock?"
+        );
     }
 }
 
@@ -2055,7 +2058,14 @@ fn d5_notifier_freshness_a_real_backoff_maps_to_the_300s_window_not_a_next_check
     for expected in 2..=12 {
         pieces.clock.advance(61_000);
         runtime.wake();
-        await_calls("the unreachable streak", &pieces.dispatcher, expected);
+        await_calls(
+            &format!(
+                "the unreachable streak reaching call {expected} (pre-wait count {})",
+                pieces.dispatcher.call_count()
+            ),
+            &pieces.dispatcher,
+            expected,
+        );
     }
     // The eleventh unreachable check armed the backoff: its publication is
     // the arming cycle's own.
