@@ -213,6 +213,112 @@ impl LeafState {
         });
         Ok(OpHandle { identity })
     }
+
+    /// Leaf half of [`CloseCore::mint_notice`] for a caller that already
+    /// holds the leaf guard: identical idempotent validation order and
+    /// checked arithmetic, no locking.
+    fn mint_notice(&mut self, pipeline: &Pipeline) -> Result<NoticeToken, CloseRefusal> {
+        if self.terminal {
+            return Err(CloseRefusal::Closed);
+        }
+        if self.current_epoch != Some(pipeline.epoch) {
+            return Err(CloseRefusal::NoPipeline);
+        }
+        if let Some(token) = self.current_token {
+            return Ok(NoticeToken { token });
+        }
+        let Some(token) = self.token_counter.checked_add(1) else {
+            self.close_terminally();
+            return Err(CloseRefusal::Closed);
+        };
+        self.token_counter = token;
+        self.current_token = Some(token);
+        Ok(NoticeToken { token })
+    }
+
+    /// Leaf half of [`CloseCore::reserve_persist`] for a caller that
+    /// already holds the leaf guard: identical validation order and
+    /// transitions, no locking, and no Arc-owning reservation — the
+    /// returned stamp is the exact successful physical-slot stamp from
+    /// which the wrapper builds its owning guard outside the lock.
+    fn reserve_persist(&mut self, pipeline: &Pipeline) -> Result<(u64, OpHandle), CloseRefusal> {
+        if self.terminal {
+            return Err(CloseRefusal::Closed);
+        }
+        let epoch = match self.current_epoch {
+            Some(epoch) if epoch == pipeline.epoch => epoch,
+            _ => return Err(CloseRefusal::NoPipeline),
+        };
+        if self.persist_slot.is_some() {
+            return Err(CloseRefusal::Busy);
+        }
+        let Some(op) = self.op_counter.checked_add(1) else {
+            self.close_terminally();
+            return Err(CloseRefusal::Closed);
+        };
+        self.op_counter = op;
+        let identity = OpIdentity {
+            epoch,
+            op,
+            phase: ClosePhase::Persisting,
+            token: self.current_token,
+        };
+        self.expected = Some(Expected {
+            identity,
+            deadline: None,
+            required: Some(SlotKind::Persist),
+        });
+        self.persist_slot = Some(op);
+        Ok((op, OpHandle { identity }))
+    }
+
+    /// Leaf half of [`CloseCore::reserve_main`] for a caller that already
+    /// holds the leaf guard: identical validation order and transitions,
+    /// no locking, and no Arc-owning reservation — the returned stamp is
+    /// the exact successful physical-slot stamp from which the wrapper
+    /// builds its owning guard outside the lock.
+    fn reserve_main(
+        &mut self,
+        pipeline: &Pipeline,
+        budget: Duration,
+        now: Instant,
+    ) -> Result<(u64, OpHandle, Instant), CloseRefusal> {
+        if self.terminal {
+            return Err(CloseRefusal::Closed);
+        }
+        let epoch = match self.current_epoch {
+            Some(epoch) if epoch == pipeline.epoch => epoch,
+            _ => return Err(CloseRefusal::NoPipeline),
+        };
+        if self.main_slot.is_some() {
+            return Err(CloseRefusal::Busy);
+        }
+        let deadline = match now.checked_add(budget) {
+            Some(deadline) => deadline,
+            None => {
+                self.close_terminally();
+                return Err(CloseRefusal::Closed);
+            }
+        };
+        let Some(op) = self.op_counter.checked_add(1) else {
+            self.close_terminally();
+            return Err(CloseRefusal::Closed);
+        };
+        self.op_counter = op;
+        let identity = OpIdentity {
+            epoch,
+            op,
+            phase: ClosePhase::MainQueued,
+            token: self.current_token,
+        };
+        self.expected = Some(Expected {
+            identity,
+            deadline: Some(deadline),
+            required: Some(SlotKind::Main),
+        });
+        self.main_slot = Some(op);
+        Ok((op, OpHandle { identity }, deadline))
+    }
 }
 
 /// Data-only verdict for settling one [`OpHandle`].
@@ -294,22 +400,7 @@ impl CloseCore {
     /// later issue; exhaustion closes terminally instead of aliasing zero.
     pub(crate) fn mint_notice(&self, pipeline: &Pipeline) -> Result<NoticeToken, CloseRefusal> {
         let mut leaf = self.lock();
-        if leaf.terminal {
-            return Err(CloseRefusal::Closed);
-        }
-        if leaf.current_epoch != Some(pipeline.epoch) {
-            return Err(CloseRefusal::NoPipeline);
-        }
-        if let Some(token) = leaf.current_token {
-            return Ok(NoticeToken { token });
-        }
-        let Some(token) = leaf.token_counter.checked_add(1) else {
-            leaf.close_terminally();
-            return Err(CloseRefusal::Closed);
-        };
-        leaf.token_counter = token;
-        leaf.current_token = Some(token);
-        Ok(NoticeToken { token })
+        leaf.mint_notice(pipeline)
     }
 
     /// Issues one phase-tagged operation against the named current
@@ -336,46 +427,25 @@ impl CloseCore {
     /// legitimate expectation; the retained notice token is copied FROM
     /// the leaf and no deadline is stamped — blocking persistence
     /// carries no invented wall-time promise. Checked op exhaustion
-    /// closes admission terminally. The returned guard is moved into
-    /// the queued job before dispatch.
+    /// closes admission terminally. The wrapper locks once in a lexical
+    /// block, keeps only the leaf's returned (stamp, handle) data, and
+    /// builds the Arc-owning reservation from the exact stamp outside
+    /// that block, with no fallible step in between; the returned guard
+    /// is moved into the queued job before dispatch.
     pub(crate) fn reserve_persist(
         core: &Arc<Self>,
         pipeline: &Pipeline,
     ) -> Result<(PersistReservation, OpHandle), CloseRefusal> {
-        let mut leaf = core.lock();
-        if leaf.terminal {
-            return Err(CloseRefusal::Closed);
-        }
-        let epoch = match leaf.current_epoch {
-            Some(epoch) if epoch == pipeline.epoch => epoch,
-            _ => return Err(CloseRefusal::NoPipeline),
+        let (stamp, handle) = {
+            let mut leaf = core.lock();
+            leaf.reserve_persist(pipeline)?
         };
-        if leaf.persist_slot.is_some() {
-            return Err(CloseRefusal::Busy);
-        }
-        let Some(op) = leaf.op_counter.checked_add(1) else {
-            leaf.close_terminally();
-            return Err(CloseRefusal::Closed);
-        };
-        leaf.op_counter = op;
-        let identity = OpIdentity {
-            epoch,
-            op,
-            phase: ClosePhase::Persisting,
-            token: leaf.current_token,
-        };
-        leaf.expected = Some(Expected {
-            identity,
-            deadline: None,
-            required: Some(SlotKind::Persist),
-        });
-        leaf.persist_slot = Some(op);
         Ok((
             PersistReservation {
                 core: Arc::clone(core),
-                stamp: op,
+                stamp,
             },
-            OpHandle { identity },
+            handle,
         ))
     }
 
@@ -386,54 +456,27 @@ impl CloseCore {
     /// before anything is minted, so a busy or refused request replaces
     /// no legitimate expectation; deadline or op exhaustion closes
     /// admission terminally instead of stamping an unusable budget.
-    /// The guard moves INTO the dispatched closure before submission.
+    /// The wrapper locks once in a lexical block, keeps only the leaf's
+    /// returned (stamp, handle, deadline) data, and builds the
+    /// Arc-owning reservation from the exact stamp outside that block,
+    /// with no fallible step in between; the guard moves INTO the
+    /// dispatched closure before submission.
     pub(crate) fn reserve_main(
         core: &Arc<Self>,
         pipeline: &Pipeline,
         budget: Duration,
         now: Instant,
     ) -> Result<(MainReservation, OpHandle, Instant), CloseRefusal> {
-        let mut leaf = core.lock();
-        if leaf.terminal {
-            return Err(CloseRefusal::Closed);
-        }
-        let epoch = match leaf.current_epoch {
-            Some(epoch) if epoch == pipeline.epoch => epoch,
-            _ => return Err(CloseRefusal::NoPipeline),
+        let (stamp, handle, deadline) = {
+            let mut leaf = core.lock();
+            leaf.reserve_main(pipeline, budget, now)?
         };
-        if leaf.main_slot.is_some() {
-            return Err(CloseRefusal::Busy);
-        }
-        let deadline = match now.checked_add(budget) {
-            Some(deadline) => deadline,
-            None => {
-                leaf.close_terminally();
-                return Err(CloseRefusal::Closed);
-            }
-        };
-        let Some(op) = leaf.op_counter.checked_add(1) else {
-            leaf.close_terminally();
-            return Err(CloseRefusal::Closed);
-        };
-        leaf.op_counter = op;
-        let identity = OpIdentity {
-            epoch,
-            op,
-            phase: ClosePhase::MainQueued,
-            token: leaf.current_token,
-        };
-        leaf.expected = Some(Expected {
-            identity,
-            deadline: Some(deadline),
-            required: Some(SlotKind::Main),
-        });
-        leaf.main_slot = Some(op);
         Ok((
             MainReservation {
                 core: Arc::clone(core),
-                stamp: op,
+                stamp,
             },
-            OpHandle { identity },
+            handle,
             deadline,
         ))
     }
@@ -621,3 +664,7 @@ mod reservation_tests;
 #[cfg(test)]
 #[path = "close_leaf_tests.rs"]
 mod leaf_tests;
+
+#[cfg(test)]
+#[path = "close_leaf_reservation_tests.rs"]
+mod leaf_reservation_tests;
