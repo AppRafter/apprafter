@@ -16,6 +16,7 @@
 //! worker driver in [`super::linux_worker`]; the accepted-siblings
 //! bridge in [`super::linux_native`].
 
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -95,6 +96,20 @@ pub(crate) struct Core {
     ever_active: AtomicBool,
     sink: ActionSink,
     reveal: Option<LossSink>,
+    /// The construction-time external-loss hook (WI-948 B1), distinct
+    /// from the recovery-reveal sink: the one callee the native loss
+    /// and terminal producers drive into the close admission leaf.
+    /// `None` keeps today's behavior exactly.
+    external_loss: Option<LossSink>,
+    /// The worker-terminal producer's once latch (WI-948 B3): the FIRST
+    /// terminal fact (worker exit or a post-publication failed start)
+    /// marks it before any reentrant callback; repeated getters observe
+    /// the recorded state and mint no new loss.
+    terminal_notified: AtomicBool,
+    /// The stop producer's once latch (WI-948 B3), marked by
+    /// [`super::linux::LinuxController::stop_request`] before its
+    /// callback, exactly once per core.
+    stop_notified: AtomicBool,
 }
 
 impl Core {
@@ -104,6 +119,19 @@ impl Core {
         initial: Option<Presentation>,
         sink: ActionSink,
         reveal: Option<LossSink>,
+    ) -> Self {
+        Self::new_with_external_loss(ownership, initial, sink, reveal, None)
+    }
+
+    /// The same assembly with the construction-time external-loss hook
+    /// (WI-948 B1): installed BEFORE publication/start, never rebound
+    /// afterwards. Nothing happens yet.
+    pub(crate) fn new_with_external_loss(
+        ownership: Ownership,
+        initial: Option<Presentation>,
+        sink: ActionSink,
+        reveal: Option<LossSink>,
+        external_loss: Option<LossSink>,
     ) -> Self {
         let mut policy = Policy::new();
         policy.set_ownership(ownership);
@@ -115,6 +143,9 @@ impl Core {
             ever_active: AtomicBool::new(false),
             sink,
             reveal,
+            external_loss,
+            terminal_notified: AtomicBool::new(false),
+            stop_notified: AtomicBool::new(false),
         }
     }
 
@@ -188,6 +219,50 @@ impl Core {
     /// The terminal stop: invalidates the era and publishes its words.
     pub(crate) fn stop(&self) {
         self.policy.lock().unwrap().stop_requested();
+    }
+
+    /// The one external-loss delivery (WI-948 B1/B3): runs the
+    /// construction-time hook with every guard already dropped — the
+    /// caller's duty, enforced at every producer site — and catches a
+    /// panicking hook so the caller's required native cleanup still
+    /// runs. Without a bound hook this is a no-op.
+    pub(crate) fn notify_external_loss(&self) {
+        if let Some(hook) = self.external_loss.as_ref() {
+            let hook = Arc::clone(hook);
+            let _ = panic::catch_unwind(AssertUnwindSafe(move || hook()));
+        }
+    }
+
+    /// The worker-terminal producer's latched notification (WI-948 B3):
+    /// the FIRST terminal fact for this core marks the latch, then
+    /// invalidates native availability and delivers the external loss
+    /// once — mark before invoke, the policy lock released before the
+    /// hook runs, hook panic caught. `false` means the latch already
+    /// held: the getter or producer observed the already-recorded
+    /// terminal state and minted nothing. Owned by the actual terminal
+    /// producers — the worker's exit in [`super::linux_worker::serve`],
+    /// and a post-publication failed start.
+    pub(crate) fn notify_terminal_loss(&self) -> bool {
+        if self.terminal_notified.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        self.invalidate();
+        self.notify_external_loss();
+        true
+    }
+
+    /// The stop producer's latched notification (WI-948 B3): the FIRST
+    /// stop request marks the latch and delivers the external loss once
+    /// — mark before invoke, guard-free, hook panic caught. The stop's
+    /// own availability invalidation already happened in
+    /// [`Policy::stop_requested`]; the latch only deduplicates the
+    /// repeated requests and getters.
+    pub(crate) fn notify_stop_loss(&self) -> bool {
+        if self.stop_notified.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        self.notify_external_loss();
+        true
     }
 
     pub(crate) fn refused_fact(&self) -> ProofFact {
@@ -290,16 +365,20 @@ impl Core {
 
     /// The busy-IO liveness guard, run inside every native await's
     /// slice: a watch that silently died is taken BY IDENTITY at
-    /// observation, the era invalidated, the recheck armed, and the
-    /// reveal demand delivered — all with one lock at a time, and the
-    /// removed watch destroyed only after every guard is released, so
-    /// the serialized operation can keep running while the world is
-    /// already told the truth. Only the actual take reports the death.
+    /// observation, the era invalidated, the external close admission
+    /// notified guard-free, the recheck armed, and the reveal demand
+    /// delivered — all with one lock at a time, and the removed watch
+    /// destroyed before the hook and only after every guard is
+    /// released, so the serialized operation can keep running while the
+    /// world is already told the truth. Only the actual take reports
+    /// the death. The close admission is invalidated synchronously
+    /// BEFORE the recovery refresh is armed.
     pub(crate) fn guard_tick(&self) {
         if let Some(dead) = self.take_dead_observer() {
             self.invalidate();
-            self.request_refresh();
             drop(dead);
+            self.notify_external_loss();
+            self.request_refresh();
         }
         self.drain_reveal();
     }
@@ -307,14 +386,16 @@ impl Core {
     /// Immediate permit validation for the hide: the policy's own gate
     /// AND the watch's liveness. A silently dead watch is taken BY
     /// IDENTITY first — before the policy lock, the liveness ask
-    /// guard-free — and a successful take invalidates the era and arms
-    /// the refresh even when the supplied permit is already stale,
-    /// while this validation answers false; the removed watch is
-    /// destroyed only after every lock is released. With nothing taken,
-    /// the original fail-closed behavior stands: the policy gate
-    /// refuses a stale permit, a live watch admits, and a missing or
-    /// dying watch refuses with the loss. Never a nested lock, never a
-    /// helper under a held lock. Non-blocking.
+    /// guard-free — and a successful take invalidates the era, notifies
+    /// the external close admission guard-free and arms the refresh
+    /// (admission before recovery) even when the supplied permit is
+    /// already stale, while this validation answers false; the removed
+    /// watch is destroyed before the hook and after every lock is
+    /// released. With nothing taken, the original fail-closed behavior
+    /// stands: the policy gate refuses a stale permit, a live watch
+    /// admits, and a missing or dying watch refuses with the loss.
+    /// Never a nested lock, never a helper under a held lock.
+    /// Non-blocking.
     pub(crate) fn admits(&self, permit: &Permit) -> bool {
         let dead = self.take_dead_observer();
         let live = self.observer_live();
@@ -333,11 +414,15 @@ impl Core {
                 true
             }
         };
-        if dead.is_some() {
+        let had_dead = dead.is_some();
+        if had_dead {
             self.invalidate();
-            self.request_refresh();
         }
         drop(dead);
+        if had_dead {
+            self.notify_external_loss();
+            self.request_refresh();
+        }
         !refused
     }
 

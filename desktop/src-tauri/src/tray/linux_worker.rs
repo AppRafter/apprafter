@@ -120,14 +120,17 @@ impl RunState {
 
     /// Idle-time observation: a watch that silently died is taken BY
     /// IDENTITY at observation (the removed watch destroyed outside
-    /// every guard), the era invalidated, the recheck armed, the reveal
-    /// delivered, and the pre-spawn retry clock runs its bounded
-    /// course. Only the actual take reports the silent death.
+    /// every guard), the era invalidated, the external close admission
+    /// notified guard-free, the recheck armed, the reveal delivered,
+    /// and the pre-spawn retry clock runs its bounded course. Only the
+    /// actual take reports the silent death; the close admission is
+    /// invalidated synchronously BEFORE the recovery refresh is armed.
     pub(crate) fn observe(&mut self, face: &mut impl Face) {
         if let Some(dead) = self.core.take_dead_observer() {
             self.core.invalidate();
-            self.core.request_refresh();
             drop(dead);
+            self.core.notify_external_loss();
+            self.core.request_refresh();
         }
         self.core.drain_reveal();
         if self.retry_due() {
@@ -253,6 +256,15 @@ impl RunState {
         let fallback = self.core.refused_fact();
         if !self.guarded() {
             let answer = self.core.apply_proof(ticket, fallback);
+            // M2 R1 routing is UNIVERSAL at the prove producer (supervisor
+            // correction 85550b9b): every ACCEPTED background non-Proved
+            // answer with NO close slot — including this early-refusal
+            // fallback — drives the external close admission hook, before
+            // any recovery queueing. A present slot keeps the answer as
+            // that request's own settlement, never a self-invalidation.
+            if slot.is_none() && answer.accepted && !matches!(fallback, ProofFact::Proved) {
+                self.core.notify_external_loss();
+            }
             if let Some(slot) = slot {
                 let origin = settlement_origin(&answer);
                 slot.post(CloseCheck {
@@ -266,6 +278,12 @@ impl RunState {
         if let Some(reason) = self.ensure_observer(face) {
             let fact = ProofFact::Unknown { reason };
             let answer = self.core.apply_proof(ticket, fact);
+            // The same universal routing for the watch-install failure's
+            // accepted Unknown: admission invalidated synchronously,
+            // BEFORE the recovery drain below queues anything.
+            if slot.is_none() && answer.accepted && !matches!(fact, ProofFact::Proved) {
+                self.core.notify_external_loss();
+            }
             if let Some(slot) = slot {
                 let origin = settlement_origin(&answer);
                 slot.post(CloseCheck {
@@ -281,6 +299,10 @@ impl RunState {
         // proof starts.
         if !self.guarded() {
             let answer = self.core.apply_proof(ticket, fallback);
+            // Same universal routing for this re-gate fallback.
+            if slot.is_none() && answer.accepted && !matches!(fallback, ProofFact::Proved) {
+                self.core.notify_external_loss();
+            }
             if let Some(slot) = slot {
                 let origin = settlement_origin(&answer);
                 slot.post(CloseCheck {
@@ -323,6 +345,19 @@ impl RunState {
             let answer = self.core.apply_proof(ticket, fact);
             (fact, answer)
         };
+        // M2 R1 background routing, decided HERE at the prove producer
+        // with the slot in hand: an ACCEPTED non-Proved answer (Unknown
+        // included) with NO close slot is a genuine background loss —
+        // the external close admission is invalidated synchronously,
+        // BEFORE the recovery drain queues anything. The current close
+        // request's own negative is THAT request's Current settlement
+        // and never self-invalidates its pipeline; a rejected
+        // (era-moved, superseded or foreign) answer routes nothing; a
+        // cancelled or dropped slot is never background merely because
+        // nothing was posted — slot presence is the discriminant.
+        if slot.is_none() && answer.accepted && !matches!(fact, ProofFact::Proved) {
+            self.core.notify_external_loss();
+        }
         if let Some(slot) = slot {
             if !slot.is_cancelled() {
                 let origin = settlement_origin(&answer);
@@ -380,7 +415,8 @@ impl RunState {
     /// presentations deposited during it coalesce in the slot. Every
     /// unusable outcome fails closed (G655/parent): the acknowledgement
     /// proves nothing, and a service gone, an uncertain mutation or a
-    /// missing handle each kill the standing proof and demand reveal.
+    /// missing handle each kill the standing proof, notify the external
+    /// close admission, and demand reveal.
     pub(crate) fn update_face(&mut self, face: &mut impl Face) {
         if !self.guarded() || !face.presenting() {
             return;
@@ -397,7 +433,10 @@ impl RunState {
         ));
         match outcome {
             Timed::Reply(UpdateOutcome::Acked) => {}
-            Timed::Reply(_) | Timed::TimedOut => self.core.invalidate(),
+            Timed::Reply(_) | Timed::TimedOut => {
+                self.core.invalidate();
+                self.core.notify_external_loss();
+            }
         }
         self.core.drain_reveal();
     }
@@ -426,12 +465,15 @@ impl RunState {
             return None;
         }
         // The dead watch is taken BY IDENTITY, invalidated and armed
-        // guard-free; the removed watch is destroyed before the native
-        // install ask starts, never under a guard.
+        // guard-free — the external close admission notified after the
+        // removal and before the recovery refresh; the removed watch is
+        // destroyed before the hook and the native install ask starts,
+        // never under a guard.
         if let Some(dead) = self.core.take_dead_observer() {
             self.core.invalidate();
-            self.core.request_refresh();
             drop(dead);
+            self.core.notify_external_loss();
+            self.core.request_refresh();
         }
         match face.install_observer(self.watch_sink()) {
             Ok(observer) => {
@@ -455,8 +497,10 @@ impl RunState {
 
     /// The monitor's event sink: the REAL callback. The loss demand's
     /// invalidation happens AT RECEIPT — before the callback returns —
-    /// with only quick, never-nested locks; only the serialized recovery
-    /// IO is deferred to the worker sweep.
+    /// with only quick, never-nested locks; the external close
+    /// admission is invalidated synchronously before the recovery
+    /// refresh is armed; only the serialized recovery IO is deferred to
+    /// the worker sweep.
     pub(crate) fn watch_sink(&self) -> EventSink {
         let core = Arc::clone(&self.core);
         let mailbox = Arc::clone(&self.mailbox);
@@ -465,11 +509,13 @@ impl RunState {
                 Demand::Recheck => core.request_refresh(),
                 Demand::InvalidateAndRecheck => {
                     core.invalidate();
+                    core.notify_external_loss();
                     core.request_refresh();
                 }
                 Demand::InvalidateAndRestartMonitor => {
                     core.invalidate();
                     core.set_observer(None);
+                    core.notify_external_loss();
                     core.request_refresh();
                 }
             }
@@ -479,12 +525,15 @@ impl RunState {
     }
 
     /// The ksni face's loss sink: the REAL callback, same receipt rule —
-    /// the ksni face saw a watcher loss or a failed re-registration.
+    /// the ksni face saw a watcher loss or a failed re-registration;
+    /// the external close admission is invalidated synchronously before
+    /// the recovery refresh is armed.
     pub(crate) fn loss_forward(&self) -> LossSink {
         let core = Arc::clone(&self.core);
         let mailbox = Arc::clone(&self.mailbox);
         Arc::new(move || {
             core.invalidate();
+            core.notify_external_loss();
             core.request_refresh();
             core.drain_reveal();
             mailbox.wake(WAKE_CHECK);
@@ -538,10 +587,13 @@ pub(crate) fn serve(shared: Arc<Shared>, face: impl Face) {
     // erase it.
     shared.worker.record_terminal(terminal);
     // 2. Autonomous fail-closed actions — the hidden window's recovery
-    // must not depend on anyone calling a Shell getter afterwards.
-    if terminal == WorkerTerminal::UnexpectedExit {
-        shared.core.invalidate();
-    }
+    // must not depend on anyone calling a Shell getter afterwards. The
+    // worker's own terminal producer (WI-948 B3): the FIRST terminal
+    // fact for this core invalidates availability and delivers the
+    // external loss once — mark before invoke, guard-free, a panicking
+    // hook caught so the cleanup below still runs; every later getter
+    // observes the recorded terminal state and mints nothing.
+    shared.core.notify_terminal_loss();
     // Any still-pending close ask is settled honestly (its era already
     // moved; its future must not wait out the whole deadline).
     while let Some(request) = shared.mailbox.take_close() {

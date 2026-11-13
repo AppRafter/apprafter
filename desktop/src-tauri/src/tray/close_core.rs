@@ -610,6 +610,39 @@ impl CloseCore {
     fn invalidate_terminal(&self) {
         self.lock().close_terminally();
     }
+
+    /// The ordinary external-loss admission boundary (WI-948 B1): the
+    /// native watcher/host/background producers' route into this same
+    /// leaf. A terminal leaf or no current pipeline: `false`, nothing
+    /// changes. Otherwise the current pipeline's identity, its retained
+    /// notice token and the expected operation are cleared and the
+    /// policy continuation resets, while the core stays OPEN and every
+    /// occupied physical slot stays retained until its actual owning
+    /// guard drops. No terminal latch, no quit latch, no `QuitGrant`,
+    /// no second epoch authority: a later [`CloseCore::begin_close_ask`]
+    /// reopens admission on a fresh epoch, exactly like any new
+    /// pipeline.
+    pub(crate) fn invalidate_external(&self) -> bool {
+        let mut leaf = self.lock();
+        if leaf.terminal || leaf.current_epoch.is_none() {
+            return false;
+        }
+        leaf.current_epoch = None;
+        leaf.current_token = None;
+        leaf.expected = None;
+        leaf.reset_continuation();
+        true
+    }
+
+    /// The narrow crate-visible entry to the EXISTING terminal latch,
+    /// with unchanged semantics: every handle dead, all later work
+    /// refused, occupancy retained until the actual guards drop. For
+    /// the owner/quit terminal producers only — never the ordinary
+    /// watcher/host/background loss, which must keep the core open via
+    /// [`CloseCore::invalidate_external`].
+    pub(crate) fn invalidate_terminal_entry(&self) {
+        self.invalidate_terminal()
+    }
 }
 
 #[cfg(test)]
@@ -691,3 +724,7 @@ mod leaf_tests;
 #[cfg(test)]
 #[path = "close_leaf_reservation_tests.rs"]
 mod leaf_reservation_tests;
+
+#[cfg(test)]
+#[path = "close_external_tests.rs"]
+mod external_tests;

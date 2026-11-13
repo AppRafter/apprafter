@@ -77,9 +77,33 @@ impl LinuxController {
         sink: ActionSink,
         reveal: Option<LossSink>,
     ) -> Arc<Self> {
+        Self::new_with_external_loss(ownership, initial, sink, reveal, None)
+    }
+
+    /// The same construction with the construction-time external-loss
+    /// hook (WI-948 B1): the one callee every native loss and terminal
+    /// producer drives into the close admission leaf, distinct from the
+    /// recovery-reveal sink. The hook is installed HERE — before
+    /// publication and before [`LinuxController::start`] — and is never
+    /// rebound afterwards; no post-start rebinding and no native
+    /// factory activation exist. PURE: no thread, no bus, no probe, no
+    /// service.
+    pub(crate) fn new_with_external_loss(
+        ownership: Ownership,
+        initial: Option<Presentation>,
+        sink: ActionSink,
+        reveal: Option<LossSink>,
+        external_loss: Option<LossSink>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             shared: Arc::new(Shared {
-                core: Arc::new(Core::new(ownership, initial, sink, reveal)),
+                core: Arc::new(Core::new_with_external_loss(
+                    ownership,
+                    initial,
+                    sink,
+                    reveal,
+                    external_loss,
+                )),
                 mailbox: Arc::new(Mailbox::new()),
                 worker: WorkerCell::default(),
             }),
@@ -104,12 +128,22 @@ impl LinuxController {
             .name("tray-controller".into())
             .spawn(move || serve(shared, NativeFace::new()))
             .map_err(|failure| {
-                self.shared.worker.record_failed_start();
                 let _ = failure;
+                self.record_failed_start();
                 "the tray controller's worker could not start"
             })?;
         self.shared.worker.set_thread(thread);
         Ok(())
+    }
+
+    /// The post-publication failed-start terminal producer (WI-948 B4):
+    /// records the worker cell's honest failed-start state, invalidates
+    /// native availability and notifies the external loss exactly once
+    /// (the terminal latch deduplicates), with no worker execution —
+    /// the one start stays spent and nothing respawns.
+    pub(crate) fn record_failed_start(&self) {
+        self.shared.worker.record_failed_start();
+        self.shared.core.notify_terminal_loss();
     }
 
     /// The worker's own terminal state — reported, never inferred from
@@ -123,21 +157,32 @@ impl LinuxController {
     /// Confirms (or revokes) the ownership. Any change invalidates the
     /// era; the Primary gate decides whether the worker ever asks the
     /// bus for anything, and a post-activation revocation makes the
-    /// worker clean the existing service up bounded — never spawn again.
+    /// worker clean the existing service up bounded — never spawn
+    /// again. A genuine ownership loss (was Primary, no longer) is a
+    /// native loss producer (WI-948): the close admission is
+    /// invalidated synchronously through the external hook BEFORE the
+    /// recovery re-check is queued, outside every guard.
     pub fn set_ownership(&self, ownership: Ownership) {
+        let was = self.shared.core.ownership();
         {
             let mut policy = self.shared.core.policy_lock();
             policy.set_ownership(ownership);
         }
+        if was == Ownership::Primary && ownership != Ownership::Primary {
+            self.shared.core.notify_external_loss();
+        }
         self.shared.mailbox.wake(WAKE_CHECK);
     }
 
-    /// The worker liveness gate: an unexpectedly dead worker invalidates
-    /// the cached capability and every permit right here. Quick locks
-    /// only — never a native await.
+    /// The worker liveness gate: an unexpectedly dead worker
+    /// invalidates the cached capability and every permit right here —
+    /// latched (WI-948 B3): the FIRST discovery of the terminal state
+    /// invalidates availability and notifies the external loss once,
+    /// every later gate observes the recorded state and mints nothing.
+    /// Quick locks only — never a native await.
     fn worker_gate(&self) -> bool {
         if self.shared.worker.state() == WorkerState::Ended(WorkerTerminal::UnexpectedExit) {
-            self.shared.core.invalidate();
+            self.shared.core.notify_terminal_loss();
             self.shared.core.drain_reveal();
             return false;
         }
@@ -161,9 +206,12 @@ impl NativeSeam for LinuxController {
 
     fn cached_capability(&self) -> TrayCapability {
         // Liveness before the cache's word: a silently dead watch is
-        // invalidated and its recovery nudged; a dead worker invalidates.
+        // invalidated and its recovery nudged; a dead worker's terminal
+        // discovery is latched (WI-948 B3) — the first discovery
+        // invalidates and notifies once, later getters only observe the
+        // recorded state.
         if self.shared.worker.state() == WorkerState::Ended(WorkerTerminal::UnexpectedExit) {
-            self.shared.core.invalidate();
+            self.shared.core.notify_terminal_loss();
         } else if self.shared.core.observer_installed_and_dead() {
             self.shared.core.guard_tick();
             self.shared.mailbox.wake(WAKE_CHECK);
@@ -191,9 +239,13 @@ impl NativeSeam for LinuxController {
             }
         };
         // A dead worker can never carry a minted ticket to the bus: the
-        // ticket is consumed honestly and the refusal is final.
+        // ticket is consumed honestly and the refusal is final. The
+        // terminal discovery is latched (WI-948 B3): the first
+        // discoverer invalidates availability and notifies the external
+        // loss once; this check's own negative NEVER self-invalidates
+        // its close pipeline a second time.
         if self.shared.worker.state() == WorkerState::Ended(WorkerTerminal::UnexpectedExit) {
-            self.shared.core.invalidate();
+            self.shared.core.notify_terminal_loss();
             let answer = self.shared.core.apply_proof(
                 ticket,
                 ProofFact::Unknown {
@@ -259,11 +311,14 @@ impl NativeSeam for LinuxController {
 
     fn stop_request(&self) {
         // The immediate stop truth first, then the terminal policy stop,
-        // the reveal drain and the coalesced cleanup ask. Returns at
-        // once; the bounded best-effort cleanup runs on the worker and
-        // certifies nothing.
+        // the latched stop notification (WI-948 B3: the FIRST stop
+        // request drives the external close admission hook once, mark
+        // before invoke, outside every guard), the reveal drain and the
+        // coalesced cleanup ask. Returns at once; the bounded
+        // best-effort cleanup runs on the worker and certifies nothing.
         self.shared.core.halt();
         self.shared.core.stop();
+        self.shared.core.notify_stop_loss();
         self.shared.core.drain_reveal();
         self.wake(WAKE_STOP);
     }
@@ -348,3 +403,7 @@ pub(crate) async fn cancelable_close(
 #[cfg(test)]
 #[path = "linux_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "linux_loss_tests.rs"]
+mod loss_tests;
