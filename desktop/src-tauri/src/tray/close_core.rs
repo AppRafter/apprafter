@@ -113,7 +113,9 @@ impl Drop for MainReservation {
     }
 }
 
-/// The whole core state behind the single mutex. Data only.
+/// The whole core state behind the single mutex. Data only: the R1/R2
+/// counters, identities and slots plus the R3 policy continuation
+/// (stage, write mark) and the quit latch, owned by the policy child.
 struct LeafState {
     epoch_counter: u64,
     token_counter: u32,
@@ -124,17 +126,26 @@ struct LeafState {
     expected: Option<Expected>,
     persist_slot: Option<u64>,
     main_slot: Option<u64>,
+    stage: policy::Stage,
+    write_admitted: Option<u64>,
+    quit_requested: bool,
 }
 
 impl LeafState {
     /// Latches terminal closure and clears every live identity at once.
     /// The physical slots are deliberately untouched: logical authority
-    /// retires, occupancy stays until the actual guards drop.
+    /// retires, occupancy stays until the actual guards drop. A call on
+    /// an already-terminal leaf is a no-op that leaves the policy
+    /// continuation untouched.
     fn close_terminally(&mut self) {
+        if self.terminal {
+            return;
+        }
         self.terminal = true;
         self.current_epoch = None;
         self.current_token = None;
         self.expected = None;
+        self.reset_continuation();
     }
 
     /// Reads the exact stamp currently owning the named slot.
@@ -168,6 +179,7 @@ impl LeafState {
         self.current_epoch = Some(epoch);
         self.current_token = None;
         self.expected = None;
+        self.reset_continuation();
         Ok(Pipeline { epoch })
     }
 
@@ -211,6 +223,7 @@ impl LeafState {
             deadline,
             required: None,
         });
+        self.reset_continuation();
         Ok(OpHandle { identity })
     }
 
@@ -269,6 +282,7 @@ impl LeafState {
             required: Some(SlotKind::Persist),
         });
         self.persist_slot = Some(op);
+        self.reset_continuation();
         Ok((op, OpHandle { identity }))
     }
 
@@ -317,6 +331,7 @@ impl LeafState {
             required: Some(SlotKind::Main),
         });
         self.main_slot = Some(op);
+        self.reset_continuation();
         Ok((op, OpHandle { identity }, deadline))
     }
 }
@@ -363,6 +378,9 @@ impl CloseCore {
                 expected: None,
                 persist_slot: None,
                 main_slot: None,
+                stage: policy::Stage::Idle,
+                write_admitted: None,
+                quit_requested: false,
             }),
         })
     }
@@ -390,7 +408,7 @@ impl CloseCore {
     /// Begins a new pipeline: mints the next checked epoch, publishes it
     /// as current and immediately invalidates the previous pipeline's
     /// token and expected operation; epoch exhaustion closes terminally.
-    pub(crate) fn begin_pipeline(&self) -> Result<Pipeline, CloseRefusal> {
+    fn begin_pipeline(&self) -> Result<Pipeline, CloseRefusal> {
         let mut leaf = self.lock();
         leaf.begin_pipeline()
     }
@@ -398,7 +416,7 @@ impl CloseCore {
     /// Mints — or idempotently re-returns — the current pipeline's nonzero
     /// notice token, retained at the leaf and copied FROM it into every
     /// later issue; exhaustion closes terminally instead of aliasing zero.
-    pub(crate) fn mint_notice(&self, pipeline: &Pipeline) -> Result<NoticeToken, CloseRefusal> {
+    fn mint_notice(&self, pipeline: &Pipeline) -> Result<NoticeToken, CloseRefusal> {
         let mut leaf = self.lock();
         leaf.mint_notice(pipeline)
     }
@@ -409,7 +427,7 @@ impl CloseCore {
     /// sample and budget with checked arithmetic; any previously expected
     /// operation — even an equal retry — becomes stale, and exhaustion
     /// closes terminally instead of stamping an unusable deadline.
-    pub(crate) fn issue(
+    fn issue(
         &self,
         pipeline: &Pipeline,
         phase: ClosePhase,
@@ -432,7 +450,7 @@ impl CloseCore {
     /// builds the Arc-owning reservation from the exact stamp outside
     /// that block, with no fallible step in between; the returned guard
     /// is moved into the queued job before dispatch.
-    pub(crate) fn reserve_persist(
+    fn reserve_persist(
         core: &Arc<Self>,
         pipeline: &Pipeline,
     ) -> Result<(PersistReservation, OpHandle), CloseRefusal> {
@@ -461,7 +479,7 @@ impl CloseCore {
     /// Arc-owning reservation from the exact stamp outside that block,
     /// with no fallible step in between; the guard moves INTO the
     /// dispatched closure before submission.
-    pub(crate) fn reserve_main(
+    fn reserve_main(
         core: &Arc<Self>,
         pipeline: &Pipeline,
         budget: Duration,
@@ -485,7 +503,7 @@ impl CloseCore {
     /// and FULL stored identity before any deadline comparison: a full
     /// match consumes the expectation exactly once, every mismatch or
     /// closed core is `Dead` that leaves the real expectation untouched.
-    pub(crate) fn settle(&self, handle: &OpHandle, now: Instant) -> SettleOutcome {
+    fn settle(&self, handle: &OpHandle, now: Instant) -> SettleOutcome {
         let mut leaf = self.lock();
         if leaf.terminal {
             return SettleOutcome::Dead;
@@ -497,6 +515,7 @@ impl CloseCore {
             return SettleOutcome::Dead;
         };
         leaf.expected = None;
+        leaf.reset_continuation();
         match expected.deadline {
             Some(deadline) if now >= deadline => SettleOutcome::Expired { deadline },
             _ => SettleOutcome::Current,
@@ -514,12 +533,7 @@ impl CloseCore {
     /// physical slot — only the owning guard's actual drop releases
     /// it. A cancellation committed after deadline observation wins by
     /// clearing the expectation this boundary then finds gone.
-    pub(crate) fn admit_reserved(
-        &self,
-        handle: &OpHandle,
-        kind: SlotKind,
-        now: Instant,
-    ) -> SettleOutcome {
+    fn admit_reserved(&self, handle: &OpHandle, kind: SlotKind, now: Instant) -> SettleOutcome {
         let mut leaf = self.lock();
         if leaf.terminal {
             return SettleOutcome::Dead;
@@ -537,6 +551,7 @@ impl CloseCore {
             .expected
             .take()
             .expect("the matched expectation is present");
+        leaf.reset_continuation();
         match expected.deadline {
             Some(deadline) if now >= deadline => SettleOutcome::Expired { deadline },
             _ => SettleOutcome::Current,
@@ -545,7 +560,7 @@ impl CloseCore {
 
     /// Observes the once-stamped deadline without consuming it; `None` when
     /// nothing admissible matches, inner `None` when no deadline was issued.
-    pub(crate) fn observe_deadline(&self, handle: &OpHandle) -> Option<Option<Instant>> {
+    fn observe_deadline(&self, handle: &OpHandle) -> Option<Option<Instant>> {
         let leaf = self.lock();
         let expected = leaf
             .expected
@@ -559,7 +574,7 @@ impl CloseCore {
     /// Cancels by notice token: a match with the retained token kills the
     /// logical current pipeline and expectation, leaving the core open; an
     /// unknown, zero or stale token affects nothing and answers false.
-    pub(crate) fn cancel_notice(&self, token: NoticeToken) -> bool {
+    fn cancel_notice(&self, token: NoticeToken) -> bool {
         let mut leaf = self.lock();
         let matches = !leaf.terminal
             && (leaf.current_token == Some(token.token)
@@ -570,6 +585,7 @@ impl CloseCore {
             leaf.current_epoch = None;
             leaf.current_token = None;
             leaf.expected = None;
+            leaf.reset_continuation();
         }
         matches
     }
@@ -577,7 +593,7 @@ impl CloseCore {
     /// Ordinarily invalidates the matching current pipeline (its identity,
     /// token and expectation), leaving the core open; a mismatch changes
     /// nothing and answers false.
-    pub(crate) fn invalidate(&self, pipeline: &Pipeline) -> bool {
+    fn invalidate(&self, pipeline: &Pipeline) -> bool {
         let mut leaf = self.lock();
         if leaf.terminal || leaf.current_epoch != Some(pipeline.epoch) {
             return false;
@@ -585,12 +601,13 @@ impl CloseCore {
         leaf.current_epoch = None;
         leaf.current_token = None;
         leaf.expected = None;
+        leaf.reset_continuation();
         true
     }
 
     /// Terminally invalidates the whole core in one guard — every handle
     /// dead, all later work refused; idempotent.
-    pub(crate) fn invalidate_terminal(&self) {
+    fn invalidate_terminal(&self) {
         self.lock().close_terminally();
     }
 }
@@ -652,6 +669,12 @@ impl OpHandle {
         )
     }
 }
+
+/// The same-leaf close policy state and quit admission (WI-943, R3):
+/// the ordinary child keeping the stage/write-mark/quit data, its
+/// grant/reset helpers and the crate entry points beside this leaf.
+#[path = "close_policy.rs"]
+pub(crate) mod policy;
 
 #[cfg(test)]
 #[path = "close_core_tests.rs"]
