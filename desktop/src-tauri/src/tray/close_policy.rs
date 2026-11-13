@@ -168,6 +168,12 @@ pub(crate) mod persist;
 #[path = "close_policy_main.rs"]
 pub(crate) mod main;
 
+/// The R7 dormant main-job parking handoff (WI-947): the sealed queue_job
+/// producer, identity-scoped disposal and the actor-owned capacity-one
+/// parking beside the same leaf.
+#[path = "close_policy_park.rs"]
+pub(crate) mod park;
+
 #[cfg(test)]
 #[path = "close_policy_state_tests.rs"]
 mod tests;
