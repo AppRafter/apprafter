@@ -19,9 +19,10 @@ use super::{
 /// guard or duplicate expected operation lives in a variant. `Sampling`
 /// owns the full consumed expected value including its original
 /// deadline, and `Ready` retains the full accepted identity. R3
-/// constructs the `Idle` and `Proof1` entries and R4 additionally
-/// constructs `Sampling`, `Notice` and `Ready`; the rest stay concrete
-/// data for the later R5-R6 transitions, not behavior.
+/// constructs the `Idle` and `Proof1` entries, R4 additionally constructs
+/// `Sampling`, `Notice` and `Ready`, and R5 additionally constructs
+/// `Persisting` and `Proof2` (re-entering `Notice`); `MainQueued` stays
+/// concrete data for the later R6 transition, not behavior.
 #[derive(Clone, Debug)]
 pub(super) enum Stage {
     Idle,
@@ -154,6 +155,12 @@ fn quit_or_dead(leaf: &mut LeafState) -> AskOutcome {
 /// policy (WI-944), a `pub(crate)` child beside the same leaf.
 #[path = "close_policy_sampling.rs"]
 pub(crate) mod sampling;
+
+/// The R5 persistence policy (WI-945): Continue reservation before
+/// submission, admitted-once write entry and full-authority completion
+/// beside the same leaf.
+#[path = "close_policy_persist.rs"]
+pub(crate) mod persist;
 
 #[cfg(test)]
 #[path = "close_policy_state_tests.rs"]
