@@ -21,8 +21,8 @@ use super::{
 /// deadline, and `Ready` retains the full accepted identity. R3
 /// constructs the `Idle` and `Proof1` entries, R4 additionally constructs
 /// `Sampling`, `Notice` and `Ready`, and R5 additionally constructs
-/// `Persisting` and `Proof2` (re-entering `Notice`); `MainQueued` stays
-/// concrete data for the later R6 transition, not behavior.
+/// `Persisting` and `Proof2` (re-entering `Notice`); R6 now establishes
+/// `MainQueued`.
 #[derive(Clone, Debug)]
 pub(super) enum Stage {
     Idle,
@@ -161,6 +161,12 @@ pub(crate) mod sampling;
 /// beside the same leaf.
 #[path = "close_policy_persist.rs"]
 pub(crate) mod persist;
+
+/// The R6 main admission and final hide policy (WI-946): ReadyProof-gated
+/// genuine MainQueued reservation and the strict final decision order
+/// beside the same leaf.
+#[path = "close_policy_main.rs"]
+pub(crate) mod main;
 
 #[cfg(test)]
 #[path = "close_policy_state_tests.rs"]

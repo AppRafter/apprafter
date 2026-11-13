@@ -30,6 +30,14 @@ impl ReadyProof {
     pub(super) fn into_identity(self) -> OpIdentity {
         self.identity
     }
+
+    /// PRODUCTION Busy-path helper: rebuilds a proof from an identity the
+    /// leaf just matched under the guard, so a Busy decision can hand back
+    /// the ONLY move-only proof for a legitimate later retry; it mints no
+    /// new authority and stays unreachable outside the policy subtree.
+    pub(super) fn from_identity(identity: OpIdentity) -> Self {
+        Self { identity }
+    }
 }
 
 /// Non-owning identity+deadline DATA derived from a genuine record before dispatch.
@@ -37,6 +45,15 @@ impl ReadyProof {
 pub(crate) struct OperationWatch {
     identity: OpIdentity,
     deadline: Instant,
+}
+
+impl OperationWatch {
+    /// Non-owning data accessor for policy siblings: copies the watch's
+    /// identity and deadline as plain values. Fields stay private — no
+    /// constructor, no authority, no lock, no guard, no payload.
+    pub(super) fn parts(&self) -> (OpIdentity, Instant) {
+        (self.identity, self.deadline)
+    }
 }
 
 /// Data-only classification of one delivered proof result (foreign guard-free facts).
