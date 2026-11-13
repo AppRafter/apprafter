@@ -18,6 +18,7 @@ pub mod menu;
 pub mod native_kube_cache_retirement;
 pub mod native_runtime_paths;
 pub mod native_runtime_privacy;
+pub mod native_ui;
 pub mod notifier;
 pub mod ops;
 pub mod protection;
@@ -292,9 +293,24 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     if live_read_permission.is_err() {
         tracing::warn!("{}", env::native_fence::LIVE_READS_OFF);
     }
-    let handle = app.handle().clone();
-    // D.4a F17: a re-read that finds the store changed tells the page, locked or not.
-    let store_handle = app.handle().clone();
+    // WI-949: the native UI root. The external strong owner is the named
+    // slot on THIS caller stack — outside Tauri's callback and manager
+    // storage; the run callback captures the slot only through its weak
+    // handle (capturing the slot itself would hand runtime callback
+    // storage a strong OnceLock→root path), and every sink holds only
+    // weak roots. The root owns the one long-term AppHandle in the
+    // bridge and the close admission leaf; the shell binds into it
+    // weakly right after its construction (C3's order), before the
+    // install.
+    let root_slot = native_ui::RootSlot::new();
+    let root_slot_handle = root_slot.weaken();
+    let root = native_ui::NativeUiRoot::new(
+        app.handle().clone(),
+        crate::tray::close_core::CloseCore::new(),
+    );
+    root_slot.publish(Arc::clone(&root))?;
+    let root_for_lock = Arc::downgrade(&root);
+    let root_for_store = Arc::downgrade(&root);
     let shell = app::Shell::new_with(
         settings,
         auth,
@@ -307,21 +323,44 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             display,
             ssh_agent: env::ssh_agent(&env),
             clipboard: Some(secret_clip::SystemClipboard::maker()),
-            on_store_change: Box::new(move |_| app::emit_store_changed(&store_handle)),
+            // WI-949: the emitters ride the WEAK root (C3 replaces the
+            // AppHandle-capturing closures, never alongside them): upgrade
+            // for the one payloadless emit, drop.
+            on_store_change: Box::new(move |_| {
+                if let Some(root) = root_for_store.upgrade() {
+                    native_ui::emit_store_changed(&root);
+                }
+            }),
             live_read_permission: Some(live_read_permission),
             ..app::ShellExtras::default()
         },
-        move |state| app::emit_lock_changed(&handle, state),
+        move |state| {
+            if let Some(root) = root_for_lock.upgrade() {
+                native_ui::emit_lock_changed(&root, state);
+            }
+        },
     );
+    root.bind_shell(&shell)?;
     app::install(&app, &cell, shell.clone())?;
+    // WI-933/949: the owner-loss teardown entry binds BEFORE the notifier's
+    // workers start. OwnerGone is distinct from QuitRequested: the hook
+    // stops native work, closes the close admission terminally, requests
+    // the independent TrayStop and stops recovery — never the app's quit.
+    if shell
+        .notifier
+        .bind_terminal(native_ui::owner_terminal_hook(Arc::downgrade(&root)))
+        .is_err()
+    {
+        return Err(std::io::Error::other("the notifier terminal hook was already bound").into());
+    }
     // WI-812: the native notifier starts here — its one named thread, only
     // after the shell is installed and before the event loop runs: the
     // actual vault-bearing context, the shared registry, the owner-only
     // app-local-data root prepared above, the app's own clock, and the
     // payloadless emit sink. A refused or failed start is explicit and never
     // fatal: the app runs without the notifier.
-    let notifier_handle = app.handle().clone();
-    let inbox_handle = notifier_handle.clone();
+    let root_pulse = Arc::downgrade(&root);
+    let root_inbox = Arc::downgrade(&root);
     // WI-926: the tray's leaf wake rides the notifier's sink — a Pulse emits
     // its payloadless notice and then asks the tray's owned refresh (the
     // shared production routing helper; the sink runs outside every runtime
@@ -335,8 +374,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             app_data_root: local_data.clone(),
             clock: Arc::clone(&clock),
             sink: app::notifier_sink(
-                move || app::emit_pulse_changed(&notifier_handle),
-                move || app::emit_inbox_changed(&inbox_handle),
+                move || {
+                    if let Some(root) = root_pulse.upgrade() {
+                        native_ui::emit_pulse_changed(&root);
+                    }
+                },
+                move || {
+                    if let Some(root) = root_inbox.upgrade() {
+                        native_ui::emit_inbox_changed(&root);
+                    }
+                },
                 tray_wake,
             ),
         })
@@ -348,6 +395,20 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // refusal is logged and honest: the app runs without the tray's refresh.
     if let Err(refusal) = shell.tray_start() {
         tracing::warn!("the tray refresh loop did not start: {refusal:?}");
+    }
+    // WI-949: the recovery actor installs BEFORE any native controller
+    // runs — recovery and the root exist before any future close
+    // interception. A refused start is logged and honest.
+    if let Err(refusal) = native_ui::start_recovery(&root) {
+        tracing::warn!("the tray recovery actor did not start: {refusal:?}");
+    }
+    // WI-949: the one native tray backend install — the explicit
+    // production Linux setup's only native entry. One Shell-lifetime
+    // reservation, one bounded installer thread, no respawn; a refusal
+    // is logged and the app runs without the native tray.
+    #[cfg(target_os = "linux")]
+    if let Err(refusal) = native_ui::install_native_backend(&root_slot, &shell) {
+        tracing::warn!(?refusal, "the tray backend did not install this start");
     }
     // Linux: GTK's own preference for a dark theme before anything sets it, the stored theme
     // on the window before it exists, and the desktop's colour scheme followed from here on.
@@ -405,7 +466,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
     app.run(move |app, event| match event {
         RunEvent::ExitRequested { api, .. } => app::on_exit_requested(app, &shell, &api),
-        RunEvent::Exit => shell.on_exit(),
+        RunEvent::Exit => {
+            // WI-949: the root's detach, terminal fact and native stops
+            // come BEFORE the shell's own resource disposal. The weak
+            // slot handle upgrades only while this frame is alive; a
+            // cancelled ExitRequested never reaches here — it keeps the
+            // existing prevent+quit logic.
+            native_ui::on_exit(&root_slot_handle);
+            shell.on_exit();
+        }
         _ => {}
     });
     Ok(())
@@ -1000,6 +1069,92 @@ mod tests {
             !mentions(&stmts[builder_stmt], "tray_start"),
             "setup starts no tray loop"
         );
+    }
+
+    /// WI-949: the native bridge's wiring order in `run` — the root is
+    /// created before the shell is constructed and the shell binds into
+    /// it before the install; the owner-loss hook binds before the
+    /// notifier starts; recovery and the one Linux installer come after
+    /// the tray refresh and before the theme; the run callback holds the
+    /// slot only through its WEAK handle and arms the root detach before
+    /// the shell's own disposal; and the setup closure still starts
+    /// nothing native.
+    #[test]
+    fn run_wires_the_native_bridge_in_order() {
+        let run = run_fn();
+        let stmts = &run.block.stmts;
+        let at = |ident: &str| {
+            stmts
+                .iter()
+                .position(|stmt| mentions(stmt, ident))
+                .unwrap_or_else(|| panic!("run names {ident}"))
+        };
+        let created = at("NativeUiRoot");
+        let bound = at("bind_shell");
+        let install = stmts
+            .iter()
+            .position(|stmt| called(stmt).is_some_and(|(path, _)| path == ["app", "install"]))
+            .expect("run calls app::install");
+        let hook = at("bind_terminal");
+        let started = at("RuntimeStart");
+        let tray_started = at("tray_start");
+        let recovery = at("start_recovery");
+        let installer = at("install_native_backend");
+        let theme = stmts
+            .iter()
+            .position(|stmt| called(stmt).is_some_and(|(path, _)| path == ["theme", "start"]))
+            .expect("run calls theme::start");
+        let looped = stmts
+            .iter()
+            .position(|stmt| {
+                matches!(stmt, syn::Stmt::Expr(syn::Expr::MethodCall(call), _)
+                    if call.method == "run")
+            })
+            .expect("run ends in app.run");
+        assert!(
+            created < bound && bound < install && install < hook && hook < started,
+            "the root at {created}, the bind at {bound}, the install at {install}, the \
+             hook at {hook}, the notifier at {started}"
+        );
+        assert!(
+            started < tray_started
+                && tray_started < recovery
+                && recovery < installer
+                && installer < theme
+                && theme < looped,
+            "the notifier at {started}, the tray at {tray_started}, recovery at \
+             {recovery}, the installer at {installer}, the theme at {theme}, the loop \
+             at {looped}"
+        );
+        // The run callback holds the slot only weakly and arms the detach
+        // before the shell's own disposal.
+        assert!(
+            mentions(&stmts[looped], "root_slot_handle"),
+            "the run callback captures the weak slot handle"
+        );
+        assert!(
+            !mentions(&stmts[looped], "root_slot"),
+            "the run callback never captures the strong slot itself"
+        );
+        let exit_arm = mentions(&stmts[looped], "on_exit");
+        assert!(exit_arm, "the run callback arms the exit detach");
+        // The setup closure builds the window and starts nothing native.
+        let builder_stmt = stmts
+            .iter()
+            .position(|stmt| mentions(stmt, "build_main"))
+            .expect("run builds the window in setup");
+        for native in [
+            "bind_terminal",
+            "tray_start",
+            "RuntimeStart",
+            "start_recovery",
+            "install_native_backend",
+        ] {
+            assert!(
+                !mentions(&stmts[builder_stmt], native),
+                "setup starts nothing native: {native}"
+            );
+        }
     }
 
     #[test]

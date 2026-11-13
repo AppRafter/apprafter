@@ -186,3 +186,21 @@ pub(crate) mod linux_worker;
 /// its once-stamped deadline — pure data outcomes; S1a2 extends the same
 /// leaf with physical slots and WI-937 owns the policy above it.
 pub(crate) mod close_core;
+
+/// The tray-side native producers' route into the close leaf and the
+/// recovery actor (WI-949): the zero-arg external-loss and reveal sinks
+/// the hook-bearing controller construction carries — the loss
+/// invalidates the same leaf synchronously and then arms recovery, the
+/// reveal arms the same one demand. No tauri, no Shell, no lock, no
+/// wait: owned handles only.
+pub(crate) mod native;
+
+/// The tray's hidden-window recovery (WI-920 M2 R4/R5, installed by
+/// WI-949): one pure leaf, one serialized actor and the portable window
+/// contract — retained demand, complete episode/job/demand identity,
+/// one physically owning reservation kept until real completion or
+/// disposal, immediate/250ms/750ms attempts under a 2 s observation
+/// budget and a non-resetting 10 s episode cap whose expiry requests
+/// quit rather than pretending a freed slot. Portable: the production
+/// window and dispatch live in [`crate::native_ui`].
+pub(crate) mod recovery;

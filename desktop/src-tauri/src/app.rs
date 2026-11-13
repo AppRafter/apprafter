@@ -118,8 +118,9 @@ use crate::reads::{CoreReads, Dispatcher};
 use crate::secret_clip::{ClipboardMaker, SecretClipboard};
 use crate::settings::SettingsStore;
 use crate::theme::Appearance;
-use crate::tray::contract::LockMenu;
+use crate::tray::contract::{LockMenu, Presentation};
 use crate::tray::delivery::{DeliveryHandle, FactSource, Sample, TrayDelivery};
+use crate::tray::icon::BaseImage;
 use crate::tray::runner::{Completion, StartError, TrayStop, TrayWake};
 use crate::vault_access::{DesktopVaultAccess, OpenedSlot, OsPager, Pager, StoreSecretGesture};
 
@@ -131,6 +132,12 @@ pub const STOP_BOUND: Duration = Duration::from_secs(15);
 /// since the OS is ending the process anyway and the wait blocks the main thread — Windows
 /// gives a session's apps about five seconds once the session ends.
 pub const FORCED_STOP_BOUND: Duration = Duration::from_secs(3);
+
+/// How long an exit's tray observation waits (WI-926/949): one bounded,
+/// nonwaiting observation in BOTH exit paths — the explicit quit's drain
+/// and the forced exit — with the completion's honest per-variant logging.
+/// An observation never joins and never claims native or TLS completion.
+pub const TRAY_EXIT_BUDGET: Duration = Duration::from_millis(500);
 
 /// How often the idle ticker asks the lock whether the idle time has passed.
 pub const IDLE_TICK: Duration = Duration::from_secs(5);
@@ -512,6 +519,10 @@ pub struct Shell {
     tray: Mutex<Option<TrayDelivery>>,
     tray_handle: DeliveryHandle,
     tray_stop: TrayStop,
+    /// The one Shell-lifetime tray-backend reservation (WI-949): the
+    /// installer's first act, spent by ANY outcome — success, refusal,
+    /// failure or panic — so no second native attempt exists, ever.
+    reserved_tray_backend: AtomicBool,
 }
 
 /// The tickers' stop signal: a ticker waits on it between ticks, so stopping wakes it at once.
@@ -787,6 +798,7 @@ impl Shell {
             tray: Mutex::new(Some(tray)),
             tray_handle,
             tray_stop,
+            reserved_tray_backend: AtomicBool::new(false),
             vault,
             lock_ons: LockOnTable::default(),
             clipboard,
@@ -1323,6 +1335,9 @@ impl Shell {
             .clear_within(crate::secret_clip::CLEAR_ON_QUIT);
         self.stop_session_watch();
         self.stop_tickers();
+        // WI-949: the forced exit's one bounded tray observation — honest
+        // per-variant logging, never a join, never a native completion claim.
+        let _ = self.tray_observe_exit(TRAY_EXIT_BUDGET);
     }
 
     /// The event loop exited: the tickers stop now.
@@ -1425,6 +1440,62 @@ impl Shell {
             Completion::NoThread(_) => tracing::info!("the tray loop never started"),
         }
         TrayExitObservation::Observed(completion)
+    }
+
+    /// The quit drain's fact (WI-949): the quit has waited for the
+    /// running operations. The exit observations and the owned fixtures
+    /// read it; nothing infers an exit from it.
+    pub fn drained(&self) -> bool {
+        self.drained.load(SeqCst)
+    }
+
+    /// The one Shell-lifetime tray-backend reservation (WI-949): the
+    /// installer's first act, before any installer thread or factory.
+    /// `true` only for the winner of the compare-and-set; every later
+    /// caller loses, whatever the attempt's outcome becomes — the
+    /// reservation is spent by success, refusal, failure and panic
+    /// alike, so no second native attempt exists for this shell.
+    pub fn reserve_tray_backend(&self) -> bool {
+        !self.reserved_tray_backend.swap(true, SeqCst)
+    }
+
+    /// The tray delivery's state-only handle (WI-949): the installer
+    /// publishes the controller's seam through it BEFORE the one-shot
+    /// start. Cloning is the whole cost.
+    pub fn tray_handle(&self) -> DeliveryHandle {
+        self.tray_handle.clone()
+    }
+
+    /// The tray's independent stop (WI-949): closes the runner's
+    /// authoritative leaf and stops the installed seam without the quit
+    /// sequence — the owner-loss and exit-detach producers' request, never
+    /// the app's quit. Idempotent, nonwaiting.
+    pub fn tray_stop_request(&self) {
+        self.tray_stop.stop_request();
+    }
+
+    /// The machine's CURRENT manual-lock availability (WI-949): what the
+    /// tray's Lock action re-samples at its main-thread commit — the menu's
+    /// carried word is presentation only.
+    pub fn manual_lock_availability(&self) -> LockAvailability {
+        self.lock.manual_lock_availability()
+    }
+
+    /// The tray's current presentation from this shell's own facts
+    /// (WI-949): the same producer the refresh samples — the authoritative
+    /// snapshot at the shell's now, the saved tray badge, the machine's
+    /// current manual-lock menu, over the caller's validated emblem. `None`
+    /// keeps the model's honest absence (a `SecondInstance` answer has no
+    /// view). Pure over these inputs.
+    pub fn tray_presentation(&self, base: &BaseImage<'_>) -> Option<Presentation> {
+        let now_ms = self.now_ms();
+        crate::tray::presentation::compose(
+            self.notifier.tray_snapshot(now_ms).ok().as_ref(),
+            self.settings.get().tray_badge,
+            now_ms,
+            tray_lock_menu(self.lock.manual_lock_availability()),
+            base,
+        )
     }
 }
 
@@ -1875,6 +1946,9 @@ fn drain_and_exit<R: Runtime>(app: &AppHandle<R>, shell: &Shell) {
     }
     // On this thread, which holds nothing the watch's callback takes.
     shell.stop_session_watch();
+    // WI-949: the explicit quit's one bounded tray observation — honest
+    // per-variant logging, never a join, never a native completion claim.
+    let _ = shell.tray_observe_exit(TRAY_EXIT_BUDGET);
     // The recovery key off the clipboard before the exit, waited for at most its bound.
     shell
         .clipboard
