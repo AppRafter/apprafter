@@ -519,6 +519,12 @@ pub struct Shell {
     tray: Mutex<Option<TrayDelivery>>,
     tray_handle: DeliveryHandle,
     tray_stop: TrayStop,
+    /// The optional bound close coordinator (WI-950): cold until the
+    /// explicit activation binds one — never constructed by any pure
+    /// constructor. The settings saves and the quit route through it
+    /// when bound; the production adapter holds only a weak root.
+    close_coordinator:
+        Mutex<Option<Arc<crate::tray::close_core::policy::runtime::CloseCoordinator>>>,
     /// The one Shell-lifetime tray-backend reservation (WI-949): the
     /// installer's first act, spent by ANY outcome — success, refusal,
     /// failure or panic — so no second native attempt exists, ever.
@@ -798,6 +804,7 @@ impl Shell {
             tray: Mutex::new(Some(tray)),
             tray_handle,
             tray_stop,
+            close_coordinator: Mutex::new(None),
             reserved_tray_backend: AtomicBool::new(false),
             vault,
             lock_ons: LockOnTable::default(),
@@ -1120,6 +1127,13 @@ impl Shell {
         // a failed save enqueues nothing. The machine's settings write is released
         // by now; the ask is the same short leaf write the hooks make.
         self.tray_wake.wake();
+        // WI-950: a committed settings change is an external invalidation of the
+        // current close pipeline — the cached notice token becomes ineligible at
+        // once, before any actor wakes, through the same leaf authority. A bound
+        // coordinator routes there; unbound, there is nothing to invalidate.
+        if let Some(coordinator) = self.close_coordinator() {
+            coordinator.invalidate_external();
+        }
         Ok(self.settings.get())
     }
 
@@ -1256,6 +1270,13 @@ impl Shell {
         // the installed seam's nonblocking stop do not wait for the owner slot,
         // and nothing here waits for them either.
         self.tray_stop.stop_request();
+        // WI-950: the quit also closes the bound close coordinator's
+        // admission terminally and stops its one-shot executor — no
+        // respawn, no wait, no grant: this is the app's own quit, not a
+        // close refusal.
+        if let Some(coordinator) = self.close_coordinator() {
+            coordinator.terminal_stop();
+        }
         self.ops.drop_all_plans();
         self.drafts.drop_all();
         // D.4a T74: the quit drops the store's key too.
@@ -1351,6 +1372,31 @@ impl Shell {
     /// fields themselves stay private.
     pub fn tray_wake(&self) -> TrayWake {
         self.tray_wake.clone()
+    }
+
+    /// Binds the close coordinator (WI-950): the optional cold handle the
+    /// explicit activation installs — never constructed by any pure
+    /// constructor here, and never started by this call. The settings saves
+    /// and the quit route through it once bound; the production adapter
+    /// holds only a weak root, so no Shell→root strong edge is created.
+    pub(crate) fn bind_close_coordinator(
+        &self,
+        coordinator: Option<Arc<crate::tray::close_core::policy::runtime::CloseCoordinator>>,
+    ) {
+        *self
+            .close_coordinator
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = coordinator;
+    }
+
+    /// The bound close coordinator, if any.
+    pub(crate) fn close_coordinator(
+        &self,
+    ) -> Option<Arc<crate::tray::close_core::policy::runtime::CloseCoordinator>> {
+        self.close_coordinator
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Binds the tray's fact source ONCE and starts its owned loop (WI-926).

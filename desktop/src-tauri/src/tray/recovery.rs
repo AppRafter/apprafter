@@ -486,11 +486,32 @@ struct Shared {
     quit: Arc<dyn Fn() + Send + Sync>,
     now: Arc<dyn Fn() -> Instant + Send + Sync>,
     running: AtomicBool,
+    /// The optional coalesced wake hook (WI-950 continuation): fired
+    /// OUTSIDE the leaf guard whenever the pending fact may have
+    /// changed, so a parked close-coordinator job can revalidate on the
+    /// actual event. The hook capability is sender-shaped — the
+    /// coordinator hands only a doorbell sender, never an Arc back into
+    /// itself, so no cycle and no second occupancy authority exists.
+    hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Shared {
     fn lock_leaf(&self) -> MutexGuard<'_, Leaf> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Fires the wake hook, if bound, OUTSIDE every guard. A hook panic
+    /// is caught — it must never take the actor down nor suppress the
+    /// notify that already ran.
+    fn fire_hook(&self) {
+        let hook = self
+            .hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook()));
+        }
     }
 
     fn instant(&self) -> Instant {
@@ -602,6 +623,9 @@ impl Shared {
         leaf.complete(episode, job, outcome, self.instant());
         drop(leaf);
         self.wake.notify_all();
+        // The pending fact may have changed (a consumed demand, a freed
+        // reservation): the wake hook fires here, outside the leaf.
+        self.fire_hook();
     }
 }
 
@@ -613,6 +637,10 @@ pub struct RecoveryHandle {
     shared: Arc<Shared>,
 }
 
+/// Why a second wake hook was refused: one hook, bound once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WakeHookAlreadyBound;
+
 impl RecoveryHandle {
     /// Arms the latest recovery demand and, from idle, opens the episode.
     /// `false` when terminal: the loss is honestly not recoverable here,
@@ -623,7 +651,49 @@ impl RecoveryHandle {
         let armed = leaf.request(self.shared.instant());
         drop(leaf);
         self.shared.wake.notify_all();
+        // A new demand is a pending-fact change: the wake hook fires
+        // here, outside the leaf guard.
+        if armed {
+            self.shared.fire_hook();
+        }
         armed
+    }
+
+    /// The read-only recovery-pending fact (WI-950 continuation): an
+    /// open episode, an occupied physical job reservation, or a retained
+    /// demand — all three read from ONE leaf snapshot under the actor's
+    /// single mutex, so the answer is one coherent instant. Terminal is
+    /// deliberately NOT consulted here (the caller checks it
+    /// independently): retained occupancy and demand stay truthful even
+    /// after a terminal signal, exactly as the leaf retains them. No
+    /// scheduling, budget, attempt-count or reservation change; no wake
+    /// and no callback.
+    pub fn pending(&self) -> bool {
+        let leaf = self.shared.lock_leaf();
+        matches!(leaf.phase, Phase::Episode { .. }) || leaf.job.is_some() || leaf.demand
+    }
+
+    /// Binds the coalesced wake hook (WI-950 continuation), once: the
+    /// actor fires it OUTSIDE the leaf guard whenever the pending fact
+    /// may have changed (a completion, a new demand, the terminal
+    /// signal), so an event-driven retry can revalidate without polling
+    /// and without any second scheduling authority. The hook capability
+    /// is the caller's own sender-shaped closure; the actor retains no
+    /// identity of its own through it. A second bind is refused.
+    pub fn set_wake_hook(
+        &self,
+        hook: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<(), WakeHookAlreadyBound> {
+        let mut slot = self
+            .shared
+            .hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if slot.is_some() {
+            return Err(WakeHookAlreadyBound);
+        }
+        *slot = Some(hook);
+        Ok(())
     }
 
     /// The terminal fact: no later demand, completion or effect acts. The
@@ -633,6 +703,9 @@ impl RecoveryHandle {
         leaf.close_terminal();
         drop(leaf);
         self.shared.wake.notify_all();
+        // Retained occupancy/demand is unchanged by the terminal fact
+        // itself, but a waiter on the pending fact still revalidates.
+        self.shared.fire_hook();
     }
 }
 
@@ -662,6 +735,7 @@ impl RecoveryActor {
             quit,
             now,
             running: AtomicBool::new(false),
+            hook: Mutex::new(None),
         });
         if shared
             .running

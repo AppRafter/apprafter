@@ -15,6 +15,7 @@ pub mod harden;
 pub mod lock;
 pub mod lock_ops;
 pub mod menu;
+pub mod native_close;
 pub mod native_kube_cache_retirement;
 pub mod native_runtime_paths;
 pub mod native_runtime_privacy;

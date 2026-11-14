@@ -1,0 +1,1128 @@
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+//! The dormant close coordinator runtime (WI-950): a cold
+//! [`CloseCoordinator`] handle over the delivered [`CloseCore`] policy
+//! and one explicitly started, one-shot, serialized executor thread. The
+//! constructor starts nothing; [`CloseCoordinator::start`] reserves the
+//! executor's lifetime BEFORE the thread spawn and a failed or uncertain
+//! stop never respawns. One proof lane and one bounded, coalesced
+//! request mailbox serve every close — never a task per close.
+//!
+//! The executor drives the landed policy exactly: Proof1's absolute
+//! two-second budget starts at ask admission (queue, setup and the
+//! proof future included), `begin_sample` runs BEFORE any foreign
+//! classification and `commit_sample` AFTER it, Continue reserves
+//! synchronously before any blocking job is scheduled, the single
+//! persistence job does the real settings write off the main thread
+//! with no leaf, handle or root guard held across it, and the sealed
+//! R7 [`queue_job`]/[`MainJob`]/[`MainParking`] handoff keeps exactly
+//! one outstanding physical main job across invalidations, deadlines,
+//! stalled dispatches and stop. A current refusal, expiry, disabled or
+//! non-primary gate requests the EXISTING app quit through the real
+//! [`QuitGrant`]; stale, superseded, cancelled or missing work never
+//! quits and never hides.
+//!
+//! Everything native arrives through the [`CloseEffects`] adapter: the
+//! production one (`crate::native_close`) holds only a
+//! `Weak<NativeUiRoot>` plus the retained notifier tray owner, and the
+//! owned fixtures script it. No IPC registration, no close-requested
+//! interception, no automatic startup happens here — the future WI-898
+//! handlers are these Rust methods, and each returns a truthful
+//! receipt so the UI can keep Cancel and Quit reachable.
+
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::native_ui::{MainDispatchRefused, MainThreadJob};
+use crate::settings::TrayCloseSettings;
+use crate::tray::close_core::{CloseCore, NoticeToken, OpHandle, PersistReservation};
+use crate::tray::policy::{Permit, ProofFact};
+use crate::tray::policy_seam::{CheckOrigin, CloseCheck, NativeSeam};
+
+use super::main::{MainDecision, MainSamples};
+use super::park::{queue_job, try_return, MainJob, MainParking, QueueJob, ReturnSend};
+use super::persist::{ContinueDecision, WriteAdmission, WriteDecision, WriteResult};
+use super::sampling::{
+    ExpiryDecision, OperationWatch, ProofAssessment, ProofDecision, ReadyProof, SampleStart,
+};
+use super::{AskOutcome, QuitGrant, Stage};
+
+/// Proof1's absolute budget, stamped once at ask admission; queue,
+/// setup and the whole proof future run inside it. Proof2 receives its
+/// own fresh budget from the landed persistence policy.
+const ASK_BUDGET: Duration = Duration::from_secs(2);
+
+/// The bounded request mailbox. With one proof lane and one persistence
+/// slot the honest steady state is one queued ask and one queued
+/// persistence job; the bound only refuses runaway growth, and a newer
+/// ask replaces an older queued one (the leaf supersedes it anyway).
+const MAILBOX_BOUND: usize = 16;
+
+/// The real slice one bounded future wait parks between deadline
+/// re-observations. The park is only a wait: the deadline VERDICT is
+/// always the injected clock's, never a second clock authority.
+const WAIT_SLICE: Duration = Duration::from_millis(20);
+
+/// The exact pairing a proof keeps: the [`CloseCheck`] the seam
+/// settled and the VERY seam `Arc` that settled it, so the later hide
+/// admission validates the permit against the same seam — never
+/// against whatever is installed by then, and never against a cached
+/// capability word.
+pub(crate) struct PairedCheck {
+    /// The settled check (fact, permit, site-assigned origin).
+    pub(crate) check: CloseCheck,
+    /// The exact seam the check came from.
+    pub(crate) seam: Arc<dyn NativeSeam>,
+}
+
+/// One bounded proof future: resolves to the paired check, or `None`
+/// when the seam could not produce one.
+pub(crate) type ProofFuture = Pin<Box<dyn Future<Output = Option<PairedCheck>> + Send>>;
+
+/// The adapter seam between the executor and everything native: fresh
+/// facts, the paired proof future, the main-thread dispatch, the
+/// guarded hide, the recovery demand over the real WI-949 handle, the
+/// blocking settings acknowledgement and the app's existing quit. The
+/// production adapter is `crate::native_close`; the owned fixtures
+/// script this trait. Every method must be safe to call from the
+/// executor thread or the dispatched main-thread job and none may hold
+/// a coordinator guard.
+pub(crate) trait CloseEffects: Send + Sync + 'static {
+    /// The cache-only settings projection — never the store's writer
+    /// mutex, never a file read.
+    fn settings(&self) -> TrayCloseSettings;
+
+    /// The retained notifier tray owner's live fact — never a Primary
+    /// sample and never a service-ok shorthand.
+    fn owner_live(&self) -> bool;
+
+    /// The shell's quitting fact.
+    fn shell_quitting(&self) -> bool;
+
+    /// The recovery actor's pending fact (episode, occupied job or
+    /// retained demand) from the real WI-949 handle's producer.
+    fn recovery_pending(&self) -> bool;
+
+    /// One bounded fresh-close check from the installed seam, paired
+    /// with that exact seam `Arc`. `None` when no seam can produce one.
+    fn fresh_close_check(&self, budget: Duration) -> Option<ProofFuture>;
+
+    /// The main-thread dispatch for the one queued main job.
+    fn dispatch_main(&self, job: MainThreadJob) -> Result<(), MainDispatchRefused>;
+
+    /// The guarded window hide. `Err` carries the honest refusal; a
+    /// failed or refused hide must keep recovery reachable.
+    fn hide(&self) -> Result<(), String>;
+
+    /// Arms the recovery demand over the actual WI-949 handle.
+    fn request_recovery(&self);
+
+    /// Arms the coalesced recovery wake: the adapter binds this
+    /// sender-shaped hook to the REAL recovery handle, so the executor
+    /// revalidates a parked main job when the recovery pending fact
+    /// changes (a completion, a new demand, the terminal signal). The
+    /// hook holds only this sender capability — never an Arc back into
+    /// the coordinator — so no cycle and no second occupancy authority
+    /// exists.
+    fn arm_recovery_wake(&self, wake: Arc<dyn Fn() + Send + Sync>);
+
+    /// The real blocking settings acknowledgement, run off the main
+    /// thread with no leaf, handle or root guard held across it.
+    fn acknowledge_notice(&self) -> WriteResult;
+
+    /// Consumes the one-shot quit grant through the app's existing
+    /// quit flow. Dropping a grant would be silently losing the quit.
+    fn quit(&self, grant: QuitGrant);
+}
+
+/// One executor signal. `Ask` and `Persist` carry the leaf-admitted
+/// work (the persistence one carries the physical reservation guard);
+/// `Stop` is the one-shot shutdown. No `Debug`: the guards have none.
+enum Signal {
+    Ask {
+        handle: OpHandle,
+        deadline: Instant,
+    },
+    Persist {
+        reservation: PersistReservation,
+        handle: OpHandle,
+    },
+    Stop,
+}
+
+/// The doorbell is a PLAIN unit wake: the semantic facts it may stand
+/// for — a recovery pending-fact change and a completed disposal — are
+/// carried DURABLY in the two wake flags the actor re-reads on every
+/// pass, so a hint dropped by coalescing (capacity one, try_send fail)
+/// can never lose eligibility or a release notification (supervisor
+/// correction v2; GOTCHA-759). What each fact may DO stays separated:
+/// a recovery fact change may re-dispatch a held job; a completion
+/// fact may only retry a retained Busy proof.
+
+/// The mailbox the executor owns one end of and every handler the
+/// other: the bounded signal queue plus the capacity-one doorbell whose
+/// full try-send IS the coalescing.
+struct CoordinatorMailbox {
+    queue: Arc<Mutex<VecDeque<Signal>>>,
+    doorbell: mpsc::SyncSender<()>,
+    /// False once the executor thread has ended — by stop, disconnect
+    /// or unwind; a handler that sees false answers truthfully and the
+    /// lifetime latch is never re-armed.
+    alive: Arc<AtomicBool>,
+}
+
+/// Why [`CloseCoordinator::start`] refused: the one-shot lifetime was
+/// already reserved (never respawned), or the thread could not spawn
+/// (the reservation is still spent).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CoordinatorStartRefusal {
+    AlreadyStarted,
+    SpawnFailed,
+}
+
+/// The truthful [`CloseCoordinator::ask`] receipt: what the leaf
+/// admitted and what the executor will (or definitively will not) do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AskReceipt {
+    /// Admitted; the serialized executor runs the proof against the
+    /// absolute budget.
+    Submitted,
+    /// The leaf refused: no proof will run.
+    Dead,
+    /// This ask consumed the one-shot quit grant; the app quit was
+    /// requested through the adapter.
+    Quit,
+    /// The executor is not running (never started, stopped, or ended).
+    NotRunning,
+    /// Admitted, then the executor could not take it (it ended between
+    /// the liveness check and the submit). The pipeline stays
+    /// cancellable; nothing will run this proof.
+    Lost,
+}
+
+/// The truthful [`CloseCoordinator::continue_notice`] receipt: the
+/// synchronous reservation outcome and what was (or was not) submitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContinueReceipt {
+    /// Reserved synchronously; the single physical persistence job was
+    /// submitted with the owning guard moved into it.
+    Reserved,
+    /// This token was already acknowledged once; nothing submitted.
+    AlreadyAccepted,
+    /// The one persistence job is occupied; nothing submitted
+    /// (retryable — Busy preserves the Notice and any occupied job).
+    Busy,
+    /// Unknown, stale, cancelled or terminal token; nothing submitted.
+    Dead,
+    /// The executor is not running; nothing was reserved into a job.
+    NotRunning,
+    /// Caused exhaustion granted the quit; the app quit was requested
+    /// through the adapter.
+    Quit,
+    /// Reserved, then the executor could not take it: the reservation
+    /// was dropped (the physical slot released), the write did not
+    /// happen, and the pipeline stays retryable.
+    Lost,
+}
+
+/// Marks the executor thread's end — by ordinary return, stop,
+/// disconnect or unwind — so handlers answer truthfully after it.
+struct AliveGuard(Arc<AtomicBool>);
+
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// The cold coordinator handle over the delivered close core and one
+/// effects adapter. The constructor starts nothing.
+pub(crate) struct CloseCoordinator {
+    core: Arc<CloseCore>,
+    effects: Arc<dyn CloseEffects>,
+    /// The one monotonic clock the whole executor judges deadlines by —
+    /// the leaf's stamped instants and every revalidation read it; no
+    /// second clock authority exists.
+    now: Arc<dyn Fn() -> Instant + Send + Sync>,
+    /// `Some` while the executor runs: the mailbox its handlers submit
+    /// through. Taken by the one-shot stop; dropping the last sender
+    /// disconnects the executor.
+    inner: Mutex<Option<CoordinatorMailbox>>,
+    /// The DURABLE wake facts (supervisor correction v2): set by the
+    /// recovery hook and by every disposal's notification, swapped
+    /// false by the actor's pass top — a prompt wake coalesced away by
+    /// a full doorbell can never lose either fact.
+    recovery_wake_pending: Arc<AtomicBool>,
+    completion_wake_pending: Arc<AtomicBool>,
+    /// cfg(test) causal barrier: when armed, the actor BLOCKS here —
+    /// before its drain and fact snapshot — until the fixture releases
+    /// it, so doorbell fills and disposals can be ordered
+    /// deterministically. No production authority.
+    #[cfg(test)]
+    test_barrier: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// cfg(test) causal counters: the retained-Busy assignments and the
+    /// returned-ownership parks actually performed by the actor.
+    #[cfg(test)]
+    busy_retained: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    parked_returned: std::sync::atomic::AtomicUsize,
+    /// The one-shot lifetime latch, spent by `start` BEFORE the spawn:
+    /// a refused start, a failed spawn or a stop never respawns.
+    started: AtomicBool,
+}
+
+impl CloseCoordinator {
+    /// The cold handle: the delivered core, the effects adapter and the
+    /// one injected clock. No thread, no activation, no IPC.
+    pub(crate) fn new(
+        core: Arc<CloseCore>,
+        effects: Arc<dyn CloseEffects>,
+        now: Arc<dyn Fn() -> Instant + Send + Sync>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            core,
+            effects,
+            now,
+            inner: Mutex::new(None),
+            recovery_wake_pending: Arc::new(AtomicBool::new(false)),
+            completion_wake_pending: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            test_barrier: Mutex::new(None),
+            #[cfg(test)]
+            busy_retained: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            parked_returned: std::sync::atomic::AtomicUsize::new(0),
+            started: AtomicBool::new(false),
+        })
+    }
+
+    /// The explicit one-shot start: the lifetime latch is spent first,
+    /// then ONE serialized executor thread spawns owning the request
+    /// mailbox, the proof lane, the single persistence job and the R7
+    /// main-job parking. A failed spawn keeps the latch spent — no
+    /// respawn, ever.
+    pub(crate) fn start(self: &Arc<Self>) -> Result<(), CoordinatorStartRefusal> {
+        if self.started.swap(true, Ordering::SeqCst) {
+            return Err(CoordinatorStartRefusal::AlreadyStarted);
+        }
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let alive = Arc::new(AtomicBool::new(true));
+        let (doorbell, doorbell_rx) = mpsc::sync_channel::<()>(1);
+        // Arm the coalesced recovery wake BEFORE the spawn. The hook
+        // records the pending-fact change in a DURABLE flag FIRST and
+        // only then makes a best-effort prompt wake through THIS
+        // channel: a Recovery hint dropped by coalescing (a full
+        // doorbell — e.g. a job's own completion hint still queued)
+        // can never lose the eligibility change, because the actor
+        // re-reads the durable flag on every pass (requirement 1 of
+        // the five-part correction). The closure is sender/flag-shaped
+        // only — no Arc back into the coordinator.
+        let wake_flag = Arc::clone(&self.recovery_wake_pending);
+        let wake_doorbell = doorbell.clone();
+        self.effects.arm_recovery_wake(Arc::new(move || {
+            wake_flag.store(true, Ordering::Release);
+            let _ = wake_doorbell.try_send(());
+        }));
+        *self.lock_inner() = Some(CoordinatorMailbox {
+            queue: Arc::clone(&queue),
+            doorbell,
+            alive: Arc::clone(&alive),
+        });
+        let this = Arc::clone(self);
+        let spawned = thread::Builder::new()
+            .name("close-coordinator".into())
+            .spawn(move || {
+                let _alive = AliveGuard(alive);
+                this.serve(queue, doorbell_rx);
+            });
+        match spawned {
+            Ok(_) => Ok(()),
+            Err(_) => {
+                // The lifetime was spent; the honest state is a cold,
+                // never-respawning handle whose handlers answer
+                // NotRunning. The inner mailbox goes with it.
+                *self.lock_inner() = None;
+                Err(CoordinatorStartRefusal::SpawnFailed)
+            }
+        }
+    }
+
+    /// The cache-only current notice read: the leaf's own authority,
+    /// one guard, no foreign call. A token is visible only while the
+    /// leaf still holds the Notice stage and the retained token — an
+    /// external invalidation, a cancel or a terminal latch makes it
+    /// absent before any actor wakes.
+    pub(crate) fn current_notice(&self) -> Option<NoticeToken> {
+        let leaf = self.core.lock();
+        if leaf.terminal || !matches!(leaf.stage, Stage::Notice) {
+            return None;
+        }
+        leaf.current_token.map(|token| NoticeToken { token })
+    }
+
+    /// The native ask handler: admits the ask at the leaf (Proof1's
+    /// absolute budget starts HERE, at admission) and submits the
+    /// proof to the serialized executor. Every outcome is truthful —
+    /// `Lost` means admitted but unrunnable, so the UI keeps Cancel
+    /// and Quit reachable.
+    pub(crate) fn ask(&self) -> AskReceipt {
+        let now = (self.now)();
+        if !self.executor_running() {
+            return AskReceipt::NotRunning;
+        }
+        match self.core.begin_close_ask(ASK_BUDGET, now) {
+            AskOutcome::Asked {
+                handle, deadline, ..
+            } => {
+                if self.submit(Signal::Ask { handle, deadline }) {
+                    AskReceipt::Submitted
+                } else {
+                    AskReceipt::Lost
+                }
+            }
+            AskOutcome::Quit(grant) => {
+                self.effects.quit(grant);
+                AskReceipt::Quit
+            }
+            AskOutcome::Dead => AskReceipt::Dead,
+        }
+    }
+
+    /// The Continue handler: the REAL synchronous reservation happens
+    /// HERE, before any blocking job is scheduled — only
+    /// [`ContinueReceipt::Reserved`] moves the owning guard plus the
+    /// stamped handle into the ONE physical persistence job. Duplicate
+    /// and Busy submit nothing; stale tokens change nothing.
+    pub(crate) fn continue_notice(&self, token: NoticeToken) -> ContinueReceipt {
+        if !self.executor_running() {
+            return ContinueReceipt::NotRunning;
+        }
+        match CloseCore::continue_reserve(&self.core, token) {
+            ContinueDecision::Reserved {
+                reservation,
+                handle,
+            } => {
+                if self.submit(Signal::Persist {
+                    reservation,
+                    handle,
+                }) {
+                    ContinueReceipt::Reserved
+                } else {
+                    // Dropping the reservation releases the slot; the
+                    // write did not happen and the pipeline stays
+                    // retryable.
+                    ContinueReceipt::Lost
+                }
+            }
+            ContinueDecision::AlreadyAccepted => ContinueReceipt::AlreadyAccepted,
+            ContinueDecision::Busy => ContinueReceipt::Busy,
+            ContinueDecision::Quit(grant) => {
+                self.effects.quit(grant);
+                ContinueReceipt::Quit
+            }
+            ContinueDecision::Dead => ContinueReceipt::Dead,
+        }
+    }
+
+    /// The Cancel handler: logical cancellation at the leaf. Before
+    /// write admission it prevents the write; after admission it
+    /// cannot and must not promise a rollback — the admitted job keeps
+    /// its physical guard until its actual disposal, and its
+    /// completion is identity-checked `Dead` against the newer state.
+    pub(crate) fn cancel(&self, token: NoticeToken) -> bool {
+        self.core.cancel_notice(token)
+    }
+
+    /// The ordinary external-settings invalidation: the same leaf
+    /// authority the WI-948 producers use, synchronous, no wake
+    /// needed — the cached token is ineligible the instant this
+    /// returns.
+    pub(crate) fn invalidate_external(&self) -> bool {
+        self.core.invalidate_external()
+    }
+
+    /// The terminal stop: close admission TERMINALLY (never the
+    /// ordinary loss route) and take the executor's mailbox — the
+    /// one-shot shutdown. The actor drops any actually owned jobs
+    /// guard-free; a queued-but-stuck callback stays physically
+    /// occupied; nothing waits and nothing respawns.
+    pub(crate) fn terminal_stop(&self) {
+        self.core.invalidate_terminal_entry();
+        let inner = self.lock_inner().take();
+        if let Some(mailbox) = inner {
+            mailbox
+                .queue
+                .lock()
+                .expect("the signal queue")
+                .push_back(Signal::Stop);
+            let _ = mailbox.doorbell.try_send(());
+        }
+    }
+
+    /// The coalesced wake hint, fixture-only: fake-clock tests wake
+    /// the SAME clock's executor after advancing it — the real wait is
+    /// never a second clock authority. The hint is the Recovery kind:
+    /// it revalidates deadlines AND is the held job's legitimate
+    /// re-dispatch trigger, exactly like the real recovery hook.
+    #[cfg(test)]
+    pub(crate) fn test_wake(&self) {
+        let inner = self.lock_inner();
+        if let Some(mailbox) = inner.as_ref() {
+            let _ = mailbox.doorbell.try_send(());
+        }
+    }
+
+    /// The fixture-only COMPLETION hint was removed with the elapsed
+    /// quiet-window proof it supported (five-part correction,
+    /// requirement 1: causal service orderings only).
+
+    fn lock_inner(&self) -> MutexGuard<'_, Option<CoordinatorMailbox>> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the executor is actually serving: the one-shot lifetime
+    /// was started AND its thread has not ended (stop, disconnect or
+    /// unwind). A dead executor answers NotRunning truthfully — never a
+    /// Lost admission that nothing will ever run.
+    fn executor_running(&self) -> bool {
+        if !self.started.load(Ordering::Acquire) {
+            return false;
+        }
+        self.lock_inner()
+            .as_ref()
+            .is_some_and(|mailbox| mailbox.alive.load(Ordering::Acquire))
+    }
+
+    /// The bounded submit: push to the queue, ring the doorbell; a
+    /// full doorbell is the coalescing (the actor drains the whole
+    /// queue on any ring). A newer ask replaces an older queued one —
+    /// the leaf has superseded it already. `false` is the truthful
+    /// cannot-submit answer.
+    fn submit(&self, signal: Signal) -> bool {
+        let inner = self.lock_inner();
+        let Some(mailbox) = inner.as_ref() else {
+            return false;
+        };
+        if !mailbox.alive.load(Ordering::Acquire) {
+            return false;
+        }
+        {
+            let mut queue = mailbox.queue.lock().expect("the signal queue");
+            if matches!(signal, Signal::Ask { .. }) {
+                queue.retain(|queued| !matches!(queued, Signal::Ask { .. }));
+            }
+            if queue.len() >= MAILBOX_BOUND {
+                return false;
+            }
+            queue.push_back(signal);
+        }
+        let _ = mailbox.doorbell.try_send(());
+        true
+    }
+
+    /// The doorbell sender cloned BEFORE a dispatch, so the dispatched
+    /// job never locks the coordinator's inner mutex.
+    fn doorbell_sender(&self) -> Option<mpsc::SyncSender<()>> {
+        self.lock_inner()
+            .as_ref()
+            .map(|mailbox| mailbox.doorbell.clone())
+    }
+
+    /// The durable completion flag handle for this pass's disposals.
+    fn completion_flag_sender(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.completion_wake_pending)
+    }
+
+    /// Arms the cfg(test) causal barrier: the actor BLOCKS at its next
+    /// pass top — before its drain and fact snapshot — until the
+    /// barrier closure returns. Fixture-owned causality only.
+    #[cfg(test)]
+    pub(crate) fn arm_test_barrier(&self, barrier: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .test_barrier
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(barrier);
+    }
+
+    /// The observed retained-Busy assignments (cfg(test) causal count).
+    #[cfg(test)]
+    pub(crate) fn busy_retained(&self) -> usize {
+        self.busy_retained.load(Ordering::SeqCst)
+    }
+
+    /// The observed returned-ownership parks (cfg(test) causal count).
+    #[cfg(test)]
+    pub(crate) fn parked_returned(&self) -> usize {
+        self.parked_returned.load(Ordering::SeqCst)
+    }
+
+    /// Runs the armed cfg(test) barrier, if any: the closure BLOCKS
+    /// the actor thread until the fixture releases it.
+    #[cfg(test)]
+    fn test_barrier_wait(&self) {
+        let barrier = self
+            .test_barrier
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(barrier) = barrier {
+            barrier();
+        }
+    }
+
+    /// The serialized executor: one loop owning the mailbox, the proof
+    /// lane, the single persistence job and the R7 main-job parking.
+    /// It parks on the doorbell between deadlines — never a busy spin,
+    /// never a UI wait loop, never a duplicate job.
+    fn serve(
+        self: Arc<Self>,
+        queue: Arc<Mutex<VecDeque<Signal>>>,
+        doorbell_rx: mpsc::Receiver<()>,
+    ) {
+        let mut parking = MainParking::new();
+        let mut in_flight: Option<OperationWatch> = None;
+        let mut busy: Option<(ReadyProof, MainPayload)> = None;
+        let mut parked_deadline: Option<Instant> = None;
+        // The two wake facts are consumed separately (supervisor
+        // correction v1, requirement 1): a Completion fact retries a
+        // retained Busy proof; ONLY a Recovery fact change — or the
+        // parked job's own stored deadline — may re-dispatch a held
+        // job. Neither persists past its consumer, and both are
+        // re-read from their durable flags at every pass top.
+        let mut wake_completion = false;
+        let mut wake_recovery = false;
+        'serve: loop {
+            let now = (self.now)();
+            // Deadline revalidation for the dispatched main job the
+            // actor does NOT own: a non-owning observation only — the
+            // core's expire admits the one current quit once; logical
+            // expiry never claims native completion.
+            if let Some(watch) = in_flight {
+                let (_, deadline) = watch.parts();
+                if now >= deadline {
+                    match self.core.expire(watch, now) {
+                        ExpiryDecision::Quit(grant) => self.effects.quit(grant),
+                        _ => {}
+                    }
+                    in_flight = None;
+                }
+            }
+            // DRAIN BEFORE THE FACT SNAPSHOT (supervisor correction
+            // v4): every queued prompt is consumed here, BEFORE the
+            // durable flags are snapshotted — a prompt drained after
+            // the snapshot but before blocking could eat the only wake
+            // for a fact the snapshot had not yet read. The doorbell is
+            // ONLY a prompt; the flags below are authoritative.
+            //
+            // cfg(test) causal barrier FIRST, at the ACTUAL Busy-
+            // retention / pre-drain boundary: when armed, the actor
+            // BLOCKS here — after the previous pass retained the Busy
+            // proof and before this pass's drain and snapshot — so a
+            // fixture can fill the doorbell and dispose queued work
+            // while the actor provably cannot consume either.
+            #[cfg(test)]
+            self.test_barrier_wait();
+            while doorbell_rx.try_recv().is_ok() {}
+            // THE FACT SNAPSHOT: read AFTER the drain, BEFORE parking.
+            // The facts are DURABLE: the recovery hook and every
+            // disposal record their fact first and only then ring a
+            // prompt, so every interleaving is loss-free: a producer
+            // that stored-and-rang before this snapshot is read here;
+            // a producer arriving after it either queues a prompt (the
+            // wake reaches recv and the next pass re-reads the flags)
+            // or its prompt is dropped while the flag stays set — and
+            // the parked/next pass re-reads it. No prompt can be eaten
+            // after this snapshot without its fact being re-read before
+            // the actor can block.
+            if self.recovery_wake_pending.swap(false, Ordering::AcqRel) {
+                wake_recovery = true;
+            }
+            if self.completion_wake_pending.swap(false, Ordering::AcqRel) {
+                wake_completion = true;
+            }
+            // A Held job returned through the capacity-one channel:
+            // park the SAME job and track its stored deadline — the
+            // ownership moved callback → channel → actor, and the
+            // parked deadline is the actor's own revalidation bound.
+            if let Some(job) = parking.take_returned() {
+                parked_deadline = Some(job.deadline());
+                parking.give(job);
+                #[cfg(test)]
+                self.parked_returned.fetch_add(1, Ordering::SeqCst);
+            }
+            // The parked main job re-dispatches on a wake or on its
+            // own stored deadline — same guard, same op, same absolute
+            // deadline, never a second copy.
+            let held = parking.take_held();
+            if let Some(job) = held {
+                parked_deadline = None;
+                let due = now >= job.deadline();
+                if wake_recovery || due {
+                    wake_recovery = false;
+                    Actor {
+                        coord: &self,
+                        parking: &mut parking,
+                        in_flight: &mut in_flight,
+                        busy: &mut busy,
+                    }
+                    .dispatch_main(job);
+                } else {
+                    parked_deadline = Some(job.deadline());
+                    parking.give(job);
+                }
+            }
+            // A retained Busy proof retries only on a Completion
+            // hint: the old job's completion rang the doorbell, and
+            // the physical slot authority decides — never a duplicate.
+            if wake_completion {
+                wake_completion = false;
+                if let Some((proof, payload)) = busy.take() {
+                    match queue_job(&self.core, proof, payload, (self.now)()) {
+                        QueueJob::Queued(job) => Actor {
+                            coord: &self,
+                            parking: &mut parking,
+                            in_flight: &mut in_flight,
+                            busy: &mut busy,
+                        }
+                        .dispatch_main(job),
+                        QueueJob::Busy(proof, payload) => busy = Some((proof, payload)),
+                        QueueJob::Dead(payload) => drop(payload),
+                        QueueJob::Quit(grant, payload) => {
+                            drop(payload);
+                            self.effects.quit(grant);
+                        }
+                    }
+                }
+            }
+            // One mailbox signal per pass: the lane is serialized by
+            // construction. A queued request is durable in the queue —
+            // unlike the hints it never needs a flag.
+            let signal = queue.lock().expect("the signal queue").pop_front();
+            match signal {
+                Some(Signal::Stop) => break 'serve,
+                Some(Signal::Ask { handle, deadline }) => {
+                    Actor {
+                        coord: &self,
+                        parking: &mut parking,
+                        in_flight: &mut in_flight,
+                        busy: &mut busy,
+                    }
+                    .run_proof(handle, deadline);
+                    continue 'serve;
+                }
+                Some(Signal::Persist {
+                    reservation,
+                    handle,
+                }) => {
+                    Actor {
+                        coord: &self,
+                        parking: &mut parking,
+                        in_flight: &mut in_flight,
+                        busy: &mut busy,
+                    }
+                    .run_persist(reservation, handle);
+                    continue 'serve;
+                }
+                None => {}
+            }
+            // Park until the earliest deadline or the next hint. The
+            // wait duration is only a wait; every verdict reads the
+            // injected clock. No deadline at all parks blockingly —
+            // a human Notice or a blocked persistence carries no
+            // wall-time deadline.
+            match self.earliest_wait(parked_deadline, &in_flight, &queue, now) {
+                Some(wait) => match doorbell_rx.recv_timeout(wait) {
+                    // A bare wake: the durable flags read at the pass
+                    // top carry whatever fact it stood for.
+                    Ok(()) => {}
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break 'serve,
+                },
+                None => match doorbell_rx.recv() {
+                    // The only recv error is the disconnect: every
+                    // sender is gone (the one-shot stop or the whole
+                    // coordinator dropped).
+                    Ok(()) => {}
+                    Err(_) => break 'serve,
+                },
+            }
+        }
+        // Stop, disconnect or unwind: actually owned jobs drop here,
+        // guard-free — each disposal runs the identity-scoped abandon
+        // and releases its physical slot. A queued-but-stuck callback
+        // keeps its own occupancy; nothing waits for it.
+        drop(parking);
+        drop(queue);
+    }
+
+    /// The real wait until the earliest of: the in-flight watch's
+    /// deadline, a parked job's stored deadline, or a queued ask's
+    /// deadline — `None` waits indefinitely (a human Notice or a
+    /// blocked persistence carries no wall-time deadline).
+    fn earliest_wait(
+        &self,
+        parked_deadline: Option<Instant>,
+        in_flight: &Option<OperationWatch>,
+        queue: &Mutex<VecDeque<Signal>>,
+        now: Instant,
+    ) -> Option<Duration> {
+        let mut earliest: Option<Instant> = None;
+        let mut consider = |deadline: Instant| {
+            earliest = Some(match earliest {
+                Some(current) if current <= deadline => current,
+                _ => deadline,
+            });
+        };
+        if let Some(deadline) = parked_deadline {
+            consider(deadline);
+        }
+        if let Some(watch) = in_flight {
+            consider(watch.parts().1);
+        }
+        if let Ok(queue) = queue.try_lock() {
+            for signal in queue.iter() {
+                if let Signal::Ask { deadline, .. } = signal {
+                    consider(*deadline);
+                }
+            }
+        }
+        // An already-overdue deadline is ZERO: the wait returns at
+        // once and the loop top revalidates — never a blocking recv on
+        // expired work (NOTE-2516 finding 2).
+        match earliest {
+            Some(deadline) => Some(
+                deadline
+                    .checked_duration_since(now)
+                    .unwrap_or(Duration::ZERO),
+            ),
+            None => None,
+        }
+    }
+}
+
+/// The payload the sealed R7 job carries: the exact seam-plus-permit
+/// pairing the accepted proof earned, so the dispatched main-thread
+/// job validates admission against THAT seam — never a re-fetched or
+/// cached one. The watch is captured alongside, derived before the
+/// dispatch from the job's actual handle.
+pub(crate) struct MainPayload {
+    pairing: Option<(Arc<dyn NativeSeam>, Permit)>,
+}
+
+/// The executor's per-slice working state: the coordinator it serves
+/// plus the three single-slot ownership locations it moves work
+/// through.
+struct Actor<'a> {
+    coord: &'a Arc<CloseCoordinator>,
+    parking: &'a mut MainParking<MainPayload>,
+    in_flight: &'a mut Option<OperationWatch>,
+    busy: &'a mut Option<(ReadyProof, MainPayload)>,
+}
+
+impl<'a> Actor<'a> {
+    /// One proof (Proof1 or the fresh Proof2): `begin_sample` BEFORE
+    /// any foreign classification, the bounded proof future and the
+    /// fresh fact samples OUTSIDE the guard, `commit_sample` AFTER —
+    /// the core revalidates identity, token and the original deadline
+    /// there. Notice leaves the token in the leaf; Ready queues the
+    /// genuine main job through the sealed factory.
+    fn run_proof(&mut self, handle: OpHandle, deadline: Instant) {
+        let ticket = match self.coord.core.begin_sample(handle, (self.coord.now)()) {
+            SampleStart::Ticket(ticket) => ticket,
+            SampleStart::Quit(grant) => {
+                self.coord.effects.quit(grant);
+                return;
+            }
+            // Stale, superseded, cancelled or missing work: no reply,
+            // no hide, no quit.
+            SampleStart::Dead => return,
+        };
+        let (assessment, pairing) = self.assess(deadline);
+        match self
+            .coord
+            .core
+            .commit_sample(ticket, assessment, (self.coord.now)())
+        {
+            ProofDecision::Notice(_) => {}
+            ProofDecision::Ready(proof) => {
+                let now = (self.coord.now)();
+                self.queue_ready(proof, MainPayload { pairing }, now);
+            }
+            ProofDecision::Quit(grant) => self.coord.effects.quit(grant),
+            ProofDecision::Settled | ProofDecision::Dead => {}
+        }
+    }
+
+    /// The foreign classification between the two leaf guards: the
+    /// bounded future waits inside Proof1's absolute budget, the
+    /// site-assigned origin classifies the settlement, and a proved
+    /// answer re-validates its permit on the VERY seam that minted it.
+    /// Fresh fact samples ride the assessment; nothing is cached.
+    fn assess(
+        &self,
+        deadline: Instant,
+    ) -> (ProofAssessment, Option<(Arc<dyn NativeSeam>, Permit)>) {
+        let now = (self.coord.now)();
+        if now >= deadline {
+            // The commit's own deadline rule admits the current quit
+            // once; nothing was classified and nothing is fabricated.
+            return (ProofAssessment::Superseded, None);
+        }
+        let Some(future) = self.coord.effects.fresh_close_check(deadline - now) else {
+            // ABSENT CURRENT SEAM: no check could ever run for this
+            // still-current ask. The ask's own current refusal is the
+            // exact decision — commit_sample maps it through the
+            // one-shot latch to the actual QuitGrant — and the stale
+            // identity would still be `Dead` there with no effect. No
+            // Superseded producer provenance is invented here: nothing
+            // replaced this ask.
+            return (ProofAssessment::CurrentRefusal, None);
+        };
+        let paired = match wait_bounded(future, deadline, self.coord.now.as_ref()) {
+            Some(paired) => paired,
+            None => {
+                // The absolute budget passed before the future
+                // resolved: the commit's own deadline rule admits the
+                // current quit once; nothing was classified.
+                return (ProofAssessment::Superseded, None);
+            }
+        };
+        let Some(PairedCheck { check, seam }) = paired else {
+            // The seam produced no check for this current ask: the same
+            // current refusal as an absent seam — through the actual
+            // QuitGrant — with no invented replacement provenance.
+            return (ProofAssessment::CurrentRefusal, None);
+        };
+        let permit = check.permit;
+        let assessment = match check.origin {
+            CheckOrigin::Superseded => ProofAssessment::Superseded,
+            CheckOrigin::Current => match (check.fact, &permit) {
+                (ProofFact::Proved, Some(permit)) => ProofAssessment::Proved {
+                    admits: seam.admits(permit),
+                    enabled: self.coord.effects.settings().enabled,
+                    live: self.coord.effects.owner_live(),
+                    quitting: self.coord.effects.shell_quitting(),
+                    notice_seen: self.coord.effects.settings().notice_seen,
+                },
+                // A current negative, unknown, or a proved answer that
+                // delivered no permit: this check's own current
+                // refusal.
+                _ => ProofAssessment::CurrentRefusal,
+            },
+        };
+        (assessment, permit.map(|permit| (seam, permit)))
+    }
+
+    /// The single persistence job: `begin_write` admits at THIS
+    /// commit, before the blocking IO; the real settings
+    /// acknowledgement runs off the main thread with no leaf, handle
+    /// or root guard held across it; `finish_write` maps the outcome —
+    /// failure to the SAME-token Notice (retryable), success to a NEW
+    /// fresh Proof2 budget. A logical cancellation committed meanwhile
+    /// makes the completion an identity-checked `Dead` that claims no
+    /// rollback and leaves newer state untouched. The owning guard
+    /// releases only at this job's actual disposal.
+    fn run_persist(&mut self, reservation: PersistReservation, handle: OpHandle) {
+        // The reservation owns the physical slot for this whole job and
+        // releases it exactly at this job's actual disposal — this
+        // function's exit, unwind included.
+        let _job_guard = reservation;
+        match self.coord.core.begin_write(&handle) {
+            WriteAdmission::Admitted => {
+                let result = self.coord.effects.acknowledge_notice();
+                match self
+                    .coord
+                    .core
+                    .finish_write(&handle, result, (self.coord.now)())
+                {
+                    WriteDecision::Proof2 { handle, deadline } => {
+                        self.run_proof(handle, deadline);
+                    }
+                    WriteDecision::Notice(_) => {}
+                    WriteDecision::Quit(grant) => self.coord.effects.quit(grant),
+                    WriteDecision::NotAdmitted | WriteDecision::Dead => {}
+                }
+            }
+            // Invalidated between the reservation and this commit: no
+            // IO, the guard drops honestly with the job.
+            WriteAdmission::Duplicate | WriteAdmission::Dead => {}
+        }
+    }
+
+    /// The genuine Ready proof queues through the SEALED factory. Busy
+    /// retains the sole proof plus payload for a wake-driven retry
+    /// after the old job's actual drop; Dead drops the payload; Quit
+    /// consumes the causal grant.
+    fn queue_ready(&mut self, proof: ReadyProof, payload: MainPayload, now: Instant) {
+        match queue_job(&self.coord.core, proof, payload, now) {
+            QueueJob::Queued(job) => self.dispatch_main(job),
+            QueueJob::Busy(proof, payload) => {
+                *self.busy = Some((proof, payload));
+                #[cfg(test)]
+                self.coord.busy_retained.fetch_add(1, Ordering::SeqCst);
+            }
+            QueueJob::Dead(payload) => drop(payload),
+            QueueJob::Quit(grant, payload) => {
+                drop(payload);
+                self.coord.effects.quit(grant);
+            }
+        }
+    }
+
+    /// Dispatches ONE main job: the watch derives from the job's
+    /// actual handle BEFORE the dispatch; the callback owns the job,
+    /// samples the fresh paired admission and facts guard-free,
+    /// commits once, and on Held moves the SAME job into the
+    /// capacity-one return channel and returns immediately. The
+    /// completion hint follows DISPOSAL in every path — never the
+    /// other way round (supervisor blocker bf289039/GOTCHA-758): a
+    /// hint that rang before the owning drop could awaken a Busy
+    /// successor while the physical reservation was still held, with
+    /// no later release notification. A refused dispatch drops the
+    /// unaccepted closure — the honest guard-free disposal — and its
+    /// completion hint still rings, because that disposal too frees
+    /// nothing but must let a successor retry.
+    fn dispatch_main(&mut self, job: MainJob<MainPayload>) {
+        let doorbell = self.coord.doorbell_sender();
+        let completion_flag = self.coord.completion_flag_sender();
+        let Some(watch) = self.coord.core.operation_watch(job.handle()) else {
+            // The record vanished between the queue and here (a
+            // concurrent invalidation/supersession): the honest
+            // disposal FIRST — abandon, payload, reservation, slot —
+            // then the DURABLE completion notification, so a retained
+            // Busy successor learns the slot freed even if the prompt
+            // wake is coalesced away.
+            drop(job);
+            completion_flag.store(true, Ordering::Release);
+            ring(&doorbell);
+            return;
+        };
+        let return_tx = self.parking.return_sender();
+        let effects = Arc::clone(&self.coord.effects);
+        let core = Arc::clone(&self.coord.core);
+        let now = Arc::clone(&self.coord.now);
+        let hint_doorbell = doorbell.clone();
+        let completion_flag = self.coord.completion_flag_sender();
+        let hint_flag = completion_flag.clone();
+        let job_fn = move || {
+            // The decision scope is unwind-tracked: a panicking effect
+            // unwinds THROUGH the job's own drop (payload, the
+            // identity-scoped abandon, the owning reservation — the
+            // physical slot releases), the completion hint STILL
+            // follows that disposal, and only then the panic resumes
+            // honestly, unmasked. No disposal path — hide, quit,
+            // settle, dead, held return, refusal or unwind — leaves a
+            // retained Busy successor without a release notification
+            // (requirement 2 of the five-part correction).
+            let decision = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let pairing = job.payload().pairing.as_ref();
+                let samples = MainSamples {
+                    admits: pairing
+                        .map(|(seam, permit)| seam.admits(permit))
+                        .unwrap_or(false),
+                    enabled: effects.settings().enabled,
+                    live: effects.owner_live(),
+                    quitting: effects.shell_quitting(),
+                    recovery_pending: effects.recovery_pending(),
+                };
+                match core.main_commit(watch, samples, now()) {
+                    MainDecision::Hide => {
+                        // A failed hide keeps recovery reachable through
+                        // the actual handle; the honest outcome stands.
+                        if effects.hide().is_err() {
+                            effects.request_recovery();
+                        }
+                    }
+                    MainDecision::Quit(grant) => effects.quit(grant),
+                    MainDecision::Held => match try_return(&return_tx, job) {
+                        ReturnSend::Returned => {}
+                        // The actor side is gone or already occupied: the
+                        // actual job comes home for guard-free disposal.
+                        ReturnSend::Full(job) | ReturnSend::Disconnected(job) => drop(job),
+                    },
+                    MainDecision::Settled | MainDecision::Dead => {}
+                }
+            }));
+            // The scope above has ENDED — by completion, refusal or
+            // unwind: for every disposal outcome the payload, the
+            // abandon and the owning reservation have all dropped — the
+            // physical slot is already released when this notification
+            // records, so a Busy successor awakened by it can never
+            // observe stale occupancy. For a Held return nothing was
+            // disposed (the ownership moved into the channel) and this
+            // notification only asks the actor to park the job — it
+            // can never re-dispatch one. The fact is DURABLE: the flag
+            // survives a doorbell coalesced away by an unconsumed
+            // recovery hint (supervisor correction v2).
+            hint_flag.store(true, Ordering::Release);
+            ring(&hint_doorbell);
+            if let Err(payload) = decision {
+                std::panic::resume_unwind(payload);
+            }
+        };
+        match self.coord.effects.dispatch_main(Box::new(job_fn)) {
+            Ok(()) => *self.in_flight = Some(watch),
+            // The closure — and the job it owns — dropped in the
+            // caller frame: the refusal disposal happened, so the
+            // DURABLE completion notification still follows it and a
+            // retained Busy successor learns the slot freed even if
+            // the prompt wake is coalesced away.
+            Err(_) => {
+                completion_flag.store(true, Ordering::Release);
+                ring(&doorbell);
+            }
+        }
+    }
+}
+
+/// Rings the doorbell wake, if the mailbox still exists.
+fn ring(hint: &Option<mpsc::SyncSender<()>>) {
+    let _ = hint.as_ref().map(|tx| tx.try_send(()));
+}
+
+/// Waits for one bounded future until the injected clock's deadline.
+/// The parks are only waits — each wakes on the future's own waker or
+/// after one bounded slice to re-observe the SAME injected clock. The
+/// verdict (deadline passed) is the clock's alone; an unfinished
+/// future is abandoned, never forced to completion.
+fn wait_bounded<T>(
+    mut future: Pin<Box<dyn Future<Output = T> + Send>>,
+    deadline: Instant,
+    now: &(dyn Fn() -> Instant + Send + Sync),
+) -> Option<T> {
+    struct ThreadWaker(thread::Thread);
+
+    impl std::task::Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    loop {
+        if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+            return Some(value);
+        }
+        let current = now();
+        if current >= deadline {
+            return None;
+        }
+        let remaining = deadline - current;
+        thread::park_timeout(remaining.min(WAIT_SLICE));
+    }
+}
+
+#[cfg(test)]
+#[path = "close_runtime_tests.rs"]
+mod tests;

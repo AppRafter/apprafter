@@ -263,6 +263,13 @@ impl<R: Runtime> NativeUiRoot<R> {
         Arc::clone(&self.close)
     }
 
+    /// The one long-term app handle, for the adapters that ride the
+    /// weak root and upgrade for one bounded operation. Never retained
+    /// beyond the call.
+    pub fn app_handle(&self) -> &AppHandle<R> {
+        &self.app
+    }
+
     /// The recovery handle, once started.
     pub fn recovery(&self) -> Option<RecoveryHandle> {
         self.recovery.get().cloned()
@@ -272,6 +279,19 @@ impl<R: Runtime> NativeUiRoot<R> {
         self.recovery
             .set(handle)
             .map_err(|_| NativeUiError::AlreadyBound)
+    }
+
+    /// Test-only binding of an ALREADY-STARTED real recovery actor's
+    /// handle (the owned-fixture form of the production order, which
+    /// binds via [`start_recovery`]): the coordinator adapter reads the
+    /// REAL handle through the root. No production caller; the handle
+    /// is the actor's own, never forged.
+    #[cfg(test)]
+    pub(crate) fn set_recovery_for_test(
+        &self,
+        handle: RecoveryHandle,
+    ) -> Result<(), NativeUiError> {
+        self.set_recovery(handle)
     }
 }
 

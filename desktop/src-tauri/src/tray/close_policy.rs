@@ -174,6 +174,14 @@ pub(crate) mod main;
 #[path = "close_policy_park.rs"]
 pub(crate) mod park;
 
+/// The dormant close coordinator runtime (WI-950): the cold handle, the
+/// one-shot serialized executor and the [`CloseEffects`] adapter seam,
+/// a `pub(crate)` child of the policy subtree so the R7 sealed
+/// `queue_job`/`MainJob`/`MainParking` APIs remain its legitimate
+/// access — no duplicate job, reservation or identity authority.
+#[path = "close_runtime.rs"]
+pub(crate) mod runtime;
+
 #[cfg(test)]
 #[path = "close_policy_state_tests.rs"]
 mod tests;
