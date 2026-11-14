@@ -170,6 +170,12 @@ pub type SessionCallback = Box<dyn Fn(SessionEvent) + Send>;
 /// ([`ShellExtras::on_store_change`]).
 pub type StoreNotice = Box<dyn Fn(&SecretsInfo) + Send + Sync>;
 
+/// What the shell calls once a committed settings change actually invalidated a live close
+/// pipeline ([`ShellExtras::on_tray_invalidation`], WI-951 correction v2): the payloadless
+/// tray hint the page re-reads [`TrayInfo`](apprafter_desktop_ipc::TrayInfo) from. No payload:
+/// the callback reenters the cached read itself.
+pub type TrayInvalidationNotice = Box<dyn Fn() + Send + Sync>;
+
 /// What only the running app knows of itself, and how it tells the page the store changed, given
 /// to [`Shell::new_with`] (`lib.rs`); every test's shell takes the default — nothing hardened, so
 /// nothing claimed, and nobody told.
@@ -190,6 +196,13 @@ pub struct ShellExtras {
     /// (D.4a F17; [`Shell::recheck`]): the app emits [`STORE_CHANGED`]. Never under the lock
     /// machine's lock, nor under the re-read's own: it may call into the shell.
     pub on_store_change: StoreNotice,
+    /// Called once a committed settings change actually invalidated a live close pipeline
+    /// (WI-951 correction v2): the app emits the payloadless [`TRAY_CHANGED`], so the page
+    /// re-reads `tray_info` and learns its cached notice is gone. Called only after the
+    /// save committed and every store, lock-machine and close-core guard is released, and
+    /// only when a live pipeline was really killed — never on a failed save, never when
+    /// nothing was current. It may call into the shell.
+    pub on_tray_invalidation: TrayInvalidationNotice,
     /// The startup's live-read permission (B77, WI-808), computed once in `run` against
     /// the context it actually built. `None` — every fixture constructor's default —
     /// resolves at shell construction: fail closed in a development build, against the
@@ -213,6 +226,7 @@ impl Default for ShellExtras {
             clipboard: None,
             pager: Arc::new(OsPager),
             on_store_change: Box::new(|_| {}),
+            on_tray_invalidation: Box::new(|| {}),
             live_read_permission: None,
             #[cfg(test)]
             dispatcher: None,
@@ -1131,8 +1145,16 @@ impl Shell {
         // current close pipeline — the cached notice token becomes ineligible at
         // once, before any actor wakes, through the same leaf authority. A bound
         // coordinator routes there; unbound, there is nothing to invalidate.
-        if let Some(coordinator) = self.close_coordinator() {
-            coordinator.invalidate_external();
+        // WI-951 correction v2: when a live pipeline really was killed, the page
+        // hears the payloadless hint — the callback runs AFTER the save committed
+        // and every store, lock-machine and close-core guard above is released,
+        // and never on a failed save (it is reached only past the `?`) or when
+        // nothing was current (`invalidate_external` answered false).
+        if self
+            .close_coordinator()
+            .is_some_and(|coordinator| coordinator.invalidate_external())
+        {
+            (self.extras.on_tray_invalidation)();
         }
         Ok(self.settings.get())
     }
@@ -1712,6 +1734,11 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         commands::inbox_list,
         commands::inbox_mark,
         commands::inbox_mark_all_read,
+        // The tray (WI-951): the cached read and the first-close notice's
+        // reply. Both are allowed while locked so the first-close notice
+        // remains usable outside the unlocked shell.
+        commands::tray_info,
+        commands::tray_notice_reply,
     ]);
     let gate = cell.clone();
     let focus = cell.clone();

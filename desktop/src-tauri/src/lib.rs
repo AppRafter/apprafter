@@ -40,6 +40,7 @@ pub mod single_instance;
 pub mod target_ops;
 pub mod theme;
 pub mod tray;
+pub mod tray_commands;
 pub mod vault_access;
 pub mod window;
 pub mod window_visibility;
@@ -312,6 +313,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     root_slot.publish(Arc::clone(&root))?;
     let root_for_lock = Arc::downgrade(&root);
     let root_for_store = Arc::downgrade(&root);
+    let root_for_tray = Arc::downgrade(&root);
     let shell = app::Shell::new_with(
         settings,
         auth,
@@ -330,6 +332,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             on_store_change: Box::new(move |_| {
                 if let Some(root) = root_for_store.upgrade() {
                     native_ui::emit_store_changed(&root);
+                }
+            }),
+            // WI-951 correction v2: a settings commit that really killed a live
+            // close pipeline publishes the same payloadless tray hint — the
+            // callback reenters the cached read, so it fires only after every
+            // guard is released, over ITS OWN weak root (never a strong edge).
+            on_tray_invalidation: Box::new(move || {
+                if let Some(root) = root_for_tray.upgrade() {
+                    native_ui::emit_tray_changed(&root);
                 }
             }),
             live_read_permission: Some(live_read_permission),

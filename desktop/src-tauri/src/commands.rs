@@ -30,7 +30,7 @@ use apprafter_core::{SecretString, UiError};
 use apprafter_desktop_ipc::{
     AppInfo, CatalogueSourceArg, DraftId, InboxId, InboxItem, LiveRead, LockOffPlan, LockOnPlan,
     LockSectionInfo, LockState, NotifierInfo, OpEvent, OpId, OpSummary, PlanView, ReadId, Settings,
-    Subscribed, SubscriptionId, TargetAddArgs, Theme,
+    Subscribed, SubscriptionId, TargetAddArgs, Theme, TrayInfo, TrayNoticeChoice,
 };
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Runtime, State, Webview, WebviewWindow};
@@ -39,7 +39,7 @@ use zeroize::Zeroizing;
 use crate::app::{self, Shell};
 use crate::errors::{DesktopError, Refusal};
 use crate::ops::{panic_message, EventSink};
-use crate::{lock_ops, read_commands, target_ops, window};
+use crate::{lock_ops, read_commands, target_ops, tray_commands, window};
 
 type ShellState<'a> = State<'a, Arc<Shell>>;
 
@@ -683,6 +683,41 @@ pub async fn inbox_mark_all_read<R: Runtime>(
     on_shell_ui(&shell, |shell| read_commands::inbox_mark_all_read(shell))
         .await
         .inspect(|_| app::emit_inbox_changed(&app))
+}
+
+// The tray (overview §4.13; WI-951). The read answers the cache only; the
+// reply answers once the one admitted write actually settled, on the
+// blocking pool, with Cancel and Quit reachable the whole time. Both are
+// answered while locked — the first-close notice belongs to the window, not
+// to the unlock — and every other command's gate answer is unchanged.
+
+/// The tray's cached answer: whether this desktop can show its icon (and
+/// why not when it cannot), plus the pending first-close request while one
+/// exists. Cache only — it never probes, and it answers in every state,
+/// locked or not.
+#[tauri::command]
+pub async fn tray_info(shell: ShellState<'_>) -> Result<TrayInfo, UiError> {
+    on_shell_ok(&shell, |shell| tray_commands::tray_info(shell)).await
+}
+
+/// The user's answer to a first-close notice: `continue` asks
+/// close-to-tray (the engine re-probes before hiding), `cancel` takes the
+/// close back. The command answers only once the acknowledged write
+/// actually settled — a failed save is the retryable `settings_io` error,
+/// and a request that is no longer pending is refused safely; a cancelled
+/// but already-admitted write is never claimed as rolled back. Answered
+/// while locked too: the answer is the flow's own truth, not the page's.
+#[tauri::command]
+pub async fn tray_notice_reply<R: Runtime>(
+    app: AppHandle<R>,
+    shell: ShellState<'_>,
+    request_id: u32,
+    choice: TrayNoticeChoice,
+) -> Result<(), UiError> {
+    on_shell_ui(&shell, move |shell| {
+        tray_commands::reply(&app, shell, request_id, choice)
+    })
+    .await
 }
 
 #[cfg(test)]

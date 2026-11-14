@@ -34,7 +34,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -139,6 +139,14 @@ pub(crate) trait CloseEffects: Send + Sync + 'static {
     /// Consumes the one-shot quit grant through the app's existing
     /// quit flow. Dropping a grant would be silently losing the quit.
     fn quit(&self, grant: QuitGrant);
+
+    /// The payloadless tray invalidation for a Notice lifecycle change
+    /// this runtime itself drove (WI-951): a notice now awaiting its
+    /// answer, consumed into the hide path, retried after a failed
+    /// write, or gone. Implementations fire outside every guard and
+    /// hold only weak, non-owning handles. The default is silent, so
+    /// fixtures that script no tray facts keep their exact behavior.
+    fn tray_changed(&self) {}
 }
 
 /// One executor signal. `Ask` and `Persist` carry the leaf-admitted
@@ -231,6 +239,105 @@ pub(crate) enum ContinueReceipt {
     Lost,
 }
 
+/// The truthful admission of a wire reply's Continue (WI-951): either an
+/// observation of the admitted write's actual completion — for the first
+/// Reserved reply and for any duplicate (AlreadyAccepted) reply alike,
+/// which observe the SAME slot — or the receipt that says nothing was or
+/// will be submitted.
+#[derive(Clone)]
+pub(crate) enum ReplyAdmission {
+    /// Reserved: the write was admitted and submitted; observe its outcome.
+    Admitted(Arc<WriteSlot>),
+    /// AlreadyAccepted: the write for this request was admitted once
+    /// already; the duplicate observes the same outstanding outcome.
+    Duplicate(Arc<WriteSlot>),
+    /// Nothing was or will be submitted for this request; the receipt is
+    /// the whole truth (Dead, Busy, Lost, NotRunning, Quit, or an
+    /// AlreadyAccepted whose slot is already gone).
+    Refused(ContinueReceipt),
+}
+
+/// The outcome one admitted write settled with, as its waiting reply
+/// observes it (WI-951). Data only: the physical truth of the ONE
+/// acknowledged write, or the honest absence of one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteOutcome {
+    /// The acknowledged settings write succeeded.
+    Succeeded,
+    /// The acknowledged settings write failed; the same-token Notice is
+    /// retryable and the reply says so.
+    Failed,
+    /// This reply's request was no longer current at the job's disposal
+    /// (cancelled, invalidated or terminal): nothing is claimed — no
+    /// rollback of an admitted write, no success.
+    Superseded,
+    /// The coordinator stopped (or the submission was lost) before the
+    /// job could settle: the waiter is detached honestly.
+    Detached,
+}
+
+/// One admitted write's completion slot (WI-951): the narrow, bounded
+/// per-admitted-reply completion observation. Capacity one — the single
+/// physical persistence job guarantees at most one admitted write in
+/// flight — so the whole completion registry is one `Option` of this Arc,
+/// never a waiter map. A waiting reply holds the Arc alone and parks on
+/// this condvar guard-free: no leaf, coordinator or mailbox lock is held
+/// across a wait, so Cancel, settings loss and Quit stay reachable while
+/// it waits, and no UI or main thread ever blocks.
+pub(crate) struct WriteSlot {
+    /// The admitted operation's number: what `complete_write` matches.
+    op: u64,
+    /// The request id the reply knows: what `reply_slot` matches.
+    request_id: u32,
+    /// The one settle, absent until the job's disposal or a detach.
+    settled: Mutex<Option<WriteOutcome>>,
+    signal: Condvar,
+}
+
+impl WriteSlot {
+    /// The request id this slot's admitted write belongs to.
+    pub(crate) fn request_id(&self) -> u32 {
+        self.request_id
+    }
+
+    /// Whether this slot belongs to exactly that admitted operation:
+    /// the disposal record matches by the reservation's op number, so a
+    /// stale completion can never settle a newer slot.
+    fn op_matches(&self, op: u64) -> bool {
+        self.op == op
+    }
+
+    /// Waits, guard-free and without a deadline, for the write's actual
+    /// outcome. A real blocking settings write carries no invented
+    /// wall-time promise, so there is no poll loop and no arbitrary write
+    /// deadline; every settle and detach notifies this condvar.
+    pub(crate) fn wait(&self) -> WriteOutcome {
+        let mut settled = self.settled.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(outcome) = *settled {
+                return outcome;
+            }
+            settled = self
+                .signal
+                .wait(settled)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Records the one settle: first write wins, then every waiter wakes.
+    /// Called by the persist job at its disposal boundary and by the
+    /// detach paths, never under any leaf guard.
+    fn settle(&self, outcome: WriteOutcome) {
+        let mut settled = self.settled.lock().unwrap_or_else(PoisonError::into_inner);
+        if settled.is_some() {
+            return;
+        }
+        *settled = Some(outcome);
+        drop(settled);
+        self.signal.notify_all();
+    }
+}
+
 /// Marks the executor thread's end — by ordinary return, stop,
 /// disconnect or unwind — so handlers answer truthfully after it.
 struct AliveGuard(Arc<AtomicBool>);
@@ -238,6 +345,23 @@ struct AliveGuard(Arc<AtomicBool>);
 impl Drop for AliveGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Settles the completion registry at the executor thread's actual end —
+/// ordinary return, stop, disconnect or unwind (WI-951 correction v2).
+/// An actor death means queued persistence jobs will never run: their
+/// waiters detach here, honestly, as `Detached` — never a fabricated
+/// outcome. A job already settled keeps its outcome (first write wins),
+/// and a job still running settled its own shared slot at its disposal
+/// scope, so this finds nothing unsettled on the ordinary paths. The
+/// settle is condvar state only: no callback runs under any guard, and it
+/// cannot panic, so the guard cannot double-panic.
+struct ExecutorEndGuard(Arc<CloseCoordinator>);
+
+impl Drop for ExecutorEndGuard {
+    fn drop(&mut self) {
+        self.0.detach_writes();
     }
 }
 
@@ -254,6 +378,12 @@ pub(crate) struct CloseCoordinator {
     /// through. Taken by the one-shot stop; dropping the last sender
     /// disconnects the executor.
     inner: Mutex<Option<CoordinatorMailbox>>,
+    /// The one admitted write's completion slot (WI-951): `Some` from the
+    /// synchronous reservation until its job settles (or a detach), then
+    /// kept settled until the next reservation replaces it. Capacity one
+    /// by construction — the single persistence slot admits one job at a
+    /// time — so this is the whole completion registry, never a map.
+    writes: Mutex<Option<Arc<WriteSlot>>>,
     /// The DURABLE wake facts (supervisor correction v2): set by the
     /// recovery hook and by every disposal's notification, swapped
     /// false by the actor's pass top — a prompt wake coalesced away by
@@ -290,6 +420,7 @@ impl CloseCoordinator {
             effects,
             now,
             inner: Mutex::new(None),
+            writes: Mutex::new(None),
             recovery_wake_pending: Arc::new(AtomicBool::new(false)),
             completion_wake_pending: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -339,6 +470,11 @@ impl CloseCoordinator {
             .name("close-coordinator".into())
             .spawn(move || {
                 let _alive = AliveGuard(alive);
+                // The thread's actual end — stop, disconnect or unwind —
+                // settles the completion registry (WI-951 correction v2):
+                // queued persistence jobs a dead actor will never run
+                // detach their waiters here.
+                let _executor_end = ExecutorEndGuard(Arc::clone(&this));
                 this.serve(queue, doorbell_rx);
             });
         match spawned {
@@ -408,6 +544,12 @@ impl CloseCoordinator {
                 reservation,
                 handle,
             } => {
+                // The completion slot is registered BEFORE the submission,
+                // from the reservation's exact identity (WI-951): the reply
+                // that observes it can never miss its write. A lost
+                // submission detaches its own slot below — the write will
+                // not happen and no waiter waits for it in vain.
+                let slot = self.register_write_slot(handle.operation(), handle.notice_request());
                 if self.submit(Signal::Persist {
                     reservation,
                     handle,
@@ -417,6 +559,7 @@ impl CloseCoordinator {
                     // Dropping the reservation releases the slot; the
                     // write did not happen and the pipeline stays
                     // retryable.
+                    slot.settle(WriteOutcome::Detached);
                     ContinueReceipt::Lost
                 }
             }
@@ -439,6 +582,111 @@ impl CloseCoordinator {
         self.core.cancel_notice(token)
     }
 
+    /// The tray read's cached pending request id (WI-951): the
+    /// Notice-stage current token as the wire carries it, `None` when no
+    /// notice is pending. Cache only — one guard, no foreign call.
+    pub(crate) fn pending_request(&self) -> Option<u32> {
+        self.current_notice().map(|token| token.request_id())
+    }
+
+    /// The reply surface's nonforgeable conversion (WI-951): a raw wire
+    /// request id becomes a token only while the leaf currently retains
+    /// it, so a Cancel stays callable for the retained current/expected
+    /// token during Persisting — where the stage-gated cached read is
+    /// absent — and a stale or foreign id converts to nothing.
+    pub(crate) fn notice_for_request(&self, request_id: u32) -> Option<NoticeToken> {
+        self.core.retained_notice(request_id)
+    }
+
+    /// The reply surface's Continue admission (WI-951): the synchronous
+    /// reservation happens exactly as [`Self::continue_notice`] runs it —
+    /// before any IO is scheduled — and on `Reserved` the admitted
+    /// write's completion slot is already registered, so the reply can
+    /// observe the write's actual outcome guard-free. A duplicate
+    /// (AlreadyAccepted) observes the SAME outstanding slot; every other
+    /// receipt is refused as it stands, with no IO and no wait.
+    pub(crate) fn continue_reply(&self, request_id: u32) -> ReplyAdmission {
+        let Some(token) = self.notice_for_request(request_id) else {
+            return ReplyAdmission::Refused(ContinueReceipt::Dead);
+        };
+        match self.continue_notice(token) {
+            ContinueReceipt::Reserved => match self.reply_slot(request_id) {
+                Some(slot) => ReplyAdmission::Admitted(slot),
+                // The registration precedes the submission; this arm is
+                // unreachable and answers honestly regardless.
+                None => ReplyAdmission::Refused(ContinueReceipt::Lost),
+            },
+            ContinueReceipt::AlreadyAccepted => match self.reply_slot(request_id) {
+                Some(slot) => ReplyAdmission::Duplicate(slot),
+                None => ReplyAdmission::Refused(ContinueReceipt::AlreadyAccepted),
+            },
+            other => ReplyAdmission::Refused(other),
+        }
+    }
+
+    /// The registered completion slot for `request_id`, while its write
+    /// is outstanding or its settled outcome is still the registry's
+    /// newest entry.
+    pub(crate) fn reply_slot(&self, request_id: u32) -> Option<Arc<WriteSlot>> {
+        self.writes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .filter(|slot| slot.request_id() == request_id)
+    }
+
+    /// Registers the admitted write's completion slot as THE registry
+    /// entry, from the reservation's exact identity, BEFORE the job is
+    /// submitted. An unsettled predecessor cannot exist here (the single
+    /// persistence slot is occupied for its whole job), but a detached
+    /// or settled one may; settling it first loses nothing.
+    fn register_write_slot(&self, op: u64, request_id: Option<u32>) -> Arc<WriteSlot> {
+        // A persist reservation always carries its pipeline's minted
+        // token; `None` is unreachable here, and the never-minted zero is
+        // the honest sentinel that cannot collide with a real request.
+        let request_id = request_id.unwrap_or(0);
+        let slot = Arc::new(WriteSlot {
+            op,
+            request_id,
+            settled: Mutex::new(None),
+            signal: Condvar::new(),
+        });
+        let mut entry = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(previous) = entry.as_ref() {
+            previous.settle(WriteOutcome::Detached);
+        }
+        *entry = Some(Arc::clone(&slot));
+        slot
+    }
+
+    /// The persist job's disposal record (WI-951): settles THE matching
+    /// slot with the write's actual outcome — the physical truth of the
+    /// ONE acknowledged write, or the honest `Superseded` when the job's
+    /// logical completion was refused. Called outside every leaf guard,
+    /// after `finish_write` and before any follow-on proof runs, so a
+    /// waiting reply never waits on the hide.
+    fn complete_write(&self, handle: &OpHandle, outcome: WriteOutcome) {
+        let entry = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = entry.as_ref() {
+            if slot.op_matches(handle.operation()) {
+                slot.settle(outcome);
+            }
+        }
+    }
+
+    /// Detaches every unsettled completion wait honestly (WI-951): the
+    /// one-shot stop, a lost submission or a dropped coordinator means no
+    /// outcome is coming from this runtime. A job already settled keeps
+    /// its outcome; a job still running keeps its shared slot and still
+    /// settles it — first write wins, and a waiter released here has the
+    /// truthful `Detached` either way.
+    fn detach_writes(&self) {
+        let entry = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = entry.as_ref() {
+            slot.settle(WriteOutcome::Detached);
+        }
+    }
+
     /// The ordinary external-settings invalidation: the same leaf
     /// authority the WI-948 producers use, synchronous, no wake
     /// needed — the cached token is ineligible the instant this
@@ -454,6 +702,10 @@ impl CloseCoordinator {
     /// occupied; nothing waits and nothing respawns.
     pub(crate) fn terminal_stop(&self) {
         self.core.invalidate_terminal_entry();
+        // Queued persist jobs will never run: their waiters detach here,
+        // honestly (WI-951). A job still running keeps its shared slot
+        // and still settles it; a settled one is untouched.
+        self.detach_writes();
         let inner = self.lock_inner().take();
         if let Some(mailbox) = inner {
             mailbox
@@ -849,12 +1101,20 @@ impl<'a> Actor<'a> {
             .core
             .commit_sample(ticket, assessment, (self.coord.now)())
         {
-            ProofDecision::Notice(_) => {}
+            // The notice now awaits its answer: the page hears the
+            // payloadless hint outside every guard (WI-951).
+            ProofDecision::Notice(_) => self.coord.effects.tray_changed(),
             ProofDecision::Ready(proof) => {
+                // The notice is consumed into the hide path: the page
+                // hears it (WI-951) before the job queues.
+                self.coord.effects.tray_changed();
                 let now = (self.coord.now)();
                 self.queue_ready(proof, MainPayload { pairing }, now);
             }
-            ProofDecision::Quit(grant) => self.coord.effects.quit(grant),
+            ProofDecision::Quit(grant) => {
+                self.coord.effects.tray_changed();
+                self.coord.effects.quit(grant)
+            }
             ProofDecision::Settled | ProofDecision::Dead => {}
         }
     }
@@ -931,27 +1191,72 @@ impl<'a> Actor<'a> {
     fn run_persist(&mut self, reservation: PersistReservation, handle: OpHandle) {
         // The reservation owns the physical slot for this whole job and
         // releases it exactly at this job's actual disposal — this
-        // function's exit, unwind included.
+        // function's exit, unwind included. It is deliberately OUTSIDE
+        // the unwind-tracked settle scope below: a panicking effect
+        // unwinds through THIS frame, the guard drops, the slot releases,
+        // and only the waiter's settlement is rescued from the unwind.
         let _job_guard = reservation;
         match self.coord.core.begin_write(&handle) {
             WriteAdmission::Admitted => {
-                let result = self.coord.effects.acknowledge_notice();
-                match self
-                    .coord
-                    .core
-                    .finish_write(&handle, result, (self.coord.now)())
-                {
+                // Unwind-tracked settle scope (WI-951 correction v2): a
+                // panic in the acknowledgement or the completion commit
+                // can no longer skip the waiting reply's settlement. The
+                // Err arm records the honest `Detached` — no outcome is
+                // knowable, so nothing is claimed: not Failed, not
+                // Succeeded, no rollback — and the panic then resumes
+                // unmasked, ending the executor thread exactly as before
+                // (no retrying writer, no revival, no second thread; the
+                // thread's own end guard detaches every queued observer).
+                let decided = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let result = self.coord.effects.acknowledge_notice();
+                    self.coord
+                        .core
+                        .finish_write(&handle, result, (self.coord.now)())
+                }));
+                let decision = match decided {
+                    Ok(decision) => decision,
+                    Err(payload) => {
+                        self.coord.complete_write(&handle, WriteOutcome::Detached);
+                        std::panic::resume_unwind(payload);
+                    }
+                };
+                // The write settled here, whatever the logical continuation:
+                // the waiting reply observes the PHYSICAL truth first —
+                // never the hide — and a completion the leaf refused
+                // (cancelled, invalidated, terminal) settles as the honest
+                // Superseded that claims no rollback and no success (WI-951).
+                // The decision pins the physical result exactly: Proof2 and
+                // the caused-exhaustion quit grow only from a Succeeded
+                // write, the same-token Notice only from a Failed one.
+                let outcome = match &decision {
+                    WriteDecision::Proof2 { .. } | WriteDecision::Quit(_) => {
+                        WriteOutcome::Succeeded
+                    }
+                    WriteDecision::Notice(_) => WriteOutcome::Failed,
+                    WriteDecision::NotAdmitted | WriteDecision::Dead => WriteOutcome::Superseded,
+                };
+                self.coord.complete_write(&handle, outcome);
+                match decision {
                     WriteDecision::Proof2 { handle, deadline } => {
                         self.run_proof(handle, deadline);
                     }
-                    WriteDecision::Notice(_) => {}
-                    WriteDecision::Quit(grant) => self.coord.effects.quit(grant),
+                    // The same-token Notice is retryable: the page hears
+                    // the failed write twice — the reply's own error and
+                    // the payloadless hint (WI-951).
+                    WriteDecision::Notice(_) => self.coord.effects.tray_changed(),
+                    WriteDecision::Quit(grant) => {
+                        self.coord.effects.tray_changed();
+                        self.coord.effects.quit(grant)
+                    }
                     WriteDecision::NotAdmitted | WriteDecision::Dead => {}
                 }
             }
             // Invalidated between the reservation and this commit: no
-            // IO, the guard drops honestly with the job.
-            WriteAdmission::Duplicate | WriteAdmission::Dead => {}
+            // IO, the guard drops honestly with the job, and the waiting
+            // reply learns the request was no longer current (WI-951).
+            WriteAdmission::Duplicate | WriteAdmission::Dead => {
+                self.coord.complete_write(&handle, WriteOutcome::Superseded);
+            }
         }
     }
 

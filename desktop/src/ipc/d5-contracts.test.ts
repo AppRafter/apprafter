@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
 // WI-664 holds the D.5 contracts to the generated wire facts they sit on: the four frozen event
-// names, and the active command surface (52 registered, 8 allowed while locked) that holds the
+// names, and the active command surface (54 registered, 10 allowed while locked) that holds the
 // ten D.5 commands since WI-813. Everything else here is compile-only: exported `Expect<Equal>>
 // witnesses and never-invoked probes that only the project's own `tsc --noEmit` (in `bun run
 // lint`) checks — Bun's transpile-only test run proves none of it, and no probe is ever invoked.
@@ -47,9 +47,9 @@ test('the four frozen D5 event names are exactly the generated frozen ones', () 
   ]);
 });
 
-test('the generated surface is 52 commands with 8 locked, and holds exactly the ten D5 commands — none answered while locked', () => {
-  expect(COMMANDS).toHaveLength(52);
-  expect(ALLOWED_WHILE_LOCKED).toHaveLength(8);
+test('the generated surface is 54 commands with 10 locked, and holds exactly the ten D5 commands — none answered while locked', () => {
+  expect(COMMANDS).toHaveLength(54);
+  expect(ALLOWED_WHILE_LOCKED).toHaveLength(10);
   for (const command of D5_COMMANDS) {
     expect(COMMANDS, command).toContain(command);
     expect(ALLOWED_WHILE_LOCKED, command).not.toContain(command);

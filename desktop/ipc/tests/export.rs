@@ -204,9 +204,10 @@ fn preview_d5_bindings_manifest() {
 
     // Self-contained render: no product reads or writes here. The command surfaces are
     // pinned at the source and the coordinator's manifest comparison guards exact old
-    // compatibility with the committed tree.
-    assert_eq!(COMMANDS.len(), 52);
-    assert_eq!(ALLOWED_WHILE_LOCKED.len(), 8);
+    // compatibility with the committed tree. WI-951 added the two tray commands, and the
+    // correction v2 made them answered while locked (the allowlist grew 8 to 10).
+    assert_eq!(COMMANDS.len(), 54);
+    assert_eq!(ALLOWED_WHILE_LOCKED.len(), 10);
     assert!(
         files2.contains(Path::new("commands.ts")),
         "commands.ts missing"
@@ -584,6 +585,163 @@ fn export_tray_types_selective() {
     // The whole committed set is exactly the fresh render's: no old output lost,
     // no stray, and every committed byte — old and new — identical to the
     // render's.
+    let committed = files_under(&dest);
+    assert_eq!(
+        committed, files,
+        "the committed set drifted from the render"
+    );
+    for file in &files {
+        let rendered = fs::read(tmp.path().join(file)).unwrap();
+        let written = fs::read(dest.join(file)).unwrap();
+        assert_eq!(
+            rendered,
+            written,
+            "{}: committed bytes differ from the render",
+            file.display()
+        );
+    }
+}
+
+/// The names inside one `export const NAME = [...] as const;` array of a generated
+/// constant file (single-quoted entries, `ts_array`'s layout).
+fn constants_of(text: &str, name: &str) -> Vec<String> {
+    let marker = format!("export const {name} = [");
+    let start = text
+        .find(&marker)
+        .unwrap_or_else(|| panic!("{name} is missing from the generated file"))
+        + marker.len();
+    let end = text[start..]
+        .find("] as const;")
+        .unwrap_or_else(|| panic!("{name} is not a closed array"))
+        + start;
+    text[start..end]
+        .split('\'')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The selective committed writer for the tray commands (WI-951) — the
+/// same safe seam as `export_tray_types_selective`, never the unfiltered
+/// suite: it renders the whole surface into an owned tempdir and copies
+/// ONLY the one regenerated constant file (`commands.ts`) over the
+/// committed tree. That file's whole intended diff is checked first: the
+/// committed COMMANDS are exactly the old registry (the update is still
+/// to do) or exactly the registry with the two new tray commands (a
+/// previous run already landed it), the render is exactly the latter,
+/// the locked allowlist gains exactly those same two names, and every
+/// other rendered file must already exist committed, unchanged.
+/// commands.ts is written only when its bytes differ; afterwards the
+/// whole committed set is proved byte-identical to the fresh render, so
+/// the old outputs stay frozen and exactly this one file moved. Every
+/// written byte is a rendered byte; nothing is hand-authored.
+#[test]
+fn export_tray_commands_selective() {
+    const NEW_TRAY_COMMANDS: [&str; 2] = ["tray_notice_reply", "tray_info"];
+    let _serial = writes();
+    let tmp = tempfile::tempdir().unwrap();
+    let files = render_into(tmp.path());
+
+    let dest = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("src/ipc/generated");
+    let commands_ts = Path::new("commands.ts");
+
+    // The writer changes, never surprises: every rendered file is the
+    // regenerated commands.ts or an old output the committed tree holds.
+    for file in &files {
+        assert!(
+            file.as_path() == commands_ts || dest.join(file).exists(),
+            "{}: neither a new output nor an existing committed file",
+            file.display()
+        );
+    }
+
+    let registry = |path: &Path| -> (Vec<String>, Vec<String>) {
+        let text = fs::read_to_string(path).unwrap();
+        (
+            constants_of(&text, "COMMANDS"),
+            constants_of(&text, "ALLOWED_WHILE_LOCKED"),
+        )
+    };
+    let (committed_commands, committed_locked) = registry(&dest.join(commands_ts));
+    let (rendered_commands, rendered_locked) = registry(&tmp.path().join(commands_ts));
+
+    // The locked allowlist's whole intended diff is the two tray names
+    // too: the committed file is either still the old eight without them
+    // (the update is to do — the base and the current intermediate tree)
+    // or already exactly the render's ten (a previous run landed it).
+    // Nothing else about the locked list may move.
+    let committed_locked_set: BTreeSet<String> = committed_locked.iter().cloned().collect();
+    let rendered_locked_set: BTreeSet<String> = rendered_locked.iter().cloned().collect();
+    let without_tray = |names: &BTreeSet<String>| -> BTreeSet<String> {
+        names
+            .iter()
+            .filter(|name| !NEW_TRAY_COMMANDS.contains(&name.as_str()))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(rendered_locked.len(), 10, "{rendered_locked:?}");
+    assert_eq!(committed_locked.len(), committed_locked_set.len());
+    assert!(NEW_TRAY_COMMANDS
+        .iter()
+        .all(|command| rendered_locked_set.contains(*command)));
+    let locked_still_to_do = committed_locked_set == without_tray(&rendered_locked_set);
+    let locked_landed = committed_locked_set == rendered_locked_set;
+    assert!(
+        locked_still_to_do || locked_landed,
+        "the committed locked allowlist drifted: {committed_locked:?}"
+    );
+    assert_eq!(
+        rendered_locked.len(),
+        rendered_locked_set.len(),
+        "a rendered locked command twice: {rendered_locked:?}"
+    );
+
+    // The intended diff: the committed registry is either still the old
+    // one (the update is to do) or already exactly the render's (a
+    // previous run landed it); in both states the render is exactly the
+    // committed registry plus the two tray commands, once each, and the
+    // crate's own registry is exactly the render.
+    let committed_set: BTreeSet<String> = committed_commands.iter().cloned().collect();
+    let rendered_set: BTreeSet<String> = rendered_commands.iter().cloned().collect();
+    assert_eq!(committed_commands.len(), committed_set.len());
+    assert!(NEW_TRAY_COMMANDS
+        .iter()
+        .all(|command| rendered_set.contains(*command)));
+    let still_to_do = committed_set == without_tray(&rendered_set);
+    let landed = committed_set == rendered_set;
+    assert!(
+        still_to_do || landed,
+        "the committed registry drifted: {committed_commands:?}"
+    );
+    assert_eq!(
+        rendered_commands.len(),
+        rendered_set.len(),
+        "a rendered command twice: {rendered_commands:?}"
+    );
+
+    // The source of truth agrees: the crate's own registry is exactly the
+    // render's, and nothing else moved.
+    assert_eq!(COMMANDS.len(), 54, "{COMMANDS:?}");
+    assert_eq!(
+        rendered_set,
+        COMMANDS.iter().map(|command| command.to_string()).collect(),
+        "commands.ts is not the crate's own registry"
+    );
+
+    // commands.ts is the one regenerated existing output, written only
+    // when its bytes differ.
+    if fs::read(tmp.path().join(commands_ts)).unwrap() != fs::read(dest.join(commands_ts)).unwrap()
+    {
+        fs::copy(tmp.path().join(commands_ts), dest.join(commands_ts)).unwrap();
+    }
+
+    // The whole committed set is exactly the fresh render's: no old
+    // output lost, no stray, and every committed byte — the regenerated
+    // commands.ts included — identical to the render's.
     let committed = files_under(&dest);
     assert_eq!(
         committed, files,

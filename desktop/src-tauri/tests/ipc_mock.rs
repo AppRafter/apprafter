@@ -650,6 +650,137 @@ fn op_execute_without_an_agent_keeps_the_plan_for_the_password_field() {
     );
 }
 
+/// WI-951: the tray's cache-only read with no tray backend installed and
+/// no bound coordinator answers exactly the frozen truthful shape: the
+/// `Unknown` capability — "not checked", never "cannot" — and no pending
+/// notice. Only the two tray commands are invoked here.
+#[test]
+fn tray_ipc_tray_info_answers_the_cached_truth_without_a_backend() {
+    let rig = rig(lock_off());
+    // No tray backend installed in this rig and no bound coordinator: the
+    // cache-only read answers the truthful Unknown — "not checked", never
+    // "cannot" — and no pending notice. Exactly the frozen wire shape.
+    let reply = invoke(&rig, "tray_info", json!({}));
+    assert_eq!(
+        reply,
+        Ok(json!({
+            "capability": { "status": "unknown", "reason": null },
+            "closeNotice": null,
+        })),
+        "{reply:?}"
+    );
+}
+
+/// WI-951: without an active close flow, every reply is refused safely —
+/// a typed `UiError` object with a codeless safe message, never Tauri's
+/// `Command not found` nor an ACL refusal, and never any raw error or
+/// store datum — and nothing about the (absent) notice state changes.
+/// Only the two tray commands are invoked here.
+#[test]
+fn tray_ipc_a_reply_without_an_active_flow_is_refused_safely() {
+    let rig = rig(lock_off());
+    for args in [
+        json!({ "requestId": 1, "choice": "continue" }),
+        json!({ "requestId": 1, "choice": "cancel" }),
+        json!({ "requestId": 0, "choice": "continue" }),
+    ] {
+        let reply = invoke(&rig, "tray_notice_reply", args.clone());
+        let error = match reply {
+            Err(error) => error,
+            Ok(answer) => {
+                panic!("tray_notice_reply with {args} answered {answer:?} instead of refusing")
+            }
+        };
+        assert!(
+            error.is_object() && error.get("code").is_some_and(|code| code.is_null()),
+            "{args}: the refusal is a codeless safe UiError: {error}"
+        );
+        let message = error["message"].as_str().expect("a safe message");
+        assert!(!message.is_empty(), "{args}: {error}");
+        assert!(
+            !message.contains("panic") && !message.contains("Error"),
+            "{args}: the message leaks internals: {error}"
+        );
+    }
+    // The refused replies changed nothing: the cached answer is unchanged.
+    assert_eq!(
+        invoke(&rig, "tray_info", json!({})),
+        Ok(json!({
+            "capability": { "status": "unknown", "reason": null },
+            "closeNotice": null,
+        }))
+    );
+}
+
+/// WI-951 correction v2: locked means actually locked. The two tray
+/// commands are on the locked allowlist, so with the rig BORN LOCKED
+/// (`Settings::default()`'s lock-on-start, asserted on the shell, no
+/// unlock and no authentication work) the cache-only read answers the
+/// real frozen shape — never the `locked` refusal — and stays the
+/// truthful Unknown, exactly as unlocked.
+#[test]
+fn tray_ipc_locked_tray_info_answers_the_cached_truth() {
+    let rig = rig(Settings::default());
+    assert!(
+        rig.shell.lock.is_locked(),
+        "the fixture shell is born locked"
+    );
+    let reply = invoke(&rig, "tray_info", json!({}));
+    assert_eq!(
+        reply,
+        Ok(json!({
+            "capability": { "status": "unknown", "reason": null },
+            "closeNotice": null,
+        })),
+        "{reply:?}"
+    );
+    // Still locked after the answered read: the cache read moved nothing.
+    assert!(rig.shell.lock.is_locked());
+}
+
+/// WI-951 correction v2: locked, both reply choices reach the safe
+/// handler rather than the `locked` refusal. No flow is active in this
+/// rig, so each choice gets the same codeless safe refusal the unbound
+/// handler answers — a typed `UiError` object, never the lock's answer,
+/// never `Command not found`, never an ACL refusal. Only the two tray
+/// commands are invoked here.
+#[test]
+fn tray_ipc_locked_reply_reaches_the_safe_handler_for_both_choices() {
+    let rig = rig(Settings::default());
+    assert!(
+        rig.shell.lock.is_locked(),
+        "the fixture shell is born locked"
+    );
+    for args in [
+        json!({ "requestId": 1, "choice": "continue" }),
+        json!({ "requestId": 1, "choice": "cancel" }),
+    ] {
+        let reply = invoke(&rig, "tray_notice_reply", args.clone());
+        let error = match reply {
+            Err(error) => error,
+            Ok(answer) => {
+                panic!("tray_notice_reply with {args} answered {answer:?} instead of refusing")
+            }
+        };
+        assert!(
+            error.is_object() && error.get("code").is_some_and(|code| code.is_null()),
+            "{args}: the refusal is a codeless safe UiError, not the lock: {error}"
+        );
+        assert_ne!(
+            error.get("code"),
+            Some(&json!(errors::LOCKED)),
+            "{args}: the locked gate answered instead of the handler"
+        );
+        let message = error["message"].as_str().expect("a safe message");
+        assert!(
+            !message.is_empty() && !message.contains("panic") && !message.contains("Error"),
+            "{args}: the message leaks internals: {error}"
+        );
+    }
+    // Still locked after both refused replies: they moved nothing.
+    assert!(rig.shell.lock.is_locked());
+}
+
 /// What [`stops_when_cancelled`]'s operation logs as it stops.
 const OP_STOPPED: &str = "the operation stopped";
 

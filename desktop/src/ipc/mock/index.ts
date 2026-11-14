@@ -529,6 +529,19 @@ export function installMockIpc(options: MockOptions = {}): void {
     ...d5Handlers(engine, store, options.holdReads ?? []),
     // Replaces exactly four of D.3d's read answers and adds the clipboard (flows.ts).
     ...flowHandlers(engine, store, d3),
+    // The tray (WI-951): a browser has no native tray, so the cached read
+    // answers the truthful Unknown with no pending notice, and a reply finds
+    // no native flow — the same codeless safe refusal Rust's unbound shell
+    // gives, word for word.
+    tray_info: () => ({ capability: { status: 'unknown', reason: null }, closeNotice: null }),
+    tray_notice_reply: () =>
+      Promise.reject({
+        code: null,
+        message: 'the close notice flow is not active; the request was left unchanged',
+        help: null,
+        causes: [],
+        fields: {},
+      }),
     ...(options.tools === 'found' && {
       toolchain_status: () => structuredClone(MOCK_TOOLCHAIN_FOUND),
     }),

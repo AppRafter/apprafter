@@ -34,6 +34,8 @@ import type { TargetReport } from './generated/TargetReport';
 import type { Theme } from './generated/Theme';
 import type { ToolchainReport } from './generated/ToolchainReport';
 import type { TopRead } from './generated/TopRead';
+import type { TrayInfo } from './generated/TrayInfo';
+import type { TrayNoticeChoice } from './generated/TrayNoticeChoice';
 import type { UiError } from './generated/UiError';
 import type { WhoamiReport } from './generated/WhoamiReport';
 
@@ -94,6 +96,9 @@ export const API_COMMANDS = [
   'inbox_list',
   'inbox_mark',
   'inbox_mark_all_read',
+  // The tray (WI-951): the cached read and the first-close notice's reply.
+  'tray_info',
+  'tray_notice_reply',
 ] as const satisfies readonly (typeof COMMANDS)[number][];
 
 export type ApiCommand = (typeof API_COMMANDS)[number];
@@ -337,3 +342,19 @@ export const inboxList = () => call<InboxItem[]>('inbox_list');
 export const inboxMark = (ids: InboxId[], read: boolean) => call<void>('inbox_mark', { ids, read });
 /** Mark every retained entry read; takes no target argument. */
 export const inboxMarkAllRead = () => call<void>('inbox_mark_all_read');
+
+// The tray (WI-951). The read answers the cache only — no probe — and the
+// reply answers once the one acknowledged write actually settled: a failed
+// save is the retryable `settings_io` error, and a request that is no longer
+// pending is refused with a codeless safe error. `tray-changed` says when to
+// re-read.
+
+/** The tray's cached state: the capability and the pending first-close request, if any. */
+export const trayInfo = () => call<TrayInfo>('tray_info');
+/**
+ * The user's answer to a first-close notice: `'continue'` asks close-to-tray
+ * (Rust re-probes before hiding), `'cancel'` takes the close back. The
+ * `requestId` is the native answer's own; a stale or unknown one is refused.
+ */
+export const trayNoticeReply = (requestId: number, choice: TrayNoticeChoice) =>
+  call<void>('tray_notice_reply', { requestId, choice });

@@ -95,6 +95,8 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
     inbox_list: () => api.inboxList(),
     inbox_mark: () => api.inboxMark(['d5-inbox-1'], true),
     inbox_mark_all_read: () => api.inboxMarkAllRead(),
+    tray_info: () => api.trayInfo(),
+    tray_notice_reply: () => api.trayNoticeReply(1, 'continue'),
   };
 }
 
@@ -120,6 +122,29 @@ describe('installMockIpc', () => {
       const code = await outcome(call);
       if (allowed) expect(code, name).not.toBe(DESKTOP_ERROR_CODES.LOCKED);
       else expect(code, name).toBe(DESKTOP_ERROR_CODES.LOCKED);
+    }
+  });
+
+  test('the tray answers locked: the cache is truthful and a reply without a native flow is the codeless refusal', async () => {
+    installMockIpc();
+    // Still locked at startup: both tray commands are answered while locked,
+    // as Rust answers them with no flow active.
+    expect((await api.lockStatus()).locked).toBe(true);
+    expect(await api.trayInfo()).toEqual({
+      capability: { status: 'unknown', reason: null },
+      closeNotice: null,
+    });
+    const refusal = {
+      code: null,
+      message: 'the close notice flow is not active; the request was left unchanged',
+      help: null,
+      causes: [],
+      fields: {},
+    };
+    for (const choice of ['continue', 'cancel'] as const) {
+      const error = await api.trayNoticeReply(1, choice).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(api.IpcError);
+      expect((error as api.IpcError).error).toEqual(refusal);
     }
   });
 

@@ -53,12 +53,38 @@ pub(crate) struct NoticeToken {
     token: u32,
 }
 
+impl NoticeToken {
+    /// The crate-narrow view of the minted token as the wire's request id
+    /// (WI-951): reading the value out for the `tray_info` read — never a
+    /// way back in. A raw id converts to a token only through
+    /// [`CloseCore::retained_notice`]'s current-retention match; no
+    /// constructor from a raw id exists anywhere else.
+    pub(crate) fn request_id(&self) -> u32 {
+        self.token
+    }
+}
+
 /// Move-only handle to one issued operation; carries no authority — the
 /// leaf rechecks its full identity, and dropping it fabricates no reply.
 /// Equality is plain identity data comparison; it grants nothing.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct OpHandle {
     identity: OpIdentity,
+}
+
+impl OpHandle {
+    /// The crate-narrow view of the carried operation's number (WI-951),
+    /// for the coordinator's completion-slot matching. Plain identity
+    /// data: it grants no authority and consumes nothing.
+    pub(crate) fn operation(&self) -> u64 {
+        self.identity.op
+    }
+
+    /// The crate-narrow view of the notice request id the carried
+    /// operation belongs to, when its pipeline had minted one.
+    pub(crate) fn notice_request(&self) -> Option<u32> {
+        self.identity.token
+    }
 }
 
 /// Full operation identity stored in the leaf and carried by handles.
@@ -569,6 +595,29 @@ impl CloseCore {
             return None;
         }
         Some(expected.deadline)
+    }
+
+    /// The crate-narrow, nonforgeable conversion of a raw wire request id
+    /// into the retained notice token (WI-951): `Some` only while the open
+    /// leaf currently retains that exact token — as the Notice-stage
+    /// current token or as the expected operation's token (the Persisting
+    /// window, where the stage hides [`Self`]'s current-token read but
+    /// Cancel stays reachable). The match is exactly what
+    /// [`Self::cancel_notice`] and the Continue admission act on, so a
+    /// converted token can never be foreign; an unknown, stale, cancelled,
+    /// zero or terminal id converts to nothing. One guard, no foreign
+    /// call, no construction outside this match.
+    pub(crate) fn retained_notice(&self, request_id: u32) -> Option<NoticeToken> {
+        let leaf = self.lock();
+        if leaf.terminal {
+            return None;
+        }
+        let retained = leaf.current_token == Some(request_id)
+            || leaf
+                .expected
+                .as_ref()
+                .is_some_and(|expected| expected.identity.token == Some(request_id));
+        retained.then_some(NoticeToken { token: request_id })
     }
 
     /// Cancels by notice token: a match with the retained token kills the

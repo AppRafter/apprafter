@@ -227,6 +227,15 @@ impl<R: Runtime> CloseEffects for NativeCloseDeps<R> {
         app::quit(root.app_handle(), &shell);
         drop(grant);
     }
+
+    fn tray_changed(&self) {
+        // The weak, non-owning lifetime-safe emit (WI-951): upgrade for
+        // the one payloadless publish, drop; called outside every guard
+        // by the runtime. A gone root has no page to tell.
+        if let Some(root) = self.root() {
+            crate::native_ui::emit_tray_changed(&root);
+        }
+    }
 }
 
 #[cfg(test)]

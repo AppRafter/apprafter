@@ -153,5 +153,13 @@
     "allow-inbox-mark",
     // Mark every retained entry read; the page hears inbox-changed.
     "allow-inbox-mark-all-read",
+    // The tray page's cached answer (WI-951): the capability and the
+    // pending first-close request. Cache only, including while locked,
+    // so the first-close notice can remain outside the unlocked shell.
+    "allow-tray-info",
+    // The user's answer to a first-close notice (WI-951): continue asks
+    // close-to-tray, cancel takes the close back; the reply answers once
+    // the admitted write settled.
+    "allow-tray-notice-reply",
   ],
 }

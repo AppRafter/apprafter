@@ -62,13 +62,22 @@ pub const COMMANDS: &[&str] = &[
     "inbox_list",
     "inbox_mark",
     "inbox_mark_all_read",
+    // The tray (WI-951): the cached read and the first-close notice's
+    // reply (handlers in src-tauri/src/tray_commands.rs). Both answer
+    // while locked: the read is cache-only and the reply reports the
+    // flow's own truth; the gate still refuses every other command it
+    // refused before.
+    "tray_info",
+    "tray_notice_reply",
 ];
 
 /// What a locked app still answers; everything else is `apprafter::desktop::locked`.
 /// `settings_get` stays readable and `theme_apply` applies, so the lock screen renders in the
 /// chosen theme, `unlock_with_password` is the lock screen's own password field (where the OS
 /// cannot prompt, `AuthInfo.passwordField`), and `window_ready` shows the window, created
-/// hidden, once the lock screen has painted.
+/// hidden, once the lock screen has painted. The tray's read answers the cache only and the
+/// notice reply answers truthfully whatever the flow's state is, so both answer locked too:
+/// the first-close notice belongs to the window, not to the unlock.
 pub const ALLOWED_WHILE_LOCKED: &[&str] = &[
     "app_info",
     "settings_get",
@@ -78,4 +87,6 @@ pub const ALLOWED_WHILE_LOCKED: &[&str] = &[
     "quit",
     "window_ready",
     "theme_apply",
+    "tray_info",
+    "tray_notice_reply",
 ];

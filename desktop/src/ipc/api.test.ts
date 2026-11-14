@@ -197,6 +197,12 @@ describe('each function sends its command with camelCase arguments', () => {
       { ids: ['entry-1'], read: true },
     ],
     inboxMarkAllRead: [() => api.inboxMarkAllRead(), 'inbox_mark_all_read', {}],
+    trayInfo: [() => api.trayInfo(), 'tray_info', {}],
+    trayNoticeReply: [
+      () => api.trayNoticeReply(7, 'continue'),
+      'tray_notice_reply',
+      { requestId: 7, choice: 'continue' },
+    ],
   });
 
   test('every exported function is covered, and together they call every command', async () => {
