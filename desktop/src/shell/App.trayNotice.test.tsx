@@ -37,6 +37,8 @@ const UNKNOWN_SUB = 'Whether this desktop can show a tray icon has not been chec
 const calls: { cmd: string; event: string | null }[] = [];
 /** Hold exactly the next tray_info, so a read is genuinely in flight when a hint lands. */
 let holdNextTrayInfo = false;
+/** The resolver of the held tray_info, for fixtures that release it deterministically. */
+let releaseHeldTrayInfo = (): void => {};
 
 function interceptInvoke(): void {
   const internals = (
@@ -53,7 +55,10 @@ function interceptInvoke(): void {
     calls.push({ cmd, event });
     if (cmd === 'tray_info' && holdNextTrayInfo) {
       holdNextTrayInfo = false;
-      return new Promise(() => undefined);
+      const answer = invoke(cmd, args, options) as Promise<unknown>;
+      return new Promise((resolve, reject) => {
+        releaseHeldTrayInfo = () => answer.then(resolve, reject);
+      });
     }
     return invoke(cmd, args, options);
   };
@@ -71,6 +76,7 @@ beforeEach(() => {
   resetWindowVisibility();
   calls.length = 0;
   holdNextTrayInfo = false;
+  releaseHeldTrayInfo = (): void => {};
   installMockIpc({ opDelayMs: 0 });
   interceptInvoke();
 });
@@ -394,5 +400,317 @@ describe('the tray owner and first-close notice in the actual App (WI-952)', () 
     expect(screen.getByText('Stopping 1 operation…')).toBeDefined();
     expect(noticeGone()).toBe(true);
     expect(mockTray().trace()).toEqual([{ requestId: 16, choice: 'continue' }]);
+  });
+});
+describe('the readiness handshake of the mounted owner in the actual App (WI-953)', () => {
+  test('the host announces readiness only after its own listener, an actually usable read and settled-success copy facts', async () => {
+    await boot();
+    await until('the readiness episode announced itself', () =>
+      mockTray()
+        .readinessTrace()
+        .some((entry) => entry.event === 'ready'),
+    );
+    // Exactly one episode: one prepare, one ready, same id, nothing else.
+    expect(mockTray().readinessTrace()).toEqual([
+      { id: 1, event: 'prepare' },
+      { id: 1, event: 'ready' },
+    ]);
+  });
+
+  test('a held first read announces nothing: zero readiness calls before the read resolves', async () => {
+    holdNextTrayInfo = true;
+    await boot();
+    // The first tray read is genuinely in flight and unusable: the episode has not even
+    // prepared, let alone readied — zero readiness calls before it resolves.
+    expect(count('tray_info')).toBe(1);
+    await act(settleIpc);
+    expect(mockTray().readinessTrace()).toEqual([]);
+    // The read resolves: the whole truth is in hand and the episode announces.
+    releaseHeldTrayInfo();
+    await until('the readiness episode announced itself after the read resolved', () =>
+      mockTray()
+        .readinessTrace()
+        .some((entry) => entry.event === 'ready'),
+    );
+    expect(mockTray().readinessTrace()).toEqual([
+      { id: 1, event: 'prepare' },
+      { id: 1, event: 'ready' },
+    ]);
+  });
+
+  test('a refused listener never readies — and the WI-952 read still settles truthfully', async () => {
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__: {
+          invoke: (cmd: string, args?: unknown, options?: unknown) => unknown;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    const invoke = internals.invoke;
+    internals.invoke = (cmd: string, args?: unknown, options?: unknown) => {
+      if (
+        cmd === 'plugin:event|listen' &&
+        String((args as { event?: unknown } | undefined)?.event ?? '') === 'tray-changed'
+      ) {
+        return Promise.reject(new Error('the event wire refused the tray listener'));
+      }
+      return invoke(cmd, args, options);
+    };
+    await boot();
+    // The read was released exactly as WI-952 releases it (the cache answers), but the
+    // listener never landed: eligibility never held, so not even a prepare ran.
+    expect(count('tray_info')).toBeGreaterThanOrEqual(1);
+    await act(settleIpc);
+    expect(mockTray().readinessTrace()).toEqual([]);
+  });
+
+  test('a settled read failure revokes the episode, and recovery is a successful fresh read with a new registration', async () => {
+    await boot();
+    await until('the readiness episode announced itself', () =>
+      mockTray()
+        .readinessTrace()
+        .some((entry) => entry.event === 'ready'),
+    );
+    // One settled tray-read failure: the episode is revoked — retained data or not,
+    // correction 5 bars readiness across a settled failure.
+    mockTray().behave('ok');
+    await mint(31);
+    await screen.findByRole('dialog', { name: TITLE });
+    let failTrayRead = true;
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__: {
+          invoke: (cmd: string, args?: unknown, options?: unknown) => unknown;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    const invoke = internals.invoke;
+    internals.invoke = (cmd: string, args?: unknown, options?: unknown) => {
+      if (cmd === 'tray_info' && failTrayRead) {
+        return Promise.reject(new Error('the tray read failed this once'));
+      }
+      return invoke(cmd, args, options);
+    };
+    await mint(31);
+    await until('the settled failure revoked the episode', () =>
+      mockTray()
+        .readinessTrace()
+        .some((entry) => entry.id === 1 && entry.event === 'revoke'),
+    );
+    // Recovery on the next real eligibility edge — a successful fresh read: a new
+    // registration announces itself. Never a retry of the revoked id.
+    failTrayRead = false;
+    await mint(31);
+    await until('the fresh registration readied', () =>
+      mockTray()
+        .readinessTrace()
+        .some((entry) => entry.id === 2 && entry.event === 'ready'),
+    );
+    const trace = mockTray().readinessTrace();
+    expect(trace).toEqual([
+      { id: 1, event: 'prepare' },
+      { id: 1, event: 'ready' },
+      { id: 1, event: 'revoke' },
+      { id: 2, event: 'prepare' },
+      { id: 2, event: 'ready' },
+    ]);
+    // The notice answered exactly once through the whole recovery.
+    await userEvent.setup().click(button(KEEP_RUNNING));
+    await until('the notice answered and gone', noticeGone);
+    expect(mockTray().trace()).toEqual([{ requestId: 31, choice: 'continue' }]);
+  });
+
+  test('a refused ready stays retired with no ability edge — no immediate retry loop, no third prepare', async () => {
+    mockTray().failReadiness('ready', {
+      code: null,
+      message: 'the readiness announcement was not accepted',
+      help: null,
+      causes: [],
+      fields: {},
+    });
+    await boot();
+    await until('the refused episode disposed its own id', () =>
+      mockTray()
+        .readinessTrace()
+        .some((entry) => entry.event === 'revoke'),
+    );
+    const trace = mockTray().readinessTrace();
+    expect(trace).toEqual([
+      { id: 1, event: 'prepare' },
+      { id: 1, event: 'revoke' },
+    ]);
+    // Ability is unchanged, so nothing re-prepares: one episode per real
+    // eligibility transition, never an unbounded retry loop.
+    await act(settleIpc);
+    await act(settleIpc);
+    expect(mockTray().readinessTrace()).toEqual(trace);
+    expect(count('tray_notice_prepare')).toBe(1);
+    // Ordinary use of the app (a capability hint) is not an eligibility edge either.
+    await capability({ status: 'available' });
+    await act(settleIpc);
+    expect(mockTray().readinessTrace()).toEqual(trace);
+    expect(count('tray_notice_prepare')).toBe(1);
+  });
+
+  test('controlled interleaving: a stale rejected ready can neither clear, ready nor quit the established successor', async () => {
+    // Controlled promises: hold every ready, release them in an order that
+    // interleaves a stale rejection past a newer episode's establishment.
+    const held: { id: number; reject: () => void; resolve: () => void }[] = [];
+    let quits = 0;
+    const failTrayRead = { failed: false };
+    const readyHoldingInvoke =
+      (failTrayReadSource: { failed: boolean }) =>
+      (cmd: string, args?: unknown, options?: unknown): unknown => {
+        if (cmd === 'tray_info' && failTrayReadSource.failed) {
+          return Promise.reject(new Error('the tray read failed this once'));
+        }
+        if (cmd === 'tray_notice_ready') {
+          const registration = Number((args as { registration?: unknown }).registration);
+          return new Promise((resolve, reject) => {
+            held.push({
+              id: registration,
+              resolve: () => resolve(null),
+              reject: () =>
+                reject({
+                  code: null,
+                  message: 'the readiness announcement was not accepted',
+                  help: null,
+                  causes: [],
+                  fields: {},
+                }),
+            });
+          });
+        }
+        if (cmd === 'quit') {
+          quits += 1;
+          return Promise.reject(new Error('quit must not be asked'));
+        }
+        return invoke(cmd, args, options);
+      };
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__: {
+          invoke: (cmd: string, args?: unknown, options?: unknown) => unknown;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    const invoke = internals.invoke;
+    internals.invoke = (cmd, args, options) => readyHoldingInvoke(failTrayRead)(cmd, args, options);
+    await boot();
+    await until('the first ready is held', () => held.length === 1);
+    // Real eligibility edge one: a settled read failure disposes episode one — its
+    // revoke lands (the held ready for id 1 is still parked).
+    failTrayRead.failed = true;
+    mockTray().behave('ok');
+    await mint(41);
+    await until('episode one revoked', () =>
+      mockTray()
+        .readinessTrace()
+        .some((entry) => entry.id === 1 && entry.event === 'revoke'),
+    );
+    // Real eligibility edge two: a successful fresh read — episode two prepares.
+    failTrayRead.failed = false;
+    await mint(41);
+    await until('episode two prepared', () =>
+      mockTray()
+        .readinessTrace()
+        .some((entry) => entry.id === 2 && entry.event === 'prepare'),
+    );
+    // The successor's ready is released FIRST and resolves (the interception
+    // holds it, so the trace carries no ready entry for it): episode two is
+    // established.
+    const second = held.find((entry) => entry.id === 2);
+    if (!second) throw new Error('the successor ready invocation was never held');
+    second.resolve();
+    await act(settleIpc);
+    const traceBefore = mockTray().readinessTrace();
+    // NOW the stale rejected ready for episode one lands: it must change
+    // nothing — no revoke, no ready, and no quit ask (quit is counted by the
+    // interception).
+    const stale = held.find((entry) => entry.id === 1);
+    if (!stale) throw new Error('the stale ready invocation was never held');
+    stale.reject();
+    await act(settleIpc);
+    expect(mockTray().readinessTrace()).toEqual(traceBefore);
+    expect(quits).toBe(0);
+    // The successor is proven LIVE and current: the next real ability edge
+    // disposes exactly ITS registration.
+    failTrayRead.failed = true;
+    await mint(41);
+    await until('episode two revoked', () =>
+      mockTray()
+        .readinessTrace()
+        .some((entry) => entry.id === 2 && entry.event === 'revoke'),
+    );
+    expect(quits).toBe(0);
+    // And the page still presents and answers exactly once, from a fresh
+    // successful read.
+    failTrayRead.failed = false;
+    await mint(41);
+    await screen.findByRole('dialog', { name: TITLE });
+    await userEvent.setup().click(button(KEEP_RUNNING));
+    await until('the notice answered and gone', noticeGone);
+    expect(mockTray().trace()).toEqual([{ requestId: 41, choice: 'continue' }]);
+  });
+
+  test('a revoke that itself rejects cannot prove retirement: the existing normal quit is asked once', async () => {
+    await boot();
+    await until('the readiness episode announced itself', () =>
+      mockTray()
+        .readinessTrace()
+        .some((entry) => entry.event === 'ready'),
+    );
+    // From here, every revoke is refused by the transport and quit is counted.
+    let quits = 0;
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__: {
+          invoke: (cmd: string, args?: unknown, options?: unknown) => unknown;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    const invoke = internals.invoke;
+    internals.invoke = (cmd: string, args?: unknown, options?: unknown) => {
+      if (cmd === 'tray_notice_revoke') return Promise.reject(new Error('the bridge is gone'));
+      if (cmd === 'quit') quits += 1;
+      return invoke(cmd, args, options);
+    };
+    // The teardown's revoke is the failed retirement episode.
+    cleanup();
+    await act(settleIpc);
+    expect(quits).toBe(1);
+  });
+
+  test('ordinary lock and unlock keep the episode; a native page retirement fences without page-side action', async () => {
+    const user = await boot();
+    await until('the readiness episode announced itself', () =>
+      mockTray()
+        .readinessTrace()
+        .some((entry) => entry.event === 'ready'),
+    );
+    expect(mockTray().readinessTrace()).toEqual([
+      { id: 1, event: 'prepare' },
+      { id: 1, event: 'ready' },
+    ]);
+    await user.click(screen.getByRole('button', { name: /^Lock/ }));
+    await screen.findByRole('heading', { name: 'AppRafter is locked' });
+    await user.click(screen.getByRole('button', { name: 'Unlock' }));
+    await screen.findByRole('heading', { level: 1, name: 'Open a cluster' });
+    await act(settleIpc);
+    // Plain lock/unlock keeps the entry settled-successful: the episode is retained.
+    expect(mockTray().readinessTrace()).toEqual([
+      { id: 1, event: 'prepare' },
+      { id: 1, event: 'ready' },
+    ]);
+    // The native MAIN page retirement fences the generation without any page-side
+    // knowledge: the notice flow still presents from the cache and answers once.
+    await mockTray().retirePage();
+    expect(mockTray().readinessTrace().at(-1)).toEqual({ id: 1, event: 'retire' });
+    mockTray().behave('ok');
+    await mint(23);
+    await screen.findByRole('dialog', { name: TITLE });
+    await user.click(button(KEEP_RUNNING));
+    await until('the notice answered and gone', noticeGone);
+    expect(mockTray().trace()).toEqual([{ requestId: 23, choice: 'continue' }]);
   });
 });

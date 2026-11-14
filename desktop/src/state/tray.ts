@@ -108,6 +108,14 @@ export interface NoticeFacts {
   readonly locked: boolean | undefined;
   /** The theme controller's settings entry: `undefined` only before its read first answered. */
   readonly settings: Settings | undefined;
+  /**
+   * WI-953: whether BOTH canonical copy-fact entries are settled successes right now —
+   * the readiness handshake's truth about the lock and the settings. Absent entries and
+   * settled errors bar the facts even when old data is retained; a plain lock/unlock keeps
+   * them usable (the lock entry is kept while locked and updated, never removed). The one
+   * cache, the entries' own owners: no extra query, listener or IPC of any kind.
+   */
+  readonly factsUsable: boolean;
 }
 
 /**
@@ -121,6 +129,7 @@ export function useNoticeFacts(): NoticeFacts {
   return {
     locked: (lock?.data as LockState | undefined)?.locked,
     settings: settings?.data as Settings | undefined,
+    factsUsable: lock?.status === 'success' && settings?.status === 'success',
   };
 }
 

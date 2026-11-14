@@ -224,7 +224,10 @@ impl CloseCore {
             return MainDecision::Settled;
         }
         // 4. Definitive gate negatives beat Pending: current causal quit.
-        if !samples.enabled || !samples.live || samples.quitting {
+        //    WI-953: the leaf's OWN readiness fact joins the negatives,
+        //    read under this same guard — a hide without a ready Notice
+        //    consumer fails closed through the existing causal quit.
+        if !samples.enabled || !samples.live || samples.quitting || !leaf.consumer_ready() {
             return match leaf.grant_quit() {
                 Some(grant) => MainDecision::Quit(grant),
                 None => MainDecision::Dead,

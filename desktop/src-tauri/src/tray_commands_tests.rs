@@ -378,6 +378,10 @@ impl Rig {
         let clock = Arc::new(ManualClock::at(T0));
         let store = SettingsStore::load(dir.path(), &*clock);
         store.set(settings).expect("the rig's own settings save");
+        // WI-953: the paired fixture's ONE close leaf — built first, injected into the
+        // shell, owned by the root, driven by the coordinator — with explicit
+        // pointer-identity proofs at the binding seam. No silent second leaf.
+        let close_leaf = crate::tray::close_core::CloseCore::ready_fixture();
         let shell = Shell::new_with(
             store,
             Arc::new(FakeAuthenticator::new()) as Arc<dyn crate::auth::Authenticator>,
@@ -385,20 +389,32 @@ impl Rig {
             Context::for_desktop(store_root, "http://127.0.0.1:9"),
             ToolSearchPath::known(Default::default(), PathSource::Explicit),
             false,
-            extras,
+            ShellExtras {
+                close_leaf: Some(Arc::clone(&close_leaf)),
+                ..extras
+            },
             |_| {},
         );
         let app = tauri::test::mock_builder()
             .build(tauri::generate_context!())
             .expect("the mock app builds");
         let slot = RootSlot::new();
-        let root = NativeUiRoot::new(
-            app.handle().clone(),
-            crate::tray::close_core::CloseCore::new(),
-        );
+        let root = NativeUiRoot::new(app.handle().clone(), close_leaf);
         slot.publish(Arc::clone(&root))
             .expect("the root publishes once");
         root.bind_shell(&shell).expect("the shell binds once");
+        assert!(
+            Arc::ptr_eq(&root.close_leaf(), &shell.close_leaf()),
+            "the paired fixture shares ONE close leaf (WI-953)"
+        );
+        // WI-953: the fixture consumer opts in through the real registration
+        // transitions, so the coordinator's asks and the reply fixtures drive a
+        // genuinely ready consumer on THIS leaf.
+        let (registration, _) = root
+            .close_leaf()
+            .prepare_registration()
+            .expect("the fixture leaf prepares");
+        assert!(root.close_leaf().ready_registration(registration));
         establish_rig_notifier(&shell, dir.path());
         let seam = InstalledSeam::new();
         let emblem = Emblem::new(4, 4, vec![0x22; 64]).expect("a valid fixture emblem");
@@ -962,5 +978,39 @@ fn the_settings_invalidation_callback_observes_the_token_gone_and_fires_only_on_
         rig.tray_info().close_notice.map(|notice| notice.request_id),
         Some(request_id),
         "a failed save invalidates nothing"
+    );
+}
+
+/// WI-953 (findings v3, correction 5): the binding seam REFUSES a
+/// coordinator over a close leaf other than the shell's ONE shared leaf —
+/// before the binding changes — so a second core can never be bound
+/// silently. The valid cold path (bind, start, ask) is unchanged.
+#[test]
+fn the_binding_refuses_a_coordinator_over_a_foreign_close_leaf_and_binds_the_shared_one() {
+    let rig = Rig::new(true);
+    assert!(
+        rig.shell
+            .close_coordinator()
+            .is_some_and(|coordinator| coordinator.shares_core(&rig.shell.close_leaf())),
+        "the rig's own coordinator is bound over the shared leaf"
+    );
+    // A foreign core: refused, and the untouched binding stays the shared one.
+    let foreign_core = crate::tray::close_core::CloseCore::new();
+    let foreign = crate::tray::close_core::policy::runtime::CloseCoordinator::new(
+        foreign_core,
+        Arc::clone(&rig.deps.expect("the rig holds its deps")) as Arc<dyn CloseEffects>,
+        Arc::new(std::time::Instant::now),
+    );
+    let shell = Arc::clone(&rig.shell);
+    let foreign = Arc::clone(&foreign);
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        shell.bind_close_coordinator(Some(foreign));
+    }));
+    assert!(refused.is_err(), "the mismatched core is refused");
+    assert!(
+        rig.shell
+            .close_coordinator()
+            .is_some_and(|coordinator| coordinator.shares_core(&rig.shell.close_leaf())),
+        "the binding still holds the shared-leaf coordinator"
     );
 }

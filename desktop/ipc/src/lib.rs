@@ -36,7 +36,10 @@ pub use quit::{Quitting, QUITTING};
 pub use reads::{LiveRead, NodeStatusOutcome, ReadId};
 pub use settings::{AutoLock, Refresh, Settings, Theme};
 pub use targets::{CatalogueSourceArg, DraftId, TargetAddArgs, TokenVerified};
-pub use tray::{TrayCapability, TrayCloseNotice, TrayInfo, TrayNoticeChoice, TRAY_CHANGED};
+pub use tray::{
+    TrayCapability, TrayCloseNotice, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration,
+    TRAY_CHANGED,
+};
 
 /// What every failed command returns: the core's serialisable error projection.
 pub use apprafter_core::UiError;

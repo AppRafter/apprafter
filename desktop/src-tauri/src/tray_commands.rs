@@ -22,7 +22,7 @@
 
 use apprafter_core::UiError;
 use apprafter_desktop_ipc::errors;
-use apprafter_desktop_ipc::{TrayCloseNotice, TrayInfo, TrayNoticeChoice};
+use apprafter_desktop_ipc::{TrayCloseNotice, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration};
 use tauri::{AppHandle, Runtime};
 
 use crate::app::{self, Shell};
@@ -94,6 +94,91 @@ fn still_settling() -> UiError {
         help: None,
         causes: Vec::new(),
         fields: Default::default(),
+    }
+}
+
+/// The readiness handshake belongs to the MAIN page only (WI-953): the
+/// mounted Notice consumer lives in the main window, so a readiness call
+/// from any other webview is refused before the leaf is asked anything.
+pub(crate) fn main_only() -> UiError {
+    UiError {
+        code: None,
+        message: "the close-notice readiness belongs to the main window".to_string(),
+        help: None,
+        causes: Vec::new(),
+        fields: Default::default(),
+    }
+}
+
+/// A terminal leaf (the app's quit, or a checked counter's exhaustion)
+/// refuses readiness fail-closed (WI-953); the same codeless safe words
+/// cover the whole refusal class — there is no action to map, and the
+/// page never learns whether the shell quit or a counter ran out.
+fn readiness_unavailable() -> UiError {
+    UiError {
+        code: None,
+        message: "close-notice readiness is not available; try again".to_string(),
+        help: None,
+        causes: Vec::new(),
+        fields: Default::default(),
+    }
+}
+
+/// The named registration cannot become ready: it is not the one current
+/// registration of the current page generation, or the leaf is terminal
+/// (WI-953). Nothing changed; a stale or foreign id grants no authority.
+fn readiness_not_accepted() -> UiError {
+    UiError {
+        code: None,
+        message: "the readiness announcement was not accepted".to_string(),
+        help: None,
+        causes: Vec::new(),
+        fields: Default::default(),
+    }
+}
+
+/// The mounted Notice consumer asks for its readiness registration
+/// (WI-953): the shell's ONE close leaf mints the fresh, never-reused id
+/// and — atomically under the same guard — retires any earlier
+/// registration's outstanding close authority. The payloadless hint is
+/// emitted outside every guard only when a live pipeline was really
+/// killed. No wait, no IO, nothing foreign under the leaf's guard.
+pub(crate) fn prepare<R: Runtime>(
+    app: &AppHandle<R>,
+    shell: &Shell,
+) -> Result<TrayNoticeRegistration, UiError> {
+    let (registration, transition) = shell
+        .close_leaf()
+        .prepare_registration()
+        .map_err(|_| readiness_unavailable())?;
+    if transition.pipeline_killed {
+        app::emit_tray_changed(app);
+    }
+    Ok(TrayNoticeRegistration(registration))
+}
+
+/// The mounted consumer announces readiness (WI-953): only the one
+/// current registration of the current generation can become ready; a
+/// stale, revoked, retired or terminal id is refused without mutation
+/// and without ever altering a successor. Answered while locked: the
+/// consumer lives outside the lock gate.
+pub(crate) fn ready(shell: &Shell, registration: u32) -> Result<(), UiError> {
+    if shell.close_leaf().ready_registration(registration) {
+        Ok(())
+    } else {
+        Err(readiness_not_accepted())
+    }
+}
+
+/// Retires the named registration's readiness episode (WI-953): a match
+/// with the current id removes it and invalidates the outstanding close
+/// pipeline under the same guard; any other id is a truthful no-op that
+/// cannot harm a successor. Idempotently `Ok` in both cases; the hint is
+/// emitted outside every guard only for an actual pipeline invalidation.
+pub(crate) fn revoke<R: Runtime>(app: &AppHandle<R>, shell: &Shell, registration: u32) {
+    let transition = shell.close_leaf().revoke_registration(registration);
+    if transition.pipeline_killed {
+        app::emit_tray_changed(app);
     }
 }
 

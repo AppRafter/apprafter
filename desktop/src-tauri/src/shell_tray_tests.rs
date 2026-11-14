@@ -1260,3 +1260,156 @@ fn tray_asks_restart_no_idle_deadline_and_drop_no_held_key() {
         "the idle transition drops the key — the machine's own standing rule"
     );
 }
+
+/// WI-953: the production injection and the binding seam. The root's ONE
+/// close leaf is the same Arc the shell holds — asserted by pointer
+/// identity, never silently a second leaf — and a standalone shell's own
+/// cold core starts nothing, exactly like production's pure default.
+#[test]
+fn the_injected_close_leaf_is_the_same_arc_at_the_binding_seam() {
+    let dir = tempfile::tempdir().expect("the rig dir");
+    let store_root = dir.path().join("store");
+    std::fs::create_dir_all(&store_root).expect("the fixture store root");
+    let close_leaf = crate::tray::close_core::CloseCore::new();
+    let shell = Shell::new_with(
+        SettingsStore::load(dir.path(), &SystemClock),
+        Arc::new(FakeAuthenticator::new()) as Arc<dyn Authenticator>,
+        Arc::new(ManualClock::at(T0)) as Arc<dyn Clock>,
+        Context::for_desktop(store_root, "http://127.0.0.1:9"),
+        ToolSearchPath::known(Default::default(), PathSource::Explicit),
+        false,
+        ShellExtras {
+            close_leaf: Some(Arc::clone(&close_leaf)),
+            ..ShellExtras::default()
+        },
+        |_| {},
+    );
+    assert!(shell.auth.settled(LONG), "the authenticator never answered");
+    let app = tauri::test::mock_builder()
+        .build(tauri::generate_context!())
+        .expect("the mock app builds");
+    let root = crate::native_ui::NativeUiRoot::new(app.handle().clone(), close_leaf);
+    root.bind_shell(&shell)
+        .expect("the shell binds into the root once");
+    // THE binding seam's pointer-identity proof: root, shell and any
+    // coordinator bound later share the EXACT Arc.
+    assert!(
+        Arc::ptr_eq(&root.close_leaf(), &shell.close_leaf()),
+        "the root and the shell share ONE close leaf"
+    );
+    // The shared leaf is cold and closed: a fresh core admits no
+    // consumer and answers no readiness.
+    assert!(!shell.close_leaf().consumer_ready());
+}
+
+/// WI-953 (contract correction 2): `begin_quit` terminally retires the
+/// shell's close leaf even when NO coordinator was ever bound — readiness
+/// dies with the app, idempotently, and the once-latched leaf refuses
+/// every later registration.
+#[test]
+fn quit_retires_the_shared_leaf_terminally_even_without_a_coordinator() {
+    let dir = tempfile::tempdir().expect("the rig dir");
+    let store_root = dir.path().join("store");
+    std::fs::create_dir_all(&store_root).expect("the fixture store root");
+    let shell = Shell::new_with(
+        SettingsStore::load(dir.path(), &SystemClock),
+        Arc::new(FakeAuthenticator::new()) as Arc<dyn Authenticator>,
+        Arc::new(ManualClock::at(T0)) as Arc<dyn Clock>,
+        Context::for_desktop(store_root, "http://127.0.0.1:9"),
+        ToolSearchPath::known(Default::default(), PathSource::Explicit),
+        false,
+        ShellExtras::default(),
+        |_| {},
+    );
+    assert!(shell.auth.settled(LONG), "the authenticator never answered");
+    assert!(
+        shell.close_coordinator().is_none(),
+        "no coordinator is bound"
+    );
+    let leaf = shell.close_leaf();
+    let (id, _) = leaf.prepare_registration().expect("the cold leaf prepares");
+    assert!(leaf.ready_registration(id));
+    assert!(leaf.consumer_ready());
+    assert!(shell.begin_quit(), "the quit began once");
+    assert!(!leaf.consumer_ready(), "readiness died with the quit");
+    assert!(
+        matches!(
+            leaf.prepare_registration(),
+            Err(crate::tray::close_core::CloseRefusal::Closed)
+        ),
+        "the terminal leaf refuses readiness fail-closed"
+    );
+    assert!(
+        !shell.begin_quit(),
+        "the repeated quit is idempotent through the same latch"
+    );
+}
+
+/// WI-953: the MAIN page's load-started leaf retires the readiness
+/// generation synchronously — the outstanding pipeline dies and the hint
+/// runs — while a non-MAIN webview's lifecycle cannot affect it.
+#[test]
+fn main_page_load_started_retires_readiness_on_the_shared_leaf_and_non_main_cannot() {
+    let dir = tempfile::tempdir().expect("the rig dir");
+    let store_root = dir.path().join("store");
+    std::fs::create_dir_all(&store_root).expect("the fixture store root");
+    let hinted = Arc::new(AtomicUsize::new(0));
+    let shell = {
+        let hinted = Arc::clone(&hinted);
+        Shell::new_with(
+            SettingsStore::load(dir.path(), &SystemClock),
+            Arc::new(FakeAuthenticator::new()) as Arc<dyn Authenticator>,
+            Arc::new(ManualClock::at(T0)) as Arc<dyn Clock>,
+            Context::for_desktop(store_root, "http://127.0.0.1:9"),
+            ToolSearchPath::known(Default::default(), PathSource::Explicit),
+            false,
+            ShellExtras {
+                on_tray_invalidation: Box::new(move || {
+                    hinted.fetch_add(1, SeqCst);
+                }),
+                ..ShellExtras::default()
+            },
+            |_| {},
+        )
+    };
+    assert!(shell.auth.settled(LONG), "the authenticator never answered");
+    let leaf = shell.close_leaf();
+    let (id, _) = leaf.prepare_registration().expect("the cold leaf prepares");
+    assert!(leaf.ready_registration(id));
+    asked_shell(&shell);
+    assert!(leaf.consumer_ready(), "the ready consumer held a live ask");
+
+    // A non-MAIN webview's page-load cannot retire anything.
+    super::page_load_started(&shell, "secondary");
+    assert!(leaf.consumer_ready(), "the non-MAIN lifecycle is inert");
+
+    // The MAIN page's load-started retires synchronously: the pipeline is
+    // killed exactly once and the hint runs, outside every guard.
+    assert!(super::page_load_started(&shell, crate::window::MAIN));
+    assert!(!leaf.consumer_ready(), "the generation retired");
+    assert!(
+        !leaf.ready_registration(id),
+        "the old id can never ready into the new generation"
+    );
+    assert_eq!(
+        hinted.load(SeqCst),
+        1,
+        "exactly the one payloadless invalidation hint"
+    );
+    // Retirement with nothing current: no second hint, still retired once.
+    assert!(!super::page_load_started(&shell, crate::window::MAIN));
+    assert_eq!(hinted.load(SeqCst), 1);
+}
+
+/// Drives the shell's OWN close leaf through one real ask, so the
+/// fixture's pipeline is genuinely live under the ready consumer.
+fn asked_shell(shell: &Shell) {
+    use crate::tray::close_core::policy::AskOutcome;
+    match shell
+        .close_leaf()
+        .begin_close_ask(Duration::from_secs(2), Instant::now())
+    {
+        AskOutcome::Asked { .. } => {}
+        other => panic!("the ready consumer's ask admitted: {other:?}"),
+    }
+}

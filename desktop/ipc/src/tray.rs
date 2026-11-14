@@ -99,13 +99,46 @@ pub enum TrayNoticeChoice {
     Cancel,
 }
 
+/// The native shell's opaque identity of one readiness registration
+/// (WI-953): minted monotonically, never reused across page generations,
+/// handed to the page by `tray_notice_prepare` and echoed back by
+/// `tray_notice_ready` / `tray_notice_revoke`. A `u32` stays far under
+/// JavaScript's safe integer bound (2^53), so the TS `number` carries it
+/// exactly. The page never invents, parses or mints one; zero and stale
+/// ids grant no authority — the native shell remains the sole authority
+/// over which registration is current, and every id-bearing call is
+/// matched against the one current registration of the current page
+/// generation under the close leaf's guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct TrayNoticeRegistration(pub u32);
+
 #[cfg(test)]
 mod tests {
-    use super::{TrayCapability, TrayCloseNotice, TrayInfo, TrayNoticeChoice, TRAY_CHANGED};
+    use super::{
+        TrayCapability, TrayCloseNotice, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration,
+        TRAY_CHANGED,
+    };
 
     #[test]
     fn the_invalidation_hint_is_the_frozen_payloadless_name() {
         assert_eq!(TRAY_CHANGED, "tray-changed");
+    }
+
+    #[test]
+    fn the_readiness_registration_is_a_bare_wire_number() {
+        // The newtype is the whole wire shape: a bare number both ways,
+        // exactly as ReadId and SubscriptionId travel, so the TS side is
+        // a plain `number` and the page can echo the id untouched.
+        assert_eq!(
+            serde_json::to_string(&TrayNoticeRegistration(7)).unwrap(),
+            "7"
+        );
+        assert_eq!(
+            serde_json::from_str::<TrayNoticeRegistration>("7").unwrap(),
+            TrayNoticeRegistration(7)
+        );
+        assert!(serde_json::from_str::<TrayNoticeRegistration>("\"7\"").is_err());
     }
 
     #[test]

@@ -161,5 +161,13 @@
     // close-to-tray, cancel takes the close back; the reply answers once
     // the admitted write settled.
     "allow-tray-notice-reply",
+    // The mounted Notice consumer's readiness handshake (WI-953): the
+    // native shell mints the ONE current registration (prepare), ready
+    // announces the mounted, listening, renderable consumer, revoke
+    // retires the episode. MAIN-only, answered while locked, stale or
+    // foreign ids refused fail-closed with codeless safe words.
+    "allow-tray-notice-prepare",
+    "allow-tray-notice-ready",
+    "allow-tray-notice-revoke",
   ],
 }

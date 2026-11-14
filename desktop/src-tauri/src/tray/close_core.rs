@@ -53,6 +53,30 @@ pub(crate) struct NoticeToken {
     token: u32,
 }
 
+/// The ONE current consumer registration (WI-953): the native-minted,
+/// never-reused id, the page generation it was minted into and whether
+/// that episode announced itself ready. Data only — authority is the
+/// leaf's retention match under its own guard, never the raw id; zero
+/// is never minted and a stale or foreign id grants nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Registration {
+    id: u32,
+    generation: u64,
+    ready: bool,
+}
+
+/// Owned outcome of one readiness transition (WI-953): exactly the data
+/// a caller needs to decide the safe refusal and to emit the payloadless
+/// hint OUTSIDE every guard — never a callback, never a guard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReadinessTransition {
+    /// The transition removed the current registration (a replacement, a
+    /// revoke or a page retirement).
+    pub(crate) released: bool,
+    /// The transition actually cleared a live close pipeline.
+    pub(crate) pipeline_killed: bool,
+}
+
 impl NoticeToken {
     /// The crate-narrow view of the minted token as the wire's request id
     /// (WI-951): reading the value out for the `tray_info` read — never a
@@ -155,6 +179,18 @@ struct LeafState {
     stage: policy::Stage,
     write_admitted: Option<u64>,
     quit_requested: bool,
+    /// The mounted Notice consumer's page generation (WI-953): bumped
+    /// once per MAIN page-load Started; checked arithmetic — exhaustion
+    /// closes admission terminally instead of wrapping.
+    readiness_generation: u64,
+    /// The registration ids' counter (WI-953): monotonic, NEVER reused
+    /// across page generations; checked arithmetic — exhaustion closes
+    /// admission terminally instead of minting zero or aliasing.
+    registration_counter: u32,
+    /// The ONE current registration (WI-953): a bounded slot replaced by
+    /// every later prepare, cleared by a revoke of its own id and by a
+    /// page retirement. No registry, no second lock, no cap.
+    current_registration: Option<Registration>,
 }
 
 impl LeafState {
@@ -168,10 +204,58 @@ impl LeafState {
             return;
         }
         self.terminal = true;
+        self.invalidate_current();
+        self.current_registration = None;
+    }
+
+    /// The existing logical invalidation as ONE pure helper (WI-953):
+    /// clears the current pipeline's epoch, its retained notice token
+    /// and the expected operation, and resets the policy continuation.
+    /// Physical slots are untouched — occupancy releases only when the
+    /// actual owning guards drop, and an already-admitted write is never
+    /// claimed rolled back. Answers whether a live pipeline was really
+    /// cleared, so the caller can emit the payloadless hint outside
+    /// every guard. Every invalidation site — ordinary, external loss,
+    /// cancellation, terminal, supersession and every readiness
+    /// transition — runs THIS body, never a second copy.
+    fn invalidate_current(&mut self) -> bool {
+        let live = self.current_epoch.is_some();
         self.current_epoch = None;
         self.current_token = None;
         self.expected = None;
         self.reset_continuation();
+        live
+    }
+
+    /// Whether the current registration is a live, ready consumer of the
+    /// current generation (WI-953): the ask, unseen-Notice-mint and main
+    /// hide gates read this under the SAME leaf guard that admits the
+    /// close work. A terminal leaf has no consumer.
+    fn consumer_ready(&self) -> bool {
+        !self.terminal
+            && self.current_registration.is_some_and(|registration| {
+                registration.ready && registration.generation == self.readiness_generation
+            })
+    }
+
+    /// Retires the current registration (if any) and installs the fresh
+    /// unready one, all under the caller's guard: the old pipeline's
+    /// logical authority is invalidated FIRST — a replacement is a
+    /// readiness episode boundary, never a continuity hand-off for close
+    /// work — so no stale Proof/Persist/Main/Notice can ever act for the
+    /// successor.
+    fn replace_registration(&mut self, id: u32) -> ReadinessTransition {
+        let released = self.current_registration.is_some();
+        let pipeline_killed = self.invalidate_current();
+        self.current_registration = Some(Registration {
+            id,
+            generation: self.readiness_generation,
+            ready: false,
+        });
+        ReadinessTransition {
+            released,
+            pipeline_killed,
+        }
     }
 
     /// Reads the exact stamp currently owning the named slot.
@@ -202,10 +286,8 @@ impl LeafState {
             return Err(CloseRefusal::Closed);
         };
         self.epoch_counter = epoch;
+        self.invalidate_current();
         self.current_epoch = Some(epoch);
-        self.current_token = None;
-        self.expected = None;
-        self.reset_continuation();
         Ok(Pipeline { epoch })
     }
 
@@ -407,6 +489,9 @@ impl CloseCore {
                 stage: policy::Stage::Idle,
                 write_admitted: None,
                 quit_requested: false,
+                readiness_generation: 1,
+                registration_counter: 0,
+                current_registration: None,
             }),
         })
     }
@@ -631,10 +716,7 @@ impl CloseCore {
                     .expected
                     .is_some_and(|expected| expected.identity.token == Some(token.token)));
         if matches {
-            leaf.current_epoch = None;
-            leaf.current_token = None;
-            leaf.expected = None;
-            leaf.reset_continuation();
+            leaf.invalidate_current();
         }
         matches
     }
@@ -647,11 +729,7 @@ impl CloseCore {
         if leaf.terminal || leaf.current_epoch != Some(pipeline.epoch) {
             return false;
         }
-        leaf.current_epoch = None;
-        leaf.current_token = None;
-        leaf.expected = None;
-        leaf.reset_continuation();
-        true
+        leaf.invalidate_current()
     }
 
     /// Terminally invalidates the whole core in one guard — every handle
@@ -673,14 +751,10 @@ impl CloseCore {
     /// pipeline.
     pub(crate) fn invalidate_external(&self) -> bool {
         let mut leaf = self.lock();
-        if leaf.terminal || leaf.current_epoch.is_none() {
+        if leaf.terminal {
             return false;
         }
-        leaf.current_epoch = None;
-        leaf.current_token = None;
-        leaf.expected = None;
-        leaf.reset_continuation();
-        true
+        leaf.invalidate_current()
     }
 
     /// The narrow crate-visible entry to the EXISTING terminal latch,
@@ -691,6 +765,115 @@ impl CloseCore {
     /// [`CloseCore::invalidate_external`].
     pub(crate) fn invalidate_terminal_entry(&self) {
         self.invalidate_terminal()
+    }
+
+    /// Mints the ONE current readiness registration (WI-953): a fresh
+    /// checked, never-reused id replaces any current registration — and
+    /// the replacement retires the old close authority ATOMICALLY, the
+    /// old pipeline's logical state invalidated under this SAME guard
+    /// before the new unready registration is installed, so no stale
+    /// Proof/Persist/Main/Notice can ever act for the successor. A
+    /// terminal leaf (quit, exhaustion) refuses fail-closed; counter
+    /// exhaustion closes admission terminally instead of reusing zero.
+    /// The owned outcome carries the minted id and whether a live
+    /// pipeline was actually cleared, so the caller emits the hint
+    /// outside every guard.
+    pub(crate) fn prepare_registration(&self) -> Result<(u32, ReadinessTransition), CloseRefusal> {
+        let mut leaf = self.lock();
+        if leaf.terminal {
+            return Err(CloseRefusal::Closed);
+        }
+        let Some(id) = leaf.registration_counter.checked_add(1) else {
+            leaf.close_terminally();
+            return Err(CloseRefusal::Closed);
+        };
+        leaf.registration_counter = id;
+        Ok((id, leaf.replace_registration(id)))
+    }
+
+    /// Announces the named registration ready (WI-953): only the CURRENT
+    /// registration of the CURRENT generation can become ready — a
+    /// stale, foreign, revoked, retired or terminal id grants nothing
+    /// and answers false without any mutation, so it can never alter a
+    /// successor. Idempotent for the already-ready current id.
+    pub(crate) fn ready_registration(&self, id: u32) -> bool {
+        let mut leaf = self.lock();
+        if leaf.terminal {
+            return false;
+        }
+        match leaf.current_registration {
+            Some(registration)
+                if registration.id == id
+                    && registration.generation == leaf.readiness_generation =>
+            {
+                if !registration.ready {
+                    leaf.current_registration = Some(Registration {
+                        ready: true,
+                        ..registration
+                    });
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Revokes the named registration's readiness episode (WI-953): a
+    /// match with the CURRENT id removes it and — under the SAME guard —
+    /// invalidates the outstanding close pipeline (Notice token, proofs,
+    /// persistence and main admission) without duplicating policy,
+    /// minting epochs or releasing physical slots; any other id is a
+    /// truthful no-op that cannot harm a successor. The owned outcome
+    /// says whether the current registration was released and whether a
+    /// live pipeline was actually cleared, so the caller emits the hint
+    /// outside every guard.
+    pub(crate) fn revoke_registration(&self, id: u32) -> ReadinessTransition {
+        let mut leaf = self.lock();
+        match leaf.current_registration {
+            Some(registration) if !leaf.terminal && registration.id == id => {
+                let pipeline_killed = leaf.invalidate_current();
+                leaf.current_registration = None;
+                ReadinessTransition {
+                    released: true,
+                    pipeline_killed,
+                }
+            }
+            _ => ReadinessTransition {
+                released: false,
+                pipeline_killed: false,
+            },
+        }
+    }
+
+    /// Retires the whole page generation (WI-953): ONE guard bumps the
+    /// checked generation, drops the current registration and runs the
+    /// existing logical invalidation — a reloaded page's outstanding
+    /// close authority dies synchronously, before any new-page JS can
+    /// exist, and a later ready of an old id matches nothing. Exhaustion
+    /// closes admission terminally; an already-terminal leaf answers
+    /// false (idempotent). The owned answer says whether a live pipeline
+    /// was actually cleared, for the caller's outside-guard hint.
+    pub(crate) fn retire_readiness_page(&self) -> bool {
+        let mut leaf = self.lock();
+        if leaf.terminal {
+            return false;
+        }
+        let pipeline_killed = leaf.invalidate_current();
+        match leaf.readiness_generation.checked_add(1) {
+            Some(generation) => leaf.readiness_generation = generation,
+            None => leaf.close_terminally(),
+        }
+        leaf.current_registration = None;
+        pipeline_killed
+    }
+
+    /// The cache-only readiness snapshot (WI-953): whether a live, ready
+    /// consumer of the current generation exists right now. The later
+    /// close-activation reads this instead of sampling any adapter —
+    /// the leaf is the single authority, and a terminal leaf answers
+    /// false.
+    pub(crate) fn consumer_ready(&self) -> bool {
+        self.lock().consumer_ready()
     }
 }
 
@@ -715,6 +898,32 @@ impl CloseCore {
     /// Test-only readback of the named slot's actual owner stamp.
     pub(crate) fn test_slot_stamp(&self, kind: SlotKind) -> Option<u64> {
         self.lock().slot(kind)
+    }
+
+    /// Test-only readiness counter seeding for the checked-exhaustion
+    /// fixtures; production construction always starts from zero.
+    pub(crate) fn seed_readiness_counters(&self, generation: u64, registration: u32) {
+        let mut leaf = self.lock();
+        leaf.readiness_generation = generation;
+        leaf.registration_counter = registration;
+    }
+
+    /// Test-only fixture constructor: a fresh core whose consumer is
+    /// genuinely ready — the opt-in runs the REAL registration
+    /// transitions (`prepare_registration` + `ready_registration`), so a
+    /// fixture consumer is indistinguishable from a real one. Production
+    /// construction never calls this: a fresh core's gates are closed.
+    pub(crate) fn ready_fixture() -> Arc<Self> {
+        let core = Self::new();
+        let (id, transition) = core
+            .prepare_registration()
+            .expect("a fresh core prepares a registration");
+        assert!(
+            !transition.pipeline_killed && !transition.released,
+            "a fresh core's first prepare replaces nothing"
+        );
+        assert!(core.ready_registration(id), "the fresh id readies");
+        core
     }
 }
 
@@ -761,6 +970,10 @@ pub(crate) mod policy;
 #[cfg(test)]
 #[path = "close_core_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "readiness_tests.rs"]
+mod readiness_tests;
 
 #[cfg(test)]
 #[path = "close_reservation_tests.rs"]

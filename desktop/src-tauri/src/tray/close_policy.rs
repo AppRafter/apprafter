@@ -76,10 +76,8 @@ impl LeafState {
             return None;
         }
         self.terminal = true;
-        self.current_epoch = None;
-        self.current_token = None;
-        self.expected = None;
-        self.reset_continuation();
+        self.invalidate_current();
+        self.current_registration = None;
         self.quit_requested = true;
         Some(QuitGrant { _private: () })
     }
@@ -90,16 +88,27 @@ impl CloseCore {
     /// entry means this call is itself a fresh close event and is
     /// admitted through the same one-shot grant helper: `Quit`, or
     /// `Dead` once the terminal request already latched. Otherwise the
-    /// leaf begins a pipeline and issues Proof1 with `Some(budget)` at
-    /// the supplied `now`; the stage becomes [`Stage::Proof1`] and the
-    /// actual once-stamped deadline is returned unchanged. A checked
-    /// epoch/op/deadline exhaustion caused by those two calls inside
-    /// this one transition grants quit exactly once, while generic
-    /// refusals never grant. No wrapper call, callback, unlocked gap,
-    /// clock read or external effect happens under the guard.
+    /// leaf's own readiness fact (WI-953) is tested under THIS SAME
+    /// guard: a fresh user-event ask with no ready Notice consumer uses
+    /// the existing one-shot causal quit grant — never an ambiguous
+    /// `Dead` — and the latch answers every later ask `Dead`. WI-954
+    /// prevents the close on MAIN and drives the grant through the
+    /// existing quit flow; WI-953 adds no CloseRequested arm and no
+    /// default window destruction. Stale asynchronous completions stay
+    /// `Dead`/no effect. Otherwise the leaf begins a pipeline and issues
+    /// Proof1 with `Some(budget)` at the supplied `now`; the stage
+    /// becomes [`Stage::Proof1`] and the actual once-stamped deadline is
+    /// returned unchanged. A checked epoch/op/deadline exhaustion caused
+    /// by those two calls inside this one transition grants quit exactly
+    /// once, while generic refusals never grant. No wrapper call,
+    /// callback, unlocked gap, clock read or external effect happens
+    /// under the guard.
     pub(crate) fn begin_close_ask(&self, budget: Duration, now: Instant) -> AskOutcome {
         let mut leaf = self.lock();
         if leaf.terminal {
+            return quit_or_dead(&mut leaf);
+        }
+        if !leaf.consumer_ready() {
             return quit_or_dead(&mut leaf);
         }
         let pipeline = match leaf.begin_pipeline() {

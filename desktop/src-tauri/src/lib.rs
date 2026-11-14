@@ -326,6 +326,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             display,
             ssh_agent: env::ssh_agent(&env),
             clipboard: Some(secret_clip::SystemClipboard::maker()),
+            // WI-953: the shell shares the root's ONE close leaf — the exact
+            // Arc the loss/terminal hooks already drive — never a second core.
+            close_leaf: Some(root.close_leaf()),
             // WI-949: the emitters ride the WEAK root (C3 replaces the
             // AppHandle-capturing closures, never alongside them): upgrade
             // for the one payloadless emit, drop.

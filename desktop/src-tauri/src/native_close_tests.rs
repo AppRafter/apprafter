@@ -393,6 +393,10 @@ impl Rig {
                 .acknowledge_close_to_tray_notice()
                 .expect("the rig's own pre-acknowledgement");
         }
+        // WI-953: the paired fixture's ONE close leaf — built first, injected into the
+        // shell, owned by the root and driven by the coordinator — with an explicit
+        // pointer-identity proof at the binding seam. No silent second leaf.
+        let close_leaf = crate::tray::close_core::CloseCore::ready_fixture();
         let shell = Shell::new_with(
             store,
             auth,
@@ -400,7 +404,10 @@ impl Rig {
             Context::for_desktop(root, "http://127.0.0.1:9"),
             ToolSearchPath::known(Default::default(), PathSource::Explicit),
             false,
-            ShellExtras::default(),
+            ShellExtras {
+                close_leaf: Some(Arc::clone(&close_leaf)),
+                ..ShellExtras::default()
+            },
             |_| {},
         );
         let cell = ShellCell::default();
@@ -414,13 +421,18 @@ impl Rig {
         use tauri::Manager;
         app.manage(crate::window_visibility::Support::new(false));
         let slot = RootSlot::new();
-        let root = NativeUiRoot::new(
-            app.handle().clone(),
-            crate::tray::close_core::CloseCore::new(),
-        );
+        let root = NativeUiRoot::new(app.handle().clone(), close_leaf);
         slot.publish(Arc::clone(&root))
             .expect("the root publishes once");
         root.bind_shell(&shell).expect("the shell binds once");
+        assert!(
+            Arc::ptr_eq(&root.close_leaf(), &shell.close_leaf()),
+            "the paired fixture shares ONE close leaf (WI-953)"
+        );
+        assert!(
+            root.close_leaf().consumer_ready(),
+            "the fixture's consumer opted in through the real transitions"
+        );
         app::install(&app, &cell, Arc::clone(&shell)).expect("the shell installs");
         let window = with_window
             .then(|| {

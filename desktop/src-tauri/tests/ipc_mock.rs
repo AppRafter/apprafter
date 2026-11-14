@@ -26,8 +26,8 @@ use apprafter_desktop::env::ToolSearchPath;
 use apprafter_desktop::ops::{Executor, PlanParts};
 use apprafter_desktop_ipc::{errors, Settings, Theme, ALLOWED_WHILE_LOCKED, COMMANDS, QUITTING};
 use common::{
-    app_links, code, install_pages, invoke, lock_off, rig, rig_by, rig_with_tools, wait_for, watch,
-    Log, Rig, Route, PAM_SAYS, PASSWORD, WATCH_DROPPED,
+    app_links, code, install_pages, invoke, invoke_on, lock_off, rig, rig_by, rig_with_tools,
+    wait_for, watch, Log, Rig, Route, PAM_SAYS, PASSWORD, WATCH_DROPPED,
 };
 use serde_json::{json, Value};
 use tauri::Listener;
@@ -915,4 +915,153 @@ fn the_renew_command_takes_a_key_without_a_token() {
         Some("apprafter::target::renew_nothing_to_change"),
         "{refused:?}"
     );
+}
+
+/// WI-953: the readiness handshake's whole lifecycle on the shell's ONE
+/// shared leaf, exactly as the handlers answer it — minting ids that are
+/// never reused, accepting only the one current registration, refusing
+/// stale and foreign ids without mutation, and revoking idempotently.
+/// Unlocked, so the gate lets every call reach its handler.
+#[test]
+fn tray_ipc_readiness_handshake_lifecycle_mints_readies_and_revokes_on_one_leaf() {
+    let rig = rig(lock_off());
+    // The first prepare mints id 1.
+    let first = invoke(&rig, "tray_notice_prepare", json!({})).expect("the first prepare");
+    assert_eq!(first, json!(1), "{first:?}");
+    // Its ready is accepted.
+    assert_eq!(
+        invoke(&rig, "tray_notice_ready", json!({ "registration": 1 })),
+        Ok(json!(null))
+    );
+    // A foreign and a zero id: refused with the codeless safe words, no mutation.
+    for stale in [0, 999] {
+        let reply = invoke(&rig, "tray_notice_ready", json!({ "registration": stale }));
+        let error = match reply {
+            Err(error) => error,
+            Ok(answer) => panic!("ready {stale} answered {answer:?} instead of refusing"),
+        };
+        assert!(
+            error.is_object() && error.get("code").is_some_and(|c| c.is_null()),
+            "ready {stale}: {error:?}"
+        );
+        assert_eq!(
+            error["message"], "the readiness announcement was not accepted",
+            "ready {stale}: {error:?}"
+        );
+    }
+    // A stale revoke is a truthful no-op that answers Ok.
+    assert_eq!(
+        invoke(&rig, "tray_notice_revoke", json!({ "registration": 999 })),
+        Ok(json!(null))
+    );
+    // A replacement mints the next never-reused id; the old id goes stale.
+    let second = invoke(&rig, "tray_notice_prepare", json!({})).expect("the second prepare");
+    assert_eq!(second, json!(2), "{second:?}");
+    assert!(invoke(&rig, "tray_notice_ready", json!({ "registration": 1 })).is_err());
+    // Revoking the current id retires the episode; revoking it again is
+    // idempotent Ok; the counter never reuses an id.
+    assert_eq!(
+        invoke(&rig, "tray_notice_revoke", json!({ "registration": 2 })),
+        Ok(json!(null))
+    );
+    assert_eq!(
+        invoke(&rig, "tray_notice_revoke", json!({ "registration": 2 })),
+        Ok(json!(null))
+    );
+    assert_eq!(invoke(&rig, "tray_notice_prepare", json!({})), Ok(json!(3)));
+}
+
+/// WI-953: the readiness handshake answers while locked, exactly as
+/// unlocked — the consumer lives outside the lock gate — and the locked
+/// refusals are the same codeless safe words.
+#[test]
+fn tray_ipc_readiness_answers_locked_like_unlocked() {
+    let rig = rig(Settings::default());
+    assert!(
+        rig.shell.lock.is_locked(),
+        "the fixture shell is born locked"
+    );
+    let first = invoke(&rig, "tray_notice_prepare", json!({})).expect("the locked prepare");
+    assert_eq!(first, json!(1), "{first:?}");
+    assert_eq!(
+        invoke(&rig, "tray_notice_ready", json!({ "registration": 1 })),
+        Ok(json!(null))
+    );
+    // Still locked after the handshake: it moved nothing but readiness.
+    assert!(rig.shell.lock.is_locked());
+    // The stale id refusal is the same either way.
+    let error = invoke(&rig, "tray_notice_ready", json!({ "registration": 9 }))
+        .err()
+        .expect("the stale ready refuses");
+    assert_eq!(
+        error["message"],
+        "the readiness announcement was not accepted"
+    );
+    assert_eq!(
+        invoke(&rig, "tray_notice_revoke", json!({ "registration": 1 })),
+        Ok(json!(null))
+    );
+    assert!(rig.shell.lock.is_locked());
+}
+
+/// WI-953: the readiness belongs to the MAIN window. A webview the
+/// capability does not cover is refused before or at the handler — the
+/// ACL's window scope and the handler's MAIN-only check fence the same
+/// boundary, and neither hands a foreign webview a registration.
+#[test]
+fn tray_ipc_readiness_is_refused_for_a_non_main_webview() {
+    let rig = rig(lock_off());
+    let secondary =
+        tauri::WebviewWindowBuilder::new(&rig._app, "secondary", tauri::WebviewUrl::default())
+            .build()
+            .expect("the secondary fixture window builds");
+    for cmd in [
+        "tray_notice_prepare",
+        "tray_notice_ready",
+        "tray_notice_revoke",
+    ] {
+        let reply = invoke_on(&secondary, cmd, json!({ "registration": 1 }));
+        assert!(reply.is_err(), "{cmd}: a non-MAIN webview was answered");
+    }
+    // The MAIN window it cannot speak for keeps its own leaf state: the
+    // main webview still readies its registration afterwards.
+    assert_eq!(invoke(&rig, "tray_notice_prepare", json!({})), Ok(json!(1)));
+    assert_eq!(
+        invoke(&rig, "tray_notice_ready", json!({ "registration": 1 })),
+        Ok(json!(null))
+    );
+}
+
+/// WI-953: after the app's quit the terminal leaf refuses readiness
+/// fail-closed — the page-side shutdown retires the consumer for good.
+#[test]
+fn tray_ipc_readiness_refuses_after_the_quit_retired_the_leaf() {
+    let rig = rig(lock_off());
+    assert_eq!(invoke(&rig, "tray_notice_prepare", json!({})), Ok(json!(1)));
+    assert!(rig.shell.begin_quit(), "the quit began");
+    let reply = invoke(&rig, "tray_notice_prepare", json!({}));
+    let error = reply.err().expect("the terminal leaf refuses prepare");
+    assert!(
+        error.is_object() && error.get("code").is_some_and(|c| c.is_null()),
+        "the refusal is a codeless safe UiError: {error:?}"
+    );
+    assert_eq!(
+        error["message"], "close-notice readiness is not available; try again",
+        "{error:?}"
+    );
+    // Ready and revoke of the dead episode: refused / no-op Ok, never a
+    // revival.
+    let ready = invoke(&rig, "tray_notice_ready", json!({ "registration": 1 }));
+    let ready_error = ready.err().expect("the terminal leaf refuses ready");
+    assert_eq!(
+        ready_error["message"], "the readiness announcement was not accepted",
+        "{ready_error:?}"
+    );
+    assert_eq!(
+        invoke(&rig, "tray_notice_revoke", json!({ "registration": 1 })),
+        Ok(json!(null))
+    );
+    // The dead leaf is proven by the refusals above: a terminal leaf can
+    // never accept readiness again (and the idempotent revoke answered
+    // without reviving anything).
 }

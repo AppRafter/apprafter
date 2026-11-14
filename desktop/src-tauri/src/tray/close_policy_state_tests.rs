@@ -41,7 +41,7 @@ fn consume_quit(_grant: QuitGrant, counter: &mut u32) {
 #[test]
 fn fresh_asks_carry_full_proof1_identity_exact_deadline_and_stage_then_a_second_ask_supersedes_and_the_stale_first_settles_dead(
 ) {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let now = Instant::now();
     let budget = Duration::from_secs(2);
 
@@ -82,7 +82,7 @@ fn fresh_asks_carry_full_proof1_identity_exact_deadline_and_stage_then_a_second_
 
 #[test]
 fn successful_raw_replacers_and_clearers_reset_continuation_while_mint_notice_preserves_it() {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let now = Instant::now();
     let budget = Duration::from_secs(2);
 
@@ -146,7 +146,7 @@ fn successful_raw_replacers_and_clearers_reset_continuation_while_mint_notice_pr
 #[test]
 fn reserved_settlement_resets_continuation_and_retains_physical_ownership_until_actual_guard_drop()
 {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let now = Instant::now();
 
     // A real persist reservation: the reset happens on the successful
@@ -190,7 +190,7 @@ fn reserved_settlement_resets_continuation_and_retains_physical_ownership_until_
 #[test]
 fn stale_pipeline_malformed_handle_and_token_refusals_preserve_the_current_proof1_and_admit_it_later(
 ) {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let now = Instant::now();
     let budget = Duration::from_secs(2);
 
@@ -215,7 +215,7 @@ fn stale_pipeline_malformed_handle_and_token_refusals_preserve_the_current_proof
 
 #[test]
 fn wrong_kind_and_busy_retained_slot_refusals_preserve_full_state_for_the_genuine_handle() {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let now = Instant::now();
     let budget = Duration::from_secs(2);
 
@@ -262,7 +262,7 @@ fn wrong_kind_and_busy_retained_slot_refusals_preserve_full_state_for_the_genuin
 #[test]
 fn epoch_exhaustion_caused_inside_begin_close_ask_grants_quit_once_and_retains_a_real_persist_slot()
 {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let now = Instant::now();
 
     // A real occupied persist slot exists before the transition.
@@ -301,7 +301,7 @@ fn epoch_exhaustion_caused_inside_begin_close_ask_grants_quit_once_and_retains_a
 
 #[test]
 fn op_exhaustion_caused_inside_begin_close_ask_grants_quit_once_and_retains_a_real_main_slot() {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let now = Instant::now();
 
     // A real occupied main slot exists before the transition.
@@ -338,7 +338,7 @@ fn op_exhaustion_caused_inside_begin_close_ask_grants_quit_once_and_retains_a_re
 
 #[test]
 fn deadline_exhaustion_caused_inside_begin_close_ask_grants_quit_once_and_retains_occupied_slots() {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let now = Instant::now();
 
     // A real occupied persist slot exists before the transition.
@@ -375,7 +375,7 @@ fn fresh_terminal_ask_explicit_quit_and_owner_loss_events_share_one_lifetime_lat
     let mut consumed = 0;
 
     // Ordering A: a fresh terminal ask is itself the first close event.
-    let fresh = CloseCore::new();
+    let fresh = CloseCore::ready_fixture();
     fresh.invalidate_terminal();
     assert!(!fresh.lock().quit_requested);
     let grant_a = match fresh.begin_close_ask(budget, now) {
@@ -391,7 +391,7 @@ fn fresh_terminal_ask_explicit_quit_and_owner_loss_events_share_one_lifetime_lat
     ));
 
     // Ordering B: the explicit Quit event grants before any ask.
-    let explicit = CloseCore::new();
+    let explicit = CloseCore::ready_fixture();
     let grant_b = explicit
         .invalidate_quit()
         .expect("the fresh explicit event grants once");
@@ -405,7 +405,7 @@ fn fresh_terminal_ask_explicit_quit_and_owner_loss_events_share_one_lifetime_lat
 
     // Ordering C: an OwnerLoss-equivalent explicit event with a live
     // ask grants the same single latch and clears logical authority.
-    let loss = CloseCore::new();
+    let loss = CloseCore::ready_fixture();
     let (_pipeline, handle, _deadline) = asked(loss.begin_close_ask(budget, now));
     let grant_c = loss
         .invalidate_quit()
@@ -427,7 +427,7 @@ fn raw_exhaustion_and_terminal_invalidation_grant_nothing_then_a_later_fresh_eve
     let mut consumed = 0;
 
     // Raw epoch exhaustion closes admission without any quit mark.
-    let epoch_core = CloseCore::new();
+    let epoch_core = CloseCore::ready_fixture();
     epoch_core.seed_counters(u64::MAX, 0, 0);
     assert_eq!(epoch_core.begin_pipeline(), Err(CloseRefusal::Closed));
     assert!(!epoch_core.lock().quit_requested);
@@ -441,7 +441,7 @@ fn raw_exhaustion_and_terminal_invalidation_grant_nothing_then_a_later_fresh_eve
     assert!(epoch_core.invalidate_quit().is_none());
 
     // Raw deadline overflow marks no quit either.
-    let deadline_core = CloseCore::new();
+    let deadline_core = CloseCore::ready_fixture();
     let pipeline = deadline_core
         .begin_pipeline()
         .expect("the first pipeline begins");
@@ -460,7 +460,7 @@ fn raw_exhaustion_and_terminal_invalidation_grant_nothing_then_a_later_fresh_eve
     assert_eq!(consumed, 2);
 
     // Raw terminal invalidation is not quit authority.
-    let terminal_core = CloseCore::new();
+    let terminal_core = CloseCore::ready_fixture();
     terminal_core.invalidate_terminal();
     assert!(!terminal_core.lock().quit_requested);
     let grant = match terminal_core.begin_close_ask(budget, now) {
@@ -473,7 +473,7 @@ fn raw_exhaustion_and_terminal_invalidation_grant_nothing_then_a_later_fresh_eve
     // Stale raw calls answering Closed after the latch hold no effect
     // authority and mint no second grant; a later fresh event is
     // genuinely fresh — this is not a completion converted to an event.
-    let latched = CloseCore::new();
+    let latched = CloseCore::ready_fixture();
     let grant = latched.invalidate_quit().expect("the first event grants");
     consume_quit(grant, &mut consumed);
     assert_eq!(consumed, 4);

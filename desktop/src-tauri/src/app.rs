@@ -209,6 +209,14 @@ pub struct ShellExtras {
     /// shell's own store root with no sandbox (`gate(enforced, root, None)`), pass in a
     /// release build. Never an implicit debug bypass.
     pub live_read_permission: Option<Result<(), UiError>>,
+    /// The shared close admission leaf (WI-953): the ONE
+    /// [`CloseCore`](crate::tray::close_core::CloseCore) the native root
+    /// owns. `None` — every fixture constructor's default — lets the
+    /// shell own its own cold core and starts no coordinator/backend;
+    /// production passes `root.close_leaf()` so the root, the shell, the
+    /// loss/terminal hooks and the future bound coordinator share the
+    /// EXACT Arc, never a silent second leaf.
+    pub close_leaf: Option<Arc<crate::tray::close_core::CloseCore>>,
     /// Test-only dispatcher injection (WI-812 fixture seam): when set, the shell's
     /// ONE registry is built over this scripted dispatcher, so the actual LockHook,
     /// the quit and a runtime started with `Arc::clone(&shell.reads)` all share the
@@ -228,6 +236,7 @@ impl Default for ShellExtras {
             on_store_change: Box::new(|_| {}),
             on_tray_invalidation: Box::new(|| {}),
             live_read_permission: None,
+            close_leaf: None,
             #[cfg(test)]
             dispatcher: None,
         }
@@ -533,7 +542,7 @@ pub struct Shell {
     tray: Mutex<Option<TrayDelivery>>,
     tray_handle: DeliveryHandle,
     tray_stop: TrayStop,
-    /// The optional bound close coordinator (WI-950): cold until the
+    /// The bound close coordinator (WI-950): cold until the
     /// explicit activation binds one — never constructed by any pure
     /// constructor. The settings saves and the quit route through it
     /// when bound; the production adapter holds only a weak root.
@@ -543,6 +552,12 @@ pub struct Shell {
     /// installer's first act, spent by ANY outcome — success, refusal,
     /// failure or panic — so no second native attempt exists, ever.
     reserved_tray_backend: AtomicBool,
+    /// The shell's ONE close admission leaf (WI-953): the injected Arc
+    /// the native root owns in production, or the shell's own cold core
+    /// when no injection came — pure fixtures only. Readiness, page
+    /// retirement, the quit's terminal close and the future coordinator
+    /// binding all linearize on THIS leaf, never a second one.
+    close_leaf: Arc<crate::tray::close_core::CloseCore>,
 }
 
 /// The tickers' stop signal: a ticker waits on it between ticks, so stopping wakes it at once.
@@ -791,6 +806,14 @@ impl Shell {
             }
         }
         let appearance = Arc::new(Appearance::new(settings.get().theme));
+        // WI-953: the shell's ONE close leaf — the injected Arc the
+        // native root owns in production, or the shell's own cold core
+        // (pure fixtures; starts nothing). Construction is pure: no
+        // coordinator, no backend, no runtime starts here.
+        let close_leaf = extras
+            .close_leaf
+            .clone()
+            .unwrap_or_else(crate::tray::close_core::CloseCore::new);
         let shell = Arc::new(Self {
             settings,
             lock,
@@ -820,6 +843,7 @@ impl Shell {
             tray_stop,
             close_coordinator: Mutex::new(None),
             reserved_tray_backend: AtomicBool::new(false),
+            close_leaf,
             vault,
             lock_ons: LockOnTable::default(),
             clipboard,
@@ -1299,6 +1323,12 @@ impl Shell {
         if let Some(coordinator) = self.close_coordinator() {
             coordinator.terminal_stop();
         }
+        // WI-953 (contract correction 2): the quit retires the shared
+        // close leaf TERMINALLY even when no coordinator was ever bound —
+        // the mounted consumer's readiness dies with the app. Idempotent:
+        // the same terminal latch answers every repeated quit, bound or
+        // unbound.
+        self.close_leaf.invalidate_terminal_entry();
         self.ops.drop_all_plans();
         self.drafts.drop_all();
         // D.4a T74: the quit drops the store's key too.
@@ -1401,10 +1431,20 @@ impl Shell {
     /// constructor here, and never started by this call. The settings saves
     /// and the quit route through it once bound; the production adapter
     /// holds only a weak root, so no Shell→root strong edge is created.
+    /// WI-953 (findings v3, correction 5): the binding seam is the REAL
+    /// protection — a coordinator over ANY close leaf other than the
+    /// shell's ONE shared leaf is refused BEFORE the binding changes, so a
+    /// second core can never be bound silently.
     pub(crate) fn bind_close_coordinator(
         &self,
         coordinator: Option<Arc<crate::tray::close_core::policy::runtime::CloseCoordinator>>,
     ) {
+        if let Some(coordinator) = &coordinator {
+            assert!(
+                coordinator.shares_core(&self.close_leaf),
+                "the close coordinator must bind the shell's ONE close leaf"
+            );
+        }
         *self
             .close_coordinator
             .lock()
@@ -1419,6 +1459,16 @@ impl Shell {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// The shell's ONE close admission leaf (WI-953): the same Arc the
+    /// native root owns when the production injection
+    /// ([`ShellExtras::close_leaf`]) carried it, or the shell's own cold
+    /// core in a pure fixture. Readiness registration, page retirement,
+    /// the quit's terminal close and the future coordinator binding all
+    /// linearize HERE — callers must never construct a second core.
+    pub(crate) fn close_leaf(&self) -> Arc<crate::tray::close_core::CloseCore> {
+        Arc::clone(&self.close_leaf)
     }
 
     /// Binds the tray's fact source ONCE and starts its owned loop (WI-926).
@@ -1739,6 +1789,11 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         // remains usable outside the unlocked shell.
         commands::tray_info,
         commands::tray_notice_reply,
+        // The mounted Notice consumer's readiness handshake (WI-953):
+        // MAIN-only, answered while locked, stale ids refused fail-closed.
+        commands::tray_notice_prepare,
+        commands::tray_notice_ready,
+        commands::tray_notice_revoke,
     ]);
     let gate = cell.clone();
     let focus = cell.clone();
@@ -1758,6 +1813,9 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
                 // WI-813: the old page's live reads end with its channels — a
                 // reload never leaves an answer coming for nobody.
                 shell.page_reads.cancel_all();
+                // WI-953: the readiness generation retires synchronously on
+                // the SAME close leaf for the MAIN page only.
+                page_load_started(&shell, webview.label());
             }
         }
     })
@@ -1783,6 +1841,27 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
             }
         }
     })
+}
+
+/// The MAIN page's load started (WI-953): the readiness generation
+/// retires synchronously on the SAME close leaf — every registration and
+/// any outstanding close pipeline die with the old page, before any
+/// new-page JavaScript can exist. A queued old id-carrying invoke is
+/// fenced by the leaf's id+generation match; the only possible late
+/// id-less prepare mints into the NEW generation, unready and bounded by
+/// the one-current slot. A non-MAIN webview's lifecycle cannot affect
+/// the tray's readiness. The payloadless hint is emitted only when a
+/// live pipeline was really killed, outside every guard. Answers whether
+/// a live pipeline was actually cleared, for the fixtures' assertions.
+pub(crate) fn page_load_started(shell: &Shell, webview_label: &str) -> bool {
+    if webview_label != crate::window::MAIN {
+        return false;
+    }
+    let killed = shell.close_leaf().retire_readiness_page();
+    if killed {
+        (shell.extras.on_tray_invalidation)();
+    }
+    killed
 }
 
 /// The opener plugin as the app uses it: `open_url`, which the capability scopes to the app's

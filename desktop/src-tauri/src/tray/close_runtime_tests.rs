@@ -529,7 +529,7 @@ impl Rig {
             quits: AtomicUsize::new(0),
             recoveries: AtomicUsize::new(0),
         });
-        let core = CloseCore::new();
+        let core = CloseCore::ready_fixture();
         let now: Arc<dyn Fn() -> std::time::Instant + Send + Sync> = {
             let clock = Arc::clone(&clock);
             Arc::new(move || clock.now())

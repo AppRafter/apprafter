@@ -36,6 +36,7 @@ import type { ToolchainReport } from './generated/ToolchainReport';
 import type { TopRead } from './generated/TopRead';
 import type { TrayInfo } from './generated/TrayInfo';
 import type { TrayNoticeChoice } from './generated/TrayNoticeChoice';
+import type { TrayNoticeRegistration } from './generated/TrayNoticeRegistration';
 import type { UiError } from './generated/UiError';
 import type { WhoamiReport } from './generated/WhoamiReport';
 
@@ -99,6 +100,10 @@ export const API_COMMANDS = [
   // The tray (WI-951): the cached read and the first-close notice's reply.
   'tray_info',
   'tray_notice_reply',
+  // The mounted Notice consumer's readiness handshake (WI-953).
+  'tray_notice_prepare',
+  'tray_notice_ready',
+  'tray_notice_revoke',
 ] as const satisfies readonly (typeof COMMANDS)[number][];
 
 export type ApiCommand = (typeof API_COMMANDS)[number];
@@ -358,3 +363,18 @@ export const trayInfo = () => call<TrayInfo>('tray_info');
  */
 export const trayNoticeReply = (requestId: number, choice: TrayNoticeChoice) =>
   call<void>('tray_notice_reply', { requestId, choice });
+
+// The readiness handshake (WI-953): the native shell mints the ONE current
+// registration (prepare), the mounted, listening, renderable consumer
+// announces itself (ready), and the episode is retired (revoke). MAIN-only
+// commands, answered while locked; a stale or foreign registration is
+// refused without mutation and never alters a successor.
+
+/** The shell's fresh readiness registration: the opaque native-minted id. */
+export const trayNoticePrepare = () => call<TrayNoticeRegistration>('tray_notice_prepare');
+/** Announce the mounted consumer ready for its registration. */
+export const trayNoticeReady = (registration: number) =>
+  call<void>('tray_notice_ready', { registration });
+/** Retire a registration's readiness episode (idempotent, stale-safe). */
+export const trayNoticeRevoke = (registration: number) =>
+  call<void>('tray_notice_revoke', { registration });

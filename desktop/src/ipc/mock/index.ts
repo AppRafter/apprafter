@@ -342,6 +342,22 @@ export interface MockTrayHarness {
   readonly answerHeld: (result: 'ok' | { readonly error: UiError }) => void;
   /** Every reply the page asked, in order, with the request id and choice it named. */
   readonly trace: () => readonly { requestId: number; choice: TrayNoticeChoice }[];
+  /**
+   * WI-953: refuse the NEXT readiness call of the named kind with `error` — exactly once,
+   * and only when the leaf would otherwise have accepted it, as a native failure would.
+   */
+  readonly failReadiness: (which: 'prepare' | 'ready', error: UiError) => void;
+  /**
+   * WI-953: simulate the native MAIN page-load retirement — the generation bumps, the one
+   * current registration is dropped (old ids can never ready again), and `tray-changed`
+   * rides the real event wire.
+   */
+  readonly retirePage: () => Promise<void>;
+  /** WI-953: the readiness lifecycle so far, in order, one entry per native transition. */
+  readonly readinessTrace: () => readonly {
+    id: number;
+    event: 'prepare' | 'ready' | 'revoke' | 'retire';
+  }[];
 }
 
 /** Rust's refusal when no close-notice flow is active, word for word (WI-951). */
@@ -526,6 +542,22 @@ export function installMockIpc(options: MockOptions = {}): void {
   let trayBehavior: 'hold' | 'ok' | { readonly error: UiError } = { error: NO_TRAY_FLOW };
   const trayHeld: { resolve: () => void; reject: (error: UiError) => void }[] = [];
   const trayTrace: { requestId: number; choice: TrayNoticeChoice }[] = [];
+  // WI-953: the readiness lifecycle, native-faithful — ONE current registration per
+  // generation, ids minted monotonically and never reused, ready/revoke matched against the
+  // current id of the current generation under one synchronous transition, a replacement
+  // dropping the old episode (and hinting), and a page retirement fencing every old id.
+  let readinessGeneration = 1;
+  let readinessCounter = 0;
+  let currentRegistration: { id: number; generation: number; ready: boolean } | null = null;
+  let readinessFailure: { which: 'prepare' | 'ready'; error: UiError } | null = null;
+  const readinessTrace: { id: number; event: 'prepare' | 'ready' | 'revoke' | 'retire' }[] = [];
+  const READINESS_REFUSED: UiError = {
+    code: null,
+    message: 'the readiness announcement was not accepted',
+    help: null,
+    causes: [],
+    fields: {},
+  };
   currentTray = {
     set: async (info) => {
       tray = structuredClone(info);
@@ -541,6 +573,17 @@ export function installMockIpc(options: MockOptions = {}): void {
       }
     },
     trace: () => trayTrace.map((entry) => ({ ...entry })),
+    failReadiness: (which, error) => {
+      readinessFailure = { which, error };
+    },
+    retirePage: async () => {
+      readinessGeneration += 1;
+      const current = currentRegistration;
+      currentRegistration = null;
+      if (current !== null) readinessTrace.push({ id: current.id, event: 'retire' });
+      await emit(TRAY_CHANGED, null);
+    },
+    readinessTrace: () => readinessTrace.map((entry) => ({ ...entry })),
   };
 
   const handlers: Record<string, Handler> = {
@@ -606,6 +649,53 @@ export function installMockIpc(options: MockOptions = {}): void {
       }
       if (trayBehavior === 'ok') return null;
       return Promise.reject(trayBehavior.error);
+    },
+    // WI-953: the readiness handshake, native-faithful. prepare mints the
+    // next never-reused id and replaces the one current registration
+    // (the old episode's authority dies with the replacement); ready and
+    // revoke answer only the current id of the current generation — a
+    // stale id is refused, or a truthful revoke no-op — and a revoke of
+    // the current id hints, as the native does when a pipeline dies.
+    tray_notice_prepare: async () => {
+      if (readinessFailure?.which === 'prepare') {
+        const { error } = readinessFailure;
+        readinessFailure = null;
+        return Promise.reject(error);
+      }
+      readinessCounter += 1;
+      currentRegistration = {
+        id: readinessCounter,
+        generation: readinessGeneration,
+        ready: false,
+      };
+      readinessTrace.push({ id: readinessCounter, event: 'prepare' });
+      return readinessCounter;
+    },
+    tray_notice_ready: async (args) => {
+      const registration = Number((args as { registration?: unknown } | undefined)?.registration);
+      const current = currentRegistration;
+      const currentMatch =
+        current !== null &&
+        current.id === registration &&
+        current.generation === readinessGeneration;
+      if (readinessFailure?.which === 'ready' && currentMatch) {
+        const { error } = readinessFailure;
+        readinessFailure = null;
+        return Promise.reject(error);
+      }
+      if (!currentMatch) return Promise.reject(READINESS_REFUSED);
+      currentRegistration = { ...current, ready: true };
+      readinessTrace.push({ id: registration, event: 'ready' });
+      return null;
+    },
+    tray_notice_revoke: async (args) => {
+      const registration = Number((args as { registration?: unknown } | undefined)?.registration);
+      const current = currentRegistration;
+      if (current === null || current.id !== registration) return null;
+      currentRegistration = null;
+      readinessTrace.push({ id: registration, event: 'revoke' });
+      await emit(TRAY_CHANGED, null);
+      return null;
     },
     ...(options.tools === 'found' && {
       toolchain_status: () => structuredClone(MOCK_TOOLCHAIN_FOUND),

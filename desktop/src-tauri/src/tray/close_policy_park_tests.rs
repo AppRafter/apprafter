@@ -220,7 +220,7 @@ fn genuine_main_queued_ownership_moves_actor_fake_dispatcher_capacity_one_channe
     // Core A: the positive sealed-factory roundtrip actor → closure →
     // capacity-one channel → actor → park, with exactly one outstanding
     // slot and no duplicate guard at any point.
-    let core = Arc::new(CloseCore::new());
+    let core = Arc::new(CloseCore::ready_fixture());
     let drops = Arc::new(AtomicUsize::new(0));
     let (pipeline, proof) = genuine_ready(&core, now);
     let mut parking = MainParking::new();
@@ -258,7 +258,7 @@ fn genuine_main_queued_ownership_moves_actor_fake_dispatcher_capacity_one_channe
 
     // Core B: Dead from a genuinely invalidated Ready proof preserves the
     // payload — the drop counter stays 0 until the caller disposes it.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let drops = Arc::new(AtomicUsize::new(0));
     let (pipeline, proof) = genuine_ready(&core, now);
     assert!(core.invalidate(&pipeline));
@@ -274,7 +274,7 @@ fn genuine_main_queued_ownership_moves_actor_fake_dispatcher_capacity_one_channe
     // Core C: Quit from the genuine Ready path at the established
     // 64-step overflow boundary (the landed construction; no new
     // arithmetic, fail-not-skip precondition), payload preserved.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let drops = Arc::new(AtomicUsize::new(0));
     let (_pipeline, proof) = genuine_ready(&core, now);
     let mut boundary = Instant::now();
@@ -301,7 +301,7 @@ fn genuine_main_queued_ownership_moves_actor_fake_dispatcher_capacity_one_channe
     // Core D: Busy keeps the sole proof and the payload (counter stays 0
     // under caller ownership); the successful same-core retry of a Busy
     // proof is fixture 5(c)'s subject.
-    let core = Arc::new(CloseCore::new());
+    let core = Arc::new(CloseCore::ready_fixture());
     let drops = Arc::new(AtomicUsize::new(0));
     let prior = core.begin_pipeline().expect("the prior pipeline begins");
     let (old_job, _old_handle, _old_deadline) =
@@ -325,7 +325,7 @@ fn genuine_main_queued_ownership_moves_actor_fake_dispatcher_capacity_one_channe
 fn held_parks_and_coalesced_non_owning_wake_hints_carry_no_job_and_redispatch_keeps_same_stamp_handle_original_deadline_with_fresh_samples_and_no_ui_wait(
 ) {
     let now = Instant::now();
-    let core = Arc::new(CloseCore::new());
+    let core = Arc::new(CloseCore::ready_fixture());
     let drops = Arc::new(AtomicUsize::new(0));
     let (_pipeline, proof) = genuine_ready(&core, now);
     let mut parking = MainParking::new();
@@ -384,7 +384,7 @@ fn cancel_while_queued_retains_the_closure_owned_slot_until_actual_closure_drop_
 
     // (a) WHILE QUEUED: matching-token Cancel clears the logical record
     // and keeps the foreign closure's slot until ITS actual drop.
-    let core = Arc::new(CloseCore::new());
+    let core = Arc::new(CloseCore::ready_fixture());
     let drops = Arc::new(AtomicUsize::new(0));
     let (proof, token) = persisted_ready(&core, now);
     let job = queued_job(queue_job(&core, proof, Payload::tracked(&drops), now));
@@ -406,7 +406,7 @@ fn cancel_while_queued_retains_the_closure_owned_slot_until_actual_closure_drop_
     // (b) WHILE PARKED: Held expiry grants the one causal Quit; the slot
     // stays until the actor disposes its OWNED value; no observer
     // released it earlier.
-    let core = Arc::new(CloseCore::new());
+    let core = Arc::new(CloseCore::ready_fixture());
     let drops = Arc::new(AtomicUsize::new(0));
     let (_pipeline, proof) = genuine_ready(&core, now);
     let mut parking = MainParking::new();
@@ -446,7 +446,7 @@ fn cancel_while_queued_retains_the_closure_owned_slot_until_actual_closure_drop_
 fn stale_return_late_hint_and_dead_callback_cannot_mutate_newer_state_or_displace_a_distinct_live_job_reachability_stated(
 ) {
     let now = Instant::now();
-    let core = Arc::new(CloseCore::new());
+    let core = Arc::new(CloseCore::ready_fixture());
     let drops = Arc::new(AtomicUsize::new(0));
     let (_pipeline, proof) = genuine_ready(&core, now);
     let mut parking = MainParking::new();
@@ -505,7 +505,7 @@ fn shutdown_disconnected_and_dispatch_refusal_dispose_only_the_actually_owned_jo
 
     // (a) Refused dispatch: the closure is dropped without ever running;
     // the abandon consumes the stranded record and releases once.
-    let core = Arc::new(CloseCore::new());
+    let core = Arc::new(CloseCore::ready_fixture());
     let drops = Arc::new(AtomicUsize::new(0));
     let (_pipeline, proof) = genuine_ready(&core, now);
     let job = queued_job(queue_job(&core, proof, Payload::tracked(&drops), now));
@@ -523,7 +523,7 @@ fn shutdown_disconnected_and_dispatch_refusal_dispose_only_the_actually_owned_jo
     // callback truthfully receives Disconnected(actual job) and disposes
     // it guard-free, with the reentrant payload seeing the retained slot
     // before release.
-    let core = Arc::new(CloseCore::new());
+    let core = Arc::new(CloseCore::ready_fixture());
     let reentries = Arc::new(AtomicUsize::new(0));
     let prior = core.begin_pipeline().expect("the prior pipeline begins");
     let (_pipeline, proof) = genuine_ready(&core, now);
@@ -548,7 +548,7 @@ fn shutdown_disconnected_and_dispatch_refusal_dispose_only_the_actually_owned_jo
     // (c) Same-core retry: the newer Ready is genuinely Busy WHILE the old
     // owner is retained, the actual old owner is dropped, and only then
     // does the SAME proof retry to Queued — never Busy after release.
-    let core = Arc::new(CloseCore::new());
+    let core = Arc::new(CloseCore::ready_fixture());
     let drops = Arc::new(AtomicUsize::new(0));
     let prior = core.begin_pipeline().expect("the prior pipeline begins");
     let (old_job, _old_handle, _old_deadline) =
@@ -576,7 +576,7 @@ fn shutdown_disconnected_and_dispatch_refusal_dispose_only_the_actually_owned_jo
 #[test]
 fn dispatcher_unwind_releases_exactly_once_and_never_strands_a_reservation_or_parked_value() {
     let now = Instant::now();
-    let core = Arc::new(CloseCore::new());
+    let core = Arc::new(CloseCore::ready_fixture());
     let drops = Arc::new(AtomicUsize::new(0));
     let (_pipeline, proof) = genuine_ready(&core, now);
     let mut parking: MainParking<Payload> = MainParking::new();
@@ -609,7 +609,7 @@ fn identity_scoped_abandon_consumes_only_this_main_queued_record_after_hide_held
 
     // (i) Live MainQueued: the direct abandon returns TRUE and consumes
     // the record; the slot is retained until the actual parked drop.
-    let core = Arc::new(CloseCore::new());
+    let core = Arc::new(CloseCore::ready_fixture());
     let drops = Arc::new(AtomicUsize::new(0));
     let (_pipeline, proof) = genuine_ready(&core, now);
     let job = queued_job(queue_job(&core, proof, Payload::tracked(&drops), now));
@@ -629,7 +629,7 @@ fn identity_scoped_abandon_consumes_only_this_main_queued_record_after_hide_held
 
     // (ii) Hide first: the record is consumed; the direct abandon is
     // FALSE with a full unchanged snapshot; the slot follows the owner.
-    let core = Arc::new(CloseCore::new());
+    let core = Arc::new(CloseCore::ready_fixture());
     let drops = Arc::new(AtomicUsize::new(0));
     let (_pipeline, proof) = genuine_ready(&core, now);
     let mut parking = MainParking::new();
@@ -660,7 +660,7 @@ fn identity_scoped_abandon_consumes_only_this_main_queued_record_after_hide_held
     assert_eq!(drops.load(Ordering::SeqCst), 1);
 
     // (iii) Settled first: FALSE, snapshot unchanged, slot until drop.
-    let core = Arc::new(CloseCore::new());
+    let core = Arc::new(CloseCore::ready_fixture());
     let drops = Arc::new(AtomicUsize::new(0));
     let (_pipeline, proof) = genuine_ready(&core, now);
     let job = queued_job(queue_job(&core, proof, Payload::tracked(&drops), now));
@@ -677,7 +677,7 @@ fn identity_scoped_abandon_consumes_only_this_main_queued_record_after_hide_held
     assert_eq!(drops.load(Ordering::SeqCst), 1);
 
     // (iv) Supersession: FALSE leaves the superseding flow intact.
-    let core = Arc::new(CloseCore::new());
+    let core = Arc::new(CloseCore::ready_fixture());
     let drops = Arc::new(AtomicUsize::new(0));
     let (_pipeline, proof) = genuine_ready(&core, now);
     let job = queued_job(queue_job(&core, proof, Payload::tracked(&drops), now));
@@ -694,7 +694,7 @@ fn identity_scoped_abandon_consumes_only_this_main_queued_record_after_hide_held
     assert_eq!(core.test_slot_stamp(SlotKind::Main), None);
 
     // (v) Terminal: FALSE, no grant, no mutation, slot until actual drop.
-    let core = Arc::new(CloseCore::new());
+    let core = Arc::new(CloseCore::ready_fixture());
     let drops = Arc::new(AtomicUsize::new(0));
     let (_pipeline, proof) = genuine_ready(&core, now);
     let job = queued_job(queue_job(&core, proof, Payload::tracked(&drops), now));
@@ -709,7 +709,7 @@ fn identity_scoped_abandon_consumes_only_this_main_queued_record_after_hide_held
     // (vi) LIVE HELD (F1): Held mutates nothing, so the direct abandon on
     // the parked job's still-live record returns TRUE and consumes it;
     // the watch dies; the slot is retained until the actual parked drop.
-    let core = Arc::new(CloseCore::new());
+    let core = Arc::new(CloseCore::ready_fixture());
     let drops = Arc::new(AtomicUsize::new(0));
     let (_pipeline, proof) = genuine_ready(&core, now);
     let mut parking = MainParking::new();
@@ -749,7 +749,7 @@ fn identity_scoped_abandon_consumes_only_this_main_queued_record_after_hide_held
 fn payload_drop_reenters_guard_free_with_the_physical_owner_retained_until_the_actual_disposal_point(
 ) {
     let now = Instant::now();
-    let core = Arc::new(CloseCore::new());
+    let core = Arc::new(CloseCore::ready_fixture());
     let reentries = Arc::new(AtomicUsize::new(0));
     let prior = core.begin_pipeline().expect("the prior pipeline begins");
     let (_pipeline, proof) = genuine_ready(&core, now);
@@ -795,8 +795,8 @@ fn un_drained_shared_return_channel_full_from_two_distinct_real_cores_is_a_delib
     // two genuine factory jobs, one shared un-drained channel — contrary
     // to the normal one-parking-per-core protocol. Never two simultaneous
     // reservations on one core (core 307–309).
-    let core_a = Arc::new(CloseCore::new());
-    let core_b = Arc::new(CloseCore::new());
+    let core_a = Arc::new(CloseCore::ready_fixture());
+    let core_b = Arc::new(CloseCore::ready_fixture());
     let drops_a = Arc::new(AtomicUsize::new(0));
     let drops_b = Arc::new(AtomicUsize::new(0));
     let (_pipeline_a, proof_a) = genuine_ready(&core_a, now);
@@ -835,8 +835,8 @@ fn pair_core_disposal_independence_two_genuine_jobs_from_equal_identity_cores_di
     // Two genuine same-step cores ASSERT equal full numeric identities
     // (epoch, op, phase, token — there is no core discriminator), and
     // disposal of one affects only its own core's record and slot.
-    let core_a = Arc::new(CloseCore::new());
-    let core_b = Arc::new(CloseCore::new());
+    let core_a = Arc::new(CloseCore::ready_fixture());
+    let core_b = Arc::new(CloseCore::ready_fixture());
     let drops_a = Arc::new(AtomicUsize::new(0));
     let drops_b = Arc::new(AtomicUsize::new(0));
     let (_pipeline_a, proof_a) = genuine_ready(&core_a, now);

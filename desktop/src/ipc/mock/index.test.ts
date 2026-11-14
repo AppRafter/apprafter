@@ -98,6 +98,9 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
     inbox_mark_all_read: () => api.inboxMarkAllRead(),
     tray_info: () => api.trayInfo(),
     tray_notice_reply: () => api.trayNoticeReply(1, 'continue'),
+    tray_notice_prepare: () => api.trayNoticePrepare(),
+    tray_notice_ready: () => api.trayNoticeReady(1),
+    tray_notice_revoke: () => api.trayNoticeRevoke(1),
   };
 }
 
@@ -198,6 +201,113 @@ describe('installMockIpc', () => {
     });
     await settle();
     expect(hints).toEqual([1]);
+    unlisten();
+  });
+
+  test('the readiness lifecycle is native-faithful: one current registration, stale ids refused, revoke hints, replacements replace', async () => {
+    installMockIpc();
+    // Answered while locked, as Rust answers the handshake (the TrayHost
+    // lives outside the lock gate).
+    expect((await api.lockStatus()).locked).toBe(true);
+    const first = await api.trayNoticePrepare();
+    expect(first).toBe(1);
+    expect(mockTray().readinessTrace()).toEqual([{ id: 1, event: 'prepare' }]);
+    await api.trayNoticeReady(first);
+    expect(mockTray().readinessTrace()).toEqual([
+      { id: 1, event: 'prepare' },
+      { id: 1, event: 'ready' },
+    ]);
+    // A foreign and a zero id: refused without mutating the episode.
+    const refusal = {
+      code: null,
+      message: 'the readiness announcement was not accepted',
+      help: null,
+      causes: [],
+      fields: {},
+    };
+    for (const stale of [0, 999]) {
+      const error = await api.trayNoticeReady(stale).catch((e: unknown) => e);
+      expect((error as api.IpcError).error).toEqual(refusal);
+    }
+    // A stale revoke is a truthful no-op that touches nothing.
+    await api.trayNoticeRevoke(999);
+    expect(mockTray().readinessTrace()).toHaveLength(2);
+    // A replacement mints the next never-reused id; the old id goes stale.
+    const second = await api.trayNoticePrepare();
+    expect(second).toBe(2);
+    await expect(api.trayNoticeReady(first)).rejects.toMatchObject({ error: refusal });
+    await api.trayNoticeRevoke(first);
+    expect(mockTray().readinessTrace()).toHaveLength(3);
+    expect(mockTray().readinessTrace().at(-1)).toEqual({ id: 2, event: 'prepare' });
+    // Revoking the current id retires the episode and answers idempotently.
+    await api.trayNoticeRevoke(second);
+    expect(mockTray().readinessTrace().at(-1)).toEqual({ id: 2, event: 'revoke' });
+    await api.trayNoticeRevoke(second);
+    expect(mockTray().readinessTrace()).toHaveLength(4);
+    // The next prepare mints a fresh id from the same never-reused counter.
+    expect(await api.trayNoticePrepare()).toBe(3);
+  });
+
+  test('failReadiness injects exactly one native failure, and the next honest call answers', async () => {
+    installMockIpc();
+    const failure = {
+      code: null,
+      message: 'close-notice readiness is not available; try again',
+      help: null,
+      causes: [],
+      fields: {},
+    };
+    const refusal = {
+      code: null,
+      message: 'the readiness announcement was not accepted',
+      help: null,
+      causes: [],
+      fields: {},
+    };
+    mockTray().failReadiness('prepare', failure);
+    const refused = await api.trayNoticePrepare().catch((e: unknown) => e);
+    expect((refused as api.IpcError).error).toEqual(failure);
+    expect(await api.trayNoticePrepare()).toBe(1);
+    // An armed ready failure is consumed by the next HONEST ready of the
+    // current id; a stale id's refusal consumes nothing — proven by the
+    // armed failure still rejecting the real call afterwards, and the
+    // trace never recording a ready for the stale id.
+    mockTray().failReadiness('ready', failure);
+    await expect(api.trayNoticeReady(1)).rejects.toMatchObject({ error: failure });
+    await api.trayNoticeReady(1);
+    mockTray().failReadiness('ready', failure);
+    await expect(api.trayNoticeReady(999)).rejects.toMatchObject({ error: refusal });
+    await expect(api.trayNoticeReady(1)).rejects.toMatchObject({ error: failure });
+    await api.trayNoticeReady(1);
+    expect(mockTray().readinessTrace()).toEqual([
+      { id: 1, event: 'prepare' },
+      { id: 1, event: 'ready' },
+      { id: 1, event: 'ready' },
+    ]);
+  });
+
+  test('retirePage bumps the generation: old ids never ready again, the trace retires, the hint rides the wire', async () => {
+    installMockIpc();
+    const hints: number[] = [];
+    const unlisten = await onTrayChanged(() => hints.push(hints.length + 1));
+    const first = await api.trayNoticePrepare();
+    await api.trayNoticeReady(first);
+    await mockTray().retirePage();
+    expect(mockTray().readinessTrace().at(-1)).toEqual({ id: 1, event: 'retire' });
+    expect(hints).toEqual([1]);
+    const refusal = {
+      code: null,
+      message: 'the readiness announcement was not accepted',
+      help: null,
+      causes: [],
+      fields: {},
+    };
+    await expect(api.trayNoticeReady(first)).rejects.toMatchObject({ error: refusal });
+    // The fresh id comes from the same never-reused counter.
+    const fresh = await api.trayNoticePrepare();
+    expect(fresh).toBe(2);
+    await api.trayNoticeReady(fresh);
+    await settle();
     unlisten();
   });
 

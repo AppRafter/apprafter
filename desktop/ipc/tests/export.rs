@@ -78,9 +78,9 @@ use apprafter_desktop_ipc::{
     NotifierState, OpEvent, OpId, OpState, OpSummary, Os, OutputStream, PlanView, Quitting, ReadId,
     Refresh, SecretsInfo, SessionEvents, Settings, Subscribed, SubscriptionId, TargetAddArgs,
     TargetPulse, Theme, TokenVerified, TrayCapability, TrayCloseNotice, TrayInfo, TrayNoticeChoice,
-    UiError, UnavailableReason, WindowVisibility, ALLOWED_WHILE_LOCKED, COMMANDS, INBOX_CHANGED,
-    LOCK_CHANGED, NAVIGATE, PULSE_CHANGED, QUITTING, STORE_CHANGED, TRAY_CHANGED,
-    WINDOW_VISIBILITY,
+    TrayNoticeRegistration, UiError, UnavailableReason, WindowVisibility, ALLOWED_WHILE_LOCKED,
+    COMMANDS, INBOX_CHANGED, LOCK_CHANGED, NAVIGATE, PULSE_CHANGED, QUITTING, STORE_CHANGED,
+    TRAY_CHANGED, WINDOW_VISIBILITY,
 };
 use cli_core::Tier;
 use ts_rs::TS;
@@ -205,9 +205,10 @@ fn preview_d5_bindings_manifest() {
     // Self-contained render: no product reads or writes here. The command surfaces are
     // pinned at the source and the coordinator's manifest comparison guards exact old
     // compatibility with the committed tree. WI-951 added the two tray commands, and the
-    // correction v2 made them answered while locked (the allowlist grew 8 to 10).
-    assert_eq!(COMMANDS.len(), 54);
-    assert_eq!(ALLOWED_WHILE_LOCKED.len(), 10);
+    // correction v2 made them answered while locked (the allowlist grew 8 to 10); WI-953
+    // added the three readiness commands, answered while locked too (57 / 13).
+    assert_eq!(COMMANDS.len(), 57);
+    assert_eq!(ALLOWED_WHILE_LOCKED.len(), 13);
     assert!(
         files2.contains(Path::new("commands.ts")),
         "commands.ts missing"
@@ -627,11 +628,12 @@ fn constants_of(text: &str, name: &str) -> Vec<String> {
 /// suite: it renders the whole surface into an owned tempdir and copies
 /// ONLY the one regenerated constant file (`commands.ts`) over the
 /// committed tree. That file's whole intended diff is checked first: the
-/// committed COMMANDS are exactly the old registry (the update is still
-/// to do) or exactly the registry with the two new tray commands (a
-/// previous run already landed it), the render is exactly the latter,
-/// the locked allowlist gains exactly those same two names, and every
-/// other rendered file must already exist committed, unchanged.
+/// committed COMMANDS are exactly the old registry, exactly the registry
+/// with the two new tray commands (WI-951 landed, WI-953 still to do) or
+/// exactly the registry with the two tray AND the three readiness
+/// commands (both landed — this test's own work is done), the render is
+/// exactly the last, the locked allowlist gains exactly those names, and
+/// every other rendered file must already exist committed, unchanged.
 /// commands.ts is written only when its bytes differ; afterwards the
 /// whole committed set is proved byte-identical to the fresh render, so
 /// the old outputs stay frozen and exactly this one file moved. Every
@@ -639,6 +641,11 @@ fn constants_of(text: &str, name: &str) -> Vec<String> {
 #[test]
 fn export_tray_commands_selective() {
     const NEW_TRAY_COMMANDS: [&str; 2] = ["tray_notice_reply", "tray_info"];
+    const LATER_READINESS_COMMANDS: [&str; 3] = [
+        "tray_notice_prepare",
+        "tray_notice_ready",
+        "tray_notice_revoke",
+    ];
     let _serial = writes();
     let tmp = tempfile::tempdir().unwrap();
     let files = render_into(tmp.path());
@@ -669,11 +676,11 @@ fn export_tray_commands_selective() {
     let (committed_commands, committed_locked) = registry(&dest.join(commands_ts));
     let (rendered_commands, rendered_locked) = registry(&tmp.path().join(commands_ts));
 
-    // The locked allowlist's whole intended diff is the two tray names
-    // too: the committed file is either still the old eight without them
-    // (the update is to do — the base and the current intermediate tree)
-    // or already exactly the render's ten (a previous run landed it).
-    // Nothing else about the locked list may move.
+    // The locked allowlist's whole intended diff: the committed file is
+    // either still the old eight without the tray names, or exactly the
+    // render's ten/thirteen once the additive steps landed (WI-951's own
+    // two, then WI-953's three). Nothing else about the locked list may
+    // move.
     let committed_locked_set: BTreeSet<String> = committed_locked.iter().cloned().collect();
     let rendered_locked_set: BTreeSet<String> = rendered_locked.iter().cloned().collect();
     let without_tray = |names: &BTreeSet<String>| -> BTreeSet<String> {
@@ -683,15 +690,23 @@ fn export_tray_commands_selective() {
             .cloned()
             .collect()
     };
-    assert_eq!(rendered_locked.len(), 10, "{rendered_locked:?}");
+    let without_readiness = |names: &BTreeSet<String>| -> BTreeSet<String> {
+        names
+            .iter()
+            .filter(|name| !LATER_READINESS_COMMANDS.contains(&name.as_str()))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(rendered_locked.len(), 13, "{rendered_locked:?}");
     assert_eq!(committed_locked.len(), committed_locked_set.len());
     assert!(NEW_TRAY_COMMANDS
         .iter()
         .all(|command| rendered_locked_set.contains(*command)));
     let locked_still_to_do = committed_locked_set == without_tray(&rendered_locked_set);
+    let locked_readiness_to_do = committed_locked_set == without_readiness(&rendered_locked_set);
     let locked_landed = committed_locked_set == rendered_locked_set;
     assert!(
-        locked_still_to_do || locked_landed,
+        locked_still_to_do || locked_readiness_to_do || locked_landed,
         "the committed locked allowlist drifted: {committed_locked:?}"
     );
     assert_eq!(
@@ -701,20 +716,25 @@ fn export_tray_commands_selective() {
     );
 
     // The intended diff: the committed registry is either still the old
-    // one (the update is to do) or already exactly the render's (a
-    // previous run landed it); in both states the render is exactly the
-    // committed registry plus the two tray commands, once each, and the
-    // crate's own registry is exactly the render.
+    // one, or the registry with the tray commands (readiness still to
+    // do), or the registry with both steps landed — in every state the
+    // render is exactly the committed registry plus the missing additive
+    // names, once each, and the crate's own registry is exactly the
+    // render.
     let committed_set: BTreeSet<String> = committed_commands.iter().cloned().collect();
     let rendered_set: BTreeSet<String> = rendered_commands.iter().cloned().collect();
     assert_eq!(committed_commands.len(), committed_set.len());
     assert!(NEW_TRAY_COMMANDS
         .iter()
         .all(|command| rendered_set.contains(*command)));
+    assert!(LATER_READINESS_COMMANDS
+        .iter()
+        .all(|command| rendered_set.contains(*command)));
     let still_to_do = committed_set == without_tray(&rendered_set);
+    let readiness_to_do = committed_set == without_readiness(&rendered_set);
     let landed = committed_set == rendered_set;
     assert!(
-        still_to_do || landed,
+        still_to_do || readiness_to_do || landed,
         "the committed registry drifted: {committed_commands:?}"
     );
     assert_eq!(
@@ -725,7 +745,12 @@ fn export_tray_commands_selective() {
 
     // The source of truth agrees: the crate's own registry is exactly the
     // render's, and nothing else moved.
-    assert_eq!(COMMANDS.len(), 54, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 57, "{COMMANDS:?}");
+    assert_eq!(
+        rendered_set,
+        COMMANDS.iter().map(|command| command.to_string()).collect(),
+        "commands.ts is not the crate's own registry"
+    );
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -742,6 +767,175 @@ fn export_tray_commands_selective() {
     // The whole committed set is exactly the fresh render's: no old
     // output lost, no stray, and every committed byte — the regenerated
     // commands.ts included — identical to the render's.
+    let committed = files_under(&dest);
+    assert_eq!(
+        committed, files,
+        "the committed set drifted from the render"
+    );
+    for file in &files {
+        let rendered = fs::read(tmp.path().join(file)).unwrap();
+        let written = fs::read(dest.join(file)).unwrap();
+        assert_eq!(
+            rendered,
+            written,
+            "{}: committed bytes differ from the render",
+            file.display()
+        );
+    }
+}
+
+/// The selective committed writer for the readiness handshake (WI-953)
+/// — the same safe seam as `export_tray_commands_selective`, never the
+/// unfiltered suite: it renders the whole surface into an owned tempdir
+/// and copies ONLY the regenerated constant file (`commands.ts`) and the
+/// ONE new type file (`TrayNoticeRegistration.ts`) over the committed
+/// tree. The whole intended diff is checked first: the committed COMMANDS
+/// are exactly the old registry, exactly the registry with the two tray
+/// commands (WI-951 landed, WI-953 still to do) or exactly the render's
+/// registry with all three readiness names (this test's own work is
+/// done); the locked allowlist follows the same steps; the render's
+/// `TrayNoticeRegistration.ts` exists and is the render's own bytes; and
+/// every OTHER rendered file is byte-compared against the committed tree
+/// BEFORE anything is copied. Each approved output is written only when
+/// its bytes differ; afterwards the whole committed set is proved
+/// byte-identical to the fresh render, so the old outputs stay frozen
+/// and exactly these two files moved. Every written byte is a rendered
+/// byte; nothing is hand-authored.
+#[test]
+fn export_notice_readiness_selective() {
+    const NEW_READINESS_COMMANDS: [&str; 3] = [
+        "tray_notice_prepare",
+        "tray_notice_ready",
+        "tray_notice_revoke",
+    ];
+    let _serial = writes();
+    let tmp = tempfile::tempdir().unwrap();
+    let files = render_into(tmp.path());
+
+    let dest = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("src/ipc/generated");
+    let commands_ts = Path::new("commands.ts");
+    let registration_ts = Path::new("TrayNoticeRegistration.ts");
+    let approved = |file: &Path| file == commands_ts || file == registration_ts;
+
+    // The writer changes, never surprises: every rendered file is one of
+    // the two approved outputs or an old output the committed tree holds.
+    for file in &files {
+        assert!(
+            approved(file.as_path()) || dest.join(file).exists(),
+            "{}: neither an approved output nor an existing committed file",
+            file.display()
+        );
+    }
+
+    // The one new type file is the render's own, never hand-edited.
+    assert!(
+        files.contains(registration_ts),
+        "TrayNoticeRegistration.ts missing from the render"
+    );
+    let rendered_registration = fs::read(tmp.path().join(registration_ts)).unwrap();
+    assert!(
+        rendered_registration.windows(6).any(|w| w == b"number"),
+        "TrayNoticeRegistration.ts renders a bare number: {}",
+        String::from_utf8_lossy(&rendered_registration)
+    );
+
+    let registry = |path: &Path| -> (Vec<String>, Vec<String>) {
+        let text = fs::read_to_string(path).unwrap();
+        (
+            constants_of(&text, "COMMANDS"),
+            constants_of(&text, "ALLOWED_WHILE_LOCKED"),
+        )
+    };
+    let (committed_commands, committed_locked) = registry(&dest.join(commands_ts));
+    let (rendered_commands, rendered_locked) = registry(&tmp.path().join(commands_ts));
+
+    // The locked allowlist's whole intended diff: the committed file is
+    // exactly the render's thirteen WITHOUT the three readiness names
+    // (WI-951 landed, WI-953 still to do) or exactly the render's
+    // thirteen once this test's own work landed. Nothing else about the
+    // locked list may move.
+    let committed_locked_set: BTreeSet<String> = committed_locked.iter().cloned().collect();
+    let rendered_locked_set: BTreeSet<String> = rendered_locked.iter().cloned().collect();
+    let without_readiness = |names: &BTreeSet<String>| -> BTreeSet<String> {
+        names
+            .iter()
+            .filter(|name| !NEW_READINESS_COMMANDS.contains(&name.as_str()))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(rendered_locked.len(), 13, "{rendered_locked:?}");
+    assert_eq!(committed_locked.len(), committed_locked_set.len());
+    assert!(NEW_READINESS_COMMANDS
+        .iter()
+        .all(|command| rendered_locked_set.contains(*command)));
+    let locked_still_to_do = committed_locked_set == without_readiness(&rendered_locked_set);
+    let locked_landed = committed_locked_set == rendered_locked_set;
+    assert!(
+        locked_still_to_do || locked_landed,
+        "the committed locked allowlist drifted: {committed_locked:?}"
+    );
+
+    // The intended registry diff, state for state: the committed registry
+    // is exactly the render's fifty-seven WITHOUT the three readiness
+    // names, or exactly the render's once this test's work landed; in
+    // both states the render is the committed registry plus exactly the
+    // three readiness names, once each, and the crate's own registry is
+    // exactly the render.
+    let committed_set: BTreeSet<String> = committed_commands.iter().cloned().collect();
+    let rendered_set: BTreeSet<String> = rendered_commands.iter().cloned().collect();
+    assert_eq!(committed_commands.len(), committed_set.len());
+    assert!(NEW_READINESS_COMMANDS
+        .iter()
+        .all(|command| rendered_set.contains(*command)));
+    let still_to_do = committed_set == without_readiness(&rendered_set);
+    let landed = committed_set == rendered_set;
+    assert!(
+        still_to_do || landed,
+        "the committed registry drifted: {committed_commands:?}"
+    );
+
+    // The source of truth agrees: the crate's own registry is exactly the
+    // render's, and nothing else moved.
+    assert_eq!(COMMANDS.len(), 57, "{COMMANDS:?}");
+    assert_eq!(
+        rendered_set,
+        COMMANDS.iter().map(|command| command.to_string()).collect(),
+        "commands.ts is not the crate's own registry"
+    );
+
+    // Every non-approved rendered file already exists committed with the
+    // render's exact bytes — proved BEFORE anything is copied.
+    for file in &files {
+        if approved(file.as_path()) {
+            continue;
+        }
+        let rendered = fs::read(tmp.path().join(file)).unwrap();
+        let committed_bytes = fs::read(dest.join(file)).unwrap();
+        assert_eq!(
+            rendered,
+            committed_bytes,
+            "{}: the render differs from the committed file before the copy",
+            file.display()
+        );
+    }
+
+    // The two approved outputs are written only when they differ from the
+    // committed bytes — the new type file may not exist committed yet, in
+    // which case it is simply written.
+    for output in [commands_ts, registration_ts] {
+        let rendered = fs::read(tmp.path().join(output)).unwrap();
+        let committed = fs::read(dest.join(output)).unwrap_or_default();
+        if rendered != committed {
+            fs::copy(tmp.path().join(output), dest.join(output)).unwrap();
+        }
+    }
+
+    // The whole committed set is exactly the fresh render's: no old
+    // output lost, no stray, and every committed byte — the two approved
+    // outputs included — identical to the render's.
     let committed = files_under(&dest);
     assert_eq!(
         committed, files,
@@ -819,8 +1013,9 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         InboxKind, GapReason, CheckGap, InboxItem, NavigationSection, WindowVisibility, Navigate,
         // tray.rs (WI-905): the tray capability and first-close notice contracts. `TrayInfo`
         // pulls the capability and the notice as dependencies; all four are rooted so each
-        // keeps its own file even after a dependency change.
-        TrayCapability, TrayCloseNotice, TrayInfo, TrayNoticeChoice,
+        // keeps its own file even after a dependency change. The readiness registration's
+        // identity (WI-953) is rooted beside them.
+        TrayCapability, TrayCloseNotice, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration,
         // The test-only fixture packs (WI-663, WI-665, WI-670, WI-685, WI-689): the
         // types the paired `fixtures/d5-reports.ts`, `fixtures/h1-access.ts`,
         // `fixtures/h1-screens.ts`, `fixtures/d5-matrix.ts` and `fixtures/d5-reach.ts`

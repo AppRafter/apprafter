@@ -700,6 +700,15 @@ impl CloseCoordinator {
     /// one-shot shutdown. The actor drops any actually owned jobs
     /// guard-free; a queued-but-stuck callback stays physically
     /// occupied; nothing waits and nothing respawns.
+    /// The binding seam's identity check (WI-953): whether this
+    /// coordinator was built over EXACTLY the given close leaf — pointer
+    /// identity, not value equality. The shell's binding refuses a
+    /// coordinator over any other core before its binding changes, so a
+    /// second close leaf can never be bound silently.
+    pub(crate) fn shares_core(&self, leaf: &Arc<CloseCore>) -> bool {
+        Arc::ptr_eq(&self.core, leaf)
+    }
+
     pub(crate) fn terminal_stop(&self) {
         self.core.invalidate_terminal_entry();
         // Queued persist jobs will never run: their waiters detach here,

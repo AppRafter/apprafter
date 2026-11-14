@@ -251,6 +251,15 @@ impl CloseCore {
                     return quit_or_dead(&mut leaf, ProofDecision::Quit, ProofDecision::Dead);
                 }
                 if identity.phase == ClosePhase::Proof1 && !notice_seen {
+                    // WI-953: readiness is re-read under this SAME leaf
+                    // guard immediately before the unseen Notice mint —
+                    // a consumer lost since the ask cannot leave an
+                    // unseen notice behind. The definitive negative uses
+                    // the existing causal quit arm; seen-path closings
+                    // stay with the main hide admission's own gate.
+                    if !leaf.consumer_ready() {
+                        return quit_or_dead(&mut leaf, ProofDecision::Quit, ProofDecision::Dead);
+                    }
                     let ask_pipeline = Pipeline {
                         epoch: identity.epoch,
                     };

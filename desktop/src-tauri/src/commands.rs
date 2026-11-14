@@ -31,6 +31,7 @@ use apprafter_desktop_ipc::{
     AppInfo, CatalogueSourceArg, DraftId, InboxId, InboxItem, LiveRead, LockOffPlan, LockOnPlan,
     LockSectionInfo, LockState, NotifierInfo, OpEvent, OpId, OpSummary, PlanView, ReadId, Settings,
     Subscribed, SubscriptionId, TargetAddArgs, Theme, TrayInfo, TrayNoticeChoice,
+    TrayNoticeRegistration,
 };
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Runtime, State, Webview, WebviewWindow};
@@ -716,6 +717,67 @@ pub async fn tray_notice_reply<R: Runtime>(
 ) -> Result<(), UiError> {
     on_shell_ui(&shell, move |shell| {
         tray_commands::reply(&app, shell, request_id, choice)
+    })
+    .await
+}
+
+/// The mounted Notice consumer asks for its readiness registration
+/// (WI-953): the shell's ONE close leaf mints the fresh, never-reused
+/// opaque id, replacing any earlier registration atomically — the old
+/// close authority retires before the new unready id is installed.
+/// MAIN-only: answered for the main webview, codeless-safe refused for
+/// any other; answered while locked (the consumer lives outside the
+/// lock gate); terminal leaves refuse fail-closed. No wait and no IO.
+#[tauri::command]
+pub async fn tray_notice_prepare<R: Runtime>(
+    webview: Webview<R>,
+    app: AppHandle<R>,
+    shell: ShellState<'_>,
+) -> Result<TrayNoticeRegistration, UiError> {
+    if webview.label() != crate::window::MAIN {
+        return Err(tray_commands::main_only());
+    }
+    on_shell_ui(&shell, move |shell| tray_commands::prepare(&app, shell)).await
+}
+
+/// The mounted consumer announces readiness for its registration
+/// (WI-953): only the one current registration of the current page
+/// generation can become ready — a stale or foreign id is refused
+/// without mutation and never alters a successor. MAIN-only and
+/// answered while locked, exactly like the prepare.
+#[tauri::command]
+pub async fn tray_notice_ready<R: Runtime>(
+    webview: Webview<R>,
+    shell: ShellState<'_>,
+    registration: TrayNoticeRegistration,
+) -> Result<(), UiError> {
+    if webview.label() != crate::window::MAIN {
+        return Err(tray_commands::main_only());
+    }
+    on_shell_ui(&shell, move |shell| {
+        tray_commands::ready(shell, registration.0)
+    })
+    .await
+}
+
+/// Retires a readiness registration's episode (WI-953): the current id
+/// is removed and the outstanding close pipeline is invalidated under
+/// the same leaf guard; any other id is a truthful no-op that cannot
+/// harm a successor. Idempotently answered, MAIN-only, answered while
+/// locked.
+#[tauri::command]
+pub async fn tray_notice_revoke<R: Runtime>(
+    webview: Webview<R>,
+    app: AppHandle<R>,
+    shell: ShellState<'_>,
+    registration: TrayNoticeRegistration,
+) -> Result<(), UiError> {
+    if webview.label() != crate::window::MAIN {
+        return Err(tray_commands::main_only());
+    }
+    on_shell_ui(&shell, move |shell| {
+        tray_commands::revoke(&app, shell, registration.0);
+        Ok::<_, UiError>(())
     })
     .await
 }

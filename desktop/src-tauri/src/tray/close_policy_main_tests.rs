@@ -221,7 +221,7 @@ fn genuine_ready_seen_proof1_and_persisted_proof2_ready_each_reserve_the_real_ma
 
     // Core A: the seen Proof1 path (no token) reserves the real main slot
     // with the exact fresh two-second budget and full identity.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (_pipeline, proof) = genuine_ready(&core, now);
     assert!(matches!(&core.lock().stage, Stage::Ready(_)));
     let (reservation, handle, deadline) = queued(CloseCore::queue_hide(&core, proof, now));
@@ -243,7 +243,7 @@ fn genuine_ready_seen_proof1_and_persisted_proof2_ready_each_reserve_the_real_ma
     // Core B: the full persist path reaches Ready carrying the retained
     // token; the queued main job copies it and stamps the fresh budget
     // from the supplied instant (op 4: Proof1, Persisting, Proof2, Main).
-    let core = Arc::new(CloseCore::new());
+    let core = Arc::new(CloseCore::ready_fixture());
     let (proof, token) = persisted_ready(&core, now);
     let (reservation, handle, deadline) = queued(CloseCore::queue_hide(&core, proof, now));
     assert_eq!(deadline, now + MAIN_BUDGET);
@@ -270,7 +270,7 @@ fn queue_hide_ungated_raw_states_wrong_stage_every_mismatched_field_bad_tokens_c
     // Raw reserve_main from raw plumbing leaves Stage::Idle and never
     // becomes proof acceptance: the Ready proof still answers Dead and
     // the full snapshot is unchanged.
-    let raw = CloseCore::new();
+    let raw = CloseCore::ready_fixture();
     let (pipeline, proof) = genuine_ready(&raw, now);
     let (raw_job, _raw_handle, _raw_deadline) =
         CloseCore::reserve_main(&raw, &pipeline, BUDGET, now).expect("the raw slot is free");
@@ -287,7 +287,7 @@ fn queue_hide_ungated_raw_states_wrong_stage_every_mismatched_field_bad_tokens_c
 
     // Raw mint drift (token None → Some) kills the Ready proof; the Ready
     // record itself stays untouched and no slot is taken.
-    let drift = CloseCore::new();
+    let drift = CloseCore::ready_fixture();
     let (drift_pipeline, proof) = genuine_ready(&drift, now);
     let minted = drift.mint_notice(&drift_pipeline).expect("raw mint");
     assert!(matches!(&drift.lock().stage, Stage::Ready(_)));
@@ -301,7 +301,7 @@ fn queue_hide_ungated_raw_states_wrong_stage_every_mismatched_field_bad_tokens_c
     assert!(!drift.lock().quit_requested);
     // Every rewrapped mismatched identity field (explicitly malformed
     // negatives only) is Dead with a full unchanged snapshot.
-    let fields = CloseCore::new();
+    let fields = CloseCore::ready_fixture();
     let (_pipeline, genuine) = genuine_ready(&fields, now);
     let stored = genuine.into_identity();
     for wrong in [
@@ -338,7 +338,7 @@ fn queue_hide_ungated_raw_states_wrong_stage_every_mismatched_field_bad_tokens_c
 
     // A cancelled token path (matching-token cancel) leaves Idle; the
     // proof is Dead and nothing is granted.
-    let cancelled = Arc::new(CloseCore::new());
+    let cancelled = Arc::new(CloseCore::ready_fixture());
     let (proof, token) = persisted_ready(&cancelled, now);
     assert!(cancelled.cancel_notice(token));
     assert!(matches!(cancelled.lock().stage, Stage::Idle));
@@ -352,7 +352,7 @@ fn queue_hide_ungated_raw_states_wrong_stage_every_mismatched_field_bad_tokens_c
 
     // A newer genuine pipeline supersedes the old proof: the old proof is
     // Dead while the new proof genuinely queues.
-    let newer = CloseCore::new();
+    let newer = CloseCore::ready_fixture();
     let (_old, old_proof) = genuine_ready(&newer, now);
     assert!(newer.begin_pipeline().is_ok());
     assert!(matches!(newer.lock().stage, Stage::Idle));
@@ -370,7 +370,7 @@ fn queue_hide_ungated_raw_states_wrong_stage_every_mismatched_field_bad_tokens_c
     assert_eq!(newer.test_slot_stamp(SlotKind::Main), None);
 
     // Terminal: Dead with NO grant fabricated.
-    let terminal = CloseCore::new();
+    let terminal = CloseCore::ready_fixture();
     let (_pipeline, proof) = genuine_ready(&terminal, now);
     terminal.invalidate_terminal();
     assert!(matches!(
@@ -386,7 +386,7 @@ fn queue_hide_ungated_raw_states_wrong_stage_every_mismatched_field_bad_tokens_c
 fn busy_old_main_guard_retains_current_ready_authority_returns_the_proof_and_retries_only_after_the_actual_drop_without_duplicates(
 ) {
     let now = Instant::now();
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
 
     // An OLD raw pipeline's main job physically holds the slot.
     let prior = core.begin_pipeline().expect("the prior pipeline begins");
@@ -439,7 +439,7 @@ fn caused_queue_admission_exhaustion_grants_quit_once_stale_overflow_input_is_de
     // (a) OP EXHAUSTION: the seeded limit makes the main reservation's own
     // op mint overflow inside this validating transition; one causal
     // grant, terminal, no slot taken, no revival.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (_pipeline, proof) = genuine_ready(&core, now);
     core.seed_counters(1, 1, u64::MAX);
     match CloseCore::queue_hide(&core, proof, now) {
@@ -462,7 +462,7 @@ fn caused_queue_admission_exhaustion_grants_quit_once_stale_overflow_input_is_de
     // owned Instant; the +2s-None precondition FAILS the gate if not
     // obtained (never a skip or pass), under the conditional
     // representable-span premise — no empirical cross-OS claim.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (_pipeline, proof) = genuine_ready(&core, now);
     let mut boundary = Instant::now();
     for power in (0..64u32).rev() {
@@ -486,7 +486,7 @@ fn caused_queue_admission_exhaustion_grants_quit_once_stale_overflow_input_is_de
     // (c) STALE OVERFLOW INPUT: a rewrapped stale identity presented at
     // the boundary instant is Dead BEFORE any arithmetic — the terminal
     // and quit latches stay false with the full snapshot untouched.
-    let stale_core = CloseCore::new();
+    let stale_core = CloseCore::ready_fixture();
     let (_pipeline, stale_proof) = genuine_ready(&stale_core, now);
     let stale_identity = stale_proof.into_identity();
     let stale = OpIdentity {
@@ -506,7 +506,7 @@ fn caused_queue_admission_exhaustion_grants_quit_once_stale_overflow_input_is_de
     // (d) BUSY PRECEDENCE: an old held main job plus overflow counters —
     // and an overflowing boundary budget — still answer Busy with the
     // sole proof: the slot check precedes both checked additions.
-    let busy = CloseCore::new();
+    let busy = CloseCore::ready_fixture();
     let prior = busy.begin_pipeline().expect("the prior pipeline begins");
     let (old_job, _old_handle, _old_deadline) =
         CloseCore::reserve_main(&busy, &prior, BUDGET, now).expect("the raw slot is free");
@@ -535,7 +535,7 @@ fn main_commit_failed_admission_settles_matched_work_once_against_every_gate_and
         for live in [false, true] {
             for quitting in [false, true] {
                 for pending in [false, true] {
-                    let core = CloseCore::new();
+                    let core = CloseCore::ready_fixture();
                     let (_pipeline, proof) = genuine_ready(&core, now);
                     let (reservation, handle, _deadline) =
                         queued(CloseCore::queue_hide(&core, proof, now));
@@ -591,7 +591,7 @@ fn main_commit_definitive_gate_negatives_beat_pending_and_stored_expiry_beats_bo
         (true, false, false),
         (true, true, true),
     ] {
-        let core = CloseCore::new();
+        let core = CloseCore::ready_fixture();
         let (_pipeline, proof) = genuine_ready(&core, now);
         let (reservation, handle, _deadline) = queued(CloseCore::queue_hide(&core, proof, now));
         let watch = core.operation_watch(&handle).expect("watch");
@@ -611,7 +611,7 @@ fn main_commit_definitive_gate_negatives_beat_pending_and_stored_expiry_beats_bo
 
     // Stored expiry at equality beats both the failed permit and Pending:
     // one grant, later commit/expire Dead, owner/slot retained.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (_pipeline, proof) = genuine_ready(&core, now);
     let (reservation, handle, deadline) = queued(CloseCore::queue_hide(&core, proof, now));
     assert_eq!(deadline, now + MAIN_BUDGET);
@@ -649,7 +649,7 @@ fn main_commit_definitive_gate_negatives_beat_pending_and_stored_expiry_beats_bo
 fn main_commit_pending_holds_exact_stamp_deadline_and_slot_across_fresh_attempts_then_hide_settles_once_only(
 ) {
     let now = Instant::now();
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (_pipeline, proof) = genuine_ready(&core, now);
     let (reservation, handle, deadline) = queued(CloseCore::queue_hide(&core, proof, now));
     let watch = core.operation_watch(&handle).expect("watch");
@@ -688,7 +688,7 @@ fn main_commit_pending_holds_exact_stamp_deadline_and_slot_across_fresh_attempts
 
     // Separate core: Hide settles once; a duplicate commit is Dead; the
     // physical slot is retained until the actual drop.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (_pipeline, proof) = genuine_ready(&core, now);
     let (reservation, handle, _deadline) = queued(CloseCore::queue_hide(&core, proof, now));
     let watch = core.operation_watch(&handle).expect("watch");
@@ -721,7 +721,7 @@ fn main_commit_and_genuine_expire_race_one_settlement_timer_first_callback_first
     // watch live — expire is NotDue before the original deadline, Quit
     // once at it, and Dead only afterwards. Held is NOT a settlement, and
     // the main slot stays held throughout.
-    let held = CloseCore::new();
+    let held = CloseCore::ready_fixture();
     let (_pipeline, proof) = genuine_ready(&held, now);
     let (reservation, handle, deadline) = queued(CloseCore::queue_hide(&held, proof, now));
     let watch = held.operation_watch(&handle).expect("watch");
@@ -752,7 +752,7 @@ fn main_commit_and_genuine_expire_race_one_settlement_timer_first_callback_first
     // (ii) HIDE SETTLES: the same shape with all-positive samples — the
     // record is consumed before the deadline, so the later expire is Dead.
     // Side-by-side contrast with (i): Hide consumed, Held live.
-    let hidden = CloseCore::new();
+    let hidden = CloseCore::ready_fixture();
     let (_pipeline, proof) = genuine_ready(&hidden, now);
     let (reservation, handle, _deadline) = queued(CloseCore::queue_hide(&hidden, proof, now));
     let watch = hidden.operation_watch(&handle).expect("watch");
@@ -766,7 +766,7 @@ fn main_commit_and_genuine_expire_race_one_settlement_timer_first_callback_first
 
     // (iii) TIMER-FIRST: the timer's expiry grants once; the later commit
     // is stale Dead.
-    let timer_first = CloseCore::new();
+    let timer_first = CloseCore::ready_fixture();
     let (_pipeline, proof) = genuine_ready(&timer_first, now);
     let (reservation, handle, deadline) = queued(CloseCore::queue_hide(&timer_first, proof, now));
     let watch = timer_first.operation_watch(&handle).expect("watch");
@@ -784,7 +784,7 @@ fn main_commit_and_genuine_expire_race_one_settlement_timer_first_callback_first
 
     // (iv) CALLBACK-FIRST: the callback's own stored-deadline expiry grants
     // once (equality included); the later timer observes Dead.
-    let callback_first = CloseCore::new();
+    let callback_first = CloseCore::ready_fixture();
     let (_pipeline, proof) = genuine_ready(&callback_first, now);
     let (reservation, handle, deadline) =
         queued(CloseCore::queue_hide(&callback_first, proof, now));
@@ -805,7 +805,7 @@ fn main_commit_and_genuine_expire_race_one_settlement_timer_first_callback_first
     // matching-token cancel (token path) and the pipeline invalidate
     // (tokenless seen path) each make the commit Dead with no fabricated
     // timeout; the slot stays held until the real drop.
-    let cancel = Arc::new(CloseCore::new());
+    let cancel = Arc::new(CloseCore::ready_fixture());
     let (proof, token) = persisted_ready(&cancel, now);
     let (reservation, handle, _deadline) = queued(CloseCore::queue_hide(&cancel, proof, now));
     let watch = cancel.operation_watch(&handle).expect("watch");
@@ -821,7 +821,7 @@ fn main_commit_and_genuine_expire_race_one_settlement_timer_first_callback_first
     drop(reservation);
     assert_eq!(cancel.test_slot_stamp(SlotKind::Main), None);
 
-    let invalidate = CloseCore::new();
+    let invalidate = CloseCore::ready_fixture();
     let (pipeline, proof) = genuine_ready(&invalidate, now);
     let (reservation, handle, _deadline) = queued(CloseCore::queue_hide(&invalidate, proof, now));
     let watch = invalidate.operation_watch(&handle).expect("watch");
@@ -847,7 +847,7 @@ fn stale_old_watch_during_same_nonterminal_cores_new_genuine_main_queued_is_dead
 
     // (i) Old genuine token-path MainQueued; its watch is derived BEFORE
     // anything supersedes it (derive-before-drift).
-    let core = Arc::new(CloseCore::new());
+    let core = Arc::new(CloseCore::ready_fixture());
     let (proof, token) = persisted_ready(&core, now);
     let (old_reservation, old_handle, old_deadline) =
         queued(CloseCore::queue_hide(&core, proof, now));
@@ -969,7 +969,7 @@ fn genuine_main_queued_reset_matrix_reachable_replacers_reset_while_refused_dead
     let mut resets = 0;
 
     // (1) begin_pipeline succeeds and resets; the main slot stays held.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (_pipeline, proof) = genuine_ready(&core, now);
     let (reservation, _handle, _deadline) = queued(CloseCore::queue_hide(&core, proof, now));
     assert!(core.begin_pipeline().is_ok());
@@ -980,7 +980,7 @@ fn genuine_main_queued_reset_matrix_reachable_replacers_reset_while_refused_dead
     drop(reservation);
 
     // (2) raw issue succeeds and resets.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (pipeline, proof) = genuine_ready(&core, now);
     let (reservation, _handle, _deadline) = queued(CloseCore::queue_hide(&core, proof, now));
     assert!(core
@@ -991,7 +991,7 @@ fn genuine_main_queued_reset_matrix_reachable_replacers_reset_while_refused_dead
     drop(reservation);
 
     // (3) reserve_persist succeeds and resets under its own real slot.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (pipeline, proof) = genuine_ready(&core, now);
     let (reservation, _handle, _deadline) = queued(CloseCore::queue_hide(&core, proof, now));
     let (_persist_job, _persist_handle) =
@@ -1002,7 +1002,7 @@ fn genuine_main_queued_reset_matrix_reachable_replacers_reset_while_refused_dead
 
     // (4) the raw reserved admission with the genuine handle and Main kind
     // succeeds and resets — the raw plumbing behavior the policy refines.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (_pipeline, proof) = genuine_ready(&core, now);
     let (reservation, handle, _deadline) = queued(CloseCore::queue_hide(&core, proof, now));
     assert_eq!(
@@ -1014,7 +1014,7 @@ fn genuine_main_queued_reset_matrix_reachable_replacers_reset_while_refused_dead
     drop(reservation);
 
     // (5) cancel_notice with the retained token succeeds and resets.
-    let core = Arc::new(CloseCore::new());
+    let core = Arc::new(CloseCore::ready_fixture());
     let (proof, token) = persisted_ready(&core, now);
     let (reservation, _handle, _deadline) = queued(CloseCore::queue_hide(&core, proof, now));
     assert!(core.cancel_notice(token));
@@ -1023,7 +1023,7 @@ fn genuine_main_queued_reset_matrix_reachable_replacers_reset_while_refused_dead
     drop(reservation);
 
     // (6) invalidate of the current pipeline succeeds and resets.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (pipeline, proof) = genuine_ready(&core, now);
     let (reservation, _handle, _deadline) = queued(CloseCore::queue_hide(&core, proof, now));
     assert!(core.invalidate(&pipeline));
@@ -1032,7 +1032,7 @@ fn genuine_main_queued_reset_matrix_reachable_replacers_reset_while_refused_dead
     drop(reservation);
 
     // (7) close_terminally succeeds and resets.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (_pipeline, proof) = genuine_ready(&core, now);
     let (reservation, _handle, _deadline) = queued(CloseCore::queue_hide(&core, proof, now));
     core.invalidate_terminal();
@@ -1045,7 +1045,7 @@ fn genuine_main_queued_reset_matrix_reachable_replacers_reset_while_refused_dead
     // reserve_main is structurally Busy on its own occupied slot, raw
     // settle cannot match a reserved expectation, mint_notice is
     // idempotent and NOT a resetter, and wrong-kind admission is Dead.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (pipeline, proof) = genuine_ready(&core, now);
     let (reservation, handle, _deadline) = queued(CloseCore::queue_hide(&core, proof, now));
     let op = core
@@ -1078,7 +1078,7 @@ fn main_commit_terminal_states_never_revive_and_unchanged_dead_is_distinct_from_
     // The expiry quit latches once; every later commit/expiry is Dead with
     // no second grant; no explicit event and no fresh ask ever revives the
     // terminal core (one effect ever, across pipelines).
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (_pipeline, proof) = genuine_ready(&core, now);
     let (reservation, handle, deadline) = queued(CloseCore::queue_hide(&core, proof, now));
     let watch = core.operation_watch(&handle).expect("watch");
@@ -1105,7 +1105,7 @@ fn main_commit_terminal_states_never_revive_and_unchanged_dead_is_distinct_from_
 
     // A rewrapped stale proof after terminal is Dead (queue_hide side):
     // no grant, terminal unchanged.
-    let terminal = CloseCore::new();
+    let terminal = CloseCore::ready_fixture();
     let (_pipeline, proof) = genuine_ready(&terminal, now);
     let identity = proof.into_identity();
     terminal.invalidate_terminal();
@@ -1119,7 +1119,7 @@ fn main_commit_terminal_states_never_revive_and_unchanged_dead_is_distinct_from_
     // Unchanged Dead is distinct from matched Settled: the stale ask watch
     // (derived BEFORE supersession) is Dead that leaves every fact
     // untouched, while the matched Settled consumes exactly that work once.
-    let dead_core = CloseCore::new();
+    let dead_core = CloseCore::ready_fixture();
     let (_pipeline, ask_handle, _ask_deadline) = asked(dead_core.begin_close_ask(BUDGET, now));
     let ask_watch = dead_core
         .operation_watch(&ask_handle)
@@ -1176,7 +1176,7 @@ fn owned_payload_drop_reenters_guard_free_and_main_slot_retains_through_logical_
         }
     }
 
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let now = Instant::now();
     // A prior pipeline becomes genuinely stale once the close begins.
     let prior = core.begin_pipeline().expect("the prior pipeline begins");

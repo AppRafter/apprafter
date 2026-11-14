@@ -117,7 +117,7 @@ fn marked_entry(
 #[test]
 fn genuine_notice_continue_reserves_the_real_persist_slot_before_submission_and_same_token_duplicates_are_already_accepted(
 ) {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let now = Instant::now();
     let (_pipeline, token) = genuine_notice(&core, now);
     assert!(matches!(core.lock().stage, Stage::Notice));
@@ -165,7 +165,7 @@ fn stale_zero_wrong_token_terminal_cancelled_and_wrong_stage_continue_is_dead_un
     let now = Instant::now();
 
     // Zero token: never minted, never matches; Notice preserved exactly.
-    let zero = CloseCore::new();
+    let zero = CloseCore::ready_fixture();
     let (_pipeline, token) = genuine_notice(&zero, now);
     assert!(matches!(
         CloseCore::continue_reserve(&zero, NoticeToken::malformed(0)),
@@ -179,7 +179,7 @@ fn stale_zero_wrong_token_terminal_cancelled_and_wrong_stage_continue_is_dead_un
     assert!(!zero.lock().quit_requested);
 
     // Foreign token on a genuine Notice: same negatives, same snapshot.
-    let foreign = CloseCore::new();
+    let foreign = CloseCore::ready_fixture();
     let (_pipeline, token) = genuine_notice(&foreign, now);
     assert!(matches!(
         CloseCore::continue_reserve(
@@ -192,7 +192,7 @@ fn stale_zero_wrong_token_terminal_cancelled_and_wrong_stage_continue_is_dead_un
     assert_eq!(foreign.lock().current_token, Some(token.token));
 
     // Cancelled: the stale token is Dead and the core stays open.
-    let cancelled = CloseCore::new();
+    let cancelled = CloseCore::ready_fixture();
     let (_pipeline, token) = genuine_notice(&cancelled, now);
     assert!(cancelled.cancel_notice(token));
     assert!(matches!(
@@ -205,7 +205,7 @@ fn stale_zero_wrong_token_terminal_cancelled_and_wrong_stage_continue_is_dead_un
 
     // A genuinely stale token against a fresh pipeline: Dead, newer Notice
     // preserved (tokens are minted once, so staleness is detectable).
-    let stale = CloseCore::new();
+    let stale = CloseCore::ready_fixture();
     let (_pipeline, stale_token) = genuine_notice(&stale, now);
     assert!(stale.cancel_notice(stale_token));
     let (_renewed, renewed_token) = genuine_notice(&stale, now);
@@ -219,7 +219,7 @@ fn stale_zero_wrong_token_terminal_cancelled_and_wrong_stage_continue_is_dead_un
 
     // Terminal: Dead WITHOUT any grant — Continue is not a fresh close
     // event and caused no exhaustion.
-    let terminal = CloseCore::new();
+    let terminal = CloseCore::ready_fixture();
     let (_pipeline, token) = genuine_notice(&terminal, now);
     terminal.invalidate_terminal();
     assert!(matches!(
@@ -231,7 +231,7 @@ fn stale_zero_wrong_token_terminal_cancelled_and_wrong_stage_continue_is_dead_un
 
     // Wrong stage: a raw mint leaves Proof1 carrying a token; genuine
     // Notice is required and the drift state stays exactly as it was.
-    let drift = CloseCore::new();
+    let drift = CloseCore::ready_fixture();
     let (drift_pipeline, _handle, _deadline) = asked(drift.begin_close_ask(BUDGET, now));
     let minted = drift.mint_notice(&drift_pipeline).expect("raw mint");
     assert!(matches!(drift.lock().stage, Stage::Proof1));
@@ -247,7 +247,7 @@ fn stale_zero_wrong_token_terminal_cancelled_and_wrong_stage_continue_is_dead_un
 #[test]
 fn busy_continue_with_a_retained_prior_job_submits_nothing_preserves_notice_and_retries_only_after_the_actual_guard_drop(
 ) {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let now = Instant::now();
 
     // An OLD pipeline's persist job still physically owns the slot.
@@ -288,7 +288,7 @@ fn busy_continue_with_a_retained_prior_job_submits_nothing_preserves_notice_and_
 #[test]
 fn begin_write_admits_once_sets_the_real_mark_repeated_admission_yields_no_io_authority_and_every_mismatched_field_is_dead_unchanged(
 ) {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let now = Instant::now();
     let (_pipeline, token) = genuine_notice(&core, now);
     let (reservation, handle) = reserved(CloseCore::continue_reserve(&core, token));
@@ -363,7 +363,7 @@ fn cancellation_before_admission_performs_zero_owned_write_calls_while_cancellat
     let io_calls = Arc::new(AtomicUsize::new(0));
 
     // BEFORE admission: the cancelled job performs zero owned IO calls.
-    let before = CloseCore::new();
+    let before = CloseCore::ready_fixture();
     let (_pipeline, token) = genuine_notice(&before, now);
     let (reservation, handle) = reserved(CloseCore::continue_reserve(&before, token));
     let stamp = before
@@ -395,7 +395,7 @@ fn cancellation_before_admission_performs_zero_owned_write_calls_while_cancellat
 
     // AFTER admission: no rollback and no forced cancellation — the
     // admitted IO proceeds, and the late logical effect is Dead.
-    let after = CloseCore::new();
+    let after = CloseCore::ready_fixture();
     let (_pipeline, token) = genuine_notice(&after, now);
     let (reservation, handle) = reserved(CloseCore::continue_reserve(&after, token));
     let stamp = after
@@ -445,7 +445,7 @@ fn cancellation_before_admission_performs_zero_owned_write_calls_while_cancellat
 #[test]
 fn finish_write_failure_returns_notice_with_the_same_token_and_retry_needs_no_new_submission_until_the_previous_job_is_actually_disposed(
 ) {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let now = Instant::now();
     let (_pipeline, token) = genuine_notice(&core, now);
     let (reservation, handle) = reserved(CloseCore::continue_reserve(&core, token));
@@ -507,7 +507,7 @@ fn finish_write_success_clears_the_mark_and_issues_genuine_fresh_proof2_with_a_n
 
     // Core A: success → genuine Proof2 identity/deadline → real R4
     // sampling feeding into Ready with NO token mint.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (_pipeline, token) = genuine_notice(&core, now);
     let (reservation, handle) = reserved(CloseCore::continue_reserve(&core, token));
     let stamp = core
@@ -566,7 +566,7 @@ fn finish_write_success_clears_the_mark_and_issues_genuine_fresh_proof2_with_a_n
 
     // Core B: expiry ordering — NotDue before the fresh deadline, then a
     // gate refusal (CurrentRefusal) grants the one-shot quit exactly once.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (_pipeline, token) = genuine_notice(&core, now);
     let (reservation, handle) = reserved(CloseCore::continue_reserve(&core, token));
     let stamp = stamp_of(&core);
@@ -599,7 +599,7 @@ fn finish_write_success_clears_the_mark_and_issues_genuine_fresh_proof2_with_a_n
 
     // Core C: commit-time expiry precedes assessment; the late second
     // completion and the stale expiry are both Dead with no extra quit.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (_pipeline, token) = genuine_notice(&core, now);
     let (reservation, handle) = reserved(CloseCore::continue_reserve(&core, token));
     let stamp = stamp_of(&core);
@@ -639,7 +639,7 @@ fn stamp_of(core: &CloseCore) -> u64 {
 #[test]
 fn finish_write_unmarked_live_expectation_is_a_distinct_refusal_from_stale_completion_and_neither_mutates_newer_or_error_state(
 ) {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let now = Instant::now();
     let (_pipeline, token) = genuine_notice(&core, now);
     let (reservation, handle) = reserved(CloseCore::continue_reserve(&core, token));
@@ -709,7 +709,7 @@ fn caused_op_and_real_deadline_exhaustion_inside_continue_or_finish_grants_one_q
     // (a) OP EXHAUSTION BEFORE CONTINUE: the seed positions the limit so
     // the persist reservation's own op mint overflows inside the
     // validating transition; one causal grant, terminal, no slot taken.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (_pipeline, token) = genuine_notice(&core, now);
     core.seed_counters(1, 1, u64::MAX);
     match CloseCore::continue_reserve(&core, token) {
@@ -735,7 +735,7 @@ fn caused_op_and_real_deadline_exhaustion_inside_continue_or_finish_grants_one_q
     // the limit so the Proof2 issue's op mint overflows inside the
     // validating completion; the mark/expectation are cleared by that
     // transition and the physical slot stays owned until actual disposal.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (_pipeline, token) = genuine_notice(&core, now);
     let (reservation, handle) = reserved(CloseCore::continue_reserve(&core, token));
     let persist_op = core
@@ -772,7 +772,7 @@ fn caused_op_and_real_deadline_exhaustion_inside_continue_or_finish_grants_one_q
     // unwrap, no sleep, no day loop, no platform-range assumption. The
     // +2s-None precondition FAILS the gate if not obtained (never a skip
     // or pass), and the causal quit fires exactly once.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (_pipeline, token) = genuine_notice(&core, now);
     let (reservation, handle) = reserved(CloseCore::continue_reserve(&core, token));
     let persist_op = core
@@ -816,7 +816,7 @@ fn caused_op_and_real_deadline_exhaustion_inside_continue_or_finish_grants_one_q
     // any deadline arithmetic while genuine newer work is untouched; the
     // old slot stays accounted Busy until actual disposal, and genuine
     // same-core liveness then succeeds through actual APIs.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (_pipeline, token) = genuine_notice(&core, now);
     let (old_reservation, old_handle) = reserved(CloseCore::continue_reserve(&core, token));
     let old_op = stamp_of(&core);
@@ -876,7 +876,7 @@ fn marked_persisting_reset_matrix_seven_raw_replacers_succeed_clearing_the_mark_
     let mut expected_stage_idle = 0;
 
     // (1) begin_pipeline succeeds and resets.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (reservation, _handle, _token, _pipeline) = marked_entry(&core, now);
     assert!(core.begin_pipeline().is_ok());
     assert!(matches!(core.lock().stage, Stage::Idle));
@@ -889,7 +889,7 @@ fn marked_persisting_reset_matrix_seven_raw_replacers_succeed_clearing_the_mark_
     drop(reservation);
 
     // (2) raw issue succeeds and resets.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (reservation, _handle, _token, pipeline) = marked_entry(&core, now);
     assert!(core
         .issue(&pipeline, ClosePhase::Proof1, Some(BUDGET), now)
@@ -900,7 +900,7 @@ fn marked_persisting_reset_matrix_seven_raw_replacers_succeed_clearing_the_mark_
     drop(reservation);
 
     // (3) reserve_main succeeds and resets under its own real slot.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (reservation, _handle, _token, pipeline) = marked_entry(&core, now);
     let (main_job, _main_handle, _main_deadline) =
         CloseCore::reserve_main(&core, &pipeline, BUDGET, now).expect("the main slot is free");
@@ -914,7 +914,7 @@ fn marked_persisting_reset_matrix_seven_raw_replacers_succeed_clearing_the_mark_
 
     // (4) the raw reserved admission with the genuine handle succeeds and
     // resets — the raw plumbing behavior the policy completion refines.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (reservation, handle, _token, _pipeline) = marked_entry(&core, now);
     assert_eq!(
         core.admit_reserved(&handle, SlotKind::Persist, now),
@@ -930,7 +930,7 @@ fn marked_persisting_reset_matrix_seven_raw_replacers_succeed_clearing_the_mark_
     drop(reservation);
 
     // (5) cancel_notice with the retained token succeeds and resets.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (reservation, _handle, token, _pipeline) = marked_entry(&core, now);
     assert!(core.cancel_notice(token));
     assert!(matches!(core.lock().stage, Stage::Idle));
@@ -939,7 +939,7 @@ fn marked_persisting_reset_matrix_seven_raw_replacers_succeed_clearing_the_mark_
     drop(reservation);
 
     // (6) invalidate of the current pipeline succeeds and resets.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (reservation, _handle, _token, pipeline) = marked_entry(&core, now);
     assert!(core.invalidate(&pipeline));
     assert!(matches!(core.lock().stage, Stage::Idle));
@@ -948,7 +948,7 @@ fn marked_persisting_reset_matrix_seven_raw_replacers_succeed_clearing_the_mark_
     drop(reservation);
 
     // (7) close_terminally succeeds and resets.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (reservation, _handle, _token, _pipeline) = marked_entry(&core, now);
     core.invalidate_terminal();
     assert!(matches!(core.lock().stage, Stage::Idle));
@@ -959,7 +959,7 @@ fn marked_persisting_reset_matrix_seven_raw_replacers_succeed_clearing_the_mark_
 
     // Refused/Dead/no-op calls preserve the marked Persisting entry.
     // reserve_persist is Busy on its own occupied slot.
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (reservation, handle, token, pipeline) = marked_entry(&core, now);
     let op = stamp_of(&core);
     assert_eq!(
@@ -1003,7 +1003,7 @@ fn the_genuine_persisting_record_yields_no_wall_time_watch_and_keeps_its_slot_th
         }
     }
 
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let now = Instant::now();
     // A prior pipeline becomes genuinely stale once the close begins.
     let prior = core.begin_pipeline().expect("the prior pipeline begins");

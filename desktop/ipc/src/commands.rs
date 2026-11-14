@@ -69,6 +69,15 @@ pub const COMMANDS: &[&str] = &[
     // refused before.
     "tray_info",
     "tray_notice_reply",
+    // The mounted Notice consumer's readiness handshake (WI-953): the
+    // native shell mints the ONE current registration, ready announces
+    // the mounted/listening/renderable consumer, revoke retires the
+    // episode. All three are MAIN-only, answered while locked (the host
+    // lives outside the lock gate) and refuse stale or foreign ids
+    // fail-closed with codeless safe words.
+    "tray_notice_prepare",
+    "tray_notice_ready",
+    "tray_notice_revoke",
 ];
 
 /// What a locked app still answers; everything else is `apprafter::desktop::locked`.
@@ -77,7 +86,8 @@ pub const COMMANDS: &[&str] = &[
 /// cannot prompt, `AuthInfo.passwordField`), and `window_ready` shows the window, created
 /// hidden, once the lock screen has painted. The tray's read answers the cache only and the
 /// notice reply answers truthfully whatever the flow's state is, so both answer locked too:
-/// the first-close notice belongs to the window, not to the unlock.
+/// the first-close notice belongs to the window, not to the unlock. The readiness handshake
+/// (WI-953) answers locked as well: the TrayHost that owns it lives outside the lock gate.
 pub const ALLOWED_WHILE_LOCKED: &[&str] = &[
     "app_info",
     "settings_get",
@@ -89,4 +99,7 @@ pub const ALLOWED_WHILE_LOCKED: &[&str] = &[
     "theme_apply",
     "tray_info",
     "tray_notice_reply",
+    "tray_notice_prepare",
+    "tray_notice_ready",
+    "tray_notice_revoke",
 ];

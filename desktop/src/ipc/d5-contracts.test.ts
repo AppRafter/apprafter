@@ -47,9 +47,9 @@ test('the four frozen D5 event names are exactly the generated frozen ones', () 
   ]);
 });
 
-test('the generated surface is 54 commands with 10 locked, and holds exactly the ten D5 commands — none answered while locked', () => {
-  expect(COMMANDS).toHaveLength(54);
-  expect(ALLOWED_WHILE_LOCKED).toHaveLength(10);
+test('the generated surface is 57 commands with 13 locked, and holds exactly the ten D5 commands — none answered while locked', () => {
+  expect(COMMANDS).toHaveLength(57);
+  expect(ALLOWED_WHILE_LOCKED).toHaveLength(13);
   for (const command of D5_COMMANDS) {
     expect(COMMANDS, command).toContain(command);
     expect(ALLOWED_WHILE_LOCKED, command).not.toContain(command);

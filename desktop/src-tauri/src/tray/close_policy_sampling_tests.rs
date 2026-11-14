@@ -77,7 +77,7 @@ fn granted_once(decision: ProofDecision, counter: &mut u32) {
 #[test]
 fn stale_and_duplicate_sampling_and_each_mismatched_identity_field_cannot_steal_a_ticket_or_mutate_the_current_proof1(
 ) {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let now = Instant::now();
     let (_pipeline, genuine, deadline) = asked(core.begin_close_ask(BUDGET, now));
 
@@ -135,7 +135,7 @@ fn stale_and_duplicate_sampling_and_each_mismatched_identity_field_cannot_steal_
 #[test]
 fn sampling_retains_the_original_deadline_and_expiry_during_unlocked_sampling_quits_once_then_a_late_commit_is_dead(
 ) {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let now = Instant::now();
     let deadline = now + BUDGET;
     let (_pipeline, handle, asked_deadline) = asked(core.begin_close_ask(BUDGET, now));
@@ -191,7 +191,7 @@ fn commit_expiry_current_refusal_and_gate_refusals_each_grant_one_quit_then_ever
 
     // Commit-time expiry precedes assessment: even a Superseded
     // assessment grants the current quit at the original deadline.
-    let expiry = CloseCore::new();
+    let expiry = CloseCore::ready_fixture();
     let (_pipeline, handle, _) = asked(expiry.begin_close_ask(BUDGET, now));
     let watch = expiry.operation_watch(&handle).expect("watch");
     let began = ticket(expiry.begin_sample(handle, now));
@@ -207,7 +207,7 @@ fn commit_expiry_current_refusal_and_gate_refusals_each_grant_one_quit_then_ever
     assert!(expiry.invalidate_quit().is_none());
 
     // A current refusal grants once; every later attempt is Dead.
-    let refusal = CloseCore::new();
+    let refusal = CloseCore::ready_fixture();
     let (_pipeline, handle, _) = asked(refusal.begin_close_ask(BUDGET, now));
     let began = ticket(refusal.begin_sample(handle, now));
     granted_once(
@@ -229,7 +229,7 @@ fn commit_expiry_current_refusal_and_gate_refusals_each_grant_one_quit_then_ever
         (true, false, false),
         (true, true, true),
     ] {
-        let gate = CloseCore::new();
+        let gate = CloseCore::ready_fixture();
         let (_pipeline, handle, _) = asked(gate.begin_close_ask(BUDGET, now));
         let began = ticket(gate.begin_sample(handle, now));
         let assessment = ProofAssessment::Proved {
@@ -257,7 +257,7 @@ fn superseded_provenance_and_failed_paired_admission_consume_only_the_matched_wo
 
     // Unexpired Superseded provenance consumes the matched work to Idle
     // without quit or notice, and the pipeline stays genuinely usable.
-    let superseded = CloseCore::new();
+    let superseded = CloseCore::ready_fixture();
     let (_pipeline, handle, _) = asked(superseded.begin_close_ask(BUDGET, now));
     let began = ticket(superseded.begin_sample(handle, now));
     assert!(matches!(
@@ -278,7 +278,7 @@ fn superseded_provenance_and_failed_paired_admission_consume_only_the_matched_wo
 
     // A failed paired admission is the matched settlement BEFORE gate
     // negatives: no quit even with every gate negative.
-    let failed = CloseCore::new();
+    let failed = CloseCore::ready_fixture();
     let (_pipeline, handle, _) = asked(failed.begin_close_ask(BUDGET, now));
     let began = ticket(failed.begin_sample(handle, now));
     let assessment = ProofAssessment::Proved {
@@ -304,7 +304,7 @@ fn superseded_provenance_and_failed_paired_admission_consume_only_the_matched_wo
 #[test]
 fn accepted_unseen_proof1_mints_one_token_enters_notice_and_notice_has_no_deadline_so_a_long_human_wait_expires_nothing(
 ) {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let now = Instant::now();
     let deadline = now + BUDGET;
     let (pipeline, handle, _) = asked(core.begin_close_ask(BUDGET, now));
@@ -340,7 +340,7 @@ fn accepted_unseen_proof1_mints_one_token_enters_notice_and_notice_has_no_deadli
 #[test]
 fn accepted_seen_proof1_sets_ready_minting_no_notice_and_seen_paths_never_write_or_schedule_proof2()
 {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let now = Instant::now();
     let (_pipeline, handle, _) = asked(core.begin_close_ask(BUDGET, now));
     let began = ticket(core.begin_sample(handle, now));
@@ -379,7 +379,7 @@ fn cancel_invalidate_and_fresh_pipeline_during_sampling_or_notice_reset_to_idle_
 
     // Matching invalidation during Sampling resets to Idle; the late
     // commit and the late expiry are Dead without quit (row 5 side).
-    let invalidate = CloseCore::new();
+    let invalidate = CloseCore::ready_fixture();
     let (pipeline, handle, watch_deadline) = asked(invalidate.begin_close_ask(BUDGET, now));
     let watch = invalidate.operation_watch(&handle).expect("watch");
     let began = ticket(invalidate.begin_sample(handle, now));
@@ -412,7 +412,7 @@ fn cancel_invalidate_and_fresh_pipeline_during_sampling_or_notice_reset_to_idle_
     assert_eq!(invalidate.test_slot_stamp(SlotKind::Main), None);
 
     // A malformed zero token cancels nothing and preserves Sampling.
-    let malformed = CloseCore::new();
+    let malformed = CloseCore::ready_fixture();
     let (_pipeline, handle, _) = asked(malformed.begin_close_ask(BUDGET, now));
     let began = ticket(malformed.begin_sample(handle, now));
     assert!(!malformed.cancel_notice(NoticeToken::malformed(0)));
@@ -424,7 +424,7 @@ fn cancel_invalidate_and_fresh_pipeline_during_sampling_or_notice_reset_to_idle_
 
     // A matching Cancel at Notice kills the pipeline to Idle; the late
     // raw settle of the consumed proof is Dead (row 5 Notice-side).
-    let notice = CloseCore::new();
+    let notice = CloseCore::ready_fixture();
     let (_pipeline, handle, _) = asked(notice.begin_close_ask(BUDGET, now));
     let began = ticket(notice.begin_sample(handle, now));
     let token = match notice.commit_sample(began, proved(false), now) {
@@ -456,7 +456,7 @@ fn cancel_invalidate_and_fresh_pipeline_during_sampling_or_notice_reset_to_idle_
 
     // A fresh pipeline during Sampling resets to Idle; the late commit
     // is Dead; a genuine new ask still works.
-    let fresh = CloseCore::new();
+    let fresh = CloseCore::ready_fixture();
     let (_pipeline, handle, _) = asked(fresh.begin_close_ask(BUDGET, now));
     let began = ticket(fresh.begin_sample(handle, now));
     assert!(fresh.begin_pipeline().is_ok());
@@ -493,7 +493,7 @@ fn successful_raw_replacers_and_clearers_reset_sampling_notice_and_ready_while_s
     let now = Instant::now();
 
     // begin_pipeline succeeds from Sampling and resets to Idle.
-    let begin = CloseCore::new();
+    let begin = CloseCore::ready_fixture();
     let (_pipeline, handle, _) = asked(begin.begin_close_ask(BUDGET, now));
     let began = ticket(begin.begin_sample(handle, now));
     assert!(begin.begin_pipeline().is_ok());
@@ -506,7 +506,7 @@ fn successful_raw_replacers_and_clearers_reset_sampling_notice_and_ready_while_s
     // issue succeeds from Sampling, resets to Idle, and its own later
     // Current settlement exercises the Idle reset — not a fake success
     // from the original stage.
-    let issue = CloseCore::new();
+    let issue = CloseCore::ready_fixture();
     let (pipeline, handle, _) = asked(issue.begin_close_ask(BUDGET, now));
     let began = ticket(issue.begin_sample(handle, now));
     let issued = core_issue(&issue, &pipeline, now);
@@ -520,7 +520,7 @@ fn successful_raw_replacers_and_clearers_reset_sampling_notice_and_ready_while_s
 
     // cancel_notice succeeds only where a genuine current token exists
     // (from Notice here) and resets to Idle.
-    let cancel = CloseCore::new();
+    let cancel = CloseCore::ready_fixture();
     let (_pipeline, handle, _) = asked(cancel.begin_close_ask(BUDGET, now));
     let began = ticket(cancel.begin_sample(handle, now));
     let token = match cancel.commit_sample(began, proved(false), now) {
@@ -533,7 +533,7 @@ fn successful_raw_replacers_and_clearers_reset_sampling_notice_and_ready_while_s
 
     // reserve_persist succeeds from a fresh Notice and resets to Idle
     // while the real slot stays occupied until the guard drops.
-    let reserve = CloseCore::new();
+    let reserve = CloseCore::ready_fixture();
     let (pipeline, handle, _) = asked(reserve.begin_close_ask(BUDGET, now));
     let began = ticket(reserve.begin_sample(handle, now));
     assert!(matches!(
@@ -550,7 +550,7 @@ fn successful_raw_replacers_and_clearers_reset_sampling_notice_and_ready_while_s
 
     // reserve_main succeeds from Ready and resets to Idle under its own
     // real slot.
-    let main = CloseCore::new();
+    let main = CloseCore::ready_fixture();
     let (pipeline, handle, _) = asked(main.begin_close_ask(BUDGET, now));
     let began = ticket(main.begin_sample(handle, now));
     assert!(matches!(
@@ -566,7 +566,7 @@ fn successful_raw_replacers_and_clearers_reset_sampling_notice_and_ready_while_s
     assert_eq!(main.test_slot_stamp(SlotKind::Main), None);
 
     // invalidate succeeds from Ready and resets to Idle.
-    let invalidate = CloseCore::new();
+    let invalidate = CloseCore::ready_fixture();
     let (pipeline, handle, _) = asked(invalidate.begin_close_ask(BUDGET, now));
     let began = ticket(invalidate.begin_sample(handle, now));
     assert!(matches!(
@@ -577,7 +577,7 @@ fn successful_raw_replacers_and_clearers_reset_sampling_notice_and_ready_while_s
     assert!(matches!(invalidate.lock().stage, Stage::Idle));
 
     // close_terminally clears Sampling; the late commit is Dead.
-    let terminal = CloseCore::new();
+    let terminal = CloseCore::ready_fixture();
     let (_pipeline, handle, _) = asked(terminal.begin_close_ask(BUDGET, now));
     let began = ticket(terminal.begin_sample(handle, now));
     terminal.invalidate_terminal();
@@ -590,7 +590,7 @@ fn successful_raw_replacers_and_clearers_reset_sampling_notice_and_ready_while_s
 
     // Raw settle and admit_reserved find no expected op in Notice and
     // are Dead that PRESERVE the stage — no fake successful reset.
-    let preserve = CloseCore::new();
+    let preserve = CloseCore::ready_fixture();
     let (_pipeline, handle, _) = asked(preserve.begin_close_ask(BUDGET, now));
     let began = ticket(preserve.begin_sample(handle, now));
     assert!(matches!(
@@ -610,7 +610,7 @@ fn successful_raw_replacers_and_clearers_reset_sampling_notice_and_ready_while_s
     // the prior job keeps its slot while Notice is reset by a
     // successful replacer, the explicit event grants the latch once,
     // and no reset ever clears quit_requested or the occupancy.
-    let held = CloseCore::new();
+    let held = CloseCore::ready_fixture();
     let prior = core_begin(&held);
     let (job, _prior_handle) =
         CloseCore::reserve_persist(&held, &prior).expect("the persist slot is free");
@@ -654,7 +654,7 @@ fn core_persist_stamp(core: &CloseCore) -> u64 {
 #[test]
 fn token_exhaustion_caused_inside_the_accepted_proof1_mint_grants_quit_once_inside_that_validating_transition(
 ) {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let now = Instant::now();
 
     // Seed the checked exhaustion through the existing test API BEFORE
@@ -682,7 +682,7 @@ fn token_exhaustion_caused_inside_the_accepted_proof1_mint_grants_quit_once_insi
 #[test]
 fn reentrant_invalidation_between_guard_free_samples_makes_the_commit_dead_and_a_fresh_pipeline_stays_usable(
 ) {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let now = Instant::now();
     let (pipeline, handle, _) = asked(core.begin_close_ask(BUDGET, now));
 
@@ -717,7 +717,7 @@ fn terminal_invalidation_during_sampling_mutates_nothing_and_a_stale_commit_afte
     // Terminal invalidation between the guards: the late refusal commit
     // is Dead, mutates nothing, and mints no quit grant — a raw
     // terminal close is not quit authority.
-    let terminal = CloseCore::new();
+    let terminal = CloseCore::ready_fixture();
     let (_pipeline, handle, _) = asked(terminal.begin_close_ask(BUDGET, now));
     let began = ticket(terminal.begin_sample(handle, now));
     terminal.invalidate_terminal();
@@ -731,7 +731,7 @@ fn terminal_invalidation_during_sampling_mutates_nothing_and_a_stale_commit_afte
 
     // Row 22: a stale sampled completion after ANOTHER pipeline's caused
     // exhaustion answers Dead; raw Closed never maps to a quit grant.
-    let exhausted = CloseCore::new();
+    let exhausted = CloseCore::ready_fixture();
     exhausted.seed_counters(u64::MAX - 1, 0, 0);
     let (_pipeline_a, handle_a, watch_deadline) = asked(exhausted.begin_close_ask(BUDGET, now));
     let watch = exhausted.operation_watch(&handle_a).expect("watch");
@@ -754,7 +754,7 @@ fn terminal_invalidation_during_sampling_mutates_nothing_and_a_stale_commit_afte
 #[test]
 fn raw_issued_operations_without_a_policy_ask_are_never_policy_state_and_cannot_be_sampled_or_expired(
 ) {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let now = Instant::now();
     let pipeline = core_begin(&core);
     let raw = core_issue(&core, &pipeline, now);
@@ -801,7 +801,7 @@ fn guard_free_owned_payload_drop_allows_reentrant_core_access_and_preserves_occu
         }
     }
 
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let now = Instant::now();
     let prior = core_begin(&core);
     let (job, _prior_handle) =
@@ -841,7 +841,7 @@ fn current_token_drift_before_or_during_sampling_rejects_watch_sample_commit_and
     // Drift BEFORE sampling: the watch derives from the genuine
     // ask-time record BEFORE the raw mint perturbation; afterwards the
     // drifted token makes the old work dead even at its deadline.
-    let before = CloseCore::new();
+    let before = CloseCore::ready_fixture();
     let (pipeline, handle, _) = asked(before.begin_close_ask(BUDGET, now));
     let watch = before.operation_watch(&handle).expect("watch before drift");
     let minted = before.mint_notice(&pipeline).expect("raw mint");
@@ -875,7 +875,7 @@ fn current_token_drift_before_or_during_sampling_rejects_watch_sample_commit_and
     // Drift DURING sampling: the watch derives before handle
     // consumption; the raw mint then stales the ticket, and every dead
     // attempt leaves the real sampling record untouched.
-    let during = CloseCore::new();
+    let during = CloseCore::ready_fixture();
     let (pipeline, handle, _) = asked(during.begin_close_ask(BUDGET, now));
     let watch = during
         .operation_watch(&handle)

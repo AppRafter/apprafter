@@ -35,7 +35,7 @@ fn opened(core: &CloseCore) -> (Pipeline, OpHandle, Instant) {
 
 #[test]
 fn external_invalidation_kills_the_current_pipeline_and_admits_reopen() {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (pipeline, handle, _) = opened(&core);
 
     // The genuine external loss: admitted once, against the current
@@ -81,7 +81,7 @@ fn external_invalidation_kills_the_current_pipeline_and_admits_reopen() {
 
 #[test]
 fn external_invalidation_with_no_current_pipeline_is_a_noop() {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     assert!(!core.invalidate_external(), "nothing current: a no-op");
     // The leaf is untouched: admission opens normally afterwards.
     assert!(matches!(
@@ -92,7 +92,7 @@ fn external_invalidation_with_no_current_pipeline_is_a_noop() {
 
 #[test]
 fn external_invalidation_on_a_terminal_leaf_is_a_noop() {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (_, handle, _) = opened(&core);
     // Terminal admission (the owner's own quit event).
     assert!(core.invalidate_quit().is_some(), "the quit grant is minted");
@@ -117,7 +117,7 @@ fn external_invalidation_on_a_terminal_leaf_is_a_noop() {
 
 #[test]
 fn external_invalidation_retains_occupied_slots_until_actual_disposal() {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (pipeline, _, _) = opened(&core);
     let (main_guard, main_op, _) =
         match CloseCore::reserve_main(&core, &pipeline, Duration::from_secs(60), Instant::now()) {
@@ -150,7 +150,7 @@ fn external_invalidation_retains_occupied_slots_until_actual_disposal() {
 
 #[test]
 fn the_persist_slot_stays_occupied_until_its_own_guard_drops() {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (pipeline, _, _) = opened(&core);
     let (persist_guard, persist_op) = match CloseCore::reserve_persist(&core, &pipeline) {
         Ok((guard, handle)) => (guard, handle),
@@ -177,7 +177,7 @@ fn the_persist_slot_stays_occupied_until_its_own_guard_drops() {
 
 #[test]
 fn external_invalidation_clears_the_retained_notice_token() {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (pipeline, _, _) = opened(&core);
     let token = core
         .mint_notice(&pipeline)
@@ -198,7 +198,7 @@ fn external_invalidation_clears_the_retained_notice_token() {
 
 #[test]
 fn the_narrow_terminal_entry_keeps_the_existing_terminal_semantics() {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (pipeline, _, _) = opened(&core);
     let (persist_guard, persist_op) = match CloseCore::reserve_persist(&core, &pipeline) {
         Ok((guard, op)) => (guard, op),
@@ -250,7 +250,7 @@ fn the_narrow_terminal_entry_keeps_the_existing_terminal_semantics() {
 
 #[test]
 fn external_invalidation_and_settlement_race_is_honest_in_both_orders() {
-    let core = CloseCore::new();
+    let core = CloseCore::ready_fixture();
     let (_, handle, _) = opened(&core);
     let gate = Arc::new(std::sync::Barrier::new(2));
     let racer = {
