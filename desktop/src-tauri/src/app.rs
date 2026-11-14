@@ -552,6 +552,31 @@ pub struct Shell {
     /// installer's first act, spent by ANY outcome — success, refusal,
     /// failure or panic — so no second native attempt exists, ever.
     reserved_tray_backend: AtomicBool,
+    /// The capacity-one close-Quit reservation (WI-954): the FIRST
+    /// close-triggered quit request spends it, synchronously, before
+    /// anything is scheduled, and it is never reset — every later
+    /// close-triggered request is a no-op, however many closes arrive
+    /// before the scheduled quit's thread runs. Scheduling only: the
+    /// actual quit and its normal draining stay the existing
+    /// [`app::quit`](Self::quitting)'s flow.
+    close_quit_reserved: AtomicBool,
+    /// The one Shell-lifetime close-flow reservation (WI-954): the
+    /// binder's first act, spent by ANY outcome — success, refusal,
+    /// failure or panic — so no second coordinator bind attempt exists
+    /// for this shell.
+    reserved_close_flow: AtomicBool,
+    /// cfg(test) close-quit fixture seams: `close_quit_hold` parks the
+    /// ONE scheduled task in `held_close_quit_task` instead of running
+    /// it (the reservation and the synchronous leaf retirement still
+    /// happen — the SAME code path, only the run is held), and
+    /// `close_quit_spawn_refused` replays the spawn-failure branch
+    /// deterministically.
+    #[cfg(test)]
+    close_quit_hold: AtomicBool,
+    #[cfg(test)]
+    held_close_quit_task: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    close_quit_spawn_refused: AtomicBool,
     /// The shell's ONE close admission leaf (WI-953): the injected Arc
     /// the native root owns in production, or the shell's own cold core
     /// when no injection came — pure fixtures only. Readiness, page
@@ -843,6 +868,14 @@ impl Shell {
             tray_stop,
             close_coordinator: Mutex::new(None),
             reserved_tray_backend: AtomicBool::new(false),
+            close_quit_reserved: AtomicBool::new(false),
+            reserved_close_flow: AtomicBool::new(false),
+            #[cfg(test)]
+            close_quit_hold: AtomicBool::new(false),
+            #[cfg(test)]
+            held_close_quit_task: Mutex::new(None),
+            #[cfg(test)]
+            close_quit_spawn_refused: AtomicBool::new(false),
             close_leaf,
             vault,
             lock_ons: LockOnTable::default(),
@@ -1577,6 +1610,87 @@ impl Shell {
         !self.reserved_tray_backend.swap(true, SeqCst)
     }
 
+    /// The capacity-one close-Quit reservation (WI-954): `true` only for
+    /// the winner of the swap; spent by ANY close-triggered quit request,
+    /// synchronously, never reset.
+    pub(crate) fn reserve_close_quit(&self) -> bool {
+        !self.close_quit_reserved.swap(true, SeqCst)
+    }
+
+    /// The one Shell-lifetime close-flow reservation (WI-954): `true`
+    /// only for the winner of the compare-and-set; every later caller
+    /// loses, whatever the attempt's outcome becomes.
+    pub(crate) fn reserve_close_flow(&self) -> bool {
+        !self.reserved_close_flow.swap(true, SeqCst)
+    }
+
+    /// Runs the ONE scheduled close-quit task (WI-954). Production: one
+    /// named thread. On a real spawn failure the task closure is gone
+    /// with the failed spawn, so the INDEPENDENT fallback closure —
+    /// built before the spawn with its own handles — runs the existing
+    /// [`quit`](crate::app::quit) inline as the explicit degraded path,
+    /// logging the actual error; that rare fallback is blocking (the
+    /// drained quit's real joins run here) and is never claimed
+    /// otherwise. No thread per close and no retry: the capacity-one
+    /// reservation guarantees at most one task per shell.
+    pub(crate) fn run_close_quit(
+        &self,
+        task: Box<dyn FnOnce() + Send>,
+        fallback: Box<dyn FnOnce() + Send>,
+    ) {
+        #[cfg(test)]
+        {
+            if self.close_quit_hold.load(SeqCst) {
+                let mut held = self
+                    .held_close_quit_task
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                assert!(
+                    held.is_none(),
+                    "the capacity-one reservation schedules at most one close-quit task"
+                );
+                *held = Some(task);
+                return;
+            }
+            if self.close_quit_spawn_refused.swap(false, SeqCst) {
+                // The simulated spawn consumed its closure exactly as a
+                // real failure drops it; the independent fallback quits.
+                drop(task);
+                fallback();
+                return;
+            }
+        }
+        let spawned = thread::Builder::new()
+            .name("close-quit".into())
+            .spawn(move || task());
+        if let Err(e) = spawned {
+            tracing::warn!("no thread to run the close quit on ({e}); quitting inline");
+            fallback();
+        }
+    }
+
+    /// Test readback of the held close-quit task (the slot is its own
+    /// mutex; `&self` is enough through an `Arc<Shell>`), and the two
+    /// fixture seams' setters: the SAME reservation/scheduling path,
+    /// with only the run held or the spawn refused.
+    #[cfg(test)]
+    pub(crate) fn take_held_close_quit_task(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        self.held_close_quit_task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_close_quit_tasks(&self, hold: bool) {
+        self.close_quit_hold.store(hold, SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refuse_close_quit_spawn(&self, refused: bool) {
+        self.close_quit_spawn_refused.store(refused, SeqCst);
+    }
+
     /// The tray delivery's state-only handle (WI-949): the installer
     /// publishes the controller's seam through it BEFORE the one-shot
     /// start. Cloning is the whole cost.
@@ -1715,11 +1829,37 @@ fn current_os() -> Os {
 /// Where the gate and the page-load hook find the shell: set once by [`install`], read
 /// without a lock.
 #[derive(Clone, Default)]
-pub struct ShellCell(Arc<OnceLock<Arc<Shell>>>);
+pub struct ShellCell(Arc<OnceLock<Arc<Shell>>>, Arc<AtomicBool>);
 
 impl ShellCell {
     fn get(&self) -> Option<&Arc<Shell>> {
         self.0.get()
+    }
+
+    /// Stores the coalesced pending startup-close fact (WI-954): a MAIN
+    /// close that arrived before any shell was published leaves ONE
+    /// intent here. `true` when THIS call set it.
+    fn note_pending_close_quit(&self) -> bool {
+        !self.1.swap(true, SeqCst)
+    }
+
+    /// Consumes the pending startup-close fact exactly once.
+    fn take_pending_close_quit(&self) -> bool {
+        self.1.swap(false, SeqCst)
+    }
+
+    /// Whether the pending startup-close fact is set (test readback).
+    #[cfg(test)]
+    pub(crate) fn pending_close_quit_is_set(&self) -> bool {
+        self.1.load(SeqCst)
+    }
+
+    /// Publishes a shell into the cell directly (test-only form of
+    /// `install`'s set), so a fixture can drive the event/install race
+    /// through the REAL close-event code.
+    #[cfg(test)]
+    pub(crate) fn set_shell_for_test(&self, shell: Arc<Shell>) -> bool {
+        self.0.set(shell).is_ok()
     }
 }
 
@@ -1820,6 +1960,16 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         }
     })
     .on_window_event(move |window, event| {
+        // WI-954: the MAIN window's close is intercepted FIRST —
+        // destruction is prevented synchronously and unconditionally,
+        // shell or no shell; the admission and the quit-scheduling rules
+        // live in `main_window_close_event`. Every other window keeps
+        // the default destruction.
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            if window.label() == crate::window::MAIN {
+                main_window_close_event(window.app_handle(), &focus, move || api.prevent_close());
+            }
+        }
         // D.4a T74: the store may have been locked or put back in files from a terminal
         // while the window was away; the re-read runs off the main thread.
         if matches!(event, tauri::WindowEvent::Focused(true)) {
@@ -1973,7 +2123,17 @@ pub fn install<R: Runtime>(
     cell.0
         .set(shell.clone())
         .map_err(|_| DesktopError::Internal("the shell was installed twice".into()))?;
-    app.manage(shell);
+    app.manage(shell.clone());
+    // WI-954: a MAIN close that arrived before this publication stored
+    // its coalesced intent in the cell. Consume it NOW, after the shell
+    // is published, through the same capacity-one quit route. Both
+    // orders lose nothing: the event side rechecks the publication
+    // after storing (and takes the fact when it handles the close
+    // itself), and this take is atomic — exactly one of the two sides
+    // consumes it.
+    if cell.take_pending_close_quit() {
+        request_close_quit(app.handle(), &shell);
+    }
     Ok(())
 }
 
@@ -2040,6 +2200,98 @@ pub fn emit_tray_changed<R: Runtime>(app: &AppHandle<R>) {
     if let Err(e) = app.emit(TRAY_CHANGED, ()) {
         tracing::warn!("{TRAY_CHANGED} was not delivered: {e}");
     }
+}
+
+/// The close-triggered Quit route (WI-954): ONE Shell-lifetime
+/// capacity-one reservation, spent synchronously BEFORE anything is
+/// scheduled and never reset, then the SAME shared close leaf retires
+/// TERMINALLY right here — synchronously, while the quit task is still
+/// queued — so no readiness registration, successor pipeline or other
+/// close work can enter the leaf after this returns. A grant-minted
+/// leaf is already terminal and the idempotent invalidation rewrites
+/// nothing. This is scheduling, not a second quit authority: the
+/// actual quit and its normal draining remain the EXISTING
+/// [`quit`](crate::app::quit) (its real read-cancellation joins and
+/// exactly-once `begin_quit`), run by at most one scheduled task. No
+/// foreign effect happens under any leaf guard — the reservation, the
+/// one-guard invalidation and the handle clones are all there is.
+pub(crate) fn request_close_quit<R: Runtime>(app: &AppHandle<R>, shell: &Arc<Shell>) {
+    if !shell.reserve_close_quit() {
+        return;
+    }
+    shell.close_leaf().invalidate_terminal_entry();
+    // `thread::spawn` consumes its closure: the degraded spawn-failure
+    // fallback keeps its OWN handles, built before the spawn.
+    let (task_app, task_shell) = (app.clone(), Arc::clone(shell));
+    let task = Box::new(move || quit(&task_app, &task_shell));
+    let (fallback_app, fallback_shell) = (app.clone(), Arc::clone(shell));
+    let fallback = Box::new(move || quit(&fallback_app, &fallback_shell));
+    shell.run_close_quit(task, fallback);
+}
+
+/// The MAIN window's CloseRequested event (WI-954): destruction is
+/// prevented SYNCHRONOUSLY and unconditionally FIRST — before the shell
+/// is even looked up — so the window never destructs on close, with or
+/// without a shell. Without a shell the close intent is stored as the
+/// cell's coalesced pending fact and the publication is rechecked right
+/// after storing: an install racing this event is handled HERE (the
+/// stored fact consumed atomically), otherwise `install` consumes it
+/// when the shell arrives — both orders lose nothing, and exactly one
+/// handling happens (the fact's take plus the shell's capacity-one
+/// reservation are both one-shot). With the shell present the bounded
+/// cache-only admission runs on this thread and every quit route goes
+/// through [`request_close_quit`]. Deliberately no direct exit and no
+/// drained claim on the missing-shell path: a close event is not a quit
+/// request, and the intent is retained, not dropped. Non-MAIN windows
+/// keep the default destruction.
+pub(crate) fn main_window_close_event<R: Runtime>(
+    app: &AppHandle<R>,
+    cell: &ShellCell,
+    prevent: impl FnOnce(),
+) {
+    prevent();
+    if cell.get().is_none() {
+        cell.note_pending_close_quit();
+    }
+    if let Some(shell) = cell.get() {
+        cell.take_pending_close_quit();
+        main_close_requested(app, shell);
+    }
+}
+
+/// The installed shell's MAIN close admission (WI-954): the
+/// coordinator's cache-only ask runs synchronously HERE — bounded
+/// memory work under the leaf's own guard, no IO, no wait, and the
+/// leaf is never held across a foreign call — while every fresh proof,
+/// the persistence write and the main dispatch stay on the
+/// coordinator's serialized actor. Every non-submitted receipt is this
+/// fresh event's own single quit fallback through the capacity-one
+/// reservation; stale asynchronous completions never reach this
+/// function at all (the leaf's identity checks dispose of them inside
+/// the actor).
+pub(crate) fn main_close_requested<R: Runtime>(app: &AppHandle<R>, shell: &Arc<Shell>) {
+    let Some(coordinator) = shell.close_coordinator() else {
+        request_close_quit(app, shell);
+        return;
+    };
+    if close_ask_needs_quit(coordinator.ask()) {
+        request_close_quit(app, shell);
+    }
+}
+
+/// The receipt→quit mapping (WI-954): everything except a submitted ask
+/// and an already-consumed grant is this fresh event's quit fallback.
+/// `Quit` needs nothing here — the adapter consumed the grant through
+/// [`request_close_quit`] inside the ask itself. `Dead` covers both a
+/// spent terminal latch (a quit is already underway; `begin_quit`
+/// absorbs the repeat) and a generic refusal arm that minted no grant
+/// (this event genuinely needs its fallback).
+fn close_ask_needs_quit(receipt: crate::tray::close_core::policy::runtime::AskReceipt) -> bool {
+    !matches!(
+        receipt,
+        crate::tray::close_core::policy::runtime::AskReceipt::Submitted
+            | crate::tray::close_core::policy::runtime::AskReceipt::Quit
+    )
 }
 
 /// Quit (see the module docs): returns at once; a `quit` thread waits for the running
@@ -2244,7 +2496,7 @@ mod tests {
     use crate::errors::DesktopError;
     use crate::ops::test_clock::ManualClock;
     use crate::ops::test_wait::{within, YEAR};
-    use crate::ops::{EventSink, Executor, PlanParts, PLAN_TTL_MS};
+    use crate::ops::{Clock, EventSink, Executor, PlanParts, PLAN_TTL_MS};
     use crate::read_interest::InterestClass;
     use crate::read_registry::{JoinError, Registry};
     use crate::settings::SettingsStore;
@@ -4280,6 +4532,212 @@ mod tests {
             "the allowed permission is installed"
         );
         assert!(shell.reads.admission_open(), "lifecycle admission is open");
+    }
+
+    // -----------------------------------------------------------------
+    // WI-954: the MAIN close interception, its receipts and its
+    // missing-shell handshake.
+    // -----------------------------------------------------------------
+
+    use crate::tray::close_core::policy::runtime::AskReceipt;
+
+    /// The receipt→quit mapping: exactly the documented truth table — a
+    /// submitted ask and an already-consumed grant are the only
+    /// non-quit receipts.
+    #[test]
+    fn main_close_receipts_map_to_quit_exactly_as_documented() {
+        assert!(!super::close_ask_needs_quit(AskReceipt::Submitted));
+        assert!(!super::close_ask_needs_quit(AskReceipt::Quit));
+        assert!(super::close_ask_needs_quit(AskReceipt::Dead));
+        assert!(super::close_ask_needs_quit(AskReceipt::NotRunning));
+        assert!(super::close_ask_needs_quit(AskReceipt::Lost));
+    }
+
+    struct FindCloseArm {
+        prevent_line: Option<usize>,
+        prevent_count: usize,
+        handler_line: Option<usize>,
+        main_line: Option<usize>,
+    }
+
+    impl syn::visit::Visit<'_> for FindCloseArm {
+        fn visit_expr_method_call(&mut self, m: &syn::ExprMethodCall) {
+            match m.method.to_string().as_str() {
+                "prevent_close" => {
+                    self.prevent_count += 1;
+                    if self.prevent_line.is_none() {
+                        self.prevent_line = Some(m.method.span().start().line);
+                    }
+                }
+                "main_window_close_event" if self.handler_line.is_none() => {
+                    self.handler_line = Some(m.method.span().start().line);
+                }
+                _ => {}
+            }
+            syn::visit::visit_expr_method_call(self, m);
+        }
+
+        fn visit_path(&mut self, path: &syn::Path) {
+            let last = path.segments.last();
+            if let Some(segment) = last {
+                match segment.ident.to_string().as_str() {
+                    "MAIN" if self.main_line.is_none() => {
+                        self.main_line = Some(path.segments[0].ident.span().start().line);
+                    }
+                    // The handler is a plain crate call, not a method.
+                    "main_window_close_event" if self.handler_line.is_none() => {
+                        self.handler_line = Some(path.segments[0].ident.span().start().line);
+                    }
+                    _ => {}
+                }
+            }
+            syn::visit::visit_path(self, path);
+        }
+    }
+
+    /// The builder's `on_window_event` arm: the CloseRequested
+    /// interception — destruction is prevented in exactly ONE
+    /// unconditional place (the closure handed to the handler), only
+    /// the MAIN window is intercepted, and the handler is the real
+    /// entry. Syntax trees, not text: comments and strings cannot fake
+    /// it.
+    #[test]
+    fn main_close_builder_arm_prevents_before_it_asks() {
+        let file = syn::parse_file(include_str!("app.rs")).expect("app.rs parses");
+        let mut scanner = FindCloseArm {
+            prevent_line: None,
+            prevent_count: 0,
+            handler_line: None,
+            main_line: None,
+        };
+        syn::visit::visit_file(&mut scanner, &file);
+        // EXACTLY ONE destruction-prevention call site in the whole
+        // crate: the arm's closure handed to the handler — construction
+        // is unconditional, so no code path can close MAIN without
+        // preventing destruction (the handler prevents FIRST; the
+        // missing-shell fixtures prove the no-shell branch prevents
+        // too).
+        assert_eq!(
+            scanner.prevent_count, 1,
+            "destruction is prevented in exactly one unconditional place"
+        );
+        let prevent_line = scanner
+            .prevent_line
+            .expect("the arm prevents destruction synchronously");
+        let handler_line = scanner
+            .handler_line
+            .expect("the arm routes through the real handler");
+        assert!(
+            prevent_line.abs_diff(handler_line) <= 2,
+            "the prevent closure ({prevent_line}) is the handler call's own argument \
+             ({handler_line})"
+        );
+        let main_line = scanner
+            .main_line
+            .expect("only the MAIN window is intercepted");
+        assert!(
+            main_line <= handler_line && handler_line - main_line <= 6,
+            "the MAIN guard (line {main_line}) guards this handler (line {handler_line})"
+        );
+    }
+
+    /// The missing-shell handshake, deterministically. Event before
+    /// publication: the first event stores the intent against an empty
+    /// cell; the publication then lands; and the second event — the
+    /// exact consumption code the store/recheck arm runs when it finds
+    /// the publication — consumes the intent and handles the close.
+    /// Install order: the stored intent survives until the REAL
+    /// `install`, which consumes it and schedules the one quit task.
+    /// Both retire the shared leaf synchronously, before the held task
+    /// runs; the atomic take plus the Shell-lifetime reservation make
+    /// any interleaving of the two sides exactly-once.
+    #[test]
+    fn main_close_pending_fact_is_taken_exactly_once_across_the_event_install_race() {
+        let dir = tempfile::tempdir().expect("the fixture dir");
+        let clock: Arc<dyn Clock> =
+            Arc::new(crate::ops::test_clock::ManualClock::at(1_700_000_000_000));
+        let build_shell = || {
+            let store = crate::settings::SettingsStore::load(dir.path(), &*clock);
+            Shell::new(
+                store,
+                Arc::new(crate::auth::FakeAuthenticator::new()),
+                Arc::clone(&clock),
+                Context::for_desktop(dir.path().join("store"), "http://127.0.0.1:9"),
+                crate::env::ToolSearchPath::known(Default::default(), PathSource::Explicit),
+                false,
+                |_| {},
+            )
+        };
+        let build_app = |cell: &super::ShellCell| {
+            super::builder(tauri::test::mock_builder(), cell.clone())
+                .build(tauri::generate_context!())
+                .expect("the mock app builds")
+        };
+
+        // Event-before-publication, deterministically: the first event
+        // stores the intent against an empty cell (nothing consumes it
+        // — there is nothing to recheck yet); the publication then
+        // lands (install's set, through the test accessor); and the
+        // SECOND event — the exact code the recheck arm runs when it
+        // finds the publication — consumes the stored intent and
+        // handles the close. Both consumption sides are the real
+        // entry; the publication landing strictly between the store
+        // and the recheck is the same two lines with the fact as the
+        // only arbiter.
+        let cell = super::ShellCell::default();
+        let shell = build_shell();
+        shell.hold_close_quit_tasks(true);
+        let app = build_app(&cell);
+        super::main_window_close_event(app.handle(), &cell, || {});
+        assert!(
+            cell.pending_close_quit_is_set(),
+            "with no publication the intent stays stored"
+        );
+        assert!(shell.take_held_close_quit_task().is_none());
+        assert!(
+            cell.set_shell_for_test(Arc::clone(&shell)),
+            "the publication lands once"
+        );
+        super::main_window_close_event(app.handle(), &cell, || {});
+        assert!(
+            !cell.pending_close_quit_is_set(),
+            "the event with the shell present consumed the stored intent"
+        );
+        assert!(
+            shell.take_held_close_quit_task().is_some(),
+            "exactly one quit task was scheduled through the reservation"
+        );
+        assert!(
+            !shell.close_leaf().consumer_ready(),
+            "the shared leaf retired synchronously, before the task runs"
+        );
+        assert!(!shell.quitting(), "the held task has not run yet");
+
+        // Install order: the stored intent survives until `install`.
+        let cell = super::ShellCell::default();
+        let shell = build_shell();
+        shell.hold_close_quit_tasks(true);
+        let app = build_app(&cell);
+        super::main_window_close_event(app.handle(), &cell, || {});
+        assert!(
+            cell.pending_close_quit_is_set(),
+            "with no publication the intent stays stored for the install"
+        );
+        assert!(shell.take_held_close_quit_task().is_none());
+        super::install(&app, &cell, Arc::clone(&shell)).expect("the shell installs once");
+        assert!(
+            !cell.pending_close_quit_is_set(),
+            "the install consumed the stored intent"
+        );
+        assert!(
+            shell.take_held_close_quit_task().is_some(),
+            "the install scheduled the one quit task through the reservation"
+        );
+        assert!(
+            !shell.close_leaf().consumer_ready(),
+            "the leaf retired before the held task runs"
+        );
+        assert!(!shell.quitting());
     }
 }
 

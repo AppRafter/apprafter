@@ -81,7 +81,11 @@ impl<R: Runtime> NativeCloseDeps<R> {
     /// use re-upgrades the weak root for one bounded ask. A root
     /// without a started recovery actor still constructs — its pending
     /// samples then fail closed — so a degraded start never fabricates
-    /// recovery facts.
+    /// recovery facts. The owner is acquired HERE (construction time):
+    /// the owned fixtures establish the owner BEFORE constructing, so
+    /// a `None` retention is impossible for them; the production
+    /// binder uses [`Self::with_owner`] to move in the EXACT lease its
+    /// bounded acquisition returned, never a re-sample.
     pub fn new(root: &Arc<NativeUiRoot<R>>) -> Self {
         let shell = root.shell();
         Self {
@@ -89,6 +93,22 @@ impl<R: Runtime> NativeCloseDeps<R> {
             owner: shell
                 .as_ref()
                 .and_then(|shell| shell.notifier.tray_owner().ok()),
+            dispatch: crate::native_ui::main_thread_dispatch(Arc::downgrade(root)),
+            recovery: root.recovery(),
+        }
+    }
+
+    /// The production constructor (WI-954): `owner` is the EXACT lease
+    /// the binder's bounded acquisition returned — moved in, never
+    /// re-sampled — so there is no sample-to-construction gap where the
+    /// owner could end unnoticed. Later loss still fails closed:
+    /// `owner_live` reads the retained lease's paired end signal on
+    /// every ask. Everything else is identical to [`Self::new`],
+    /// including the fail-closed recovery-handle read.
+    pub(crate) fn with_owner(root: &Arc<NativeUiRoot<R>>, owner: NotifierTrayOwner) -> Self {
+        Self {
+            root: Arc::downgrade(root),
+            owner: Some(owner),
             dispatch: crate::native_ui::main_thread_dispatch(Arc::downgrade(root)),
             recovery: root.recovery(),
         }
@@ -224,7 +244,13 @@ impl<R: Runtime> CloseEffects for NativeCloseDeps<R> {
             drop(grant);
             return;
         };
-        app::quit(root.app_handle(), &shell);
+        // WI-954: the already-minted grant routes through the app's
+        // capacity-one close-Quit reservation — the SAME entry every
+        // close-triggered quit uses — so the leaf's synchronous terminal
+        // retirement and the single scheduled `app::quit` happen the one
+        // honest way, off MAIN's admission path and off this actor
+        // thread's guard scope alike.
+        app::request_close_quit(root.app_handle(), &shell);
         drop(grant);
     }
 

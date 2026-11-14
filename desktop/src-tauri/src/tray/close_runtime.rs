@@ -192,6 +192,13 @@ struct CoordinatorMailbox {
 pub(crate) enum CoordinatorStartRefusal {
     AlreadyStarted,
     SpawnFailed,
+    /// The one-shot start was refused because the close leaf was
+    /// already terminal (the quit's own retirement, or a minted grant):
+    /// the latch stays spent — no mailbox is published, no actor spawns
+    /// and no recovery wake hook is armed — so a quit that landed
+    /// between the binder's bind and its start can never revive an
+    /// executor over a dead leaf (WI-954).
+    TerminalStopped,
 }
 
 /// The truthful [`CloseCoordinator::ask`] receipt: what the leaf
@@ -438,6 +445,16 @@ impl CloseCoordinator {
     /// mailbox, the proof lane, the single persistence job and the R7
     /// main-job parking. A failed spawn keeps the latch spent — no
     /// respawn, ever.
+    ///
+    /// The serialized start/stop boundary (WI-954): `terminal_stop`
+    /// sets the leaf terminal BEFORE taking the mailbox, and both this
+    /// start's publication and that take hold the inner guard, so they
+    /// are totally ordered — a leaf already terminal refuses the start
+    /// with the latch spent (no mailbox, no actor, no recovery hook
+    /// armed), and a mailbox published over an open leaf is
+    /// subsequently stoppable, its queued `Stop` observable by a late
+    /// actor. No lock inversion: no path takes the inner guard while
+    /// holding the leaf, and no callback runs under either.
     pub(crate) fn start(self: &Arc<Self>) -> Result<(), CoordinatorStartRefusal> {
         if self.started.swap(true, Ordering::SeqCst) {
             return Err(CoordinatorStartRefusal::AlreadyStarted);
@@ -445,26 +462,33 @@ impl CloseCoordinator {
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let alive = Arc::new(AtomicBool::new(true));
         let (doorbell, doorbell_rx) = mpsc::sync_channel::<()>(1);
-        // Arm the coalesced recovery wake BEFORE the spawn. The hook
-        // records the pending-fact change in a DURABLE flag FIRST and
-        // only then makes a best-effort prompt wake through THIS
-        // channel: a Recovery hint dropped by coalescing (a full
-        // doorbell — e.g. a job's own completion hint still queued)
-        // can never lose the eligibility change, because the actor
-        // re-reads the durable flag on every pass (requirement 1 of
-        // the five-part correction). The closure is sender/flag-shaped
-        // only — no Arc back into the coordinator.
+        // The wake hook's sender is cloned BEFORE the doorbell moves into
+        // the mailbox; the hook itself is armed ONLY after the publication
+        // below succeeds — a start refused on an already-terminal leaf
+        // arms nothing (the real handle binds the hook once; a refusal
+        // must not spend it as a late permanent side effect). The durable
+        // flag makes the ordering loss-free: the hook records the pending
+        // fact FIRST and only then makes a best-effort prompt wake, and
+        // the actor re-reads the flag on every pass.
         let wake_flag = Arc::clone(&self.recovery_wake_pending);
         let wake_doorbell = doorbell.clone();
+        {
+            let mut inner = self.lock_inner();
+            if self.core.lock().terminal {
+                return Err(CoordinatorStartRefusal::TerminalStopped);
+            }
+            *inner = Some(CoordinatorMailbox {
+                queue: Arc::clone(&queue),
+                doorbell,
+                alive: Arc::clone(&alive),
+            });
+        }
+        // Publication succeeded: a terminal_stop racing from here on
+        // stops a REAL actor, so arming the hook now is honest.
         self.effects.arm_recovery_wake(Arc::new(move || {
             wake_flag.store(true, Ordering::Release);
             let _ = wake_doorbell.try_send(());
         }));
-        *self.lock_inner() = Some(CoordinatorMailbox {
-            queue: Arc::clone(&queue),
-            doorbell,
-            alive: Arc::clone(&alive),
-        });
         let this = Arc::clone(self);
         let spawned = thread::Builder::new()
             .name("close-coordinator".into())
@@ -699,7 +723,11 @@ impl CloseCoordinator {
     /// ordinary loss route) and take the executor's mailbox — the
     /// one-shot shutdown. The actor drops any actually owned jobs
     /// guard-free; a queued-but-stuck callback stays physically
-    /// occupied; nothing waits and nothing respawns.
+    /// occupied; nothing waits and nothing respawns. The leaf is set
+    /// terminal BEFORE the mailbox is taken, which is the first half of
+    /// the serialized start/stop boundary (WI-954): a start observing
+    /// the terminal leaf refuses before publishing; one that published
+    /// first is stopped here for real.
     /// The binding seam's identity check (WI-953): whether this
     /// coordinator was built over EXACTLY the given close leaf — pointer
     /// identity, not value equality. The shell's binding refuses a

@@ -425,6 +425,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     if let Err(refusal) = native_ui::install_native_backend(&root_slot, &shell) {
         tracing::warn!(?refusal, "the tray backend did not install this start");
     }
+    // WI-954: the close coordinator binds AFTER the notifier/owner and
+    // the recovery actor exist — its bounded binder thread waits for
+    // the actual primary owner lease, moves it into the production
+    // adapter, binds the shell's ONE shared close leaf at the real
+    // seam and one-shot-starts the serialized executor. A refusal is
+    // logged and honest: closes then quit through the existing drained
+    // flow.
+    if let Err(refusal) = native_ui::start_close_flow(&root_slot, &shell) {
+        tracing::warn!(?refusal, "the close coordinator did not bind this start");
+    }
     // Linux: GTK's own preference for a dark theme before anything sets it, the stored theme
     // on the window before it exists, and the desktop's colour scheme followed from here on.
     #[cfg(target_os = "linux")]
@@ -1168,6 +1178,56 @@ mod tests {
             assert!(
                 !mentions(&stmts[builder_stmt], native),
                 "setup starts nothing native: {native}"
+            );
+        }
+    }
+
+    /// WI-954: the close flow binds in the run body, AFTER the recovery
+    /// actor exists (the adapter captures the handle at construction)
+    /// and after the Linux installer, before anything else follows; and
+    /// the setup closure still starts nothing of the close flow.
+    #[test]
+    fn run_binds_the_close_flow_after_recovery_and_the_linux_installer() {
+        let run = run_fn();
+        let stmts = &run.block.stmts;
+        let at = |ident: &str| {
+            stmts
+                .iter()
+                .position(|stmt| mentions(stmt, ident))
+                .unwrap_or_else(|| panic!("run names {ident}"))
+        };
+        let recovery = at("start_recovery");
+        let installer = at("install_native_backend");
+        let close_flow = at("start_close_flow");
+        let looped = stmts
+            .iter()
+            .position(|stmt| {
+                matches!(stmt, syn::Stmt::Expr(syn::Expr::MethodCall(call), _)
+                    if call.method == "run")
+            })
+            .expect("run ends in app.run");
+        assert!(
+            recovery < close_flow && close_flow < looped,
+            "recovery at {recovery}, the close flow at {close_flow}, the loop at {looped}"
+        );
+        assert!(
+            installer < close_flow,
+            "the installer at {installer} precedes the close flow at {close_flow}"
+        );
+        // The setup closure builds the window and starts nothing of the
+        // close flow.
+        let builder_stmt = stmts
+            .iter()
+            .position(|stmt| mentions(stmt, "build_main"))
+            .expect("run builds the window in setup");
+        for close_flow_item in [
+            "start_close_flow",
+            "NativeCloseDeps",
+            "bind_close_coordinator",
+        ] {
+            assert!(
+                !mentions(&stmts[builder_stmt], close_flow_item),
+                "setup starts nothing of the close flow: {close_flow_item}"
             );
         }
     }

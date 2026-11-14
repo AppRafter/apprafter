@@ -268,6 +268,33 @@ impl AckGate {
     }
 }
 
+/// Builds the scripted [`CloseEffects`] adapter: the whole native
+/// surface, recorded and scriptable.
+fn script_effects(store: Option<SettingsStore>) -> Arc<ScriptEffects> {
+    Arc::new(ScriptEffects {
+        store,
+        settings_override: Mutex::new(None),
+        live: AtomicBool::new(true),
+        quitting: AtomicBool::new(false),
+        recovery_pending: AtomicBool::new(false),
+        checks: Mutex::new(VecDeque::new()),
+        seam: ScriptSeam::new(true),
+        hides: Mutex::new(VecDeque::new()),
+        ack_gate: Mutex::new(None),
+        panic_ack: AtomicBool::new(false),
+        panic_hide: AtomicBool::new(false),
+        wake_hook: Mutex::new(None),
+        dispatch: RecordedDispatch {
+            jobs: Mutex::new(Vec::new()),
+            dispatches: AtomicUsize::new(0),
+            refused: AtomicBool::new(false),
+        },
+        events: Mutex::new(Vec::new()),
+        quits: AtomicUsize::new(0),
+        recoveries: AtomicUsize::new(0),
+    })
+}
+
 /// The scripted [`CloseEffects`] adapter: the whole native surface,
 /// recorded and scriptable.
 struct ScriptEffects {
@@ -507,28 +534,7 @@ impl Rig {
 
     fn with_parts(dir: tempfile::TempDir, store: Option<SettingsStore>) -> Self {
         let clock = FakeClock::new();
-        let effects = Arc::new(ScriptEffects {
-            store,
-            settings_override: Mutex::new(None),
-            live: AtomicBool::new(true),
-            quitting: AtomicBool::new(false),
-            recovery_pending: AtomicBool::new(false),
-            checks: Mutex::new(VecDeque::new()),
-            seam: ScriptSeam::new(true),
-            hides: Mutex::new(VecDeque::new()),
-            ack_gate: Mutex::new(None),
-            panic_ack: AtomicBool::new(false),
-            panic_hide: AtomicBool::new(false),
-            wake_hook: Mutex::new(None),
-            dispatch: RecordedDispatch {
-                jobs: Mutex::new(Vec::new()),
-                dispatches: AtomicUsize::new(0),
-                refused: AtomicBool::new(false),
-            },
-            events: Mutex::new(Vec::new()),
-            quits: AtomicUsize::new(0),
-            recoveries: AtomicUsize::new(0),
-        });
+        let effects = script_effects(store);
         let core = CloseCore::ready_fixture();
         let now: Arc<dyn Fn() -> std::time::Instant + Send + Sync> = {
             let clock = Arc::clone(&clock);
@@ -547,6 +553,27 @@ impl Rig {
             core,
             coordinator,
         }
+    }
+
+    /// A rig whose coordinator is NOT started: the lifetime fixtures
+    /// drive the serialized start/stop boundary themselves.
+    fn unstarted() -> (
+        tempfile::TempDir,
+        Arc<FakeClock>,
+        Arc<ScriptEffects>,
+        Arc<CloseCore>,
+        Arc<CloseCoordinator>,
+    ) {
+        let dir = tempfile::tempdir().expect("the rig dir");
+        let clock = FakeClock::new();
+        let effects = script_effects(None);
+        let core = CloseCore::ready_fixture();
+        let now: Arc<dyn Fn() -> std::time::Instant + Send + Sync> = {
+            let clock = Arc::clone(&clock);
+            Arc::new(move || clock.now())
+        };
+        let coordinator = CloseCoordinator::new(core.clone(), effects.clone(), now);
+        (dir, clock, effects, core, coordinator)
     }
 
     /// Queues one scripted check answer.
@@ -1389,4 +1416,207 @@ fn serial_lane_supersedes_a_parked_ask() {
     assert_eq!(rig.effects.count("check"), 2);
     assert_eq!(rig.effects.count("hide"), 0);
     assert_eq!(rig.effects.dispatch.count(), 0);
+}
+
+// -------------------------------------------------------------------
+// WI-954: the serialized start/stop lifetime and the stale-completion
+// races, through the REAL executor.
+// -------------------------------------------------------------------
+
+/// Stop before start: the terminal leaf refuses the one-shot start with
+/// the latch spent — no mailbox, no actor, NO recovery wake hook armed
+/// (a refusal never spends the real handle's once-only bind), and no
+/// close effect ever runs.
+#[test]
+fn a_stop_before_start_leaves_no_executor_and_no_close_effects() {
+    let (_dir, _clock, effects, _core, coordinator) = Rig::unstarted();
+    coordinator.terminal_stop();
+    assert_eq!(
+        coordinator.start(),
+        Err(CoordinatorStartRefusal::TerminalStopped),
+        "the start refuses on the already-terminal leaf"
+    );
+    assert_eq!(coordinator.ask(), AskReceipt::NotRunning);
+    assert!(
+        effects.wake_hook.lock().expect("the wake hook").is_none(),
+        "a refused start armed no recovery hook"
+    );
+    assert_eq!(effects.count("check"), 0);
+    assert_eq!(effects.count("hide"), 0);
+    assert_eq!(effects.quits.load(SeqCst), 0);
+}
+
+/// Published then stopped: the actor that legitimately started is
+/// stopped for real — the mailbox is gone (asks answer NotRunning),
+/// nothing submitted after the take can run, the armed hook is the
+/// honest one-armed lifecycle, and repeated starts stay refused.
+#[test]
+fn a_start_then_stop_ends_the_one_actor_and_refuses_later_starts() {
+    let (_dir, _clock, effects, _core, coordinator) = Rig::unstarted();
+    coordinator.start().expect("the actor starts once");
+    assert!(
+        effects.wake_hook.lock().expect("the wake hook").is_some(),
+        "the published start armed the recovery hook exactly once"
+    );
+    // Deterministic coordination: nothing was queued before the stop,
+    // so the actor's first drain observes the queued Stop and ends —
+    // nothing can follow it into a mailbox that no longer exists.
+    coordinator.terminal_stop();
+    assert_eq!(coordinator.ask(), AskReceipt::NotRunning);
+    assert!(
+        matches!(
+            coordinator.start(),
+            Err(CoordinatorStartRefusal::AlreadyStarted)
+        ),
+        "the one-shot latch stays spent"
+    );
+    assert_eq!(effects.count("check"), 0);
+    assert_eq!(effects.count("hide"), 0);
+    assert_eq!(effects.quits.load(SeqCst), 0);
+}
+
+/// A page retirement between admission and proof: the stale ask's
+/// identity dies under the leaf guard — no proof future, no notice, no
+/// hide, no quit — and the successor generation's registration admits a
+/// full fresh close.
+#[test]
+fn stale_ask_after_a_page_retirement_never_hides_or_quits_and_the_successor_completes() {
+    let rig = Rig::new(false);
+    let gate = TestGate::new();
+    let barrier_gate = Arc::clone(&gate);
+    rig.coordinator
+        .arm_test_barrier(Arc::new(move || barrier_gate.wait()));
+    assert_eq!(rig.coordinator.ask(), AskReceipt::Submitted);
+    // The actor is blocked at the barrier with the ask queued. The MAIN
+    // page reloads: the shared leaf retires the generation — the stale
+    // pipeline dies synchronously.
+    assert!(
+        rig.core.retire_readiness_page(),
+        "the reload retired a live pipeline"
+    );
+    gate.release();
+    within("the stale ask died without a proof or a notice", || {
+        rig.coordinator.current_notice().is_none()
+    });
+    assert_eq!(
+        rig.effects.count("check"),
+        0,
+        "no proof future ran for the stale ask"
+    );
+    assert_eq!(rig.effects.count("hide"), 0);
+    assert_eq!(rig.effects.quits.load(SeqCst), 0);
+    // The successor generation registers and readies through the REAL
+    // transitions, and its close runs the whole path to the hide.
+    let (id, _) = rig
+        .core
+        .prepare_registration()
+        .expect("the fresh page registers");
+    assert!(rig.core.ready_registration(id));
+    // Two proved checks: Proof1's commit and Proof2's after the write.
+    rig.check(ScriptedCheck::proved());
+    rig.check(ScriptedCheck::proved());
+    assert_eq!(rig.coordinator.ask(), AskReceipt::Submitted);
+    rig.effects.wait_event("check");
+    within("the successor notice is cached", || {
+        rig.coordinator.current_notice().is_some()
+    });
+    let token = rig
+        .coordinator
+        .current_notice()
+        .expect("the successor token");
+    assert_eq!(
+        rig.coordinator.continue_notice(token),
+        ContinueReceipt::Reserved
+    );
+    within("the dispatched main job", || {
+        rig.effects.dispatch.count() == 1
+    });
+    assert!(
+        rig.effects.dispatch.run_one(),
+        "the fixture runs the successor's job"
+    );
+    rig.effects.wait_event("hide");
+    assert_eq!(rig.effects.count("hide"), 1);
+    assert_eq!(rig.effects.quits.load(SeqCst), 0);
+}
+
+/// Two closes queued behind the causal barrier: the mailbox coalesces
+/// the asks to the newest, exactly one proof runs for the surviving
+/// pipeline, and the superseded identity leaves no effect.
+#[test]
+fn a_second_close_supersedes_the_queued_ask_and_mints_one_notice() {
+    let rig = Rig::new(false);
+    let gate = TestGate::new();
+    let barrier_gate = Arc::clone(&gate);
+    rig.coordinator
+        .arm_test_barrier(Arc::new(move || barrier_gate.wait()));
+    assert_eq!(rig.coordinator.ask(), AskReceipt::Submitted);
+    assert_eq!(rig.coordinator.ask(), AskReceipt::Submitted);
+    // The surviving ask's proof needs its answer queued.
+    rig.check(ScriptedCheck::proved());
+    gate.release();
+    within("exactly one proof ran and minted one notice", || {
+        rig.coordinator.current_notice().is_some()
+    });
+    assert_eq!(
+        rig.effects.count("check"),
+        1,
+        "the mailbox retained only the newest ask"
+    );
+    assert_eq!(rig.effects.count("hide"), 0);
+    assert_eq!(rig.effects.quits.load(SeqCst), 0);
+}
+
+/// A parked (Held) main job whose pipeline is cancelled is a stale
+/// completion: its re-dispatch settles honestly with no hide and no
+/// quit, while the successor's own main job hides exactly once.
+#[test]
+fn a_stale_parked_main_job_cannot_hide_or_quit_a_successor() {
+    let rig = Rig::new(false);
+    rig.effects.recovery_pending.store(true, SeqCst);
+    // Close one: the whole path to the main job, which parks Held.
+    rig.check(ScriptedCheck::proved());
+    let token = rig.close_through_notice();
+    within("the dispatched main job", || {
+        rig.effects.dispatch.count() == 1
+    });
+    assert!(
+        rig.effects.dispatch.run_one(),
+        "the fixture runs the dispatched job"
+    );
+    within("the job parked Held", || {
+        rig.coordinator.parked_returned() == 1
+    });
+    assert_eq!(rig.effects.count("hide"), 0);
+    // The Notice is cancelled: pipeline one dies; the parked job's
+    // ownership survives until its actual disposal.
+    assert!(rig.coordinator.cancel(token));
+    // Close two: the still-ready consumer admits a fresh pipeline.
+    // notice_seen is now true, so its proof goes straight to Ready —
+    // but the STALE parked job still owns the physical main slot: the
+    // successor's queue attempt is retained Busy (one dispatch only).
+    rig.effects.recovery_pending.store(false, SeqCst);
+    rig.check(ScriptedCheck::proved());
+    rig.check(ScriptedCheck::proved());
+    assert_eq!(rig.coordinator.ask(), AskReceipt::Submitted);
+    rig.effects.wait_event("check");
+    within("the successor's proof ran to the retained Busy", || {
+        rig.coordinator.busy_retained() == 1
+    });
+    assert_eq!(rig.effects.dispatch.count(), 1);
+    // The recovery fact changes: the parked stale job re-dispatches,
+    // its identity-checked disposal drops the job (freeing the slot)
+    // and rings the DURABLE completion fact, and only that successor
+    // retry queues and dispatches — the slot authority decides.
+    rig.effects.fire_recovery_wake();
+    within("the stale job settled and the successor queued", || {
+        rig.effects.dispatch.count() == 2
+    });
+    assert!(
+        rig.effects.dispatch.run_one(),
+        "the fixture runs the successor's job"
+    );
+    rig.effects.wait_event("hide");
+    assert_eq!(rig.effects.count("hide"), 1, "exactly the successor hid");
+    assert_eq!(rig.effects.quits.load(SeqCst), 0, "no quit anywhere");
 }

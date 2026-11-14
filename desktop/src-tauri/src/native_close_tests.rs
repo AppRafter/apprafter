@@ -17,12 +17,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::settings::TrayCloseSettings;
-use tauri::Runtime;
+use apprafter_desktop_ipc::{Settings, TrayCapability, STORE_CHANGED, WINDOW_VISIBILITY};
+use tauri::{Listener, Runtime};
 use zeroize::Zeroizing;
 
 use apprafter_core::secrets::testing::{locked_store, LockedTestStore};
 use apprafter_core::{Context, PathSource};
-use apprafter_desktop_ipc::{Settings, TrayCapability};
 
 use super::NativeCloseDeps;
 use crate::app::{self, Shell, ShellCell, ShellExtras};
@@ -273,6 +273,10 @@ struct Rig {
     window: Option<tauri::WebviewWindow<tauri::test::MockRuntime>>,
     hide_completed: Arc<AtomicUsize>,
     hide_ok: Arc<AtomicUsize>,
+    /// The REAL store-change notice counter, wired as the shell's
+    /// `on_store_change` extra: the poll's publication is observable
+    /// (the production `run` wires the emit; the rig wires the count).
+    store_changes: Arc<AtomicUsize>,
 }
 
 /// Which recovery actor the rig binds into the root before the
@@ -397,6 +401,8 @@ impl Rig {
         // shell, owned by the root and driven by the coordinator — with an explicit
         // pointer-identity proof at the binding seam. No silent second leaf.
         let close_leaf = crate::tray::close_core::CloseCore::ready_fixture();
+        let store_changes = Arc::new(AtomicUsize::new(0));
+        let rig_store_changes = Arc::clone(&store_changes);
         let shell = Shell::new_with(
             store,
             auth,
@@ -406,6 +412,9 @@ impl Rig {
             false,
             ShellExtras {
                 close_leaf: Some(Arc::clone(&close_leaf)),
+                on_store_change: Box::new(move |_| {
+                    rig_store_changes.fetch_add(1, SeqCst);
+                }),
                 ..ShellExtras::default()
             },
             |_| {},
@@ -488,6 +497,7 @@ impl Rig {
                 window,
                 hide_completed,
                 hide_ok,
+                store_changes,
             },
             made,
         )
@@ -785,6 +795,116 @@ fn real_recovery_completion_resumes_the_parked_close() {
     assert!(!rig.shell.quitting());
 }
 
+/// WI-954 (visibility truth): a SUCCESSFUL hide publishes the frozen
+/// window-visibility event, and every published fact EQUALS the
+/// window's actual answer at the same instant — nothing is invented,
+/// and where the mock runtime's hide is a physical no-op the equality
+/// still holds (both stay what the window says). Native rendered
+/// visibility stays unproven on the mock runtime: recorded as a limit,
+/// never asserted.
+#[test]
+fn a_successful_hide_publishes_visibility_facts_matching_the_window() {
+    let rig = Rig::new(false, true);
+    let window = rig.window.as_ref().expect("the fixture window").clone();
+    let published: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let published = Arc::clone(&published);
+        rig.app.listen(WINDOW_VISIBILITY, move |event| {
+            // The wire type serializes without a Deserialize impl here;
+            // the fixture reads the one fact it needs off the raw JSON.
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(event.payload()) {
+                if let Some(visible) = value.get("visible").and_then(|v| v.as_bool()) {
+                    published.lock().expect("the published facts").push(visible);
+                }
+            }
+        });
+    }
+    rig.seam.queue_current_proved();
+    rig.seam.queue_current_proved();
+    assert_eq!(rig.coordinator.ask(), AskReceipt::Submitted);
+    within("the notice is cached", || {
+        rig.coordinator.current_notice().is_some()
+    });
+    let token = rig.coordinator.current_notice().expect("the token");
+    assert_eq!(
+        rig.coordinator.continue_notice(token),
+        ContinueReceipt::Reserved
+    );
+    within("the REAL settings write landed", || {
+        rig.shell.settings.close_to_tray_notice_seen()
+    });
+    within("the dispatched main job admitted", || {
+        rig.seam.admits_calls.load(SeqCst) >= 3
+    });
+    within("the real adapter hide returned SUCCESSFULLY", || {
+        rig.hide_ok() >= 1
+    });
+    // The published facts equal the window's ACTUAL answer — an
+    // equality truth, never a literal `false` claim about the mock.
+    let queried = window.is_visible().expect("the window's visibility asks");
+    let events = published.lock().expect("the published facts").clone();
+    assert!(
+        !events.is_empty(),
+        "the hide published the frozen visibility event"
+    );
+    assert!(
+        events.iter().all(|visible| *visible == queried),
+        "every published fact equals the window's own answer ({queried})"
+    );
+    assert!(!rig.shell.quitting());
+}
+
+/// WI-954 (failure truth): a FAILED hide — the main window is gone —
+/// arms the REAL recovery handle's demand and publishes NO hidden
+/// fact: the honest failure keeps recovery reachable and invents no
+/// visibility.
+#[test]
+fn a_failed_hide_arms_the_real_recovery_demand_and_publishes_no_hidden_fact() {
+    let rig = Rig::new_without_window(false, true);
+    let published_hidden = Arc::new(AtomicUsize::new(0));
+    {
+        let published_hidden = Arc::clone(&published_hidden);
+        rig.app.listen(WINDOW_VISIBILITY, move |event| {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(event.payload()) {
+                if value.get("visible").and_then(|v| v.as_bool()) == Some(false) {
+                    published_hidden.fetch_add(1, SeqCst);
+                }
+            }
+        });
+    }
+    rig.seam.queue_current_proved();
+    rig.seam.queue_current_proved();
+    assert_eq!(rig.coordinator.ask(), AskReceipt::Submitted);
+    within("the notice is cached", || {
+        rig.coordinator.current_notice().is_some()
+    });
+    let token = rig.coordinator.current_notice().expect("the token");
+    assert_eq!(
+        rig.coordinator.continue_notice(token),
+        ContinueReceipt::Reserved
+    );
+    within("the REAL settings write landed", || {
+        rig.shell.settings.close_to_tray_notice_seen()
+    });
+    // The main job runs against a root whose window is gone: its hide
+    // fails and the REAL handle's demand is armed.
+    within("the dispatched main job admitted", || {
+        rig.seam.admits_calls.load(SeqCst) >= 3
+    });
+    within("the REAL recovery demand is pending", || {
+        rig.root
+            .recovery()
+            .as_ref()
+            .is_some_and(|recovery| recovery.pending())
+    });
+    assert_eq!(
+        published_hidden.load(SeqCst),
+        0,
+        "a failed hide published no hidden fact"
+    );
+    assert!(!rig.shell.quitting());
+}
+
 /// Requirement 5, causally (corrections v3+v8): the REAL idle
 /// authority is the lock machine's LAST ACTIVITY (never
 /// LockState::since_ms), and the hide must not touch it. Sequence:
@@ -823,6 +943,24 @@ fn hide_preserves_the_real_held_key_lock_state_and_idle_deadline() {
     assert!(hide_instant_ms < idle_deadline);
     let state_before_hide = rig.shell.lock.state();
 
+    // WI-954: the distinct read-class and file-poll truth, registered
+    // BEFORE the close. The STORE_CHANGED count is a causal check, not
+    // a quiet-time one: the count rides the shell's REAL
+    // `on_store_change` extra (the rig's production-shaped wiring), and
+    // the poll machinery's own known input (a real store-root mode
+    // change) and completion prove it live below.
+    let store_changes_before = rig.store_changes.load(SeqCst);
+    let foreground_before = rig.shell.reads.foreground_ticket();
+    let classes_before = (
+        rig.shell.reads.admission_open(),
+        rig.shell
+            .reads
+            .admission_open_for(crate::read_interest::InterestClass::Foreground),
+        rig.shell
+            .reads
+            .admission_open_for(crate::read_interest::InterestClass::Notifier),
+    );
+
     let seam_checks = || rig.seam.admits_calls.load(SeqCst);
     rig.seam.queue_current_proved();
     rig.seam.queue_current_proved();
@@ -850,6 +988,58 @@ fn hide_preserves_the_real_held_key_lock_state_and_idle_deadline() {
     let after = rig.shell.lock.state();
     assert_eq!(after, state_before_hide);
     assert!(!rig.shell.quitting());
+    // The distinct read truth across the SAME hide: the foreground
+    // ticket answer UNCHANGED (the sandbox-refused rig answers the same
+    // refusal, an admitted rig the same stamp — whichever this build
+    // is), BOTH classes exactly as before.
+    let foreground_after = rig.shell.reads.foreground_ticket();
+    assert_eq!(foreground_after, foreground_before);
+    if let Ok(stamp) = foreground_before {
+        assert!(
+            rig.shell.reads.foreground_ticket_valid(stamp),
+            "the close invalidated no foreground admission stamp"
+        );
+    }
+    let classes_after = (
+        rig.shell.reads.admission_open(),
+        rig.shell
+            .reads
+            .admission_open_for(crate::read_interest::InterestClass::Foreground),
+        rig.shell
+            .reads
+            .admission_open_for(crate::read_interest::InterestClass::Notifier),
+    );
+    assert_eq!(classes_after, classes_before);
+    assert_eq!(
+        rig.store_changes.load(SeqCst),
+        store_changes_before,
+        "the close ran no store-file poll (completion: the hide returned)"
+    );
+    // The poll machinery's own KNOWN INPUT and completion: a real
+    // store-root mode change to writable-by-others is detected, the
+    // re-read says the store's problem in the core's words, and the
+    // publication fires — proving the zero above means "the close did
+    // not poll", never "the poll is deaf" (the same input the core's
+    // own store-privacy tests use).
+    let store_root = rig._dir.path().join("store");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&store_root, std::fs::Permissions::from_mode(0o777))
+            .expect("the mode change");
+        rig.shell.recheck_if_changed();
+        within("the poll publishes a real store change", || {
+            rig.store_changes.load(SeqCst) == store_changes_before + 1
+        });
+        std::fs::set_permissions(&store_root, std::fs::Permissions::from_mode(0o700))
+            .expect("the mode restore");
+    }
+    // The class readback is not a stub: the real pause closes BOTH
+    // classes and the resume reopens them.
+    rig.shell.reads.pause_and_cancel();
+    assert!(!rig.shell.reads.admission_open());
+    rig.shell.reads.resume();
+    assert!(rig.shell.reads.admission_open());
     // A forbidden hide-time activity reset is DETECTED by the tick AT
     // the ORIGINAL activity-based deadline (not by the preceding one):
     // if the hide had restarted the idle window at its own instant, the

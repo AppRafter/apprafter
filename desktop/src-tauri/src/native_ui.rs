@@ -75,7 +75,9 @@ use tauri::{AppHandle, Manager, Runtime};
 
 use crate::app::{self, Shell};
 use crate::lock::LockAvailability;
+use crate::native_close::NativeCloseDeps;
 use crate::notifier::runtime::TerminalHook;
+use crate::tray::close_core::policy::runtime::{CloseCoordinator, CoordinatorStartRefusal};
 use crate::tray::close_core::CloseCore;
 use crate::tray::contract::{ActionSink, LossSink, Presentation, TrayAction};
 use crate::tray::delivery::{HintSink, InstallError};
@@ -747,7 +749,6 @@ pub enum TrayBackendRefusal {
 /// refusals: the boundary gates (a dead root or shell, the root
 /// terminal, a quitting app) cancel the bounded wait under their own
 /// honest name.
-#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AcquireStop {
     /// No exclusive fact yet: keep trying until the deadline.
@@ -761,7 +762,6 @@ enum AcquireStop {
 }
 
 /// The bounded acquisition's honest outcome.
-#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AcquireOutcome {
     /// A terminal fact answered immediately.
@@ -774,8 +774,8 @@ enum AcquireOutcome {
 /// OWNED retained lease at that instant; `Pending` keeps trying with
 /// bounded cancellable observations until the deadline; the terminal
 /// facts answer immediately. No repeated installer threads exist to
-/// race it — one reservation, one thread.
-#[cfg(target_os = "linux")]
+/// race it — one reservation, one thread. Generalized cross-OS in
+/// WI-954: the close-flow binder is the second (and only other) user.
 pub(crate) fn await_owner(
     mut acquire: impl FnMut() -> Result<crate::notifier::runtime::NotifierTrayOwner, AcquireStop>,
     deadline: Instant,
@@ -1004,6 +1004,184 @@ pub fn install_native_backend<R: Runtime>(
     Ok(())
 }
 
+/// Why the close coordinator did not bind and start (WI-954): every
+/// variant is the honest whole truth of ONE spent Shell-lifetime
+/// attempt. No respawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CloseFlowRefusal {
+    /// The quit had begun; nothing native starts after it.
+    Quitting,
+    /// Another attempt holds the one Shell-lifetime reservation.
+    ReservationLost,
+    /// The root or the shell was gone from the weak handles.
+    RootUnavailable,
+    /// The root's owner-terminal fact stands; no native work follows it.
+    RootTerminal,
+    /// No recovery actor was installed before the binder ran: the
+    /// production order (`run` starts recovery first) is violated.
+    /// Fail closed, never construct half-wired.
+    RecoveryMissing,
+    /// The bounded acquisition saw only `Pending` before its deadline.
+    OwnerPending,
+    /// The typed busy lock: another instance owns the notifier.
+    OwnerSecondInstance,
+    /// The owner ended (quit or scheduler failure): terminal.
+    OwnerEnded,
+    /// The one binder thread could not be spawned; the reservation
+    /// stays spent.
+    BindThread,
+    /// The one-shot coordinator start refused (terminal leaf or the
+    /// spawn failed); the cold failed binding stays, its handlers
+    /// answer truthfully.
+    Start(CoordinatorStartRefusal),
+}
+
+/// The explicit production close-flow activation (WI-954): the one
+/// Shell-lifetime reservation, then ONE named bounded binder thread
+/// that waits for the ACTUAL primary owner lease, moves it into the
+/// production adapter ([`NativeCloseDeps::with_owner`]), builds the
+/// coordinator over the shell's ONE shared close leaf, binds it at the
+/// real binding seam and one-shot-starts the serialized executor —
+/// always after the notifier/owner and the recovery actor exist. The
+/// reservation is spent by ANY outcome; a typed refusal is logged and
+/// the app runs without close-to-tray (closes then quit through the
+/// existing drained flow). No respawn, no second leaf, no strong
+/// root/AppHandle cycle: the thread holds weak handles only.
+pub(crate) fn start_close_flow<R: Runtime>(
+    slot: &RootSlot<R>,
+    shell: &Arc<Shell>,
+) -> Result<(), CloseFlowRefusal> {
+    if shell.quitting() {
+        return Err(CloseFlowRefusal::Quitting);
+    }
+    if !shell.reserve_close_flow() {
+        return Err(CloseFlowRefusal::ReservationLost);
+    }
+    let Some(lend) = slot.lend() else {
+        return Err(CloseFlowRefusal::RootUnavailable);
+    };
+    let deadline = Instant::now() + TRAY_PRIMARY_WAIT;
+    let shell = Arc::downgrade(shell);
+    thread::Builder::new()
+        .name("close-flow-bind".into())
+        .spawn(move || {
+            let outcome = match lend.upgrade() {
+                Some(root) => bind_close_flow_once(
+                    Arc::downgrade(&root),
+                    shell,
+                    deadline,
+                    TRAY_ACQUIRE_STEP,
+                    &mut |step| thread::sleep(step),
+                    &Instant::now,
+                ),
+                None => Err(CloseFlowRefusal::RootUnavailable),
+            };
+            if let Err(refusal) = outcome {
+                tracing::warn!(?refusal, "the close coordinator did not bind this start");
+            }
+        })
+        .map(|_| ())
+        .map_err(|_| CloseFlowRefusal::BindThread)
+}
+
+/// One Shell-lifetime bind attempt in the fixed order, over injected
+/// waits so the owned fixtures drive it deterministically: (1) the
+/// boundary gates; (2) the recovery handle must already exist (fail
+/// closed — never construct half-wired); (3) the bounded acquisition
+/// of an actual Primary lease (the adapter RETAINS the lease at
+/// construction, so a Pending sample would be `None` forever and every
+/// close would quit); (4) the re-gates after the blocking wait; (5)
+/// construct over THE shared leaf, bind at the real seam (the
+/// `shares_core` assertion), one-shot start — bind BEFORE start, so a
+/// quit racing between the two finds a bound coordinator whose start
+/// then refuses on the terminal leaf (the runtime's serialized gate),
+/// never an unbound quit request.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bind_close_flow_once<R: Runtime>(
+    root: Weak<NativeUiRoot<R>>,
+    shell: Weak<Shell>,
+    deadline: Instant,
+    step: Duration,
+    sleep: &mut impl FnMut(Duration),
+    now: &impl Fn() -> Instant,
+) -> Result<(), CloseFlowRefusal> {
+    let Some(root) = root.upgrade() else {
+        return Err(CloseFlowRefusal::RootUnavailable);
+    };
+    let Some(shell) = shell.upgrade() else {
+        return Err(CloseFlowRefusal::RootUnavailable);
+    };
+    if root.is_terminal() {
+        return Err(CloseFlowRefusal::RootTerminal);
+    }
+    if shell.quitting() {
+        return Err(CloseFlowRefusal::Quitting);
+    }
+    if root.recovery().is_none() {
+        return Err(CloseFlowRefusal::RecoveryMissing);
+    }
+    let notifier = Arc::clone(&shell.notifier);
+    let gate_root = Arc::downgrade(&root);
+    let gate_shell = Arc::downgrade(&shell);
+    let owner = await_owner(
+        move || {
+            let (Some(root), Some(shell)) = (gate_root.upgrade(), gate_shell.upgrade()) else {
+                return Err(AcquireStop::Cancelled);
+            };
+            if root.is_terminal() {
+                return Err(AcquireStop::Cancelled);
+            }
+            if shell.quitting() {
+                return Err(AcquireStop::Cancelled);
+            }
+            use crate::notifier::runtime::OwnerUnavailable;
+            match notifier.tray_owner() {
+                Ok(owner) => Ok(owner),
+                Err(OwnerUnavailable::Pending) => Err(AcquireStop::Pending),
+                Err(OwnerUnavailable::SecondInstance) => Err(AcquireStop::SecondInstance),
+                Err(OwnerUnavailable::Ended) => Err(AcquireStop::Ended),
+            }
+        },
+        deadline,
+        step,
+        sleep,
+        now,
+    )
+    .map_err(|outcome| match outcome {
+        AcquireOutcome::Stopped(AcquireStop::SecondInstance) => {
+            CloseFlowRefusal::OwnerSecondInstance
+        }
+        AcquireOutcome::Stopped(AcquireStop::Ended) => CloseFlowRefusal::OwnerEnded,
+        AcquireOutcome::Stopped(AcquireStop::Cancelled) => {
+            if root.is_terminal() {
+                CloseFlowRefusal::RootTerminal
+            } else if shell.quitting() {
+                CloseFlowRefusal::Quitting
+            } else {
+                CloseFlowRefusal::RootUnavailable
+            }
+        }
+        AcquireOutcome::Stopped(AcquireStop::Pending) | AcquireOutcome::Deadline => {
+            CloseFlowRefusal::OwnerPending
+        }
+    })?;
+    if root.is_terminal() {
+        return Err(CloseFlowRefusal::RootTerminal);
+    }
+    if shell.quitting() {
+        return Err(CloseFlowRefusal::Quitting);
+    }
+    let deps = NativeCloseDeps::with_owner(&root, owner);
+    let coordinator =
+        CloseCoordinator::new(root.close_leaf(), Arc::new(deps), Arc::new(Instant::now));
+    shell.bind_close_coordinator(Some(Arc::clone(&coordinator)));
+    coordinator.start().map_err(CloseFlowRefusal::Start)
+}
+
 #[cfg(test)]
 #[path = "native_ui_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "close_activation_tests.rs"]
+mod close_activation_tests;
