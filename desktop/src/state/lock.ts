@@ -34,8 +34,11 @@ export const ACTIVITY_INTERVAL_MS = 30_000;
 /**
  * What the lock screen itself reads; a lock removes every other query (spec §4.3). app_info is
  * kept, as the gate above everything needs it, and read again on each lock (shell/LockGate).
+ * `tray` is kept too (WI-952): the tray owner above the gate survives a lock, its cached read
+ * is answered while locked, and the entry holds only a capability status and a native request
+ * id — nothing sensitive — so the notice and the Settings rows keep their one truthful answer.
  */
-const KEPT_WHILE_LOCKED: ReadonlySet<unknown> = new Set(['lock', 'settings', 'app-info']);
+const KEPT_WHILE_LOCKED: ReadonlySet<unknown> = new Set(['lock', 'settings', 'app-info', 'tray']);
 
 /** `incoming`, unless `held` follows a later transition. */
 function newer(held: LockState | undefined, incoming: LockState): LockState {

@@ -5,7 +5,7 @@ import { clearMocks } from '@tauri-apps/api/mocks';
 import { settleIpc } from '../../test/settle';
 import * as api from '../api';
 import { IpcError } from '../api';
-import { onLockChanged } from '../events';
+import { onLockChanged, onTrayChanged } from '../events';
 import { ALLOWED_WHILE_LOCKED, type COMMANDS } from '../generated/commands';
 import { DESKTOP_ERROR_CODES } from '../generated/errors';
 import type { LockState } from '../generated/LockState';
@@ -18,6 +18,7 @@ import {
   MOCK_PAM_SAYS,
   MOCK_PASSWORD,
   mockOptionsFromUrl,
+  mockTray,
 } from './index';
 
 afterEach(async () => {
@@ -146,6 +147,58 @@ describe('installMockIpc', () => {
       expect(error).toBeInstanceOf(api.IpcError);
       expect((error as api.IpcError).error).toEqual(refusal);
     }
+  });
+
+  test('the tray harness drives the native side: set reads back over tray-changed, and replies behave as told', async () => {
+    installMockIpc();
+    const hints: number[] = [];
+    const unlisten = await onTrayChanged(() => hints.push(hints.length + 1));
+    // The fresh install refuses, word for word; `behave` can restore exactly that.
+    await expect(api.trayNoticeReply(4, 'continue')).rejects.toMatchObject({
+      error: {
+        code: null,
+        message: 'the close notice flow is not active; the request was left unchanged',
+      },
+    });
+    mockTray().behave({
+      error: {
+        code: 'apprafter::tray::io',
+        message: 'the tray write failed',
+        help: null,
+        causes: [],
+        fields: {},
+      },
+    });
+    const failed = await api.trayNoticeReply(4, 'continue').catch((e: unknown) => e);
+    expect((failed as api.IpcError).error.message).toBe('the tray write failed');
+    mockTray().behave('hold');
+    let settled = false;
+    const held = api.trayNoticeReply(4, 'cancel').then(() => {
+      settled = true;
+    });
+    await settle();
+    expect(settled).toBe(false);
+    mockTray().answerHeld('ok');
+    await held;
+    expect(settled).toBe(true);
+    // The trace names what the page asked, in order, request ids as they were sent.
+    expect(mockTray().trace()).toEqual([
+      { requestId: 4, choice: 'continue' },
+      { requestId: 4, choice: 'continue' },
+      { requestId: 4, choice: 'cancel' },
+    ]);
+    // `set` is the native cache, announced by the payloadless hint on the real event wire.
+    await mockTray().set({
+      capability: { status: 'available' },
+      closeNotice: { requestId: 7 },
+    });
+    expect(await api.trayInfo()).toEqual({
+      capability: { status: 'available' },
+      closeNotice: { requestId: 7 },
+    });
+    await settle();
+    expect(hints).toEqual([1]);
+    unlisten();
   });
 
   test('unlocked, every command has an answer (an unknown operation or draft is not found)', async () => {

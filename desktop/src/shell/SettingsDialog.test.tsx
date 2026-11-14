@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
-import { QueryClientProvider } from '@tanstack/react-query';
+import { type QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -8,8 +8,10 @@ import { ToastProvider, ToastViewport } from '../components/Toast';
 import type { AppInfo } from '../ipc/generated/AppInfo';
 import { DESKTOP_ERROR_CODES } from '../ipc/generated/errors';
 import type { Settings } from '../ipc/generated/Settings';
+import type { TrayInfo } from '../ipc/generated/TrayInfo';
 import { PlatformContext } from '../state/platform';
 import { createQueryClient } from '../state/queryClient';
+import { TRAY_KEY } from '../state/tray';
 import { appInfo, authInfo, STORE_NOT_PRIVATE, STORE_PROBLEMS, settings } from '../test/fixtures';
 import { toolchainReport, whoamiReport } from '../test/flows';
 import { settleIpc, until } from '../test/settle';
@@ -111,11 +113,11 @@ afterEach(async () => {
   clearMocks();
 });
 
-async function open(info: AppInfo = appInfo()) {
+async function open(info: AppInfo = appInfo(), client: QueryClient = createQueryClient()) {
   const onClose = mock();
   const onSecurity = mock();
   render(
-    <QueryClientProvider client={createQueryClient()}>
+    <QueryClientProvider client={client}>
       <PlatformContext value={info}>
         <ToastProvider>
           <SettingsDialog onClose={onClose} onSecurity={onSecurity} />
@@ -125,7 +127,7 @@ async function open(info: AppInfo = appInfo()) {
     </QueryClientProvider>,
   );
   await screen.findByRole('radiogroup', { name: 'Theme' });
-  return { user: userEvent.setup(), onClose, onSecurity };
+  return { user: userEvent.setup(), onClose, onSecurity, client };
 }
 
 /** Settings under the PlatformGate, as the app has it: app_info read by the gate. */
@@ -201,15 +203,66 @@ describe('SettingsDialog', () => {
     ).toBe(false);
   });
 
-  test('notifications and the tray stay hidden; Live data is mounted (D.5-h2, WI-824)', async () => {
+  test('Live data is mounted (D.5-h2, WI-824); notifications stay hidden', async () => {
     await open();
     expect(screen.queryByRole('switch', { name: 'Prefer biometrics' })).toBeNull();
     // Live data has something behind it now, so its two rows show.
     expect(screen.getByRole('radiogroup', { name: 'Refresh every' })).toBeDefined();
     expect(screen.getByRole('switch', { name: 'Pause when minimized' })).toBeDefined();
-    // Notifications and the tray still have nothing behind them.
+    // Notifications still have nothing behind them.
     expect(screen.queryByText(/Notify/)).toBeNull();
-    expect(screen.queryByText(/tray/i)).toBeNull();
+  });
+
+  test('the tray rows are mounted: saved preferences show and the unread read is honestly unknown (WI-901, WI-952)', async () => {
+    const { client } = await open();
+    const badge = screen.getByRole('switch', { name: 'Count in the tray icon' });
+    const close = screen.getByRole('switch', { name: 'Close to tray' });
+    // The saved booleans show whatever the capability says: nothing is forced false.
+    expect(badge.getAttribute('aria-checked')).toBe('true');
+    expect(close.getAttribute('aria-checked')).toBe('true');
+    // No shared answer yet in this bare dialog: "not been checked", never a guess or a probe.
+    expect((badge as HTMLButtonElement).disabled).toBe(true);
+    expect((close as HTMLButtonElement).disabled).toBe(true);
+    const unknown = 'Whether this desktop can show a tray icon has not been checked.';
+    expect(screen.getAllByText(unknown)).toHaveLength(2);
+    expect(screen.queryByText(/unsupported|unavailable/)).toBeNull();
+    // A capability that has not answered saves nothing: there is no write on its own.
+    expect(calls.filter((c) => c.cmd === 'settings_set')).toHaveLength(0);
+    expect(client.getQueryData<TrayInfo>(TRAY_KEY)).toBeUndefined();
+  });
+
+  test('the tray rows follow the one shared read: available enables and saves; unknown dims, keeps the saved booleans and writes nothing (WI-952)', async () => {
+    const client = createQueryClient();
+    client.setQueryData<TrayInfo>(TRAY_KEY, {
+      capability: { status: 'available' },
+      closeNotice: null,
+    });
+    const { user } = await open(appInfo(), client);
+    const badge = () => screen.getByRole('switch', { name: 'Count in the tray icon' });
+    const close = () => screen.getByRole('switch', { name: 'Close to tray' });
+    expect((badge() as HTMLButtonElement).disabled).toBe(false);
+    await user.click(badge());
+    await waitFor(() => expect(badge().getAttribute('aria-checked')).toBe('false'));
+    expect(lastSaved()?.trayBadge).toBe(false);
+    // The capability becomes unknown — as a lost native shell reads: the rows dim, the saved
+    // booleans (this one just saved included) stay, and no write happens on the change.
+    client.setQueryData<TrayInfo>(TRAY_KEY, {
+      capability: { status: 'unknown', reason: 'The tray is not measurable right now.' },
+      closeNotice: null,
+    });
+    await waitFor(() => expect((badge() as HTMLButtonElement).disabled).toBe(true));
+    expect((close() as HTMLButtonElement).disabled).toBe(true);
+    expect(badge().getAttribute('aria-checked')).toBe('false');
+    expect(close().getAttribute('aria-checked')).toBe('true');
+    expect(screen.getAllByText('The tray is not measurable right now.')).toHaveLength(2);
+    expect(saved()).toHaveLength(1);
+    // Offered again, the same shared entry serves the same rows — no second read of its own.
+    client.setQueryData<TrayInfo>(TRAY_KEY, {
+      capability: { status: 'available' },
+      closeNotice: null,
+    });
+    await waitFor(() => expect((badge() as HTMLButtonElement).disabled).toBe(false));
+    expect(saved()).toHaveLength(1);
   });
 
   test('locking with the computer: on while the computer tells both its locks and sleeps', async () => {

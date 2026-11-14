@@ -17,11 +17,13 @@ import type { AppInfo } from '../ipc/generated/AppInfo';
 import { LOCK_CHANGED, STORE_CHANGED } from '../ipc/generated/events';
 import type { LockState } from '../ipc/generated/LockState';
 import type { TargetListReport } from '../ipc/generated/TargetListReport';
+import type { TrayInfo } from '../ipc/generated/TrayInfo';
 import { attach, operationsSnapshot, resetOperations } from '../ipc/operations';
 import { ACTIVITY_INTERVAL_MS } from '../state/lock';
 import { STORE_FIELD_PLACEHOLDER } from '../state/lockText';
 import { APP_INFO_KEY, PlatformContext, usePlatform } from '../state/platform';
 import { createQueryClient } from '../state/queryClient';
+import { TRAY_KEY } from '../state/tray';
 import { appInfo, authInfo, lockState, settings, targetSummary } from '../test/fixtures';
 import { settleIpc } from '../test/settle';
 import { LockGate } from './LockGate';
@@ -115,6 +117,12 @@ describe('LockGate', () => {
     const client = createQueryClient();
     client.setQueryData(['target', 'prod-eu'], { nodes: 3 });
     client.setQueryData(['app-info'], appInfo());
+    // The tray owner's safe entry (WI-952): kept with the lock screen's own, capability and
+    // request id only — while the shell's unlocked data still goes.
+    client.setQueryData<TrayInfo>(TRAY_KEY, {
+      capability: { status: 'available' },
+      closeNotice: null,
+    });
     gate({ client });
     await screen.findByText('the shell');
     await changed(lockState({ reason: 'manual' }));
@@ -122,6 +130,10 @@ describe('LockGate', () => {
     expect(screen.queryByText('the shell')).toBeNull();
     expect(client.getQueryData(['target', 'prod-eu'])).toBeUndefined();
     expect(client.getQueryData(['app-info'])).toBeDefined();
+    expect(client.getQueryData<TrayInfo>(TRAY_KEY)).toEqual({
+      capability: { status: 'available' },
+      closeNotice: null,
+    });
   });
 
   test('every lock puts what app_info said in question; the state the app starts in does not', async () => {

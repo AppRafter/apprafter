@@ -34,6 +34,12 @@ export interface TrayCloseNoticeProps {
   readonly locked: boolean;
   /** While a caller's reply is in flight both buttons refuse and Esc does nothing. */
   readonly busy?: boolean;
+  /**
+   * While a Continue reply itself waits, only Continue refuses: Cancel stays callable (WI-898),
+   * for a close the user would rather take back than wait on. Narrower than `busy`, which
+   * keeps its old both-buttons meaning for existing callers.
+   */
+  readonly pendingContinue?: boolean;
   /** A failed reply, shown as the alert it is; the notice stays open either way. */
   readonly error?: UiError | null;
   /** The user chose close-to-tray. Not called while busy. */
@@ -79,12 +85,17 @@ function checkCopy(mode: SecretsMode): string {
   return 'This store is changing its protection; whether checking continues while the app is locked depends on the store.';
 }
 
-/** The first-close notice: the one-time explanation for close-to-tray (WI-907). Pure, unwired. */
+/**
+ * The first-close notice: the one-time explanation for close-to-tray (WI-907). Pure, unwired.
+ * `busy` freezes the whole notice as before; `pendingContinue` freezes only the Continue
+ * control, leaving Cancel — its button and Esc — reachable while the reply waits.
+ */
 export function TrayCloseNotice(p: TrayCloseNoticeProps) {
   const id = useId();
   const busy = p.busy === true;
-  const guard = (action: () => void) => () => {
-    if (busy) return;
+  const continuing = p.pendingContinue === true;
+  const guard = (alsoRefuse: boolean, action: () => void) => () => {
+    if (busy || alsoRefuse) return;
     action();
   };
   return (
@@ -94,7 +105,7 @@ export function TrayCloseNotice(p: TrayCloseNoticeProps) {
       width={460}
       layer="confirm"
       variant="alert"
-      onClose={guard(p.onCancel)}
+      onClose={guard(false, p.onCancel)}
       closable={!busy}
       dismissOnBackdrop
     >
@@ -115,12 +126,19 @@ export function TrayCloseNotice(p: TrayCloseNoticeProps) {
         </div>
         {p.error != null && <ErrorPanel error={p.error} />}
         <div className="alert-foot">
-          <Button size={32} onClick={guard(p.onCancel)} disabled={busy}>
+          {/* Cancel stays callable while only a Continue waits (WI-898): a user who would
+              rather not wait can take the close back without the first answer's leave. */}
+          <Button size={32} onClick={guard(false, p.onCancel)} disabled={busy}>
             {CANCEL}
           </Button>
           {/* While the reply runs it waits, focusable: a browser drops the focus of a control it
               disables onto the page, out of reach of the dialog's Esc and Tab (review #1). */}
-          <Button size={32} variant="primary" onClick={guard(p.onContinue)} pending={busy}>
+          <Button
+            size={32}
+            variant="primary"
+            onClick={guard(continuing, p.onContinue)}
+            pending={busy || continuing}
+          >
             {KEEP_RUNNING}
           </Button>
         </div>

@@ -112,6 +112,33 @@ describe('TrayCloseNotice', () => {
     expect(onCancel).not.toHaveBeenCalled();
   });
 
+  test('pendingContinue refuses only Continue: Cancel and Esc stay callable (WI-898)', async () => {
+    const { user, onContinue, onCancel } = showNotice({ pendingContinue: true });
+    expect(button(KEEP_RUNNING).getAttribute('aria-disabled')).toBe('true');
+    expect((button(CANCEL) as HTMLButtonElement).disabled).toBe(false);
+    await user.click(button(KEEP_RUNNING));
+    expect(onContinue).not.toHaveBeenCalled();
+    // The close can still be taken back while the first answer waits.
+    await user.click(button(CANCEL));
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(onContinue).not.toHaveBeenCalled();
+    cleanup();
+    const again = showNotice({ pendingContinue: true });
+    await again.user.keyboard('{Escape}');
+    expect(again.onCancel).toHaveBeenCalledTimes(1);
+    expect(again.onContinue).not.toHaveBeenCalled();
+  });
+
+  test('with neither busy nor pendingContinue, both buttons work as before', async () => {
+    const { user, onContinue, onCancel } = showNotice({ pendingContinue: false });
+    expect(button(KEEP_RUNNING).getAttribute('aria-disabled')).toBeNull();
+    expect((button(CANCEL) as HTMLButtonElement).disabled).toBe(false);
+    await user.click(button(KEEP_RUNNING));
+    expect(onContinue).toHaveBeenCalledTimes(1);
+    await user.click(button(CANCEL));
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
   test('a failed reply shows as the alert it is, and the buttons keep working', async () => {
     const { user, onContinue } = showNotice({ error: REPLY_ERROR });
     expect(screen.getByRole('alert').textContent).toContain(REPLY_ERROR.message);

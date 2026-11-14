@@ -30,7 +30,7 @@ import type { AppInfo } from '../generated/AppInfo';
 import type { AuthInfo } from '../generated/AuthInfo';
 import { ALLOWED_WHILE_LOCKED } from '../generated/commands';
 import { DESKTOP_ERROR_CODES } from '../generated/errors';
-import { LOCK_CHANGED, STORE_CHANGED, WINDOW_VISIBILITY } from '../generated/events';
+import { LOCK_CHANGED, STORE_CHANGED, TRAY_CHANGED, WINDOW_VISIBILITY } from '../generated/events';
 import type { LockReason } from '../generated/LockReason';
 import type { LockState } from '../generated/LockState';
 import type { Os } from '../generated/Os';
@@ -38,6 +38,8 @@ import type { SecretsMode } from '../generated/SecretsMode';
 import type { SessionEvents } from '../generated/SessionEvents';
 import type { Settings } from '../generated/Settings';
 import type { Theme } from '../generated/Theme';
+import type { TrayInfo } from '../generated/TrayInfo';
+import type { TrayNoticeChoice } from '../generated/TrayNoticeChoice';
 import type { UiError } from '../generated/UiError';
 import type { UnavailableReason } from '../generated/UnavailableReason';
 import { type Cases, cancelAllReads, d5Handlers, mockD5, PROD_EU_CASES } from './d5';
@@ -245,6 +247,15 @@ let currentTerminalLock: (() => Promise<LockState>) | null = null;
 /** The terminal `lock off` of the last installMockIpc (mockUnlockFromTerminal). */
 let currentTerminalUnlock: (() => Promise<LockState>) | null = null;
 
+/** The tray's native side of the last installMockIpc (mockTray). */
+let currentTray: MockTrayHarness | null = null;
+
+/** The tray harness of the last installMockIpc; tests drive the native side through it. */
+export function mockTray(): MockTrayHarness {
+  if (currentTray === null) throw new Error('mock IPC: installMockIpc() has not run');
+  return currentTray;
+}
+
 /** The engine of the last installMockIpc; tests register plans and reads through it. */
 export function mockOps(): MockOps {
   if (current === null) throw new Error('mock IPC: installMockIpc() has not run');
@@ -314,6 +325,33 @@ export interface MockD5Harness {
   /** The mock's own lock (no PAM/Hello): lock_now, as the idle machine would. */
   readonly lockNow: () => Promise<LockState>;
 }
+
+/**
+ * The tray's native side, as far as a browser has one (WI-952's tests drive it): the cached read
+ * answers what `set` last put there, `tray-changed` rides the real event wire, and a reply
+ * behaves as told — held until settled, acknowledged, or refused with the given safe error.
+ * Freshly installed (and so, with no flow ever active) a reply refuses with Rust's exact
+ * codeless safe words, which is also what `behave` can restore.
+ */
+export interface MockTrayHarness {
+  /** Put native cache state and emit `tray-changed`, as the native shell would. */
+  readonly set: (info: TrayInfo) => Promise<void>;
+  /** How every later reply answers: held for `answerHeld`, `'ok'`, or refused with `error`. */
+  readonly behave: (behavior: 'hold' | 'ok' | { readonly error: UiError }) => void;
+  /** Settle every held reply at once: `'ok'` resolves them, an error refuses them. */
+  readonly answerHeld: (result: 'ok' | { readonly error: UiError }) => void;
+  /** Every reply the page asked, in order, with the request id and choice it named. */
+  readonly trace: () => readonly { requestId: number; choice: TrayNoticeChoice }[];
+}
+
+/** Rust's refusal when no close-notice flow is active, word for word (WI-951). */
+const NO_TRAY_FLOW: UiError = {
+  code: null,
+  message: 'the close notice flow is not active; the request was left unchanged',
+  help: null,
+  causes: [],
+  fields: {},
+};
 
 export function installMockIpc(options: MockOptions = {}): void {
   const os = options.os ?? 'macos';
@@ -480,6 +518,31 @@ export function installMockIpc(options: MockOptions = {}): void {
     lockNow: () => lockNow(),
   };
 
+  // The tray (WI-951/952): the cached read answers what the harness last set — a browser has
+  // no native tray, so a fresh install starts at the truthful Unknown with no pending notice —
+  // and a reply behaves as told. With no flow ever active (a fresh install, or `behave` back to
+  // it) the reply refuses with the same codeless safe words Rust's unbound shell gives.
+  let tray: TrayInfo = { capability: { status: 'unknown', reason: null }, closeNotice: null };
+  let trayBehavior: 'hold' | 'ok' | { readonly error: UiError } = { error: NO_TRAY_FLOW };
+  const trayHeld: { resolve: () => void; reject: (error: UiError) => void }[] = [];
+  const trayTrace: { requestId: number; choice: TrayNoticeChoice }[] = [];
+  currentTray = {
+    set: async (info) => {
+      tray = structuredClone(info);
+      await emit(TRAY_CHANGED, null);
+    },
+    behave: (behavior) => {
+      trayBehavior = behavior;
+    },
+    answerHeld: (result) => {
+      for (const held of trayHeld.splice(0)) {
+        if (result === 'ok') held.resolve();
+        else held.reject(result.error);
+      }
+    },
+    trace: () => trayTrace.map((entry) => ({ ...entry })),
+  };
+
   const handlers: Record<string, Handler> = {
     app_info: appInfo,
     settings_get: () => settings,
@@ -529,19 +592,21 @@ export function installMockIpc(options: MockOptions = {}): void {
     ...d5Handlers(engine, store, options.holdReads ?? []),
     // Replaces exactly four of D.3d's read answers and adds the clipboard (flows.ts).
     ...flowHandlers(engine, store, d3),
-    // The tray (WI-951): a browser has no native tray, so the cached read
-    // answers the truthful Unknown with no pending notice, and a reply finds
-    // no native flow — the same codeless safe refusal Rust's unbound shell
-    // gives, word for word.
-    tray_info: () => ({ capability: { status: 'unknown', reason: null }, closeNotice: null }),
-    tray_notice_reply: () =>
-      Promise.reject({
-        code: null,
-        message: 'the close notice flow is not active; the request was left unchanged',
-        help: null,
-        causes: [],
-        fields: {},
-      }),
+    // The tray (WI-951): the cached read answers the harness's state — no probe — and the
+    // reply behaves as the harness tells it; see MockTrayHarness.
+    tray_info: () => structuredClone(tray),
+    tray_notice_reply: (args) => {
+      const { requestId, choice } = (args ?? {}) as {
+        requestId?: unknown;
+        choice?: unknown;
+      };
+      trayTrace.push({ requestId: Number(requestId), choice: choice as TrayNoticeChoice });
+      if (trayBehavior === 'hold') {
+        return new Promise<void>((resolve, reject) => trayHeld.push({ resolve, reject }));
+      }
+      if (trayBehavior === 'ok') return null;
+      return Promise.reject(trayBehavior.error);
+    },
     ...(options.tools === 'found' && {
       toolchain_status: () => structuredClone(MOCK_TOOLCHAIN_FOUND),
     }),

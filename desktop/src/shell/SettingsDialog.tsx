@@ -3,11 +3,14 @@
 // the open views' refresh and its minimized pause (D.5-h2; LiveDataSection), the pause offered
 // only while the window-visibility store holds a snapshot that answers minimized as a boolean;
 // Lock — how the app locks, and a row that leads to the Security page, where the target store's
-// own protection is (WI-476; LockSettings); the versions and links. Notifications and the tray
-// come later in D.5, so those rows are not shown. The toolchain opens beside Settings, never in
-// its panel: its layer then covers the window and makes Settings inert, and Esc closes it only.
-// Opening Settings reads app_info again: a session watch that answered late, the authentication
-// Rust found since, a store locked or put back in files from a terminal.
+// own protection is (WI-476; LockSettings); Tray — the tray icon's badge and close-to-tray
+// (WI-901/952; TraySettings), from the tray owner's one shared read, with the saved preferences
+// shown whatever the capability says and no write on a capability change; the versions and
+// links. Notifications come later in D.5, so those rows are not shown. The toolchain opens
+// beside Settings, never in its panel: its layer then covers the window and makes Settings
+// inert, and Esc closes it only. Opening Settings reads app_info again: a session watch that
+// answered late, the authentication Rust found since, a store locked or put back in files from
+// a terminal.
 import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { Button } from '../components/Button';
@@ -31,10 +34,12 @@ import type { Theme } from '../ipc/generated/Theme';
 import { ToolchainPanel } from '../screens/toolchain/ToolchainPanel';
 import { osName, rereadAppInfo, usePlatform } from '../state/platform';
 import { useSaveSettings, useSettings } from '../state/settings';
+import { trayCapabilityOf, useTrayInfo } from '../state/tray';
 import { useWindowVisibility } from '../state/windowVisibility';
 import { LINKS, openLink } from './links';
 import { LiveDataSection } from './settings/LiveDataSection';
 import { LockSettings } from './settings/LockSettings';
+import { TraySettings } from './settings/TraySettings';
 import { ThisComputerRow } from './ThisComputer';
 
 const THEMES = [
@@ -83,6 +88,10 @@ function SettingsBody({
 }) {
   const info = usePlatform();
   const save = useSaveSettings();
+  // The tray capability, from the tray owner's one shared read (state/tray.ts): passive, so
+  // the dialog can never fetch or listen for the tray itself — a dialog that opens before the
+  // owner's first answer honestly shows "not been checked", and a failed read says why.
+  const tray = useTrayInfo();
   // The minimize capability, as the store reports it: reported only while a snapshot answers
   // minimized as a boolean (false included); no snapshot or a null answer stays unknown, and
   // nothing here ever says unsupported.
@@ -120,6 +129,13 @@ function SettingsBody({
       />
 
       <LockSettings settings={settings} onOpenSecurity={onSecurity} />
+
+      <TraySettings
+        settings={settings}
+        mode={info.secrets.mode}
+        capability={trayCapabilityOf(tray)}
+        onSave={save}
+      />
 
       <Eyebrow>About</Eyebrow>
       <SettingRow

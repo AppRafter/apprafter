@@ -4,6 +4,7 @@
 // others can now change: D.4a F17), and `quitting` when a quit begins with operations to wait for.
 // `inbox-changed` and `pulse-changed` are the notifier's payloadless hints (WI-812/813): each says
 // only "read again", never carrying the data — `inbox_list` and `notifier_info` are its RPCs.
+// `tray-changed` is the tray's payloadless hint (WI-951): it says only "read `tray_info` again".
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
   INBOX_CHANGED,
@@ -11,6 +12,7 @@ import {
   PULSE_CHANGED,
   QUITTING,
   STORE_CHANGED,
+  TRAY_CHANGED,
   WINDOW_VISIBILITY,
 } from './generated/events';
 import type { LockState } from './generated/LockState';
@@ -49,6 +51,14 @@ export function onInboxChanged(handler: () => void): Promise<UnlistenFn> {
  */
 export function onPulseChanged(handler: () => void): Promise<UnlistenFn> {
   return listen(PULSE_CHANGED, () => handler());
+}
+
+/**
+ * Calls `handler` when the tray's cached state changed (WI-951); resolves with the unlisten.
+ * No payload: what changed is `tray_info`'s to say. Answered while locked, as the read is.
+ */
+export function onTrayChanged(handler: () => void): Promise<UnlistenFn> {
+  return listen(TRAY_CHANGED, () => handler());
 }
 
 /**

@@ -5,8 +5,8 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { emit } from '@tauri-apps/api/event';
 import { clearMocks, mockIPC, mockWindows } from '@tauri-apps/api/mocks';
 import { settleIpc } from '../test/settle';
-import { onInboxChanged, onPulseChanged, onWindowVisibility } from './events';
-import { INBOX_CHANGED, PULSE_CHANGED, WINDOW_VISIBILITY } from './generated/events';
+import { onInboxChanged, onPulseChanged, onTrayChanged, onWindowVisibility } from './events';
+import { INBOX_CHANGED, PULSE_CHANGED, TRAY_CHANGED, WINDOW_VISIBILITY } from './generated/events';
 import type { WindowVisibility } from './generated/WindowVisibility';
 
 describe('the notifier hint events (WI-815)', () => {
@@ -41,6 +41,18 @@ describe('the notifier hint events (WI-815)', () => {
     await unlisten();
     await emit(PULSE_CHANGED, null);
     expect(pulseHints).toBe(1);
+  });
+
+  test('tray-changed reaches the handler with no payload; the unlisten stops it (WI-951)', async () => {
+    let trayHints = 0;
+    const unlisten = await onTrayChanged(() => {
+      trayHints += 1;
+    });
+    await emit(TRAY_CHANGED, null);
+    expect(trayHints).toBe(1);
+    await unlisten();
+    await emit(TRAY_CHANGED, null);
+    expect(trayHints).toBe(1);
   });
 });
 
