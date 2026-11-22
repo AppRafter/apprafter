@@ -48,6 +48,16 @@ Each target tab also shows three read-only cluster screens — **Overview**, **N
 the Live/Paused switch, manual refresh and the last-successful-read age in the tab's header.
 The remaining cluster screens are not connected yet.
 
+Node inspection connects over SSH with the target's own key: the private half of the SSH
+key configured on the target — the file `apprafter target show` displays — resolved from
+the conventional pair (the same name without `.pub`, in the same directory). A target that
+names no key uses Desktop's default (`~/.ssh/id_ed25519`). When the pair cannot be resolved
+safely — the private half missing, encrypted (Desktop never asks for a passphrase), not
+matching the configured public key or carrying none of its own to prove the match, or the
+configured path not a conventional `*.pub` name —
+the inspection refuses with the reason and tries no other key. As before, Desktop's SSH reads
+no `~/.ssh/config`, uses no agent, and accepts only host keys already recorded for the target.
+
 ## Get the source
 
 Clone the whole repository. `desktop/` does not build on its own: it uses the CLI's crates in

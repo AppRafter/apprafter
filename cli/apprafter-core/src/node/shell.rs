@@ -4,8 +4,11 @@
 //! a first host key recorded in the target's known_hosts. The desktop's reads no configuration
 //! file (`-F none`), uses no agent (`IdentityAgent=none`, no `SSH_AUTH_SOCK`), accepts only a
 //! host key already recorded and writes none, and keeps no connection — all on the command
-//! line, where a test sees it (owner answer O-d3). Why a run opened no session is read from what
-//! ssh said and from the key file (B69).
+//! line, where a test sees it (owner answer O-d3). The desktop's inspection connects with the
+//! named target's own key — the private half of the target's configured public key, resolved
+//! from facts before any ssh runs, never a scan of the person's keys and never a fallback to
+//! another identity (WI-974). Why a run opened no session is read from what ssh said and from
+//! the key file (B69).
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -19,6 +22,7 @@ use crate::cancel::CancellationToken;
 use crate::context::{Context, HostKeyPolicy, SshAgentPolicy};
 use crate::error::{CoreError, UiError};
 use crate::process::run_bounded;
+use crate::ssh::{private_identity_for_configured, PrivateIdentityRefusal};
 use crate::tools::ToolId;
 
 /// How long a probe may run past the request timeout: ssh's `ConnectTimeout=5` bounds the
@@ -29,7 +33,8 @@ const PROBE_GRACE: Duration = Duration::from_secs(2);
 const SSH_ERROR_EXIT: i32 = 255;
 
 /// The production [`RemoteShellFactory`]: `ssh` from the context's tool path, with the
-/// context's key ([`Context::ssh_identity`]) and policies.
+/// client's key — the context's for the CLI; for the desktop, the named target's own
+/// private half ([`inspection_identity`]) — and policies.
 pub struct SshShells<'c> {
     ctx: &'c Context,
 }
@@ -46,25 +51,67 @@ impl RemoteShellFactory for SshShells<'_> {
         to: ShellTarget<'a>,
         cancel: &'a CancellationToken,
     ) -> Box<dyn RemoteShell + 'a> {
+        // The CLI's own ssh (Inherit) is today's, byte for byte: the context's key. The
+        // desktop's inspection (Withhold) connects with the named target's configured
+        // pair when the target names one, else the context's default (WI-974).
+        let identity = if self.ctx.ssh_agent() == SshAgentPolicy::Withhold {
+            inspection_identity(self.ctx, to.configured_key)
+        } else {
+            Ok(self.ctx.ssh_identity())
+        };
         Box::new(SshShell {
             ctx: self.ctx,
-            identity: self.ctx.ssh_identity(),
+            identity,
             to,
             cancel,
         })
     }
 }
 
-/// One node, over ssh.
+/// The identity the desktop's inspection offers for `to` (WI-974): the private half of
+/// the target's configured public key when the target names one — resolved from the
+/// pair's files, never a scan of the person's keys — and the context's own default when
+/// it names none. An explicit pair that cannot be resolved safely refuses with its
+/// reason before any ssh runs: no fallback to the default or to any other identity, so
+/// a key-selection problem is never confused with the node's answer.
+fn inspection_identity(ctx: &Context, configured_key: Option<&Path>) -> Result<PathBuf, SshUnread> {
+    let Some(pub_path) = configured_key else {
+        return Ok(ctx.ssh_identity());
+    };
+    match private_identity_for_configured(pub_path) {
+        Ok(identity) => Ok(identity),
+        Err(PrivateIdentityRefusal::PrivateMissing { path }) => Err(SshUnread::KeyMissing {
+            path: path.display().to_string(),
+        }),
+        Err(PrivateIdentityRefusal::PrivateEncrypted { path }) => {
+            Err(SshUnread::KeyNeedsPassphrase {
+                path: path.display().to_string(),
+            })
+        }
+        Err(why) => Err(SshUnread::Failed {
+            exit: None,
+            line: Some(why.message()),
+        }),
+    }
+}
+
+/// One node, over ssh. `identity` is the key this shell offers, or — before any ssh
+/// runs — why the target's own pair is unusable (WI-974).
 struct SshShell<'a> {
     ctx: &'a Context,
-    identity: PathBuf,
+    identity: Result<PathBuf, SshUnread>,
     to: ShellTarget<'a>,
     cancel: &'a CancellationToken,
 }
 
 impl RemoteShell for SshShell<'_> {
     fn run_remote(&self, command: &str) -> Result<String, RemoteFailure> {
+        // An unusable pair is refused before anything is asked of the tool path or the
+        // node: every probe loses its session with the same reason (WI-974).
+        let identity = match &self.identity {
+            Ok(identity) => identity,
+            Err(why) => return Err(RemoteFailure::NoSession(why.clone())),
+        };
         let base = match self.ctx.tools().command(ToolId::Ssh) {
             Ok(base) => base,
             Err(e) => return Err(tool_missing(&e)),
@@ -72,7 +119,7 @@ impl RemoteShell for SshShell<'_> {
         let args = SshArgs {
             agent: self.ctx.ssh_agent(),
             host_keys: self.ctx.host_keys(),
-            identity: &self.identity,
+            identity,
             known_hosts: self.to.known_hosts,
             host: self.to.host,
             remote: command,
@@ -108,9 +155,7 @@ impl RemoteShell for SshShell<'_> {
         match code {
             Some(0) => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
             Some(SSH_ERROR_EXIT) | None => Err(RemoteFailure::NoSession(no_session(
-                &stderr,
-                &self.identity,
-                code,
+                &stderr, identity, code,
             ))),
             Some(_) => Err(RemoteFailure::Exit {
                 code,
@@ -259,10 +304,12 @@ mod tests {
     use std::ffi::OsStr;
 
     use super::*;
-    // Only `rig` (Unix) names it: unconditional, the Windows cross-clippy and CI leg read an
-    // unused import under `-D warnings` (critic round, finding 3).
+    // Only the `rig` tests (Unix) name these: unconditional, the Windows cross-clippy and CI
+    // leg reads unused imports under `-D warnings` (critic round, finding 3).
     #[cfg(unix)]
     use crate::context::PathSource;
+    #[cfg(unix)]
+    use crate::target_ref::TargetRef;
 
     const HOST: &str = "203.0.113.10";
 
@@ -494,6 +541,7 @@ mod tests {
             ShellTarget {
                 host: HOST,
                 known_hosts: &kh,
+                configured_key: None,
             },
             &cancel,
         );
@@ -665,6 +713,7 @@ mod tests {
                 ShellTarget {
                     host: HOST,
                     known_hosts: &kh,
+                    configured_key: None,
                 },
                 &cancel,
             );
@@ -696,6 +745,7 @@ mod tests {
             ShellTarget {
                 host: HOST,
                 known_hosts: &kh,
+                configured_key: None,
             },
             &cancel,
         );
@@ -723,6 +773,7 @@ mod tests {
             ShellTarget {
                 host: HOST,
                 known_hosts: &kh,
+                configured_key: None,
             },
             &cancel,
         );
@@ -747,6 +798,7 @@ mod tests {
             ShellTarget {
                 host: HOST,
                 known_hosts: &kh,
+                configured_key: None,
             },
             &cancel,
         );
@@ -778,10 +830,353 @@ mod tests {
             ShellTarget {
                 host: HOST,
                 known_hosts: &kh,
+                configured_key: None,
             },
             &cancel,
         );
         assert_eq!(shell.run_remote("hostname"), Err(RemoteFailure::Cancelled));
         waiter.join().unwrap();
+    }
+
+    // ---- WI-974: the named target's own key pair for the desktop's inspection ----
+
+    // Synthetic fixtures shared with the crate's tests (see
+    // `crate::lock::limits::key_fixtures`): no real key material.
+    use crate::lock::limits::key_fixtures::{
+        ALPHA_PRIVATE, ALPHA_PUBLIC, BETA_PRIVATE, BETA_PUBLIC, ENCRYPTED_PRIVATE,
+        PKCS8_PLAIN_PRIVATE,
+    };
+
+    /// The `-i` value of a logged argv.
+    #[cfg(unix)]
+    fn identity_of(argv: &[String]) -> String {
+        let i = argv.iter().position(|a| a == "-i").expect("-i in the argv");
+        argv[i + 1].clone()
+    }
+
+    /// WI-974, acceptance 1: two targets with different non-default `*.pub` pairs each
+    /// select their own private half for the desktop's inspection — the real production
+    /// resolution and SSH argv (`node::status` over [`SshShells`], the fake ssh logging
+    /// what it was given), exercised offline: no real key, agent or cluster. `prod` is
+    /// the store's CLI default; `lab` is inspected anyway, so the named target decides.
+    #[cfg(unix)]
+    #[test]
+    fn each_target_inspects_with_its_own_private_half() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        fake_ssh(&bin, "printf 'solo-1\\n'");
+        let mut server = mockito::Server::new();
+        let server_body = |id: u64, ip: &str| {
+            format!(
+                r#"{{"server":{{"id":{id},"name":"node","status":"running","labels":{{}},"public_net":{{"ipv4":{{"ip":"{ip}"}},"ipv6":{{"ip":"2001:db8:1::/64"}}}}}}}}"#
+            )
+        };
+        let prod_route = server
+            .mock("GET", "/v1/servers/42")
+            .match_header("authorization", "Bearer tok")
+            .with_status(200)
+            .with_body(server_body(42, "203.0.113.10"))
+            .create();
+        let lab_route = server
+            .mock("GET", "/v1/servers/43")
+            .match_header("authorization", "Bearer tok")
+            .with_status(200)
+            .with_body(server_body(43, "203.0.113.11"))
+            .create();
+        let ctx = Context::for_desktop(dir.path().join("store"), server.url())
+            .with_tool_search_path(bin.clone().into_os_string(), PathSource::Explicit)
+            .with_home_dir(Some(dir.path().join("home")))
+            .with_request_timeout(Duration::from_secs(10));
+        let store = ctx.store();
+        let keys = dir.path().join("keys");
+        std::fs::create_dir(&keys).unwrap();
+        std::fs::write(keys.join("node-alpha.pub"), ALPHA_PUBLIC).unwrap();
+        std::fs::write(keys.join("node-alpha"), ALPHA_PRIVATE).unwrap();
+        std::fs::write(keys.join("node-beta.pub"), BETA_PUBLIC).unwrap();
+        std::fs::write(keys.join("node-beta"), BETA_PRIVATE).unwrap();
+        for (name, key, id) in [
+            ("prod", keys.join("node-alpha.pub"), 42u64),
+            ("lab", keys.join("node-beta.pub"), 43),
+        ] {
+            cli_core::save_target(
+                &store,
+                &cli_core::Target {
+                    name: name.into(),
+                    config: cli_core::TargetConfig {
+                        provider: "hetzner-cloud".into(),
+                        ssh_key_path: Some(key),
+                        ..Default::default()
+                    },
+                    credentials: cli_core::TargetCredentials {
+                        hetzner_token: Some("tok".into()),
+                    },
+                },
+            )
+            .unwrap();
+            let state = store.state_dir(name).join(".apprafter");
+            std::fs::create_dir_all(&state).unwrap();
+            std::fs::write(
+                state.join("state.json"),
+                format!(r#"{{"hetzner_cloud":{{"server_id":{id},"server_name":"{name}-node"}}}}"#),
+            )
+            .unwrap();
+        }
+        // `prod` is the CLI default; the desktop still follows the named target.
+        cli_core::save_global_config(
+            &store,
+            &cli_core::GlobalConfig {
+                active_target: "prod".into(),
+                version: cli_core::TARGET_STORE_VERSION,
+            },
+        )
+        .unwrap();
+        let known_hosts =
+            |name: &str| cli_state::StatePaths::for_active_target(&store, name).known_hosts_file();
+        let inspect = |name: &str, cancel: &CancellationToken| -> Vec<String> {
+            let target = TargetRef::named(&ctx, name).unwrap();
+            let shells = SshShells::new(&ctx);
+            let got = crate::node::status(&ctx, &target, &shells, cancel).unwrap();
+            let crate::node::NodeStatus::Read { report } = got else {
+                panic!("{name}: {got:?}")
+            };
+            assert_eq!(report.ssh_unread, None, "{name}: {report:?}");
+            std::fs::read_to_string(bin.join("argv"))
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        };
+        let cancel = CancellationToken::new();
+        let prod_argv = inspect("prod", &cancel);
+        let lab_argv = inspect("lab", &cancel);
+        prod_route.assert();
+        lab_route.assert();
+        assert_eq!(
+            identity_of(&prod_argv),
+            keys.join("node-alpha").display().to_string()
+        );
+        assert_eq!(
+            identity_of(&lab_argv),
+            keys.join("node-beta").display().to_string()
+        );
+        // The whole desktop argv is intact with the pair's key: no configuration file,
+        // no agent, KnownOnly — the pair changes only the identity (B68). The fake logs
+        // each probe's argv; the read's last probe is the breadcrumb cat, so everything
+        // before the remote command is compared.
+        let want_prod = argv(&ssh_command(
+            Command::new("ssh"),
+            &args(
+                SshAgentPolicy::Withhold,
+                HostKeyPolicy::KnownOnly,
+                &keys.join("node-alpha"),
+                &known_hosts("prod"),
+            ),
+        ));
+        let without_remote = |a: &[String]| a[..a.len() - 1].to_vec();
+        assert_eq!(without_remote(&prod_argv), without_remote(&want_prod));
+        assert_eq!(
+            prod_argv.last().map(String::as_str),
+            Some("cat /var/lib/apprafter/swap-provision.status")
+        );
+    }
+
+    /// WI-974, acceptance 2: a target whose configured pair is unusable refuses the
+    /// desktop's inspection with the pair's own reason — the private half's path, not
+    /// the default's — before any ssh runs: the fake ssh logs nothing, and the refusal
+    /// is the SSH group's reason, never the node's answer.
+    #[cfg(unix)]
+    #[test]
+    fn an_unusable_pair_refuses_before_any_ssh_runs() {
+        let (dir, _ctx, bin) = rig("", Duration::from_secs(10));
+        let mut server = mockito::Server::new();
+        let route = server
+            .mock("GET", "/v1/servers/42")
+            .match_header("authorization", "Bearer tok")
+            .with_status(200)
+            .with_body(
+                r#"{"server":{"id":42,"name":"node","status":"running","labels":{},"public_net":{"ipv4":{"ip":"203.0.113.10"},"ipv6":{"ip":"2001:db8:1::/64"}}}}"#,
+            )
+            .create();
+        let keys = dir.path().join("keys");
+        std::fs::create_dir(&keys).unwrap();
+        std::fs::write(keys.join("node-alpha.pub"), ALPHA_PUBLIC).unwrap();
+        // the private half is missing on this computer
+        let ctx = Context::for_desktop(dir.path().join("store"), server.url())
+            .with_tool_search_path(bin.clone().into_os_string(), PathSource::Explicit)
+            .with_home_dir(Some(dir.path().join("home")))
+            .with_request_timeout(Duration::from_secs(10));
+        let store = ctx.store();
+        cli_core::save_target(
+            &store,
+            &cli_core::Target {
+                name: "prod".into(),
+                config: cli_core::TargetConfig {
+                    provider: "hetzner-cloud".into(),
+                    ssh_key_path: Some(keys.join("node-alpha.pub")),
+                    ..Default::default()
+                },
+                credentials: cli_core::TargetCredentials {
+                    hetzner_token: Some("tok".into()),
+                },
+            },
+        )
+        .unwrap();
+        let state = store.state_dir("prod").join(".apprafter");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join("state.json"),
+            r#"{"hetzner_cloud":{"server_id":42,"server_name":"prod-node"}}"#,
+        )
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let target = TargetRef::named(&ctx, "prod").unwrap();
+        let shells = SshShells::new(&ctx);
+        let got = crate::node::status(&ctx, &target, &shells, &cancel).unwrap();
+        let crate::node::NodeStatus::Read { report } = got else {
+            panic!("{got:?}")
+        };
+        route.assert();
+        assert_eq!(
+            report.ssh_unread,
+            Some(SshUnread::KeyMissing {
+                path: keys.join("node-alpha").display().to_string()
+            }),
+            "the refusal names the pair's own private half"
+        );
+        assert!(!report.swap.ssh_available);
+        // No ssh ran: the fake logged nothing, and the default identity was not tried.
+        assert!(!bin.join("argv").exists(), "no ssh ran for a refused pair");
+    }
+
+    /// WI-974, acceptance 2, tightened by the correction: every unusable pair refuses
+    /// with its own reason — an encrypted half needs a passphrase the desktop never
+    /// asks for, a mismatched half is not this target's pair, a half embedding no
+    /// public key proves no pair (never accepted by comparing the `.pub` to itself), a
+    /// non-`*.pub` path has no conventional half — never the default tried, never a
+    /// server refusal.
+    #[cfg(unix)]
+    #[test]
+    fn each_unusable_pair_refuses_with_its_own_reason() {
+        let (dir, ctx, bin) = rig("", Duration::from_secs(10));
+        let keys = dir.path().join("keys");
+        std::fs::create_dir(&keys).unwrap();
+        std::fs::write(keys.join("encrypted.pub"), ALPHA_PUBLIC).unwrap();
+        std::fs::write(keys.join("encrypted"), ENCRYPTED_PRIVATE).unwrap();
+        std::fs::write(keys.join("mismatched.pub"), BETA_PUBLIC).unwrap();
+        std::fs::write(keys.join("mismatched"), ALPHA_PRIVATE).unwrap();
+        std::fs::write(keys.join("unprovable.pub"), ALPHA_PUBLIC).unwrap();
+        std::fs::write(keys.join("unprovable"), PKCS8_PLAIN_PRIVATE).unwrap();
+        std::fs::write(keys.join("odd"), ALPHA_PUBLIC).unwrap();
+        let private = |name: &str| keys.join(name).display().to_string();
+        let mismatch = crate::ssh::PrivateIdentityRefusal::PairMismatch {
+            path: keys.join("mismatched"),
+        };
+        let unprovable = crate::ssh::PrivateIdentityRefusal::PairUnprovable {
+            path: keys.join("unprovable"),
+        };
+        let unsupported = crate::ssh::PrivateIdentityRefusal::NoConventionalPair {
+            path: keys.join("odd"),
+        };
+        let cases: Vec<(PathBuf, SshUnread)> = vec![
+            (
+                keys.join("encrypted.pub"),
+                SshUnread::KeyNeedsPassphrase {
+                    path: private("encrypted"),
+                },
+            ),
+            (
+                keys.join("mismatched.pub"),
+                SshUnread::Failed {
+                    exit: None,
+                    line: Some(mismatch.message()),
+                },
+            ),
+            (
+                keys.join("unprovable.pub"),
+                SshUnread::Failed {
+                    exit: None,
+                    line: Some(unprovable.message()),
+                },
+            ),
+            (
+                keys.join("odd"),
+                SshUnread::Failed {
+                    exit: None,
+                    line: Some(unsupported.message()),
+                },
+            ),
+        ];
+        let cancel = CancellationToken::new();
+        let kh = dir.path().join("known_hosts");
+        for (configured, want) in cases {
+            let shells = SshShells::new(&ctx);
+            let shell = shells.shell(
+                ShellTarget {
+                    host: HOST,
+                    known_hosts: &kh,
+                    configured_key: Some(&configured),
+                },
+                &cancel,
+            );
+            assert_eq!(
+                shell.run_remote("hostname"),
+                Err(RemoteFailure::NoSession(want)),
+                "{}",
+                configured.display()
+            );
+        }
+        assert!(!bin.join("argv").exists(), "no ssh ran for a refused pair");
+    }
+
+    /// WI-974: a CLI-policy ssh keeps today's identity — the context's `ssh_identity()`,
+    /// whose explicit `APPRAFTER_SSH_PRIVATE_KEY` override and home default
+    /// `Context::from_cli_env` reads are pinned in `context.rs`
+    /// (`cli_env_reads_the_ssh_key_and_the_node_swap_skip`) — even when the target
+    /// configures a key pair: resolving the pair is the desktop policy's move, so the
+    /// CLI-policy factory hands its context key to ssh verbatim.
+    #[cfg(unix)]
+    #[test]
+    fn the_cli_keeps_its_own_identity_when_the_target_configures_a_pair() {
+        let (dir, desk, bin) = rig("printf 'solo-1\\n'", Duration::from_secs(10));
+        let keys = dir.path().join("keys");
+        std::fs::create_dir(&keys).unwrap();
+        std::fs::write(keys.join("node-alpha.pub"), ALPHA_PUBLIC).unwrap();
+        std::fs::write(keys.join("node-alpha"), ALPHA_PRIVATE).unwrap();
+        let alpha_pub = keys.join("node-alpha.pub");
+        let cli = desk
+            .clone()
+            .with_ssh_policy(SshAgentPolicy::Inherit, HostKeyPolicy::AcceptNew);
+        let cancel = CancellationToken::new();
+        let kh = dir.path().join("known_hosts");
+        let shells = SshShells::new(&cli);
+        let shell = shells.shell(
+            ShellTarget {
+                host: HOST,
+                known_hosts: &kh,
+                configured_key: Some(&alpha_pub),
+            },
+            &cancel,
+        );
+        assert_eq!(shell.run_remote("hostname"), Ok("solo-1\n".into()));
+        let logged: Vec<String> = std::fs::read_to_string(bin.join("argv"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let want_identity = dir.path().join("home").join(".ssh").join("id_ed25519");
+        let want = argv(&ssh_command(
+            Command::new("ssh"),
+            &args(
+                SshAgentPolicy::Inherit,
+                HostKeyPolicy::AcceptNew,
+                &want_identity,
+                &kh,
+            ),
+        ));
+        assert_eq!(logged, want);
+        // `ssh_identity()` is where the CLI's explicit override surfaces; the target's
+        // pair changed nothing about which key a CLI-policy shell is handed.
+        assert_eq!(cli.ssh_identity(), want_identity);
     }
 }

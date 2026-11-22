@@ -6,6 +6,7 @@
 //! (`cli_core::ssh_key`, GOTCHA-149): the provider is sent whatever the file holds, so a
 //! private key is refused by name and never shown as a key.
 
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -14,6 +15,7 @@ use cli_core::ssh_key::{parse_public_key, KeySource, NotAPublicKey};
 
 use crate::context::Context;
 use crate::error::{CoreError, CoreResult};
+use crate::lock::limits::{b64_decode, public_key_text, ssh_key_self_facts};
 
 /// A target's SSH public key as the clients show it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -206,6 +208,149 @@ pub fn check_readable(path: &Path, source: KeySource) -> CoreResult<()> {
     parse_public_key(&body)
         .map(|_| ())
         .map_err(|why| CoreError::Cli(not_public(why.into(), path, source)))
+}
+
+// ---------------------------------------------------------------------------
+// The target's own key pair, for the desktop's node inspection (WI-974)
+// ---------------------------------------------------------------------------
+
+/// Why the target's configured public key (`config.ssh_key_path`, the one
+/// `target show` displays) gives the desktop's node inspection no private identity.
+/// Every reason is read from the pair's two files before any ssh runs, and none of
+/// them leads to another key of the person's being tried: no scan of `~/.ssh`, no
+/// agent, no fallback (B68, WI-974).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrivateIdentityRefusal {
+    /// The configured path is not a conventional `*.pub` name, so there is no
+    /// conventional private half to resolve.
+    NoConventionalPair { path: PathBuf },
+    /// The configured file is missing, unreadable, or no longer one OpenSSH public
+    /// key line: the stored path's pair cannot be resolved from facts.
+    PublicKeyUnreadable { path: PathBuf },
+    /// No file at the conventional private half's path.
+    PrivateMissing { path: PathBuf },
+    /// The file at the private half's path is no private key this core reads — never
+    /// a `.pub` file standing in for one.
+    PrivateUnreadable { path: PathBuf },
+    /// The private half is encrypted, and the desktop never asks for a passphrase
+    /// (B68, owner answer O-d3).
+    PrivateEncrypted { path: PathBuf },
+    /// The private half's public key is not the configured one: this is not the
+    /// target's pair.
+    PairMismatch { path: PathBuf },
+    /// The private half embeds no public key of its own (a legacy PEM form), so the
+    /// pair cannot be proven from independent facts.
+    PairUnprovable { path: PathBuf },
+}
+
+impl PrivateIdentityRefusal {
+    /// The refusal in words, for the desktop's SSH-group reason. Paths only: no key
+    /// material is ever quoted.
+    pub fn message(&self) -> String {
+        match self {
+            Self::NoConventionalPair { path } => format!(
+                "the target's SSH key `{}` is not a conventional `*.pub` public key \
+                 file, so its private half cannot be resolved",
+                path.display()
+            ),
+            Self::PublicKeyUnreadable { path } => format!(
+                "the target's SSH key `{}` cannot be read as one OpenSSH public key, \
+                 so its private half cannot be resolved",
+                path.display()
+            ),
+            Self::PrivateMissing { path } => format!(
+                "the private half of the target's SSH key is missing: no file at `{}`",
+                path.display()
+            ),
+            Self::PrivateUnreadable { path } => format!(
+                "the file at `{}` is not a private key OpenSSH reads, so the \
+                 target's key pair cannot be resolved",
+                path.display()
+            ),
+            Self::PrivateEncrypted { path } => format!(
+                "the private half of the target's SSH key at `{}` is encrypted, and \
+                 Desktop never asks for a passphrase",
+                path.display()
+            ),
+            Self::PairMismatch { path } => format!(
+                "the private key at `{}` is not the private half of the target's \
+                 configured public key",
+                path.display()
+            ),
+            Self::PairUnprovable { path } => format!(
+                "the private key at `{}` carries no public key of its own, so Desktop \
+                 cannot prove it is the private half of the target's configured public key",
+                path.display()
+            ),
+        }
+    }
+}
+
+/// The private identity for a target whose config stores the public key at `pub_path`
+/// (WI-974): the conventional OpenSSH pair's private half — the same name without
+/// `.pub`, in the same directory — checked readable, unencrypted, and proven of this
+/// pair from the blob the private file itself embeds. The `.pub` file is never used as
+/// a signing key, and the mapping is one conventional name to one file, so it is never
+/// ambiguous. Both files are read through bounded reads; no key bytes ever leave these
+/// checks.
+pub fn private_identity_for_configured(pub_path: &Path) -> Result<PathBuf, PrivateIdentityRefusal> {
+    if pub_path.extension().and_then(|e| e.to_str()) != Some("pub") {
+        return Err(PrivateIdentityRefusal::NoConventionalPair {
+            path: pub_path.to_path_buf(),
+        });
+    }
+    // The stored file must still be one public key line (`check_readable`'s rule at
+    // save time), read bounded like the private half (WI-974 correction); its wire blob
+    // is what the private half has to carry.
+    let body = public_key_text(pub_path)
+        .map_err(|_| PrivateIdentityRefusal::PublicKeyUnreadable {
+            path: pub_path.to_path_buf(),
+        })?
+        .ok_or(PrivateIdentityRefusal::PublicKeyUnreadable {
+            path: pub_path.to_path_buf(),
+        })?;
+    parse_public_key(&body).map_err(|_| PrivateIdentityRefusal::PublicKeyUnreadable {
+        path: pub_path.to_path_buf(),
+    })?;
+    let Some(expected) = configured_blob(&body) else {
+        return Err(PrivateIdentityRefusal::PublicKeyUnreadable {
+            path: pub_path.to_path_buf(),
+        });
+    };
+    let mut private = pub_path.to_path_buf();
+    private.set_extension("");
+    // Absent and unreadable stay distinct, as `SshUnread::key_refusal` reads them.
+    if matches!(
+        std::fs::symlink_metadata(&private),
+        Err(e) if e.kind() == io::ErrorKind::NotFound
+    ) {
+        return Err(PrivateIdentityRefusal::PrivateMissing { path: private });
+    }
+    let facts = match ssh_key_self_facts(&private) {
+        Ok(Some(facts)) => facts,
+        // Not one private key format the core reads — a `.pub` body included: the
+        // public half is never a signing key.
+        _ => return Err(PrivateIdentityRefusal::PrivateUnreadable { path: private }),
+    };
+    if !facts.unencrypted {
+        return Err(PrivateIdentityRefusal::PrivateEncrypted { path: private });
+    }
+    // The pair's proof is independent (WI-974 correction): only the blob the private
+    // file itself embeds counts. A legacy PEM form embeds none and proves nothing —
+    // nothing in this codebase derives a public key from a private one — so it refuses
+    // rather than compare the configured `.pub` to itself.
+    let Some(blob) = facts.public_blob else {
+        return Err(PrivateIdentityRefusal::PairUnprovable { path: private });
+    };
+    if blob != expected {
+        return Err(PrivateIdentityRefusal::PairMismatch { path: private });
+    }
+    Ok(private)
+}
+
+/// The configured public key line's wire blob: its base64 key field.
+fn configured_blob(body: &str) -> Option<Vec<u8>> {
+    body.split_whitespace().nth(1).and_then(b64_decode)
 }
 
 #[cfg(test)]
@@ -425,5 +570,215 @@ mod tests {
         let p = dir.path().join("key.pub");
         std::fs::write(&p, "ssh-ed25519 AAAA me@host\n").unwrap();
         check_readable(&p, KeySource::NewTargetFile).unwrap();
+    }
+
+    // ---- WI-974: the target's configured pair → the desktop's private identity ----
+
+    use crate::lock::limits::key_fixtures::{
+        ALPHA_PRIVATE, ALPHA_PUBLIC, BETA_PRIVATE, BETA_PUBLIC, ENCRYPTED_PRIVATE,
+        PKCS8_PLAIN_PRIVATE,
+    };
+
+    /// Writes `body` to `<dir>/<name>` and returns the path.
+    fn key_file(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        p
+    }
+
+    /// The happy pair: the configured `.pub` resolves to the private half of the same
+    /// stem — checked unencrypted and of this pair — and never to the `.pub` itself.
+    #[test]
+    fn a_configured_pub_resolves_its_own_private_half() {
+        let dir = tempfile::tempdir().unwrap();
+        let pub_path = key_file(dir.path(), "node-alpha.pub", ALPHA_PUBLIC);
+        let private = key_file(dir.path(), "node-alpha", ALPHA_PRIVATE);
+        assert_eq!(private_identity_for_configured(&pub_path).unwrap(), private);
+    }
+
+    /// A configured path that is not a conventional `*.pub` name gives no pair.
+    #[test]
+    fn a_configured_path_without_pub_extension_names_no_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let odd = key_file(dir.path(), "node-alpha", ALPHA_PUBLIC);
+        match private_identity_for_configured(&odd).unwrap_err() {
+            PrivateIdentityRefusal::NoConventionalPair { path } => assert_eq!(path, odd),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A configured file that is gone, or no longer one public key line, resolves no
+    /// pair.
+    #[test]
+    fn an_unreadable_configured_key_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("gone.pub");
+        match private_identity_for_configured(&missing).unwrap_err() {
+            PrivateIdentityRefusal::PublicKeyUnreadable { path } => assert_eq!(path, missing),
+            other => panic!("{other:?}"),
+        }
+        let junk = key_file(dir.path(), "junk.pub", "not a key line\n");
+        assert_eq!(
+            private_identity_for_configured(&junk).unwrap_err(),
+            PrivateIdentityRefusal::PublicKeyUnreadable { path: junk }
+        );
+    }
+
+    /// No file at the private half's path: missing, distinctly.
+    #[test]
+    fn a_missing_private_half_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let pub_path = key_file(dir.path(), "node-alpha.pub", ALPHA_PUBLIC);
+        match private_identity_for_configured(&pub_path).unwrap_err() {
+            PrivateIdentityRefusal::PrivateMissing { path } => {
+                assert_eq!(path, dir.path().join("node-alpha"))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// An encrypted private half refuses: the desktop never asks for a passphrase.
+    #[test]
+    fn an_encrypted_private_half_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let pub_path = key_file(dir.path(), "node-alpha.pub", ALPHA_PUBLIC);
+        key_file(dir.path(), "node-alpha", ENCRYPTED_PRIVATE);
+        match private_identity_for_configured(&pub_path).unwrap_err() {
+            PrivateIdentityRefusal::PrivateEncrypted { path } => {
+                assert_eq!(path, dir.path().join("node-alpha"))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A private half this core cannot read — garbage, or the `.pub` file's body
+    /// sitting at the private name — refuses: a `.pub` file is never a signing key.
+    #[test]
+    fn an_unknown_private_file_refuses_never_the_pub_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let pub_path = key_file(dir.path(), "node-alpha.pub", ALPHA_PUBLIC);
+        key_file(dir.path(), "node-alpha", "not a private key\n");
+        assert_eq!(
+            private_identity_for_configured(&pub_path).unwrap_err(),
+            PrivateIdentityRefusal::PrivateUnreadable {
+                path: dir.path().join("node-alpha")
+            }
+        );
+        // A second `.pub` at the private name (`node.pub.pub` → `node.pub`) is a
+        // public key body at the private path: refused, never used as a signing key.
+        let nested = key_file(dir.path(), "node.pub.pub", BETA_PUBLIC);
+        key_file(dir.path(), "node.pub", BETA_PUBLIC);
+        assert_eq!(
+            private_identity_for_configured(&nested).unwrap_err(),
+            PrivateIdentityRefusal::PrivateUnreadable {
+                path: dir.path().join("node.pub")
+            }
+        );
+    }
+
+    /// A private half whose public key is not the configured one is a mismatched
+    /// pair: refused, never tried against the node.
+    #[test]
+    fn a_mismatched_private_half_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let pub_path = key_file(dir.path(), "node-alpha.pub", ALPHA_PUBLIC);
+        key_file(dir.path(), "node-alpha", BETA_PRIVATE);
+        match private_identity_for_configured(&pub_path).unwrap_err() {
+            PrivateIdentityRefusal::PairMismatch { path } => {
+                assert_eq!(path, dir.path().join("node-alpha"))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// WI-974 correction: a private half that embeds no public key of its own — a plain
+    /// PKCS#8 PEM form, even with the matching `.pub` right beside it — proves no pair:
+    /// refused, never accepted by comparing the configured `.pub` to itself.
+    #[test]
+    fn a_private_half_without_its_own_public_key_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let pub_path = key_file(dir.path(), "node-alpha.pub", ALPHA_PUBLIC);
+        key_file(dir.path(), "node-alpha", PKCS8_PLAIN_PRIVATE);
+        match private_identity_for_configured(&pub_path).unwrap_err() {
+            PrivateIdentityRefusal::PairUnprovable { path } => {
+                assert_eq!(path, dir.path().join("node-alpha"))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// WI-974 correction: the configured key is read bounded — a file past the bound is
+    /// not a usable public key file and is never read whole.
+    #[test]
+    fn an_oversized_configured_key_is_refused_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut body = String::from("ssh-ed25519 AQIDBA== node-alpha@apprafter\n");
+        body.push_str(&"x".repeat(8 << 10));
+        let pub_path = key_file(dir.path(), "node-alpha.pub", &body);
+        key_file(dir.path(), "node-alpha", ALPHA_PRIVATE);
+        assert_eq!(
+            private_identity_for_configured(&pub_path).unwrap_err(),
+            PrivateIdentityRefusal::PublicKeyUnreadable { path: pub_path }
+        );
+    }
+
+    /// WI-974 review: an ordinary symlink to a regular key file is a usable pair — only
+    /// a nonregular final target is refused, before any read.
+    #[cfg(unix)]
+    #[test]
+    fn an_ordinary_symlink_to_a_regular_pair_resolves() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("real.pub"), ALPHA_PUBLIC).unwrap();
+        std::fs::write(dir.path().join("real"), ALPHA_PRIVATE).unwrap();
+        let pub_path = dir.path().join("node-alpha.pub");
+        std::os::unix::fs::symlink(dir.path().join("real.pub"), &pub_path).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("node-alpha")).unwrap();
+        assert_eq!(
+            private_identity_for_configured(&pub_path).unwrap(),
+            dir.path().join("node-alpha")
+        );
+    }
+
+    /// Every refusal's words name the file and say what is wrong — never key bytes.
+    #[test]
+    fn refusals_word_the_pair_problem_with_paths_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let pub_path = key_file(dir.path(), "odd", ALPHA_PUBLIC);
+        let refusals = [
+            PrivateIdentityRefusal::NoConventionalPair {
+                path: pub_path.clone(),
+            },
+            PrivateIdentityRefusal::PublicKeyUnreadable {
+                path: pub_path.clone(),
+            },
+            PrivateIdentityRefusal::PrivateMissing {
+                path: dir.path().join("node-alpha"),
+            },
+            PrivateIdentityRefusal::PrivateUnreadable {
+                path: dir.path().join("node-alpha"),
+            },
+            PrivateIdentityRefusal::PrivateEncrypted {
+                path: dir.path().join("node-alpha"),
+            },
+            PrivateIdentityRefusal::PairMismatch {
+                path: dir.path().join("node-alpha"),
+            },
+            PrivateIdentityRefusal::PairUnprovable {
+                path: dir.path().join("node-alpha"),
+            },
+        ];
+        for refusal in &refusals {
+            let words = refusal.message();
+            assert!(
+                words.contains("target's SSH key")
+                    || words.contains("target's key pair")
+                    || words.contains("target's configured public key"),
+                "{words}"
+            );
+            assert!(
+                !words.contains("AQIDBA") && !words.contains("B3BlbnNz"),
+                "no key material: {words}"
+            );
+        }
     }
 }

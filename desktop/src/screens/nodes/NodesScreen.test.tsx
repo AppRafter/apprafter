@@ -1192,8 +1192,10 @@ describe('NodesScreen', () => {
   test('the remediable SSH refusals word the desktop-versus-CLI difference, the others invent no remedy', () => {
     // WI-972: CLI success and desktop refusal can coexist by policy — the desktop's ssh reads
     // no SSH configuration, uses no agent, offers one identity file and records no host key,
-    // while the CLI's may. The remedy notes say exactly that, with the terminal CLI read as the
-    // owner's verification, and never advise removing a key's encryption or relaxing host keys.
+    // while the CLI's may. WI-974: that one file is the target's own pair's private half when
+    // the target names a key, else Desktop's default — the remedies say which. They also name
+    // the terminal CLI read as the owner's verification, and never advise removing a key's
+    // encryption or relaxing host keys.
     const REMEDY_IDS = [
       'node-ssh-key-missing',
       'node-ssh-key-needs-passphrase',
@@ -1203,6 +1205,7 @@ describe('NodesScreen', () => {
     const fragments: Record<(typeof REMEDY_IDS)[number], readonly string[]> = {
       'node-ssh-key-missing': [
         '/home/fixture/.ssh/id_ed25519',
+        'the private half of the target',
         'no ~/.ssh/config',
         'no agent',
         'apprafter node status',
@@ -1214,7 +1217,12 @@ describe('NodesScreen', () => {
         '~/.ssh/config',
         'apprafter node status',
       ],
-      'node-ssh-key-refused': ['no ~/.ssh/config', 'no agent', 'apprafter node status'],
+      'node-ssh-key-refused': [
+        'the target’s configured SSH key',
+        'no ~/.ssh/config',
+        'no agent',
+        'apprafter node status',
+      ],
       'node-ssh-host-unknown': ['already recorded', 'never records one', 'apprafter node status'],
     };
     const NO_REMEDY_IDS = [

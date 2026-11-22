@@ -769,10 +769,14 @@ impl Context {
         self.no_ping
     }
 
-    /// The private key `node status` connects with (B15): the CLI's
+    /// The default private key `node status` connects with (B15): the CLI's
     /// `APPRAFTER_SSH_PRIVATE_KEY`, else `<home>/.ssh/id_ed25519` (`/` standing in for a home
     /// that does not resolve), as `cli_providers::hetzner_cloud::default_ssh_identity_path`
-    /// gives it. The desktop has no override, so its key is always the home's.
+    /// gives it. The desktop has no override, so this stays its default too — but its node
+    /// inspection connects with the named target's own key when the target configures one:
+    /// the private half of `config.ssh_key_path`, resolved by
+    /// [`crate::ssh::private_identity_for_configured`] and picked in
+    /// [`crate::node::shell`](crate::node::shell::inspection_identity) (WI-974).
     pub fn ssh_identity(&self) -> PathBuf {
         if let Some(key) = &self.overrides.ssh_private_key {
             return key.clone();

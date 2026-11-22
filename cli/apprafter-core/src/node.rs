@@ -83,12 +83,16 @@ pub trait RemoteShell {
     fn run_remote(&self, command: &str) -> Result<String, RemoteFailure>;
 }
 
-/// Where a shell connects: the node's address, and the target's known_hosts file — whose keys
-/// the desktop's policy accepts, and into which the CLI's records a first one.
+/// Where a shell connects: the node's address, the target's known_hosts file — whose keys
+/// the desktop's policy accepts, and into which the CLI's records a first one — and the
+/// target's configured public key (`config.ssh_key_path`, the one `target show` shows),
+/// when it names one: what the desktop's inspection resolves its own private identity
+/// from (WI-974). The CLI's own ssh ignores it, as before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShellTarget<'a> {
     pub host: &'a str,
     pub known_hosts: &'a Path,
+    pub configured_key: Option<&'a Path>,
 }
 
 /// Builds the shell for the node `status` found (B67): its address is known only once the
@@ -706,6 +710,13 @@ pub fn status(
     };
     let paths = StatePaths::for_active_target(&ctx.store(), target.name());
     let known_hosts = paths.known_hosts_file();
+    // The target's configured public key (`target show`'s SSH key): the desktop's
+    // inspection resolves its private half — the named target's own pair, not the
+    // CLI's default (WI-974). A config that cannot be read keeps today's default
+    // identity, as a target that names no key does.
+    let configured_key = cli_core::target::load_target_config(&ctx.store(), target.name())
+        .ok()
+        .and_then(|config| config.ssh_key_path);
     let access = ClusterAccess::open(ctx, target, cancel);
     let kube = match &access {
         Ok(access) => Ok(access.kube()),
@@ -714,6 +725,7 @@ pub fn status(
     let to = ShellTarget {
         host: &host,
         known_hosts: &known_hosts,
+        configured_key: configured_key.as_deref(),
     };
     let shell = shells.shell(to, cancel);
     let skip = ctx.overrides().skip_node_swap;

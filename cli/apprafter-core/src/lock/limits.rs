@@ -18,6 +18,65 @@ use crate::Zeroizing;
 pub const AGENT_TIMEOUT: Duration = Duration::from_secs(2);
 /// The most of a key file read: a 16 KiB private key is far larger than any OpenSSH writes.
 const KEY_READ_MAX: usize = 16 << 10;
+/// The most of a public key file read (WI-974 correction): one OpenSSH line is a few
+/// hundred bytes, so anything past this is not a usable key file and is never read whole.
+pub(crate) const PUBLIC_KEY_READ_MAX: usize = 4 << 10;
+
+/// Opens `path` for a bounded key read, refusing anything that is not — at open time, on
+/// the very handle the caller reads — a regular file of at most `max` bytes (WI-974
+/// review): a directory, FIFO, device or socket is refused from its metadata before any
+/// open that could block, an ordinary symlink to a regular file is followed, and a file
+/// swapped in between the check and the open is re-stated through the handle itself. On
+/// Unix the open is nonblocking, so even a racing FIFO cannot hang it. No host probes:
+/// only this one file is stated and opened. `Ok(None)`: missing (or a symlink broken
+/// mid-check), not regular, or over the ceiling.
+fn open_regular_bounded(path: &Path, max: usize) -> io::Result<Option<std::fs::File>> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_file() || meta.len() > max as u64 {
+        return Ok(None);
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    // The handle is the file the read will see: state it again, so a swap between the
+    // first check and the open cannot turn this into a read of something else.
+    let handle_meta = file.metadata()?;
+    if !handle_meta.is_file() || handle_meta.len() > max as u64 {
+        return Ok(None);
+    }
+    Ok(Some(file))
+}
+
+/// The first [`PUBLIC_KEY_READ_MAX`] bytes of `path` as UTF-8, for a public key file: the
+/// body is public, so the buffer needs no zeroing. The file must be a regular file of at
+/// most the ceiling at open time (`open_regular_bounded`); `Ok(None)` when it is missing,
+/// not regular, oversized, or the bytes are not UTF-8; any other open or read error
+/// propagates (WI-974 correction: the configured key is read through the same bounded
+/// discipline as the private half, and never past its end).
+pub(crate) fn public_key_text(path: &Path) -> io::Result<Option<String>> {
+    let mut f = match open_regular_bounded(path, PUBLIC_KEY_READ_MAX)? {
+        Some(f) => f,
+        None => return Ok(None),
+    };
+    let mut buf = vec![0u8; PUBLIC_KEY_READ_MAX];
+    let mut n = 0;
+    while n < buf.len() {
+        match f.read(&mut buf[n..])? {
+            0 => break,
+            m => n += m,
+        }
+    }
+    Ok(std::str::from_utf8(&buf[..n]).ok().map(str::to_owned))
+}
 
 /// What only the client can see.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,25 +266,14 @@ fn ssh_limit(ctx: &Context, ssh: &SshFacts) -> Option<MachineLimit> {
     })
 }
 
-/// What the key file at `path` says (`Ok(None)`: no such file, or no private key it knows).
-/// The file is read into a bounded buffer zeroed on drop: an unencrypted key is the secret.
+/// What the key file at `path` says (`Ok(None)`: no such file, not a regular file, or no
+/// private key it knows). The file is read into a bounded buffer zeroed on drop: an
+/// unencrypted key is the secret.
 pub fn ssh_key_facts(path: &Path) -> io::Result<Option<KeyFacts>> {
-    let mut f = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let mut buf = Zeroizing::new(vec![0u8; KEY_READ_MAX]);
-    let mut n = 0;
-    while n < buf.len() {
-        match f.read(&mut buf[n..])? {
-            0 => break,
-            m => n += m,
-        }
-    }
-    let Ok(text) = std::str::from_utf8(&buf[..n]) else {
+    let Some((buf, n)) = read_private_key_bytes(path)? else {
         return Ok(None);
     };
+    let text = std::str::from_utf8(&buf[..n]).expect("read_private_key_bytes checked UTF-8");
     let Some(mut facts) = key_facts_of(text) else {
         return Ok(None);
     };
@@ -237,6 +285,46 @@ pub fn ssh_key_facts(path: &Path) -> io::Result<Option<KeyFacts>> {
             .and_then(|line| line.split_whitespace().nth(1).and_then(b64_decode));
     }
     Ok(Some(facts))
+}
+
+/// The private key file at `path`'s own facts, from its bytes alone (WI-974 correction):
+/// `public_blob` is only the key the file itself embeds — the one independent proof that
+/// this file is a given public half's private pair. A format that embeds none (the legacy
+/// PEM forms) gives `public_blob: None` and proves nothing: unlike [`ssh_key_facts`], the
+/// `.pub` beside the file is never read, so a caller comparing the blob to that very `.pub`
+/// is never comparing a file to itself. The same bounded 16 KiB read, the buffer zeroed on
+/// drop, and only a regular file at or under the ceiling is ever read; `Ok(None)`: no such
+/// file, not regular, oversized, bytes that are not UTF-8, or no private key it knows.
+pub fn ssh_key_self_facts(path: &Path) -> io::Result<Option<KeyFacts>> {
+    let Some((buf, n)) = read_private_key_bytes(path)? else {
+        return Ok(None);
+    };
+    let text = std::str::from_utf8(&buf[..n]).expect("read_private_key_bytes checked UTF-8");
+    Ok(key_facts_of(text))
+}
+
+/// Opens `path` and reads at most [`KEY_READ_MAX`] bytes into a zero-on-drop buffer
+/// (`Ok(None)` when the file is missing, not a regular file, over the ceiling —
+/// [`open_regular_bounded`] — or the bytes are not UTF-8; any other open or read error
+/// propagates). The shared bounded read behind [`ssh_key_facts`] and
+/// [`ssh_key_self_facts`].
+fn read_private_key_bytes(path: &Path) -> io::Result<Option<(Zeroizing<Vec<u8>>, usize)>> {
+    let mut f = match open_regular_bounded(path, KEY_READ_MAX)? {
+        Some(f) => f,
+        None => return Ok(None),
+    };
+    let mut buf = Zeroizing::new(vec![0u8; KEY_READ_MAX]);
+    let mut n = 0;
+    while n < buf.len() {
+        match f.read(&mut buf[n..])? {
+            0 => break,
+            m => n += m,
+        }
+    }
+    if std::str::from_utf8(&buf[..n]).is_err() {
+        return Ok(None);
+    }
+    Ok(Some((buf, n)))
 }
 
 /// A private key's facts from its text (the formats OpenSSH reads).
@@ -389,6 +477,34 @@ fn parse_identities(body: &[u8]) -> Option<Vec<Vec<u8>>> {
     Some(keys)
 }
 
+/// Synthetic key fixtures shared by the crate's tests (WI-974): unencrypted
+/// OpenSSH-format private keys whose embedded public blob the parser reads from the
+/// `openssh-key-v1` header, their public halves as a target's `config.ssh_key_path`
+/// stores them, and the PEM forms. No real key material, no real cluster.
+#[cfg(test)]
+pub(crate) mod key_fixtures {
+    /// The public half of the ALPHA pair, wire blob `[1, 2, 3, 4]`.
+    pub(crate) const ALPHA_PUBLIC: &str = "ssh-ed25519 AQIDBA== node-alpha@apprafter\n";
+    /// Unencrypted, and embedding exactly ALPHA's wire blob.
+    pub(crate) const ALPHA_PRIVATE: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\n\
+         b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAABAECAwQAAAAA\n\
+         -----END OPENSSH PRIVATE KEY-----\n";
+    /// The public half of the BETA pair, wire blob `[5, 6, 7, 8]`.
+    pub(crate) const BETA_PUBLIC: &str = "ssh-ed25519 BQYHCA== node-beta@apprafter\n";
+    /// Unencrypted, and embedding exactly BETA's wire blob.
+    pub(crate) const BETA_PRIVATE: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\n\
+         b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAABAUGBwgAAAAA\n\
+         -----END OPENSSH PRIVATE KEY-----\n";
+    /// An encrypted PEM private key: the desktop never asks for its passphrase.
+    pub(crate) const ENCRYPTED_PRIVATE: &str = "-----BEGIN RSA PRIVATE KEY-----\n\
+         Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00\n\nAAAA\n\
+         -----END RSA PRIVATE KEY-----\n";
+    /// A plain PKCS#8 PEM private key: readable and unencrypted, yet embedding no
+    /// public key — a pair it belongs to cannot be proven from the file alone.
+    pub(crate) const PKCS8_PLAIN_PRIVATE: &str =
+        "-----BEGIN PRIVATE KEY-----\nMII\n-----END PRIVATE KEY-----\n";
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,6 +611,106 @@ ERERERERERERERERERERERERERERAAAAEAAAAAAAAAAAAAAAAAAAAAA=
             })
         );
         assert_eq!(ssh_key_facts(&dir.path().join("none")).unwrap(), None);
+    }
+
+    /// WI-974 correction: `ssh_key_self_facts` reads only the private file's own bytes.
+    /// The blob it reports is the one the file embeds — never the `.pub` beside it — and
+    /// a PEM form embedding none stays `None` even with a `.pub` right there: a caller
+    /// comparing the blob to that `.pub` can never be comparing a file to itself.
+    #[test]
+    fn self_facts_embed_only_and_never_the_pub_beside() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("node-alpha");
+        std::fs::write(&key, key_fixtures::ALPHA_PRIVATE).unwrap();
+        std::fs::write(
+            dir.path().join("node-alpha.pub"),
+            "ssh-ed25519 BQYHCA== other\n",
+        )
+        .unwrap();
+        let facts = ssh_key_self_facts(&key).unwrap().unwrap();
+        assert_eq!(facts.public_blob.as_deref(), Some(&[1u8, 2, 3, 4][..]));
+        assert!(facts.unencrypted);
+        let pem = dir.path().join("node-pem");
+        std::fs::write(&pem, key_fixtures::PKCS8_PLAIN_PRIVATE).unwrap();
+        std::fs::write(dir.path().join("node-pem.pub"), key_fixtures::ALPHA_PUBLIC).unwrap();
+        let facts = ssh_key_self_facts(&pem).unwrap().unwrap();
+        assert!(facts.unencrypted);
+        assert_eq!(facts.public_blob, None, "no beside-.pub fallback");
+        assert_eq!(ssh_key_self_facts(&dir.path().join("none")).unwrap(), None);
+    }
+
+    /// WI-974 review: a nonregular file — a FIFO here — is refused from its metadata
+    /// before any open that could block; it never hangs and never reads. Same for a
+    /// directory, for all three readers.
+    #[cfg(unix)]
+    #[test]
+    fn a_nonregular_key_input_is_refused_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("node.pub");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` is a NUL-terminated path the FIFO is created at.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(public_key_text(&fifo).unwrap(), None, "FIFO pub, no read");
+        assert_eq!(ssh_key_facts(&fifo).unwrap(), None, "FIFO private");
+        assert_eq!(ssh_key_self_facts(&fifo).unwrap(), None);
+        let plain = dir.path().join("plain");
+        assert_eq!(public_key_text(&plain).unwrap(), None, "directory pub");
+        assert_eq!(
+            ssh_key_self_facts(&plain).unwrap(),
+            None,
+            "directory private"
+        );
+    }
+
+    /// WI-974 review: the ceiling is the file's actual size, checked from its metadata
+    /// and re-checked on the opened handle — a file over it is refused even when the
+    /// bounded prefix alone would parse as a usable key.
+    #[test]
+    fn an_oversized_valid_prefix_is_refused_at_the_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut body = String::from("ssh-ed25519 AQIDBA== node-alpha@apprafter\n");
+        body.push_str(&"x".repeat(5 << 10));
+        let big_pub = dir.path().join("big.pub");
+        std::fs::write(&big_pub, &body).unwrap();
+        assert_eq!(
+            public_key_text(&big_pub).unwrap(),
+            None,
+            "a valid 4 KiB prefix of a 5 KiB file is not a key file"
+        );
+        let mut big_private = String::from(key_fixtures::ALPHA_PRIVATE);
+        big_private.push_str(&"x".repeat(17 << 10));
+        let big = dir.path().join("big");
+        std::fs::write(&big, &big_private).unwrap();
+        assert_eq!(
+            ssh_key_self_facts(&big).unwrap(),
+            None,
+            "a valid prefix of an oversized private file is no key"
+        );
+    }
+
+    /// WI-974 review: an ordinary symlink to a regular key file is followed and read —
+    /// only nonregular final targets are refused.
+    #[cfg(unix)]
+    #[test]
+    fn an_ordinary_symlink_to_a_regular_key_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::write(&real, key_fixtures::ALPHA_PRIVATE).unwrap();
+        let link = dir.path().join("node-alpha");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let facts = ssh_key_self_facts(&link).unwrap().unwrap();
+        assert_eq!(facts.public_blob.as_deref(), Some(&[1u8, 2, 3, 4][..]));
+        let real_pub = dir.path().join("real.pub");
+        std::fs::write(&real_pub, key_fixtures::ALPHA_PUBLIC).unwrap();
+        let link_pub = dir.path().join("node-alpha.pub");
+        std::os::unix::fs::symlink(&real_pub, &link_pub).unwrap();
+        assert_eq!(
+            public_key_text(&link_pub).unwrap().as_deref(),
+            Some(key_fixtures::ALPHA_PUBLIC)
+        );
     }
 
     /// A fake ssh-agent on a socket of its own: answers `answer` to one request.

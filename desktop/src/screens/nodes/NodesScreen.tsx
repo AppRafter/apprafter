@@ -238,9 +238,14 @@ function sshUnreadWords(unread: SshUnread): string {
     case 'no_answer':
       return `ssh received no answer within ${unread.secs} s`;
     case 'failed': {
+      // No exit: the read never got ssh's answer — Desktop's own refusal of an unusable
+      // target key pair before any ssh runs (WI-974), or a read that could not run at
+      // all. The line carries why; a remote failure keeps its exit.
       const exit = unread.exit === null ? '' : ` (exit ${unread.exit})`;
       const line = unread.line === null ? '' : `: ${unread.line}`;
-      return `ssh failed${exit}${line}`;
+      return unread.exit === null
+        ? `the SSH read could not run${line}`
+        : `ssh failed${exit}${line}`;
     }
     default: {
       // Exhaustive over the generated union: a new refusal fails to compile.
@@ -253,22 +258,23 @@ function sshUnreadWords(unread: SshUnread): string {
 /**
  * The owner-visible remedy or verification for the SSH refusals where the desktop and the CLI
  * can legitimately differ — guidance worded from this repository's own policy, never a claim
- * about the node beyond the reason's own words. The desktop's ssh reads no SSH configuration,
- * uses no agent, offers only its one identity file and accepts only an already recorded host
- * key (deliberate, unchanged here); the CLI's ssh may use the terminal's agent and SSH
- * configuration and records a first host key. No remedy weakens either client's policy, and
- * none tells anyone to remove a key's encryption: the terminal CLI read is the comparison an
- * owner can run. A refusal without a supported remedy (a changed key, an unreachable node, a
- * hung answer, a missing tool) invents none.
+ * about the node beyond the reason's own words. Desktop connects with one key file: the
+ * private half of the target's configured SSH key when the target names one (WI-974),
+ * otherwise its default. The desktop's ssh reads no SSH configuration, uses no agent and
+ * accepts only an already recorded host key (deliberate, unchanged here); the CLI's ssh may
+ * use the terminal's agent and SSH configuration and records a first host key. No remedy
+ * weakens either client's policy, and none tells anyone to remove a key's encryption: the
+ * terminal CLI read is the comparison an owner can run. A refusal without a supported remedy
+ * (a changed key, an unreachable node, a hung answer, a missing tool) invents none.
  */
 function sshRemedyWords(unread: SshUnread): string | null {
   switch (unread.kind) {
     case 'key_missing':
-      return `Desktop connects with the key file at ${unread.path} — its one identity path — and reads no ~/.ssh/config and no agent, so it cannot offer a key your terminal's SSH configuration or agent provides. Verify that file exists, or compare with apprafter node status in a terminal.`;
+      return `Desktop connects with one key file only — ${unread.path} — the private half of the target's configured SSH key when the target names one (the Target screen shows it), otherwise Desktop's default. It reads no ~/.ssh/config and no agent, so it cannot offer a key your terminal's SSH configuration or agent provides. Restore the file the target names, or compare with apprafter node status in a terminal.`;
     case 'key_needs_passphrase':
-      return `The key file Desktop connects with is encrypted. Desktop never asks for a passphrase and uses no agent, by design: its reads must not block on a prompt. The CLI may connect because your terminal's ssh agent holds this key or your ~/.ssh/config supplies another — apprafter node status in a terminal is the comparison.`;
+      return `The key file Desktop connects with (${unread.path} — the private half of the target's configured SSH key when the target names one) is encrypted. Desktop never asks for a passphrase and uses no agent, by design: its reads must not block on a prompt. The CLI may connect because your terminal's ssh agent holds this key or your ~/.ssh/config supplies another — apprafter node status in a terminal is the comparison.`;
     case 'key_refused':
-      return 'The node did not accept the one key file Desktop connects with. Desktop reads no ~/.ssh/config and uses no agent, so a different key your terminal session offers — as the CLI’s ssh would — is not offered here. Verify the public key matching Desktop’s identity file is authorized on the node, or compare with apprafter node status in a terminal.';
+      return 'The node did not accept the one key file Desktop connects with — the private half of the target’s configured SSH key when the target names one, otherwise Desktop’s default. Desktop reads no ~/.ssh/config and uses no agent, so a different key your terminal session offers — as the CLI’s ssh would — is not offered here. Verify the public key matching that file is authorized on the node, or compare with apprafter node status in a terminal.';
     case 'host_unknown':
       return 'Desktop accepts only a host key already recorded for this target and never records one or prompts. A first apprafter node status from a terminal records the node’s host key; after that, refresh the inspection here.';
     default:
