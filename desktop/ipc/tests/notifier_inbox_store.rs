@@ -2273,8 +2273,12 @@ fn inbox_store_unix_parents_revalidated_after_handle_exists() {
         .expect("the row lands");
     let before = file_bytes(dir.path(), key.hex());
 
-    // A later-widened root: every operation refuses, nothing is healed.
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o655))
+    // A later-widened root — a WRITE widening to every account, the shape
+    // any other account could exploit to plant or swap the child — refuses
+    // every operation, nothing is healed. (WI-968: a root that is merely
+    // readable and traversable stays supported; a root without the owner
+    // traverse bit is the system's own denial, not this refusal.)
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777))
         .expect("the test widens its own root");
     let err = store
         .snapshot(NOW)

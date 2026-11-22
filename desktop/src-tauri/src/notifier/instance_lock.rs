@@ -3,11 +3,13 @@
 //! an exclusive, nonblocking, advisory kernel lock on
 //! `notifier/lock` under the CALLER'S trusted app-data root, held by an
 //! RAII guard for the writer's whole life. Nothing here discovers an
-//! environment, a config dir or a user home, and the confidentiality of
-//! the root and of the notifier child is ensured and validated through
-//! the existing shared `super::inbox::io` helpers — never a copied
-//! privacy algorithm, never a tightening, healing, deletion or repair
-//! of any existing object.
+//! environment, a config dir or a user home, and the safety of the root
+//! and the confidentiality of the notifier child are ensured and
+//! validated through the existing shared `super::inbox::io` helpers —
+//! the container verdict for the root ([`super::inbox::io::
+//! ensure_safe_container`], WI-968) and the full strict check for the
+//! child — never a copied privacy algorithm, never a tightening, healing,
+//! deletion or repair of any existing object.
 //!
 //! The lock file carries NO contents and NO protocol — no pid, no time
 //! lease, no heartbeat, no bytes written or read here. A missing file is

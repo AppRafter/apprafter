@@ -842,7 +842,8 @@ fn d5_notifier_runtime_a_missing_store_refuses_and_a_store_change_wake_retries()
 }
 
 /// An unusable notifier child (a plain file where the private child must be)
-/// refuses explicitly, and — once the obstacle is gone — a wake retries.
+/// refuses with its OWN actionable category — not the generic line — and,
+/// once the obstacle is gone, a wake retries.
 #[test]
 fn d5_notifier_runtime_an_unusable_notifier_child_refuses_and_a_change_wake_retries() {
     let pieces = pieces(&[TARGET], true);
@@ -854,10 +855,147 @@ fn d5_notifier_runtime_an_unusable_notifier_child_refuses_and_a_change_wake_retr
     let NotifierState::StoreRefused { reason } = &info.state else {
         panic!("{info:?}")
     };
-    assert_eq!(reason.message, "the notifier store could not be opened");
+    assert_eq!(reason.message, super::OPEN_REFUSED_PRIVATE);
+    assert_ne!(
+        reason.message, super::OPEN_REFUSAL,
+        "the privacy category is distinct from the generic line"
+    );
+    assert!(
+        pieces.app_data.join("notifier").is_file(),
+        "the obstacle was never healed or replaced"
+    );
     std::fs::remove_file(pieces.app_data.join("notifier")).expect("the obstacle goes");
     runtime.wake();
     await_calls("the retried cycle reads", &pieces.dispatcher, 1);
+    await_service("the service opened on the retry", &runtime);
+}
+
+/// WI-968's production regression: an ORDINARY safe owner-controlled
+/// app-data container — the platform creator's own mode, `0755` on Unix
+/// (pinned), the inherited folder ACL on Windows — establishes the private
+/// notifier store, the cycle reads and the pulse AND inbox changes are
+/// told, and the container's own mode is never chmodded by the app.
+#[test]
+fn d5_notifier_runtime_an_ordinary_app_data_container_establishes_and_publishes() {
+    let dir = owner_only::temp_dir("apprafter-wi968-").expect("an owned fixture root");
+    let config_root = dir.path().join("store");
+    std::fs::create_dir(&config_root).expect("the config root exists");
+    save_target(
+        &Context::for_desktop(config_root.clone(), "http://127.0.0.1:9"),
+        TARGET,
+    );
+    let app_data = dir.path().join("appdata");
+    std::fs::create_dir(&app_data).expect("the ordinary container is created");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&app_data, std::fs::Permissions::from_mode(0o755))
+            .expect("the ordinary container is exactly 0755");
+    }
+    let clock = ShiftClock::new();
+    let dispatcher = Scripted::new(Arc::clone(&clock));
+    let events: EventLog = Arc::new(Mutex::new(Vec::new()));
+    let runtime = Arc::new(NotifierRuntime::new());
+    let sink = sink_of(&runtime, events.clone());
+    runtime
+        .start(RuntimeStart {
+            context: Context::for_desktop(config_root.clone(), "http://127.0.0.1:9"),
+            registry: Registry::new(Arc::clone(&dispatcher) as Arc<dyn Dispatcher>),
+            app_data_root: app_data.clone(),
+            clock: clock.clone(),
+            sink,
+        })
+        .expect("the runtime starts");
+    await_calls("the cycle reads", &dispatcher, 1);
+    await_service("the service opened on the ordinary container", &runtime);
+    let info = await_info("the running answer", &runtime, |info| {
+        matches!(info.state, NotifierState::Running)
+    });
+    assert!(
+        !info.targets.is_empty(),
+        "the read target is published: {info:?}"
+    );
+    let events = lock(&events);
+    assert!(
+        events
+            .iter()
+            .any(|(event, seen)| *event == SinkEvent::Pulse && seen == "running"),
+        "the pulse change was told: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|(event, seen)| *event == SinkEvent::Inbox && seen == "running"),
+        "the inbox change was told: {events:?}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        assert_eq!(
+            std::fs::metadata(&app_data)
+                .expect("the container stands")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755,
+            "the ordinary container's own mode was never chmodded"
+        );
+        assert_eq!(
+            std::fs::metadata(app_data.join("notifier"))
+                .expect("the private child exists")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "the app's notifier child is owner-only from its creation"
+        );
+        let uid = unsafe { libc::geteuid() };
+        assert_eq!(
+            std::fs::metadata(app_data.join("notifier"))
+                .expect("the private child exists")
+                .uid(),
+            uid,
+            "the child is owned by this account"
+        );
+    }
+}
+
+/// WI-968's distinct diagnostic on the production path: a genuinely unsafe
+/// container — world-writable, any account could plant or swap the store —
+/// refuses with the actionable PRIVATE category (never the generic line),
+/// runs no read, and the account's own repair (narrowing it) lets a
+/// store-change wake retry open. Unix: the mode lever.
+#[cfg(unix)]
+#[test]
+fn d5_notifier_runtime_a_world_writable_container_refuses_with_the_private_category() {
+    use std::os::unix::fs::PermissionsExt;
+    let pieces = pieces(&[TARGET], true);
+    std::fs::set_permissions(&pieces.app_data, std::fs::Permissions::from_mode(0o777))
+        .expect("the unsafe container");
+    let runtime = start(&pieces);
+    let info = await_info("the refusal", &runtime, |info| {
+        matches!(info.state, NotifierState::StoreRefused { .. })
+    });
+    let NotifierState::StoreRefused { reason } = &info.state else {
+        panic!("{info:?}")
+    };
+    assert_eq!(reason.message, super::OPEN_REFUSED_PRIVATE);
+    assert_ne!(reason.message, super::OPEN_REFUSAL);
+    assert_eq!(
+        pieces.dispatcher.call_count(),
+        0,
+        "no read behind a refusal"
+    );
+    assert!(
+        !pieces.app_data.join("notifier").exists(),
+        "nothing was created under the unsafe container"
+    );
+    // The account narrows the container itself; the wake retries and opens.
+    std::fs::set_permissions(&pieces.app_data, std::fs::Permissions::from_mode(0o700))
+        .expect("the account repairs the container");
+    runtime.wake();
+    await_calls("the retried cycle reads", &pieces.dispatcher, 1);
+    await_service("the service opened after the repair", &runtime);
 }
 
 /// A refused live-read fence is published as the exact typed error the

@@ -1643,15 +1643,18 @@ echo '/opt/homebrew/bin:/usr/bin:/bin'
         );
     }
 
-    /// WI-811: an existing `0755` root is preserved byte and mode — prepared or not,
-    /// refused or not, nothing is healed — and the ACTUAL service answers the typed
-    /// `NotConfidential` without conjuring its store under a wide root.
+    /// WI-968: an existing `0755` root — the ordinary owner-controlled layout the
+    /// platform's own creator makes — is preserved byte and mode, prepared or not,
+    /// and the ACTUAL service now OPENS on it, creating the app-owned notifier child
+    /// owner-only (the root itself is never chmodded, healed or conjured into). A
+    /// genuinely wide root (writable by others) still answers the typed
+    /// `NotConfidential`, heals nothing, and opens once the account narrows it.
     #[cfg(unix)]
     #[test]
-    fn d5_data_root_an_existing_0755_root_stands_and_the_service_refuses_it() {
+    fn d5_data_root_an_existing_0755_root_stands_and_the_service_opens_privately() {
         use std::os::unix::fs::PermissionsExt;
 
-        use crate::notifier::inbox::{InboxError, StoreKey};
+        use crate::notifier::inbox::StoreKey;
         use crate::notifier::instance_lock::LockError;
         use crate::notifier::service::{NotifierService, ServiceError};
 
@@ -1672,27 +1675,45 @@ echo '/opt/homebrew/bin:/usr/bin:/bin'
         assert_eq!(std::fs::read(root.join("kept")).unwrap(), b"kept bytes");
 
         let key = StoreKey::from_bytes(b"0123456789abcdef").unwrap();
-        let error = match NotifierService::open(&prepared, key) {
-            Err(error) => error,
-            Ok(_) => panic!("the service opened on a 0755 root"),
-        };
-        assert!(
-            matches!(
-                error,
-                ServiceError::Lock(LockError::Refused(InboxError::NotConfidential))
-            ),
-            "{error:?}"
+        let service = NotifierService::open(&prepared, key.clone())
+            .expect("the ordinary owner-controlled root opens the store");
+        assert_eq!(
+            mode_of(&root),
+            0o755,
+            "the opened root healed nothing in its own mode"
         );
-        assert_eq!(mode_of(&root), 0o755, "the refused open healed nothing");
-        assert!(
-            !root.join("notifier").exists(),
-            "no store under a wide root"
+        assert_eq!(std::fs::read(root.join("kept")).unwrap(), b"kept bytes");
+        assert_eq!(
+            mode_of(&root.join("notifier")),
+            0o700,
+            "the app's notifier child is owner-only from its creation"
         );
+        drop(service);
         assert_eq!(prepare_data_dir(&root).unwrap(), prepared);
         assert_eq!(
             mode_of(&root),
             0o755,
             "the second prepare healed nothing either"
+        );
+
+        // A genuinely wide root — writable by any account — still refuses with
+        // the typed `NotConfidential`, touching nothing; narrowing it opens.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let error = match NotifierService::open(&prepared, key) {
+            Err(error) => error,
+            Ok(_) => panic!("the service opened on a world-writable root"),
+        };
+        assert!(
+            matches!(
+                error,
+                ServiceError::Lock(LockError::Refused(crate::notifier::inbox::InboxError::NotConfidential))
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            mode_of(&root),
+            0o777,
+            "the refused open healed nothing"
         );
     }
 

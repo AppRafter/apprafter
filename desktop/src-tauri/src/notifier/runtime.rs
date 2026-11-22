@@ -50,7 +50,7 @@ pub use lifetime::{
 };
 
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -64,7 +64,7 @@ use crate::read_registry::Registry;
 
 use super::cycle::freshness::{Freshness, NotifierSnapshot};
 use super::cycle::{CycleRefusal, NotifierCycle};
-use super::inbox::StoreKey;
+use super::inbox::{InboxError, StoreKey};
 use super::instance_lock::LockError;
 use super::service::{NotifierService, ServiceError};
 
@@ -79,8 +79,22 @@ const RETRY_FLOOR_MS: u64 = 15_000;
 const STARTING_MESSAGE: &str = "the notifier has not answered yet";
 /// The explicit refusal when the CONFIG store's identity cannot be derived.
 const IDENTITY_REFUSAL: &str = "the target store's identity is not readable";
-/// The explicit refusal when the exclusive service cannot open.
+/// The generic refusal when the exclusive service cannot open.
 const OPEN_REFUSAL: &str = "the notifier store could not be opened";
+/// The distinct actionable category (WI-968) for a privacy refusal: a
+/// link, a wrong type, a wide or foreign object stood in the way. It names
+/// the category, the account's own remedy and the honesty that the app
+/// changed nothing — never a path and never any stored content.
+const OPEN_REFUSED_PRIVATE: &str = "the notifier store was refused: something in the \
+app's data directory is not private to this account (a link, a wrong type, or access \
+open to other accounts) — nothing was changed; make the notifier folder and its files \
+owned by this account and closed to every other account, then restart";
+/// The distinct actionable category (WI-968) for a denied access: the OS
+/// answered permission-denied on a path the store must open. No path, no
+/// content — the category and the remedy only.
+const OPEN_REFUSED_ACCESS: &str = "the notifier store was refused: the system denied an \
+access needed to open it — nothing was changed; check the app data directory's ownership \
+and permissions, then restart";
 /// The honest terminal state when the scheduler itself failed.
 const CYCLE_FAILED: &str = "the notifier's scheduler failed";
 
@@ -195,6 +209,26 @@ fn refusal_deadline(began_ms: u64, ended_ms: u64) -> u64 {
     began_ms
         .saturating_add(RETRY_CADENCE_MS)
         .max(ended_ms.saturating_add(RETRY_FLOOR_MS))
+}
+
+/// The open refusal's actionable safe category (WI-968): the coded store
+/// units keep their own distinct names — the identity refusal and the typed
+/// busy verdict never reach this — and the open's privacy and access
+/// failures each answer their own fixed line, so the page's one diagnostic
+/// names the category and the account's remedy without ever exposing a
+/// path or any stored content. A privacy refusal (`NotConfidential`: a
+/// link, a wrong type, a wide or foreign object) and a denied access
+/// (the OS's `PermissionDenied`) are distinct; every other coded failure —
+/// the remaining IO kinds and the defensive generic arm — keeps the
+/// honest generic line. Pure: nothing is probed, read or changed.
+fn open_refusal(error: &ServiceError) -> &'static str {
+    match error {
+        ServiceError::Lock(LockError::Refused(InboxError::NotConfidential))
+        | ServiceError::Store(InboxError::NotConfidential) => OPEN_REFUSED_PRIVATE,
+        ServiceError::Lock(LockError::Refused(InboxError::Io(ErrorKind::PermissionDenied)))
+        | ServiceError::Store(InboxError::Io(ErrorKind::PermissionDenied)) => OPEN_REFUSED_ACCESS,
+        _ => OPEN_REFUSAL,
+    }
 }
 
 impl NotifierRuntime {
@@ -741,7 +775,7 @@ impl NotifierRuntime {
         match NotifierService::open(root, key) {
             Ok(service) => Established::Ready(Arc::new(service)),
             Err(ServiceError::Lock(LockError::Busy)) => Established::SecondInstance,
-            Err(_) => Established::Refused(OPEN_REFUSAL),
+            Err(error) => Established::Refused(open_refusal(&error)),
         }
     }
 

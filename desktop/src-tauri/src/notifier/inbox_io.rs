@@ -16,7 +16,12 @@
 //! through std metadata alone. A link or reparse leaf refuses before any
 //! helper follows the name. A NEW file and a NEW notifier child go
 //! through the existing owner-only helpers; `AlreadyExists` falls to the
-//! same explicit no-link/private-owner validation.
+//! same explicit no-link/private-owner validation. The APP-DATA ROOT is
+//! judged one step narrower — [`ensure_safe_container`], WI-968: it is
+//! the platform-created container the app does not always make, so what
+//! it needs is real, unlinked, this account's and unwritable by any other
+//! account; the strict full check governs everything the app itself
+//! creates beneath it.
 //!
 //! Reads go through `owner_only::read_secret` inside
 //! `without_tightening` — the strict precheck ran first, so the read
@@ -133,13 +138,49 @@ pub(crate) fn ensure_confidential(path: &Path, want_dir: bool) -> Result<(), Inb
     Ok(())
 }
 
+/// The APP-DATA CONTAINER's safety precheck (WI-968), one step narrower
+/// than [`ensure_confidential`]: the leaf checked first (a link or reparse
+/// point refuses, a wrong type refuses), then the existing
+/// [`owner_only::control`] verdict — this account owns it and no other
+/// account may CHANGE it (`Control::is_private`: no group/other write bit,
+/// or the group is the account's own private group, on Unix; no
+/// write/delete-granting ACE to an untrusted SID, on Windows).
+///
+/// The container is the platform's app-data directory, which the app does
+/// not always create: Tauri and older releases make it with the creator's
+/// default mode (`0755` on Unix) and an inherited, non-protected folder
+/// DACL on Windows, and an existing directory is never chmodded
+/// (`crate::env::prepare_data_dir`). Requiring the container itself to be
+/// owner-only refused exactly those ordinary safe layouts — the reported
+/// "the notifier store could not be opened". The store's confidentiality
+/// never rested on the container's mode: group and other may traverse and
+/// list it, and every object that carries content — the notifier child and
+/// each file within — is created by this app and keeps the FULL strict
+/// check ([`ensure_notifier_dir`], [`validate_existing_parents`],
+/// [`ensure_confidential`]). Nothing is read from contents, nothing is
+/// changed; every refusal is the same coded unit, never a diagnostic.
+pub(crate) fn ensure_safe_container(path: &Path, want_dir: bool) -> Result<(), InboxError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| InboxError::Io(e.kind()))?;
+    reject_link_leaf(&meta)?;
+    if meta.is_dir() != want_dir {
+        return Err(InboxError::NotConfidential);
+    }
+    let control = owner_only::control(path).map_err(|e| InboxError::Io(e.kind()))?;
+    if !control.is_private() {
+        return Err(InboxError::NotConfidential);
+    }
+    Ok(())
+}
+
 /// The owner-only notifier child under the trusted root, made through the
 /// existing `owner_only::create_dir`; an `AlreadyExists` answer falls to
 /// the same explicit no-link/private-owner validation — never a chmod, a
-/// delete or a use of an object this process did not make. The root's own
-/// leaf is trusted caller input whose privacy/type is still checked.
+/// delete or a use of an object this process did not make. The root is the
+/// app-data container: its own safety is the narrower
+/// [`ensure_safe_container`] verdict (WI-968), while the child this app
+/// owns keeps the full strict check.
 pub(crate) fn ensure_notifier_dir(root: &Path) -> Result<(), InboxError> {
-    ensure_confidential(root, true)?;
+    ensure_safe_container(root, true)?;
     let dir = root.join(NOTIFIER_DIR);
     match owner_only::create_dir(&dir) {
         Ok(()) => Ok(()),
@@ -199,12 +240,14 @@ fn read_bounded(mut reader: impl io::Read, limit: u64) -> Result<Vec<u8>, InboxE
 }
 
 /// The EXISTING trusted root and notifier parent, revalidated before
-/// every load and persist: type as asked, no link, and the strict
-/// confidentiality precheck — never created, healed or tightened along
-/// the way. A missing parent is the typed `NotFound`; a wrong-typed,
-/// linked or wide parent refuses without touching the store file.
+/// every load and persist: the root as the app-data container
+/// ([`ensure_safe_container`], WI-968 — an ordinary platform-created
+/// layout stays supported), the notifier child under the FULL strict
+/// check; type as asked, no link, never created, healed or tightened
+/// along the way. A missing parent is the typed `NotFound`; a wrong-typed,
+/// linked or wide child refuses without touching the store file.
 pub(crate) fn validate_existing_parents(root: &Path) -> Result<(), InboxError> {
-    ensure_confidential(root, true)?;
+    ensure_safe_container(root, true)?;
     ensure_confidential(&root.join(NOTIFIER_DIR), true)
 }
 

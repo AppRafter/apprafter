@@ -35,7 +35,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use super::inbox::io::{
-    ensure_confidential, ensure_notifier_dir, read_file, validate_existing_parents, write_file,
+    ensure_confidential, ensure_notifier_dir, ensure_safe_container, read_file,
+    validate_existing_parents, write_file,
 };
 use super::inbox::{InboxError, StoreKey};
 use model::Prefs;
@@ -126,13 +127,14 @@ impl TargetToggleStore {
         }
     }
 
-    /// The read-side load without creating anything: the trusted root's
-    /// leaf is checked, a MISSING notifier child is the legitimate
-    /// `Ok(None)` missing state, an existing bad one refuses, and the
-    /// file answers as it stands — missing (`Ok(None)`) or decoded
+    /// The read-side load without creating anything: the trusted root is
+    /// judged as the app-data container (`ensure_safe_container`, WI-968),
+    /// a MISSING notifier child is the legitimate `Ok(None)` missing
+    /// state, an existing bad one refuses under the full strict check, and
+    /// the file answers as it stands — missing (`Ok(None)`) or decoded
     /// wholly (`Some`), never partially.
     fn load_existing(&self) -> Result<Option<Prefs>, InboxError> {
-        ensure_confidential(&self.root, true)?;
+        ensure_safe_container(&self.root, true)?;
         if let Err(e) = ensure_confidential(&self.notifier_dir(), true) {
             if matches!(e, InboxError::Io(ErrorKind::NotFound)) {
                 return Ok(None);
