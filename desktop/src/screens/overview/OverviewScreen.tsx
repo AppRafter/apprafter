@@ -8,10 +8,11 @@
 // verdict, the counts and the upgrade line are Core's summary carried unchanged, each
 // section refuses locally with its own structured detail, and the two successful top
 // absences stay distinct. Pending or unknown approvals lead the page as a warn banner
-// before the summary cards (WI-964); the page's only actions are the host-injected
-// navigation callbacks (a node name opens the Nodes section with that node, the Platform
-// card opens the read-only Platform page) — absent callbacks leave plain text and no
-// invented action. The page owns no clock (ages come from the `now` prop), no query,
+// before the summary cards (WI-964); the page's only action is the host-injected node
+// navigation (a node name opens the Nodes section with exactly that node) — absent
+// callbacks leave plain text and no invented action, and generic section navigation is
+// the Shell sidebar's alone, so the page invents no route of its own. The page owns no
+// clock (ages come from the `now` prop), no query,
 // no effect and no transport; its one local state is expanding the capped attention list,
 // which makes no call. The optional `liveControl` is a header slot the host injects; its
 // absence invents no Live state.
@@ -88,11 +89,6 @@ export interface OverviewScreenProps {
    * no operation either way.
    */
   readonly onOpenNode?: (name: string) => void;
-  /**
-   * Opening the platform's own read-only page from the Platform card. Absent, the card
-   * offers no action.
-   */
-  readonly onOpenPlatform?: () => void;
   /** A header action slot the host injects; absent, it invents no Live state. */
   readonly liveControl?: ReactNode;
 }
@@ -366,14 +362,12 @@ function ApprovalsCard({
 function PlatformCard({
   platform,
   summary,
-  onOpenPlatform,
 }: {
   platform: Section<PlatformStackView | null>;
   summary: StatusSummary;
-  onOpenPlatform: (() => void) | undefined;
 }) {
-  // The facts stay the report's own in every branch; the one action below is navigation to
-  // the platform's own read-only page, offered only when the host gave it.
+  // The facts stay the report's own in every branch; the card invents no action — the
+  // Platform page is reached through the Shell sidebar like every other section.
   let body: ReactNode;
   if (platform.status === 'not_read') {
     body = (
@@ -397,16 +391,7 @@ function PlatformCard({
       );
     }
   }
-  return (
-    <Card title="Platform">
-      {body}
-      {onOpenPlatform !== undefined && (
-        <p className="overview-platform-open">
-          <Button onClick={onOpenPlatform}>Platform details</Button>
-        </p>
-      )}
-    </Card>
-  );
+  return <Card title="Platform">{body}</Card>;
 }
 
 /** The backup verdict's own rows; failing is the one verdict that carries an error tone. */
@@ -892,14 +877,12 @@ function Facts({
   machineSku,
   now,
   onOpenNode,
-  onOpenPlatform,
 }: {
   report: StatusReport;
   topRead: OverviewScreenProps['topRead'];
   machineSku: string | null;
   now: number;
   onOpenNode: ((name: string) => void) | undefined;
-  onOpenPlatform: (() => void) | undefined;
 }) {
   return (
     <>
@@ -908,11 +891,7 @@ function Facts({
       <div className="overview-grid">
         <HealthCard health={report.summary.health} />
         <ApprovalsCard plans={report.plans} approvals={report.summary.approvals} />
-        <PlatformCard
-          platform={report.platform}
-          summary={report.summary}
-          onOpenPlatform={onOpenPlatform}
-        />
+        <PlatformCard platform={report.platform} summary={report.summary} />
         <BackupsCard backups={report.backups} platform={report.platform} now={now} />
         <div className="overview-wide">
           <ConditionsCard platform={report.platform} now={now} />
@@ -940,7 +919,6 @@ function StatusBody({
   topRead,
   machineSku,
   onOpenNode,
-  onOpenPlatform,
 }: OverviewScreenProps) {
   if (statusRead.status === 'pending') {
     return <StatePanel icon={SpinnerGapIcon} spin title="Reading status…" />;
@@ -987,7 +965,6 @@ function StatusBody({
       machineSku={machineSku}
       now={now}
       onOpenNode={onOpenNode}
-      onOpenPlatform={onOpenPlatform}
     />
   );
 }

@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
-// The Overview drill-through (WI-964) over the generated fixture packs only: a node-name
-// action on Overview's own Nodes table moves this SAME controlled tab to the Nodes section
-// with that node selected (the non-first node of a genuine multi-node read included), and
-// the platform action moves it to the existing read-only Platform page. The navigation
-// itself starts no query and no operation; the shown Nodes page's own guarded host ask stays
-// the only node start. The owner is built by the explicit factory outside React, the wrapper
-// owns the controlled section/live/selection state as a caller would, the answers are fresh
-// clones of the packs' own genuine LiveRead objects over the real port and host, and every
-// wait is an event the test drives — a read count, a controller phase — never a timer.
+// The Overview drill-through (WI-964, WI-973) over the generated fixture packs only: a
+// node-name action on Overview's own Nodes table moves this SAME controlled tab to the Nodes
+// section with that node selected (the non-first node of a genuine multi-node read included)
+// — the frame's one navigation; every generic section move is the caller's controlled prop
+// (the real Shell sidebar), so the platform leg is mounted on Platform directly and starts
+// only its own read. The navigation itself starts no query and no operation; the shown Nodes
+// page's own guarded host ask stays the only node start. The owner is built by the explicit
+// factory outside React, the wrapper owns the controlled section/live/selection state as a
+// caller would, the answers are fresh clones of the packs' own genuine LiveRead objects over
+// the real port and host, and every wait is an event the test drives — a read count, a
+// controller phase — never a timer.
 import { afterEach, describe, expect, test } from 'bun:test';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { clearMocks } from '@tauri-apps/api/mocks';
@@ -130,6 +132,8 @@ interface MountOptions {
   readonly start?: () => Promise<OpId>;
   /** The app overlay's blocked flag, as the frame itself takes it. */
   readonly interactionBlocked?: boolean;
+  /** The controlled section the caller starts the tab on (default overview). */
+  readonly section?: Section;
   /** Bare mode: the owner's scope through ScopeContext and an explicit TabContext, no Activity. */
   readonly bare?: boolean;
   readonly harness?: Harness;
@@ -174,7 +178,7 @@ function mountDrill(over: MountOptions = {}): Mounted {
   const holder = { current: { blocked: over.interactionBlocked ?? false, active: true } };
 
   function Wrapper() {
-    const [section, setSection] = useState<Section>('overview');
+    const [section, setSection] = useState<Section>(over.section ?? 'overview');
     const [live, setLive] = useState(true);
     const [selected, setSelected] = useState<string | null>(null);
     const frame = (
@@ -243,8 +247,10 @@ describe('Overview drill-through', () => {
     expect((table.textContent ?? '').includes('solo-2')).toBe(true);
     const user = userEvent.setup();
     await user.click(screen.getByRole('button', { name: 'solo-2' }));
-    // The SAME tab now shows Nodes, and the caller's controlled selection carries solo-2.
-    expect(screen.getByRole('radio', { name: 'Nodes' }).getAttribute('aria-checked')).toBe('true');
+    // The SAME tab now shows Nodes, and the caller's controlled selection carries solo-2:
+    // the frame renders no section picker (the Shell sidebar owns generic moves), so the
+    // Nodes page's own heading and its node chooser carry the fact.
+    expect(screen.getByRole('heading', { level: 1, name: 'Nodes' })).toBeDefined();
     await until(
       'the shown Nodes page asks its one guarded open',
       () => frame.spy.nodeStarts.length === 1,
@@ -262,20 +268,18 @@ describe('Overview drill-through', () => {
     expect(countReads(frame.spy, 'platform')).toBe(0);
   });
 
-  test('the platform action opens the actual read-only Platform page and starts nothing else', async () => {
-    const frame = mountDrill();
-    await until('the overview reads', () => countReads(frame.spy, 'status') === 1);
-    const user = userEvent.setup();
-    await user.click(screen.getByRole('button', { name: 'Platform details' }));
-    expect(screen.getByRole('radio', { name: 'Platform' }).getAttribute('aria-checked')).toBe(
-      'true',
-    );
+  test('the controlled Platform section reads only its own kind, and the frame invents no platform route', async () => {
+    // Generic section moves are the Shell sidebar's alone (WI-973): the caller mounts the
+    // tab on Platform directly, and the frame starts nothing but the platform read.
+    const frame = mountDrill({ section: 'platform' });
     await until('the platform read', () => countReads(frame.spy, 'platform') === 1);
-    expect(screen.getByRole('heading', { name: 'Platform' })).toBeDefined();
-    // The platform page polls only its own kind: no status poll, no extra top, no node start.
-    expect(countReads(frame.spy, 'status')).toBe(1);
-    expect(countReads(frame.spy, 'top')).toBe(1);
+    expect(screen.getByRole('heading', { level: 1, name: 'Platform' })).toBeDefined();
+    // The platform page polls only its own kind: no status poll, no top, no node start.
+    expect(countReads(frame.spy, 'status')).toBe(0);
+    expect(countReads(frame.spy, 'top')).toBe(0);
     expect(frame.spy.nodeStarts).toEqual([]);
+    // No orphaned generic control either: the removed Platform detail action stays gone.
+    expect(screen.queryByRole('button', { name: 'Platform details' })).toBeNull();
   });
 
   test('a blocked interaction leaves the drill-through inert, and an ended owner scope removes the actions with the facts', async () => {
@@ -284,9 +288,7 @@ describe('Overview drill-through', () => {
     const user = userEvent.setup();
     // Blocked: the action renders but answers nothing — no navigation, no node start.
     await user.click(screen.getByRole('button', { name: 'solo-1' }));
-    expect(screen.getByRole('radio', { name: 'Overview' }).getAttribute('aria-checked')).toBe(
-      'true',
-    );
+    expect(screen.getByRole('heading', { level: 1, name: 'Overview' })).toBeDefined();
     expect(frame.spy.nodeStarts).toEqual([]);
     // The owner scope's end closes the reads: the report and its actions leave the DOM
     // together, so a retained action can neither navigate nor start anything.

@@ -4,8 +4,9 @@
 // it, wired to what the app already has — no second frame, no testing-only mount, no new
 // engine. One ReadTabView renders per target tab for `overview`, `nodes` and `platform` (the
 // same component instance across the three, so the controlled live switch and node selection
-// survive a section change); the session tab's section drives it, and the section picker and
-// the Live switch navigate through the Shell's own dispatch, never beside it.
+// survive a section change); the session tab's section drives it, the Shell sidebar's own
+// items navigate through the Shell's dispatch, and the Overview node drill carries the chosen
+// node through that same dispatch — never beside it.
 //
 // Inputs, each from its accepted source:
 //   - owner: the Shell's per-tab read owner (state/shellTabs), allocated outside React on
@@ -60,7 +61,10 @@ export interface ReadTabViewProps {
   readonly owner: ReadTabPreviewOwner | null;
   /** The session tab's section, controlled. */
   readonly section: D5ReadTabSection;
-  /** Navigate this tab to one of the three read sections (the Shell's dispatch). */
+  /**
+   * Navigate this tab to one of the three read sections (the Shell's dispatch): the
+   * sidebar's own items and the Overview node drill both come through here.
+   */
   readonly onSectionChange: (section: D5ReadTabSection) => void;
   /** The tab's Live switch, held by the session (absent is on); survives hides and renames. */
   readonly live: boolean;

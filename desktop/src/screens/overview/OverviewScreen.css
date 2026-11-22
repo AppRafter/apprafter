@@ -42,8 +42,3 @@
 .overview-banner .overview-plans {
   margin: 0;
 }
-
-/* The Platform card's one navigation action to the read-only Platform page. */
-.overview-platform-open {
-  margin: 10px 0 0;
-}

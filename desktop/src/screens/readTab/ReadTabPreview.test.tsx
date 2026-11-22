@@ -202,7 +202,13 @@ interface Mounted {
   readonly client: QueryClient;
   /** The exact status LiveRead object the wire answered, for the cache-identity check. */
   readonly servedStatus: () => LiveRead<StatusReport> | undefined;
-  rerender(change?: { unlocked?: boolean; visibility?: WindowVisibility; active?: boolean }): void;
+  rerender(change?: {
+    unlocked?: boolean;
+    visibility?: WindowVisibility;
+    active?: boolean;
+    /** The caller's controlled section: the frame renders no picker of its own (WI-973). */
+    section?: Section;
+  }): void;
 }
 
 interface MountOptions {
@@ -291,11 +297,20 @@ function mountFrame(over: MountOptions = {}): Mounted {
       unlocked: over.unlocked ?? true,
       visibility: over.visibility ?? VISIBLE,
       active: over.active ?? true,
+      section: (over.section ?? 'overview') as Section,
     },
   };
 
+  // The wrapper owns the controlled section as a caller would; the frame's drill
+  // (`onSectionChange`) writes it here and asks for one re-render.
+  let redraw: () => void = () => {};
   function Wrapper() {
-    const [section, setSection] = useState<Section>(over.section ?? 'overview');
+    const [, tick] = useState(0);
+    redraw = () => tick((n) => n + 1);
+    const setSection = (next: Section) => {
+      holder.current = { ...holder.current, section: next };
+      redraw();
+    };
     const [live, setLive] = useState(over.live ?? true);
     const [selected, setSelected] = useState<string | null>(null);
     const frameAt = (index: number): ReactNode => {
@@ -303,7 +318,7 @@ function mountFrame(over: MountOptions = {}): Mounted {
         <ReadTabPreview
           owner={owners[index] ?? null}
           unlocked={holder.current.unlocked}
-          section={section}
+          section={holder.current.section}
           onSectionChange={setSection}
           live={live}
           onLiveChange={setLive}
@@ -382,9 +397,12 @@ function inspectionCard(): HTMLElement {
   return card;
 }
 
-async function clickSection(name: 'Overview' | 'Nodes' | 'Platform'): Promise<void> {
-  const user = userEvent.setup();
-  await user.click(screen.getByRole('radio', { name }));
+/**
+ * The caller's controlled section move: the frame renders no section picker (WI-973), so a
+ * test moves the tab the way the Shell sidebar would — through the controlled prop.
+ */
+function showSection(frame: Mounted, section: Section): void {
+  frame.rerender({ section });
 }
 
 afterEach(async () => {
@@ -411,7 +429,7 @@ describe('ReadTabPreview', () => {
     expect(countReads(frame.spy, 'platform')).toBe(0);
     expect(frame.spy.reads.every((read) => read.target === TARGET)).toBe(true);
 
-    await clickSection('Nodes');
+    showSection(frame, 'nodes');
     await until(
       'the node inspection settles',
       () => host?.snapshot().inspection.phase.kind === 'settled',
@@ -423,7 +441,7 @@ describe('ReadTabPreview', () => {
     expect(countReads(frame.spy, 'platform')).toBe(0);
     expect(frame.spy.nodeStarts).toEqual([TARGET]);
 
-    await clickSection('Platform');
+    showSection(frame, 'platform');
     await until('the platform read', () => countReads(frame.spy, 'platform') === 1);
     expect(countReads(frame.spy, 'status')).toBe(1);
     expect(countReads(frame.spy, 'top')).toBe(1);
@@ -458,7 +476,7 @@ describe('ReadTabPreview', () => {
     const startGate = deferred<OpId>();
     const frame = mountFrame({ harness, spy: { start: () => startGate.promise } });
     const host = frame.owner?.nodeHost;
-    await clickSection('Nodes');
+    showSection(frame, 'nodes');
     await until('the one start ask', () => frame.spy.nodeStarts.length === 1);
     await until('the local starting marker', () => host?.snapshot().starting === true);
     let card = inspectionCard();
@@ -481,8 +499,8 @@ describe('ReadTabPreview', () => {
     // result survives the hidden layout unchanged.
     frame.tab?.hide();
     frame.tab?.show();
-    await clickSection('Overview');
-    await clickSection('Nodes');
+    showSection(frame, 'overview');
+    showSection(frame, 'nodes');
     expect(frame.spy.nodeStarts).toEqual([TARGET]);
     expect(within(inspectionCard()).getByText('Active (4G)')).toBeDefined();
 
@@ -546,7 +564,7 @@ describe('ReadTabPreview', () => {
       },
     });
     const host = frame.owner?.nodeHost;
-    await clickSection('Nodes');
+    showSection(frame, 'nodes');
     await until(
       'the inspection settles',
       () => host?.snapshot().inspection.phase.kind === 'settled',
@@ -631,7 +649,7 @@ describe('ReadTabPreview', () => {
     await until('the overview gate read', () => countReads(frame.spy, 'status') === 1);
     expect(screen.getByRole('heading', { name: `Couldn’t read ${TARGET}` })).toBeDefined();
     expect(screen.getByText(message)).toBeDefined();
-    await clickSection('Nodes');
+    showSection(frame, 'nodes');
     await until('the top gate read', () => countReads(frame.spy, 'top') === 1);
     await settleIpc();
     // The frame does not read reach tags: the shown Nodes page's one guarded ask happens even
@@ -648,7 +666,7 @@ describe('ReadTabPreview', () => {
     await user.click(screen.getByRole('button', { name: 'Refresh' }));
     await settleIpc();
     expect(frame.spy.nodeStarts).toEqual([TARGET]);
-    await clickSection('Platform');
+    showSection(frame, 'platform');
     await until('the platform gate read', () => countReads(frame.spy, 'platform') === 1);
     expect(screen.getByRole('heading', { name: `Couldn’t read ${TARGET}` })).toBeDefined();
     expect(countReads(frame.spy, 'status')).toBe(1);
@@ -674,26 +692,29 @@ describe('ReadTabPreview', () => {
     expect(frame.spy.cancelErrors[1]).toBe(refusal);
   });
 
-  test('one accessible control set serves every page, with the preview’s own wrapping selector', async () => {
+  test('one accessible control set serves every page, and the frame renders no section picker', async () => {
     const frame = mountFrame();
     await until('the first reads', () => countReads(frame.spy, 'status') === 1);
-    expect(screen.getAllByRole('radiogroup', { name: 'Section' })).toHaveLength(1);
-    expect(screen.getByRole('radio', { name: 'Overview' }).getAttribute('aria-checked')).toBe(
-      'true',
-    );
+    // The generic section switch is the Shell sidebar's alone (WI-973): no picker radios
+    // here, whatever the caller controls.
+    expect(screen.queryByRole('radiogroup', { name: 'Section' })).toBeNull();
+    expect(screen.queryByRole('radio', { name: 'Overview' })).toBeNull();
+    expect(screen.queryByRole('radio', { name: 'Nodes' })).toBeNull();
+    expect(screen.queryByRole('radio', { name: 'Platform' })).toBeNull();
     expect(screen.getByRole('switch', { name: 'Live' }).getAttribute('aria-checked')).toBe('true');
     expect(screen.getByRole('button', { name: 'Refresh' })).toBeDefined();
     expect(document.querySelectorAll('.read-tab-preview-controls')).toHaveLength(1);
     expect(document.querySelector('.read-tab-preview-polling')?.textContent).toBe(
       'Polling · last read 1 min ago',
     );
-    await clickSection('Nodes');
-    await clickSection('Platform');
+    showSection(frame, 'nodes');
+    await until('the node ask', () => frame.spy.nodeStarts.length === 1);
+    showSection(frame, 'platform');
+    await until('the platform read', () => countReads(frame.spy, 'platform') === 1);
+    expect(screen.getByRole('heading', { level: 1, name: 'Platform' })).toBeDefined();
     expect(document.querySelectorAll('.read-tab-preview-controls')).toHaveLength(1);
-    expect(screen.getAllByRole('radiogroup', { name: 'Section' })).toHaveLength(1);
-    expect(screen.getByRole('radio', { name: 'Platform' }).getAttribute('aria-checked')).toBe(
-      'true',
-    );
+    expect(screen.queryByRole('radiogroup', { name: 'Section' })).toBeNull();
+    expect(screen.getByRole('switch', { name: 'Live' })).toBeDefined();
   });
 
   test('a never-read manually paused page invites Refresh instead of a loading claim, and a successful read then presents its facts', async () => {

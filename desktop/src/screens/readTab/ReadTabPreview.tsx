@@ -19,20 +19,20 @@
 // lifetime, not a grant: the frame provides the owner's scope through the actual ScopeContext
 // and invents no auth, no lock listener and no new scope of its own.
 //
-// Controls: the section picker, the Live/Paused switch and the live-read Refresh live in the
-// pure screens' existing PageHeader `actions` slot (`liveControl`), which survives every
-// primary access panel, so one set of controls serves all three pages with no duplicates. The
-// section, the live switch and the node selection are controlled props; the manual Refresh is
-// the read owner's section refresh alone and never the node host's; the inspection Refresh is
-// the host's explicit refresh alone. The shown-Nodes gate (`section` + shown tab + visible
-// window) decides when the frame ASKS the host to open; the host itself starts at most once
-// per lifetime and ignores every later ask.
+// Controls: the Live/Paused switch and the live-read Refresh live in the pure screens'
+// existing PageHeader `actions` slot (`liveControl`), which survives every primary access
+// panel, so one set of controls serves all three pages with no duplicates. Generic section
+// navigation is the Shell sidebar's alone (WI-973): the frame renders no section picker of
+// its own. The section, the live switch and the node selection are controlled props; the
+// manual Refresh is the read owner's section refresh alone and never the node host's; the
+// inspection Refresh is the host's explicit refresh alone. The shown-Nodes gate (`section`
+// + shown tab + visible window) decides when the frame ASKS the host to open; the host
+// itself starts at most once per lifetime and ignores every later ask.
 
 import type { ReactNode } from 'react';
 import { useEffect, useId, useRef, useSyncExternalStore } from 'react';
 import { Button } from '../../components/Button';
 import { PageHeader } from '../../components/PageHeader';
-import { SegmentedControl } from '../../components/SegmentedControl';
 import { StatePanel } from '../../components/StatePanel';
 import { StatusPill } from '../../components/StatusPill';
 import { Switch } from '../../components/Switch';
@@ -149,6 +149,11 @@ export interface ReadTabPreviewProps {
   readonly unlocked: boolean;
   /** The section the tab shows now, controlled; survives page cycles and hides by the caller. */
   readonly section: D5ReadTabSection;
+  /**
+   * The caller's controlled navigation, used by the Overview node drill alone (the chosen
+   * node's own move to the Nodes section); generic section switches belong to the Shell
+   * sidebar and never to this frame.
+   */
   readonly onSectionChange: (section: D5ReadTabSection) => void;
   /** The Live switch, controlled: the screens invent none, and the frame only carries it. */
   readonly live: boolean;
@@ -338,16 +343,6 @@ function ReadTabPreviewTab({
     manualRefreshGateOpen;
   const controls = (
     <div className="read-tab-preview-controls">
-      <SegmentedControl<D5ReadTabSection>
-        ariaLabel="Section"
-        value={section}
-        options={[
-          { value: 'overview', label: 'Overview' },
-          { value: 'nodes', label: 'Nodes' },
-          { value: 'platform', label: 'Platform' },
-        ]}
-        onChange={onSectionChange}
-      />
       <Switch
         id={liveSwitchId}
         checked={live}
@@ -372,20 +367,17 @@ function ReadTabPreviewTab({
   // component at the gate.
   const accessActions = { ...actions, retry: refreshRead };
 
-  // The Overview's drill-through (WI-964): choosing a node by name moves this SAME controlled
-  // tab to the Nodes section with that node selected, and the platform action moves it to the
-  // existing read-only Platform page. Both go through the caller's own controlled state —
-  // `onSelectNode` then `onSectionChange` — and start no query and no operation here: the
-  // shown Nodes page's own guarded ask remains the only node start. Like the frame's other
-  // commands, an ended owner scope or a blocked interaction leaves the actions inert.
+  // The Overview's drill-through (WI-964, kept by WI-973): choosing a node by name moves
+  // this SAME controlled tab to the Nodes section with exactly that node selected. It goes
+  // through the caller's own controlled state — `onSelectNode` then `onSectionChange` — and
+  // starts no query and no operation here: the shown Nodes page's own guarded ask remains
+  // the only node start. It is the frame's only navigation; every generic section switch is
+  // the Shell sidebar's. Like the frame's other commands, an ended owner scope or a blocked
+  // interaction leaves the action inert.
   const openNodeFromOverview = (name: string) => {
     if (interactionBlocked || owner.scope.gone()) return;
     onSelectNode(name);
     onSectionChange('nodes');
-  };
-  const openPlatformFromOverview = () => {
-    if (interactionBlocked || owner.scope.gone()) return;
-    onSectionChange('platform');
   };
 
   // The shared idle body (WI-963 correction): one decision for all three sections, made here
@@ -419,7 +411,6 @@ function ReadTabPreviewTab({
       topRead={read.topRead}
       machineSku={machineSku}
       onOpenNode={openNodeFromOverview}
-      onOpenPlatform={openPlatformFromOverview}
       liveControl={controls}
     />
   ) : section === 'nodes' ? (

@@ -608,12 +608,12 @@ bun run dev:mock    # http://localhost:1420
 Unlock, open a cluster from the Targets page (the mock ships `prod-eu`), and the tab shows
 the read screens: **Overview** (the status read's health, approvals, applications, backups,
 resources and nodes), **Nodes** (the node and resource read, the node chooser and the node
-inspection) and **Platform** (the platform stack, raw). When plans are waiting for a
-decision, the read's own approvals banner leads the Overview; a node name in Overview's
-Nodes table drills into Nodes with that node chosen, and the Platform card opens the
-Platform page. The header's switch pauses Live, **Refresh** re-reads the section shown, and
-the state line ages the last successful read — also while reads are refused or the window
-is hidden (the app then says Paused).
+inspection) and **Platform** (the platform stack, raw). The sidebar's section items are the
+only generic navigation between them. When plans are waiting for a decision, the read's own
+approvals banner leads the Overview; a node name in Overview's Nodes table drills into Nodes
+with exactly that node chosen. The header's switch pauses Live, **Refresh** re-reads the
+section shown, and the state line ages the last successful read — also while reads are
+refused or the window is hidden (the app then says Paused).
 
 One command checks that journey and everything else the bun suite covers, and fails rather
 than passing partially when the browser step cannot run:

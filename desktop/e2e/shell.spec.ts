@@ -48,10 +48,15 @@ test('the shell, from the lock screen to the lock again', async ({ page }, info)
       // The Target section is a screen of its own (D.3): the target's card.
       await expect(page.getByRole('region', { name: 'Target' })).toBeVisible();
     } else if (section === 'Overview' || section === 'Platform' || section === 'Nodes') {
-      // A D.5 read screen (WI-816): its own page, over the live reads, behind the lock.
+      // A D.5 read screen (WI-816): its own page, over the live reads, behind the lock. The
+      // sidebar is the only generic section navigation (WI-973): the read frame renders no
+      // section picker, and the item just clicked carries the current-page marker.
       await page.getByRole('switch').click();
       await expect(page.getByRole('switch', { name: 'Paused' })).toBeVisible();
-      await expect(page.getByRole('radio', { name: section })).toBeChecked();
+      await expect(page.getByRole('button', { name: section, exact: true })).toHaveAttribute(
+        'aria-current',
+        'page',
+      );
       await page.getByRole('switch').click();
     } else {
       await expect(page.getByRole('heading', { name: /arrives? in D\.\d+\.$/ })).toBeVisible();

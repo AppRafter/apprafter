@@ -132,7 +132,6 @@ function renderScreen(props: {
   now?: number;
   machineSku?: OverviewScreenProps['machineSku'];
   onOpenNode?: OverviewScreenProps['onOpenNode'];
-  onOpenPlatform?: OverviewScreenProps['onOpenPlatform'];
 }) {
   const acts = actions();
   const view = render(
@@ -145,7 +144,6 @@ function renderScreen(props: {
       topRead={props.topRead ?? { status: 'pending' }}
       machineSku={props.machineSku ?? null}
       {...(props.onOpenNode !== undefined && { onOpenNode: props.onOpenNode })}
-      {...(props.onOpenPlatform !== undefined && { onOpenPlatform: props.onOpenPlatform })}
     />,
   );
   return { acts, view };
@@ -921,20 +919,15 @@ describe('OverviewScreen', () => {
     expect(onOpenNode).toHaveBeenCalledWith('solo-2');
   });
 
-  test('the platform card offers its detail action only with a host callback, and the action names the page', async () => {
-    const inert = renderScreen({
+  test('the platform card carries the report’s own facts and never a route of its own', () => {
+    const { view } = renderScreen({
       statusRead: { status: 'ready', value: statusReadOf('status-healthy') },
     });
-    expect(screen.queryByRole('button', { name: 'Platform details' })).toBeNull();
-    inert.view.unmount();
-
-    const onOpenPlatform = mock();
-    renderScreen({
-      statusRead: { status: 'ready', value: statusReadOf('status-healthy') },
-      onOpenPlatform,
-    });
-    const user = userEvent.setup();
-    await user.click(screen.getByRole('button', { name: 'Platform details' }));
-    expect(onOpenPlatform).toHaveBeenCalledTimes(1);
+    const card = cardOf('Platform');
+    // The generic section switch belongs to the Shell sidebar alone: no Platform details
+    // action is invented here, with or without a host callback.
+    expect(within(card).queryByRole('button')).toBeNull();
+    expect(within(card).getByText('Current version')).toBeDefined();
+    expect(view.container.textContent ?? '').not.toContain('Platform details');
   });
 });

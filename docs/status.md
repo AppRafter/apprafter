@@ -250,12 +250,13 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > read is marked Notifications off rather than presumed healthy, and while an operation is
 > running its tab still announces that instead of the pulse. Target tabs' Overview also leads
 > with the read's own approvals banner when plans are waiting for a decision, and a node name
-> or the Platform card in Overview drills straight into Nodes or the Platform page. The read
+> in Overview drills straight into Nodes with exactly that node chosen; the sidebar's section
+> items are the only generic navigation between the read sections. The read
 > screens are covered by isolated Shell tests and browser tests over generated report
 > fixtures, and the desktop check (`cd desktop && bun run check:d5`) runs the bun suite plus
 > a Chromium browser gate that drives the real Shell over the mock IPC: unlock, tabs and
-> section cycles, the waiting-approvals banner, the drill-down to a chosen node and the
-> Platform page, pause and manual refresh with the last-successful-read age, the truthful
+> section cycles along the sidebar, the waiting-approvals banner, the drill-down to a chosen
+> node, pause and manual refresh with the last-successful-read age, the truthful
 > Paused indication on a hidden window, and recovery after a refused read. The gate covers
 > the browser app on mocked data only — the native tray, OS notifications and real sign-in
 > are verified separately — and the WebKit browser projects run only where Playwright's own

@@ -11,7 +11,10 @@
 // keeps the named kinds until the driver settles them, with genuine generated pack answers
 // routed per target (`__mockD5.setCases` — never rebuilt, never relabelled). Interaction
 // copy is the screens' actual accessible text ('Overview', 'Nodes', 'Platform', 'Live',
-// 'Refresh', 'Node inspection', 'Refresh inspection'), never CLI command names.
+// 'Refresh', 'Node inspection', 'Refresh inspection'), never CLI command names. Generic
+// section moves go through the real Shell sidebar's own items (WI-973) — the read frame
+// renders no section picker of its own — and the Overview node drill keeps choosing exactly
+// the named node.
 import type { Page } from '@playwright/test';
 
 /** The generated Core pack's own id unions: closed keys, so a typo is a compile error. */
@@ -135,6 +138,14 @@ function inspectionRefreshOf(page: Page) {
     .getByRole('button', { name: 'Refresh', exact: true });
 }
 
+/**
+ * The Shell sidebar's own section item — the real app's only generic section navigation
+ * (WI-973). Each name is unique among the page's buttons, so the role query stays exact.
+ */
+function sectionItem(page: Page, name: 'Overview' | 'Nodes' | 'Platform') {
+  return page.getByRole('button', { name, exact: true });
+}
+
 /** The first shown-Nodes ask's id, or an honest failure — never a fake id. */
 async function firstNodeAsk(driver: D5ReadScreensDriver): Promise<string> {
   const asks = (await driver.trace()).filter((entry) => entry.kind === 'node-start');
@@ -151,7 +162,7 @@ export const D5_READ_SCREEN_CASES: readonly D5ReadScreenCase[] = [
     title: 'a failed primary status hides the otherwise-ready Top facts',
     fixtures: { status: 'status-ctor-store-refused', top: 'top-measured-with-other' },
     async run({ page, expect }) {
-      await expect(page.getByRole('radio', { name: 'Overview' })).toBeChecked();
+      await expect(sectionItem(page, 'Overview')).toHaveAttribute('aria-current', 'page');
       for (const card of ['Health', 'Applications', 'Backups', 'Platform', 'Resources']) {
         await expect(page.getByRole('heading', { name: card, exact: true })).toBeHidden();
       }
@@ -176,7 +187,7 @@ export const D5_READ_SCREEN_CASES: readonly D5ReadScreenCase[] = [
     title: 'a failed Nodes read hides cached and inspection facts, with at most one ask',
     fixtures: { top: 'top-unreachable', node: 'node-active-full' },
     async run({ page, expect, driver }) {
-      await page.getByRole('radio', { name: 'Nodes' }).click();
+      await sectionItem(page, 'Nodes').click();
       await expect(
         page.getByRole('heading', { name: 'Node inspection', exact: true }),
       ).toBeHidden();
@@ -191,7 +202,7 @@ export const D5_READ_SCREEN_CASES: readonly D5ReadScreenCase[] = [
     title: 'Platform shows raw reported facts and no inferred healthy-of-total summary',
     fixtures: { platform: 'platform-stack' },
     async run({ page, expect }) {
-      await page.getByRole('radio', { name: 'Platform' }).click();
+      await sectionItem(page, 'Platform').click();
       await expect(page.getByRole('heading', { name: 'Version', exact: true })).toBeVisible();
       await expect(page.getByRole('heading', { name: 'Availability', exact: true })).toBeVisible();
       await expect(page.getByRole('table', { name: 'Conditions' })).toBeVisible();
@@ -218,9 +229,9 @@ export const D5_READ_SCREEN_CASES: readonly D5ReadScreenCase[] = [
     title: 'section cycles keep the one shared Top; a returned-to Overview resumes Status',
     fixtures: { status: 'status-healthy', top: 'top-measured-with-other' },
     async run({ page, expect, driver }) {
-      await page.getByRole('radio', { name: 'Nodes' }).click();
-      await page.getByRole('radio', { name: 'Overview' }).click();
-      await page.getByRole('radio', { name: 'Nodes' }).click();
+      await sectionItem(page, 'Nodes').click();
+      await sectionItem(page, 'Overview').click();
+      await sectionItem(page, 'Nodes').click();
       const reads = await driver.trace();
       // Returning to Overview RE-ENABLES the status read, and the accepted foundation asks
       // again at once (state/readTab: the re-enabled ask) — after one return: two status
@@ -294,7 +305,7 @@ export const D5_READ_SCREEN_CASES: readonly D5ReadScreenCase[] = [
     title: 'focus and timing cycles never reopen the node inspection',
     fixtures: { top: 'top-measured-with-other', node: 'node-active-full' },
     async run({ page, expect, driver }) {
-      await page.getByRole('radio', { name: 'Nodes' }).click();
+      await sectionItem(page, 'Nodes').click();
       for (let round = 0; round < 3; round += 1) {
         await driver.setTabActive(false);
         await driver.setTabActive(true);
@@ -309,7 +320,7 @@ export const D5_READ_SCREEN_CASES: readonly D5ReadScreenCase[] = [
     title: 'Nodes asks once on first show; hide and show retain the result and its age',
     fixtures: { top: 'top-measured-with-other', node: 'node-active-full' },
     async run({ page, expect, driver }) {
-      await page.getByRole('radio', { name: 'Nodes' }).click();
+      await sectionItem(page, 'Nodes').click();
       const ask = await firstNodeAsk(driver);
       await driver.completePending(ask, { kind: 'value' });
       await expect(page.getByRole('heading', { name: 'Machine', exact: true })).toBeVisible();
@@ -326,7 +337,7 @@ export const D5_READ_SCREEN_CASES: readonly D5ReadScreenCase[] = [
     title: 'a pending inspection refresh is disabled and keeps the previous result',
     fixtures: { top: 'top-measured-with-other', node: 'node-active-full' },
     async run({ page, expect, driver }) {
-      await page.getByRole('radio', { name: 'Nodes' }).click();
+      await sectionItem(page, 'Nodes').click();
       await driver.completePending(await firstNodeAsk(driver), { kind: 'value' });
       await expect(page.getByRole('heading', { name: 'Machine', exact: true })).toBeVisible();
       await inspectionRefreshOf(page).click();
@@ -342,7 +353,7 @@ export const D5_READ_SCREEN_CASES: readonly D5ReadScreenCase[] = [
     title: 'a refused explicit inspection refresh adds one ask and keeps the old facts',
     fixtures: { top: 'top-measured-with-other', node: 'node-active-full' },
     async run({ page, expect, driver }) {
-      await page.getByRole('radio', { name: 'Nodes' }).click();
+      await sectionItem(page, 'Nodes').click();
       await driver.completePending(await firstNodeAsk(driver), { kind: 'value' });
       await inspectionRefreshOf(page).click();
       const asks = (await driver.trace()).filter((entry) => entry.kind === 'node-start');
@@ -413,7 +424,7 @@ export const D5_READ_SCREEN_CASES: readonly D5ReadScreenCase[] = [
     title: 'after the scope closes, retired handlers and a late id start nothing',
     fixtures: { top: 'top-measured-with-other', node: 'node-active-full' },
     async run({ page, expect, driver }) {
-      await page.getByRole('radio', { name: 'Nodes' }).click();
+      await sectionItem(page, 'Nodes').click();
       expect((await driver.trace()).filter((entry) => entry.kind === 'node-start').length).toBe(1);
       await driver.close();
       await driver.completePending('late-op-id', { kind: 'value' });
@@ -433,13 +444,13 @@ export const D5_READ_SCREEN_CASES: readonly D5ReadScreenCase[] = [
     },
     driverRequirements: ['lock drops the host sync; the next mount is a new unlocked owner'],
     async run({ page, expect, driver }) {
-      await page.getByRole('radio', { name: 'Nodes' }).click();
+      await sectionItem(page, 'Nodes').click();
       await driver.completePending(await firstNodeAsk(driver), { kind: 'value' });
       await driver.lock();
       await expect(page.getByRole('heading', { name: 'Machine', exact: true })).toBeHidden();
       await driver.mount();
       await driver.setWindowVisible(true);
-      await page.getByRole('radio', { name: 'Nodes' }).click();
+      await sectionItem(page, 'Nodes').click();
       const asks = (await driver.trace()).filter((entry) => entry.kind === 'node-start');
       expect(asks.length).toBe(2);
     },
@@ -457,7 +468,9 @@ export const D5_READ_SCREEN_CASES: readonly D5ReadScreenCase[] = [
       );
       expect(new Set(reads.map((entry) => entry.id)).size).toBe(reads.length);
       await driver.close();
-      await page.getByRole('radio', { name: 'Platform' }).click();
+      // The closed owner is gone; the Shell's own next-tab rule shows the paused neighbour,
+      // and the sidebar's generic Platform move starts nothing there (Live stays paused).
+      await sectionItem(page, 'Platform').click();
       expect((await driver.trace()).length).toBe(reads.length);
     },
   },
@@ -470,11 +483,13 @@ export const D5_READ_SCREEN_CASES: readonly D5ReadScreenCase[] = [
       for (const width of [380, 1430]) {
         await page.setViewportSize({ width, height: 800 });
         await expect(page.getByRole('button', { name: 'Refresh', exact: true })).toBeVisible();
-        await expect(page.getByRole('radio', { name: 'Overview' })).toBeVisible();
-        const box = await page.getByRole('radiogroup', { name: 'Section' }).boundingBox();
-        if (box === null) throw new Error('the section picker has no box');
-        expect(box.x + box.width).toBeLessThanOrEqual(width);
         await expect(page.getByText('Live', { exact: true })).toBeVisible();
+        // The header's one control set (the Live switch, the state line, the Refresh) stays
+        // inside the layout; the generic section picker is gone (WI-973), the sidebar's
+        // own items carry the routes.
+        const box = await page.locator('.read-tab-preview-controls').boundingBox();
+        if (box === null) throw new Error('the header controls have no box');
+        expect(box.x + box.width).toBeLessThanOrEqual(width);
       }
     },
   },
@@ -482,7 +497,7 @@ export const D5_READ_SCREEN_CASES: readonly D5ReadScreenCase[] = [
     id: 'drilldown-named-node-then-platform',
     section: 'overview',
     title:
-      'the Overview drilldown: the waiting approvals banner, the second node in Nodes, Platform',
+      'the Overview drilldown: the waiting approvals banner, the second node in Nodes, the sidebar to Platform',
     fixtures: {
       status: 'status-approvals-pending',
       top: 'top-multi-node-second-unmeasured',
@@ -496,17 +511,21 @@ export const D5_READ_SCREEN_CASES: readonly D5ReadScreenCase[] = [
       await expect(page.getByText('shop/docs-migration')).toBeVisible();
       await expect(page.getByText('shop/keys-rotation')).toBeVisible();
       // The Nodes table's node-name action: the same controlled tab moves to the Nodes
-      // section with that node chosen — here the read's SECOND node, chosen by its own
-      // name (`d5-matrix`'s multi-node top) — and the shown Nodes page's own guarded ask
+      // section with exactly that node chosen — here the read's SECOND node, chosen by its
+      // own name (`d5-matrix`'s multi-node top) — and the shown Nodes page's own guarded ask
       // stays the only node start.
       await page.getByRole('button', { name: 'solo-2' }).click();
-      await expect(page.getByRole('radio', { name: 'Nodes' })).toBeChecked();
+      await expect(page.getByRole('heading', { level: 1, name: 'Nodes' })).toBeVisible();
       await expect(page.getByRole('radio', { name: 'solo-2' })).toBeChecked();
-      // Back through Overview, the Platform card opens the read-only Platform page.
-      await page.getByRole('radio', { name: 'Overview' }).click();
-      await page.getByRole('button', { name: 'Platform details' }).click();
-      await expect(page.getByRole('radio', { name: 'Platform' })).toBeChecked();
+      await expect(sectionItem(page, 'Nodes')).toHaveAttribute('aria-current', 'page');
+      // Every generic section move is the Shell sidebar's alone (WI-973): Overview again,
+      // then Platform through its own item — no Platform detail action on the read frame.
+      await sectionItem(page, 'Overview').click();
+      await expect(page.getByRole('heading', { level: 1, name: 'Overview' })).toBeVisible();
+      await expect(page.getByRole('button', { name: 'Platform details' })).toHaveCount(0);
+      await sectionItem(page, 'Platform').click();
       await expect(page.getByRole('heading', { name: 'Version', exact: true })).toBeVisible();
+      await expect(sectionItem(page, 'Platform')).toHaveAttribute('aria-current', 'page');
     },
   },
   {

@@ -176,8 +176,8 @@ describe('the read screens in the actual App (WI-816)', () => {
     expect(count('cluster_top')).toBeGreaterThanOrEqual(1);
     // prod-eu's genuine fixture facts: the Overview's own health verdict.
     expect(await screen.findByRole('heading', { name: 'Health' })).toBeDefined();
-    // The Platform screen over the same wire.
-    await user.click(screen.getByRole('radio', { name: 'Platform' }));
+    // The Platform screen over the same wire; the sidebar is the generic section navigation.
+    await user.click(screen.getByRole('button', { name: 'Platform' }));
     expect(await screen.findByRole('heading', { name: 'Version' })).toBeDefined();
     expect(await screen.findByRole('heading', { name: 'Availability' })).toBeDefined();
   });
@@ -222,13 +222,14 @@ describe('the read screens in the actual App (WI-816)', () => {
     await openTab(user, 'prod-eu');
     await setVisible(true);
     await screen.findByRole('heading', { name: 'Health' });
-    // The Nodes screen's one inspection ask over the real operation lifecycle.
-    await user.click(screen.getByRole('radio', { name: 'Nodes' }));
+    // The Nodes screen's one inspection ask over the real operation lifecycle; the sidebar
+    // is the generic section navigation (WI-973: the read frame renders no picker).
+    await user.click(screen.getByRole('button', { name: 'Nodes' }));
     await until('the first node ask', () => count('op_start_node_status') === 1);
     await screen.findByRole('heading', { name: 'Machine' });
     // Section cycles and a hide keep the one ask (the hidden tab's Activity retains it).
-    await user.click(screen.getByRole('radio', { name: 'Overview' }));
-    await user.click(screen.getByRole('radio', { name: 'Nodes' }));
+    await user.click(screen.getByRole('button', { name: 'Overview' }));
+    await user.click(screen.getByRole('button', { name: 'Nodes' }));
     expect(count('op_start_node_status')).toBe(1);
     // Leaving the read sections must retain both inspection and the controlled Live state.
     await user.click(screen.getByRole('switch', { name: 'Live' }));
@@ -244,7 +245,7 @@ describe('the read screens in the actual App (WI-816)', () => {
     expect(count('op_start_node_status')).toBe(1);
     // A reopen is a new owner: its first shown Nodes asks anew.
     await openTab(user, 'prod-eu');
-    await user.click(screen.getByRole('radio', { name: 'Nodes' }));
+    await user.click(screen.getByRole('button', { name: 'Nodes' }));
     await until('the second node ask', () => count('op_start_node_status') === 2);
     // The lock ends the session; the next unlock is a new session whose owner asks again.
     await user.click(screen.getByRole('button', { name: /^Lock/ }));
@@ -252,7 +253,7 @@ describe('the read screens in the actual App (WI-816)', () => {
     await user.click(screen.getByRole('button', { name: 'Unlock' }));
     await screen.findByRole('heading', { level: 1, name: 'Open a cluster' });
     await openTab(user, 'prod-eu');
-    await user.click(screen.getByRole('radio', { name: 'Nodes' }));
+    await user.click(screen.getByRole('button', { name: 'Nodes' }));
     await until('the third node ask', () => count('op_start_node_status') === 3);
   });
 
