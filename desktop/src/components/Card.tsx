@@ -12,7 +12,12 @@ export interface CardProps {
   children: ReactNode;
 }
 
-/** The design's card(): a titled surface of rows, named for a screen reader by its title. */
+/**
+ * The design's card(): a titled surface of rows under an eyebrow title, named for a screen
+ * reader by its title. The rows sit in a shared `.card-body` (WI-969): the head's 16px inset
+ * belongs to the whole card, so a local state line, a table, a chart or a footer never sits
+ * on the card's edge, and the card keeps a readable inset below its last row.
+ */
 export function Card({ title, note, tone = 'default', children }: CardProps) {
   const id = useId();
   return (
@@ -23,7 +28,7 @@ export function Card({ title, note, tone = 'default', children }: CardProps) {
         </h2>
         {note !== undefined && <p className="card-note">{note}</p>}
       </header>
-      {children}
+      <div className="card-body">{children}</div>
     </section>
   );
 }

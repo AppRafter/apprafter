@@ -595,6 +595,24 @@
   padding: 10px 16px;
 }
 
+/*
+ * The card's body (WI-969): the head's 16px inset belongs to the whole card, so local state
+ * lines, tables, charts and footers ("… and N more") never sit on the card's edge, and the
+ * card keeps a readable inset below its last row. Card rows keep their 10px vertical rhythm;
+ * the body supplies the horizontal inset, so the row's own 16px sides above are not doubled.
+ * The data-table scroll box insets with the body and keeps its own border, sticky header and
+ * scroll — inset, not full-bleed, and no table regression.
+ */
+.card-body {
+  min-width: 0;
+  padding: 0 16px 12px;
+}
+
+.card-body .row[data-layout="card"] {
+  padding-left: 0;
+  padding-right: 0;
+}
+
 .row[data-disabled] {
   opacity: 0.45;
 }

@@ -222,6 +222,11 @@
   flex: 1;
   flex-direction: column;
   min-width: 0;
+  /* The scroller is the containing block for everything inside it (WI-969): absolutely
+     positioned offscreen content in the pages (the screens' visually-hidden lists have no
+     closer positioned ancestor) must not escape the scroll box and stretch the document —
+     a 228px-tall page over-scroll that moved the title bar and the sidebar with it. */
+  position: relative;
   overflow: auto;
   background: var(--bg);
 }
@@ -271,6 +276,10 @@
   flex: none;
   flex-direction: column;
   width: 224px;
+  min-height: 0;
+  /* The sidebar owns its scroll (WI-969): on a short window its column scrolls alone — the
+     footer stays reachable — instead of pushing the view taller or moving with the content. */
+  overflow-y: auto;
   border-right: 1px solid var(--border);
   background: var(--surface);
 }
