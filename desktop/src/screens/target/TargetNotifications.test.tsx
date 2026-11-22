@@ -132,7 +132,7 @@ test('a target the notifier has not reported waits disabled, off, never default-
   expect(switchOf().getAttribute('aria-checked')).toBe('false');
 });
 
-test('unreadable settings keep the row off with the accepted banner', async () => {
+test('unreadable settings keep the row off, still, with the accepted banner', async () => {
   const client = createQueryClient();
   const info = await seed(client);
   client.setQueryData<NotifierInfo>(NOTIFIER_INFO_KEY, {
@@ -154,6 +154,8 @@ test('unreadable settings keep the row off with the accepted banner', async () =
     ),
   ).toBeDefined();
   expect(switchOf().getAttribute('aria-checked')).toBe('false');
+  // Unreadable settings cannot honestly persist a preference: no write repairs that state.
+  expect(switchOf().disabled).toBe(true);
 });
 
 test('a rename retires the old write; the visible control saves to the new target', async () => {
@@ -266,6 +268,145 @@ test('a refused read shows its words and Retry re-reads the same Shell-owned que
     await screen.findByText('Notification checks continue while the app is locked'),
   ).toBeDefined();
   expect(switchOf().getAttribute('aria-checked')).toBe('true');
+});
+
+test('a refused store explains itself, its reason and the retry — never a wait (WI-971)', async () => {
+  const client = createQueryClient();
+  let succeed = false;
+  await client.fetchQuery({
+    queryKey: NOTIFIER_INFO_KEY,
+    queryFn: (): Promise<NotifierInfo> =>
+      succeed
+        ? api.notifierInfo()
+        : Promise.resolve({
+            state: { status: 'store_refused', reason: { ...REFUSAL } },
+            targets: [],
+          }),
+  });
+  const user = userEvent.setup();
+  render(
+    <QueryClientProvider client={client}>
+      <ToastProvider>
+        <TargetNotifications target="prod-eu" secretsMode="files" />
+        <ToastViewport />
+      </ToastProvider>
+    </QueryClientProvider>,
+  );
+  // The current global refusal leads: the word, the carried reason, the action.
+  expect(
+    await screen.findByText('Notifications are paused: the target store could not be used'),
+  ).toBeDefined();
+  expect(screen.getByText('the store refused this ask')).toBeDefined();
+  expect(screen.getByRole('button', { name: 'Retry' })).toBeDefined();
+  // The row is not a "has not reported" wait, and the switch is not an off fact.
+  expect(screen.queryByText('The notifier has not reported this target yet.')).toBeNull();
+  expect(switchOf().disabled).toBe(true);
+  // The retry re-reads the same Shell-owned query; recovery shows the row as it is.
+  succeed = true;
+  await user.click(screen.getByRole('button', { name: 'Retry' }));
+  expect(
+    await screen.findByText('Notification checks continue while the app is locked'),
+  ).toBeDefined();
+  expect(switchOf().disabled).toBe(false);
+  expect(switchOf().getAttribute('aria-checked')).toBe('true');
+});
+
+test('under a refused store a saved preference still toggles, both directions (WI-971)', async () => {
+  const internals = (
+    window as unknown as {
+      __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown, options?: unknown) => unknown };
+    }
+  ).__TAURI_INTERNALS__;
+  const invoke = internals.invoke;
+  let saved = false;
+  internals.invoke = (cmd, args, options) => {
+    if (cmd === 'notifier_set_target') {
+      saved = Boolean((args as { enabled?: boolean } | undefined)?.enabled);
+    }
+    if (cmd === 'notifier_info') {
+      // The refusal stands; the retained row carries the producer's saved value.
+      return Promise.resolve({
+        state: { status: 'store_refused', reason: { ...REFUSAL } },
+        targets: [
+          {
+            target: 'prod-eu',
+            health: 'unknown',
+            approvals: null,
+            approvalsUnknownReason: null,
+            reach: null,
+            platformVersion: null,
+            checkedAt: null,
+            lastContact: null,
+            nextCheck: null,
+            enabled: saved,
+          },
+        ],
+      });
+    }
+    return invoke(cmd, args, options);
+  };
+  const { user, client } = await mount();
+  expect(await screen.findByText('the store refused this ask')).toBeDefined();
+  expect(switchOf().disabled).toBe(false);
+  expect(switchOf().getAttribute('aria-checked')).toBe('false');
+  // A previously disabled target re-enables; the ack's read-back confirms under the refusal.
+  await user.click(switchOf());
+  await waitFor(() =>
+    expect((switchOf() as HTMLButtonElement).getAttribute('aria-checked')).toBe('true'),
+  );
+  expect(screen.getByText('the store refused this ask')).toBeDefined();
+  // …and disables again.
+  await user.click(switchOf());
+  await waitFor(() =>
+    expect((switchOf() as HTMLButtonElement).getAttribute('aria-checked')).toBe('false'),
+  );
+  expect(client.getQueryData<NotifierInfo>(NOTIFIER_INFO_KEY)?.state).toEqual({
+    status: 'store_refused',
+    reason: { ...REFUSAL },
+  });
+});
+
+test('a second instance is said before the row; the saved preference stays available (WI-971)', async () => {
+  const client = createQueryClient();
+  const info = await seed(client);
+  client.setQueryData<NotifierInfo>(NOTIFIER_INFO_KEY, {
+    ...info,
+    state: { status: 'second_instance' },
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <ToastProvider>
+        <TargetNotifications target="prod-eu" secretsMode="files" />
+        <ToastViewport />
+      </ToastProvider>
+    </QueryClientProvider>,
+  );
+  expect(await screen.findByText('Another AppRafter is checking these targets')).toBeDefined();
+  expect(screen.getByText('Notification checks continue while the app is locked')).toBeDefined();
+  expect(switchOf().disabled).toBe(false);
+  expect(switchOf().getAttribute('aria-checked')).toBe('true');
+});
+
+test('no targets watched is said before any per-target row (WI-971)', async () => {
+  const client = createQueryClient();
+  const info = await seed(client);
+  client.setQueryData<NotifierInfo>(NOTIFIER_INFO_KEY, {
+    ...info,
+    state: { status: 'no_targets' },
+    targets: info.targets.map((row) => ({ ...row, enabled: false })),
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <ToastProvider>
+        <TargetNotifications target="prod-eu" secretsMode="files" />
+        <ToastViewport />
+      </ToastProvider>
+    </QueryClientProvider>,
+  );
+  expect(await screen.findByText('No targets are being watched for notifications')).toBeDefined();
+  // The retained row is the producer's own off value, and the write can persist: on it goes.
+  expect(switchOf().disabled).toBe(false);
+  expect(switchOf().getAttribute('aria-checked')).toBe('false');
 });
 
 /** The arguments of every `cmd` the page sends from here on. */

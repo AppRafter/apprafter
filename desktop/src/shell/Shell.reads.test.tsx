@@ -45,6 +45,43 @@ function interceptInvoke(): void {
   };
 }
 
+/**
+ * The generated packs name their own fixture target (`fixture-prod`) whatever target the ask
+ * named; the real by-name wire always echoes the asked target's name in the report's header.
+ * This seam stamps that echo, so the double meets the same contract the WI-971 acceptance
+ * polices (a report about another target never speaks for this tab).
+ */
+function stampStatusTargets(): void {
+  const internals = (
+    window as unknown as {
+      __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown, options?: unknown) => unknown };
+    }
+  ).__TAURI_INTERNALS__;
+  const previous = internals.invoke;
+  internals.invoke = (cmd, args, options) => {
+    const answer = previous(cmd, args, options);
+    if (cmd !== 'cluster_status') return answer;
+    const target = (args as { target?: unknown } | undefined)?.target;
+    if (typeof target !== 'string') return answer;
+    return Promise.resolve(answer).then((read) => {
+      const arrived = read as {
+        reach?: { status?: string };
+        report?: { target: { name: string } } | null;
+      } | null;
+      if (
+        arrived !== null &&
+        typeof arrived === 'object' &&
+        arrived.reach?.status === 'reached' &&
+        arrived.report !== null &&
+        arrived.report !== undefined
+      ) {
+        arrived.report.target.name = target;
+      }
+      return read;
+    });
+  };
+}
+
 const count = (cmd: string) => calls.filter((entry) => entry.cmd === cmd).length;
 
 async function setVisible(visible: boolean, minimized: boolean | null = null): Promise<void> {
@@ -237,4 +274,110 @@ describe('the read screens in the actual App (WI-816)', () => {
     await setVisible(true);
     await until('the reads after the unlock', () => count('cluster_status') >= 1);
   });
+
+  test('WI-971: the shown tab says the Overview’s known zero, not the pulse’s unknown', async () => {
+    stampStatusTargets();
+    const user = await boot();
+    await setVisible(true);
+    await openTab(user, 'prod-eu');
+    // The page's own read answers the real fixture: reached, zero plans, health OK. The
+    // notifier's pulse for this target cannot count (its approvals are unknown) — the owner's
+    // reported split: the page said zero while the tab's badge said '?'.
+    await screen.findByText('No plans are waiting for a decision');
+    await until('the sourced tab replaces the unknown badge', () => {
+      const tab = screen.getByRole('tab', { name: 'prod-eu' });
+      return (
+        tab.querySelector('.badge') === null &&
+        tab.querySelector('.dot')?.getAttribute('aria-label') ===
+          'Healthy · from the current Overview read'
+      );
+    });
+    expect(
+      screen.getByRole('tab', {
+        name: 'prod-eu',
+        description: 'Healthy · no approvals waiting · from the current Overview read',
+      }),
+    ).toBeDefined();
+    // One fact, one source: the tab sentence names the Overview read it mirrors.
+    expect(screen.getByText('No plans are waiting for a decision')).toBeDefined();
+  });
+
+  test('WI-971: a failed refresh retires the sourced zero — the pulse words stand again', async () => {
+    stampStatusTargets();
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__: {
+          invoke: (cmd: string, args?: unknown, options?: unknown) => unknown;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    const previous = internals.invoke;
+    let failStatus = false;
+    internals.invoke = (cmd, args, options) => {
+      if (failStatus && cmd === 'cluster_status') {
+        return Promise.reject({
+          code: 'apprafter::core::store_refused',
+          message: 'the store refused this ask',
+          help: null,
+          causes: [],
+          fields: {},
+        });
+      }
+      return previous(cmd, args, options);
+    };
+    const user = await boot();
+    await setVisible(true);
+    await openTab(user, 'prod-eu');
+    await screen.findByText('No plans are waiting for a decision');
+    await until('the sourced known zero stands', () => {
+      const tab = screen.getByRole('tab', { name: 'prod-eu' });
+      return (
+        tab.querySelector('.badge') === null &&
+        tab.querySelector('.dot')?.getAttribute('aria-label') ===
+          'Healthy · from the current Overview read'
+      );
+    });
+    // The backend then refuses: the entry keeps its old success data while its state turns
+    // error. The tab must drop the sourced zero — a retained answer is not a current one.
+    failStatus = true;
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    await until('the refused read retires the sourced facts', () => {
+      const tab = screen.getByRole('tab', { name: 'prod-eu' });
+      return (
+        tab.querySelector('.badge')?.getAttribute('title') === 'Approval count unavailable' &&
+        tab.querySelector('.dot')?.getAttribute('aria-label') === 'Health unavailable'
+      );
+    });
+    // No split the other way either: the page no longer shows the old zero as current.
+    expect(screen.queryByText('No plans are waiting for a decision')).toBeNull();
+  });
+
+  test('WI-971: a paused read ages out of the sourced facts at the saved cadence', async () => {
+    stampStatusTargets();
+    const user = await boot();
+    await setVisible(true);
+    await openTab(user, 'prod-eu');
+    await screen.findByText('No plans are waiting for a decision');
+    await until('the sourced known zero stands', () => {
+      const tab = screen.getByRole('tab', { name: 'prod-eu' });
+      return (
+        tab.querySelector('.badge') === null &&
+        tab.querySelector('.dot')?.getAttribute('aria-label') ===
+          'Healthy · from the current Overview read'
+      );
+    });
+    // The window hides: the saved minimized pause stops the polls, and nothing refreshes
+    // the receipt. The sourced facts stand only while the receipt is within the cadence.
+    await setVisible(false);
+    await new Promise((resolve) => setTimeout(resolve, 6_500));
+    expect(
+      screen.getByRole('tab', { name: 'prod-eu' }).querySelector('.badge')?.getAttribute('title'),
+    ).toBe('Approval count unavailable');
+    expect(
+      screen
+        .getByRole('tab', { name: 'prod-eu' })
+        .querySelector('.dot')
+        ?.getAttribute('aria-label'),
+    ).toBe('Health unavailable');
+  }, 20_000);
 });

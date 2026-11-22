@@ -11,6 +11,12 @@
 // operation — the exact approval count, reason, or its absence, and the native last check;
 // the same sentence is the pointer's title. A live fact never renames a tab, it describes it.
 //
+// The SHOWN tab may wear its own session's reached Overview read instead (WI-971): when the
+// Shell passes that read's known count and verdict, the shown tab's dot, badge and sentence
+// carry them with the source named — a fresh foreground zero never masquerades as unknown
+// (B23/B37) — while every other tab keeps the pulse's projection, and the pulse's own data
+// is nowhere overwritten.
+//
 // A tab is 184px and shrinks to 96px when the strip is full; past that the strip scrolls
 // sideways, and the shown tab is scrolled into view, so every tab stays reachable and its close
 // button usable. The keyboard follows the ARIA tabs pattern: one tab stop (the shown tab, or
@@ -26,7 +32,13 @@ import { IconButton } from '../components/IconButton';
 import { PlusIcon, SpinnerGapIcon, XIcon } from '../components/icons';
 import type { Os } from '../ipc/generated/Os';
 import type { TargetPulse } from '../ipc/generated/TargetPulse';
-import { projectTargetPulse, type TargetPulseView } from '../state/pulsePresentation';
+import {
+  FOREGROUND_SOURCE,
+  type ForegroundStatusView,
+  projectForegroundStatus,
+  projectTargetPulse,
+  type TargetPulseView,
+} from '../state/pulsePresentation';
 import type { TargetTab, View } from '../state/session';
 import { shortcutHint } from '../state/shortcuts';
 
@@ -64,6 +76,12 @@ export interface TabStripProps {
    * is projected too, so silence never reads as a healthy zero.
    */
   pulses?: readonly TargetPulse[] | undefined;
+  /**
+   * The SHOWN tab's own reached Overview read (WI-971), when the Shell could answer it from
+   * this session: its known count and verdict, carried as they came. The shown tab wears
+   * them with the source named; no other tab does, and the pulse's data is not overwritten.
+   */
+  foreground?: ForegroundStatusView | null | undefined;
   onShow: (view: View) => void;
   onClose: (key: string) => void;
   onNewTab: () => void;
@@ -77,6 +95,7 @@ export function TabStrip({
   os,
   running,
   pulses,
+  foreground,
   onShow,
   onClose,
   onNewTab,
@@ -136,8 +155,16 @@ export function TabStrip({
           // A missing pulse is projected too: unavailable stays visible, never a healthy 0.
           const pulse = pulses?.find((candidate) => candidate.target === tab.target);
           const pulseView = projectTargetPulse(pulse);
+          // The shown tab may wear its own session's Overview read (WI-971): the sourced
+          // count and verdict replace the pulse's for THIS tab alone, named as sourced, and
+          // the pulse's facts stand everywhere else. A running operation keeps its own slot.
+          const sourced =
+            selected && foreground != null ? projectForegroundStatus(foreground) : null;
           const busy = running.has(tab.target);
-          const description = tabDescription(busy, pulseView);
+          const description =
+            busy || sourced === null
+              ? tabDescription(busy, pulseView)
+              : `${sourced.word} · ${sourced.approvalsPhrase} · ${FOREGROUND_SOURCE}`;
           return (
             <div key={tab.key} className="tab" data-selected={selected || undefined}>
               <button
@@ -162,14 +189,20 @@ export function TabStrip({
                   <span className="tab-status" role="img" aria-label="An operation is running">
                     <SpinnerGapIcon className="spin" aria-hidden="true" />
                   </span>
+                ) : sourced !== null ? (
+                  <Dot tone={sourced.tone} label={sourced.dotLabel} />
                 ) : (
                   <Dot tone={pulseView.tone} label={pulseView.label} />
                 )}
                 <span className="tab-name">{tab.target}</span>
-                <ApprovalsBadge
-                  count={pulseView.approvals}
-                  reason={pulseView.approvalsUnknownReason}
-                />
+                {sourced !== null ? (
+                  <ApprovalsBadge count={sourced.approvals} />
+                ) : (
+                  <ApprovalsBadge
+                    count={pulseView.approvals}
+                    reason={pulseView.approvalsUnknownReason}
+                  />
+                )}
                 <span id={tabDescId(tab.key)} className="sr-only">
                   {description}
                 </span>

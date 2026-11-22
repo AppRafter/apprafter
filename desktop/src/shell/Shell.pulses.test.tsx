@@ -20,6 +20,7 @@ import { installMockIpc, mockD5State } from '../ipc/mock';
 import { resetOperations } from '../ipc/operations';
 import { PlatformContext } from '../state/platform';
 import { createQueryClient } from '../state/queryClient';
+import { resetWindowVisibility } from '../state/windowVisibility';
 import { appInfo } from '../test/fixtures';
 import { settleIpc, until } from '../test/settle';
 import { LockGate } from './LockGate';
@@ -104,6 +105,9 @@ describe('the Shell pulses: one query, both surfaces (WI-839)', () => {
     locked = false;
     holdNext = false;
     release = null;
+    // No OS word belongs to this file: another file's emitted visibility must not start
+    // this harness's live reads — the pulse projection is all it asserts.
+    resetWindowVisibility();
     installMockIpc({ opDelayMs: 0 });
     interceptInvoke();
   });
@@ -139,6 +143,8 @@ describe('the Shell pulses: one query, both surfaces (WI-839)', () => {
     const user = await unlock();
     await user.click(await screen.findByRole('button', { name: 'Open prod-eu' }));
     // The one query answered for the session: card (view hidden) and tab say the same thing.
+    // No window visibility has been reported here, so the tab's own live read never starts
+    // and the pulse projection stands on both surfaces.
     await until('the delivered never-read pulse reaches card and tab', () => {
       const card = cardDot('prod-eu')?.getAttribute('aria-label');
       const tab = screen

@@ -401,4 +401,73 @@ describe('TabStrip', () => {
     expect(within(tab).getByRole('img', { name: 'Status unavailable' })).toBeDefined();
     expect(tab.querySelector('.badge')?.getAttribute('title')).toBe('Approval count unavailable');
   });
+
+  test('WI-971: the shown tab wears its own Overview read — a known zero is said, not ?', () => {
+    strip({ kind: 'tab', key: 'a' }, { foreground: { approvals: 0, health: 'ok' } });
+    const tab = screen.getByRole('tab', { name: 'prod-eu' });
+    // The sourced dot names its source; a known zero hides the badge, never a fake ?.
+    expect(tab.querySelector('.dot')?.getAttribute('data-tone')).toBe('ok');
+    expect(
+      within(tab).getByRole('img', { name: 'Healthy · from the current Overview read' }),
+    ).toBeDefined();
+    expect(tab.querySelector('.badge')).toBeNull();
+    expect(
+      screen.getByRole('tab', {
+        name: 'prod-eu',
+        description: 'Healthy · no approvals waiting · from the current Overview read',
+      }),
+    ).toBeDefined();
+  });
+
+  test('WI-971: a sourced count shows its badge and the sourced sentence', () => {
+    strip({ kind: 'tab', key: 'a' }, { foreground: { approvals: 2, health: 'attention' } });
+    const tab = screen.getByRole('tab', { name: 'prod-eu' });
+    expect(tab.querySelector('.dot')?.getAttribute('data-tone')).toBe('warn');
+    expect(tab.querySelector('.badge')?.textContent).toContain('2');
+    expect(
+      screen.getByRole('tab', {
+        name: 'prod-eu',
+        description: 'Needs attention · 2 approvals waiting · from the current Overview read',
+      }),
+    ).toBeDefined();
+  });
+
+  test('WI-971: the shown tab prefers its fresh read over the background pulse; others keep theirs', () => {
+    strip(
+      { kind: 'tab', key: 'a' },
+      {
+        pulses: [pulse({ target: 'staging', health: 'failing', approvals: 5 })],
+        foreground: { approvals: 0, health: 'ok' },
+      },
+    );
+    // The shown tab says the read's zero, not the pulse's absence.
+    const shownTab = screen.getByRole('tab', { name: 'prod-eu' });
+    expect(shownTab.querySelector('.badge')).toBeNull();
+    expect(
+      screen.getByRole('tab', {
+        name: 'prod-eu',
+        description: 'Healthy · no approvals waiting · from the current Overview read',
+      }),
+    ).toBeDefined();
+    // The background tab keeps its pulse projection untouched — no facts mixed.
+    const background = screen.getByRole('tab', { name: 'staging' });
+    expect(background.querySelector('.dot')?.getAttribute('data-tone')).toBe('err');
+    expect(background.querySelector('.badge')?.textContent).toContain('5');
+    expect(
+      screen.getByRole('tab', {
+        name: 'staging',
+        description: 'Failing (last reported) · 5 approvals waiting · Last check unavailable',
+      }),
+    ).toBeDefined();
+  });
+
+  test('WI-971: without a sourced read the shown tab keeps the accepted pulse sentence', () => {
+    strip({ kind: 'tab', key: 'a' }, { pulses: [pulse()] });
+    expect(
+      screen.getByRole('tab', {
+        name: 'prod-eu',
+        description: 'Health unavailable · Approval count unavailable · Last check unavailable',
+      }),
+    ).toBeDefined();
+  });
 });

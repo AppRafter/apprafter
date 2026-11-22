@@ -3,7 +3,7 @@
 // comes back. No clock is sampled — the formatted times are the supplied epochs, said back.
 import { describe, expect, test } from 'bun:test';
 import type { TargetPulse } from '../ipc/generated/TargetPulse';
-import { projectTargetPulse } from './pulsePresentation';
+import { projectForegroundStatus, projectTargetPulse } from './pulsePresentation';
 
 /** A never-read pulse as the native mock builds one, with every fact the test overrides. */
 const pulse = (over: Partial<TargetPulse> = {}): TargetPulse => ({
@@ -155,4 +155,28 @@ describe('approvals pass through exactly as the pulse supplied them', () => {
 test('the projection is deterministic: the same pulse projects to the same view', () => {
   const one = pulse({ health: 'attention', approvals: 7, checkedAt: 1_762_368_000_000 });
   expect(projectTargetPulse(one)).toEqual(projectTargetPulse(one));
+});
+
+describe('a shown tab sourced from its own Overview read (WI-971)', () => {
+  test('the count is carried, said once, and the source is named', () => {
+    const view = projectForegroundStatus({ approvals: 3, health: 'attention' });
+    expect(view.tone).toBe('warn');
+    expect(view.approvals).toBe(3);
+    expect(view.approvalsPhrase).toBe('3 approvals waiting');
+    expect(view.word).toBe('Needs attention');
+    expect(view.dotLabel).toBe('Needs attention · from the current Overview read');
+  });
+
+  test('a known zero is said as zero, never as unknown', () => {
+    const view = projectForegroundStatus({ approvals: 0, health: 'ok' });
+    expect(view.approvals).toBe(0);
+    expect(view.approvalsPhrase).toBe('no approvals waiting');
+    expect(view.tone).toBe('ok');
+  });
+
+  test('the read’s own unknown verdict stays unknown, worded as unavailable', () => {
+    const view = projectForegroundStatus({ approvals: 1, health: 'unknown' });
+    expect(view.tone).toBe('unknown');
+    expect(view.word).toBe('Health unavailable');
+  });
 });

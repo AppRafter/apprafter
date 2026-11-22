@@ -6,6 +6,10 @@
 // subscription, no ambient clock: a missing pulse is projected too, so a screen never has to
 // guess. Absent facts stay absent and distinct (GOTCHA-576): null is not 0, unknown health is
 // not "never checked", checkedAt null is not a fabricated date.
+//
+// The shown tab may wear its OWN reached Overview read instead of the background pulse's
+// count and verdict (WI-971); `projectForegroundStatus` words those two facts and names their
+// source, so a sourced sentence is never mistaken for the notifier's.
 import type { ClusterReach } from '../ipc/generated/ClusterReach';
 import type { Health } from '../ipc/generated/Health';
 import type { TargetPulse } from '../ipc/generated/TargetPulse';
@@ -100,5 +104,56 @@ export function projectTargetPulse(pulse: TargetPulse | undefined): TargetPulseV
     platformVersionLabel: supplied('Version', pulse.platformVersion),
     lastContactLabel: instant('Last contact', pulse.lastContact),
     nextCheckLabel: instant('Next check', pulse.nextCheck),
+  };
+}
+
+/**
+ * The shown tab's own reached Overview read (WI-971): the two facts the tab may display from
+ * its session's primary read while the background pulse cannot count — the pending-approval
+ * count and the verdict, exactly as the read carried them (B23/B37: a fresh authorized zero
+ * stands even when the notifier's own store refused; preference and refusal stay separate
+ * facts). Only a KNOWN number is projected: an unknown count is never promoted, so the caller
+ * passes null and the pulse's honest words stand.
+ */
+export interface ForegroundStatusView {
+  /** Pending approvals as the read's summary carried it — a known number, never null. */
+  readonly approvals: number;
+  /** The read's own verdict, carried unchanged. */
+  readonly health: Health;
+}
+
+/** The one sourcing phrase: the shown tab says whose facts it wears. */
+export const FOREGROUND_SOURCE = 'from the current Overview read';
+
+/** The read's verdict in the dot's words, without the pulse's "(last reported)" stamp. */
+const HEALTH_WORDS: Record<Exclude<Health, 'unknown'>, string> = {
+  ok: 'Healthy',
+  attention: 'Needs attention',
+  failing: 'Failing',
+};
+
+/** The foreground facts as the shown tab says them: tone, the verdict alone, and the count. */
+export interface ForegroundStatusPresentation {
+  readonly tone: PulseTone;
+  /** The count, carried for the badge — a known number, never derived. */
+  readonly approvals: number;
+  /** The verdict alone, for the description's first slot. */
+  readonly word: string;
+  /** The dot's own label: the verdict and whose it is. */
+  readonly dotLabel: string;
+  /** The count said once: "3 approvals waiting", or the known zero. */
+  readonly approvalsPhrase: string;
+}
+
+/** The projection of a sourced Overview read: no derivation, the source named once. */
+export function projectForegroundStatus(view: ForegroundStatusView): ForegroundStatusPresentation {
+  const word = view.health === 'unknown' ? 'Health unavailable' : HEALTH_WORDS[view.health];
+  return {
+    tone: HEALTH_TONES[view.health],
+    approvals: view.approvals,
+    word,
+    dotLabel: `${word} · ${FOREGROUND_SOURCE}`,
+    approvalsPhrase:
+      view.approvals > 0 ? `${view.approvals} approvals waiting` : 'no approvals waiting',
   };
 }

@@ -16,12 +16,24 @@
 // Each tab view has a scope (ipc/lifecycle.ts) that ends when the tab closes, however it closes,
 // and Settings one that ends when it closes: what their screens started goes with them. Never on
 // an effect cleanup: a hidden tab's Activity runs those without the tab closing.
-import { useQueryClient } from '@tanstack/react-query';
+import { hashKey, useQueryClient } from '@tanstack/react-query';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { Activity, useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import {
+  Activity,
+  useCallback,
+  useEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { WarningCircleIcon } from '../components/icons';
 import { ToastViewport, useToast } from '../components/Toast';
 import { onStoreChanged } from '../ipc/events';
+import type { LiveRead } from '../ipc/generated/LiveRead';
+import type { Refresh } from '../ipc/generated/Refresh';
+import type { StatusReport } from '../ipc/generated/StatusReport';
 import { newScope, type ScopeHandle } from '../ipc/lifecycle';
 import { useListRefresh } from '../ipc/listRefresh';
 import { refreshList, useOperations } from '../ipc/operations';
@@ -29,12 +41,15 @@ import { InboxView, ShellInboxBell } from '../screens/inbox/InboxView';
 import { SecurityPage } from '../screens/security/SecurityPage';
 import { TargetsPage } from '../screens/targets/TargetsPage';
 import { useInboxActions, useShellInbox } from '../state/inbox';
+import { refreshMs } from '../state/live';
 import { lockOff, lockOffMessage, noAuthNotice, useLockActions } from '../state/lock';
 import { rereadLock } from '../state/lockInfo';
 import { usePlatform } from '../state/platform';
+import type { ForegroundStatusView } from '../state/pulsePresentation';
 import { ScopeContext, useScope } from '../state/scope';
 import { INITIAL_SESSION, type SessionAction, type TargetTab } from '../state/session';
 import { useSettings } from '../state/settings';
+import { acceptShownOverviewStatus } from '../state/shellPulse';
 import { createShellTabOwners, type ShellTabOwners } from '../state/shellTabs';
 import { shortcutFor } from '../state/shortcuts';
 import { AppOverlayContext, useAppOverlayHost } from './AppOverlays';
@@ -51,6 +66,85 @@ import { ViewFrame } from './ViewFrame';
 const report = (what: string) => (error: unknown) => {
   console.error(`${what} failed:`, error);
 };
+
+/**
+ * The named target's Overview status read (WI-971), as the one query cache holds it — a
+ * passive subscription, the notifier row hook's own pattern (state/notifier.ts): no query
+ * observer, no second owner, no new ask; the tab's mounted read stays the entry's only
+ * fetcher, and the notice is delivered off the render phase. The FULL state object is the
+ * snapshot — stable between updates, replaced on every change of this entry, data or not —
+ * so a retained error (a failed refetch keeps old data while the state refuses), a new
+ * fetch or an invalidation re-renders this decision, not only data changes. The verdict is
+ * the pure acceptance (state/shellPulse): retained error, non-reached, wrong target or
+ * report, unknown count and an age past the cadence all answer null — the pulse's own
+ * honest words stand. The session clock ticks only while a candidate answer stands (a
+ * paused or hidden read can age out with no store change to announce it); no render-phase
+ * clock read, and never the report's carried wall time.
+ */
+function useShownOverviewStatus(
+  target: string | null,
+  cadenceMs: number,
+): ForegroundStatusView | null {
+  const client = useQueryClient();
+  const key = useMemo(
+    () => (target === null ? null : (['live', target, 'status'] as const)),
+    [target],
+  );
+  const subscribe = useCallback(
+    (onChange: () => void) => {
+      if (key === null) return () => undefined;
+      const hash = hashKey(key);
+      const queued = new Set<ReturnType<typeof setTimeout>>();
+      const unsubscribe = client.getQueryCache().subscribe((event) => {
+        if (event.query.queryHash !== hash) return;
+        const timer = setTimeout(() => {
+          queued.delete(timer);
+          onChange();
+        }, 0);
+        queued.add(timer);
+      });
+      return () => {
+        unsubscribe();
+        for (const timer of queued) clearTimeout(timer);
+        queued.clear();
+      };
+    },
+    [client, key],
+  );
+  const queryState = useSyncExternalStore(
+    subscribe,
+    () => (key === null ? null : (client.getQueryState(key) ?? null)),
+    () => null,
+  );
+  const [now, setNow] = useState<number | null>(null);
+  const hasCandidate = queryState !== null && queryState.data !== undefined;
+  useEffect(() => {
+    if (!hasCandidate) {
+      setNow(null);
+      return undefined;
+    }
+    setNow(Date.now());
+    // The tick keeps pace with the cadence it polices (the display clock's 30 s ceiling):
+    // a lapse is announced at most one cadence after the receipt went stale. A fresh
+    // receipt needs no restart — the next tick reads the new age, whatever it is.
+    const tick = Math.max(1_000, Math.min(30_000, cadenceMs));
+    const timer = setInterval(() => setNow(Date.now()), tick);
+    return () => {
+      clearInterval(timer);
+    };
+  }, [hasCandidate, cadenceMs]);
+  return useMemo(() => {
+    if (target === null || queryState === null || now === null) return null;
+    return acceptShownOverviewStatus(
+      {
+        status: queryState.status,
+        data: queryState.data as LiveRead<StatusReport> | undefined,
+        dataUpdatedAt: queryState.dataUpdatedAt,
+      },
+      { target, now, cadenceMs },
+    );
+  }, [target, queryState, now, cadenceMs]);
+}
 
 export function Shell() {
   const info = usePlatform();
@@ -90,7 +184,8 @@ export function Shell() {
   const { lock: lockNow } = useLockActions();
   const toast = useToast();
   // Not in effect, the lock is not offered: Lock is disabled and Mod+L says why instead.
-  const off = lockOff(info.auth.available, useSettings().data?.lockEnabled, info.secrets.protected);
+  const savedSettings = useSettings().data;
+  const off = lockOff(info.auth.available, savedSettings?.lockEnabled, info.secrets.protected);
   // D.4a D25: on a protected store the notice says confirmations ask for the lock password.
   const notice = noAuthNotice(info.auth.available, info.secrets.protected);
   const showTargets = useCallback(
@@ -106,6 +201,30 @@ export function Shell() {
   // has not answered — or a lock has ended it — there are no pulses at all: the screens show
   // their own honest unavailable display, and no child of Shell reads, asks or subscribes.
   const pulses = inbox.notifier.isSuccess ? inbox.notifier.data.targets : undefined;
+  // The shown Overview tab's own reached read (WI-971), for the strip: a fresh foreground
+  // count must not leave the tab's badge unknown just because the notifier's own store
+  // refused (B23/B37). The facts come from the SAME query cache the tab's mounted read owns
+  // — a passive look, the row hook's pattern (state/notifier), never a second observer and
+  // never a new ask — and only this session's, live tab on its Overview section: no other
+  // tab, no other section, nothing across a lock, wears them.
+  const view = session.view;
+  const shownTab =
+    view.kind === 'tab' ? (session.tabs.find((tab) => tab.key === view.key) ?? null) : null;
+  const shownOwner = shownTab !== null ? owners.ownerOf(shownTab.key) : null;
+  const foregroundTarget =
+    shownTab !== null &&
+    shownTab.section === 'overview' &&
+    shownOwner !== null &&
+    !shownOwner.scope.gone()
+      ? shownTab.target
+      : null;
+  // The cadence the read itself keeps (the saved refresh, its default while unread) is the
+  // freshness horizon: the sourced facts stand in accord with cadence, and a read paused by
+  // the window or the switch ages out of them instead of masquerading as current.
+  const foreground = useShownOverviewStatus(
+    foregroundTarget,
+    refreshMs((savedSettings?.refresh ?? '5') as Refresh),
+  );
   const { showInbox, openEntry } = useInboxActions(dispatch, session.tabs, app.open);
   const bell = <ShellInboxBell count={inbox.unreadCount} inert={app.open} onOpen={showInbox} />;
   // Each request to show the Security view counts, and the page is keyed by the count: every
@@ -211,6 +330,7 @@ export function Shell() {
             os={os}
             running={running}
             pulses={pulses}
+            foreground={foreground}
             inert={app.open}
             onShow={(view) => {
               if (!app.open) dispatch({ type: 'show', view });
