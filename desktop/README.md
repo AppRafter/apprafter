@@ -43,7 +43,10 @@ What works today:
   The Machine row shows the server type the target is set to. For a target with a server it
   also names the server and gives the CLI commands that move it to another machine.
 
-The cluster screens are not connected yet.
+Each target tab also shows three read-only cluster screens — **Overview**, **Nodes** and
+**Platform** — fed by the same live reads as the CLI's status, top and platform output, with
+the Live/Paused switch, manual refresh and the last-successful-read age in the tab's header.
+The remaining cluster screens are not connected yet.
 
 ## Get the source
 
@@ -601,6 +604,34 @@ cd desktop
 bun install --frozen-lockfile
 bun run dev:mock    # http://localhost:1420
 ```
+
+Unlock, open a cluster from the Targets page (the mock ships `prod-eu`), and the tab shows
+the read screens: **Overview** (the status read's health, approvals, applications, backups,
+resources and nodes), **Nodes** (the node and resource read, the node chooser and the node
+inspection) and **Platform** (the platform stack, raw). When plans are waiting for a
+decision, the read's own approvals banner leads the Overview; a node name in Overview's
+Nodes table drills into Nodes with that node chosen, and the Platform card opens the
+Platform page. The header's switch pauses Live, **Refresh** re-reads the section shown, and
+the state line ages the last successful read — also while reads are refused or the window
+is hidden (the app then says Paused).
+
+One command checks that journey and everything else the bun suite covers, and fails rather
+than passing partially when the browser step cannot run:
+
+```sh
+cd desktop
+bun run check:d5    # the bun suite + the browser integration gate
+```
+
+The gate is the Playwright D5 screen spec on Chromium (dark theme): the real app in a
+browser over the mock IPC — unlock, tabs, section cycles, read failures kept local, pause
+and manual refresh with the read's own age, the hidden-window pause, the approvals banner
+and the node drill-down, and recovery after a refused read. It needs a Chromium: Playwright's
+own (`npx playwright install chromium`), or, offline with no installs, set
+`D5_CHROMIUM_EXECUTABLE` to a local Chromium build. The gate covers the browser app on
+mocked data only — the native window (tray, OS notifications, real sign-in), a real cluster
+and packaging are tested separately — and the WebKit projects run only where Playwright's
+browsers are installed.
 
 The browser tests (Playwright) also need Node.js:
 

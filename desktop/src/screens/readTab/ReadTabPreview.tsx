@@ -34,6 +34,7 @@ import { Button } from '../../components/Button';
 import { PageHeader } from '../../components/PageHeader';
 import { SegmentedControl } from '../../components/SegmentedControl';
 import { StatePanel } from '../../components/StatePanel';
+import { StatusPill } from '../../components/StatusPill';
 import { Switch } from '../../components/Switch';
 import type { D5Api } from '../../ipc/d5-contracts';
 import type { ReadId } from '../../ipc/generated/ReadId';
@@ -299,6 +300,13 @@ function ReadTabPreviewTab({
   // polling invites the Refresh by name instead of claiming any loading or pause state; a
   // failed read is never presented as fresh.
   const liveSwitchId = useId();
+  // B81: the window's own pause, independent of the switch — the same gate the view's
+  // cancellation and the manual refresh answer (`live` forced on, the tab taken as shown,
+  // since a hidden tab shows no header at all). With Live switched ON but the window hidden
+  // (or not yet reported), the live loop is temporarily paused, and the header says so with
+  // the paused word beside the switch instead of leaving "Live" to imply reads that do not
+  // run; the switch itself keeps saying what it is set to.
+  const windowHold = !isLivePolling({ tabActive: true, live: true, visibility, pauseHidden });
   const primaryView =
     section === 'overview'
       ? read.statusRead
@@ -347,6 +355,11 @@ function ReadTabPreviewTab({
         label={live ? 'Live' : 'Paused'}
       />
       <label htmlFor={liveSwitchId}>{live ? 'Live' : 'Paused'}</label>
+      {live && windowHold && (
+        <StatusPill tone="warn" dot>
+          Paused
+        </StatusPill>
+      )}
       <span className="read-tab-preview-polling">{readState}</span>
       <Button onClick={refreshRead} disabled={!manualRefreshGateOpen}>
         Refresh

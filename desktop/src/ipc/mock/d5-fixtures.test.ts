@@ -5,8 +5,10 @@
 // compile-only: the project's own `tsc --noEmit` (in `bun run lint`) proves them; Bun's run does
 // not, and no probe is ever invoked.
 import { expect, test } from 'bun:test';
+import { D5_MATRIX_FIXTURES } from '../generated/fixtures/d5-matrix';
 import { D5_FIXTURES } from '../generated/fixtures/d5-reports';
 import packJson from '../generated/fixtures/d5-reports.json';
+import { H1_SCREEN_FIXTURES } from '../generated/fixtures/h1-screens';
 import type { LiveRead } from '../generated/LiveRead';
 import type { NodeStatus } from '../generated/NodeStatus';
 import type { Outcome } from '../generated/Outcome';
@@ -21,16 +23,17 @@ import type {
 } from './d5-fixtures';
 import { nodeOutcome, platformFixture, statusFixture, topFixture } from './d5-fixtures';
 
-// Test oracles: the ids the pack is generated with. Production selectors derive theirs from the
-// pack itself; this list only proves the sets are exact (a wrong member fails `tsc --noEmit`).
-const statusIds: readonly StatusFixtureId[] = [
+// Test oracles: the ids the BASE pack is generated with. Production selectors derive theirs
+// from the pack itself (plus WI-966's two narrow drilldown ids, witnessed below); this list
+// only proves the sets are exact (a wrong member fails `tsc --noEmit`).
+const statusIds: readonly (keyof typeof D5_FIXTURES.status)[] = [
   'status-backups-failing',
   'status-healthy',
   'status-platform-forbidden',
   'status-unreachable',
   'status-upgrade-available',
 ];
-const topIds: readonly TopFixtureId[] = [
+const topIds: readonly (keyof typeof D5_FIXTURES.top)[] = [
   'top-measured-with-other',
   'top-no-node-list',
   'top-no-nodes',
@@ -72,6 +75,15 @@ test('each selector answers its own generated case, in all four families', () =>
   for (const id of topIds) expect(topFixture(id)).toEqual(D5_FIXTURES.top[id]);
   for (const id of platformIds) expect(platformFixture(id)).toEqual(D5_FIXTURES.platform[id]);
   for (const id of nodeIds) expect(nodeOutcome(id)).toEqual(D5_FIXTURES.node[id]);
+});
+
+test('the two WI-966 drilldown ids answer their own generated packs, untouched', () => {
+  expect(statusFixture('status-approvals-pending')).toEqual(
+    H1_SCREEN_FIXTURES.status['status-approvals-pending'],
+  );
+  expect(topFixture('top-multi-node-second-unmeasured')).toEqual(
+    D5_MATRIX_FIXTURES.top['top-multi-node-second-unmeasured'],
+  );
 });
 
 test('selectors hand out independent clones: deep-mutating a clone leaves the pack byte-identical', () => {
@@ -264,10 +276,12 @@ export type NodeSelectorAnswersAGeneratedOutcome = Expect<
   Equal<ReturnType<typeof nodeOutcome>, Outcome<NodeStatus>>
 >;
 export type StatusFixtureIdsAreTheGeneratedKeys = Expect<
-  Equal<StatusFixtureId, keyof typeof D5_FIXTURES.status>
+  // WI-966: the generated keys plus the ONE narrow drilldown routing id, from its own pack.
+  Equal<StatusFixtureId, keyof typeof D5_FIXTURES.status | 'status-approvals-pending'>
 >;
 export type TopFixtureIdsAreTheGeneratedKeys = Expect<
-  Equal<TopFixtureId, keyof typeof D5_FIXTURES.top>
+  // WI-966: the generated keys plus the ONE narrow drilldown routing id, from its own pack.
+  Equal<TopFixtureId, keyof typeof D5_FIXTURES.top | 'top-multi-node-second-unmeasured'>
 >;
 export type PlatformFixtureIdsAreTheGeneratedKeys = Expect<
   Equal<PlatformFixtureId, keyof typeof D5_FIXTURES.platform>

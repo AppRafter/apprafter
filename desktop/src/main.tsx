@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
-// The only file that imports CSS: components use class names, so `bun test` never loads a
-// stylesheet.
+// The only file that imports CSS — including the Overview screen's own sheet (WI-964's
+// scoped additions, served through this one entrypoint again): components use class names,
+// so `bun test` never loads a stylesheet.
 import './styles/fonts.css';
 import './styles/tokens.css';
 import './styles/base.css';
@@ -8,6 +9,7 @@ import './styles/components.css';
 import './styles/shell.css';
 import './styles/flows.css';
 import './styles/inbox.css';
+import './screens/overview/OverviewScreen.css';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';

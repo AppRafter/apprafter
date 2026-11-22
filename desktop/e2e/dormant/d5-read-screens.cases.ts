@@ -20,7 +20,8 @@ type H1Pack = typeof import('../../src/ipc/generated/fixtures/h1-screens').H1_SC
 type Expect = typeof import('@playwright/test').expect;
 
 type StatusFixtureId = keyof H1Pack['status'];
-type TopFixtureId = keyof H1Pack['top'];
+/** The h1 pack's ids plus WI-966's one narrow drilldown id, from the generated matrix pack. */
+type TopFixtureId = keyof H1Pack['top'] | 'top-multi-node-second-unmeasured';
 type PlatformFixtureId = keyof H1Pack['platform'];
 type NodeFixtureId = keyof H1Pack['node'];
 
@@ -475,6 +476,91 @@ export const D5_READ_SCREEN_CASES: readonly D5ReadScreenCase[] = [
         expect(box.x + box.width).toBeLessThanOrEqual(width);
         await expect(page.getByText('Live', { exact: true })).toBeVisible();
       }
+    },
+  },
+  {
+    id: 'drilldown-named-node-then-platform',
+    section: 'overview',
+    title:
+      'the Overview drilldown: the waiting approvals banner, the second node in Nodes, Platform',
+    fixtures: {
+      status: 'status-approvals-pending',
+      top: 'top-multi-node-second-unmeasured',
+      platform: 'platform-stack',
+    },
+    async run({ page, expect }) {
+      // The read's own approvals lead the page: Core's waiting plans, raw, before every
+      // summary card — genuine generated answers (`h1-screens`' approvals fixture) routed by
+      // the mock's narrow drilldown exposure (WI-966).
+      await expect(page.getByText('2 plans are waiting for a decision')).toBeVisible();
+      await expect(page.getByText('shop/docs-migration')).toBeVisible();
+      await expect(page.getByText('shop/keys-rotation')).toBeVisible();
+      // The Nodes table's node-name action: the same controlled tab moves to the Nodes
+      // section with that node chosen — here the read's SECOND node, chosen by its own
+      // name (`d5-matrix`'s multi-node top) — and the shown Nodes page's own guarded ask
+      // stays the only node start.
+      await page.getByRole('button', { name: 'solo-2' }).click();
+      await expect(page.getByRole('radio', { name: 'Nodes' })).toBeChecked();
+      await expect(page.getByRole('radio', { name: 'solo-2' })).toBeChecked();
+      // Back through Overview, the Platform card opens the read-only Platform page.
+      await page.getByRole('radio', { name: 'Overview' }).click();
+      await page.getByRole('button', { name: 'Platform details' }).click();
+      await expect(page.getByRole('radio', { name: 'Platform' })).toBeChecked();
+      await expect(page.getByRole('heading', { name: 'Version', exact: true })).toBeVisible();
+    },
+  },
+  {
+    id: 'manual-refresh-then-aged-last-read',
+    section: 'overview',
+    title: 'the manual refresh re-reads the section; the header ages the last successful read',
+    fixtures: { status: 'status-healthy', top: 'top-measured-with-other' },
+    async run({ page, expect, driver }) {
+      await expect(page.getByRole('heading', { name: 'Health', exact: true })).toBeVisible();
+      const startedOf = async (kind: 'status' | 'top') =>
+        (await driver.trace()).filter((entry) => entry.kind === kind).length;
+      const statusBefore = await startedOf('status');
+      const topBefore = await startedOf('top');
+      await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+      await expect.poll(async () => startedOf('status')).toBe(statusBefore + 1);
+      await expect.poll(async () => startedOf('top')).toBe(topBefore + 1);
+      // While Live polls, the state line carries the last successful read's own age.
+      await expect(page.getByText(/last read \d+ \w+ ago/)).toBeVisible();
+      // Live off: no polling claim survives — the aged last read alone stays the truth.
+      await page.getByRole('switch').click();
+      await expect(page.getByText(/^Last read \d+ \w+ ago$/)).toBeVisible();
+      await expect(page.getByText(/Polling/)).toHaveCount(0);
+    },
+  },
+  {
+    id: 'held-refresh-refusal-recovers',
+    section: 'overview',
+    title: 'a refused manual refresh reads as a failed access state; a fresh refresh recovers',
+    fixtures: { status: 'status-healthy', top: 'top-measured-with-other' },
+    driverRequirements: ['the harness holds status and top so the case settles its own reads'],
+    async run({ page, expect, driver }) {
+      // The mount's reads settled and rendered: there is a cache to keep through the failure.
+      await expect(page.getByRole('heading', { name: 'Health', exact: true })).toBeVisible();
+      await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+      await expect.poll(async () => (await driver.pending()).length).toBe(2);
+      // The reads refuse — this boundary's honest offline answer, and the age keeps its
+      // retention: a failed read is never presented as fresh.
+      for (const id of await driver.pending()) {
+        await driver.completePending(id, { kind: 'refusal', reason: 'cluster unreachable' });
+      }
+      await expect(page.getByRole('heading', { name: 'Health', exact: true })).toBeHidden();
+      await expect(page.getByText(/Couldn’t read prod-eu/).first()).toBeVisible();
+      await expect(page.getByText('cluster unreachable').first()).toBeVisible();
+      await expect(page.getByText(/last read \d+ \w+ ago/)).toBeVisible();
+      // Recovery: the manual refresh asks again, the genuine answer lands, the facts return.
+      const refresh = page.getByRole('button', { name: 'Refresh', exact: true });
+      await expect(refresh).toBeEnabled();
+      await refresh.click();
+      await expect.poll(async () => (await driver.pending()).length).toBe(2);
+      for (const id of await driver.pending()) {
+        await driver.completePending(id, { kind: 'value' });
+      }
+      await expect(page.getByRole('heading', { name: 'Health', exact: true })).toBeVisible();
+      await expect(page.getByText(/Couldn’t read prod-eu/)).toHaveCount(0);
     },
   },
 ];

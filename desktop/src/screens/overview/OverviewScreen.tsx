@@ -51,7 +51,6 @@ import type { TopReport } from '../../ipc/generated/TopReport';
 import type { UiError } from '../../ipc/generated/UiError';
 import { relativeAge } from '../../state/ages';
 import { type AccessActions, AccessState, ReadErrorState } from '../access/AccessState';
-import './OverviewScreen.css';
 
 export interface OverviewScreenProps {
   /** The read target's name, for the access panels' titles. */

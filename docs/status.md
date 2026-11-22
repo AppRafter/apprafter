@@ -248,9 +248,19 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > says the status is unavailable, an approval count it cannot say shows ? with the reason,
 > and a known zero is shown as nothing rather than dressed up; a target the notifier does not
 > read is marked Notifications off rather than presumed healthy, and while an operation is
-> running its tab still announces that instead of the pulse. The read screens are covered by
-> isolated Shell tests and browser tests over generated report fixtures, and
-> the notifier's single-writer lock releases in its owning process, so a fork-inherited copy
+> running its tab still announces that instead of the pulse. Target tabs' Overview also leads
+> with the read's own approvals banner when plans are waiting for a decision, and a node name
+> or the Platform card in Overview drills straight into Nodes or the Platform page. The read
+> screens are covered by isolated Shell tests and browser tests over generated report
+> fixtures, and the desktop check (`cd desktop && bun run check:d5`) runs the bun suite plus
+> a Chromium browser gate that drives the real Shell over the mock IPC: unlock, tabs and
+> section cycles, the waiting-approvals banner, the drill-down to a chosen node and the
+> Platform page, pause and manual refresh with the last-successful-read age, the truthful
+> Paused indication on a hidden window, and recovery after a refused read. The gate covers
+> the browser app on mocked data only — the native tray, OS notifications and real sign-in
+> are verified separately — and the WebKit browser projects run only where Playwright's own
+> browsers are installed.
+> The notifier's single-writer lock releases in its owning process, so a fork-inherited copy
 > of its file handle can no longer keep the lock held after the app is gone.
 > Native-app acceptance now covers the Inbox and read state on Linux: in an actual
 > Tauri WebView build making real reads through kubectl against a Kubernetes API served

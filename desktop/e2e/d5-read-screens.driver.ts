@@ -25,9 +25,10 @@ const call = <T>(page: Page, method: string, args: readonly unknown[]): Promise<
     [method, args] as [string, readonly unknown[]],
   );
 
-/** Whether the scenario documents a held-read requirement (the hide/tab-hide cancel pair). */
+/** Whether the scenario documents a held-read requirement (the hide/tab-hide cancel pair, or
+ * a case that settles its own held refresh reads). */
 const holdsReads = (scenario: D5ReadScreenCase): boolean =>
-  (scenario.driverRequirements ?? []).some((requirement) => /cancel/i.test(requirement));
+  (scenario.driverRequirements ?? []).some((requirement) => /cancel|hold/i.test(requirement));
 
 export async function buildDriver(
   scenario: D5ReadScreenCase,

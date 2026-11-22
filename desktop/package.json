@@ -10,6 +10,7 @@
     "lint": "biome check . && tsc --noEmit",
     "test": "bun test",
     "e2e": "npx --no-install playwright test -c e2e/playwright.config.ts",
+    "check:d5": "node scripts/check-d5-screens.mjs",
     "tauri": "tauri"
   },
   "dependencies": {
