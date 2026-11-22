@@ -318,6 +318,22 @@ function ReadTabPreviewTab({
   // and never reclassifies a reach. The owner's scope was provided around this whole tab
   // component at the gate.
   const accessActions = { ...actions, retry: refreshRead };
+
+  // The Overview's drill-through (WI-964): choosing a node by name moves this SAME controlled
+  // tab to the Nodes section with that node selected, and the platform action moves it to the
+  // existing read-only Platform page. Both go through the caller's own controlled state —
+  // `onSelectNode` then `onSectionChange` — and start no query and no operation here: the
+  // shown Nodes page's own guarded ask remains the only node start. Like the frame's other
+  // commands, an ended owner scope or a blocked interaction leaves the actions inert.
+  const openNodeFromOverview = (name: string) => {
+    if (interactionBlocked || owner.scope.gone()) return;
+    onSelectNode(name);
+    onSectionChange('nodes');
+  };
+  const openPlatformFromOverview = () => {
+    if (interactionBlocked || owner.scope.gone()) return;
+    onSectionChange('platform');
+  };
   return section === 'overview' ? (
     <OverviewScreen
       target={owner.target}
@@ -327,6 +343,8 @@ function ReadTabPreviewTab({
       statusRead={read.statusRead}
       topRead={read.topRead}
       machineSku={machineSku}
+      onOpenNode={openNodeFromOverview}
+      onOpenPlatform={openPlatformFromOverview}
       liveControl={controls}
     />
   ) : section === 'nodes' ? (

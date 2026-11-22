@@ -1,0 +1,49 @@
+/* SPDX-License-Identifier: FSL-1.1-Apache-2.0 */
+
+/* Overview's own scoped additions (WI-964). Inert until OverviewScreen mounts; every class
+   name here is overview's own, so no other screen is touched. */
+
+/* The approvals banner: the specific waiting plans, or the unknown/refused approval state
+   with its reason, ahead of every summary card. Prominent (the warn tone), readable (each
+   plan keeps its raw facts), and actionless — decisions belong to a later leaf. */
+.overview-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  border: 1px solid var(--warn);
+  border-radius: var(--r-4);
+  background: var(--warn-tint);
+  padding: 12px 16px;
+}
+
+.overview-banner-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.overview-banner-title {
+  flex: 1;
+  margin: 0;
+  color: var(--fg);
+  font: 600 var(--fs-13-5) var(--font-sans);
+  min-width: 0;
+}
+
+.overview-banner-line {
+  margin: 0;
+  color: var(--fg-muted);
+  font: 400 var(--fs-12-5) var(--font-sans);
+  overflow-wrap: anywhere;
+}
+
+.overview-banner .overview-plans {
+  margin: 0;
+}
+
+/* The Platform card's one navigation action to the read-only Platform page. */
+.overview-platform-open {
+  margin: 10px 0 0;
+}

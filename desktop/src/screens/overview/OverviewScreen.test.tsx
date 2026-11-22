@@ -131,6 +131,8 @@ function renderScreen(props: {
   topRead?: OverviewScreenProps['topRead'];
   now?: number;
   machineSku?: OverviewScreenProps['machineSku'];
+  onOpenNode?: OverviewScreenProps['onOpenNode'];
+  onOpenPlatform?: OverviewScreenProps['onOpenPlatform'];
 }) {
   const acts = actions();
   const view = render(
@@ -142,6 +144,8 @@ function renderScreen(props: {
       statusRead={props.statusRead}
       topRead={props.topRead ?? { status: 'pending' }}
       machineSku={props.machineSku ?? null}
+      {...(props.onOpenNode !== undefined && { onOpenNode: props.onOpenNode })}
+      {...(props.onOpenPlatform !== undefined && { onOpenPlatform: props.onOpenPlatform })}
     />,
   );
   return { acts, view };
@@ -288,10 +292,17 @@ describe('OverviewScreen', () => {
     expect(failingPill?.textContent).toBe('FAILING');
   });
 
-  test('pending approvals show their raw details and ages, and no Review action', () => {
+  test('pending approvals lead the page in a warn banner with their raw details and ages, and no Review action', () => {
     const { acts, view } = renderScreen({
       statusRead: { status: 'ready', value: statusReadOf('status-approvals-pending') },
     });
+    // The banner is the page's first read: it precedes the whole summary-card grid.
+    const banner = screen.getByRole('region', { name: 'Approvals waiting' });
+    expect(banner.querySelector('.pill')?.getAttribute('data-tone')).toBe('warn');
+    expect(screen.getByText('2 plans are waiting for a decision')).toBeDefined();
+    const grid = view.container.querySelector('.overview-grid');
+    expect(grid).not.toBeNull();
+    expect(grid?.previousElementSibling).toBe(banner);
     const card = cardOf('Approvals');
     expect(card.querySelector('.card-note')?.textContent).toBe('2');
     expect(screen.getByText('2 waiting for a decision')).toBeDefined();
@@ -309,6 +320,14 @@ describe('OverviewScreen', () => {
     const { view } = renderScreen({
       statusRead: { status: 'ready', value: statusReadOf('status-plans-forbidden') },
     });
+    // The refusal leads in the banner with its own reason; the card keeps its unknown count.
+    const banner = screen.getByRole('region', { name: 'Approval state unknown' });
+    expect(banner.querySelector('.pill')?.getAttribute('data-tone')).toBe('warn');
+    expect(
+      within(banner).getByText(
+        'The plans were not read — Error from server (Forbidden): migrationplans.apprafter.io is forbidden',
+      ),
+    ).toBeDefined();
     const card = cardOf('Approvals');
     expect(card.querySelector('.card-note')?.textContent).toBe('?');
     expect(
@@ -355,6 +374,9 @@ describe('OverviewScreen', () => {
       '0 reporting problems or held',
     );
     expect(screen.getByText('No plans are waiting for a decision')).toBeDefined();
+    // A known zero is quiet: no approvals banner leads the page.
+    expect(screen.queryByRole('region', { name: 'Approvals waiting' })).toBeNull();
+    expect(screen.queryByRole('region', { name: 'Approval state unknown' })).toBeNull();
     expect(view.container.textContent ?? '').toContain(detail);
   });
 
@@ -644,8 +666,9 @@ describe('OverviewScreen', () => {
         machineSku={null}
       />,
     );
-    const approvals = () => cardOf('Approvals');
-    expect(within(approvals()).getAllByText('2023-11-14T19:13:20Z · 3 h ago')).toHaveLength(2);
+    // The waiting plans' ages live in the banner now, still against the supplied clock.
+    const banner = () => screen.getByRole('region', { name: 'Approvals waiting' });
+    expect(within(banner()).getAllByText('2023-11-14T19:13:20Z · 3 h ago')).toHaveLength(2);
     expect(first.container.querySelector('.page-actions')).toBeNull();
     const live = mock();
     first.rerender(
@@ -664,8 +687,8 @@ describe('OverviewScreen', () => {
         }
       />,
     );
-    expect(within(approvals()).getAllByText('2023-11-14T19:13:20Z · 2 d ago')).toHaveLength(2);
-    expect(within(approvals()).queryByText(/3 h ago/)).toBeNull();
+    expect(within(banner()).getAllByText('2023-11-14T19:13:20Z · 2 d ago')).toHaveLength(2);
+    expect(within(banner()).queryByText(/3 h ago/)).toBeNull();
     expect(first.container.querySelector('.page-actions')).not.toBeNull();
     const user = userEvent.setup();
     await user.click(screen.getByRole('button', { name: 'Own control' }));
@@ -871,5 +894,47 @@ describe('OverviewScreen', () => {
       'capacity 38.71 GiB · requested 0 B · in use 10.77 GiB',
     ]);
     expect(view.container.textContent ?? '').toContain('cx22');
+  });
+
+  test('a node name becomes an action only when the host gives one, and names its own node', async () => {
+    const inert = renderScreen({
+      statusRead: { status: 'ready', value: statusReadOf('status-healthy') },
+      topRead: { status: 'ready', value: topReadOf('top-measured-with-other') },
+    });
+    // No callback, no action invented: the name stays the row's plain text.
+    expect(screen.queryByRole('button', { name: 'solo-1' })).toBeNull();
+    inert.view.unmount();
+
+    const onOpenNode = mock();
+    renderScreen({
+      statusRead: { status: 'ready', value: statusReadOf('status-healthy') },
+      topRead: { status: 'ready', value: d5TopReadOf('top-multi-node-second-unmeasured') },
+      onOpenNode,
+    });
+    const table = screen.getByRole('table', { name: 'Nodes' });
+    expect(within(table).getByRole('button', { name: 'solo-1' })).toBeDefined();
+    expect(within(table).getByRole('button', { name: 'solo-2' })).toBeDefined();
+    // The non-first node is chosen by its own name, not by row position.
+    const user = userEvent.setup();
+    await user.click(within(table).getByRole('button', { name: 'solo-2' }));
+    expect(onOpenNode).toHaveBeenCalledTimes(1);
+    expect(onOpenNode).toHaveBeenCalledWith('solo-2');
+  });
+
+  test('the platform card offers its detail action only with a host callback, and the action names the page', async () => {
+    const inert = renderScreen({
+      statusRead: { status: 'ready', value: statusReadOf('status-healthy') },
+    });
+    expect(screen.queryByRole('button', { name: 'Platform details' })).toBeNull();
+    inert.view.unmount();
+
+    const onOpenPlatform = mock();
+    renderScreen({
+      statusRead: { status: 'ready', value: statusReadOf('status-healthy') },
+      onOpenPlatform,
+    });
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Platform details' }));
+    expect(onOpenPlatform).toHaveBeenCalledTimes(1);
   });
 });

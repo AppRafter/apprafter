@@ -7,7 +7,11 @@
 // neutral gap, never a healthy one. Every visible fact is the report's own: the health
 // verdict, the counts and the upgrade line are Core's summary carried unchanged, each
 // section refuses locally with its own structured detail, and the two successful top
-// absences stay distinct. The page owns no clock (ages come from the `now` prop), no query,
+// absences stay distinct. Pending or unknown approvals lead the page as a warn banner
+// before the summary cards (WI-964); the page's only actions are the host-injected
+// navigation callbacks (a node name opens the Nodes section with that node, the Platform
+// card opens the read-only Platform page) — absent callbacks leave plain text and no
+// invented action. The page owns no clock (ages come from the `now` prop), no query,
 // no effect and no transport; its one local state is expanding the capped attention list,
 // which makes no call. The optional `liveControl` is a header slot the host injects; its
 // absence invents no Live state.
@@ -47,6 +51,7 @@ import type { TopReport } from '../../ipc/generated/TopReport';
 import type { UiError } from '../../ipc/generated/UiError';
 import { relativeAge } from '../../state/ages';
 import { type AccessActions, AccessState, ReadErrorState } from '../access/AccessState';
+import './OverviewScreen.css';
 
 export interface OverviewScreenProps {
   /** The read target's name, for the access panels' titles. */
@@ -77,6 +82,18 @@ export interface OverviewScreenProps {
    * never guessed from a node's capacity.
    */
   readonly machineSku: string | null;
+  /**
+   * Opening one node by name from this page's Nodes table: the host's controlled navigation
+   * to the Nodes section of the same target tab. Absent (an unhooked pure preview), the node
+   * names stay plain text and no action is invented — the screen itself starts no query and
+   * no operation either way.
+   */
+  readonly onOpenNode?: (name: string) => void;
+  /**
+   * Opening the platform's own read-only page from the Platform card. Absent, the card
+   * offers no action.
+   */
+  readonly onOpenPlatform?: () => void;
   /** A header action slot the host injects; absent, it invents no Live state. */
   readonly liveControl?: ReactNode;
 }
@@ -236,14 +253,84 @@ function HealthCard({ health }: { health: Health }) {
   );
 }
 
+/**
+ * The approvals banner (WI-964): pending plans and unknown or refused approval states are the
+ * page's first read, ahead of every summary card — before a potentially long list of raw
+ * conditions. The words are the report's own: a pending state lists Core's plans with their
+ * raw facts, a refusal keeps its source detail, and a known zero answers null and stays the
+ * quiet Approvals card. The banner offers no action: a decision belongs to a later leaf,
+ * never a fake approval or a Review shortcut.
+ */
+function ApprovalsBanner({ plans, now }: { plans: Section<PendingPlans>; now: number }) {
+  if (plans.status === 'not_read') {
+    return (
+      <section className="overview-banner" data-tone="warn" aria-label="Approval state unknown">
+        <div className="overview-banner-head">
+          <StatusPill tone="warn" dot>
+            Unknown
+          </StatusPill>
+          <h2 className="overview-banner-title">Approval state is unknown</h2>
+        </div>
+        <p className="overview-banner-line">{`The plans were not read — ${detailOf(plans.error)}`}</p>
+      </section>
+    );
+  }
+  if (plans.status === 'not_checked') {
+    return (
+      <section className="overview-banner" data-tone="warn" aria-label="Approval state unknown">
+        <div className="overview-banner-head">
+          <StatusPill tone="warn" dot>
+            Unknown
+          </StatusPill>
+          <h2 className="overview-banner-title">Approval state is unknown</h2>
+        </div>
+        <p className="overview-banner-line">The plans were not checked in this read</p>
+      </section>
+    );
+  }
+  const waiting = plans.value.plans;
+  if (waiting.length === 0) {
+    // Known zero: the plans were read and none are waiting — quiet, the card alone.
+    return null;
+  }
+  return (
+    <section className="overview-banner" data-tone="warn" aria-label="Approvals waiting">
+      <div className="overview-banner-head">
+        <StatusPill tone="warn" dot>
+          Waiting
+        </StatusPill>
+        <h2 className="overview-banner-title">
+          {`${
+            waiting.length === 1 ? '1 plan is' : `${waiting.length} plans are`
+          } waiting for a decision`}
+        </h2>
+      </div>
+      <ol className="overview-plans">
+        {waiting.map((plan: PendingPlan) => (
+          <li
+            key={`${plan.namespace ?? UNKNOWN}/${plan.name ?? UNKNOWN}`}
+            className="overview-plan"
+          >
+            <span className="overview-plan-name">
+              {`${metaText(plan.namespace)}/${metaText(plan.name)}`}
+            </span>
+            <span className="overview-plan-facts">
+              {`classification ${plan.classification ?? UNKNOWN}`}
+            </span>
+            <span className="overview-plan-facts">{instantCell(plan.created, now)}</span>
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}
+
 function ApprovalsCard({
   plans,
   approvals,
-  now,
 }: {
   plans: Section<PendingPlans>;
   approvals: number | null;
-  now: number;
 }) {
   if (plans.status === 'not_read') {
     return (
@@ -269,25 +356,10 @@ function ApprovalsCard({
       </Card>
     );
   }
+  // The waiting plans' own details lead the page in the banner; the card keeps the count.
   return (
     <Card title="Approvals" note={note}>
       <LocalState>{`${approvals ?? '?'} waiting for a decision`}</LocalState>
-      <ol className="overview-plans">
-        {waiting.map((plan: PendingPlan) => (
-          <li
-            key={`${plan.namespace ?? UNKNOWN}/${plan.name ?? UNKNOWN}`}
-            className="overview-plan"
-          >
-            <span className="overview-plan-name">
-              {`${metaText(plan.namespace)}/${metaText(plan.name)}`}
-            </span>
-            <span className="overview-plan-facts">
-              {`classification ${plan.classification ?? UNKNOWN}`}
-            </span>
-            <span className="overview-plan-facts">{instantCell(plan.created, now)}</span>
-          </li>
-        ))}
-      </ol>
     </Card>
   );
 }
@@ -295,38 +367,44 @@ function ApprovalsCard({
 function PlatformCard({
   platform,
   summary,
+  onOpenPlatform,
 }: {
   platform: Section<PlatformStackView | null>;
   summary: StatusSummary;
+  onOpenPlatform: (() => void) | undefined;
 }) {
+  // The facts stay the report's own in every branch; the one action below is navigation to
+  // the platform's own read-only page, offered only when the host gave it.
+  let body: ReactNode;
   if (platform.status === 'not_read') {
-    return (
-      <Card title="Platform">
-        <LocalState>{`The platform stack was not read — ${detailOf(platform.error)}`}</LocalState>
-      </Card>
+    body = (
+      <LocalState>{`The platform stack was not read — ${detailOf(platform.error)}`}</LocalState>
     );
-  }
-  if (platform.status === 'not_checked') {
-    return (
-      <Card title="Platform">
-        <LocalState>The platform stack was not checked in this read</LocalState>
-      </Card>
-    );
-  }
-  const stack = platform.value;
-  if (stack === null) {
-    return (
-      <Card title="Platform">
-        <LocalState>No platform stack in this read: nothing is inferred here</LocalState>
-      </Card>
-    );
+  } else if (platform.status === 'not_checked') {
+    body = <LocalState>The platform stack was not checked in this read</LocalState>;
+  } else {
+    const stack = platform.value;
+    if (stack === null) {
+      body = <LocalState>No platform stack in this read: nothing is inferred here</LocalState>;
+    } else {
+      body = (
+        <>
+          <CardRow label="Current version" value={stack.versions.current ?? NOT_REPORTED} />
+          <CardRow label="Target version" value={stack.versions.target ?? NOT_REPORTED} />
+          {summary.upgradeAvailable !== null && (
+            <CardRow label="Upgrade available (reported)" value={summary.upgradeAvailable} />
+          )}
+        </>
+      );
+    }
   }
   return (
     <Card title="Platform">
-      <CardRow label="Current version" value={stack.versions.current ?? NOT_REPORTED} />
-      <CardRow label="Target version" value={stack.versions.target ?? NOT_REPORTED} />
-      {summary.upgradeAvailable !== null && (
-        <CardRow label="Upgrade available (reported)" value={summary.upgradeAvailable} />
+      {body}
+      {onOpenPlatform !== undefined && (
+        <p className="overview-platform-open">
+          <Button onClick={onOpenPlatform}>Platform details</Button>
+        </p>
       )}
     </Card>
   );
@@ -703,11 +781,13 @@ function NodesTable({
   machineSku,
   cpuMemAbsent,
   diskAbsent,
+  onOpenNode,
 }: {
   nodes: Array<NodeReport>;
   machineSku: string | null;
   cpuMemAbsent: string | null;
   diskAbsent: string | null;
+  onOpenNode: ((name: string) => void) | undefined;
 }) {
   return (
     <>
@@ -728,7 +808,18 @@ function NodesTable({
               const state = node.ready ? 'Ready' : 'NotReady';
               return (
                 <tr key={node.name}>
-                  <td>{node.name}</td>
+                  <td>
+                    {onOpenNode === undefined ? (
+                      node.name
+                    ) : (
+                      // The node's own name is the action's accessible name: choosing it asks
+                      // the host to open that node in the Nodes section. The row's facts are
+                      // never replaced or reclassified by the action.
+                      <Button variant="ghost" size={26} onClick={() => onOpenNode(node.name)}>
+                        {node.name}
+                      </Button>
+                    )}
+                  </td>
                   <td>{machineSku ?? UNKNOWN}</td>
                   <td>{node.cordoned ? `${state} · cordoned` : state}</td>
                   <td>
@@ -773,9 +864,11 @@ function ResourcesCard({ top }: { top: OverviewScreenProps['topRead'] }) {
 function NodesCard({
   top,
   machineSku,
+  onOpenNode,
 }: {
   top: OverviewScreenProps['topRead'];
   machineSku: string | null;
+  onOpenNode: ((name: string) => void) | undefined;
 }) {
   const view = topViewOf(top);
   return (
@@ -787,6 +880,7 @@ function NodesCard({
           machineSku={machineSku}
           cpuMemAbsent={view.report.cpuMemAbsent}
           diskAbsent={view.report.diskAbsent}
+          onOpenNode={onOpenNode}
         />
       )}
     </Card>
@@ -798,31 +892,43 @@ function Facts({
   topRead,
   machineSku,
   now,
+  onOpenNode,
+  onOpenPlatform,
 }: {
   report: StatusReport;
   topRead: OverviewScreenProps['topRead'];
   machineSku: string | null;
   now: number;
+  onOpenNode: ((name: string) => void) | undefined;
+  onOpenPlatform: (() => void) | undefined;
 }) {
   return (
-    <div className="overview-grid">
-      <HealthCard health={report.summary.health} />
-      <ApprovalsCard plans={report.plans} approvals={report.summary.approvals} now={now} />
-      <PlatformCard platform={report.platform} summary={report.summary} />
-      <BackupsCard backups={report.backups} platform={report.platform} now={now} />
-      <div className="overview-wide">
-        <ConditionsCard platform={report.platform} now={now} />
+    <>
+      {/* The approvals lead: pending plans or the unknown reason, before every summary card. */}
+      <ApprovalsBanner plans={report.plans} now={now} />
+      <div className="overview-grid">
+        <HealthCard health={report.summary.health} />
+        <ApprovalsCard plans={report.plans} approvals={report.summary.approvals} />
+        <PlatformCard
+          platform={report.platform}
+          summary={report.summary}
+          onOpenPlatform={onOpenPlatform}
+        />
+        <BackupsCard backups={report.backups} platform={report.platform} now={now} />
+        <div className="overview-wide">
+          <ConditionsCard platform={report.platform} now={now} />
+        </div>
+        <div className="overview-wide">
+          <ApplicationsCard apps={report.apps} problemApps={report.summary.problemApps} now={now} />
+        </div>
+        <div className="overview-wide">
+          <ResourcesCard top={topRead} />
+        </div>
+        <div className="overview-wide">
+          <NodesCard top={topRead} machineSku={machineSku} onOpenNode={onOpenNode} />
+        </div>
       </div>
-      <div className="overview-wide">
-        <ApplicationsCard apps={report.apps} problemApps={report.summary.problemApps} now={now} />
-      </div>
-      <div className="overview-wide">
-        <ResourcesCard top={topRead} />
-      </div>
-      <div className="overview-wide">
-        <NodesCard top={topRead} machineSku={machineSku} />
-      </div>
-    </div>
+    </>
   );
 }
 
@@ -834,6 +940,8 @@ function StatusBody({
   statusRead,
   topRead,
   machineSku,
+  onOpenNode,
+  onOpenPlatform,
 }: OverviewScreenProps) {
   if (statusRead.status === 'pending') {
     return <StatePanel icon={SpinnerGapIcon} spin title="Reading status…" />;
@@ -873,7 +981,16 @@ function StatusBody({
       />
     );
   }
-  return <Facts report={value.report} topRead={topRead} machineSku={machineSku} now={now} />;
+  return (
+    <Facts
+      report={value.report}
+      topRead={topRead}
+      machineSku={machineSku}
+      now={now}
+      onOpenNode={onOpenNode}
+      onOpenPlatform={onOpenPlatform}
+    />
+  );
 }
 
 export function OverviewScreen(props: OverviewScreenProps) {
