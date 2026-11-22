@@ -768,9 +768,9 @@ describe('OverviewScreen', () => {
     ]);
     // The shared totals and buckets stay the read's own numbers, known zeros included.
     const text = view.container.textContent ?? '';
-    expect(text).toContain('requested 0.4 cores · in use 0.009 cores');
-    expect(text).toContain('requested 704 MiB · in use 60 MiB');
-    expect(text).toContain('requested 0 B · in use 1.5 MiB');
+    expect(text).toContain('requested 0.4 cores · used by pods 0.009 cores');
+    expect(text).toContain('requested 704 MiB · used by pods 60 MiB');
+    expect(text).toContain('requested 0 B · used by pods 1.5 MiB');
     // Nothing was coerced: no unknown became 0 or '?', no arithmetic invented a fact.
     expect(text.includes('?')).toBe(false);
     expect(text.includes('NaN')).toBe(false);
@@ -804,7 +804,7 @@ describe('OverviewScreen', () => {
     // A metrics join miss is the read's own gap, not the inspection name guard's wording.
     expect(text.includes('inspection')).toBe(false);
     // The measured totals beside the unmeasured row stay the read's own.
-    expect(text).toContain('requested 0.4 cores · in use 0.009 cores');
+    expect(text).toContain('requested 0.4 cores · used by pods 0.009 cores');
   });
 
   test('the D5 zero-capacity read shows Rust’s own zeros with no NaN, Infinity or pretend unknown', () => {
@@ -825,8 +825,8 @@ describe('OverviewScreen', () => {
     ]);
     expect((table.textContent ?? '').includes('—')).toBe(false);
     const text = view.container.textContent ?? '';
-    expect(text).toContain('requested 0 cores · in use 0 cores');
-    expect(text).toContain('requested 0 B · in use 0 B');
+    expect(text).toContain('requested 0 cores · used by pods 0 cores');
+    expect(text).toContain('requested 0 B · used by pods 0 B');
     expect(text.includes('NaN')).toBe(false);
     expect(text.includes('Infinity')).toBe(false);
     // The formatter's nonfinite word is lowercase 'unknown'; the capital Unknown here is only

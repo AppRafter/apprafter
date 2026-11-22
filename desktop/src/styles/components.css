@@ -1744,10 +1744,6 @@
   border-radius: var(--r-4);
 }
 
-.resource-legend-key[data-bucket="platform"]::before {
-  background: var(--seg-platform);
-}
-
 .resource-legend-key[data-bucket="integrated"]::before {
   background: var(--seg-data);
 }
@@ -1756,8 +1752,25 @@
   background: var(--seg-apps);
 }
 
-.resource-legend-key[data-bucket="other"]::before {
-  background: var(--fg-faint);
+/* Platform and Other carry non-color cues as well as their colors, so either bucket stays
+   identifiable in both themes and for color-blind eyes. Platform's fill is dotted: the holes
+   are the track's own --surface-2, so the dots are visible wherever the segment sits, in dark
+   and light alike. Other keeps its neutral fill and a stripe, so an unfamiliar namespace is
+   visibly the odd one out without a new palette entry. One grouped rule per bucket keeps the
+   cue identical on the bar, the legend key and the breakdown swatch. */
+.resource-bar-seg[data-bucket="platform"],
+.resource-legend-key[data-bucket="platform"]::before,
+.resource-bar-breakdown li[data-bucket="platform"]::before {
+  background-color: var(--seg-platform);
+  background-image: radial-gradient(circle, var(--surface-2) 1px, transparent 1.4px);
+  background-size: 5px 5px;
+}
+
+.resource-bar-seg[data-bucket="other"],
+.resource-legend-key[data-bucket="other"]::before,
+.resource-bar-breakdown li[data-bucket="other"]::before {
+  background-color: var(--fg-faint);
+  background-image: repeating-linear-gradient(135deg, rgb(0 0 0 / 25%) 0 3px, transparent 3px 6px);
 }
 
 .resource-bar-row {
@@ -1801,10 +1814,6 @@
   height: 100%;
 }
 
-.resource-bar-seg[data-bucket="platform"] {
-  background: var(--seg-platform);
-}
-
 .resource-bar-seg[data-bucket="integrated"] {
   background: var(--seg-data);
 }
@@ -1813,22 +1822,105 @@
   background: var(--seg-apps);
 }
 
-/* Other keeps a neutral fill and carries a stripe, so an unfamiliar namespace is visibly the
-   odd one out in both themes without a new palette entry. */
-.resource-bar-seg[data-bucket="other"] {
-  background-color: var(--fg-faint);
-  background-image: repeating-linear-gradient(135deg, rgb(0 0 0 / 25%) 0 3px, transparent 3px 6px);
+/* The per-row request breakdown: each bucket named and numbered in text, with the same
+   swatch cue as the bar above it, so a segment is never identifiable by color alone. */
+.resource-bar-breakdown {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  min-width: 0;
 }
 
-.resource-bar-tick {
+.resource-bar-breakdown li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--fg-faint);
+  font: 400 var(--fs-11-5) var(--font-mono);
+}
+
+.resource-bar-breakdown li::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: var(--r-4);
+}
+
+.resource-bar-breakdown li[data-bucket="integrated"]::before {
+  background: var(--seg-data);
+}
+
+.resource-bar-breakdown li[data-bucket="applications"]::before {
+  background: var(--seg-apps);
+}
+
+/* The measured half: in use drawn against allocatable — Core's free is allocatable minus
+   in use, so allocatable, not capacity, is the denominator — with every labelled number in
+   text beside its row. The graphic draws only on a complete read; a withheld sum leaves no
+   bar at all, so an absence can never read as an empty zero, and the footnotes carry the
+   read's own reason or the wire's own unmeasured count. */
+.resource-measured {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.resource-measured-title {
+  margin: 0;
+  color: var(--fg-muted);
+  font: 500 var(--fs-12-5) var(--font-mono);
+}
+
+.resource-measured-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.resource-measured-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px 12px;
+  min-width: 0;
+}
+
+.resource-measured-name {
+  font: 500 var(--fs-12-5) var(--font-mono);
+}
+
+.resource-measured-numbers {
+  min-width: 0;
+  color: var(--fg-muted);
+  font: 400 var(--fs-11-5) var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.resource-measured-track {
+  position: relative;
+  height: 10px;
+  overflow: hidden;
+  border-radius: var(--r-4);
+  background: var(--surface-2);
+  min-width: 0;
+}
+
+/* The fill is the measured in-use share; the track behind it is the allocatable remainder. */
+.resource-measured-fill {
   position: absolute;
-  top: 0;
-  bottom: 0;
-  width: 2px;
-  background: var(--fg);
-  transform: translateX(-50%);
+  inset: 0 auto 0 0;
+  background: var(--accent);
 }
 
+/* The ambiguous white usage tick is gone: measured use lives in the titled table's own
+   In-use column, never as an unexplained mark on a request-share bar. */
 .resource-bar-reason,
 .resource-bars-facts {
   margin: 0;
