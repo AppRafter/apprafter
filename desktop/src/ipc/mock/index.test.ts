@@ -5,18 +5,20 @@ import { clearMocks } from '@tauri-apps/api/mocks';
 import { settleIpc } from '../../test/settle';
 import * as api from '../api';
 import { IpcError } from '../api';
-import { onLockChanged, onTrayChanged } from '../events';
+import { onLockChanged, onTrayChanged, onWindowVisibility } from '../events';
 import { ALLOWED_WHILE_LOCKED, type COMMANDS } from '../generated/commands';
 import { DESKTOP_ERROR_CODES } from '../generated/errors';
 import type { LockState } from '../generated/LockState';
 import type { OpEvent } from '../generated/OpEvent';
 import type { ToolId } from '../generated/ToolId';
 import { HETZNER_TOKEN_LEN } from '../generated/target';
+import type { WindowVisibility } from '../generated/WindowVisibility';
 import {
   installMockIpc,
   MOCK_BACKOFF,
   MOCK_PAM_SAYS,
   MOCK_PASSWORD,
+  type MockD5Harness,
   mockOptionsFromUrl,
   mockTray,
 } from './index';
@@ -308,6 +310,46 @@ describe('installMockIpc', () => {
     expect(fresh).toBe(2);
     await api.trayNoticeReady(fresh);
     await settle();
+    unlisten();
+  });
+
+  test('window_ready replays the shown window’s snapshot after the listener, as reveal publishes', async () => {
+    installMockIpc();
+    const heard: WindowVisibility[] = [];
+    const unlisten = await onWindowVisibility((visibility) => heard.push(visibility));
+    // The demo window is naturally shown and minimized stays the unsupported ask's null:
+    // the replay is the fact the B81 gate waits for, so a page's reads ride it with no
+    // harness poke — the native reveal's publish at its answer.
+    await api.windowReady();
+    expect(heard).toEqual([{ visible: true, minimized: null }]);
+    unlisten();
+  });
+
+  test('a window the harness hid before window_ready replays hidden, never an invented show', async () => {
+    installMockIpc();
+    const harness = (window as unknown as { __mockD5?: MockD5Harness }).__mockD5;
+    if (harness === undefined) throw new Error('the mock IPC harness is not installed');
+    await harness.setWindowVisible(false);
+    const heard: WindowVisibility[] = [];
+    const unlisten = await onWindowVisibility((visibility) => heard.push(visibility));
+    await api.windowReady();
+    expect(heard).toEqual([{ visible: false, minimized: null }]);
+    unlisten();
+  });
+
+  test('?window=hidden starts the replay at the native pre-reveal state; the show is a fact', async () => {
+    installMockIpc(mockOptionsFromUrl('?window=hidden'));
+    const harness = (window as unknown as { __mockD5?: MockD5Harness }).__mockD5;
+    if (harness === undefined) throw new Error('the mock IPC harness is not installed');
+    const heard: WindowVisibility[] = [];
+    const unlisten = await onWindowVisibility((visibility) => heard.push(visibility));
+    await api.windowReady();
+    expect(heard).toEqual([{ visible: false, minimized: null }]);
+    // The show's own emit rides the same wire; only the replays are this test's subject.
+    await harness.setWindowVisible(true);
+    heard.length = 0;
+    await api.windowReady();
+    expect(heard).toEqual([{ visible: true, minimized: null }]);
     unlisten();
   });
 

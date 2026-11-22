@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
-// The one repeatable D.5 screen check (WI-966): the existing bun suite, then the existing
-// mock-Shell browser spec (`e2e/d5-read-screens.spec.ts`) on the chromium-dark project —
-// the integration gate. No framework: two child processes, inherited output, and a non-zero
-// exit the moment a step fails.
+// The one repeatable D.5 screen check (WI-966, WI-975): the existing bun suite, then the
+// existing mock-Shell browser specs — `e2e/d5-read-screens.spec.ts` (the read screens and
+// their driver cases) and `e2e/d5-layout.spec.ts` (the shell frame's scroll/insets geometry) —
+// on the chromium-dark project, the integration gate. No framework: two child processes,
+// inherited output, and a non-zero exit the moment a step fails.
 //
 // Browser prerequisite, declared and fail-closed: the browser step needs a Chromium. Set
 // `D5_CHROMIUM_EXECUTABLE` to a local Chromium build (offline sandboxes: no installs, no
@@ -61,14 +62,18 @@ if (chromiumPath !== undefined) {
   env.D5_CHROMIUM_EXECUTABLE = chromiumPath;
 }
 run(
-  'browser gate (mock-Shell D5 spec, chromium-dark)',
+  'browser gate (mock-Shell D5 specs, chromium-dark)',
   'node',
   [
     playwright,
     'test',
     '-c',
     'e2e/playwright.config.ts',
+    // The explicit file set (WI-975): the read-screens spec and the layout spec. Never a
+    // broad filter — a testMatch wide enough to catch both would also run standalone proof
+    // scripts that this gate does not cover.
     'e2e/d5-read-screens.spec.ts',
+    'e2e/d5-layout.spec.ts',
     '--project=chromium-dark',
   ],
   env,

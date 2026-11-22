@@ -38,9 +38,14 @@ export async function buildDriver(
 
   const mount = async (): Promise<void> => {
     if (closed) return;
+    // `window=hidden`: the contract oracles below count exact read ids and starts, so the
+    // page starts the window hidden — the native pre-reveal state, replayed by window_ready
+    // — and mount's explicit show is the one gate-opening event. Without it dev's
+    // StrictMode remount would add a start-cancel-restart pair to every mount's trace once
+    // the gate opens there, and the ids the cases bind would be remount-dependent.
     const query = holdMode
-      ? '?theme=dark&auth=os&opDelayMs=600000&holdReads=status,top&refresh=60'
-      : '?theme=dark&auth=os&opDelayMs=600000';
+      ? '?theme=dark&auth=os&opDelayMs=600000&holdReads=status,top&refresh=60&window=hidden'
+      : '?theme=dark&auth=os&opDelayMs=600000&window=hidden';
     if (page.url() === 'about:blank') {
       await page.goto(`/${query}`);
       await page.getByRole('heading', { name: 'AppRafter is locked' }).waitFor();
@@ -84,7 +89,8 @@ export async function buildDriver(
       await page.getByRole('button', { name: `Open ${TARGET}` }).click();
     }
     await page.getByRole('heading', { level: 1, name: 'Overview' }).waitFor();
-    // The window's show publishes its snapshot (WI-814's replay): the real event path.
+    // The case's explicit show (the `window=hidden` start): the gate opens here, after the
+    // mount's effects settled, so the reads the trace binds start on this one real event.
     await call<void>(page, 'setWindowVisible', [true]);
     await page.getByRole('heading', { level: 1, name: 'Overview' }).waitFor();
     // A held read the mount itself started is the harness's to settle: its genuine fixture

@@ -258,6 +258,12 @@ nix develop .#desktop --command ./desktop/target/release/apprafter-desktop
 Start it through the dev shell, which provides its libraries, GIO modules and GSettings
 schemas. Started any other way, it may stop with `error while loading shared libraries`.
 
+Use the release build above for your own targets. The Nix shell supplies the libraries; the
+**build profile** controls live reads. `just desktop-dev`, `--debug` builds and builds with the
+`test-build` feature allow cluster reads and notification checks only for target stores inside
+`APPRAFTER_SANDBOX`. If it is unset, those builds show “Live reads are off in this build”
+before contacting a cluster. An ordinary release build needs no sandbox variable.
+
 #### A launcher and the window icon
 
 Nothing above installs a launcher. On Wayland the window and its taskbar entry then show a
@@ -633,10 +639,12 @@ cd desktop
 bun run check:d5    # the bun suite + the browser integration gate
 ```
 
-The gate is the Playwright D5 screen spec on Chromium (dark theme): the real app in a
-browser over the mock IPC — unlock, tabs, section cycles, read failures kept local, pause
-and manual refresh with the read's own age, the hidden-window pause, the approvals banner
-and the node drill-down, and recovery after a refused read. It needs a Chromium: Playwright's
+The gate is the Playwright D5 screen specs on Chromium (dark theme): the read-screens spec
+and the layout spec — the real app in a browser over the mock IPC — unlock, tabs, section
+cycles, read failures kept local, pause and manual refresh with the read's own age, the
+hidden-window pause, the approvals banner, the node drill-down, recovery after a refused
+read, and the shell frame's measured geometry (the content scrolls alone, the sidebar stays
+put, the cards keep readable insets). It needs a Chromium: Playwright's
 own (`npx playwright install chromium`), or, offline with no installs, set
 `D5_CHROMIUM_EXECUTABLE` to a local Chromium build. The gate covers the browser app on
 mocked data only — the native window (tray, OS notifications, real sign-in), a real cluster

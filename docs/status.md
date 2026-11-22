@@ -257,7 +257,9 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > a Chromium browser gate that drives the real Shell over the mock IPC: unlock, tabs and
 > section cycles along the sidebar, the waiting-approvals banner, the drill-down to a chosen
 > node, pause and manual refresh with the last-successful-read age, the truthful
-> Paused indication on a hidden window, and recovery after a refused read. The gate covers
+> Paused indication on a hidden window, recovery after a refused read, and the shell
+> frame's own layout geometry (independent content scroll, stationary sidebar, readable
+> card insets). The gate covers
 > the browser app on mocked data only — the native tray, OS notifications and real sign-in
 > are verified separately — and the WebKit browser projects run only where Playwright's own
 > browsers are installed.

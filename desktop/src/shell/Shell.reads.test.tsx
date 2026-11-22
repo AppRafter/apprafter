@@ -164,14 +164,34 @@ describe('the read screens in the actual App (WI-816)', () => {
   });
 
   test('an unknown window starts no reads; the native snapshot does, and the screens mount', async () => {
+    // Hold the mock's window_ready replay: until the native snapshot is delivered, the
+    // facts stay unknown — the invariant this test owns (B81) — and the gates answer
+    // closed. Releasing it makes the replay the snapshot the first reads ride, exactly as
+    // the real reveal publishes at its answer.
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => unknown };
+      }
+    ).__TAURI_INTERNALS__;
+    const invoke = internals.invoke;
+    let release: (() => void) | null = null;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    internals.invoke = (cmd, args) => {
+      if (cmd === 'window_ready') return released.then(() => invoke.call(internals, cmd, args));
+      return invoke.call(internals, cmd, args);
+    };
     const user = await boot();
     await openTab(user, 'prod-eu');
     await settleIpc();
     // The OS has said nothing yet: the gates are closed and no fact is claimed.
     expect(count('cluster_status')).toBe(0);
     expect(count('cluster_top')).toBe(0);
-    await setVisible(true);
-    await until('the first reads ride the snapshot', () => count('cluster_status') >= 1);
+    await act(async () => {
+      release?.();
+    });
+    await until('the first reads ride the window_ready replay', () => count('cluster_status') >= 1);
     await settleIpc();
     expect(count('cluster_top')).toBeGreaterThanOrEqual(1);
     // prod-eu's genuine fixture facts: the Overview's own health verdict.

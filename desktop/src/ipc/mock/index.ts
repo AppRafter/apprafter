@@ -100,6 +100,14 @@ export interface MockOptions {
    * for exactly the kinds its scenario must hold.
    */
   readonly holdReads?: readonly ('status' | 'top' | 'platform')[];
+  /**
+   * `hidden`: the demo window starts hidden — the native window's own pre-reveal state — so
+   * `window_ready` replays hidden and the page's reads stay gated until an explicit show.
+   * Nothing passes it for the ordinary demo; a contract case whose oracle counts exact read
+   * starts asks for it, because dev's StrictMode remount would add a start-cancel-restart
+   * pair to every mount's trace once the gate opens there.
+   */
+  readonly window?: 'hidden';
 }
 
 const OSES: readonly Os[] = ['windows', 'macos', 'linux'];
@@ -117,8 +125,8 @@ const SESSION_EVENTS: Record<MockSession, SessionEvents> = {
 
 /**
  * `?os=windows|macos|linux&theme=system|light|dark&auth=os|pam&session=both|lock|sleep|none`
- * `&tools=missing|found&secrets=files|locking|locked|unlocking&vault=lost`; an unknown value
- * throws.
+ * `&tools=missing|found&secrets=files|locking|locked|unlocking&vault=lost&window=hidden`; an
+ * unknown value throws.
  */
 export function mockOptionsFromUrl(search: string): MockOptions {
   const params = new URLSearchParams(search);
@@ -155,6 +163,7 @@ export function mockOptionsFromUrl(search: string): MockOptions {
     throw new Error(`mock IPC: ?opDelayMs=${delay} is not a millisecond count`);
   }
   const refresh = pick('refresh', ['5', '15', '30', '60'] as const);
+  const shown = pick('window', ['hidden'] as const);
   return {
     ...(os && { os }),
     ...(theme && { theme }),
@@ -166,6 +175,7 @@ export function mockOptionsFromUrl(search: string): MockOptions {
     ...(holdReads && { holdReads }),
     ...(opDelayMs !== undefined && { opDelayMs }),
     ...(refresh && { refresh }),
+    ...(shown && { window: shown }),
   };
 }
 
@@ -315,7 +325,10 @@ export interface MockD5Harness {
     target: string,
     partial: Partial<{ status: string; top: string; platform: string; node: string }>,
   ) => void;
-  /** The window's visibility along the real event path; minimized stays unknown (null). */
+  /**
+   * The window's visibility along the real event path; `window_ready` replays the last
+   * fact (a fresh install is shown), and minimized stays unknown (null).
+   */
   readonly setWindowVisible: (visible: boolean) => Promise<void>;
   /** Settle one held read or held operation; an unknown id is inert. */
   readonly settle: (
@@ -453,6 +466,12 @@ export function installMockIpc(options: MockOptions = {}): void {
 
   // The window, as far as the title bar can tell: maximized or not, and a resize event.
   let maximized = false;
+  // The window's visibility facts (§4.12, B81), as far as this browser can say: the demo
+  // window is naturally shown (`?window=hidden` asks the native pre-reveal state instead),
+  // and the harness's sets are the later facts. `window_ready` replays them as the native
+  // reveal publishes at its answer (src-tauri window_visibility.rs), so the page's gate
+  // opens with no harness poke — and a hidden window replays hidden, never an invented show.
+  let windowShown = options.window !== 'hidden';
   const toggleMaximize = async () => {
     maximized = !maximized;
     await emit('tauri://resize', { width: 1280, height: 800 });
@@ -523,7 +542,10 @@ export function installMockIpc(options: MockOptions = {}): void {
       // stringly (evaluate crosses it untyped). Genuine pack answers, routed, never rebuilt.
       mockD5().cases.set(target, { ...PROD_EU_CASES, ...partial } as Cases);
     },
-    setWindowVisible: (visible) => emit(WINDOW_VISIBILITY, { visible, minimized: null }),
+    setWindowVisible: (visible) => {
+      windowShown = visible;
+      return emit(WINDOW_VISIBILITY, { visible, minimized: null });
+    },
     settle: (id, outcome) => {
       const readId = Number(id);
       if (!Number.isSafeInteger(readId) || readId < 0) return;
@@ -625,7 +647,14 @@ export function installMockIpc(options: MockOptions = {}): void {
       return null;
     },
     ...engine.handlers,
-    window_ready: () => null,
+    // As Rust's reveal: the answer shows the window and publishes the visibility snapshot on
+    // the frozen event. The page calls this only after its listener registered (reveal awaits
+    // registration), so the replay lands: a naturally shown window's reads start with no
+    // harness poke, and a window the harness hid replays hidden — the facts, never a show.
+    window_ready: async () => {
+      await emit(WINDOW_VISIBILITY, { visible: windowShown, minimized: null });
+      return null;
+    },
     theme_apply: () => null,
     ...d3,
     ...lockStore.handlers,
