@@ -4,9 +4,11 @@
 // pack's own completed `Outcome<NodeStatus>` values (a guard narrows, nothing is rebuilt),
 // and every id list is asserted equal to Object.keys of its pack map, so a future fixture
 // addition can never silently drop coverage. No envelope, report, error or outcome object is
-// ever built here — the only literals are the screen's local UI phase metadata, the spies and
-// machineSku:null. The clock is a fixed offset from the pack's own receipt time, never wall
-// time, and no test starts, subscribes to or cancels any operation.
+// ever built here — the only literals are the screen's local UI phase metadata, the spies,
+// machineSku:null, and the focused pack-derived variants that replace exactly the node list
+// under test (every other fact stays the pack's own). The clock is a fixed offset from the
+// pack's own receipt time, never wall time, and no test starts, subscribes to or cancels any
+// operation.
 import { describe, expect, mock, test } from 'bun:test';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -15,8 +17,11 @@ import { formatBytes, formatCpu } from '../../components/resourceQuantity';
 import { D5_MATRIX_FIXTURES } from '../../ipc/generated/fixtures/d5-matrix';
 import { D5_REACH_FIXTURES } from '../../ipc/generated/fixtures/d5-reach';
 import { H1_SCREEN_FIXTURES } from '../../ipc/generated/fixtures/h1-screens';
+import type { LiveRead } from '../../ipc/generated/LiveRead';
 import type { NodeStatus } from '../../ipc/generated/NodeStatus';
 import type { Outcome } from '../../ipc/generated/Outcome';
+import type { TopRead } from '../../ipc/generated/TopRead';
+import type { TopReport } from '../../ipc/generated/TopReport';
 import { decodeNodeOutcome } from '../../ipc/nodeOutcome';
 import type { AccessActions } from '../access/AccessState';
 import { type NodeInspectionView, NodesScreen, type NodesScreenProps } from './NodesScreen';
@@ -70,6 +75,22 @@ function topReadOf(id: TopFixtureId) {
   const read = pack.top[id];
   if (read === undefined) throw new Error(`${id} is a top catalog id`);
   return read;
+}
+
+/**
+ * A focused variant of the pack's own reached top read: every fact stays the pack's, and only
+ * the node list under test is replaced. No fixture is rewritten and nothing is invented — the
+ * variant exists so the empty-list branch the catalog has no fixture of its own for still runs
+ * against pack facts.
+ */
+function topVariantOf(id: TopFixtureId, nodes: TopReport['nodes']): LiveRead<TopRead> {
+  const read = topReadOf(id);
+  if (read.reach.status !== 'reached') throw new Error(`${id} is a reached read`);
+  if (read.report === null || read.report.status !== 'report') {
+    throw new Error(`${id} carries a report`);
+  }
+  const report: TopReport = { ...read.report.report, nodes };
+  return { ...read, report: { ...read.report, report } };
 }
 
 function nodeOutcomeOf(id: NodeFixtureId): Outcome<NodeStatus> {
@@ -545,6 +566,38 @@ describe('NodesScreen', () => {
     rerender({ topRead: readyTop });
     expect(select).toHaveBeenCalledTimes(1);
     expect(refresh).not.toHaveBeenCalled();
+  });
+
+  test('an empty node list is its own absence, apart from a vanished choice, and invents no substitute', () => {
+    const empty: NodesScreenProps['topRead'] = {
+      status: 'ready',
+      value: topVariantOf('top-measured-with-other', []),
+    };
+    const first = renderNodes({ topRead: empty });
+    expect(screen.getByRole('heading', { name: 'The report’s node list is empty' })).toBeDefined();
+    // The empty list is not worded as a vanished choice, and no chooser is invented for it.
+    expect(
+      screen.queryByRole('heading', { name: 'The chosen node is not in this read' }),
+    ).toBeNull();
+    expect(screen.queryByRole('radiogroup', { name: 'Node' })).toBeNull();
+    expect(first.select).not.toHaveBeenCalled();
+    // The target-wide inspection stays below the empty list: it reads the machine, not a node.
+    expect(
+      within(cardOf('Node inspection')).getByText(
+        'Target-wide — the inspection reads the target machine, not one node.',
+      ),
+    ).toBeDefined();
+    first.view.unmount();
+
+    // A chosen node held while the list empties changes the wording not at all: the empty
+    // list is what is said, and no other node's facts are switched to.
+    const held = renderNodes({ topRead: empty, selectedNode: 'solo-1' });
+    expect(screen.getByRole('heading', { name: 'The report’s node list is empty' })).toBeDefined();
+    expect(
+      screen.queryByRole('heading', { name: 'The chosen node is not in this read' }),
+    ).toBeNull();
+    expect(held.select).not.toHaveBeenCalled();
+    held.view.unmount();
   });
 
   test('a full completed inspection shows the active verdict, all eight raw fields with their sources, and its checked age', async () => {

@@ -8,7 +8,10 @@
 // green/red, and nothing here counts, filters or ages out anything. The page owns no clock
 // (ages come from the `now` prop), no queries, no effects and no actions of its own — changes
 // arrive in a later slice. The optional `liveControl` is a header slot the host injects; its
-// absence invents no Live state.
+// absence invents no Live state. An empty Conditions, History or Components section says so in
+// its own table — bare headers are never left for the operator to interpret — and Components
+// keeps the stack's held overrides visible when versions were not reported, saying which is
+// which.
 import type { ReactNode } from 'react';
 import { Card } from '../../components/Card';
 import { SpinnerGapIcon } from '../../components/icons';
@@ -45,6 +48,17 @@ export interface PlatformScreenProps {
 }
 
 const NOT_REPORTED = 'Not reported';
+
+/** One explicit absence sentence inside a table's own columns — never bare headers. */
+function EmptyRow({ span, text }: { span: number; text: string }) {
+  return (
+    <tr>
+      <td colSpan={span} className="data-table-empty">
+        {text}
+      </td>
+    </tr>
+  );
+}
 
 /** A reported string, or its honest absence — never an empty cell that reads as a zero. */
 function reported(value: string | null): string {
@@ -132,6 +146,7 @@ function DefaultsCard({ stack }: { stack: PlatformDetail }) {
 }
 
 function ConditionsCard({ stack, now }: { stack: PlatformDetail; now: number }) {
+  const conditions = stack.view.conditions;
   return (
     <Card title="Conditions" note="Not current: left on the stack by a newer release">
       <div className="data-table-scroll">
@@ -147,21 +162,27 @@ function ConditionsCard({ stack, now }: { stack: PlatformDetail; now: number }) 
             </tr>
           </thead>
           <tbody>
-            {stack.view.conditions.map((condition: ConditionView) => (
-              <tr key={condition.type}>
-                <td>
-                  {condition.type}
-                  {condition.notCurrent && (
-                    <span className="platform-not-current">Not current</span>
-                  )}
-                </td>
-                <td>{condition.status}</td>
-                <td>{condition.reason}</td>
-                <td>{condition.message}</td>
-                <td>{polarityText(condition.polarity)}</td>
-                <td>{instantCell(condition.lastTransition, now)}</td>
-              </tr>
-            ))}
+            {conditions.length === 0 ? (
+              // An empty conditions list says so in the table's own columns; bare headers
+              // would read as a broken table, not as an honest absence.
+              <EmptyRow span={6} text="No conditions were carried in this report." />
+            ) : (
+              conditions.map((condition: ConditionView) => (
+                <tr key={condition.type}>
+                  <td>
+                    {condition.type}
+                    {condition.notCurrent && (
+                      <span className="platform-not-current">Not current</span>
+                    )}
+                  </td>
+                  <td>{condition.status}</td>
+                  <td>{condition.reason}</td>
+                  <td>{condition.message}</td>
+                  <td>{polarityText(condition.polarity)}</td>
+                  <td>{instantCell(condition.lastTransition, now)}</td>
+                </tr>
+              ))
+            )}
           </tbody>
         </table>
       </div>
@@ -170,11 +191,16 @@ function ConditionsCard({ stack, now }: { stack: PlatformDetail; now: number }) 
 }
 
 function ComponentsCard({ stack }: { stack: PlatformDetail }) {
+  const { rows, versionsReported } = stack.components;
+  // Two honest absences stay apart: the operator named no versions, and where rows still
+  // exist they are the stack's own held overrides — visible, never absorbed into a blank.
+  const note = versionsReported
+    ? undefined
+    : rows.length === 0
+      ? 'Not reported by the operator'
+      : 'Versions were not reported by the operator; the rows below are the stack’s own overrides';
   return (
-    <Card
-      title="Components"
-      note={stack.components.versionsReported ? undefined : 'Not reported by the operator'}
-    >
+    <Card title="Components" note={note}>
       <div className="data-table-scroll">
         <table className="data-table platform-table" aria-label="Components">
           <thead>
@@ -185,13 +211,20 @@ function ComponentsCard({ stack }: { stack: PlatformDetail }) {
             </tr>
           </thead>
           <tbody>
-            {stack.components.rows.map((row) => (
-              <tr key={row.name}>
-                <td>{row.name}</td>
-                <td>{reported(row.version)}</td>
-                <td>{pinText(row.frozenAt)}</td>
-              </tr>
-            ))}
+            {rows.length === 0 ? (
+              <EmptyRow
+                span={3}
+                text="No components were reported: the operator named no versions and no overrides are held."
+              />
+            ) : (
+              rows.map((row) => (
+                <tr key={row.name}>
+                  <td>{row.name}</td>
+                  <td>{reported(row.version)}</td>
+                  <td>{pinText(row.frozenAt)}</td>
+                </tr>
+              ))
+            )}
           </tbody>
         </table>
       </div>
@@ -215,13 +248,19 @@ function HistoryCard({ stack, now }: { stack: PlatformDetail; now: number }) {
             </tr>
           </thead>
           <tbody>
-            {shown.map((entry: HistoryEntry) => (
-              <tr key={`${entry.version}-${entry.appliedAt ?? 'none'}`}>
-                <td>{entry.version}</td>
-                <td>{instantCell(entry.appliedAt, now)}</td>
-                <td>{entry.outcome}</td>
-              </tr>
-            ))}
+            {shown.length === 0 ? (
+              // An empty history says so in the table's own columns: no entries were carried,
+              // which bare headers would leave for the operator to guess at.
+              <EmptyRow span={3} text="No history was carried in this report." />
+            ) : (
+              shown.map((entry: HistoryEntry) => (
+                <tr key={`${entry.version}-${entry.appliedAt ?? 'none'}`}>
+                  <td>{entry.version}</td>
+                  <td>{instantCell(entry.appliedAt, now)}</td>
+                  <td>{entry.outcome}</td>
+                </tr>
+              ))
+            )}
           </tbody>
         </table>
       </div>
@@ -296,7 +335,7 @@ export function PlatformScreen(props: PlatformScreenProps) {
       <PageHeader
         title="Platform"
         size={22}
-        sub="What the platform stack reports, as it reports it. The page is read-only; changes arrive in a later slice."
+        sub="What the platform stack reports, as it reports it. The page is read-only: nothing here changes the stack."
         actions={props.liveControl}
       />
       <ReadBody {...props} />

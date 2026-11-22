@@ -8,7 +8,9 @@
 // the latest list does not carry substitutes nothing, and no callback fires on render, a
 // rerender or a top change. The disk-pressure signal is the target's own cached status read,
 // carried unchanged — signalled, not signalled, or Unknown with its reason, never a health
-// verdict. The node inspection card is target-wide, its phase and previous result are the
+// verdict. An empty node list in the report is its own honest absence, worded apart from a
+// choice the latest list no longer carries; a missing choice is never silently switched. The
+// node inspection card is target-wide, its phase and previous result are the
 // host's local display snapshot, and a snapshot that belongs to another target hides its
 // operation and result here. Every visible fact is the report's own: the eight swap fields
 // keep their raw Known values and their source, the API and SSH refusals keep their own
@@ -691,22 +693,44 @@ function NodesFacts(props: NodesScreenProps & { readonly report: TopReport }) {
   const chosen = selectedNode ?? first?.name ?? null;
   const selected =
     chosen === null ? undefined : report.nodes.find((node: NodeReport) => node.name === chosen);
+  const inspection = (
+    <InspectionCard
+      inspection={props.inspection}
+      inspectionStarting={inspectionStarting}
+      onRefreshInspection={props.onRefreshInspection}
+      target={props.target}
+      now={props.now}
+    />
+  );
+  // An empty node list is a genuinely empty read, not a vanished choice: it says so itself,
+  // and it is never worded as if a chosen node had gone missing. The target-wide inspection
+  // stays below it — it reads the target machine, not one node.
+  if (report.nodes.length === 0) {
+    return (
+      <>
+        <StatePanel
+          tone="neutral"
+          title="The report’s node list is empty"
+          text="The cluster was reached, but the report carried an empty node list: there is no node to show, and no choice is invented."
+        />
+        {inspection}
+      </>
+    );
+  }
   return (
     <>
-      {report.nodes.length > 0 && (
-        <div className="nodes-chooser">
-          <span className="nodes-chooser-label">Node</span>
-          <SegmentedControl
-            ariaLabel="Node"
-            value={chosen ?? ''}
-            options={report.nodes.map((node: NodeReport) => ({
-              value: node.name,
-              label: node.name,
-            }))}
-            onChange={props.onSelectNode}
-          />
-        </div>
-      )}
+      <div className="nodes-chooser">
+        <span className="nodes-chooser-label">Node</span>
+        <SegmentedControl
+          ariaLabel="Node"
+          value={chosen ?? ''}
+          options={report.nodes.map((node: NodeReport) => ({
+            value: node.name,
+            label: node.name,
+          }))}
+          onChange={props.onSelectNode}
+        />
+      </div>
       {selected === undefined ? (
         <>
           <StatePanel
@@ -715,13 +739,7 @@ function NodesFacts(props: NodesScreenProps & { readonly report: TopReport }) {
             text="The latest node list does not carry the chosen node, so its facts are not shown and no other node’s facts are substituted."
             meta={chosen}
           />
-          <InspectionCard
-            inspection={props.inspection}
-            inspectionStarting={inspectionStarting}
-            onRefreshInspection={props.onRefreshInspection}
-            target={props.target}
-            now={props.now}
-          />
+          {inspection}
         </>
       ) : (
         <div className="nodes-grid">
@@ -747,15 +765,7 @@ function NodesFacts(props: NodesScreenProps & { readonly report: TopReport }) {
               />
             </Card>
           </div>
-          <div className="nodes-wide">
-            <InspectionCard
-              inspection={props.inspection}
-              inspectionStarting={inspectionStarting}
-              onRefreshInspection={props.onRefreshInspection}
-              target={props.target}
-              now={props.now}
-            />
-          </div>
+          <div className="nodes-wide">{inspection}</div>
         </div>
       )}
     </>

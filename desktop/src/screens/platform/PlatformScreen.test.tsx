@@ -3,13 +3,15 @@
 // fixtures narrow through their own LiveRead guards, the catalog ids are read from the pack's
 // own platform map (a wrong id fails to compile at the closed-key guard), and no envelope,
 // report or error object is ever built here — the only literals are the screen's local UI read
-// union. Every callback is a spy; the clock is a fixed offset from the pack's own receipt
-// time, never wall time.
+// union and the focused pack-derived variants that replace exactly the one list under test
+// (every other fact stays the pack's own). Every callback is a spy; the clock is a fixed
+// offset from the pack's own receipt time, never wall time.
 import { describe, expect, mock, test } from 'bun:test';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { H1_SCREEN_FIXTURES } from '../../ipc/generated/fixtures/h1-screens';
 import type { LiveRead } from '../../ipc/generated/LiveRead';
+import type { PlatformDetail } from '../../ipc/generated/PlatformDetail';
 import type { PlatformReport } from '../../ipc/generated/PlatformReport';
 import type { AccessActions } from '../access/AccessState';
 import { PlatformScreen, type PlatformScreenProps } from './PlatformScreen';
@@ -53,6 +55,25 @@ function platformReadOf(id: PlatformFixtureId): LiveRead<PlatformReport> {
   const read = pack.platform[id];
   if (read === undefined) throw new Error(`${id} is a platform catalog id`);
   return read;
+}
+
+/**
+ * A focused variant of the pack's own reached read: every fact stays the pack's, and only the
+ * one list `change` replaces differs. No fixture is rewritten and nothing is invented — the
+ * variant exists so a screen branch the catalog has no fixture of its own for (an empty
+ * conditions or history list, a held override without a reported version) still runs against
+ * pack facts.
+ */
+function variantOf(
+  id: PlatformFixtureId,
+  change: (stack: PlatformDetail) => PlatformDetail,
+): LiveRead<PlatformReport> {
+  const read = platformReadOf(id);
+  if (read.reach.status !== 'reached') throw new Error(`${id} is a reached read`);
+  if (read.report === null || read.report.stack === null) {
+    throw new Error(`${id} carries a stack`);
+  }
+  return { ...read, report: { ...read.report, stack: change(read.report.stack) } };
 }
 
 function renderScreen(read: PlatformScreenProps['read'], now: number = NOW) {
@@ -357,12 +378,65 @@ describe('PlatformScreen', () => {
   test('an unreported components table says so, and the stack defaults read as facts', () => {
     renderScreen({ status: 'ready', value: platformReadOf('platform-stack') });
     expect(within(cardOf('Components')).getByText('Not reported by the operator')).toBeDefined();
+    const table = screen.getByRole('table', { name: 'Components' });
+    // The absence says itself in the table's own columns; no bare headers are left to read.
+    expect(within(table).getAllByRole('row')).toHaveLength(2);
     expect(
-      within(screen.getByRole('table', { name: 'Components' })).getAllByRole('row'),
-    ).toHaveLength(1);
+      within(table).getByText(
+        'No components were reported: the operator named no versions and no overrides are held.',
+      ),
+    ).toBeDefined();
     expect(rowValueOf('Autoscaling')).toBe('Full (default)');
     expect(rowValueOf('Default environment')).toBe('Unset');
     expect(rowValueOf('Channel')).toBe('stable');
+  });
+
+  test('an empty conditions list says so in its own table, never as bare headers', () => {
+    const { view } = renderScreen({
+      status: 'ready',
+      value: variantOf('platform-stack', (stack) => ({
+        ...stack,
+        view: { ...stack.view, conditions: [] },
+      })),
+    });
+    const table = screen.getByRole('table', { name: 'Conditions' });
+    expect(within(table).getAllByRole('row')).toHaveLength(2);
+    expect(within(table).getByText('No conditions were carried in this report.')).toBeDefined();
+    expect(within(table).queryByText('Ready')).toBeNull();
+    expect(view.container.querySelectorAll(VERDICT_TONES)).toHaveLength(0);
+  });
+
+  test('an empty history says so in its own table, with no more count invented', () => {
+    renderScreen({
+      status: 'ready',
+      value: variantOf('platform-stack', (stack) => ({ ...stack, history: [] })),
+    });
+    const table = screen.getByRole('table', { name: 'History' });
+    expect(within(table).getAllByRole('row')).toHaveLength(2);
+    expect(within(table).getByText('No history was carried in this report.')).toBeDefined();
+    expect(screen.queryByText(/more/)).toBeNull();
+  });
+
+  test('unreported versions keep held overrides visible, and the card says which is which', () => {
+    const { view } = renderScreen({
+      status: 'ready',
+      value: variantOf('platform-stack', (stack) => ({
+        ...stack,
+        components: {
+          versionsReported: false,
+          rows: [{ name: 'postgres', version: null, frozenAt: '16.2' }],
+        },
+      })),
+    });
+    expect(
+      within(cardOf('Components')).getByText(
+        'Versions were not reported by the operator; the rows below are the stack’s own overrides',
+      ),
+    ).toBeDefined();
+    const table = screen.getByRole('table', { name: 'Components' });
+    expect(within(table).getAllByRole('row')).toHaveLength(2);
+    expect(rowCells(table, 1)).toEqual(['postgres', 'Not reported', 'Frozen at 16.2']);
+    expect(view.container.querySelectorAll(VERDICT_TONES)).toHaveLength(0);
   });
 
   test('history shows the first five in core order, the sixth absent, and the more count', () => {
@@ -422,6 +496,11 @@ describe('PlatformScreen', () => {
     expect(shown).not.toContain('Check updates');
     expect(shown).not.toContain('Freeze');
     expect(shown).not.toContain('Rescue');
+    // The header names the read-only scope plainly; no internal delivery prose leaks into it.
+    expect(screen.getByText(/The page is read-only/).textContent).toBe(
+      'What the platform stack reports, as it reports it. The page is read-only: nothing here changes the stack.',
+    );
+    expect(shown).not.toContain('later slice');
     first.unmount();
 
     const live = mock();
