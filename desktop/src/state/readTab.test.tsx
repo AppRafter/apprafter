@@ -389,6 +389,106 @@ test('on Nodes the cached status is the same object from the Overview read, no n
   );
 });
 
+test('primaryReadAt is Overview’s own status read’s reached at — never the pending secondary Top’s', async () => {
+  let releaseTop!: (value: LiveRead<TopRead>) => void;
+  const topGate = new Promise<LiveRead<TopRead>>((resolve) => {
+    releaseTop = resolve;
+  });
+  const mounted = mountOwner({ spy: spyApi({ top: () => topGate }) });
+  await flush();
+  const owner = currentOf(mounted.holder);
+  expect(owner.topRead.status).toBe('pending');
+  expect(owner.statusRead.status).toBe('ready');
+  if (owner.statusRead.status !== 'ready') throw new Error('unreachable');
+  // The instant is the status read's own `at`, shown while the secondary never answered.
+  expect(owner.primaryReadAt).toBe(owner.statusRead.value.at);
+  expect(owner.primaryFetching).toBe(false);
+  releaseTop(topFixture('top-measured-with-other'));
+  await flush();
+  const after = currentOf(mounted.holder);
+  if (after.statusRead.status !== 'ready' || after.topRead.status !== 'ready') {
+    throw new Error('unreachable');
+  }
+  expect(after.primaryReadAt).toBe(after.statusRead.value.at);
+});
+
+test('primaryReadAt follows the shown section: Nodes’ top and Platform’s platform', async () => {
+  const mounted = mountOwner({ overrides: { section: 'nodes' } });
+  await flush();
+  expect(countKind(mounted, 'status')).toBe(0);
+  const onNodes = currentOf(mounted.holder);
+  if (onNodes.topRead.status !== 'ready') throw new Error('unreachable');
+  expect(onNodes.primaryReadAt).toBe(onNodes.topRead.value.at);
+  expect(onNodes.statusRead.status).toBe('pending');
+  mounted.rerender({ section: 'platform' });
+  await flush();
+  const onPlatform = currentOf(mounted.holder);
+  if (onPlatform.platformRead.status !== 'ready') throw new Error('unreachable');
+  expect(onPlatform.primaryReadAt).toBe(onPlatform.platformRead.value.at);
+  // Back on Overview the header fact is the STATUS read's own again: each section's primary
+  // keeps its own last success under this owner — the platform read did not overwrite it.
+  mounted.rerender({ section: 'overview' });
+  await flush();
+  const backOnOverview = currentOf(mounted.holder);
+  if (backOnOverview.statusRead.status !== 'ready') throw new Error('unreachable');
+  expect(backOnOverview.primaryReadAt).toBe(backOnOverview.statusRead.value.at);
+});
+
+test('the instant is kept per section, retained across a failed read, and never crosses a target', async () => {
+  const mounted = mountOwner();
+  await flush();
+  const first = currentOf(mounted.holder);
+  if (first.statusRead.status !== 'ready') throw new Error('unreachable');
+  const at = first.statusRead.value.at;
+  // A section whose primary never read shows no instant — the status read does not leak.
+  mounted.rerender({ section: 'platform' });
+  expect(currentOf(mounted.holder).primaryReadAt).toBeNull();
+  await flush();
+  // Back on Overview the instant is the status read's again.
+  mounted.rerender({ section: 'overview' });
+  expect(currentOf(mounted.holder).primaryReadAt).toBe(at);
+  // A refused read is never a success: the retained instant stays, honestly older.
+  mounted.spy.answers.status = () => Promise.reject(pack.fence);
+  currentOf(mounted.holder).refresh();
+  await flush();
+  const failed = currentOf(mounted.holder);
+  expect(failed.statusRead.status).toBe('error');
+  expect(failed.primaryReadAt).toBe(at);
+  // A new target starts from nothing: the old target's instant must not show through.
+  mounted.spy.answers.status = () => Promise.resolve(statusFixture('status-healthy'));
+  mounted.rerender({ target: OTHER });
+  expect(currentOf(mounted.holder).primaryReadAt).toBeNull();
+  await flush();
+  const renewed = currentOf(mounted.holder);
+  if (renewed.statusRead.status !== 'ready') throw new Error('unreachable');
+  expect(renewed.primaryReadAt).toBe(renewed.statusRead.value.at);
+});
+
+test('a non-reached read is never a last success, whatever it answered', async () => {
+  const mounted = mountOwner({
+    spy: spyApi({ status: () => Promise.resolve(statusFixture('status-ctor-failed')) }),
+  });
+  await flush();
+  const unreached = currentOf(mounted.holder);
+  if (unreached.statusRead.status !== 'ready') throw new Error('unreachable');
+  expect(unreached.statusRead.value.reach.status).not.toBe('reached');
+  expect(unreached.primaryReadAt).toBeNull();
+});
+
+test('primaryFetching marks exactly the shown section’s in-flight primary read', async () => {
+  const held = heldStatus();
+  const mounted = mountOwner({ spy: spyApi({ status: held.read }) });
+  await flush();
+  const waiting = currentOf(mounted.holder);
+  expect(waiting.statusRead.status).toBe('pending');
+  expect(waiting.primaryFetching).toBe(true);
+  held.release();
+  await flush();
+  const landed = currentOf(mounted.holder);
+  expect(landed.statusRead.status).toBe('ready');
+  expect(landed.primaryFetching).toBe(false);
+});
+
 test('Platform reads platform only — no extra Top and no status', async () => {
   const mounted = mountOwner({ overrides: { section: 'platform' } });
   await flush();
@@ -621,6 +721,9 @@ test('a scope that ends while the owner stays mounted closes it; a retained refr
     expect(closed.platformRead.status).toBe('pending');
     expect(closed.cachedStatus).toBeNull();
     expect(closed.polling).toBe(false);
+    // The closed owner answers no freshness either: no retained instant, no fetch claim.
+    expect(closed.primaryReadAt).toBeNull();
+    expect(closed.primaryFetching).toBe(false);
     expect(bare.spy.cancels).toEqual([id]);
     // The in-flight read's late answer lands in nothing, no later poll starts, and neither
     // the retained handler nor the closed owner's current one does any work.
@@ -708,12 +811,17 @@ test('the lock boundary closes the owner and empties the cache; a new unlocked o
   await flush();
   expect(allocatedIds.length).toBe(idsBeforeLock);
   expect(countTarget(mounted, TARGET)).toBe(2);
-  // A new owner in the new unlocked session, on the same client, reads fresh data.
+  // A new owner in the new unlocked session, on the same client, reads fresh data. The
+  // replacement owner for the same target name inherits nothing: until its OWN read lands
+  // there is no instant, not the previous owner's.
   const fresh = mountOwner({ client });
+  expect(currentOf(fresh.holder).primaryReadAt).toBeNull();
   await flush();
   const renewed = currentOf(fresh.holder);
   expect(renewed.closed).toBe(false);
   expect(renewed.statusRead.status).toBe('ready');
+  if (renewed.statusRead.status !== 'ready') throw new Error('unreachable');
+  expect(renewed.primaryReadAt).toBe(renewed.statusRead.value.at);
   expect(renewed.cachedStatus).not.toBeNull();
   expect(
     client.getQueryData<LiveRead<StatusReport>>(['live', TARGET, 'status']),

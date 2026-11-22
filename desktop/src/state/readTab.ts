@@ -120,6 +120,18 @@ export interface D5ReadTabResult {
   readonly polling: boolean;
   /** Refresh the section shown now (see the header); inert when any gate is closed. */
   readonly refresh: () => void;
+  /**
+   * When the shown section's primary read last SUCCEEDED, as that reached read's own `at`
+   * (epoch ms): Overview's status, Nodes' top, Platform's platform — never the secondary Top
+   * on Overview, never the notifier's lastContact and never a query-cache clock. A later
+   * failure retains it (the age keeps growing with the display clock the frame supplies); a
+   * failed or non-reached read never updates it. It is `null` where this section and target
+   * have never had a reached read, it belongs to this owner's target and section alone (a new
+   * target starts from nothing), and it is `null` once the owner's scope has ended.
+   */
+  readonly primaryReadAt: number | null;
+  /** The shown section's primary read is in flight right now — its poll or a manual refresh. */
+  readonly primaryFetching: boolean;
   /** The owner's scope has ended: no data is answered from here, by anyone. */
   readonly closed: boolean;
 }
@@ -228,6 +240,46 @@ export function useD5ReadTab({
 
   const closed = useScopeGone(scope);
 
+  // The header's freshness fact (WI-963): the shown section's PRIMARY read — Overview's
+  // status, Nodes' top, Platform's platform — never the secondary Top on Overview. A reached
+  // read wires its own `at` (no extra call, no notifier contact, no cache clock); a later
+  // failure or a non-reached answer retains the last success of THAT section; nothing
+  // crosses a target, a section or an owner, and a closed owner answers null.
+  const primaryQuery =
+    section === 'overview' ? statusQuery : section === 'nodes' ? topQuery : platformQuery;
+  // A reached answer wires its own `at`; an error, a non-reached answer and a pending read
+  // wire nothing (the retention below carries the last success, if there was one).
+  const primaryData = primaryQuery.data;
+  const reachedNow =
+    primaryQuery.isError || primaryData === undefined || primaryData.reach.status !== 'reached'
+      ? null
+      : primaryData.at;
+  // The last success is tracked PER PRIMARY SECTION under THIS owner — one record per owner
+  // (its own scope and immutable target), one instant per section's primary — so a section's
+  // retained age survives work done on the other sections, and a replacement owner for the
+  // same target name (a new scope, a fresh record) never inherits the previous owner's.
+  const lastReachedRef = useRef<{
+    scope: Scope;
+    target: string;
+    at: { overview: number | null; nodes: number | null; platform: number | null };
+  } | null>(null);
+  useEffect(() => {
+    if (reachedNow === null) return;
+    const previous = lastReachedRef.current;
+    const record =
+      previous !== null && previous.scope === scope && previous.target === target
+        ? previous
+        : { scope, target, at: { overview: null, nodes: null, platform: null } };
+    record.at[section] = reachedNow;
+    lastReachedRef.current = record;
+  }, [reachedNow, scope, target, section]);
+  const retained = lastReachedRef.current;
+  const retainedAt =
+    retained !== null && retained.scope === scope && retained.target === target
+      ? retained.at[section]
+      : null;
+  const primaryReadAt = reachedNow ?? retainedAt ?? null;
+
   // The manual refresh reads the latest committed facts, never its render's snapshot: the
   // owner stops at its unmount and at its scope's end, whoever still holds the handler.
   const aliveRef = useRef(true);
@@ -303,6 +355,8 @@ export function useD5ReadTab({
       cachedStatus: null,
       polling: false,
       refresh: refreshNow,
+      primaryReadAt: null,
+      primaryFetching: false,
       closed: true,
     };
   }
@@ -315,6 +369,8 @@ export function useD5ReadTab({
     cachedStatus: statusQuery.data ?? null,
     polling: isLivePolling({ tabActive: active, live, visibility, pauseHidden }),
     refresh: refreshNow,
+    primaryReadAt,
+    primaryFetching: primaryQuery.isFetching,
     closed: false,
   };
 }

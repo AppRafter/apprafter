@@ -13,7 +13,7 @@ import { type QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { clearMocks } from '@tauri-apps/api/mocks';
 import { act, cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { StrictMode, useState } from 'react';
+import { type ReactNode, StrictMode, useState } from 'react';
 import { uiErrorOf } from '../../ipc/api';
 import { H1_SCREEN_FIXTURES } from '../../ipc/generated/fixtures/h1-screens';
 import type { LiveRead } from '../../ipc/generated/LiveRead';
@@ -24,7 +24,7 @@ import type { ReadId } from '../../ipc/generated/ReadId';
 import type { StatusReport } from '../../ipc/generated/StatusReport';
 import type { TopRead } from '../../ipc/generated/TopRead';
 import type { WindowVisibility } from '../../ipc/generated/WindowVisibility';
-import { newScope, sessionScope } from '../../ipc/lifecycle';
+import { newScope, type Scope, sessionScope } from '../../ipc/lifecycle';
 import { type NodeFixtureId, nodeOutcome } from '../../ipc/mock/d5-fixtures';
 import { resetOperations } from '../../ipc/operations';
 import { createQueryClient } from '../../state/queryClient';
@@ -226,6 +226,11 @@ interface MountOptions {
   /** A harness the test already installed; the mount then installs no second mock. */
   readonly harness?: Harness;
   readonly spy?: SpyOptions;
+  /**
+   * Mount this many sibling frames of one tree (default 1): each gets its own tab host, owner
+   * and node host over the one client, as two unlocked tabs of the real Shell would.
+   */
+  readonly instances?: number;
 }
 
 /**
@@ -237,36 +242,49 @@ function mountFrame(over: MountOptions = {}): Mounted {
   const spy = makeSpy(over.spy);
   const allocator = makeAllocator();
   const client = createQueryClient();
-  const tab = over.bare === true ? null : tabHost(TARGET);
   const bareScope = over.bare === true ? newScope(sessionScope()) : null;
-  const ownerScope = tab !== null ? tab.scope : (bareScope?.scope ?? null);
-  if (ownerScope === null) throw new Error('mountFrame needs a scope');
   let served: LiveRead<StatusReport> | undefined;
-  const owner =
-    over.withOwner === false
-      ? null
-      : createReadTabPreviewOwner({
-          scope: ownerScope,
-          target: TARGET,
-          api: {
-            clusterStatus: (target, id) => {
-              const read = spy.api.clusterStatus(target, id);
-              return read.then((answered) => {
-                served = answered;
-                return answered;
-              });
-            },
-            clusterTop: spy.api.clusterTop,
-            platformShow: spy.api.platformShow,
-            readCancel: spy.api.readCancel,
-            opStartNodeStatus: spy.api.opStartNodeStatus,
-          },
-          nextReadId: allocator.nextReadId,
-          errorOf: uiErrorOf,
-          onCancelError: (reason: unknown) => spy.cancelErrors.push(reason),
-          onCleanupError: () => {},
-          receiptNow: () => RECEIPT,
+  const ownerFor = (scope: Scope): ReadTabPreviewOwner =>
+    createReadTabPreviewOwner({
+      scope,
+      target: TARGET,
+      api: {
+        clusterStatus: (target, id) => {
+          const read = spy.api.clusterStatus(target, id);
+          return read.then((answered) => {
+            served = answered;
+            return answered;
+          });
+        },
+        clusterTop: spy.api.clusterTop,
+        platformShow: spy.api.platformShow,
+        readCancel: spy.api.readCancel,
+        opStartNodeStatus: spy.api.opStartNodeStatus,
+      },
+      nextReadId: allocator.nextReadId,
+      errorOf: uiErrorOf,
+      onCancelError: (reason: unknown) => spy.cancelErrors.push(reason),
+      onCleanupError: () => {},
+      receiptNow: () => RECEIPT,
+    });
+  const instances = over.instances ?? 1;
+  const withOwner = over.withOwner !== false;
+  const tabs =
+    over.bare === true
+      ? []
+      : Array.from({ length: instances }, (_, index) => {
+          const key = `tab-${index + 1}`;
+          const host = tabHost(TARGET, key);
+          return { key, host, owner: withOwner ? ownerFor(host.scope) : null };
         });
+  const bareOwner: ReadTabPreviewOwner | null =
+    bareScope === null || !withOwner ? null : ownerFor(bareScope.scope);
+  const owners: Array<ReadTabPreviewOwner | null> =
+    over.bare === true ? [bareOwner] : tabs.map((entry) => entry.owner);
+  const ownerScope: Scope | null =
+    over.bare === true ? (bareScope?.scope ?? null) : (tabs[0]?.host.scope ?? null);
+  if (ownerScope === null) throw new Error('mountFrame needs a scope');
+  const owner = owners[0] ?? null;
 
   const holder = {
     current: {
@@ -280,51 +298,55 @@ function mountFrame(over: MountOptions = {}): Mounted {
     const [section, setSection] = useState<Section>(over.section ?? 'overview');
     const [live, setLive] = useState(over.live ?? true);
     const [selected, setSelected] = useState<string | null>(null);
-    const frame = (
-      <ReadTabPreview
-        owner={owner}
-        unlocked={holder.current.unlocked}
-        section={section}
-        onSectionChange={setSection}
-        live={live}
-        onLiveChange={setLive}
-        selectedNode={selected}
-        onSelectNode={setSelected}
-        now={NOW}
-        lastContact={CONTACT}
-        actions={{ retry: () => {}, doctor: () => {}, openTarget: () => {}, toolchain: () => {} }}
-        visibility={holder.current.visibility}
-        refresh="15"
-        pauseHidden
-      />
-    );
-    return (
-      <QueryClientProvider client={client}>
-        {tab !== null ? (
-          <tab.Tab>{frame}</tab.Tab>
-        ) : over.ambient === 'session' ? (
+    const frameAt = (index: number): ReactNode => {
+      const frame = (
+        <ReadTabPreview
+          owner={owners[index] ?? null}
+          unlocked={holder.current.unlocked}
+          section={section}
+          onSectionChange={setSection}
+          live={live}
+          onLiveChange={setLive}
+          selectedNode={selected}
+          onSelectNode={setSelected}
+          now={NOW}
+          lastContact={CONTACT}
+          actions={{ retry: () => {}, doctor: () => {}, openTarget: () => {}, toolchain: () => {} }}
+          visibility={holder.current.visibility}
+          refresh="15"
+          pauseHidden
+        />
+      );
+      const host = tabs[index]?.host;
+      return host === undefined ? frame : <host.Tab>{frame}</host.Tab>;
+    };
+    const content =
+      tabs.length > 0 ? (
+        tabs.map((entry, index) => (
+          <entry.host.Tab key={entry.key}>{frameAt(index)}</entry.host.Tab>
+        ))
+      ) : over.ambient === 'session' ? (
+        <TabContext
+          value={{
+            tab: { key: 'tab-1', target: TARGET, section: 'target' },
+            active: holder.current.active,
+          }}
+        >
+          {frameAt(0)}
+        </TabContext>
+      ) : (
+        <ScopeContext.Provider value={ownerScope}>
           <TabContext
             value={{
               tab: { key: 'tab-1', target: TARGET, section: 'target' },
               active: holder.current.active,
             }}
           >
-            {frame}
+            {frameAt(0)}
           </TabContext>
-        ) : (
-          <ScopeContext.Provider value={ownerScope}>
-            <TabContext
-              value={{
-                tab: { key: 'tab-1', target: TARGET, section: 'target' },
-                active: holder.current.active,
-              }}
-            >
-              {frame}
-            </TabContext>
-          </ScopeContext.Provider>
-        )}
-      </QueryClientProvider>
-    );
+        </ScopeContext.Provider>
+      );
+    return <QueryClientProvider client={client}>{content}</QueryClientProvider>;
   }
 
   const tree = () =>
@@ -337,7 +359,7 @@ function mountFrame(over: MountOptions = {}): Mounted {
     );
   const view = render(tree());
   return {
-    tab,
+    tab: tabs[0]?.host ?? null,
     bareScope,
     spy,
     owner,
@@ -662,7 +684,9 @@ describe('ReadTabPreview', () => {
     expect(screen.getByRole('switch', { name: 'Live' }).getAttribute('aria-checked')).toBe('true');
     expect(screen.getByRole('button', { name: 'Refresh' })).toBeDefined();
     expect(document.querySelectorAll('.read-tab-preview-controls')).toHaveLength(1);
-    expect(document.querySelector('.read-tab-preview-polling')?.textContent).toBe('Polling');
+    expect(document.querySelector('.read-tab-preview-polling')?.textContent).toBe(
+      'Polling · last read 1 min ago',
+    );
     await clickSection('Nodes');
     await clickSection('Platform');
     expect(document.querySelectorAll('.read-tab-preview-controls')).toHaveLength(1);
@@ -670,6 +694,93 @@ describe('ReadTabPreview', () => {
     expect(screen.getByRole('radio', { name: 'Platform' }).getAttribute('aria-checked')).toBe(
       'true',
     );
+  });
+
+  test('a never-read manually paused page invites Refresh instead of a loading claim, and a successful read then presents its facts', async () => {
+    const frame = mountFrame({ live: false });
+    await settleIpc();
+    // The manual pause kept every read unstarted, and the header claims no polling.
+    expect(frame.spy.reads).toEqual([]);
+    expect(document.querySelector('.read-tab-preview-polling')?.textContent).toBe(
+      'Not read yet — press Refresh',
+    );
+    expect(screen.queryByText('Polling')).toBeNull();
+    expect(screen.queryByText('Reading…')).toBeNull();
+    expect((screen.getByRole('button', { name: 'Refresh' }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    // The shared idle body replaces the section's permanent Reading spinner: the section
+    // title and controls stay in the header, the body invites the Refresh by name.
+    expect(screen.getByRole('heading', { name: 'Overview' })).toBeDefined();
+    expect(screen.getByText('Not read yet')).toBeDefined();
+    expect(screen.queryByText('Reading status…')).toBeNull();
+    // The existing Refresh actually works from the invitation: the shown section reads.
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    await until(
+      'the manual refresh of the shown section',
+      () => countReads(frame.spy, 'status') === 1 && countReads(frame.spy, 'top') === 1,
+    );
+    await settleIpc();
+    // The successful read is accepted: its facts are presented and the header explains it.
+    expect(countReads(frame.spy, 'platform')).toBe(0);
+    expect(screen.getByText('No plans are waiting for a decision')).toBeDefined();
+    expect(screen.queryByText('Not read yet')).toBeNull();
+    expect(document.querySelector('.read-tab-preview-polling')?.textContent).toBe(
+      'Last read 1 min ago',
+    );
+  });
+
+  test('a held refresh from the paused idle body shows real loading, then the data; the idle body never hides an in-flight read', async () => {
+    const gate = deferred<LiveRead<StatusReport>>();
+    const frame = mountFrame({
+      live: false,
+      spy: { status: () => gate.promise },
+    });
+    await settleIpc();
+    // Idle and paused: the shared body, no read of any kind.
+    expect(frame.spy.reads).toEqual([]);
+    expect(screen.getByText('Not read yet')).toBeDefined();
+    expect(screen.queryByText('Reading status…')).toBeNull();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    await until('the held status read', () => countReads(frame.spy, 'status') === 1);
+    // The held read is in flight: the idle body is gone and the screen's honest reading
+    // panel shows — the spinner is never permanent, and never a claim while nothing reads.
+    expect(screen.queryByText('Not read yet')).toBeNull();
+    expect(screen.getByText('Reading status…')).toBeDefined();
+    expect(document.querySelector('.read-tab-preview-polling')?.textContent).toBe('Reading…');
+    // The held answer lands: its facts are presented, and the header explains the success.
+    gate.resolve(statusFixture('status-healthy'));
+    await until(
+      'the held read’s facts',
+      () => screen.queryByText('No plans are waiting for a decision') !== null,
+    );
+    expect(document.querySelector('.read-tab-preview-polling')?.textContent).toBe(
+      'Last read 1 min ago',
+    );
+    expect(screen.queryByText('Not read yet')).toBeNull();
+    expect(screen.queryByText('Reading status…')).toBeNull();
+  });
+
+  test('two mounted frames each carry their own switch id and exactly one Live word per control set', async () => {
+    const frame = mountFrame({ instances: 2 });
+    await until('the first reads', () => countReads(frame.spy, 'status') === 1);
+    const switches = screen.getAllByRole('switch', { name: 'Live' });
+    expect(switches).toHaveLength(2);
+    const ids = switches.map((el) => el.id);
+    expect(ids[0]).not.toBe(ids[1]);
+    expect(ids.every((id) => id.length > 0)).toBe(true);
+    // The old static literal is gone; each switch's label binds exactly its own instance.
+    expect(document.getElementById('read-tab-preview-live')).toBeNull();
+    const controlSets = document.querySelectorAll('.read-tab-preview-controls');
+    expect(controlSets).toHaveLength(2);
+    for (const set of controlSets) {
+      const text = set.textContent ?? '';
+      expect((text.match(/Live/g) ?? []).length).toBe(1);
+      expect(text.includes('Paused')).toBe(false);
+      expect((text.match(/last read/g) ?? []).length).toBe(1);
+    }
   });
 
   test('the owner scope owns the reads: an ended owner scope closes them while the ambient session scope lives', async () => {

@@ -29,9 +29,11 @@
 // per lifetime and ignores every later ask.
 
 import type { ReactNode } from 'react';
-import { useEffect, useRef, useSyncExternalStore } from 'react';
+import { useEffect, useId, useRef, useSyncExternalStore } from 'react';
 import { Button } from '../../components/Button';
+import { PageHeader } from '../../components/PageHeader';
 import { SegmentedControl } from '../../components/SegmentedControl';
+import { StatePanel } from '../../components/StatePanel';
 import { Switch } from '../../components/Switch';
 import type { D5Api } from '../../ipc/d5-contracts';
 import type { ReadId } from '../../ipc/generated/ReadId';
@@ -39,6 +41,7 @@ import type { Refresh } from '../../ipc/generated/Refresh';
 import type { UiError } from '../../ipc/generated/UiError';
 import type { WindowVisibility } from '../../ipc/generated/WindowVisibility';
 import type { Scope } from '../../ipc/lifecycle';
+import { relativeAge } from '../../state/ages';
 import { isLivePolling } from '../../state/live';
 import type { NodeInspectionCleanupFailure } from '../../state/nodeInspection';
 import { createNodeInspectionHost, type NodeInspectionHost } from '../../state/nodeInspectionHost';
@@ -286,6 +289,45 @@ function ReadTabPreviewTab({
   // slot — it survives every primary access panel. The manual Refresh is the read owner's
   // section refresh (the live switch is forced open for it), never the node host's; its gate
   // is the polling gate plus the owner's lifetime, honestly disabled when any of it is closed.
+  //
+  // One visible Live/Paused word — the switch's own label, bound to a per-instance id, so two
+  // mounted tabs never share one. The state line beside it answers what the switch does not
+  // (WI-963): whether the shown section's primary read is polling or fetching right now, and
+  // when it last succeeded — the owner's reached read's own `at`, aged by the supplied display
+  // clock, retained across a later failure, honestly unavailable where this section and target
+  // never reached, and never the notifier's lastContact. A never-read page that is not
+  // polling invites the Refresh by name instead of claiming any loading or pause state; a
+  // failed read is never presented as fresh.
+  const liveSwitchId = useId();
+  const primaryView =
+    section === 'overview'
+      ? read.statusRead
+      : section === 'nodes'
+        ? read.topRead
+        : read.platformRead;
+  const lastReadAge = read.primaryReadAt === null ? null : relativeAge(read.primaryReadAt, now);
+  const readState = (() => {
+    if (primaryView.status === 'pending' && read.primaryFetching) return 'Reading…';
+    if (lastReadAge === null) {
+      if (primaryView.status === 'pending' && !read.polling && manualRefreshGateOpen) {
+        return 'Not read yet — press Refresh';
+      }
+      return read.polling ? 'Polling' : 'Last read unavailable';
+    }
+    return read.polling ? `Polling · last read ${lastReadAge}` : `Last read ${lastReadAge}`;
+  })();
+  // One shared frame decision for the paused never-read idle body (WI-963 correction): when
+  // the shown section's primary read has never answered AND nothing is reading right now AND
+  // the manual Refresh could actually start one (the tab, the window, the saved pause and the
+  // owner's lifetime are all open), the frame shows the shared idle body instead of the
+  // screen — no section renders a permanent Reading spinner for a page that is not reading.
+  // A held or automatic read in flight, any error, fence, access state or cached fact keeps
+  // the screen's own body: only the truly idle, never-read page is replaced.
+  const idleUnread =
+    primaryView.status === 'pending' &&
+    !read.primaryFetching &&
+    !read.polling &&
+    manualRefreshGateOpen;
   const controls = (
     <div className="read-tab-preview-controls">
       <SegmentedControl<D5ReadTabSection>
@@ -299,15 +341,13 @@ function ReadTabPreviewTab({
         onChange={onSectionChange}
       />
       <Switch
-        id="read-tab-preview-live"
+        id={liveSwitchId}
         checked={live}
         onChange={onLiveChange}
         label={live ? 'Live' : 'Paused'}
       />
-      <label htmlFor="read-tab-preview-live">{live ? 'Live' : 'Paused'}</label>
-      <span className="read-tab-preview-polling" aria-hidden="true">
-        {read.polling ? 'Polling' : 'Paused'}
-      </span>
+      <label htmlFor={liveSwitchId}>{live ? 'Live' : 'Paused'}</label>
+      <span className="read-tab-preview-polling">{readState}</span>
       <Button onClick={refreshRead} disabled={!manualRefreshGateOpen}>
         Refresh
       </Button>
@@ -334,6 +374,28 @@ function ReadTabPreviewTab({
     if (interactionBlocked || owner.scope.gone()) return;
     onSectionChange('platform');
   };
+
+  // The shared idle body (WI-963 correction): one decision for all three sections, made here
+  // in the frame — the section's title and this tab's one control set in the header, and a
+  // neutral panel that invites the Refresh by name. It sits before the section screens so the
+  // screens' own JSX hunks stay exactly as they are.
+  if (idleUnread) {
+    return (
+      <div className="page">
+        <PageHeader
+          title={section === 'overview' ? 'Overview' : section === 'nodes' ? 'Nodes' : 'Platform'}
+          size={22}
+          sub="Live is paused, so this page has not read anything yet."
+          actions={controls}
+        />
+        <StatePanel
+          tone="neutral"
+          title="Not read yet"
+          text="The Live switch is paused and this page has read nothing so far. Press Refresh to read it now."
+        />
+      </div>
+    );
+  }
   return section === 'overview' ? (
     <OverviewScreen
       target={owner.target}
