@@ -1189,6 +1189,82 @@ describe('NodesScreen', () => {
     }
   });
 
+  test('the remediable SSH refusals word the desktop-versus-CLI difference, the others invent no remedy', () => {
+    // WI-972: CLI success and desktop refusal can coexist by policy — the desktop's ssh reads
+    // no SSH configuration, uses no agent, offers one identity file and records no host key,
+    // while the CLI's may. The remedy notes say exactly that, with the terminal CLI read as the
+    // owner's verification, and never advise removing a key's encryption or relaxing host keys.
+    const REMEDY_IDS = [
+      'node-ssh-key-missing',
+      'node-ssh-key-needs-passphrase',
+      'node-ssh-key-refused',
+      'node-ssh-host-unknown',
+    ] as const;
+    const fragments: Record<(typeof REMEDY_IDS)[number], readonly string[]> = {
+      'node-ssh-key-missing': [
+        '/home/fixture/.ssh/id_ed25519',
+        'no ~/.ssh/config',
+        'no agent',
+        'apprafter node status',
+      ],
+      'node-ssh-key-needs-passphrase': [
+        'encrypted',
+        'passphrase',
+        'no agent',
+        '~/.ssh/config',
+        'apprafter node status',
+      ],
+      'node-ssh-key-refused': ['no ~/.ssh/config', 'no agent', 'apprafter node status'],
+      'node-ssh-host-unknown': ['already recorded', 'never records one', 'apprafter node status'],
+    };
+    const NO_REMEDY_IDS = [
+      'node-ssh-failed',
+      'node-ssh-host-key-changed',
+      'node-ssh-no-answer',
+      'node-ssh-tool-missing',
+      'node-ssh-unreachable',
+    ] as const;
+    const topRead: NodesScreenProps['topRead'] = {
+      status: 'ready',
+      value: topReadOf('top-measured-with-other'),
+    };
+    for (const id of REMEDY_IDS) {
+      const { view } = renderNodes({
+        topRead,
+        cachedStatus: statusReadOf('status-healthy'),
+        inspection: d5InspectionOf(id),
+      });
+      const card = cardOf('Node inspection');
+      const notes = Array.from(card.querySelectorAll('.nodes-note')).map(
+        (note) => note.textContent ?? '',
+      );
+      const remedy = notes.find(
+        (text) => text.includes('Desktop') && text.includes('apprafter node status'),
+      );
+      expect(remedy, id).toBeDefined();
+      for (const fragment of fragments[id]) {
+        expect(remedy?.includes(fragment), `${id}: ${fragment}`).toBe(true);
+      }
+      // No remedy weakens the boundary: no stripping a key's encryption, no host-key relaxation.
+      expect(/without a passphrase|unencrypt|decrypt/i.test(remedy ?? ''), id).toBe(false);
+      expect(/accept-new|StrictHostKeyChecking/i.test(remedy ?? ''), id).toBe(false);
+      // The partial API facts stay beside the remedy: Core's verdict and values render unchanged.
+      expect(within(card).getByText('Active'), id).toBeDefined();
+      expect(within(card).getByText('v1.35.5+k3s1'), id).toBeDefined();
+      view.unmount();
+    }
+    for (const id of NO_REMEDY_IDS) {
+      const { view } = renderNodes({
+        topRead,
+        cachedStatus: statusReadOf('status-healthy'),
+        inspection: d5InspectionOf(id),
+      });
+      const card = cardOf('Node inspection');
+      expect(within(card).queryByText(/apprafter node status/), id).toBeNull();
+      view.unmount();
+    }
+  });
+
   test('every D5 non-active swap state shows Core’s own verdict and detail, and the pack is untouched', () => {
     const allNodeIds = Object.keys(D5.node);
     const SWAP_IDS = [

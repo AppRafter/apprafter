@@ -250,6 +250,32 @@ function sshUnreadWords(unread: SshUnread): string {
   }
 }
 
+/**
+ * The owner-visible remedy or verification for the SSH refusals where the desktop and the CLI
+ * can legitimately differ — guidance worded from this repository's own policy, never a claim
+ * about the node beyond the reason's own words. The desktop's ssh reads no SSH configuration,
+ * uses no agent, offers only its one identity file and accepts only an already recorded host
+ * key (deliberate, unchanged here); the CLI's ssh may use the terminal's agent and SSH
+ * configuration and records a first host key. No remedy weakens either client's policy, and
+ * none tells anyone to remove a key's encryption: the terminal CLI read is the comparison an
+ * owner can run. A refusal without a supported remedy (a changed key, an unreachable node, a
+ * hung answer, a missing tool) invents none.
+ */
+function sshRemedyWords(unread: SshUnread): string | null {
+  switch (unread.kind) {
+    case 'key_missing':
+      return `Desktop connects with the key file at ${unread.path} — its one identity path — and reads no ~/.ssh/config and no agent, so it cannot offer a key your terminal's SSH configuration or agent provides. Verify that file exists, or compare with apprafter node status in a terminal.`;
+    case 'key_needs_passphrase':
+      return `The key file Desktop connects with is encrypted. Desktop never asks for a passphrase and uses no agent, by design: its reads must not block on a prompt. The CLI may connect because your terminal's ssh agent holds this key or your ~/.ssh/config supplies another — apprafter node status in a terminal is the comparison.`;
+    case 'key_refused':
+      return 'The node did not accept the one key file Desktop connects with. Desktop reads no ~/.ssh/config and uses no agent, so a different key your terminal session offers — as the CLI’s ssh would — is not offered here. Verify the public key matching Desktop’s identity file is authorized on the node, or compare with apprafter node status in a terminal.';
+    case 'host_unknown':
+      return 'Desktop accepts only a host key already recorded for this target and never records one or prompts. A first apprafter node status from a terminal records the node’s host key; after that, refresh the inspection here.';
+    default:
+      return null;
+  }
+}
+
 /** Core's own provision classification, word for word — never re-derived or re-graded. */
 function verdictText(state: SwapProvisionState): string {
   switch (state.status) {
@@ -504,6 +530,7 @@ function CompletedResult({ completed }: { completed: CompletedInspection }) {
   const report = outcome.result.report;
   const swap = report.swap;
   const sshReason = report.sshUnread === null ? null : sshUnreadWords(report.sshUnread);
+  const sshRemedy = report.sshUnread === null ? null : sshRemedyWords(report.sshUnread);
   return (
     <>
       <CardRow label="Swap provision" value={verdictText(swap.state)} />
@@ -526,6 +553,7 @@ function CompletedResult({ completed }: { completed: CompletedInspection }) {
         <>
           <p className="nodes-note">{`The SSH group could not be read — ${sshUnreadWords(report.sshUnread)}`}</p>
           <p className="nodes-note">The SSH facts are incomplete in this result.</p>
+          {sshRemedy !== null && <p className="nodes-note">{sshRemedy}</p>}
         </>
       )}
     </>
