@@ -2117,6 +2117,24 @@ pub enum CliError {
         cause: String,
     },
 
+    /// A key change (`lock rekey`, `lock recovery`) another AppRafter is making on the
+    /// store right now (D.4b-c2b, B84 c): the store reads `secrets: rotating` and its
+    /// write lock is held. Not an interrupted one — nothing is unfinished, and nothing
+    /// wants recovery; retry once the run that is changing the keys has finished.
+    #[error(
+        "a key change of the target store at {} is running right now",
+        store.display()
+    )]
+    #[diagnostic(
+        code(apprafter::secrets::key_change_running),
+        help(
+            "Another AppRafter holds this store's write lock while it changes the keys. \
+             Run this again once that AppRafter has finished; until then, commands that \
+             need the store's secrets refuse."
+        )
+    )]
+    KeyChangeRunning { store: PathBuf },
+
     /// A slot refused before any key was derived (D.4a T22, T63).
     #[error("{}", slot_refused_message(store, *reason))]
     #[diagnostic(
@@ -3602,6 +3620,10 @@ mod tests {
              "apprafter::secrets::key_change_stopped",
              "x: the key change of the target store at /s stopped, and whether its new vault was written could not be told — it reads as an interrupted key change",
              "Keep both your current recovery key and any recovery key shown in this run"),
+            (CliError::KeyChangeRunning { store: s() },
+             "apprafter::secrets::key_change_running",
+             "a key change of the target store at /s is running right now",
+             "Run this again once that AppRafter has finished"),
             (CliError::SlotRefused { store: s(), reason: SlotRefusal::KdfTooWeak },
              "apprafter::secrets::slot_refused",
              "the lock password of the target store at /s is kept with key-derivation settings weaker than this AppRafter accepts",
@@ -3787,6 +3809,35 @@ mod tests {
             ),
             "{help}"
         );
+    }
+
+    /// WI-1005 (B84 c): a running key change is retry guidance, never interrupted-recovery
+    /// advice — nothing is unfinished, so nothing says finish, back out or recovery key.
+    #[test]
+    fn a_running_key_change_says_retry_and_no_recovery() {
+        let e = CliError::KeyChangeRunning {
+            store: PathBuf::from("/s"),
+        };
+        assert_eq!(code_of(&e), "apprafter::secrets::key_change_running");
+        assert_eq!(
+            e.to_string(),
+            "a key change of the target store at /s is running right now"
+        );
+        let help = help_of(&e);
+        assert!(
+            help.contains("Run this again once that AppRafter has finished"),
+            "{help}"
+        );
+        for advice in [
+            "Finish it",
+            "back out",
+            "recover",
+            "recovery key",
+            "`lock off`",
+            "`lock rekey`",
+        ] {
+            assert!(!help.contains(advice), "{help} mentions {advice:?}");
+        }
     }
 
     /// WI-475: the fix for a store folder another account owns or can write is in this

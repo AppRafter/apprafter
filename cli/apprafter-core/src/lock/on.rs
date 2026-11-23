@@ -466,11 +466,12 @@ pub fn plan_on(
             phase: LockPhase::Unlocking,
         })),
         // D.4b B63, F2: an unfinished key change is finished by `lock rekey` or `lock
-        // recovery`, never planned over as a new `lock on`.
-        Some((SecretsMode::Rotating, _)) => Err(CoreError::Cli(CliError::LockIncomplete {
-            store: root.to_path_buf(),
-            phase: LockPhase::Rotating,
-        })),
+        // recovery`, never planned over as a new `lock on`. One another process is
+        // running right now is retried when it ends, not treated as interrupted (B84 c,
+        // WI-1005).
+        Some((SecretsMode::Rotating, _)) => {
+            Err(CoreError::Cli(super::slots::key_change_refusal(&store)))
+        }
         Some((SecretsMode::Locking, Some(id))) if vault_on_disk(root)? => {
             // D.4b B56: what the resume asks besides the recovery key, from the vault's
             // header (F6).

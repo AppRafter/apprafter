@@ -310,6 +310,9 @@ thread_local! {
 pub struct StoreLock {
     /// The locked sentinel; `None` when the store could not be locked.
     file: Option<fs::File>,
+    /// The sentinel `file` locks, when it does: [`StoreLock::holder_now`]'s `ThisThread`
+    /// answer names it per store.
+    sentinel: Option<PathBuf>,
 }
 
 impl StoreLock {
@@ -356,18 +359,90 @@ impl StoreLock {
     /// locked: for the tests of what must refuse to write without the lock (D.4a T28).
     #[cfg(any(test, feature = "test-support"))]
     pub fn unheld() -> StoreLock {
-        StoreLock::new(None)
+        StoreLock::new(None, None)
     }
 
-    fn new(file: Option<fs::File>) -> StoreLock {
+    fn new(sentinel: Option<&Path>, file: Option<fs::File>) -> StoreLock {
         LOCKS_ON_THIS_THREAD.with(|n| n.set(n.get() + 1));
-        StoreLock { file }
+        let held = file.is_some();
+        if let (Some(sentinel), true) = (sentinel, held) {
+            HELD_SENTINELS.with(|held| held.borrow_mut().push(sentinel.to_path_buf()));
+        }
+        StoreLock {
+            file,
+            sentinel: if held {
+                sentinel.map(Path::to_path_buf)
+            } else {
+                None
+            },
+        }
     }
+
+    /// Who holds the store's write lock right now, learned without waiting (WI-1005,
+    /// D.4b-c2b): a zero-wait `try_lock` of the ordinary sentinel, `<root>/.lock`, so a
+    /// reader can tell a key change that is running from an interrupted one without
+    /// waiting for either and without asking for a key. The refusal follows the ordinary
+    /// lock's order: a store another account owns or can write is `store_not_private`
+    /// before the sentinel is touched, and every failure to ask the sentinel — one that
+    /// cannot be opened, or a filesystem without locks — is its own `io` error. No answer
+    /// is inferred from a refusal, so a caller never reads one out of it. A guard this
+    /// thread holds names `ThisThread` only when it is THIS store's and actually held: a
+    /// different store's guard, or one that holds nothing, proves nothing here, and the
+    /// question about this store goes to the sentinel as anywhere else.
+    pub fn holder_now(paths: &TargetStorePaths) -> Result<LockHolder> {
+        let sentinel = paths.lock_file();
+        let own = HELD_SENTINELS.with(|held| held.borrow().iter().any(|p| *p == sentinel));
+        if own {
+            return Ok(LockHolder::ThisThread);
+        }
+        crate::store_privacy::ensure_private(paths)?;
+        // A holder has made the sentinel before it locked it, so one that cannot be
+        // opened because it is missing names a free lock.
+        let file = match fs::File::open(&sentinel) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LockHolder::Free),
+            Err(e) => return Err(lock_error(&sentinel, e)),
+        };
+        match file.try_lock() {
+            // The lock was free; this handle, and with it the nothing it holds, is
+            // dropped at once.
+            Ok(()) => Ok(LockHolder::Free),
+            Err(fs::TryLockError::WouldBlock) => Ok(LockHolder::AnotherProcess),
+            Err(fs::TryLockError::Error(e)) => Err(lock_error(&sentinel, e)),
+        }
+    }
+}
+
+thread_local! {
+    /// The sentinels of the [`StoreLock`]s alive on this thread that actually hold their
+    /// store: [`StoreLock::holder_now`]'s `ThisThread` answer, per store. A guard that
+    /// holds nothing, and a guard of another store, are not here and prove nothing.
+    static HELD_SENTINELS: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The answer of [`StoreLock::holder_now`] (WI-1005).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockHolder {
+    /// Nobody holds it: the probe locked the sentinel and let it go at once.
+    Free,
+    /// This thread holds this store's [`StoreLock`] already.
+    ThisThread,
+    /// Another holder has the sentinel locked.
+    AnotherProcess,
 }
 
 impl Drop for StoreLock {
     fn drop(&mut self) {
         LOCKS_ON_THIS_THREAD.with(|n| n.set(n.get().saturating_sub(1)));
+        if let Some(sentinel) = self.sentinel.take() {
+            HELD_SENTINELS.with(|held| {
+                let mut held = held.borrow_mut();
+                if let Some(at) = held.iter().position(|p| *p == sentinel) {
+                    held.swap_remove(at);
+                }
+            });
+        }
     }
 }
 
@@ -435,7 +510,7 @@ fn lock_sentinel(
     };
 
     match file.try_lock() {
-        Ok(()) => return Ok(Some(StoreLock::new(Some(file)))),
+        Ok(()) => return Ok(Some(StoreLock::new(Some(&sentinel), Some(file)))),
         Err(fs::TryLockError::WouldBlock) => on_event(StoreLockEvent::Waiting {
             sentinel: &sentinel,
         }),
@@ -449,7 +524,7 @@ fn lock_sentinel(
         Some(within) => poll_lock(&file, within),
     };
     match locked {
-        Ok(true) => Ok(Some(StoreLock::new(Some(file)))),
+        Ok(true) => Ok(Some(StoreLock::new(Some(&sentinel), Some(file)))),
         Ok(false) => Ok(None),
         Err(e) if has_no_locks(&e) => unlocked(&sentinel, e, on_event),
         Err(e) => Err(lock_error(&sentinel, e)),
@@ -466,7 +541,7 @@ fn unlocked(
         sentinel,
         error: &error,
     });
-    Ok(Some(StoreLock::new(None)))
+    Ok(Some(StoreLock::new(Some(sentinel), None)))
 }
 
 /// Retry `try_lock` every [`LOCK_POLL`] until it succeeds (`true`) or
@@ -1510,6 +1585,113 @@ mod tests {
         let paths = TargetStorePaths::for_root(root.clone());
         let _g = StoreLock::exclusive(&paths).unwrap();
         assert!(root.join(".lock").is_file());
+    }
+
+    /// WI-1005: the zero-wait probe answers about the sentinel alone — free with no
+    /// holder, another process with one, and this thread when the calling thread itself
+    /// holds THIS store's lock (answered without touching the sentinel, so no second
+    /// handle waits for the first).
+    #[test]
+    fn the_holder_probe_answers_free_another_and_this_thread_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = TargetStorePaths::for_root(dir.path().join("store"));
+        paths.create_dir_all(paths.root()).unwrap();
+        assert!(matches!(
+            StoreLock::holder_now(&paths),
+            Ok(LockHolder::Free)
+        ));
+        let held = StoreLock::exclusive(&paths).unwrap();
+        // Another handle of the same process is a stranger to the holder, exactly as
+        // another process is.
+        assert!(matches!(
+            StoreLock::holder_now(&paths),
+            Ok(LockHolder::ThisThread)
+        ));
+        let other = std::thread::spawn({
+            let paths = paths.clone();
+            move || {
+                matches!(
+                    StoreLock::holder_now(&paths),
+                    Ok(LockHolder::AnotherProcess)
+                )
+            }
+        });
+        assert!(other.join().unwrap());
+        drop(held);
+        let after = std::thread::spawn({
+            let paths = paths.clone();
+            move || matches!(StoreLock::holder_now(&paths), Ok(LockHolder::Free))
+        });
+        assert!(after.join().unwrap());
+    }
+
+    /// WI-1005: a guard proves ownership only of the store it actually holds. A guard
+    /// held on another store answers nothing about this one — the question goes to this
+    /// store's sentinel — and a guard that holds nothing answers nothing either: both
+    /// leave the probe free to ask. (The unheld guard is dropped before the held one is
+    /// taken: a second guard on one thread panics by design.)
+    #[test]
+    fn a_guard_of_another_store_or_an_unheld_one_proves_nothing_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = TargetStorePaths::for_root(dir.path().join("store"));
+        paths.create_dir_all(paths.root()).unwrap();
+        {
+            let elsewhere = TargetStorePaths::for_root(dir.path().join("elsewhere"));
+            let held_there = StoreLock::exclusive(&elsewhere).unwrap();
+            assert!(held_there.is_held());
+            assert!(matches!(
+                StoreLock::holder_now(&paths),
+                Ok(LockHolder::Free)
+            ));
+            drop(held_there);
+        }
+        {
+            let _unheld = StoreLock::unheld();
+            assert!(!_unheld.is_held());
+            assert!(matches!(
+                StoreLock::holder_now(&paths),
+                Ok(LockHolder::Free)
+            ));
+        }
+        let held = StoreLock::exclusive(&paths).unwrap();
+        assert!(matches!(
+            StoreLock::holder_now(&paths),
+            Ok(LockHolder::ThisThread)
+        ));
+        drop(held);
+        assert!(matches!(
+            StoreLock::holder_now(&paths),
+            Ok(LockHolder::Free)
+        ));
+    }
+
+    /// WI-1005: the probe answers `Free` on a store whose sentinel is missing — a holder
+    /// has made the sentinel before it locked, and a new lock at the path would take —
+    /// and never invents an answer for a sentinel it cannot open: one this account may
+    /// not read is the probe's own `io` refusal, neither free nor held nor interrupted.
+    #[cfg(unix)]
+    #[test]
+    fn the_holder_probe_answers_free_on_a_missing_sentinel_and_refuses_a_denied_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = TargetStorePaths::for_root(dir.path().join("store"));
+        paths.create_dir_all(paths.root()).unwrap();
+        assert!(matches!(
+            StoreLock::holder_now(&paths),
+            Ok(LockHolder::Free)
+        ));
+        fs::write(paths.lock_file(), b"").unwrap();
+        fs::set_permissions(paths.lock_file(), fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = StoreLock::holder_now(&paths);
+        assert!(
+            matches!(&denied, Err(CliError::Io(e)) if e.to_string().contains(".lock")),
+            "{denied:?}"
+        );
+        fs::set_permissions(paths.lock_file(), fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            StoreLock::holder_now(&paths),
+            Ok(LockHolder::Free)
+        ));
     }
 
     /// WI-475: a store another account owns (pretended, in a temp dir) or can write is refused

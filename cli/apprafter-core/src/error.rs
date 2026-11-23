@@ -279,6 +279,9 @@ pub mod codes {
     pub const ACCOUNT_PASSWORD_REFUSED: &str = "apprafter::secrets::account_password_refused";
     /// D.4b B84 (b): a key change that stopped on an error, and where it left the store.
     pub const KEY_CHANGE_STOPPED: &str = "apprafter::secrets::key_change_stopped";
+    /// D.4b-c2b (B84 c): a key change another AppRafter is running on the store right now
+    /// — its write lock is held — not an interrupted one.
+    pub const KEY_CHANGE_RUNNING: &str = "apprafter::secrets::key_change_running";
     /// The lock's three refusals the core raises itself (`CoreError`).
     pub const PASSWORD_REFUSED: &str = "apprafter::secrets::password_refused";
     pub const RECOVERY_KEY_INVALID: &str = "apprafter::secrets::recovery_key_invalid";
@@ -338,6 +341,7 @@ pub mod codes {
         SLOT_NOT_FOUND,
         ACCOUNT_PASSWORD_REFUSED,
         KEY_CHANGE_STOPPED,
+        KEY_CHANGE_RUNNING,
         PASSWORD_REFUSED,
         RECOVERY_KEY_INVALID,
         INSECURE_KDF_REFUSED,
@@ -773,6 +777,13 @@ fn neutral_help(e: &cli_core::CliError) -> Option<String> {
                  protecting the secrets there."
                 .into(),
         },
+        // B84 c: nothing is interrupted while the write runs, so no finish and no recovery —
+        // retry when the running AppRafter has ended. The Security page offers no action
+        // either: neither wording names one.
+        C::KeyChangeRunning { .. } => "Another AppRafter holds this store's write lock while \
+             it changes the keys. Run this again once that AppRafter has finished; until \
+             then, the store's secrets refuse."
+            .into(),
         C::SlotRefused { reason, .. } => match reason {
             cli_core::SlotRefusal::KdfTooWeak | cli_core::SlotRefusal::KdfOutOfRange => {
                 "This build will not use that lock password's key settings. Unlock with the \
@@ -1007,6 +1018,9 @@ fn project_cli(e: &cli_core::CliError, put: &mut impl FnMut(&str, serde_json::Va
         C::KeyChangeStopped { store, left, .. } => {
             put("store", json!(store.display().to_string()));
             put("left", json!(left.as_str()));
+        }
+        C::KeyChangeRunning { store } => {
+            put("store", json!(store.display().to_string()));
         }
         C::SlotRefused { store, reason } => {
             put("store", json!(store.display().to_string()));
@@ -1562,6 +1576,7 @@ pub mod samples {
                 left: cli_core::KeyChangeLeft::Unknown,
                 cause: s("disk full"),
             },
+            C::KeyChangeRunning { store: store() },
             C::CacheNotSealed {
                 secret: CachedSecret::Kubeconfig,
                 target: s("prod"),
@@ -2156,11 +2171,39 @@ mod tests {
             codes::SLOT_NOT_FOUND,
             codes::ACCOUNT_PASSWORD_REFUSED,
             codes::KEY_CHANGE_STOPPED,
+            codes::KEY_CHANGE_RUNNING,
         ] {
             assert!(
                 seen.contains(code),
                 "{code} has no sample in samples::lock_errors"
             );
+        }
+    }
+
+    /// WI-1005 (B84 c): the running key change passes through with its code, its `store`
+    /// field and a neutral retry-when-finished help that names no CLI command and no
+    /// recovery.
+    #[test]
+    fn a_running_key_change_projects_retry_guidance() {
+        let ui = UiError::from(&CoreError::Cli(cli_core::CliError::KeyChangeRunning {
+            store: "/s".into(),
+        }));
+        assert_eq!(ui.code.as_deref(), Some(codes::KEY_CHANGE_RUNNING));
+        assert_eq!(json!(ui.fields), json!({"store": "/s"}));
+        let help = ui.help.expect("a neutral help");
+        assert!(
+            help.contains("Run this again once that AppRafter has finished"),
+            "{help}"
+        );
+        assert_eq!(cli_wording(&help), None, "{help}");
+        for advice in [
+            "Finish it",
+            "back out",
+            "recover",
+            "recovery key",
+            "Security page",
+        ] {
+            assert!(!help.contains(advice), "{help} mentions {advice:?}");
         }
     }
 
@@ -2724,6 +2767,7 @@ mod tests {
             codes::SLOT_NOT_FOUND,
             codes::ACCOUNT_PASSWORD_REFUSED,
             codes::KEY_CHANGE_STOPPED,
+            codes::KEY_CHANGE_RUNNING,
         ] {
             assert!(helped.contains(code), "{code} has no neutral help");
         }

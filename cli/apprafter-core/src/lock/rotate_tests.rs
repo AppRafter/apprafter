@@ -20,6 +20,7 @@ use crate::{Context, CoreError, UiError};
 use std::sync::Arc;
 
 mod cache_generation;
+mod finish_tests;
 
 use cli_core::secrets::{encrypt_for_recipient, Recipient};
 use cli_core::{AccountCheckUnavailable, AccountPasswordRefusal};

@@ -472,6 +472,14 @@ impl SecretStore {
     }
 
     fn incomplete(&self, phase: LockPhase) -> CliError {
+        // B84 c (WI-1005): a `rotating` store whose write lock another process holds is a
+        // key change running — retry when it ends, no recovery advice; with the lock free
+        // it is the interrupted one. The probe's own refusals — a store another account
+        // can change, or a sentinel that cannot be asked — pass through as themselves,
+        // never as either diagnosis. Every other phase keeps the interrupted refusal.
+        if phase == LockPhase::Rotating {
+            return crate::lock::slots::key_change_refusal(&self.store);
+        }
         CliError::LockIncomplete {
             store: self.store.root().to_path_buf(),
             phase,

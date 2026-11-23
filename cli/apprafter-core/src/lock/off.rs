@@ -329,12 +329,11 @@ pub fn plan_off(ctx: &Context) -> CoreResult<Plan<LockOffPayload>> {
     // D.4b B63, F2: `lock off` from an unfinished key change opens each cache with either
     // store key the vault holds (d4b-c2b). Until then it is refused here — never run as from
     // `locked`, which would re-seal with the new key only and delete the vault that holds
-    // the old one, leaving caches sealed to a key no vault holds (rule 10).
+    // the old one, leaving caches sealed to a key no vault holds (rule 10). One another
+    // process is running right now is retried when it ends, not treated as interrupted
+    // (B84 c, WI-1005); the probe's own refusals pass through as themselves.
     if file.secrets == SecretsMode::Rotating {
-        return Err(CoreError::Cli(CliError::LockIncomplete {
-            store: root.to_path_buf(),
-            phase: cli_core::LockPhase::Rotating,
-        }));
+        return Err(CoreError::Cli(super::slots::key_change_refusal(&store)));
     }
     let vault = vault_on_disk(root)?;
     match file.secrets {

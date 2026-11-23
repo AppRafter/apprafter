@@ -28,7 +28,7 @@ use std::path::Path;
 
 use cli_core::{
     AccountCheckUnavailable, AccountPasswordRefusal, AccountPasswordUnusable, CliError, LockPhase,
-    SecretsModeKind, SlotRefusal, StoreLock,
+    SecretsModeKind, SlotRefusal, StoreLock, TargetStorePaths,
 };
 use serde::Serialize;
 
@@ -367,7 +367,9 @@ pub(super) fn locked_vault(ctx: &Context) -> CoreResult<(StoreId, VaultFile)> {
         SecretsMode::Locked => {}
         SecretsMode::Locking => return Err(incomplete(root, LockPhase::Locking)),
         SecretsMode::Unlocking => return Err(incomplete(root, LockPhase::Unlocking)),
-        SecretsMode::Rotating => return Err(incomplete(root, LockPhase::Rotating)),
+        // B84 c: a running key change is retried when it ends; with the lock free this is
+        // the interrupted one.
+        SecretsMode::Rotating => return Err(CoreError::Cli(key_change_refusal(&ctx.store()))),
         SecretsMode::Files => return Err(not_locked(root)),
     }
     cli_core::store_privacy::ensure_private(&ctx.store())?;
@@ -525,6 +527,39 @@ pub(super) fn incomplete(root: &Path, phase: LockPhase) -> CoreError {
         store: root.to_path_buf(),
         phase,
     })
+}
+
+/// Whether a key change of the store is running right now (WI-1005, D.4b-c2b): its write
+/// lock is held while the store reads `secrets: rotating`. Zero-wait — the answer is a
+/// `try_lock` of the ordinary sentinel, never a wait for release; a thread that holds this
+/// store's own lock is answered from that, so a flow under its own lock is never a running
+/// key change and never blocks on the question, and a guard of another store, or one that
+/// holds nothing, proves nothing here. The probe's own refusals are never a lock state: a
+/// store another account can change is `store_not_private`, and a sentinel that cannot be
+/// asked (or a filesystem without locks) is `io` — returned, so a caller never reads an
+/// interrupted key change out of them.
+pub(crate) fn key_change_running(store: &TargetStorePaths) -> cli_core::Result<bool> {
+    Ok(StoreLock::holder_now(store)? == cli_core::target::LockHolder::AnotherProcess)
+}
+
+/// The refusal a reader or a lock flow meets on a store whose `store.yaml` reads
+/// `secrets: rotating` (WI-1005, B84 c): while another process holds the store's write
+/// lock, a key change is running — typed `key_change_running`, retry when it has
+/// finished, no recovery advice; with the lock free it is the interrupted key change as
+/// before (`lock_incomplete{rotating}`). The probe's own refusals — a store another
+/// account can change, or a sentinel that cannot be asked — pass through as themselves,
+/// never as either diagnosis. Every other phase keeps [`Self::incomplete`].
+pub(crate) fn key_change_refusal(store: &TargetStorePaths) -> CliError {
+    match StoreLock::holder_now(store) {
+        Ok(cli_core::target::LockHolder::AnotherProcess) => CliError::KeyChangeRunning {
+            store: store.root().to_path_buf(),
+        },
+        Ok(_) => CliError::LockIncomplete {
+            store: store.root().to_path_buf(),
+            phase: LockPhase::Rotating,
+        },
+        Err(e) => e,
+    }
 }
 
 /// A store in files has no ways in to change: `lock on` protects it.

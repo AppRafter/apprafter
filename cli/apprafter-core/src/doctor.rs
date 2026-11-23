@@ -1726,8 +1726,17 @@ fn lock_rows(
     } else {
         without_ssh(client)
     };
+    // WI-1005 (B84 c): a `rotating` store whose write lock another process holds is a key
+    // change running — the secrets row states it and recommends no finish and no recovery
+    // while the write is active. Zero-wait, and never a key. A probe that cannot ask — a
+    // store another account can change, or a sentinel that cannot be read — is its own
+    // refusal in the row, never the interrupted diagnosis.
+    let running = match mode {
+        SecretsMode::Rotating => Some(crate::lock::slots::key_change_running(&ctx.store())),
+        _ => None,
+    };
     let report = lock::status(ctx, window.clone(), &asked, facts);
-    let mut rows = vec![secrets_row(mode, &report, window)];
+    let mut rows = vec![secrets_row(mode, running, &report, window)];
     if let (SecretsMode::Locked, Ok(r)) = (mode, &report) {
         rows.extend(locked_facts(ctx, r, checked));
     }
@@ -1782,8 +1791,15 @@ fn help_of(e: &CliError) -> String {
         .unwrap_or_else(|| e.to_string())
 }
 
-/// The `secrets` row (§3.13).
-fn secrets_row(mode: SecretsMode, report: &CoreResult<LockReport>, window: &UnlockWindow) -> Check {
+/// The `secrets` row (§3.13). `running`: whether the store's key change is being made by
+/// another AppRafter right now (WI-1005) — asked only on a `rotating` store, `Some(Err)`
+/// when the question could not be answered, which the row says instead of diagnosing.
+fn secrets_row(
+    mode: SecretsMode,
+    running: Option<cli_core::Result<bool>>,
+    report: &CoreResult<LockReport>,
+    window: &UnlockWindow,
+) -> Check {
     match (mode, report) {
         (SecretsMode::Files, _) => Check {
             fix: Some(CheckFix::ProtectSecrets),
@@ -1793,6 +1809,31 @@ fn secrets_row(mode: SecretsMode, report: &CoreResult<LockReport>, window: &Unlo
                 "Secrets in files (readable by any program running as you)",
             )
         },
+        (SecretsMode::Rotating, _) if running.as_ref().is_some_and(|r| matches!(r, Ok(true))) => {
+            Check {
+                fix: Some(explain(
+                    "Another AppRafter is changing this store's keys right now. Run doctor \
+                     again once it has finished; nothing is interrupted meanwhile.",
+                )),
+                ..row(
+                    CheckId::Secrets,
+                    CheckStatus::Info,
+                    "Secrets: a key change is running",
+                )
+            }
+        }
+        (SecretsMode::Rotating, _) if running.as_ref().is_some_and(|r| r.is_err()) => {
+            let e = running.and_then(|r| r.err()).expect("matched Err above");
+            Check {
+                detail: Some(e.to_string()),
+                fix: Some(explain(&help_of(&e))),
+                ..row(
+                    CheckId::Secrets,
+                    CheckStatus::Fail,
+                    "Secrets: whether a key change is running cannot be read",
+                )
+            }
+        }
         (SecretsMode::Locking | SecretsMode::Unlocking | SecretsMode::Rotating, _) => Check {
             fix: Some(CheckFix::FinishLock { phase: mode }),
             ..row(
@@ -5070,6 +5111,114 @@ mod tests {
                 "{phase:?}"
             );
         }
+    }
+
+    /// WI-1005 (B84 c): a key change another AppRafter is running right now is a fact, not
+    /// a verdict — Info, with nothing to finish and no recovery while the write is active.
+    /// The holder is a thread of its own that keeps the store's write lock until the rows
+    /// are read; nothing here samples a clock (GOTCHA-332), and the run asked for no lock.
+    #[test]
+    fn a_running_key_change_is_an_info_row_with_nothing_to_finish() {
+        let f = fx();
+        let root = locked_at(&f, &[("prod", Some(TOKEN))]);
+        let yaml = root.join(crate::secrets::STORE_FILE);
+        let text = std::fs::read_to_string(&yaml).unwrap();
+        std::fs::write(
+            &yaml,
+            text.replace(
+                "secrets: locked\n",
+                "secrets: rotating\nrotating_to: a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5\n",
+            ),
+        )
+        .unwrap();
+        let store = cli_core::target::TargetStorePaths::for_root(root.clone());
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _held = cli_core::StoreLock::exclusive(&store).unwrap();
+            held_tx.send(()).unwrap();
+            go_rx
+                .recv()
+                .expect("the holder is released or the test is over");
+        });
+        held_rx.recv().unwrap();
+        let ctx = ctx(&f, OFFLINE).with_no_ping(true);
+        let rows = lock_part(&doctor_with(
+            &ctx,
+            named("prod"),
+            UnlockWindow::Closed,
+            quiet(),
+        ));
+        go_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(
+            (rows[0].status, rows[0].title.as_str()),
+            (CheckStatus::Info, "Secrets: a key change is running")
+        );
+        let Some(CheckFix::Explain { text }) = &rows[0].fix else {
+            panic!("{:?}", rows[0].fix)
+        };
+        assert!(
+            text.contains("Run doctor again once it has finished"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("Finish") && !text.contains("recovery"),
+            "{text}"
+        );
+    }
+
+    /// WI-1005: a probe that cannot ask the sentinel — here a `.lock` this account may
+    /// not open — says so in the `secrets` row with the refusal's own words: neither the
+    /// running row nor the interrupted one is read out of the refusal.
+    #[cfg(unix)]
+    #[test]
+    fn an_unanswerable_probe_is_the_refusal_itself_not_a_diagnosis() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fx();
+        let root = locked_at(&f, &[("prod", Some(TOKEN))]);
+        let yaml = root.join(crate::secrets::STORE_FILE);
+        let text = std::fs::read_to_string(&yaml).unwrap();
+        std::fs::write(
+            &yaml,
+            text.replace(
+                "secrets: locked\n",
+                "secrets: rotating\nrotating_to: a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5\n",
+            ),
+        )
+        .unwrap();
+        let store = cli_core::target::TargetStorePaths::for_root(root.clone());
+        std::fs::set_permissions(store.lock_file(), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        let ctx = ctx(&f, OFFLINE).with_no_ping(true);
+        let rows = lock_part(&doctor_with(
+            &ctx,
+            named("prod"),
+            UnlockWindow::Closed,
+            quiet(),
+        ));
+        std::fs::set_permissions(store.lock_file(), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        assert_eq!(
+            (rows[0].status, rows[0].title.as_str()),
+            (
+                CheckStatus::Fail,
+                "Secrets: whether a key change is running cannot be read"
+            )
+        );
+        assert!(
+            rows[0]
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains(".lock")),
+            "{:?}",
+            rows[0].detail
+        );
+        assert!(
+            !matches!(rows[0].fix, Some(CheckFix::FinishLock { .. })),
+            "{:?}",
+            rows[0].fix
+        );
     }
 
     /// Rules 1 and 3, §3.13: a vault that cannot be read fails the `secrets` row with the
