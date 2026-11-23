@@ -206,6 +206,8 @@ describe('each function sends its command with camelCase arguments', () => {
     trayNoticePrepare: [() => api.trayNoticePrepare(), 'tray_notice_prepare', {}],
     trayNoticeReady: [() => api.trayNoticeReady(7), 'tray_notice_ready', { registration: 7 }],
     trayNoticeRevoke: [() => api.trayNoticeRevoke(7), 'tray_notice_revoke', { registration: 7 }],
+    noticePermissionRead: [() => api.noticePermissionRead(), 'notice_permission_read', {}],
+    noticePermissionRequest: [() => api.noticePermissionRequest(), 'notice_permission_request', {}],
   });
 
   test('every exported function is covered, and together they call every command', async () => {

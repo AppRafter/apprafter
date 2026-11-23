@@ -74,13 +74,14 @@ use apprafter_core::{
 use apprafter_desktop_ipc::{
     errors, AppInfo, AuthInfo, AuthMethod, AuthOutcome, AutoLock, CancelledBy, CatalogueSourceArg,
     CheckGap, DraftId, GapReason, Gesture, InboxId, InboxItem, InboxKind, LiveRead, LockOffPlan,
-    LockOnPlan, LockReason, LockSectionInfo, LockState, Navigate, NavigationSection, NotifierInfo,
-    NotifierState, OpEvent, OpId, OpState, OpSummary, Os, OutputStream, PlanView, Quitting, ReadId,
-    Refresh, SecretsInfo, SessionEvents, Settings, Subscribed, SubscriptionId, TargetAddArgs,
-    TargetPulse, Theme, TokenVerified, TrayCapability, TrayCloseNotice, TrayInfo, TrayNoticeChoice,
-    TrayNoticeRegistration, UiError, UnavailableReason, WindowVisibility, ALLOWED_WHILE_LOCKED,
-    COMMANDS, INBOX_CHANGED, LOCK_CHANGED, NAVIGATE, PULSE_CHANGED, QUITTING, STORE_CHANGED,
-    TRAY_CHANGED, WINDOW_VISIBILITY,
+    LockOnPlan, LockReason, LockSectionInfo, LockState, Navigate, NavigationSection,
+    NoticePermission, NoticePermissionOutcome, NotifierInfo, NotifierState, OpEvent, OpId, OpState,
+    OpSummary, Os, OutputStream, PlanView, Quitting, ReadId, Refresh, SecretsInfo, SessionEvents,
+    Settings, Subscribed, SubscriptionId, TargetAddArgs, TargetPulse, Theme, TokenVerified,
+    TrayCapability, TrayCloseNotice, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration, UiError,
+    UnavailableReason, WindowVisibility, ALLOWED_WHILE_LOCKED, COMMANDS, INBOX_CHANGED,
+    LOCK_CHANGED, NAVIGATE, PULSE_CHANGED, QUITTING, STORE_CHANGED, TRAY_CHANGED,
+    WINDOW_VISIBILITY,
 };
 use cli_core::Tier;
 use ts_rs::TS;
@@ -206,8 +207,9 @@ fn preview_d5_bindings_manifest() {
     // pinned at the source and the coordinator's manifest comparison guards exact old
     // compatibility with the committed tree. WI-951 added the two tray commands, and the
     // correction v2 made them answered while locked (the allowlist grew 8 to 10); WI-953
-    // added the three readiness commands, answered while locked too (57 / 13).
-    assert_eq!(COMMANDS.len(), 57);
+    // added the three readiness commands, answered while locked too (57 / 13); WI-993 added
+    // the two foreground authorization commands, unlocked-only (59 / 13).
+    assert_eq!(COMMANDS.len(), 59);
     assert_eq!(ALLOWED_WHILE_LOCKED.len(), 13);
     assert!(
         files2.contains(Path::new("commands.ts")),
@@ -646,6 +648,8 @@ fn export_tray_commands_selective() {
         "tray_notice_ready",
         "tray_notice_revoke",
     ];
+    const LATER_AUTHORIZATION_COMMANDS: [&str; 2] =
+        ["notice_permission_read", "notice_permission_request"];
     let _serial = writes();
     let tmp = tempfile::tempdir().unwrap();
     let files = render_into(tmp.path());
@@ -697,6 +701,13 @@ fn export_tray_commands_selective() {
             .cloned()
             .collect()
     };
+    let without_authorization = |names: &BTreeSet<String>| -> BTreeSet<String> {
+        names
+            .iter()
+            .filter(|name| !LATER_AUTHORIZATION_COMMANDS.contains(&name.as_str()))
+            .cloned()
+            .collect()
+    };
     assert_eq!(rendered_locked.len(), 13, "{rendered_locked:?}");
     assert_eq!(committed_locked.len(), committed_locked_set.len());
     assert!(NEW_TRAY_COMMANDS
@@ -732,9 +743,10 @@ fn export_tray_commands_selective() {
         .all(|command| rendered_set.contains(*command)));
     let still_to_do = committed_set == without_tray(&rendered_set);
     let readiness_to_do = committed_set == without_readiness(&rendered_set);
+    let authorization_to_do = committed_set == without_authorization(&rendered_set);
     let landed = committed_set == rendered_set;
     assert!(
-        still_to_do || readiness_to_do || landed,
+        still_to_do || readiness_to_do || authorization_to_do || landed,
         "the committed registry drifted: {committed_commands:?}"
     );
     assert_eq!(
@@ -745,7 +757,7 @@ fn export_tray_commands_selective() {
 
     // The source of truth agrees: the crate's own registry is exactly the
     // render's, and nothing else moved.
-    assert_eq!(COMMANDS.len(), 57, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 59, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -808,6 +820,8 @@ fn export_notice_readiness_selective() {
         "tray_notice_ready",
         "tray_notice_revoke",
     ];
+    const LATER_AUTHORIZATION_COMMANDS: [&str; 2] =
+        ["notice_permission_read", "notice_permission_request"];
     let _serial = writes();
     let tmp = tempfile::tempdir().unwrap();
     let files = render_into(tmp.path());
@@ -879,27 +893,37 @@ fn export_notice_readiness_selective() {
     );
 
     // The intended registry diff, state for state: the committed registry
-    // is exactly the render's fifty-seven WITHOUT the three readiness
-    // names, or exactly the render's once this test's work landed; in
-    // both states the render is the committed registry plus exactly the
-    // three readiness names, once each, and the crate's own registry is
-    // exactly the render.
+    // is exactly the render's fifty-nine WITHOUT the three readiness names
+    // AND the two WI-993 authorization names (WI-951 landed, the later
+    // steps still to do), exactly the render's fifty-seven (readiness
+    // landed, the authorization pair still to do), or exactly the render's
+    // once everything landed; in every state the render is the committed
+    // registry plus exactly the missing additive names, once each, and the
+    // crate's own registry is exactly the render.
     let committed_set: BTreeSet<String> = committed_commands.iter().cloned().collect();
     let rendered_set: BTreeSet<String> = rendered_commands.iter().cloned().collect();
     assert_eq!(committed_commands.len(), committed_set.len());
     assert!(NEW_READINESS_COMMANDS
         .iter()
         .all(|command| rendered_set.contains(*command)));
-    let still_to_do = committed_set == without_readiness(&rendered_set);
+    let without_authorization = |names: &BTreeSet<String>| -> BTreeSet<String> {
+        names
+            .iter()
+            .filter(|name| !LATER_AUTHORIZATION_COMMANDS.contains(&name.as_str()))
+            .cloned()
+            .collect()
+    };
+    let still_to_do = committed_set == without_authorization(&without_readiness(&rendered_set));
+    let authorization_to_do = committed_set == without_authorization(&rendered_set);
     let landed = committed_set == rendered_set;
     assert!(
-        still_to_do || landed,
+        still_to_do || authorization_to_do || landed,
         "the committed registry drifted: {committed_commands:?}"
     );
 
     // The source of truth agrees: the crate's own registry is exactly the
     // render's, and nothing else moved.
-    assert_eq!(COMMANDS.len(), 57, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 59, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -1016,6 +1040,9 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         // keeps its own file even after a dependency change. The readiness registration's
         // identity (WI-953) is rooted beside them.
         TrayCapability, TrayCloseNotice, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration,
+        // notice_permission.rs (WI-993): the honest authorization read's answer and the
+        // explicit ask's outcome, both rooted so each keeps its own file.
+        NoticePermission, NoticePermissionOutcome,
         // The test-only fixture packs (WI-663, WI-665, WI-670, WI-685, WI-689): the
         // types the paired `fixtures/d5-reports.ts`, `fixtures/h1-access.ts`,
         // `fixtures/h1-screens.ts`, `fixtures/d5-matrix.ts` and `fixtures/d5-reach.ts`

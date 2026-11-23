@@ -358,8 +358,10 @@ mod native {
     /// (Apple documents `currentNotificationCenter` to raise for a process
     /// outside an app bundle), a bound exceeded, and a status value this
     /// build does not know all answer `Authorization::Failed` — the OS
-    /// said nothing usable, and none of it is a grant.
-    fn read_authorization() -> Authorization {
+    /// said nothing usable, and none of it is a grant. WI-993's
+    /// foreground bridge reads through this same function, converted to
+    /// the wire type over there — one reader, never a parallel one.
+    pub(crate) fn read_authorization() -> Authorization {
         let read = || -> Option<Authorization> {
             let (sender, receiver) = channel();
             let block = RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
@@ -443,7 +445,34 @@ mod native {
             _ => false,
         }
     }
+
+    /// WI-993's foreground authorization bridge reuses THIS route's
+    /// identity facts, asked fresh per invocation — never a parallel
+    /// interpretation: the same development veto first (the pinned plugin
+    /// would borrow the Terminal's permission for a development build,
+    /// and an ask must never ride it), then the same running-main-bundle
+    /// verification ([`bundle_is_app`]). The plugin's presence stays the
+    /// sender's bind fact, not the ask's: the ask names no plugin — the
+    /// OS center it reads and prompts through is this bundle's own. The
+    /// refusal carries the route's own word for the log only; the bridge
+    /// answers the typed `unsupported` state, never a grant.
+    pub(crate) fn route_eligible<R: Runtime>(app: &AppHandle<R>) -> Result<(), &'static str> {
+        // Fact 1, the development veto, exactly as bind refuses it.
+        if tauri::is_dev() {
+            return Err(DEVELOPMENT_BINARY);
+        }
+        // Fact 2, the running main bundle's identity, exactly as bind
+        // verifies it.
+        let configured = app.config().identifier.clone();
+        if !bundle_is_app(&configured) {
+            return Err(UNVERIFIED_IDENTITY);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "macos")]
 pub use native::{bind, plugin};
+/// WI-993's foreground bridge reads and re-uses these two, crate-wide.
+#[cfg(target_os = "macos")]
+pub(crate) use native::{read_authorization, route_eligible};

@@ -1910,6 +1910,11 @@ impl ShellCell {
 /// subscriptions. The shell comes later, through `cell` ([`install`]); until then every
 /// command is refused as an internal error.
 pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::Builder<R> {
+    // WI-993: the foreground notification-authorization bridge is app
+    // state — one per app, managed before any command can run: its one
+    // ask-at-a-time flag and its platform-wired read/ask closures serve
+    // every shell this builder starts, fixture and production alike.
+    let base = base.manage(crate::notice_permission::Foreground::platform());
     let handler: Box<dyn Fn(Invoke<R>) -> bool + Send + Sync> = Box::new(tauri::generate_handler![
         commands::app_info,
         commands::settings_get,
@@ -1976,6 +1981,12 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         commands::tray_notice_prepare,
         commands::tray_notice_ready,
         commands::tray_notice_revoke,
+        // The foreground notification-authorization pair (WI-993):
+        // MAIN-only, answered to the unlocked window only — the read
+        // never asks, the ask single-flights the OS prompt under its own
+        // guards.
+        commands::notice_permission_read,
+        commands::notice_permission_request,
     ]);
     let gate = cell.clone();
     let focus = cell.clone();

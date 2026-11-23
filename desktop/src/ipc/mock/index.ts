@@ -726,6 +726,11 @@ export function installMockIpc(options: MockOptions = {}): void {
       await emit(TRAY_CHANGED, null);
       return null;
     },
+    // WI-993: the browser has no native authorization to read and nothing
+    // to ask — the honest `unsupported` state, and the ask refused with
+    // the same state, exactly as the Linux native answers.
+    notice_permission_read: () => 'unsupported',
+    notice_permission_request: () => ({ asked: false, state: 'unsupported' }),
     ...(options.tools === 'found' && {
       toolchain_status: () => structuredClone(MOCK_TOOLCHAIN_FOUND),
     }),

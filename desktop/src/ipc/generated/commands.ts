@@ -14,6 +14,8 @@ export const COMMANDS = [
   'lock_info',
   'lock_now',
   'lock_status',
+  'notice_permission_read',
+  'notice_permission_request',
   'notifier_info',
   'notifier_set_target',
   'op_cancel',

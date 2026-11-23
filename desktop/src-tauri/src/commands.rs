@@ -29,9 +29,9 @@ use apprafter_core::top::TopRead;
 use apprafter_core::{SecretString, UiError};
 use apprafter_desktop_ipc::{
     AppInfo, CatalogueSourceArg, DraftId, InboxId, InboxItem, LiveRead, LockOffPlan, LockOnPlan,
-    LockSectionInfo, LockState, NotifierInfo, OpEvent, OpId, OpSummary, PlanView, ReadId, Settings,
-    Subscribed, SubscriptionId, TargetAddArgs, Theme, TrayInfo, TrayNoticeChoice,
-    TrayNoticeRegistration,
+    LockSectionInfo, LockState, NoticePermission, NoticePermissionOutcome, NotifierInfo, OpEvent,
+    OpId, OpSummary, PlanView, ReadId, Settings, Subscribed, SubscriptionId, TargetAddArgs, Theme,
+    TrayInfo, TrayNoticeChoice, TrayNoticeRegistration,
 };
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Runtime, State, Webview, WebviewWindow};
@@ -778,6 +778,56 @@ pub async fn tray_notice_revoke<R: Runtime>(
     on_shell_ui(&shell, move |shell| {
         tray_commands::revoke(&app, shell, registration.0);
         Ok::<_, UiError>(())
+    })
+    .await
+}
+
+// The foreground notification-authorization pair (WI-993). Both are
+// MAIN-only and belong to the unlocked window: the gate refuses them
+// while locked, and each body re-checks the lock so a transition between
+// the gate and the body answers the same locked refusal. The guards, the
+// single flight and the platform wiring live in
+// [`crate::notice_permission`]; the read never asks, and only the
+// explicit ask may prompt the OS — under its own guards.
+
+/// What the OS records about this app's notification permission (WI-993):
+/// the honest, non-prompting read — it never asks. MAIN-only; answered
+/// to the unlocked window only.
+#[tauri::command]
+pub async fn notice_permission_read<R: Runtime>(
+    webview: Webview<R>,
+    app: AppHandle<R>,
+    shell: ShellState<'_>,
+) -> Result<NoticePermission, UiError> {
+    if webview.label() != crate::window::MAIN {
+        return Err(crate::notice_permission::main_only());
+    }
+    on_shell(&shell, move |shell| {
+        crate::notice_permission::read_foreground(&app, shell)
+    })
+    .await
+}
+
+/// One explicit in-app ask for notification permission (WI-993): whether
+/// the OS prompt actually went out (`asked`), and the honest state the OS
+/// records now. The ask runs only under the bridge's guards at this
+/// call's initiation — unlocked, visible MAIN window, the current
+/// `osNotify` preference on, the route eligible, the state actually
+/// undetermined, no ask in flight — and every refusal answers
+/// `asked: false` with the actual state read instead. MAIN-only; the
+/// dialog may stay open for minutes, and no lock is held across it.
+#[tauri::command]
+pub async fn notice_permission_request<R: Runtime>(
+    webview: Webview<R>,
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+    shell: ShellState<'_>,
+) -> Result<NoticePermissionOutcome, UiError> {
+    if webview.label() != crate::window::MAIN {
+        return Err(crate::notice_permission::main_only());
+    }
+    on_shell(&shell, move |shell| {
+        crate::notice_permission::request_foreground(&app, &window, shell)
     })
     .await
 }

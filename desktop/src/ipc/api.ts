@@ -15,6 +15,8 @@ import type { LockOffPlan } from './generated/LockOffPlan';
 import type { LockOnPlan } from './generated/LockOnPlan';
 import type { LockSectionInfo } from './generated/LockSectionInfo';
 import type { LockState } from './generated/LockState';
+import type { NoticePermission } from './generated/NoticePermission';
+import type { NoticePermissionOutcome } from './generated/NoticePermissionOutcome';
 import type { NotifierInfo } from './generated/NotifierInfo';
 import type { OpEvent } from './generated/OpEvent';
 import type { OpId } from './generated/OpId';
@@ -104,6 +106,9 @@ export const API_COMMANDS = [
   'tray_notice_prepare',
   'tray_notice_ready',
   'tray_notice_revoke',
+  // The foreground notification-authorization pair (WI-993).
+  'notice_permission_read',
+  'notice_permission_request',
 ] as const satisfies readonly (typeof COMMANDS)[number][];
 
 export type ApiCommand = (typeof API_COMMANDS)[number];
@@ -378,3 +383,23 @@ export const trayNoticeReady = (registration: number) =>
 /** Retire a registration's readiness episode (idempotent, stale-safe). */
 export const trayNoticeRevoke = (registration: number) =>
   call<void>('tray_notice_revoke', { registration });
+
+// The foreground notification authorization (WI-993). MAIN-only commands
+// for the UNLOCKED window: the lock refuses both while it holds. The read
+// is the honest, non-prompting record of what the OS allows — it never
+// asks. Only the explicit ask may prompt the OS, and only then when the
+// app's own facts allow it (the unlocked, visible main window, the
+// current `osNotify` preference on, the platform route eligible, the
+// state actually undetermined); every refusal answers the actual state
+// with `asked: false`, and no failure ever becomes a grant.
+
+/** What the OS records about this app's notification permission — read, never asked. */
+export const noticePermissionRead = (): Promise<NoticePermission> =>
+  call<NoticePermission>('notice_permission_read');
+/**
+ * One explicit ask: whether the OS prompt actually went out (`asked`), and
+ * the honest state the OS records now. A refused ask answers `asked: false`
+ * with the actual state it read instead.
+ */
+export const noticePermissionRequest = (): Promise<NoticePermissionOutcome> =>
+  call<NoticePermissionOutcome>('notice_permission_request');

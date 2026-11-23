@@ -169,5 +169,12 @@
     "allow-tray-notice-prepare",
     "allow-tray-notice-ready",
     "allow-tray-notice-revoke",
+    // The foreground notification-authorization pair (WI-993): the honest
+    // non-prompting read, and the one explicit in-app ask. MAIN-only app
+    // commands, answered to the unlocked window only; the ask is Rust's
+    // own UNUserNotificationCenter call — no plugin permission is granted
+    // here.
+    "allow-notice-permission-read",
+    "allow-notice-permission-request",
   ],
 }

@@ -78,6 +78,14 @@ pub const COMMANDS: &[&str] = &[
     "tray_notice_prepare",
     "tray_notice_ready",
     "tray_notice_revoke",
+    // The foreground notification-authorization pair (WI-993): the honest
+    // non-prompting read and the one explicit in-app ask, both MAIN-only
+    // and answered to the UNLOCKED window only — never on the locked
+    // allowlist: the ask belongs to an unlocked, visible main window with
+    // the current `osNotify` preference on, and the read serves that same
+    // mounted UI.
+    "notice_permission_read",
+    "notice_permission_request",
 ];
 
 /// What a locked app still answers; everything else is `apprafter::desktop::locked`.

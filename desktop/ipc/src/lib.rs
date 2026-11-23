@@ -8,6 +8,7 @@
 mod app_info;
 mod auth;
 mod lock;
+mod notice_permission;
 mod notifier;
 mod ops;
 mod quit;
@@ -24,6 +25,7 @@ pub use app_info::{AppInfo, Os, SecretsInfo, SessionEvents, STORE_CHANGED};
 pub use auth::{AuthInfo, AuthMethod, AuthOutcome, CancelledBy, UnavailableReason};
 pub use commands::{ALLOWED_WHILE_LOCKED, COMMANDS};
 pub use lock::{LockOffPlan, LockOnPlan, LockReason, LockSectionInfo, LockState, LOCK_CHANGED};
+pub use notice_permission::{NoticePermission, NoticePermissionOutcome};
 pub use notifier::{
     CheckGap, GapReason, InboxId, InboxItem, InboxKind, Navigate, NavigationSection, NotifierInfo,
     NotifierState, TargetPulse, WindowVisibility, INBOX_CHANGED, NAVIGATE, PULSE_CHANGED,

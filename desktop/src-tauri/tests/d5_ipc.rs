@@ -10,8 +10,9 @@
 mod common;
 
 use apprafter_desktop_ipc::errors;
-use common::{invoke, lock_off, rig, rig_live_reads};
+use common::{invoke, invoke_on, lock_off, rig, rig_live_reads};
 use serde_json::{json, Value};
+use tauri::{WebviewUrl, WebviewWindowBuilder};
 
 /// A live read through the real ACL on an owned store that holds no target: the
 /// real adapter's named-target guard is Core's own `TargetNotFound`, and the
@@ -115,5 +116,65 @@ fn an_unsafe_read_id_owns_nothing_and_the_read_never_starts() {
             );
         }
         other => panic!("an unsafe id answered a read: {other:?}"),
+    }
+}
+
+// The foreground notification-authorization pair (WI-993) through the
+// real ACL on this Linux test OS: the honest `unsupported` state — the
+// macOS route's answer on a platform that has none — and the guarded ask
+// that refuses without asking. The locked refusals ride the registry
+// (the pair is not on the locked allowlist; ipc_mock pins the gate).
+
+/// The authorization read through the real ACL (WI-993): the honest
+/// `unsupported` state here — an answer, never an error, and never a
+/// state a macOS route could claim.
+#[test]
+fn the_authorization_read_answers_unsupported_where_no_macos_route_exists() {
+    let rig = rig(lock_off());
+    let reply = invoke(&rig, "notice_permission_read", json!({}));
+    assert_eq!(reply, Ok(json!("unsupported")), "{reply:?}");
+}
+
+/// The explicit ask through the real ACL (WI-993): refused without
+/// asking — `asked` false, and the actual state it read: `unsupported`
+/// here. Never an error for the platform's lack, never a fabricated
+/// grant.
+#[test]
+fn the_authorization_request_refuses_without_asking_where_no_macos_route_exists() {
+    let rig = rig(lock_off());
+    let reply = invoke(&rig, "notice_permission_request", json!({}));
+    assert_eq!(
+        reply,
+        Ok(json!({ "asked": false, "state": "unsupported" })),
+        "{reply:?}"
+    );
+}
+
+/// The pair is guarded from the window's side too (WI-993): the
+/// capability authorizes exactly the MAIN window, so a foreign webview's
+/// invoke of either command is refused by the ACL itself — before the
+/// gate, before the body, with no answer and no ask. The command's own
+/// MAIN-only refusal remains the second, defense-in-depth guard
+/// (macos_notice_permission pins it at source).
+#[test]
+fn the_authorization_pair_is_refused_from_a_foreign_webview_before_the_gate() {
+    let rig = rig(lock_off());
+    let foreign = WebviewWindowBuilder::new(&rig._app, "other", WebviewUrl::default())
+        .build()
+        .unwrap();
+    for cmd in ["notice_permission_read", "notice_permission_request"] {
+        match invoke_on(&foreign, cmd, json!({})) {
+            Err(Value::String(error)) => {
+                assert!(
+                    error.contains("not allowed on window") && error.contains("\"other\""),
+                    "{cmd}: {error}"
+                );
+                assert!(
+                    error.contains("allow-notice-permission"),
+                    "{cmd}: the refusal is the pair's own capability: {error}"
+                );
+            }
+            other => panic!("{cmd} answered a foreign webview: {other:?}"),
+        }
     }
 }

@@ -103,6 +103,8 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
     tray_notice_prepare: () => api.trayNoticePrepare(),
     tray_notice_ready: () => api.trayNoticeReady(1),
     tray_notice_revoke: () => api.trayNoticeRevoke(1),
+    notice_permission_read: () => api.noticePermissionRead(),
+    notice_permission_request: () => api.noticePermissionRequest(),
   };
 }
 

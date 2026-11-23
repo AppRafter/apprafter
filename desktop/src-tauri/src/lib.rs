@@ -20,6 +20,7 @@ pub mod native_kube_cache_retirement;
 pub mod native_runtime_paths;
 pub mod native_runtime_privacy;
 pub mod native_ui;
+pub mod notice_permission;
 pub mod notifier;
 pub mod ops;
 pub mod protection;
