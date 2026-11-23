@@ -4,7 +4,9 @@ AppRafter Desktop is the graphical twin of the `apprafter` CLI, for Linux, macOS
 ([ADR 0067](../docs/adr/0067-desktop-app-and-apprafter-core.md)).
 
 It is not released yet. There is no signed installer and no automatic update: you build the
-app from this repository, or on Linux install a test package that CI builds.
+app from this repository, on Linux install a test package that CI builds, and on macOS and
+Windows request an unsigned installed candidate from a manual CI dispatch (see those
+sections).
 
 What works today:
 
@@ -457,14 +459,67 @@ bun run tauri build --no-bundle
 ./target/release/apprafter-desktop
 ```
 
-The app unlocks with Touch ID or your Mac password. CI builds and tests it on macOS, but
-builds no installer for it yet.
+The app unlocks with Touch ID or your Mac password. CI builds and tests this bare binary on
+macOS, and builds the installed candidate on demand —
+[the same bundle from CI](#the-same-bundle-from-ci) below.
 
 The menu-bar item and Dock badge use the same approval count. For example,
 `1?` means one known pending approval and at least one target whose count is
 unknown. A paused protected store shows no numeric label. The count updates
 have been tested with fixtures and the tray adapter has been type-checked for
 Apple silicon. Its appearance on a Mac still needs a desktop-session check.
+
+### An installed candidate: AppRafter.app
+
+The bare binary above is the quick build, and where installed identity does not matter that
+is enough. On macOS only the AppRafter **application bundle** can send approval
+notifications: a bare binary has no notification identity of its own, and a development run
+delivers under Terminal's identity. For the notification walk, use the bundle instead.
+
+Build it locally:
+
+```sh
+cd desktop
+bun install --frozen-lockfile
+bun run tauri build --bundles app
+open target/release/bundle/macos/AppRafter.app
+```
+
+This is a normal release build (never `--debug`, never the `test-build` feature), packed as
+`desktop/target/release/bundle/macos/AppRafter.app`. Its identity is the bundle's:
+`defaults read AppRafter.app/Contents/Info.plist CFBundleIdentifier` must print
+`dev.apprafter.desktop`. The bundle is unsigned — no Developer ID, no notarization — so
+Gatekeeper steps in front of a downloaded copy. For a bundle you built yourself, or
+downloaded from this repository's own CI runs, `xattr -dr com.apple.quarantine
+AppRafter.app` (or right-click → **Open** on first launch) clears it. Do not do this for a
+bundle from anywhere else.
+
+### The same bundle from CI
+
+On GitHub, open Actions › **test** › **Run workflow**, choose the branch or tag whose tests
+are green, tick **Build the unsigned installed-identity desktop packages (macOS .app tar,
+Windows NSIS)** — the `walk_packages` input — and run. Nothing else in the workflow runs:
+this input is off by default, and a run without it skips packaging, as do every PR and
+push. The macOS leg uploads the artefact `apprafter-desktop-walk-macos-latest`: the whole
+`.app` inside a single `tar.gz` (tar keeps the symlinks, the executable bit and the bundle
+layout that a zip would destroy), plus `manifest.txt` and `SHA256SUMS`.
+
+`manifest.txt` is the provenance record: `commit=` is the exact source commit the run
+checked out, `os=` the build OS, `artifact=` the file name, `sha256=` its checksum. To
+check a downloaded artefact, unzip it and run from inside the folder:
+
+```sh
+cat manifest.txt                  # read the commit and the expected sha256 here
+shasum -a 256 -c SHA256SUMS       # must say OK
+tar -xzf apprafter-desktop-walk-macos-<commit>.tar.gz
+```
+
+The commit in `manifest.txt` is the commit of the run you picked — check it against the
+commit you tested. These are unsigned test candidates built on demand, not releases:
+nothing publishes or updates them. The packaging job itself has never been dispatched yet —
+its first real run is the pending macOS platform check — and the notification, permission
+and tray behaviour of an installed build still needs a desktop-session observation on a
+Mac.
 
 ## Windows
 
@@ -489,12 +544,58 @@ bun run tauri build --no-bundle
 The app unlocks with Windows Hello, or with your Windows password when Hello is not set up or
 **Prefer biometrics** is off. Hello's prompt needs Windows 11; on older Windows the password
 dialog stands in. CI tests the app on Windows and builds it there in Git Bash, as a debug
-build (`bun run tauri build --debug --no-bundle`) that it does not start. It builds no
-installer for Windows yet.
+build (`bun run tauri build --debug --no-bundle`) that it does not start. For an installed
+build, see [An installed candidate: the NSIS installer](#an-installed-candidate-the-nsis-installer).
 
 On Windows the approval count belongs to the notification-area icon. There is
 no taskbar overlay. The tray adapter has been type-checked for Windows; its
 appearance and interaction in a Windows session have not yet been verified.
+
+### An installed candidate: the NSIS installer
+
+The bare `target/release/apprafter-desktop.exe` above is the quick build, and where
+installed identity does not matter that is enough. On Windows a copied exe is not an
+installed app: the notification sender verifies the app through the Start-menu shortcut
+(`AppRafter.lnk`) that only an installation creates, so a copied binary reports
+"the installation could not be verified" instead of sending. For the notification walk,
+install from the NSIS installer instead.
+
+Build it locally:
+
+```sh
+cd desktop
+bun install --frozen-lockfile
+bun run tauri build --bundles nsis
+```
+
+This is a normal release build (never `--debug`, never the `test-build` feature), and the
+installer is `desktop/target/release/bundle/nsis/AppRafter_0.1.0_x64-setup.exe`. Run it on
+the machine that will run the app: it installs for the current user and creates the
+Start-menu shortcut the notification identity needs. It is unsigned, so SmartScreen shows
+"Windows protected your PC". For an installer you built yourself, or downloaded from this
+repository's own CI runs, **More info** → **Run anyway** is the expected path. Do not do
+this for an installer from anywhere else.
+
+### The same installer from CI
+
+The same dispatch as for macOS — Actions › **test** › **Run workflow** on the tested
+commit with the `walk_packages` input ticked
+([the steps](#the-same-bundle-from-ci) are under the macOS section). The Windows leg
+uploads the artefact `apprafter-desktop-walk-windows-latest`: the NSIS installer itself —
+never the bare exe from `target/release` — plus `manifest.txt` and `SHA256SUMS`. As on
+macOS, `manifest.txt` records the exact source commit (`commit=`), the OS, the file name
+and the sha256; check the download from inside the folder it unzipped into:
+
+```sh
+cat manifest.txt                # read the commit and the expected sha256 here
+sha256sum -c SHA256SUMS         # Git Bash; must say OK
+```
+
+The same caveats, one platform over: unsigned test candidates built on demand, not
+releases — nothing publishes or updates them, and the packaging job has never been
+dispatched yet. What an installed Windows build actually displays — banners and their
+clicks — still needs an owner-side run, as does the tray's appearance and interaction in a
+Windows session.
 
 ## Trying it without your own targets
 
