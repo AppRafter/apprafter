@@ -975,6 +975,21 @@ fn off_result(done: &LockedOff, shown: &str) -> String {
             d.why
         ));
     }
+    // B79/B85 (WI-1011's fields): a `state.json` the run could not read is preserved
+    // losslessly under the named name, never decrypted — so its lead-in says "preserved, not
+    // recovered" where the lines above say what came back in clear — and a folder no target
+    // uses is named with its notice. The lines are the core's own words (B79/B85), and their
+    // paths come from the file system: printable only (critic finding 14), and an embedded LF
+    // too — a notice is one row, so a planted newline cannot rewrite it. Empty lists add
+    // nothing: the ordinary result is byte for byte as before.
+    for line in &done.set_aside {
+        let line = crate::prompt::printable(line).replace('\n', "?");
+        out.push_str(&format!("  preserved, not recovered: {line}\n"));
+    }
+    for line in &done.orphans {
+        let line = crate::prompt::printable(line).replace('\n', "?");
+        out.push_str(&format!("  orphan folder: {line}\n"));
+    }
     out
 }
 
@@ -2478,5 +2493,142 @@ mod now_tests {
         );
         let said = off_window_said(Ok(Ended::StillOpen { pid: None })).unwrap();
         assert!(said.contains("could not be ended"), "{said}");
+    }
+}
+
+/// WI-1016: what `lock off` says of the state WI-1011's outcome preserved and the folders no
+/// target uses it re-sealed (B79/B85). The lines arrive as the core's own words —
+/// `apprafter_core::lock::reseal`'s `set_aside_line`/`orphan_line`, `pub(crate)` there — so
+/// each test pins them exactly as a real run returns them, and the renderer may add only its
+/// lead-in. Pure string work: no store, no key, no process.
+#[cfg(test)]
+mod off_result_tests {
+    use apprafter_core::lock::{DroppedCache, LockedOff};
+
+    use super::off_result;
+
+    /// An authenticated run's plain success: the secrets came back, nothing was set aside,
+    /// no folder of no target was touched.
+    fn unlocked() -> LockedOff {
+        LockedOff {
+            store: "/root".to_string(),
+            store_id: Some("store-id".to_string()),
+            not_locked: false,
+            backed_out: false,
+            tokens_restored: vec!["prod".to_string()],
+            tokens_kept: Vec::new(),
+            caches_resealed: 1,
+            caches_dropped: Vec::new(),
+            caches_left: Vec::new(),
+            age_key: None,
+            age_key_created: false,
+            hello_keys: Vec::new(),
+            set_aside: Vec::new(),
+            orphans: Vec::new(),
+        }
+    }
+
+    /// AC: empty lists add nothing — the ordinary success result is byte for byte as before.
+    #[test]
+    fn an_ordinary_unlock_says_no_more_than_before() {
+        assert_eq!(
+            off_result(&unlocked(), "~/store"),
+            "Unlocked for good: the secrets of ~/store are in files again, and its vault is \
+             deleted.\n"
+        );
+    }
+
+    /// AC: a set-aside state is named where its preserved bytes stand, marked preserved but
+    /// never claimed recovered, after the lines that say what came back in clear; an orphan
+    /// folder is named with the core's B85 notice. The words are the core's own; the
+    /// renderer adds only the lead-ins.
+    #[test]
+    fn set_aside_and_orphan_folders_are_named_after_what_came_back() {
+        let mut done = unlocked();
+        done.tokens_kept = vec!["prod".to_string()];
+        done.caches_dropped = vec![DroppedCache {
+            target: "staging".to_string(),
+            secret: "kubeconfig".to_string(),
+            why: "it is damaged; `--refresh` fetches it again".to_string(),
+        }];
+        done.caches_left = vec![DroppedCache {
+            target: "staging".to_string(),
+            secret: "argocd_password".to_string(),
+            why: "left as it was".to_string(),
+        }];
+        // B79's words for a target's `state.json` renamed aside, and B85's for a folder no
+        // target uses, as `lock off` returns them.
+        done.set_aside = vec![String::from(
+            "the state file of target `prod` did not parse and was renamed to \
+             /root/state/prod/state.json.b79-1: `apprafter import --force --target prod` \
+             rebuilds it, then `apprafter kubeconfig --refresh --target prod` and \
+             `apprafter argocd-password --refresh --target prod` fetch its cached secrets \
+             again — they were sealed to the store key this key change retired",
+        )];
+        done.orphans = vec![String::from(
+            "a state folder left by an earlier target remove or rename: /root/state/old — \
+             delete it unless a target will use that name",
+        )];
+        let expected = [
+            "Unlocked for good: the secrets of ~/store are in files again, and its vault is \
+             deleted.",
+            "  `prod`: its credentials file held a token written while the store was locked, \
+             which differs from the vault's; that token was kept.",
+            "  dropped the cached kubeconfig of `staging`: it is damaged; `--refresh` fetches \
+             it again",
+            "  left the cached Argo CD admin password of `staging`: left as it was",
+            "  preserved, not recovered: the state file of target `prod` did not parse and \
+             was renamed to /root/state/prod/state.json.b79-1: `apprafter import --force \
+             --target prod` rebuilds it, then `apprafter kubeconfig --refresh --target prod` \
+             and `apprafter argocd-password --refresh --target prod` fetch its cached \
+             secrets again — they were sealed to the store key this key change retired",
+            "  orphan folder: a state folder left by an earlier target remove or rename: \
+             /root/state/old — delete it unless a target will use that name",
+        ]
+        .join("\n");
+        assert_eq!(off_result(&done, "~/store"), expected + "\n");
+    }
+
+    /// AC: the paths come from the file system and can carry escape bytes — the CLI's
+    /// established `printable` presentation shows each as `?`, and a planted LF is masked
+    /// too (a notice is one row), so neither rewrites the lines; no other byte of the
+    /// core's words changes. Each notice adds exactly one row to the ordinary output.
+    #[test]
+    fn control_bytes_in_untrusted_paths_are_shown_as_placeholders() {
+        let mut done = unlocked();
+        let baseline = off_result(&done, "~/store");
+        done.set_aside = vec![String::from(
+            "a state file in a folder no target uses did not parse and was renamed to \
+             /root/state/\u{1b}[31mold/state.json.b79-1\nand a planted second line",
+        )];
+        done.orphans = vec![String::from(
+            "a state folder left by an earlier target remove or rename: /root/state/\u{7}old — \
+             delete it unless a target will use that name\na second orphan line",
+        )];
+        let got = off_result(&done, "~/store");
+        assert!(!got.chars().any(|c| c.is_control() && c != '\n'), "{got:?}");
+        let notices = got
+            .strip_prefix(&baseline)
+            .expect("ordinary success header");
+        assert_eq!(notices.lines().count(), 2, "{got:?}");
+        assert!(
+            got.contains(
+                "  preserved, not recovered: a state file in a folder no target uses did not \
+                 parse and was renamed to /root/state/?[31mold/state.json.b79-1?and a planted \
+                 second line\n"
+            ),
+            "{got}"
+        );
+        assert!(
+            got.contains(
+                "  orphan folder: a state folder left by an earlier target remove or rename: \
+                  /root/state/?old — delete it unless a target will use that name?a second \
+                  orphan line\n"
+            ),
+            "{got}"
+        );
+        let aside = got.find("preserved, not recovered").unwrap();
+        let orphan = got.find("orphan folder:").unwrap();
+        assert!(aside < orphan, "{got}");
     }
 }
