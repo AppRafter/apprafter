@@ -133,16 +133,16 @@ function SettingsBody({
 
       <LockSettings settings={settings} onOpenSecurity={onSecurity} />
 
-      {/* Only Linux has a native approval sender in this build. Saving a preference
-          on another platform does not imply that its OS denied permission. */}
       <NotificationsSection
         settings={settings}
         os={info.os}
         mode={info.secrets.mode}
         permissionNote={
-          info.os === 'linux'
-            ? null
-            : `This build can save your preference, but does not send approval notifications on ${osName(info.os)}.`
+          info.os === 'windows'
+            ? 'Windows controls banner display. Delivery from an installed copy of AppRafter has not yet been verified.'
+            : info.os === 'macos'
+              ? 'This build can save your preference, but does not send approval notifications on macOS.'
+              : null
         }
         onSave={save}
       />

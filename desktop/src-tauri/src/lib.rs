@@ -176,6 +176,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // plugin's JS commands stay ungranted (capabilities/main.json5).
     #[cfg(target_os = "linux")]
     let builder = builder.plugin(crate::notifier::native_notice::NativeNotices::plugin());
+    // WI-988: the same app-owned plugin on Windows — the approval-notice
+    // route (`notifier::windows_notice`) registers it before anything can
+    // show. Rust-side only: no webview capability, as on Linux.
+    #[cfg(target_os = "windows")]
+    let builder = builder.plugin(crate::notifier::windows_notice::plugin());
     let builder = builder.setup({
         let data_dir = data_dir.clone();
         #[cfg(windows)]
@@ -413,7 +418,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             crate::notifier::runtime::NoticeHook::unavailable(reason)
         }
     };
-    #[cfg(not(target_os = "linux"))]
+    // WI-988: the Windows route binds the same way — the app-owned plugin
+    // adapter, the same activation sink and the fresh `osNotify` reader —
+    // and decides its capability from the OS's own record for the
+    // INSTALLED app: never the plugin's constant `Granted`, never a claim
+    // for a development binary, and unsupported, denied and indeterminate
+    // outcomes all bind the explicit unavailable hook.
+    #[cfg(target_os = "windows")]
+    let notice = crate::notifier::windows_notice::bind(
+        app.handle(),
+        crate::notifier::notice_actions::activator(Arc::downgrade(&root)),
+        shell.settings.os_notify_reader(),
+    );
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let notice = crate::notifier::runtime::NoticeHook::unavailable(
         "no native notice route is wired on this platform",
     );
@@ -1285,6 +1302,91 @@ mod tests {
                 "setup starts nothing of the close flow: {close_flow_item}"
             );
         }
+    }
+
+    /// WI-988: the Windows route is wired exactly like Linux's — its own
+    /// cfg'd plugin registration on the builder, its own cfg'd bind before
+    /// the notifier starts (after the install), and the platforms with no
+    /// route keep the explicit unavailable word behind a cfg that no
+    /// longer names Windows.
+    #[test]
+    fn run_wires_the_windows_notice_route_like_the_linux_one() {
+        let run = run_fn();
+        let stmts = &run.block.stmts;
+        // The `cfg` tokens of a statement's attributes.
+        let cfgs = |stmt: &syn::Stmt| -> Vec<String> {
+            let attrs = match stmt {
+                syn::Stmt::Local(local) => &local.attrs,
+                _ => return Vec::new(),
+            };
+            attrs
+                .iter()
+                .filter(|attr| attr.path().is_ident("cfg"))
+                .map(|attr| attr.meta.require_list().unwrap().tokens.to_string())
+                .collect()
+        };
+        // The first statement naming every ident in `names`.
+        let at = |names: &[&str]| -> usize {
+            stmts
+                .iter()
+                .position(|stmt| names.iter().all(|name| mentions(stmt, name)))
+                .unwrap_or_else(|| panic!("run names {:?}", names))
+        };
+        let linux_plugin = at(&["NativeNotices", "plugin"]);
+        let windows_plugin = at(&["windows_notice", "plugin"]);
+        let linux_bind = at(&["NativeNotices", "bind"]);
+        let windows_bind = at(&["windows_notice", "bind"]);
+        let install = stmts
+            .iter()
+            .position(|stmt| called(stmt).is_some_and(|(path, _)| path == ["app", "install"]))
+            .expect("run installs the shell");
+        let started = at(&["set_notice_hook"]);
+        // The unavailable word's statements: the Linux bind's own refusal
+        // arm, then the platforms-without-a-route fallback — which, since
+        // WI-988, must no longer cover Windows.
+        let unavailable: Vec<usize> = stmts
+            .iter()
+            .enumerate()
+            .filter(|(_, stmt)| mentions(stmt, "unavailable"))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            unavailable.len(),
+            2,
+            "the Linux refusal arm and the fallback, nothing else: {unavailable:?}"
+        );
+        let fallback = unavailable[1];
+        assert_eq!(
+            cfgs(&stmts[windows_plugin]),
+            ["target_os = \"windows\""],
+            "the Windows plugin rides its own cfg"
+        );
+        assert_eq!(
+            cfgs(&stmts[windows_bind]),
+            ["target_os = \"windows\""],
+            "the Windows bind rides its own cfg"
+        );
+        assert_eq!(
+            cfgs(&stmts[fallback])
+                .iter()
+                .map(|tokens| tokens.replace(' ', ""))
+                .collect::<Vec<_>>(),
+            ["not(any(target_os=\"linux\",target_os=\"windows\"))"],
+            "the fallback no longer covers Windows"
+        );
+        assert!(
+            linux_plugin < windows_plugin
+                && windows_plugin < install
+                && install < linux_bind
+                && linux_bind < windows_bind
+                && windows_bind < fallback
+                && fallback < started,
+            "both plugins register before the app is built; both binds decide after the \
+             install and before the hook is set: linux plugin at {linux_plugin}, windows \
+             plugin at {windows_plugin}, the install at {install}, linux bind at \
+             {linux_bind}, windows bind at {windows_bind}, the fallback at {fallback}, \
+             set_notice_hook at {started}"
+        );
     }
 
     #[test]

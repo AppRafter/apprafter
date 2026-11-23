@@ -124,6 +124,24 @@ tauri-plugin-notification = "~2.7"
 # Tauri's own crates already pull in (desktop/Cargo.lock), so no package is new.
 # SystemInformation and WindowsProgramming: O4's clock pair (`ops/mod.rs`, Task 14).
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Diagnostics_Debug", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+# WI-988: the same pinned app-owned notification plugin as Linux's route
+# (`src/notifier/native_notice.rs`), this time as the Windows toast sender
+# (`src/notifier/windows_notice.rs`): Rust-side only, no webview capability,
+# the plugin's JS commands stay ungranted (capabilities/main.json5). The
+# 2.7.* minor already in the lock — no package is new; its Windows path
+# rides tauri-winrt-notification and names the toast with the app's own
+# identifier ONLY for an installed binary.
+tauri-plugin-notification = "~2.7"
+# WI-988: the honest capability read — the real `ToastNotifier.Setting()`
+# for the app's own toast identity (`CreateToastNotifierWithId`), fresh for
+# the bind decision and for EVERY send, one non-prompting property query —
+# plus the installed-identity verification: the Start Menu shortcut that
+# names the configured id must target THIS executable (IShellLink +
+# property store over the shell COM), or the route stays unverified and
+# shows nothing. The 0.62 minor already in the lock
+# (tauri-winrt-notification links it), so no package is new; each feature
+# gates exactly the generated bindings the reads need.
+windows = { version = "0.62", features = ["UI_Notifications", "Win32_Foundation", "Win32_Storage_EnhancedStorage", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The recovery key's Copy on macOS (D.4a O12, T81; ADR 0068 §3): the general pasteboard written

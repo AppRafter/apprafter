@@ -76,4 +76,15 @@ pub mod runtime;
 pub mod service;
 pub mod target_toggles;
 pub mod time;
+/// WI-988's Windows route: the same pinned app-owned notification plugin
+/// (2.7.*) as `native_notice`, as the Windows toast sender over the SAME
+/// generic post-commit hook and B100 words — with the honest capability
+/// decided from path eligibility plus the OS's own `ToastNotifier.Setting()`
+/// answer for the installed app's identity (never the desktop plugin's
+/// constant `Granted`, never a registry guess), the toast identity never
+/// claimed from a `target\debug`/`target\release` binary, and no claim
+/// for what a real Windows desktop displays until an owner-side run says
+/// so. Kept beside `native_notice`, not merged into it: WI-987 owns that
+/// slice, and this module's Linux surface is only these words.
+pub mod windows_notice;
 pub mod words;

@@ -495,11 +495,13 @@ describe('SettingsDialog', () => {
   });
 
   test.each(['macos', 'windows'] as const)(
-    '%s distinguishes a missing sender from an OS refusal',
+    '%s describes delivery support without claiming an OS permission result',
     async (os) => {
       await open(appInfo({ os }));
       expect(screen.getByRole('note').textContent).toBe(
-        `This build can save your preference, but does not send approval notifications on ${os === 'macos' ? 'macOS' : 'Windows'}.`,
+        os === 'macos'
+          ? 'This build can save your preference, but does not send approval notifications on macOS.'
+          : 'Windows controls banner display. Delivery from an installed copy of AppRafter has not yet been verified.',
       );
     },
   );

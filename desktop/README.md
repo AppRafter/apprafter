@@ -678,6 +678,13 @@ native adapter passes to its handler. The Shell test covers the other end: while
 is open, a navigation event for B opens B’s Approvals section. Neither test displays a
 system notification on your desktop.
 
+On Windows, the sender requires an `AppRafter.lnk` shortcut in the user or common Start
+menu, either directly under Programs or in its AppRafter folder. The shortcut must name
+AppRafter’s app ID and point to the running executable. A copied development binary does
+not acquire notification permission from another installation. For a verified installation,
+the app reads the current Windows notification setting before each send, without prompting.
+Display and click-through still need a check on an installed Windows build.
+
 `scripts/test-osauth-linux.sh` tests Linux sign-in against a real polkit and PAM, and the OS
 session watch against real D-Bus daemons. Each case runs in a fresh Debian 13 container with
 its own D-Bus, polkitd and PAM, and touches nothing of your machine's polkit, D-Bus or PAM. The

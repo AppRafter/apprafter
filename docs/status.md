@@ -282,8 +282,10 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > for delivery can arrive after the close requests; locking does not erase OS history.
 > Separate window and interface tests cover opening that target’s Approvals section when
 > unlocked and showing only the lock screen when locked. A click on a visible notification
-> and the appearance of the tray still need desktop-session checks. The macOS and Windows
-> builds currently save the notification preference but do not send approval notifications.
+> and the appearance of the tray still need desktop-session checks. The Windows sender
+> checks that a Start menu shortcut belongs to the running app and reads Windows’ notification
+> setting before each send. Display and click-through in an installed Windows build have not
+> yet been verified. On macOS this build saves the preference but does not send approval notifications.
 > No installer is published yet, and the
 > system sign-in has not yet been checked by hand on real Windows, Mac and Linux
 > machines. Where a computer does not report screen locks or

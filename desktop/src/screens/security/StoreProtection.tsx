@@ -160,6 +160,12 @@ export function StoreProtection(p: StoreProtectionProps) {
       ) : (
         <Limits info={p.info} holdsKey={report?.window.status === 'app'} />
       )}
+      {p.os === 'windows' && (
+        <p className="lock-notes">
+          Locking AppRafter does not remove a delivered notification from the Windows notification
+          center. Approval notifications name the target and count, not the plan.
+        </p>
+      )}
     </>
   );
 }
