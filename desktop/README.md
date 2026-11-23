@@ -664,8 +664,16 @@ On NixOS, the browsers Playwright downloads need `programs.nix-ld.enable = true;
 `programs.nix-ld.libraries`, the libraries they load, which nix-ld's default set does not
 include (NSS, ALSA, Mesa and GTK among them).
 
-To check approval notifications on Linux without a running desktop session, run these inside
-the desktop development shell, from `desktop/`:
+To follow a new approval end to end on Linux, run `bun run check:d5:approvals` from `desktop/`
+in the desktop development shell with the locked dependencies installed. The command builds
+the frontend, the native app with `test-build` authentication, and its test notification
+service. It runs one WebView on Xvfb against a loopback Kubernetes fixture and a private D-Bus.
+The tray must change from zero pending approvals to one, the Inbox must show the entry, and
+the notification’s click must open the issuing target’s **Approvals** section. A repeat poll
+must leave exactly one Inbox approval and one system notification. Screenshots and the
+per-run results are written under `e2e/native/.artifacts/`.
+
+For the narrower protocol and Shell checks, run these from the same directory:
 
 ```sh
 cargo test --locked --offline -p apprafter-desktop --test notifier_native_bus

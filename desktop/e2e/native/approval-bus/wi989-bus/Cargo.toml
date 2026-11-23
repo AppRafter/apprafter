@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# WI-989's owned bus helper: the notification recorder and the KSNI tray watcher
+# for the approval journey (approval-journey.mjs). A standalone binary built
+# OFFLINE from the devshell's cargo cache: exact versions already in
+# desktop/Cargo.lock and ~/.cargo/registry, so resolution never needs the
+# network. Build (from desktop/):
+#   nix develop .#desktop --offline -c cargo build --offline --locked \
+#     --manifest-path e2e/native/approval-bus/wi989-bus/Cargo.toml \
+#     --target-dir target/wi989-journey
+[package]
+name = "wi989-bus"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+# The same minor and default features src-tauri uses (zbus 5.19, blocking API
+# on by default); pinned exactly to the cached crate.
+zbus = { version = "=5.19.0", default-features = true }
+serde_json = "=1.0.151"
+# The typed dbusmenu reply's derive needs serde's Deserialize and zvariant's
+# Type derive; serde 1.0.229 is the exact crate the desktop lock pins.
+serde = { version = "=1.0.229", features = ["derive"] }
+# Direct so the Type derive's attribute path resolves; the exact version
+# zbus 5.19.0 itself compiles against.
+zvariant = "=5.15.1"
+# The executor driver: zbus's internal executor thread exits the moment its
+# queue is briefly empty, which strands a pure SERVER connection (incoming
+# calls are never dispatched — probe-verified NoReply). async-io 2 is the
+# same minor and crate the desktop workspace already pins, and
+# async_io::block_on is the proven driver shape for its executor.
+async-io = "=2.6.0"
+
+# Detached from the desktop workspace (the parent Cargo.toml's members stay
+# untouched): this helper builds with its own offline lock.
+[workspace]
+

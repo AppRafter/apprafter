@@ -272,6 +272,13 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > duplicate entry and the unread bell still at zero — after the app process exits and a
 > fresh process reads it again.
 >
+> A second Linux test follows a new approval through one running WebView. The Inbox shows
+> the unread entry. On the same private desktop bus, the tray menu changes from “no pending
+> approvals” to “1 approval pending” and its icon changes. The notification service receives
+> one generic notification; its click signal opens the issuing target’s **Approvals** section
+> in the window. The next poll of the unchanged plan adds no Inbox entry or notification.
+> The test uses an isolated display and a test notification service, not a visible Plasma banner.
+>
 > On Linux, **Settings → Notifications → Notify about new approvals** controls system
 > notifications independently of the tray. Approvals found on the first check appear only
 > in the Inbox. Later checks send one notification per target with the number of new
