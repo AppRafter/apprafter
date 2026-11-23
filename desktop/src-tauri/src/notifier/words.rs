@@ -42,7 +42,7 @@ use super::time::utc_at;
 #[path = "words_notice.rs"]
 mod words_notice;
 
-pub use words_notice::{approval_notice, ApprovalNotice};
+pub use words_notice::{approval_notice, carried_approval_notice, ApprovalNotice};
 
 /// One notice's words, fully rendered: render-time output, never a wire or
 /// stored type.

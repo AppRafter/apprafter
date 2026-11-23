@@ -30,8 +30,9 @@ pub mod record_harness;
 // The mounted leaves' `super::`/`super::super::` sibling routes land HERE,
 // so this root re-exports exactly the modules the production tree names.
 pub use record_harness::identity;
-pub use record_harness::items_pipeline::{engine, gaps, inputs, items, reader};
+pub use record_harness::items_pipeline::{approvals, engine, gaps, inputs, items, reader};
 pub use record_harness::record;
+pub use record_harness::words;
 
 #[path = "../../src-tauri/src/notifier/inbox.rs"]
 pub mod inbox;
@@ -52,10 +53,12 @@ use std::sync::Barrier;
 
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::fixtures::report::{fixed_now, status as fixture_status, StatusCase};
+use apprafter_core::migration::{PendingPlan, PendingPlans};
+use apprafter_core::status::Section;
 use apprafter_core::UiError;
 use apprafter_desktop_ipc::{InboxId, InboxKind};
 
-use inbox::{AppendOutcome, CommitOutcome, InboxError, SavedObservation, StoreKey};
+use inbox::{AppendOutcome, InboxError, SavedObservation, StoreKey};
 use instance_lock::LockError;
 use record_harness::items_pipeline;
 use service::{NotifierService, ObserveInput, ServiceError};
@@ -137,7 +140,7 @@ fn observe_check(
     svc: &NotifierService,
     reach: ClusterReach,
     at: u64,
-) -> Result<CommitOutcome, ServiceError> {
+) -> Result<service::ObserveOutcome, ServiceError> {
     let sampled = sample(reach, at);
     svc.observe(
         TARGET,
@@ -160,7 +163,7 @@ fn observe_view(
     svc: &NotifierService,
     reach: ClusterReach,
     at: u64,
-) -> Result<CommitOutcome, ServiceError> {
+) -> Result<service::ObserveOutcome, ServiceError> {
     let sampled = sample(reach, at);
     svc.observe(
         TARGET,
@@ -219,10 +222,10 @@ fn service_first_actual_check_baselines_and_a_view_keeps_the_stamp() {
 
     let baseline = observe_check(&svc, ClusterReach::Reached, 1_000).expect("the check commits");
     assert!(
-        baseline.events.is_empty(),
+        baseline.commit.events.is_empty(),
         "the first reached read baselines silently"
     );
-    assert_eq!(baseline.epoch, 1, "the first minted epoch");
+    assert_eq!(baseline.commit.epoch, 1, "the first minted epoch");
     let snap = svc.snapshot(SNAP_NOW).expect("the snapshot answers");
     assert_eq!(snap.items.len(), 0, "no rows yet");
     let frame = saved(&svc);
@@ -233,8 +236,11 @@ fn service_first_actual_check_baselines_and_a_view_keeps_the_stamp() {
 
     // A provided view mints the next epoch and moves only last contact.
     let view = observe_view(&svc, ClusterReach::Reached, 61_000).expect("the view commits");
-    assert!(view.events.is_empty(), "an unchanged view emits nothing");
-    assert_eq!(view.epoch, 2);
+    assert!(
+        view.commit.events.is_empty(),
+        "an unchanged view emits nothing"
+    );
+    assert_eq!(view.commit.epoch, 2);
     let frame = saved(&svc);
     assert_eq!(
         frame.checked_at,
@@ -296,13 +302,14 @@ fn service_two_failures_persist_offline_and_the_folds_obey_wi797() {
     assert!(
         observe_check(&svc, bad_a.clone(), 1_000)
             .expect("the first bad read arms silently")
+            .commit
             .events
             .is_empty(),
         "one bad read only arms the streak"
     );
     let confirmed = observe_check(&svc, bad_b.clone(), 61_000).expect("the confirm commits");
     assert_eq!(
-        confirmed.events,
+        confirmed.commit.events,
         vec![AppendOutcome::Inserted(InboxId("inbox-1".into()))],
         "the confirmed offline opens the episode row"
     );
@@ -329,7 +336,7 @@ fn service_two_failures_persist_offline_and_the_folds_obey_wi797() {
     // re-unread, the count line the whole body.
     let outcome = observe_check(&svc, ClusterReach::Reached, 121_000).expect("the return commits");
     assert_eq!(
-        outcome.events,
+        outcome.commit.events,
         vec![AppendOutcome::Absorbed(InboxId("inbox-1".into()))],
         "the return folded into the same persisted row"
     );
@@ -343,7 +350,7 @@ fn service_two_failures_persist_offline_and_the_folds_obey_wi797() {
     observe_check(&svc, bad_a, 181_000).expect("the arm commits");
     let outcome = observe_check(&svc, bad_b, 241_000).expect("the second offline commits");
     assert_eq!(
-        outcome.events,
+        outcome.commit.events,
         vec![AppendOutcome::Absorbed(InboxId("inbox-1".into()))]
     );
     let snap = svc.snapshot(SNAP_NOW).expect("reads back");
@@ -397,7 +404,7 @@ fn service_restart_replay_sample_neither_doubles_nor_reunread() {
     observe_check(&svc, bad_a.clone(), 181_000).expect("the arm commits");
     let outcome = observe_check(&svc, bad_b.clone(), 241_000).expect("the offline commits");
     assert_eq!(
-        outcome.events,
+        outcome.commit.events,
         vec![AppendOutcome::Absorbed(InboxId("inbox-1".into()))],
         "the restored episode folds into the same persisted row"
     );
@@ -413,8 +420,14 @@ fn service_restart_replay_sample_neither_doubles_nor_reunread() {
     // the engine's own replay: no new fact, no recount, no re-unread.
     let before = svc.snapshot(SNAP_NOW).expect("reads back");
     let replay = observe_check(&svc, ClusterReach::Reached, 301_000).expect("the replay commits");
-    assert!(replay.events.is_empty(), "a replayed sample emits nothing");
-    assert_eq!(replay.epoch, 7, "only the observation checkpoint moved");
+    assert!(
+        replay.commit.events.is_empty(),
+        "a replayed sample emits nothing"
+    );
+    assert_eq!(
+        replay.commit.epoch, 7,
+        "only the observation checkpoint moved"
+    );
     let after = svc.snapshot(SNAP_NOW).expect("reads back");
     assert_eq!(after, before, "the replay changed no row");
 
@@ -471,7 +484,7 @@ fn service_gap_check_attaches_the_story_and_read_states_stay_distinct() {
         )
         .expect("the caused check commits");
     assert_eq!(
-        outcome.events,
+        outcome.commit.events,
         vec![
             AppendOutcome::Inserted(InboxId("inbox-1".into())),
             AppendOutcome::Inserted(InboxId("inbox-2".into())),
@@ -652,7 +665,7 @@ fn service_failed_observation_write_publishes_and_the_next_attempt_rebases() {
 
     // The next attempt rebases on the published frame and commits.
     let next = observe_check(&svc, bad_a, 181_000).expect("the next attempt commits");
-    assert_eq!(next.epoch, 4, "the caller names the published epoch");
+    assert_eq!(next.commit.epoch, 4, "the caller names the published epoch");
 }
 
 // ── 8: a failed toggle rename publishes, then the snapshot reloads ─────
@@ -855,4 +868,107 @@ fn service_toggles_persist_and_corruption_reads_all_off() {
         "the hostile bytes stay (no repair), and no row was written"
     );
     assert_eq!(after, b"wi805 corrupt bytes", "the bytes stand unchanged");
+}
+/// The healthy fixture read with a declared plans section (WI-977's carry
+/// inputs), through the real sampling seam.
+fn plan_sample(plans: Vec<PendingPlan>, at: u64) -> reader::SampledReport {
+    let mut report = read_with(ClusterReach::Reached);
+    report.plans = Section::Read {
+        value: PendingPlans { plans },
+    };
+    let mut clock = ScriptedClock(at);
+    let mut scripted = ScriptedReader {
+        report: Box::new(report),
+    };
+    reader::read_sampled(&mut scripted, &mut clock, TARGET)
+        .expect("the scripted reader answers for its target")
+}
+
+/// One scripted plan with a complete B36 identity.
+fn plan(namespace: &str, name: &str, created: &str) -> PendingPlan {
+    PendingPlan {
+        namespace: Some(namespace.to_string()),
+        name: Some(name.to_string()),
+        classification: Some("critical".to_string()),
+        created: Some(created.to_string()),
+    }
+}
+
+/// WI-977's failed-commit guard: a REFUSED durable commit can never emit.
+/// The carried notice rides only the combined commit's Ok outcome, and a
+/// failed durable commit answers the typed store error instead — no
+/// notice exists to carry. The injected directory-sync failure (this
+/// thread's next dir fsync: the rename has already published the bytes,
+/// the durable-replace helper's own contract) refuses the commit that
+/// carried two genuinely new plans; the retry over those published bytes
+/// restores the frame, re-diffs the SAME plans against it, newly persists
+/// nothing, and carries NO notice — the failed commit is never
+/// re-emitted, speculatively or otherwise.
+#[cfg(unix)]
+#[test]
+fn service_failed_durable_commit_cannot_emit_a_notice() {
+    let dir = owned_root();
+    let svc = NotifierService::open(dir.path(), key_of(&KEY_A)).expect("the service opens");
+
+    // The silent baseline: the first comparable read's plan is an initial
+    // marker — inbox-only, no notice.
+    let baseline = observe_check(&svc, ClusterReach::Reached, 1_000).expect("the baseline commits");
+    assert_eq!(baseline.commit.epoch, 1);
+    assert!(
+        baseline.approval_notice.is_none(),
+        "the initial plan notifies nobody"
+    );
+
+    // The next actual check genuinely carries two NEW plans — and the
+    // durable write itself is injected to fail.
+    let plans = vec![
+        plan("fixture", "plan-1", "2026-11-05T00:00:00Z"),
+        plan("fixture", "plan-2", "2026-11-10T00:00:00Z"),
+        plan("fixture", "plan-3", "2026-11-15T00:00:00Z"),
+    ];
+    let sampled = plan_sample(plans.clone(), 61_000);
+    cli_core::fsutil::testing::fail_next_dir_sync();
+    let refused = svc.observe(
+        TARGET,
+        ObserveInput {
+            sampled: &sampled,
+            effective_cadence_ms: CADENCE,
+            found_at: 61_000,
+            mode: engine::ObservationMode::ActualCheck {
+                effective_cadence_ms: CADENCE,
+            },
+            cause: None,
+            last_contact: Some(61_000),
+        },
+    );
+    assert!(
+        matches!(refused, Err(ServiceError::Store(_))),
+        "the failed durable commit answers the typed store error: {refused:?}"
+    );
+
+    // The retry over the published bytes: the restored frame already knows
+    // every plan, so the commit newly persists nothing and carries nothing.
+    let retried = svc
+        .observe(
+            TARGET,
+            ObserveInput {
+                sampled: &plan_sample(plans, 61_000),
+                effective_cadence_ms: CADENCE,
+                found_at: 61_000,
+                mode: engine::ObservationMode::ActualCheck {
+                    effective_cadence_ms: CADENCE,
+                },
+                cause: None,
+                last_contact: Some(61_000),
+            },
+        )
+        .expect("the retry commits");
+    assert!(
+        retried.approval_notice.is_none(),
+        "a failed durable commit can never be re-emitted as a notice"
+    );
+    assert!(
+        retried.commit.events.is_empty(),
+        "no duplicate rows follow the failed commit"
+    );
 }

@@ -25,7 +25,10 @@
 //! successful check consumes only the former; a failed check merges both
 //! windows, oldest first. The per-target half is the `cycle_targets`
 //! child; the report's private presentation freshness (WI-902) is the
-//! `freshness` child this module mounts and fills.
+//! `freshness` child this module mounts and fills. WI-977 adds the report's
+//! carried approval notices: each target's commit hands back an ephemeral,
+//! target-only/count-only B100 notice for its genuinely newly persisted
+//! non-initial approvals — carried, never delivered here.
 #[path = "cycle_targets.rs"]
 mod targets;
 
@@ -38,6 +41,7 @@ use self::freshness::Freshness;
 use super::gaps::CapturedCause;
 use super::reader::SampledReport;
 use super::service::NotifierService;
+use super::words::ApprovalNotice;
 use crate::read_registry::{Registry, StatusSnapshot};
 use apprafter_core::context::Context;
 use apprafter_core::{CoreError, UiError};
@@ -78,6 +82,13 @@ pub struct CycleReport {
     pub(crate) freshness: Freshness,
     pub deadline_ms: u64,
     pub failures: Vec<TargetFailure>,
+    /// WI-977's carried approval notices, one per target whose commit this
+    /// cycle genuinely newly persisted non-initial eligible approvals for
+    /// (target-only/count-only, sorted by target, at most one per target —
+    /// the cycle observes each target once). Ephemeral render-time output:
+    /// never persisted, never delivered here — the native dispatcher's own
+    /// osNotify/permission/generation policy stays a later leaf's decision.
+    pub approval_notices: Vec<ApprovalNotice>,
 }
 #[derive(Clone, Default)]
 struct TargetState {
@@ -121,6 +132,9 @@ struct CycleWork {
     samples: BTreeMap<String, (SampledReport, Option<u64>)>,
     failures: Vec<TargetFailure>,
     refusal: Option<UiError>,
+    /// Each successful commit's own carried notice; a report sorts them by
+    /// target. One observe per target per cycle keeps them distinct.
+    notices: Vec<ApprovalNotice>,
 }
 fn store_refusal() -> UiError {
     UiError {
@@ -137,11 +151,17 @@ fn plus(instant: u64, span: u64) -> u64 {
 impl CycleWork {
     fn absorb(
         &mut self,
-        out: Result<(String, SampledReport, Option<u64>), (String, targets::WorkFailure)>,
+        out: Result<
+            (String, SampledReport, Option<u64>, Option<ApprovalNotice>),
+            (String, targets::WorkFailure),
+        >,
     ) {
         match out {
-            Ok((name, sample, contact)) => {
+            Ok((name, sample, contact, notice)) => {
                 self.samples.insert(name, (sample, contact));
+                if let Some(notice) = notice {
+                    self.notices.push(notice);
+                }
             }
             Err((_, targets::WorkFailure::Moved)) => {}
             Err((name, targets::WorkFailure::Read)) => self.named(name, FailureReason::Read),
@@ -253,6 +273,8 @@ impl NotifierCycle {
                 freshness: Freshness::Unknown,
                 deadline_ms: plus(start, CADENCE_MS),
                 failures: Vec::new(),
+                // A paused cycle observes nothing, so it carries nothing.
+                approval_notices: Vec::new(),
             });
         }
         let toggles = self.service.toggle_snapshot();
@@ -329,8 +351,13 @@ impl NotifierCycle {
                 checked_at: snapshot.checked_at,
             };
             let observed = self.observe_sample(&name, sample, false, cause, effective);
-            self.finish_check(&name, observed.as_ref().is_ok_and(|(_, _, actual)| *actual));
-            work.absorb(observed.map(|(sample, contact, _)| (name, sample, contact)));
+            self.finish_check(
+                &name,
+                observed.as_ref().is_ok_and(|(_, _, actual, _)| *actual),
+            );
+            work.absorb(
+                observed.map(|(sample, contact, _, notice)| (name, sample, contact, notice)),
+            );
         }
         if work.refusal.is_some() {
             self.hold()
@@ -433,6 +460,13 @@ impl NotifierCycle {
         } else {
             Freshness::Current(sampled)
         };
+        // The carried notices are the report's own: one per target this
+        // cycle genuinely newly persisted non-initial eligible approvals
+        // for, sorted by target so the output is deterministic. Delivery
+        // decisions (osNotify, permission, generation, lock rules) are the
+        // native dispatcher's later concern — this step only carries.
+        let mut approval_notices = work.notices;
+        approval_notices.sort_by(|a, b| a.target.cmp(&b.target));
         Ok(CycleReport {
             info: NotifierInfo {
                 state: state_word,
@@ -441,6 +475,7 @@ impl NotifierCycle {
             freshness,
             deadline_ms: deadline,
             failures: work.failures,
+            approval_notices,
         })
     }
     fn absorb(&self, found: &targets::Enumerated) {

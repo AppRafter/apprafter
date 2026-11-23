@@ -43,7 +43,7 @@ use super::inbox::{InboxError, InboxSnapshot, InboxStore, SavedObservation, Stor
 use super::instance_lock::{LockError, WriterLock};
 use super::target_toggles::{RenameOutcome, TargetToggleStore, TargetTogglesSnapshot};
 
-pub use observation::ObserveInput;
+pub use observation::{ObserveInput, ObserveOutcome};
 
 /// Why one service operation answered no: the accepted coded units carried
 /// verbatim — the lock's own [`LockError`], the stores' [`InboxError`], the

@@ -20,8 +20,9 @@ pub mod record_harness;
 
 // The mounted leaves' `super::`/`super::super::` sibling routes land HERE.
 pub use record_harness::identity;
-pub use record_harness::items_pipeline::{engine, gaps, inputs, items, reader};
+pub use record_harness::items_pipeline::{approvals, engine, gaps, inputs, items, reader};
 pub use record_harness::record;
+pub use record_harness::words;
 
 #[path = "../../src-tauri/src/notifier/inbox.rs"]
 pub mod inbox;
@@ -144,6 +145,9 @@ struct Scripted {
     gate: (Mutex<bool>, Condvar),
     reachs: Mutex<HashMap<String, ClusterReach>>,
     plans: Mutex<HashMap<String, bool>>,
+    /// WI-977: a target's exact scripted plan set, overriding the single
+    /// plan flag — the shape a real second read with new approvals takes.
+    plan_sets: Mutex<HashMap<String, Vec<PendingPlan>>>,
     plans_error: Mutex<HashMap<String, UiError>>,
     /// The persistent failing-read mode: a fresh Core error per read, of
     /// the fixture's chosen classification.
@@ -186,6 +190,7 @@ impl Scripted {
             gate: (Mutex::new(true), Condvar::new()),
             reachs: Mutex::new(HashMap::new()),
             plans: Mutex::new(HashMap::new()),
+            plan_sets: Mutex::new(HashMap::new()),
             plans_error: Mutex::new(HashMap::new()),
             fail_kind: Mutex::new(None),
             fail_reads: AtomicBool::new(false),
@@ -199,6 +204,12 @@ impl Scripted {
 
     fn set_plan(&self, target: &str, waiting: bool) {
         lock(&self.plans).insert(target.to_string(), waiting);
+    }
+
+    /// WI-977: one target's exact plan set for its next reads, overriding
+    /// the single-plan flag (the real cluster's own answer shape).
+    fn set_plan_set(&self, target: &str, plans: Vec<PendingPlan>) {
+        lock(&self.plan_sets).insert(target.to_string(), plans);
     }
 
     fn set_plans_error(&self, target: &str, error: UiError) {
@@ -262,6 +273,10 @@ impl Dispatcher for Scripted {
                 error: error.clone(),
             };
             report.summary.approvals = None;
+        } else if let Some(plans) = lock(&self.plan_sets).get(target).cloned() {
+            report.plans = Section::Read {
+                value: PendingPlans { plans },
+            };
         } else if waiting {
             report.plans = Section::Read {
                 value: PendingPlans {
@@ -1712,4 +1727,135 @@ fn cycle_protected_unlock_catches_up_every_enabled_target_once() {
     }
     assert!(!pulse_of(&quiet, "off").enabled);
     assert_eq!(pulse_of(&quiet, "off").checked_at, None);
+}
+
+// ── 20: WI-977 — the commit's carried approval notices ─────────────────
+
+/// One scripted plan (a complete B36 identity; its classification is a fact
+/// that must never reach the carried notice).
+fn plan(namespace: &str, name: &str, created: &str) -> PendingPlan {
+    PendingPlan {
+        namespace: Some(namespace.to_string()),
+        name: Some(name.to_string()),
+        classification: Some("critical".to_string()),
+        created: Some(created.to_string()),
+    }
+}
+
+/// The REAL observation → durable commit → cycle carry: each target's first
+/// comparable read puts its approvals in the Inbox ONLY; a later read whose
+/// commit genuinely newly persists two plans for prod carries ONE generic
+/// candidate with count 2 beside staging's own single notice — per target,
+/// never mixed, no plan field anywhere; a repeated read, a repeated cached
+/// view and a failed read carry nothing at all.
+#[test]
+fn cycle_commit_carries_generic_approval_notices_per_target() {
+    let parts = mount(&[TARGET, "staging"]);
+    parts.dispatcher.set_plan_set(
+        TARGET,
+        vec![plan("fixture", "plan-1", "2026-11-05T00:00:00Z")],
+    );
+    parts.dispatcher.set_plan_set(
+        "staging",
+        vec![plan("fixture", "staging-1", "2026-11-05T00:00:00Z")],
+    );
+
+    // Cycle 1: each target's FIRST comparable read — initial markers are
+    // inbox-only facts, so the Inbox grows and no notice is carried.
+    let first = run(&parts);
+    assert!(
+        first.approval_notices.is_empty(),
+        "initial facts notify nobody"
+    );
+    let snap = snapshot(&parts);
+    assert_eq!(
+        snap.items.len(),
+        2,
+        "both initial approvals went to the Inbox"
+    );
+    assert!(snap
+        .items
+        .iter()
+        .all(|item| item.kind == InboxKind::Approval));
+
+    // Cycle 2 re-reads (the cache is stale): prod genuinely gains two new
+    // plans in one commit, staging one of its own.
+    parts.clock.store(61_000, SeqCst);
+    parts.dispatcher.set_plan_set(
+        TARGET,
+        vec![
+            plan("fixture", "plan-1", "2026-11-05T00:00:00Z"),
+            plan("fixture", "plan-2", "2026-11-10T00:00:00Z"),
+            plan("fixture", "plan-3", "2026-11-15T00:00:00Z"),
+        ],
+    );
+    parts.dispatcher.set_plan_set(
+        "staging",
+        vec![
+            plan("fixture", "staging-1", "2026-11-05T00:00:00Z"),
+            plan("fixture", "staging-2", "2026-11-10T00:00:00Z"),
+        ],
+    );
+    let second = run(&parts);
+    assert_eq!(second.info.state, NotifierState::Running);
+    assert_eq!(
+        second.approval_notices.len(),
+        2,
+        "one notice per target, never mixed"
+    );
+    assert_eq!(second.approval_notices[0].target, TARGET);
+    assert_eq!(
+        second.approval_notices[0].eligible, 2,
+        "prod's two new plans are ONE candidate with count 2"
+    );
+    assert_eq!(second.approval_notices[0].title, "Approval needed");
+    assert_eq!(
+        second.approval_notices[0].body,
+        "prod: 2 changes wait for your approval"
+    );
+    assert_eq!(second.approval_notices[1].target, "staging");
+    assert_eq!(second.approval_notices[1].eligible, 1);
+    assert_eq!(second.approval_notices[1].title, "Approval needed");
+    assert_eq!(
+        second.approval_notices[1].body,
+        "staging: 1 change waits for your approval"
+    );
+    assert_eq!(
+        snapshot(&parts).items.len(),
+        5,
+        "the three genuinely new rows joined the Inbox"
+    );
+
+    // Cycle 3 re-reads the SAME plans: nothing is newly persisted, nothing
+    // is carried, nothing duplicates.
+    parts.clock.store(121_000, SeqCst);
+    let third = run(&parts);
+    assert!(
+        third.approval_notices.is_empty(),
+        "a repeated observation cannot re-notify"
+    );
+    assert_eq!(snapshot(&parts).items.len(), 5);
+
+    // A young cached view replays the same sample as a provided view:
+    // still nothing, and no fresh dispatch either.
+    parts.clock.store(125_000, SeqCst);
+    let fourth = run(&parts);
+    assert!(
+        fourth.approval_notices.is_empty(),
+        "a cached replay cannot speculate"
+    );
+    assert_eq!(lock(&parts.dispatcher.calls).len(), 6, "no dispatch");
+    assert_eq!(snapshot(&parts).items.len(), 5);
+
+    // A failed read never observes, so it cannot commit or carry anything.
+    parts.clock.store(185_000, SeqCst);
+    parts.dispatcher.fail_reads.store(true, SeqCst);
+    parts.dispatcher.fail_with(FailKind::NotFound);
+    let fifth = run(&parts);
+    assert_eq!(fifth.failures.len(), 2, "both failed reads stay named");
+    assert!(
+        fifth.approval_notices.is_empty(),
+        "a failed observation cannot speculate"
+    );
+    assert_eq!(snapshot(&parts).items.len(), 5);
 }

@@ -26,12 +26,14 @@ use apprafter_desktop_ipc::InboxKind;
 // This leaf is a GRANDCHILD (mounted by `service.rs`'s own `#[path]`
 // child), so every notifier sibling rides `super::super` — the same
 // shifted route the observation leaf under `inbox` uses (GOTCHA-529).
+use super::super::approvals::ApprovalFound;
 use super::super::engine::{EventDraft, ObservationMode, TargetEngine};
 use super::super::gaps::CapturedCause;
-use super::super::inbox::{AppendInput, CommitOutcome, ObservationCommit};
+use super::super::inbox::{AppendInput, AppendOutcome, CommitOutcome, ObservationCommit};
 use super::super::inputs::project_reading;
 use super::super::reader::SampledReport;
 use super::super::record::CapturedEvent;
+use super::super::words::{carried_approval_notice, ApprovalNotice};
 use super::{NotifierService, ServiceError};
 
 /// One observation attempt's explicit input: the actual sampled report
@@ -59,6 +61,23 @@ pub struct ObserveInput<'a> {
     pub last_contact: Option<u64>,
 }
 
+/// What one observation attempt answers once durability succeeded: the
+/// actual combined commit outcome, plus WI-977's ephemeral generic
+/// approval notice this commit earns. The notice is render-time output —
+/// target-only/count-only, carried for the caller's cycle report, never
+/// persisted here and never delivered anywhere by this leaf.
+#[derive(Debug, Clone)]
+pub struct ObserveOutcome {
+    /// The combined events+observation commit's actual outcome.
+    pub commit: CommitOutcome,
+    /// The one generic approval notice the commit earned: `None` unless
+    /// the durable append genuinely newly persisted non-initial eligible
+    /// approval facts (the store's own `Inserted` outcomes decide;
+    /// duplicates, folds and discarded rows never notify, and a refused or
+    /// superseded commit answers an error instead of a notice).
+    pub approval_notice: Option<ApprovalNotice>,
+}
+
 impl NotifierService {
     /// One observation attempt under the service's one internal hold — the
     /// durable frame read, the fresh restored engine, the whole pipeline
@@ -69,7 +88,7 @@ impl NotifierService {
         &self,
         target: &str,
         input: ObserveInput<'_>,
-    ) -> Result<CommitOutcome, ServiceError> {
+    ) -> Result<ObserveOutcome, ServiceError> {
         let inner = self.hold();
         let saved = inner
             .inbox
@@ -131,9 +150,31 @@ impl NotifierService {
             last_contact,
             expected_epoch: saved.as_ref().map(|s| s.epoch),
         };
-        inner
+        let outcome = inner
             .inbox
             .commit(&inputs, &commit, input.found_at)
-            .map_err(ServiceError::Store)
+            .map_err(ServiceError::Store)?;
+        // WI-977's carry: the one generic approval notice THIS commit earns,
+        // from the actual durable append outcomes beside the batch's own
+        // drafts (index-aligned one-to-one). Only an approval fact the store
+        // answers `Inserted` — genuinely newly persisted — can notify; a
+        // duplicate, folded or discarded row never does, so a repeated
+        // sample or replayed restart stays quiet. No re-diff, no fresh
+        // cluster query, no Inbox reread, and no plan field rides out: the
+        // B100 wording carries only the target and the count.
+        let inserted: Vec<ApprovalFound> = batch
+            .drafts
+            .iter()
+            .zip(outcome.events.iter())
+            .filter_map(|(draft, appended)| match (draft, appended) {
+                (EventDraft::Approval(found), AppendOutcome::Inserted(_)) => Some(found.clone()),
+                _ => None,
+            })
+            .collect();
+        let approval_notice = carried_approval_notice(target, &inserted);
+        Ok(ObserveOutcome {
+            commit: outcome,
+            approval_notice,
+        })
     }
 }

@@ -31,8 +31,9 @@ pub mod record_harness;
 // The mounted leaves' `super::`/`super::super` sibling routes land HERE,
 // so this root re-exports exactly the modules the production tree names.
 pub use record_harness::identity;
-pub use record_harness::items_pipeline::{engine, gaps, inputs, items, reader};
+pub use record_harness::items_pipeline::{approvals, engine, gaps, inputs, items, reader};
 pub use record_harness::record;
+pub use record_harness::words;
 
 #[path = "../../src-tauri/src/notifier/inbox.rs"]
 pub mod inbox;
@@ -50,15 +51,15 @@ use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-#[cfg(unix)]
 use std::os::unix::fs::symlink;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 use apprafter_core::fixtures::report::{fixed_now, status as fixture_status, StatusCase};
 
 use cli_core::owner_only;
 
-use inbox::{CommitOutcome, StoreKey};
+use inbox::StoreKey;
 use service::{NotifierService, ObserveInput, ServiceError};
 
 /// The accepted pipeline's own declared target.
@@ -115,7 +116,7 @@ fn observe(
     svc: &NotifierService,
     case: StatusCase,
     at: u64,
-) -> Result<CommitOutcome, ServiceError> {
+) -> Result<service::ObserveOutcome, ServiceError> {
     let sampled = sample(case, at);
     svc.observe(
         TARGET,
@@ -206,7 +207,7 @@ fn layout_service_opens_produces_and_reopens_on_an_ordinary_root() {
     // A real failing-backup read commits a real unread history row.
     let outcome = observe(&svc, StatusCase::BackupsFailing, 1_000).expect("the check commits");
     assert!(
-        !outcome.events.is_empty(),
+        !outcome.commit.events.is_empty(),
         "the failing backup emits its row: {outcome:?}"
     );
     let snap = svc.snapshot(SNAP_NOW).expect("the snapshot answers");
@@ -265,8 +266,7 @@ fn layout_unsafe_roots_refuse_distinctly_and_leave_the_disk_standing() {
 
     // World-writable: any account could plant or swap the notifier child.
     let (_outer, root) = ordinary_root();
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777))
-        .expect("the wide root");
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).expect("the wide root");
     let error = WriterLock::acquire(&root).expect_err("a world-writable root refuses");
     assert_eq!(
         error,
@@ -384,8 +384,7 @@ fn layout_a_refusal_mutates_no_existing_sensitive_data() {
     use instance_lock::{LockError, WriterLock};
 
     let (_outer, root) = ordinary_root();
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777))
-        .expect("the wide root");
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).expect("the wide root");
     std::fs::create_dir(notifier_dir(&root)).expect("the private child");
     std::fs::set_permissions(notifier_dir(&root), std::fs::Permissions::from_mode(0o700))
         .expect("the private child is narrowed");
@@ -440,10 +439,7 @@ fn layout_a_second_writer_on_an_ordinary_root_answers_busy() {
         Ok(_) => panic!("the second open must answer the busy state, never a second writer"),
     };
     assert!(
-        matches!(
-            error,
-            ServiceError::Lock(instance_lock::LockError::Busy)
-        ),
+        matches!(error, ServiceError::Lock(instance_lock::LockError::Busy)),
         "the typed busy state, never a refusal: {error:?}"
     );
     drop(first);

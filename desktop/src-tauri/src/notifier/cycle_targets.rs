@@ -26,6 +26,7 @@ use super::super::pulse::{project_pulse, EngineFacts};
 use super::super::reader::SampledReport;
 use super::super::service::{ObserveInput, ServiceError};
 use super::super::target_toggles::TargetTogglesSnapshot;
+use super::super::words::ApprovalNotice;
 use crate::read_interest::InterestClass;
 use crate::read_runtime::{Answer, Outcome};
 use crate::reads::{ReadAnswer, ReadKind};
@@ -135,16 +136,17 @@ impl super::NotifierCycle {
     pub(super) fn read_and_observe(
         &self,
         work: &ReadWork,
-    ) -> Result<(String, SampledReport, Option<u64>), (String, WorkFailure)> {
+    ) -> Result<(String, SampledReport, Option<u64>, Option<ApprovalNotice>), (String, WorkFailure)>
+    {
         let cause = self.begin_check(&work.target);
         let observed = self.read_sample(work).and_then(|sample| {
             self.observe_sample(&work.target, sample, true, cause, work.cadence_ms)
         });
         self.finish_check(
             &work.target,
-            observed.as_ref().is_ok_and(|(_, _, actual)| *actual),
+            observed.as_ref().is_ok_and(|(_, _, actual, _)| *actual),
         );
-        observed.map(|(sample, contact, _)| (work.target.clone(), sample, contact))
+        observed.map(|(sample, contact, _, notice)| (work.target.clone(), sample, contact, notice))
     }
     fn read_sample(&self, work: &ReadWork) -> Result<SampledReport, (String, WorkFailure)> {
         let name = work.target.clone();
@@ -178,7 +180,8 @@ impl super::NotifierCycle {
         executed: bool,
         cause: Option<CapturedCause>,
         cadence_ms: u64,
-    ) -> Result<(SampledReport, Option<u64>, bool), (String, WorkFailure)> {
+    ) -> Result<(SampledReport, Option<u64>, bool, Option<ApprovalNotice>), (String, WorkFailure)>
+    {
         match core_refused(&sample.report.reach) {
             WorkFailure::Read => {}
             refused => return Err((name.to_string(), refused)),
@@ -205,7 +208,7 @@ impl super::NotifierCycle {
                 _ => ObservationMode::ProvidedView,
             }
         };
-        if let Err(error) = self.service.observe(
+        let outcome = match self.service.observe(
             name,
             ObserveInput {
                 sampled: &sample,
@@ -216,8 +219,9 @@ impl super::NotifierCycle {
                 last_contact,
             },
         ) {
-            return Err((name.to_string(), self.refused(error)));
-        }
+            Ok(outcome) => outcome,
+            Err(error) => return Err((name.to_string(), self.refused(error))),
+        };
         if matches!(mode, ObservationMode::ActualCheck { .. }) {
             let mut state = self.hold();
             if let Some(entry) = state.targets.get_mut(name) {
@@ -236,6 +240,7 @@ impl super::NotifierCycle {
             sample,
             last_contact,
             matches!(mode, ObservationMode::ActualCheck { .. }),
+            outcome.approval_notice,
         ))
     }
     fn refused(&self, error: ServiceError) -> WorkFailure {

@@ -15,7 +15,7 @@
 //! nothing serializes, persists or is sent here: the value is render-time
 //! output and sending is a caller's decision, never made in this module.
 
-use super::super::approvals::ApprovalBatch;
+use super::super::approvals::{ApprovalBatch, ApprovalFound};
 
 /// The pure B100 approval-notice words: only the target and the eligible
 /// count reach it — no plan name, namespace, classification or diagnostic
@@ -39,23 +39,39 @@ pub struct ApprovalNotice {
 /// no policy permission or lock-state logic, no delivery, and nothing is
 /// stored.
 pub fn approval_notice(batch: &ApprovalBatch) -> Option<ApprovalNotice> {
-    let eligible = batch
-        .found
+    carried_approval_notice(&batch.target, &batch.found)
+}
+
+/// WI-977's carried notice over ONE commit's own facts: the same B100 words
+/// and the same typed eligibility as [`approval_notice`], over whatever
+/// facts the caller hands in — the durable append's genuinely newly
+/// persisted ones in the service's own carry. Eligibility still comes only
+/// from the accepted `ApprovalFound::notification_candidate` marker (an
+/// initial fact stays inbox-only even here), and zero eligible is quiet.
+/// Still no OS send, no permission or lock logic, no delivery, no storage.
+pub fn carried_approval_notice(target: &str, facts: &[ApprovalFound]) -> Option<ApprovalNotice> {
+    let eligible = facts
         .iter()
         .filter(|found| found.notification_candidate())
         .count();
     if eligible == 0 {
         return None;
     }
+    Some(notice_of(target, eligible))
+}
+
+/// The B100 wording's one home: both entry points render through it, so the
+/// title and the singular/plural body exist exactly once.
+fn notice_of(target: &str, eligible: usize) -> ApprovalNotice {
     let changes = if eligible == 1 {
         "change waits"
     } else {
         "changes wait"
     };
-    Some(ApprovalNotice {
-        target: batch.target.clone(),
+    ApprovalNotice {
+        target: target.to_string(),
         eligible,
         title: "Approval needed".to_string(),
-        body: format!("{}: {eligible} {changes} for your approval", batch.target),
-    })
+        body: format!("{target}: {eligible} {changes} for your approval"),
+    }
 }
