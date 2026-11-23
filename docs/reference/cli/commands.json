@@ -2478,6 +2478,37 @@
     {
       "path": [
         "lock",
+        "slot"
+      ],
+      "aliases": [],
+      "about": "The ways this locked target store opens — its slots: list them. Reads the store's metadata only: asks nothing, opens nothing, changes nothing",
+      "long_about": null,
+      "usage": "Usage: apprafter lock slot <COMMAND>",
+      "hidden": false,
+      "examples": [],
+      "args": [],
+      "positionals": []
+    },
+    {
+      "path": [
+        "lock",
+        "slot",
+        "list"
+      ],
+      "aliases": [],
+      "about": "Each slot of this locked target store: its short id, what it is, whether this AppRafter opens it on this computer, and what it costs. Asks nothing and opens nothing",
+      "long_about": null,
+      "usage": "Usage: apprafter lock slot list",
+      "hidden": false,
+      "examples": [
+        "apprafter lock slot list"
+      ],
+      "args": [],
+      "positionals": []
+    },
+    {
+      "path": [
+        "lock",
         "status"
       ],
       "aliases": [],

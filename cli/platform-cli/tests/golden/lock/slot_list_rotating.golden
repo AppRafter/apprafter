@@ -1,0 +1,4 @@
+[exit 0]
+[stdout]
+Slots of the target store at <SANDBOX>/apprafter-config — a key change is in progress or did not finish: try again once it ends, or `apprafter lock off` to return the secrets to files:
+  slot <SLOT>  recovery key

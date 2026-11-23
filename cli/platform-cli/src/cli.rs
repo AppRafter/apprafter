@@ -1668,6 +1668,20 @@ pub enum LockCommand {
     /// Whether this target store is locked, how it opens (its slots), the unlock window left in
     /// this terminal, and what this computer lets other programs running as you do.
     Status,
+    /// The ways this locked target store opens — its slots: list them. Reads the store's
+    /// metadata only: asks nothing, opens nothing, changes nothing.
+    Slot {
+        #[command(subcommand)]
+        action: SlotCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+/// `apprafter lock slot …` subcommands.
+pub enum SlotCommand {
+    /// Each slot of this locked target store: its short id, what it is, whether this AppRafter
+    /// opens it on this computer, and what it costs. Asks nothing and opens nothing.
+    List,
 }
 
 #[derive(Debug, Subcommand)]

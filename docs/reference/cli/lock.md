@@ -20,6 +20,7 @@ Subcommands:
 - [`apprafter lock now`](#apprafter-lock-now) — End the unlock window in this terminal now.
 - [`apprafter lock off`](#apprafter-lock-off) — Put this target store's secrets back on disk in clear — readable by any program running as you — and delete the vault.
 - [`apprafter lock on`](#apprafter-lock-on) — Move this target store's secrets into an encrypted vault: its targets' Hetzner tokens, a new age key of its own, and the cached kubeconfigs and Argo CD passwords re-encrypted to it.
+- [`apprafter lock slot`](#apprafter-lock-slot) — The ways this locked target store opens — its slots: list them.
 - [`apprafter lock status`](#apprafter-lock-status) — Whether this target store is locked, how it opens (its slots), the unlock window left in this terminal, and what this computer lets other programs running as you do
 
 ## `apprafter lock now`
@@ -69,6 +70,32 @@ Examples:
 apprafter lock on
 apprafter lock on --lock-password
 apprafter lock on --timeout 15
+```
+
+## `apprafter lock slot`
+
+The ways this locked target store opens — its slots: list them. Reads the store's metadata only: asks nothing, opens nothing, changes nothing
+
+```text
+Usage: apprafter lock slot <COMMAND>
+```
+
+Subcommands:
+
+- [`apprafter lock slot list`](#apprafter-lock-slot-list) — Each slot of this locked target store: its short id, what it is, whether this AppRafter opens it on this computer, and what it costs.
+
+### `apprafter lock slot list`
+
+Each slot of this locked target store: its short id, what it is, whether this AppRafter opens it on this computer, and what it costs. Asks nothing and opens nothing
+
+```text
+Usage: apprafter lock slot list
+```
+
+Examples:
+
+```sh
+apprafter lock slot list
 ```
 
 ## `apprafter lock status`

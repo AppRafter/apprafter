@@ -75,7 +75,7 @@ pub(crate) fn run_startup_checks(command: &Commands) {
 ///   `target ip` and `target machine` ask it, and `target cert`, `target
 ///   domain` and `target firewall` write to the cluster: they keep the
 ///   checks.)
-/// * `lock on`, `lock off`, `lock now`, `lock status`, `unlock` — the local
+/// * `lock on`, `lock off`, `lock now`, `lock status`, `lock slot`, `unlock` — the local
 ///   target store, its vault and this terminal's unlock holder.
 /// * `init` and `plan` — the local state file only; `plan` compares nothing
 ///   against live infrastructure.
@@ -190,6 +190,7 @@ mod tests {
             &["lock", "on"],
             &["lock", "on", "--timeout", "15"],
             &["lock", "off"],
+            &["lock", "slot", "list"],
         ] {
             assert!(!goes_out(argv), "{argv:?} never leaves this machine");
         }

@@ -21,6 +21,7 @@ pub mod on;
 #[cfg(test)]
 mod on_tests;
 pub mod open;
+mod prompt;
 mod reseal;
 #[cfg(test)]
 mod reseal_tests;
@@ -35,6 +36,7 @@ pub mod text;
 pub mod ways;
 #[cfg(test)]
 mod ways_tests;
+pub use prompt::PromptSlots;
 pub use status::status;
 
 pub use facts::{BackoffFact, CheckBackend, PasswordFact, WayFacts};

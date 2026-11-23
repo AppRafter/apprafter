@@ -403,6 +403,10 @@ pub const EXAMPLES: &[CommandExamples] = &[
             "apprafter lock on --timeout 15",
         ],
     },
+    CommandExamples {
+        path: &["lock", "slot", "list"],
+        lines: &["apprafter lock slot list"],
+    },
         CommandExamples {
             path: &["lock", "status"],
             lines: &["apprafter lock status"],

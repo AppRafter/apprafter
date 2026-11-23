@@ -124,6 +124,7 @@ pub(crate) fn run(action: LockCommand) -> miette::Result<()> {
         LockCommand::Off => off(&Terminal),
         LockCommand::Now => now(),
         LockCommand::Status => status(),
+        LockCommand::Slot { action } => super::lock_slots::run(action),
     }
 }
 
@@ -1229,6 +1230,9 @@ const AT_REST: &str = "The lock protects secrets at rest. While a command or the
      is in that process's memory and, for a kubeconfig, in a file programs running as you can \
      read; the SSH key that fetches kubeconfigs stays outside the lock.";
 
+/// Where `lock status`'s slot rows start: under the values of its labelled lines.
+const STATUS_INDENT: &str = "                ";
+
 /// The `lock status` text (§3.13).
 pub(crate) fn render_status(r: &LockReport) -> String {
     let mut lines = Vec::new();
@@ -1245,6 +1249,9 @@ pub(crate) fn render_status(r: &LockReport) -> String {
     if r.mode != SecretsMode::Files {
         let slots: Vec<String> = r.slots.iter().map(slot_text).collect();
         lines.push(format!("Slots:          {}", slots.join(" · ")));
+        // D.4b B30 (F2): each slot by its short id, its refusal in words and its costs,
+        // beneath the line L3 reads.
+        lines.extend(super::lock_slots::slot_rows(&r.slots, STATUS_INDENT));
     }
     lines.push(format!("This terminal:  {}", terminal_text(r)));
     let mut rows: Vec<(bool, String)> = Vec::new();
@@ -2193,9 +2200,14 @@ mod status_render_tests {
 
     use super::render_status;
 
+    /// A slot of the vault: an id, as every vault slot has (D.4b B30).
     fn slot(kind: LockSlotKind, label: &str) -> SlotView {
+        let id = match kind {
+            LockSlotKind::Password => "3a4b5c6d00000000000000000000000a",
+            _ => "7e8f9a0b00000000000000000000000b",
+        };
         SlotView {
-            id: None,
+            id: Some(id.into()),
             kind,
             label: label.into(),
             refused: None,
@@ -2270,6 +2282,8 @@ mod status_render_tests {
                 "Target store:   ~/.config/apprafter (id 3f9c0a1b7d2e4c56; targets: prod, staging)",
                 "Secrets:        locked — in the vault, opened by a password or the recovery key",
                 "Slots:          lock password · recovery key",
+                "                slot 3a4b5c6d  lock password",
+                "                slot 7e8f9a0b  recovery key",
                 "This terminal:  unlocked, 3 min left (a window lasts 5 min, restarted by each command that uses it)",
                 "This computer:",
                 "  ⚠ X11 session: any program running as you sees what you type, the lock password included",
@@ -2348,6 +2362,31 @@ mod status_render_tests {
         assert!(
             fallback.contains("This computer:  nothing to report\n"),
             "{fallback}"
+        );
+    }
+
+    /// D.4b B30 (F2): each slot by its short id beneath the `Slots:` line, which keeps its
+    /// established wording (L3 reads the wire names there), with this build's refusal in words
+    /// and every note said once beneath it.
+    #[test]
+    fn each_slot_is_listed_beneath_the_slots_line() {
+        let mut r = locked(UnlockWindow::Closed, vec![]);
+        r.slots[0].refused = Some(SlotRefusalView::KdfTooWeak);
+        r.slots[0].notes = vec![apprafter_core::lock::SlotNote::ManagesStore];
+        let got = render_status(&r);
+        assert!(
+            got.contains(
+                "Slots:          lock password (refused by this build: kdf_too_weak) · recovery \
+                 key\n                slot 3a4b5c6d  lock password\n"
+            ),
+            "{got}"
+        );
+        assert!(
+            got.contains(
+                "                               whoever knows it can also change how the store \
+                 opens\n                slot 7e8f9a0b  recovery key\nThis terminal:"
+            ),
+            "{got}"
         );
     }
 

@@ -365,6 +365,7 @@ fn every_golden_file_has_a_case() {
         include_str!("golden_doctor.rs"),
         include_str!("lock_test.rs"),
         include_str!("lock_on_ways_test.rs"),
+        include_str!("lock_slots_test.rs"),
         include_str!("golden_reads.rs"),
     ];
     let root = golden_root();

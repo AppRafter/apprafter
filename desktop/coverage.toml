@@ -158,6 +158,10 @@ slice = "D.4a"
 action = "lock.protect"
 slice = "D.4a"
 
+[leaf."lock slot list"]
+status = "planned"
+slice = "D.4b"
+
 [leaf."lock status"]
 action = "lock.status"
 slice = "D.4a"
