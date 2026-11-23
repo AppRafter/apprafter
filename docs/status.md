@@ -223,6 +223,15 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 | Post-launch | 🚧 | The desktop app locks itself, and unlocks with the operating system's own sign-in — Windows Hello or the Windows password, Touch ID or the Mac password, the Linux system password; on a target store whose secrets are protected — from the app's Security page or with `apprafter lock on` — it unlocks with the store's lock password or recovery key | — |
 | Post-launch | 🚧 | Every CLI command available from the desktop app | — |
 
+> The macOS and Windows tray uses Tauri’s native tray icon. In controller tests,
+> a newer approval count arriving during registration or repaint replaces the
+> older one, and stopping during registration retires the late icon. The macOS
+> menu-bar title and Dock label use `?` for unknown counts (`1?` for one known
+> approval with incomplete coverage). Windows uses the tray icon, without a
+> taskbar overlay. The native adapter has been type-checked for Apple silicon
+> and Windows GNU. Appearance and interaction on both systems still need native
+> desktop-session checks.
+
 > **The desktop app is `🚧`.** Its window, settings and app lock are built and tested on all
 > three systems in CI, and both clients read one target store. Seven of the target commands —
 > `target add`, `list`, `show`, `use`, `rename`, `remove` and `machine` — are in the app, as are

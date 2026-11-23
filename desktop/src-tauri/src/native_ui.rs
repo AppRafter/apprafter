@@ -85,7 +85,6 @@ use crate::tray::policy::Ownership;
 use crate::tray::recovery::{
     DispatchRefused, Job, JobDispatch, RecoveryActor, RecoveryHandle, StartRefusal, WindowOps,
 };
-#[cfg(target_os = "linux")]
 use crate::tray::refresh_presenter::Emblem;
 
 /// The installer's bounded owner-acquisition window, stamped once.
@@ -659,14 +658,12 @@ pub fn start_recovery<R: Runtime>(root: &Arc<NativeUiRoot<R>>) -> Result<(), Rec
 
 /// The validated tray icon bytes from the app's default window icon:
 /// missing or invalid is an honest refusal — never a fabricated emblem.
-#[cfg(target_os = "linux")]
 pub struct TrayIcon {
     width: u32,
     height: u32,
     rgba: Vec<u8>,
 }
 
-#[cfg(target_os = "linux")]
 impl TrayIcon {
     /// The delivery's validated emblem.
     fn emblem(&self) -> Result<Emblem, crate::tray::icon::IconError> {
@@ -680,7 +677,6 @@ impl TrayIcon {
 }
 
 /// Derives the tray icon from the app's default window icon.
-#[cfg(target_os = "linux")]
 pub fn tray_icon_from_app<R: Runtime>(app: &AppHandle<R>) -> Option<TrayIcon> {
     let icon = app.default_window_icon()?;
     Some(TrayIcon {
@@ -693,8 +689,9 @@ pub fn tray_icon_from_app<R: Runtime>(app: &AppHandle<R>) -> Option<TrayIcon> {
 /// What the hook-bearing controller construction receives and answers:
 /// the seam publisher's one abstraction so the owned fixtures can drive
 /// the real order — publication before start — with a recording
-/// controller, while production builds the real [`LinuxController`].
-#[cfg(target_os = "linux")]
+/// controller, while production builds the platform's real controller
+/// (the KSNI [`LinuxController`] on Linux, the Tauri
+/// [`TauriTrayController`] on macOS and Windows).
 pub(crate) trait BackendController: Send + Sync {
     /// The seam the delivery publishes; the Arc comes home by value so
     /// the trait stays dyn compatible.
@@ -715,9 +712,20 @@ impl BackendController for crate::tray::linux::LinuxController {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl BackendController for crate::tray::tauri::TauriTrayController {
+    fn seam(self: Arc<Self>) -> Arc<dyn crate::tray::policy_seam::NativeSeam> {
+        let seam: Arc<dyn crate::tray::policy_seam::NativeSeam> = self;
+        seam
+    }
+
+    fn start_oneshot(&self) -> Result<(), &'static str> {
+        crate::tray::tauri::TauriTrayController::start_oneshot(self)
+    }
+}
+
 /// Why the tray backend did not install (WI-949): every variant is the
 /// honest whole truth of ONE spent Shell-lifetime attempt. No respawn.
-#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayBackendRefusal {
     /// The quit had begun; nothing native starts after it.
@@ -805,7 +813,6 @@ pub(crate) fn await_owner(
 /// delivery BEFORE the start; (5) the one-shot start LAST. The boundary
 /// facts are re-gated before the wait, after it and at the effect
 /// commit; the lease drops in this frame whatever the outcome.
-#[cfg(target_os = "linux")]
 pub(crate) fn install_once<R: Runtime>(
     root: Weak<NativeUiRoot<R>>,
     shell: Weak<Shell>,
@@ -993,6 +1000,88 @@ pub fn install_native_backend<R: Runtime>(
                     &Instant::now,
                     icon,
                     &factory,
+                ),
+                None => Err(TrayBackendRefusal::RootUnavailable),
+            };
+            if let Err(refusal) = outcome {
+                tracing::warn!(?refusal, "the tray backend did not install this start");
+            }
+        })
+        .map_err(|_| TrayBackendRefusal::InstallThread)?;
+    Ok(())
+}
+
+/// The explicit production macOS/Windows setup's one native entry
+/// (WI-982, ADR 0073): the Linux installer's exact shape — one
+/// Shell-lifetime reservation, the bounded owner acquisition through
+/// the same runtime route, then ONE named bounded installer thread that
+/// constructs the [`crate::tray::tauri::TauriTrayController`] over the
+/// retained primary lease, publishes its seam through the delivery and
+/// one-shot-starts it. Its honest refusal is logged, never retried.
+/// Pending rigs, second instances, ended owners, Linux and any other
+/// platform never reach a factory — and this entry is never called from
+/// anywhere but `run`'s own setup.
+///
+/// The factory keeps the runtime handle out of the reservation: the
+/// [`crate::tray::tauri::TauriNative`] executor takes the one
+/// `AppHandle` clone the Tauri tray constructors demand (the
+/// controller module's doc states the deviation) and the guarded
+/// action sink this bridge already owns.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub fn install_native_backend<R: Runtime>(
+    slot: &RootSlot<R>,
+    shell: &Arc<Shell>,
+) -> Result<(), TrayBackendRefusal> {
+    if shell.quitting() {
+        return Err(TrayBackendRefusal::Quitting);
+    }
+    // The FIRST thing, before any factory: the one Shell-lifetime
+    // reservation. Concurrent and repeated callers lose here and never
+    // spawn, never acquire, never construct.
+    if !shell.reserve_tray_backend() {
+        return Err(TrayBackendRefusal::ReservationLost);
+    }
+    let Some(root) = slot.lend() else {
+        return Err(TrayBackendRefusal::RootUnavailable);
+    };
+    if root.upgrade().is_some_and(|root| root.is_terminal()) {
+        return Err(TrayBackendRefusal::RootTerminal);
+    }
+    let Some(icon) = slot.strong().and_then(|root| tray_icon_from_app(&root.app)) else {
+        return Err(TrayBackendRefusal::EmblemUnavailable);
+    };
+    let shell = Arc::downgrade(shell);
+    let deadline = Instant::now() + TRAY_PRIMARY_WAIT;
+    let factory = |presentation: Option<Presentation>,
+                   sink: ActionSink,
+                   reveal: Option<LossSink>,
+                   external: Option<LossSink>,
+                   app: AppHandle<R>|
+     -> Arc<dyn BackendController> {
+        let executor = crate::tray::tauri::native::TauriNative::new(app, sink);
+        crate::tray::tauri::TauriTrayController::new_with_external_loss(
+            executor,
+            Ownership::Primary,
+            presentation,
+            reveal,
+            external,
+        )
+    };
+    thread::Builder::new()
+        .name("tray-install".into())
+        .spawn(move || {
+            let outcome = match root.upgrade() {
+                Some(root) => install_once(
+                    Arc::downgrade(&root),
+                    shell,
+                    deadline,
+                    TRAY_ACQUIRE_STEP,
+                    &mut |step| thread::sleep(step),
+                    &Instant::now,
+                    icon,
+                    &|presentation, sink, reveal, external| {
+                        factory(presentation, sink, reveal, external, root.app.clone())
+                    },
                 ),
                 None => Err(TrayBackendRefusal::RootUnavailable),
             };

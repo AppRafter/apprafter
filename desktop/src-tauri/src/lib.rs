@@ -516,6 +516,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     if let Err(refusal) = native_ui::install_native_backend(&root_slot, &shell) {
         tracing::warn!(?refusal, "the tray backend did not install this start");
     }
+    // WI-982 (ADR 0073): the same one native install on macOS and
+    // Windows — the Tauri tray-icon controller over the same owner
+    // lease, reservation and delivery. One Shell-lifetime attempt per
+    // platform, no respawn; a refusal is logged and the app runs
+    // without the native tray.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if let Err(refusal) = native_ui::install_native_backend(&root_slot, &shell) {
+        tracing::warn!(?refusal, "the tray backend did not install this start");
+    }
     // WI-954: the close coordinator binds AFTER the notifier/owner and
     // the recovery actor exist — its bounded binder thread waits for
     // the actual primary owner lease, moves it into the production

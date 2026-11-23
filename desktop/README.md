@@ -460,6 +460,12 @@ bun run tauri build --no-bundle
 The app unlocks with Touch ID or your Mac password. CI builds and tests it on macOS, but
 builds no installer for it yet.
 
+The menu-bar item and Dock badge use the same approval count. For example,
+`1?` means one known pending approval and at least one target whose count is
+unknown. A paused protected store shows no numeric label. The count updates
+have been tested with fixtures and the tray adapter has been type-checked for
+Apple silicon. Its appearance on a Mac still needs a desktop-session check.
+
 ## Windows
 
 Besides the [build requirements](#build-requirements-every-os), you need:
@@ -485,6 +491,10 @@ The app unlocks with Windows Hello, or with your Windows password when Hello is 
 dialog stands in. CI tests the app on Windows and builds it there in Git Bash, as a debug
 build (`bun run tauri build --debug --no-bundle`) that it does not start. It builds no
 installer for Windows yet.
+
+On Windows the approval count belongs to the notification-area icon. There is
+no taskbar overlay. The tray adapter has been type-checked for Windows; its
+appearance and interaction in a Windows session have not yet been verified.
 
 ## Trying it without your own targets
 

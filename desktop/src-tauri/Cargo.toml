@@ -181,6 +181,18 @@ block2 = "~0.6"
 # start or the send. The helper is already in the lock.
 objc2 = { version = "~0.6", default-features = false, features = ["std", "exception"] }
 
+# The macOS and Windows tray (WI-982, ADR 0073), in ONE independent target table so the two
+# platforms' own dependency tables stay conflict-free: Tauri's own tray-icon backend — macOS
+# over NSStatusItem (the tooltip and menu words the AppIndicator backend could not carry are
+# why Linux went KSNI) and Windows over its shell tray — with the badge label and the menu-bar
+# title riding Tauri's own macOS-cfg APIs (`Window::set_badge_label`, the tray title). muda's
+# common-controls-v6 menus are the workspace `tauri` dep's existing wiring
+# (`tray-icon?/muda-common-controls-v6`). Linux never takes this feature: KSNI is the Linux
+# tray there (ADR 0073), no AppIndicator, no new Tauri dbus surface — the guard lives in
+# tests/portable_tray.rs.
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+tauri = { workspace = true, features = ["tray-icon"] }
+
 [dev-dependencies]
 # The mock runtime for tests/ipc_mock.rs and tests/app_menu.rs.
 tauri       = { workspace = true, features = ["test"] }

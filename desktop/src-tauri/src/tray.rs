@@ -180,6 +180,25 @@ pub(crate) mod linux_native;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_worker;
 
+/// The macOS and Windows tray controller (WI-982, ADR 0073): the Tauri
+/// `tray-icon` backend the ADR plans for these platforms, hung off the
+/// same accepted contracts the KSNI controller serves — the portable
+/// [`policy`] facts, the [`policy_seam::NativeSeam`] the Shell injects
+/// and the pure [`contract::Presentation`]. The controller drives an
+/// injected [`tauri::NativeExec`] face (typed specs in, typed outcomes
+/// out; the production executor, [`tauri::native::TauriNative`], hops
+/// each ask to the main thread), so the owned fixtures drive a recording
+/// stand-in and no mock rides a production path. Production mounts the
+/// module on macOS and Windows only — on Linux the KSNI backend is the
+/// tray (ADR 0073) and the `tray-icon` Tauri feature stays off. On
+/// Linux the module is mounted for TESTS ONLY: the pure controller and
+/// its owned fixtures carry no Tauri type and touch no OS resource, so
+/// they run on the Linux host, while the native executor submodule
+/// stays macOS/Windows-only there too and nothing is on any Linux
+/// production path.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub mod tauri;
+
 /// The dormant close identity/deadline core (WI-938, S1a1): one
 /// mutex-guarded private leaf of checked counters, terminal latch,
 /// retained notice token and the expected operation's full identity with
