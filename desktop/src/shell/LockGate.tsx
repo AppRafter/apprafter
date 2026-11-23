@@ -30,6 +30,10 @@ import { sessionLocked } from '../ipc/lifecycle';
 import { clearLive, reattachAll } from '../ipc/operations';
 import { ACTIVITY_INTERVAL_MS, dropUnlockedData, useLockState } from '../state/lock';
 import {
+  NoticePermissionSessionContext,
+  useNoticePermissionSession,
+} from '../state/noticePermission';
+import {
   appInfoQuery,
   PlatformContext,
   rereadAppInfo,
@@ -67,6 +71,9 @@ export function LockGate({ children, now = Date.now }: LockGateProps) {
   const client = useQueryClient();
   const lock = useLockState();
   const locked = lock.data?.locked;
+  // The notification-permission ask's session (WI-995): the gate is the one component mounted
+  // across locks, so its one unlock trigger and its standing panel live here.
+  const noticeSession = useNoticePermissionSession();
 
   // Whether the lock on screen came from the unlocked app, decided in the render that shows it:
   // the layout effect below then asks app_info again, and the field waits for that answer.
@@ -95,12 +102,18 @@ export function LockGate({ children, now = Date.now }: LockGateProps) {
       sessionLocked();
       dropUnlockedData(client);
       rereadAppInfo(client, true);
+      // The notification-permission ask is foreground UI of the unlocked app (WI-995): a lock
+      // takes it away mid-request or mid-ask, without re-arming the session's one trigger.
+      noticeSession.suppress();
     } else {
       // What the lock screen was shown may be old (D.4a F17, P-6): read before anything follows.
       rereadAppInfo(client, false);
       reattachAll();
+      // The shell mounts with this same commit and cannot observe the transition itself (WI-995):
+      // the ask's one trigger waits here for its mounted taker.
+      noticeSession.unlockHappened();
     }
-  }, [locked, client]);
+  }, [locked, client, noticeSession]);
 
   // While locked, the store as the lock screen shows it follows the store (D.4a F17); unlocked,
   // the shell does this. The cleanup runs on the unlock and on the quit.
@@ -173,7 +186,11 @@ export function LockGate({ children, now = Date.now }: LockGateProps) {
       </div>
     );
   }
-  return children;
+  return (
+    <NoticePermissionSessionContext.Provider value={noticeSession}>
+      {children}
+    </NoticePermissionSessionContext.Provider>
+  );
 }
 
 /**

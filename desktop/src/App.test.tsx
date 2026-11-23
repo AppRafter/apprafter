@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
-import { afterEach, beforeEach, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { emit } from '@tauri-apps/api/event';
 import { clearMocks, mockIPC, mockWindows } from '@tauri-apps/api/mocks';
 import { act, cleanup, getConfig, render, screen } from '@testing-library/react';
@@ -11,6 +11,7 @@ import type { LockState } from './ipc/generated/LockState';
 import type { Quitting } from './ipc/generated/Quitting';
 import type { Settings } from './ipc/generated/Settings';
 import { resetOperations } from './ipc/operations';
+import { noticePermissionAskExplanation, noticePermissionNote } from './state/noticePermissionCopy';
 import { appInfo, authInfo, lockState, settings } from './test/fixtures';
 import { settleIpc, until } from './test/settle';
 
@@ -18,6 +19,11 @@ let calls: { cmd: string; args: unknown }[];
 let appInfoAnswer: () => unknown;
 let lockAnswer: () => unknown;
 let settingsAnswer: () => unknown;
+/** WI-993's foreground permission commands, as the UI meets them: only macOS is ever answered. */
+let noticePermissionAnswer: () => unknown;
+let noticePermissionRequestAnswer: () => unknown;
+let holdRequest: boolean;
+let releaseRequest: ((outcome: { asked: boolean; state: 'authorized' | 'denied' }) => void) | null;
 /** The page theme when the page said it was ready. */
 let themeAtReveal: string | undefined;
 /** Settled once the page asks window_ready. */
@@ -29,6 +35,10 @@ beforeEach(() => {
   appInfoAnswer = () => appInfo();
   lockAnswer = () => lockState({ locked: false });
   settingsAnswer = () => settings();
+  noticePermissionAnswer = () => 'unsupported';
+  noticePermissionRequestAnswer = () => ({ asked: false, state: 'unsupported' });
+  holdRequest = false;
+  releaseRequest = null;
   themeAtReveal = undefined;
   windowShown = new Promise((resolve) => {
     windowShows = resolve;
@@ -40,9 +50,20 @@ beforeEach(() => {
       if (cmd === 'app_info') return appInfoAnswer();
       if (cmd === 'lock_status') return lockAnswer();
       if (cmd === 'settings_get') return settingsAnswer();
+      if (cmd === 'settings_set') return (args as { settings: Settings }).settings;
+      if (cmd === 'notice_permission_read') return noticePermissionAnswer();
+      if (cmd === 'notice_permission_request') {
+        if (holdRequest) {
+          return new Promise((resolve) => {
+            releaseRequest = resolve;
+          });
+        }
+        return noticePermissionRequestAnswer();
+      }
       if (cmd === 'op_list') return [];
       if (cmd === 'target_list')
         return { targets: [], unreadable: [], cliDefault: { status: 'unset' } };
+      if (cmd === 'tray_info') return { capability: { status: 'unknown' }, closeNotice: null };
       if (cmd === 'window_ready') {
         themeAtReveal = document.documentElement.dataset.theme;
         windowShows();
@@ -237,6 +258,7 @@ test('Linux without a polkit agent: the field comes after the refusal, and no lo
       if (cmd === 'op_list') return [];
       if (cmd === 'target_list')
         return { targets: [], unreadable: [], cliDefault: { status: 'unset' } };
+      if (cmd === 'tray_info') return { capability: { status: 'unknown' }, closeNotice: null };
       return null;
     },
     { shouldMockEvents: true },
@@ -270,4 +292,251 @@ test('Linux without a polkit agent: the field comes after the refusal, and no lo
   // The start, the refusal, the unlock (D.4a F17: the first views after it read it again) and
   // the lock.
   expect(count('app_info')).toBe(4);
+});
+
+// The notification-permission ask (WI-995) over the real typed client: these mounted tests mock
+// only actual Tauri IPC — notice_permission_read / notice_permission_request, exactly as WI-993
+// registered them — never a port. The gate binds the client at its known.os boundary, macOS
+// only. Held to: the session's first real lock→unlock reads once and explains, offering Continue
+// / Not now (only Continue asks macOS, once, after the read); the app starting unlocked, an
+// already denied or unreadable read, the notify setting off, Not now and every later lock/unlock
+// stay silent; a lock mid-request takes the ask away and its answer reopens nothing; the saved
+// off→on asks after the save succeeded, in that order; and off macOS no notice_permission
+// command ever leaves the page. No test touches the OS.
+describe('the notice-permission ask (WI-995)', () => {
+  let seq = 0;
+  beforeEach(() => {
+    seq = 0;
+  });
+  /** One lock transition, as Rust announces it: the event is the wait, never a clock. */
+  const changeLock = (locked: boolean) =>
+    act(async () => {
+      seq += 1;
+      await emit(LOCK_CHANGED, lockState({ locked, seq, reason: locked ? 'idle' : null }));
+    });
+
+  const reads = () => calls.filter((c) => c.cmd === 'notice_permission_read').length;
+  const asks = () => calls.filter((c) => c.cmd === 'notice_permission_request').length;
+  const position = (cmd: string) =>
+    calls.findIndex((c) => c.cmd === cmd) === -1
+      ? Number.POSITIVE_INFINITY
+      : calls.findIndex((c) => c.cmd === cmd);
+
+  test('the first unlock reads once and explains; only Continue asks macOS', async () => {
+    appInfoAnswer = () => appInfo({ os: 'macos' });
+    noticePermissionAnswer = () => 'not_determined';
+    lockAnswer = () => lockState({ reason: 'startup' });
+    render(<App />);
+    await screen.findByRole('heading', { name: 'AppRafter is locked' });
+    expect(reads()).toBe(0);
+    expect(asks()).toBe(0);
+    await changeLock(false);
+    expect(await screen.findByText(noticePermissionAskExplanation())).toBeDefined();
+    expect(screen.getByRole('button', { name: 'Continue' })).toBeDefined();
+    expect(screen.getByRole('button', { name: 'Not now' })).toBeDefined();
+    // The real read, by its real name, after the unlock — and no ask until the owner continues.
+    expect(reads()).toBe(1);
+    expect(asks()).toBe(0);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Continue' }));
+    await until('the request', () => asks() === 1);
+    await act(() => settleIpc());
+    await until(
+      'the ask closed',
+      () => screen.queryByRole('button', { name: 'Continue' }) === null,
+    );
+    expect(asks()).toBe(1);
+    expect(reads()).toBe(1);
+    expect(position('notice_permission_read')).toBeLessThan(position('notice_permission_request'));
+  });
+
+  test('Continue asks once, however often it is clicked; the answer closes the ask', async () => {
+    appInfoAnswer = () => appInfo({ os: 'macos' });
+    noticePermissionAnswer = () => 'not_determined';
+    holdRequest = true;
+    lockAnswer = () => lockState({ reason: 'startup' });
+    render(<App />);
+    await screen.findByRole('heading', { name: 'AppRafter is locked' });
+    await changeLock(false);
+    await screen.findByText(noticePermissionAskExplanation());
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Continue' }));
+    await until('the request', () => asks() === 1);
+    await user.click(screen.getByRole('button', { name: 'Continue' }));
+    await user.click(screen.getByRole('button', { name: 'Continue' }));
+    expect(asks()).toBe(1);
+    await act(async () => releaseRequest?.({ asked: true, state: 'authorized' }));
+    await until(
+      'the ask closed',
+      () => screen.queryByRole('button', { name: 'Continue' }) === null,
+    );
+    expect(reads()).toBe(1);
+  });
+
+  test('Not now closes without asking, and no later lock/unlock asks again', async () => {
+    appInfoAnswer = () => appInfo({ os: 'macos' });
+    noticePermissionAnswer = () => 'not_determined';
+    lockAnswer = () => lockState({ reason: 'startup' });
+    render(<App />);
+    await screen.findByRole('heading', { name: 'AppRafter is locked' });
+    await changeLock(false);
+    await screen.findByText(noticePermissionAskExplanation());
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Not now' }));
+    await until('the ask closed', () => screen.queryByRole('button', { name: 'Not now' }) === null);
+    expect(asks()).toBe(0);
+    await changeLock(true);
+    await changeLock(false);
+    await act(() => settleIpc());
+    expect(reads()).toBe(1);
+    expect(screen.queryByRole('button', { name: 'Continue' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Not now' })).toBeNull();
+  });
+
+  test('an already denied read shows nothing at the first unlock', async () => {
+    appInfoAnswer = () => appInfo({ os: 'macos' });
+    noticePermissionAnswer = () => 'denied';
+    lockAnswer = () => lockState({ reason: 'startup' });
+    render(<App />);
+    await screen.findByRole('heading', { name: 'AppRafter is locked' });
+    await changeLock(false);
+    await until('the read', () => reads() === 1);
+    await act(() => settleIpc());
+    expect(asks()).toBe(0);
+    expect(screen.queryByRole('button', { name: 'Continue' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Not now' })).toBeNull();
+  });
+
+  test('a read that fails shows nothing and asks for nothing', async () => {
+    appInfoAnswer = () => appInfo({ os: 'macos' });
+    noticePermissionAnswer = () =>
+      Promise.reject({
+        code: DESKTOP_ERROR_CODES.INTERNAL,
+        message: 'the record could not be read',
+        help: null,
+        causes: [],
+        fields: {},
+      });
+    lockAnswer = () => lockState({ reason: 'startup' });
+    render(<App />);
+    await screen.findByRole('heading', { name: 'AppRafter is locked' });
+    await changeLock(false);
+    await until('the read', () => reads() === 1);
+    await act(() => settleIpc());
+    expect(asks()).toBe(0);
+    expect(screen.queryByRole('button', { name: 'Continue' })).toBeNull();
+  });
+
+  test('the app starting unlocked never reads or asks', async () => {
+    appInfoAnswer = () => appInfo({ os: 'macos' });
+    noticePermissionAnswer = () => 'not_determined';
+    render(<App />);
+    await screen.findByRole('heading', { name: 'Open a cluster' });
+    await idle();
+    expect(reads()).toBe(0);
+    expect(asks()).toBe(0);
+    expect(screen.queryByRole('button', { name: 'Continue' })).toBeNull();
+  });
+
+  test('with the notify setting off, the first unlock stays silent', async () => {
+    appInfoAnswer = () => appInfo({ os: 'macos' });
+    noticePermissionAnswer = () => 'not_determined';
+    settingsAnswer = () => settings({ osNotify: false });
+    lockAnswer = () => lockState({ reason: 'startup' });
+    render(<App />);
+    await screen.findByRole('heading', { name: 'AppRafter is locked' });
+    await changeLock(false);
+    await screen.findByRole('heading', { name: 'Open a cluster' });
+    await act(() => settleIpc());
+    expect(reads()).toBe(0);
+    expect(screen.queryByRole('button', { name: 'Continue' })).toBeNull();
+  });
+
+  test('a cold unlock whose saved switch is still unread waits for it, then asks', async () => {
+    appInfoAnswer = () => appInfo({ os: 'macos' });
+    noticePermissionAnswer = () => 'not_determined';
+    const storedSettings = held<Settings>();
+    settingsAnswer = () => storedSettings.promise;
+    lockAnswer = () => lockState({ reason: 'startup' });
+    render(<App />);
+    await screen.findByRole('heading', { name: 'AppRafter is locked' });
+    await changeLock(false);
+    await idle();
+    expect(reads()).toBe(0);
+    await act(async () => storedSettings.resolve(settings({ osNotify: true })));
+    expect(await screen.findByText(noticePermissionAskExplanation())).toBeDefined();
+    expect(reads()).toBe(1);
+  });
+
+  test('a lock mid-request takes the ask away; the answer reopens nothing and the next unlock stays silent', async () => {
+    appInfoAnswer = () => appInfo({ os: 'macos' });
+    noticePermissionAnswer = () => 'not_determined';
+    holdRequest = true;
+    lockAnswer = () => lockState({ reason: 'startup' });
+    render(<App />);
+    await screen.findByRole('heading', { name: 'AppRafter is locked' });
+    await changeLock(false);
+    await screen.findByText(noticePermissionAskExplanation());
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Continue' }));
+    await until('the request', () => asks() === 1);
+    await changeLock(true);
+    await until(
+      'the ask gone at the lock',
+      () => screen.queryByRole('button', { name: 'Continue' }) === null,
+    );
+    await act(async () => releaseRequest?.({ asked: true, state: 'denied' }));
+    await act(() => settleIpc());
+    expect(screen.queryByRole('button', { name: 'Close' })).toBeNull();
+    expect(screen.queryByText(noticePermissionNote('denied'))).toBeNull();
+    await changeLock(false);
+    await act(() => settleIpc());
+    expect(reads()).toBe(1);
+    expect(asks()).toBe(1);
+    expect(screen.queryByRole('button', { name: 'Continue' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Not now' })).toBeNull();
+  });
+
+  test('the saved off→on asks after the save succeeded', async () => {
+    appInfoAnswer = () => appInfo({ os: 'macos' });
+    noticePermissionAnswer = () => 'not_determined';
+    noticePermissionRequestAnswer = () => ({ asked: true, state: 'authorized' });
+    settingsAnswer = () => settings({ osNotify: false });
+    render(<App />);
+    await screen.findByRole('heading', { name: 'Open a cluster' });
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Settings ⌘,' }));
+    await screen.findByRole('dialog', { name: 'Settings' });
+    // Opening Settings refreshed the status once (WI-995): the read, by its real name.
+    await until('the open read', () => reads() === 1);
+    await user.click(screen.getByRole('switch', { name: 'Notify about new approvals' }));
+    await until('the opt-in request', () => asks() === 1);
+    // The one ask followed this save, not preceded it; the known not_determined answer needed
+    // no second read.
+    expect(position('settings_set')).toBeLessThan(position('notice_permission_request'));
+    expect(reads()).toBe(1);
+    expect(asks()).toBe(1);
+    expect(await screen.findByText('macOS allows AppRafter to show notifications.')).toBeDefined();
+    expect(screen.queryByRole('button', { name: 'Continue' })).toBeNull();
+  });
+
+  test('off macOS no notice_permission command ever leaves the page', async () => {
+    settingsAnswer = () => settings({ osNotify: false });
+    noticePermissionAnswer = () => 'unsupported';
+    lockAnswer = () => lockState({ reason: 'startup' });
+    render(<App />);
+    await screen.findByRole('heading', { name: 'AppRafter is locked' });
+    await changeLock(false);
+    await screen.findByRole('heading', { name: 'Open a cluster' });
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Settings Ctrl+,' }));
+    await screen.findByRole('dialog', { name: 'Settings' });
+    await user.click(screen.getByRole('switch', { name: 'Notify about new approvals' }));
+    await until('the save', () => calls.some((c) => c.cmd === 'settings_set'));
+    await act(() => settleIpc());
+    expect(calls.filter((c) => c.cmd.startsWith('notice_permission'))).toEqual([]);
+    expect(screen.getByRole('note').textContent).toBe(
+      'Notification permission has not been checked.',
+    );
+  });
 });

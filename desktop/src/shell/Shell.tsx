@@ -29,6 +29,7 @@ import {
   useSyncExternalStore,
 } from 'react';
 import { WarningCircleIcon } from '../components/icons';
+import { NoticePermissionUnlockAsk } from '../components/NoticePermissionUnlockAsk';
 import { ToastViewport, useToast } from '../components/Toast';
 import { onNavigate, onStoreChanged } from '../ipc/events';
 import type { LiveRead } from '../ipc/generated/LiveRead';
@@ -361,6 +362,9 @@ export function Shell() {
             {notice}
           </p>
         )}
+        {/* The first unlock's notification-permission ask (WI-995): app-level, over every view,
+            gone at the next lock and inert until WI-993 binds the port. */}
+        <NoticePermissionUnlockAsk />
         <div className="shell-body">
           {session.tabs.map((tab) => (
             <ShellTab

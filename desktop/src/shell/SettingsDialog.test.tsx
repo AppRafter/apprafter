@@ -495,12 +495,14 @@ describe('SettingsDialog', () => {
   });
 
   test.each(['macos', 'windows'] as const)(
-    '%s describes delivery support without claiming an OS permission result',
+    '%s: the note claims no OS permission result (WI-995 binds the live status at the gate)',
     async (os) => {
       await open(appInfo({ os }));
+      // This bare dialog has no gate-provided port: macOS shows the neutral note here (the live
+      // status is proven with the binding in App.test.tsx), Windows keeps its own words.
       expect(screen.getByRole('note').textContent).toBe(
         os === 'macos'
-          ? 'Approval notifications need permission for the AppRafter app in macOS System Settings. Display and click-through on a Mac have not yet been verified.'
+          ? 'Notification permission has not been checked.'
           : 'Windows controls banner display. Delivery from an installed copy of AppRafter has not yet been verified.',
       );
     },

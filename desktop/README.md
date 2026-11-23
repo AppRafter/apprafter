@@ -709,8 +709,14 @@ Display and click-through still need a check on an installed Windows build.
 On macOS, only the AppRafter application bundle can send approval notifications. A development
 binary does not use Terminal’s notification permission. Before each send, the app checks
 the bundle’s current authorization without opening a permission prompt. If macOS has not
-already authorized notifications for AppRafter, it does not send one. Display and click-through
-from a Mac app bundle still need a native check.
+already authorized notifications for AppRafter, it does not send one.
+
+When you unlock the app with approval notifications enabled and macOS has not recorded a
+choice, AppRafter explains why it needs permission. **Continue** asks macOS; **Not now**
+leaves your notification setting unchanged. You can also turn **Notify about new approvals**
+on in Settings to ask. If macOS has denied permission, Settings shows where to change it
+instead of prompting again. The system dialog, banner and click-through still need a check
+on a Mac.
 
 `scripts/test-osauth-linux.sh` tests Linux sign-in against a real polkit and PAM, and the OS
 session watch against real D-Bus daemons. Each case runs in a fresh Debian 13 container with

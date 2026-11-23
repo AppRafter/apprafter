@@ -396,9 +396,11 @@ describe('the Security page (WI-476)', () => {
     await user.type(within(form).getByLabelText('Recovery key'), 'QQQSY-QCYQ5');
     await user.click(within(form).getByRole('button', { name: 'Continue' }));
     await user.click(await screen.findByRole('button', { name: 'Finish' }));
-    const panel = await within(
-      await screen.findByRole('dialog', { name: FINISH_TITLE }),
-    ).findByRole('alert');
+    // Finish replaces the confirmation dialog with a failure dialog of the same name.
+    // Look up the current dialog on each retry instead of waiting in the detached form.
+    const panel = await waitFor(() =>
+      within(screen.getByRole('dialog', { name: FINISH_TITLE })).getByRole('alert'),
+    );
     return { user, panel };
   }
 

@@ -4,12 +4,20 @@
 // decorations, so the bar is what moves it and closes it. The OS that bar is drawn for comes from
 // the user agent there. Read again where it may have changed (state/platform.ts): after every
 // authentication refusal, heard here; a later read that fails keeps what the first said, without
-// the password field, and is logged.
+// the password field, and is logged. At the same known.os boundary the foreground
+// notification-permission port (WI-995) is bound to WI-993's real typed client — macOS only: on
+// the other platforms the port is absent, so no read and no ask ever leave the page.
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { type ReactNode, useEffect, useMemo } from 'react';
 import { ErrorPanel } from '../components/ErrorPanel';
-import { onAuthRefusal, uiErrorOf } from '../ipc/api';
+import {
+  noticePermissionRead,
+  noticePermissionRequest,
+  onAuthRefusal,
+  uiErrorOf,
+} from '../ipc/api';
 import { DESKTOP_ERROR_CODES } from '../ipc/generated/errors';
+import { type NoticePermissionPort, NoticePermissionPortContext } from '../state/noticePermission';
 import {
   appInfoQuery,
   osFromUserAgent,
@@ -19,6 +27,12 @@ import {
 } from '../state/platform';
 import { ScreenShown } from './reveal';
 import { TitleBar, Wordmark } from './TitleBar';
+
+/** WI-993's real client, as the presentation port the UI surfaces consume. macOS only. */
+const macNoticePermissionPort: NoticePermissionPort = {
+  read: noticePermissionRead,
+  request: noticePermissionRequest,
+};
 
 export function PlatformGate({ children }: { children: ReactNode }) {
   const client = useQueryClient();
@@ -56,5 +70,11 @@ export function PlatformGate({ children }: { children: ReactNode }) {
       </div>
     );
   }
-  return <PlatformContext value={known}>{children}</PlatformContext>;
+  return (
+    <NoticePermissionPortContext.Provider
+      value={known.os === 'macos' ? macNoticePermissionPort : null}
+    >
+      <PlatformContext value={known}>{children}</PlatformContext>
+    </NoticePermissionPortContext.Provider>
+  );
 }

@@ -4,8 +4,10 @@
 // only while the window-visibility store holds a snapshot that answers minimized as a boolean;
 // Lock — how the app locks, and a row that leads to the Security page, where the target store's
 // own protection is (WI-476; LockSettings); Notifications — the one approval switch, saved
-// through the shared settings mutation, its permission note only what has been checked, and no
-// request ever issued here (WI-985; NotificationsSection; asking is WI-984's); Tray — the tray
+// through the shared settings mutation, its permission note only what has been checked, and —
+// for macOS, whose client the gate binds (WI-993; WI-995) — the switch's own off→on save, succeeded, as the one
+// explicit gesture that may lead to the macOS request, with no second app confirmation; Tray —
+// the tray
 // icon's badge and close-to-tray (WI-901/952; TraySettings), from the tray owner's one shared
 // read, with the saved preferences shown whatever the capability says and no write on a
 // capability change; the versions and links. The toolchain opens
@@ -34,6 +36,11 @@ import { uiErrorOf } from '../ipc/api';
 import type { Settings } from '../ipc/generated/Settings';
 import type { Theme } from '../ipc/generated/Theme';
 import { ToolchainPanel } from '../screens/toolchain/ToolchainPanel';
+import {
+  useNoticePermissionPort,
+  useNoticePermissionSettingsFlow,
+} from '../state/noticePermission';
+import { settingsPermissionNote } from '../state/noticePermissionCopy';
 import { osName, rereadAppInfo, usePlatform } from '../state/platform';
 import { useSaveSettings, useSettings } from '../state/settings';
 import { trayCapabilityOf, useTrayInfo } from '../state/tray';
@@ -91,6 +98,14 @@ function SettingsBody({
 }) {
   const info = usePlatform();
   const save = useSaveSettings();
+  // The notification permission (WI-995): the row's note is the live status once the port is
+  // bound (the gate provides WI-993's real client on macOS) — refreshed by every open of this
+  // dialog, so an authorization granted outside (System Settings) shows next time — and exactly
+  // the words below otherwise. The switch's off→on is
+  // the explicit gesture: only a save that actually succeeded may lead to the one macOS request,
+  // and no second app confirmation runs before it.
+  const port = useNoticePermissionPort();
+  const notify = useNoticePermissionSettingsFlow(port, settings.osNotify, save);
   // The tray capability, from the tray owner's one shared read (state/tray.ts): passive, so
   // the dialog can never fetch or listen for the tray itself — a dialog that opens before the
   // owner's first answer honestly shows "not been checked", and a failed read says why.
@@ -137,14 +152,8 @@ function SettingsBody({
         settings={settings}
         os={info.os}
         mode={info.secrets.mode}
-        permissionNote={
-          info.os === 'windows'
-            ? 'Windows controls banner display. Delivery from an installed copy of AppRafter has not yet been verified.'
-            : info.os === 'macos'
-              ? 'Approval notifications need permission for the AppRafter app in macOS System Settings. Display and click-through on a Mac have not yet been verified.'
-              : null
-        }
-        onSave={save}
+        permissionNote={settingsPermissionNote(info.os, port === null ? null : notify.status)}
+        onSave={notify.onSave}
       />
 
       <TraySettings

@@ -67,8 +67,13 @@ export function useSettings(): UseQueryResult<Settings> {
   });
 }
 
-/** Saves one change; see the module docs for the order and what a refusal does. */
-export function useSaveSettings(): (change: Partial<Settings>) => void {
+/** Saves one change; see the module docs for the order and what a refusal does. `onSaved`, when
+ * given, runs when THIS save succeeded, with the settings Rust confirmed — the hook's own
+ * callbacks (the ledger, the view) have run first, and a refused save calls it never. */
+export function useSaveSettings(): (
+  change: Partial<Settings>,
+  onSaved?: (saved: Settings) => void,
+) => void {
   const client = useQueryClient();
   const toast = useToast();
   const mutation = useMutation<Settings, Error, Save>({
@@ -107,5 +112,15 @@ export function useSaveSettings(): (change: Partial<Settings>) => void {
       await client.refetchQueries({ queryKey: SETTINGS_KEY });
     },
   });
-  return (change) => mutation.mutate({ change });
+  return (change, onSaved) =>
+    mutation.mutate(
+      { change },
+      {
+        // This exact save's answer — not a scan of the shared cache, where another save's
+        // success could stand in for this one. React Query drops a mutate callback whose
+        // component unmounted before the answer: a dialog closed or a lock that took it makes
+        // the gesture stale, and nothing may act on it (WI-995).
+        onSuccess: (inUse) => onSaved?.(inUse),
+      },
+    );
 }

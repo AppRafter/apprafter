@@ -14,6 +14,8 @@ import { SETTINGS_KEY, useSaveSettings, useSettings } from './settings';
 
 let stored: Settings;
 let readFails: boolean;
+/** Refused unless a test says Rust can take the save. */
+let saveFails: boolean;
 
 const uiError = (code: string, message: string) => ({
   code,
@@ -26,14 +28,19 @@ const uiError = (code: string, message: string) => ({
 beforeEach(() => {
   stored = settings({ theme: 'dark' });
   readFails = false;
-  mockIPC((cmd) => {
+  saveFails = true;
+  mockIPC((cmd, args) => {
     if (cmd === 'settings_get') {
       return readFails
         ? Promise.reject(uiError(DESKTOP_ERROR_CODES.SETTINGS_IO, 'settings.json is unreadable'))
         : stored;
     }
     if (cmd === 'settings_set') {
-      return Promise.reject(uiError(DESKTOP_ERROR_CODES.SETTINGS_IO, 'disk full'));
+      if (saveFails) {
+        return Promise.reject(uiError(DESKTOP_ERROR_CODES.SETTINGS_IO, 'disk full'));
+      }
+      stored = (args as { settings: Settings }).settings;
+      return stored;
     }
     return null;
   });
@@ -62,4 +69,43 @@ test('a refused save whose read-back fails leaves what Rust confirmed, not the r
   await waitFor(() => expect(result.current.read.isError).toBe(true));
   // The read-back failed, and the refused theme is not what stays applied.
   expect(client.getQueryData<Settings>(SETTINGS_KEY)?.theme).toBe('dark');
+});
+
+test('the save\u2019s own callback runs once this save succeeded, with what Rust confirmed', async () => {
+  const client = createQueryClient();
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={client}>
+      <ToastProvider>{children}</ToastProvider>
+    </QueryClientProvider>
+  );
+  const { result } = renderHook(() => ({ read: useSettings(), save: useSaveSettings() }), {
+    wrapper,
+  });
+  await waitFor(() => expect(result.current.read.data?.theme).toBe('dark'));
+  saveFails = false;
+  const saved: Settings[] = [];
+  act(() => result.current.save({ theme: 'light' }, (inUse) => saved.push(inUse)));
+  await waitFor(() => expect(result.current.read.data?.theme).toBe('light'));
+  // The exact save's answer, not another save's: the confirmed settings, once.
+  expect(saved).toEqual([settings({ theme: 'light' })]);
+});
+
+test('a refused save calls the save\u2019s callback never', async () => {
+  const client = createQueryClient();
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={client}>
+      <ToastProvider>{children}</ToastProvider>
+    </QueryClientProvider>
+  );
+  const { result } = renderHook(() => ({ read: useSettings(), save: useSaveSettings() }), {
+    wrapper,
+  });
+  await waitFor(() => expect(result.current.read.data?.theme).toBe('dark'));
+  const saved: Settings[] = [];
+  act(() => result.current.save({ theme: 'light' }, (inUse) => saved.push(inUse)));
+  // Optimistic meanwhile; the refusal drops it, and the callback stayed silent through all of it.
+  expect(client.getQueryData<Settings>(SETTINGS_KEY)?.theme).toBe('light');
+  await waitFor(() => expect(client.getQueryData<Settings>(SETTINGS_KEY)?.theme).toBe('dark'));
+  await act(() => settleIpc());
+  expect(saved).toEqual([]);
 });

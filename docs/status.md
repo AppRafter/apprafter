@@ -300,8 +300,10 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > checks that a Start menu shortcut belongs to the running app and reads Windows’ notification
 > setting before each send. Display and click-through in an installed Windows build have not
 > yet been verified. The macOS sender checks authorization for the running AppRafter app
-> bundle. It does not use Terminal’s permission. Display and click-through in a Mac app
-> bundle have not yet been verified.
+> bundle. It does not use Terminal’s permission. In tests with a simulated macOS response,
+> the mounted app requested permission only after **Continue** at unlock or after an explicit
+> opt-in was saved in Settings. A denial showed where to change the system setting.
+> The system dialog, banner and click-through in a Mac app bundle have not yet been verified.
 > No installer is published yet, and the
 > system sign-in has not yet been checked by hand on real Windows, Mac and Linux
 > machines. Where a computer does not report screen locks or
