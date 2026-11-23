@@ -3,10 +3,12 @@
 // the open views' refresh and its minimized pause (D.5-h2; LiveDataSection), the pause offered
 // only while the window-visibility store holds a snapshot that answers minimized as a boolean;
 // Lock — how the app locks, and a row that leads to the Security page, where the target store's
-// own protection is (WI-476; LockSettings); Tray — the tray icon's badge and close-to-tray
-// (WI-901/952; TraySettings), from the tray owner's one shared read, with the saved preferences
-// shown whatever the capability says and no write on a capability change; the versions and
-// links. Notifications come later in D.5, so those rows are not shown. The toolchain opens
+// own protection is (WI-476; LockSettings); Notifications — the one approval switch, saved
+// through the shared settings mutation, its permission note only what has been checked, and no
+// request ever issued here (WI-985; NotificationsSection; asking is WI-984's); Tray — the tray
+// icon's badge and close-to-tray (WI-901/952; TraySettings), from the tray owner's one shared
+// read, with the saved preferences shown whatever the capability says and no write on a
+// capability change; the versions and links. The toolchain opens
 // beside Settings, never in its panel: its layer then covers the window and makes Settings
 // inert, and Esc closes it only. Opening Settings reads app_info again: a session watch that
 // answered late, the authentication Rust found since, a store locked or put back in files from
@@ -39,6 +41,7 @@ import { useWindowVisibility } from '../state/windowVisibility';
 import { LINKS, openLink } from './links';
 import { LiveDataSection } from './settings/LiveDataSection';
 import { LockSettings } from './settings/LockSettings';
+import { NotificationsSection } from './settings/NotificationsSection';
 import { TraySettings } from './settings/TraySettings';
 import { ThisComputerRow } from './ThisComputer';
 
@@ -129,6 +132,20 @@ function SettingsBody({
       />
 
       <LockSettings settings={settings} onOpenSecurity={onSecurity} />
+
+      {/* Only Linux has a native approval sender in this build. Saving a preference
+          on another platform does not imply that its OS denied permission. */}
+      <NotificationsSection
+        settings={settings}
+        os={info.os}
+        mode={info.secrets.mode}
+        permissionNote={
+          info.os === 'linux'
+            ? null
+            : `This build can save your preference, but does not send approval notifications on ${osName(info.os)}.`
+        }
+        onSave={save}
+      />
 
       <TraySettings
         settings={settings}

@@ -203,14 +203,75 @@ describe('SettingsDialog', () => {
     ).toBe(false);
   });
 
-  test('Live data is mounted (D.5-h2, WI-824); notifications stay hidden', async () => {
+  test('Live data and the approval notify row are mounted (D.5-h2, WI-985)', async () => {
     await open();
     expect(screen.queryByRole('switch', { name: 'Prefer biometrics' })).toBeNull();
     // Live data has something behind it now, so its two rows show.
     expect(screen.getByRole('radiogroup', { name: 'Refresh every' })).toBeDefined();
     expect(screen.getByRole('switch', { name: 'Pause when minimized' })).toBeDefined();
-    // Notifications still have nothing behind them.
-    expect(screen.queryByText(/Notify/)).toBeNull();
+    // The approval switch is here now: the Linux notifier reads the saved osNotify (D.5-k2).
+    expect(screen.getByRole('switch', { name: 'Notify about new approvals' })).toBeDefined();
+    // The only note is the unchecked permission one: no state is claimed before WI-984 checks it.
+    expect(screen.getByRole('note').textContent).toBe(
+      'Notification permission has not been checked.',
+    );
+  });
+
+  test('the notify row saves osNotify: unknown tray leaves it usable, the save carries only its change, and the value round-trips on reopening (WI-985)', async () => {
+    const { user } = await open();
+    const notify = () =>
+      screen.getByRole('switch', { name: 'Notify about new approvals' }) as HTMLButtonElement;
+    // The tray has not been checked in this bare dialog; OS notifications do not depend on it.
+    expect(notify().disabled).toBe(false);
+    expect(notify().getAttribute('aria-checked')).toBe('true');
+    await user.click(notify());
+    // Exactly one change: every unrelated setting rides as Rust held it.
+    expect(lastSaved()).toEqual(settings({ osNotify: false }));
+    await waitFor(() => expect(notify().getAttribute('aria-checked')).toBe('false'));
+    // Reopening reads the value back from Rust's settings_get.
+    cleanup();
+    await open();
+    expect(notify().getAttribute('aria-checked')).toBe('false');
+    await user.click(notify());
+    expect(lastSaved()).toEqual(settings());
+    await waitFor(() => expect(notify().getAttribute('aria-checked')).toBe('true'));
+  });
+
+  test('one notify row beside the two tray rows; enabling asks for no permission and claims no delivery (WI-985)', async () => {
+    const client = createQueryClient();
+    client.setQueryData<TrayInfo>(TRAY_KEY, {
+      capability: { status: 'unavailable', reason: 'This desktop shows no tray icons' },
+      closeNotice: null,
+    });
+    stored = settings({ osNotify: false });
+    const { user } = await open(appInfo(), client);
+    // Exactly one row of each kind: the notify switch and TraySettings's two tray rows.
+    expect(screen.getAllByRole('switch', { name: 'Notify about new approvals' })).toHaveLength(1);
+    expect(screen.getAllByRole('switch', { name: 'Count in the tray icon' })).toHaveLength(1);
+    expect(screen.getAllByRole('switch', { name: 'Close to tray' })).toHaveLength(1);
+    // An unavailable tray dims the tray rows with their reason; the notify row stays usable.
+    expect(
+      (screen.getByRole('switch', { name: 'Count in the tray icon' }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByRole('switch', { name: 'Close to tray' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    // The unchecked permission note, exactly: no state is claimed before WI-984 checks one.
+    expect(screen.getByRole('note').textContent).toBe(
+      'Notification permission has not been checked.',
+    );
+    const notify = screen.getByRole('switch', {
+      name: 'Notify about new approvals',
+    }) as HTMLButtonElement;
+    await user.click(notify);
+    expect(lastSaved()?.osNotify).toBe(true);
+    await waitFor(() => expect(notify.getAttribute('aria-checked')).toBe('true'));
+    // Enabling the setting is not a permission grant and promises no delivered notification.
+    expect(screen.queryByText(/permission (granted|denied|ask)/i)).toBeNull();
+    expect(screen.queryByText(/will (be )?(shown|delivered|sent)/i)).toBeNull();
+    // And no permission command ever went out.
+    expect(calls.filter((c) => /permission|notification/i.test(c.cmd))).toEqual([]);
   });
 
   test('the tray rows are mounted: saved preferences show and the unread read is honestly unknown (WI-901, WI-952)', async () => {
@@ -432,6 +493,16 @@ describe('SettingsDialog', () => {
     ).toBeDefined();
     expect(screen.getByText('Also ⌘L.')).toBeDefined();
   });
+
+  test.each(['macos', 'windows'] as const)(
+    '%s distinguishes a missing sender from an OS refusal',
+    async (os) => {
+      await open(appInfo({ os }));
+      expect(screen.getByRole('note').textContent).toBe(
+        `This build can save your preference, but does not send approval notifications on ${os === 'macos' ? 'macOS' : 'Windows'}.`,
+      );
+    },
+  );
 
   test('Lock now locks; About shows the versions and opens the links', async () => {
     const { user } = await open();

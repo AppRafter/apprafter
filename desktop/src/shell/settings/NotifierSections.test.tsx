@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
-// Settings › Live data and Settings › Notifications (WI-790, O-d1): controlled DOM tests. The
-// sections are pure presentation, so every test drives explicit scalar UI props and the normal
-// Settings fixture — no transport, no business notification records, no probes — and holds the
-// copy to the exact approved sentences, unknown never called unsupported, and the saved settings
-// never rewritten or locally mutated.
+// Settings › Live data and Settings › Notifications (WI-790, O-d1; WI-985): controlled DOM
+// tests. The sections are pure presentation, so every test drives explicit scalar UI props and
+// the normal Settings fixture — no transport, no business notification records, no probes — and
+// holds the copy to the exact approved sentences and the saved settings never rewritten or
+// locally mutated. The notify section owns only the approval row (WI-985): the tray rows are
+// TraySettings's, and the permission note is the caller's word, never a request.
 import { describe, expect, mock, test } from 'bun:test';
 import { cleanup, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -16,13 +17,8 @@ import { NotificationsSection, type NotificationsSectionProps } from './Notifica
 
 const MINIMIZE_UNSUPPORTED = 'This desktop does not tell apps when they are minimized';
 const MINIMIZE_UNKNOWN = 'Whether this desktop reports minimized windows is not known.';
-const TRAY_UNAVAILABLE = 'This desktop shows no tray icons';
-const TRAY_UNKNOWN = 'Tray availability has not been checked.';
 const NOTIFY_SUB = 'notification when a MigrationPlan waits on a target AppRafter checks';
 const NOT_WHILE_LOCKED = 'not while AppRafter is locked';
-const COUNT_SUB = 'pending approvals across the targets AppRafter checks';
-const CLOSE_SUB = 'keep checking with the window closed';
-const CLOSE_UNTIL = 'keep checking with the window closed, until AppRafter locks';
 const PERMISSION_UNCHECKED = 'Notification permission has not been checked.';
 const TRANSITION_MODES = ['locking', 'unlocking', 'rotating'] as const;
 const REFRESH_LABELS = ['5 s', '15 s', '30 s', '60 s'] as const;
@@ -48,9 +44,7 @@ function showNotify(more: Partial<NotificationsSectionProps> = {}) {
       settings={settings()}
       os="linux"
       mode="files"
-      trayAvailability="available"
       permissionNote={null}
-      effectiveAutoLockMinutes={null}
       onSave={onSave}
       {...more}
     />,
@@ -204,117 +198,37 @@ describe('NotificationsSection', () => {
     expect(screen.getByRole('note').textContent).toBe('The system has refused notifications.');
   });
 
-  test('the count sub counts across the targets AppRafter checks, never all targets', async () => {
-    const { user, onSave } = showNotify({ settings: settings({ trayBadge: true }) });
-    expect(screen.getByText(COUNT_SUB)).toBeDefined();
-    expect(screen.queryByText('pending approvals across all targets')).toBeNull();
-    await user.click(sw('Count in the tray icon'));
-    expect(onSave).toHaveBeenCalledTimes(1);
-    expect(onSave).toHaveBeenCalledWith({ trayBadge: false });
+  test('the tray rows are TraySettings\u2019s alone: the section has the one notify switch and no tray control (WI-985)', () => {
+    showNotify({ settings: settings({ trayBadge: true, closeToTray: true }) });
+    expect(screen.queryByRole('switch', { name: 'Count in the tray icon' })).toBeNull();
+    expect(screen.queryByRole('switch', { name: 'Close to tray' })).toBeNull();
+    expect(screen.getAllByRole('switch')).toHaveLength(1);
+    expect(screen.queryByText(/tray/i)).toBeNull();
   });
 
-  test('files: close to tray keeps checking with the window closed', async () => {
-    const { user, onSave } = showNotify({
-      mode: 'files',
-      settings: settings({ closeToTray: true }),
-    });
-    expect(screen.getByText(CLOSE_SUB)).toBeDefined();
-    await user.click(sw('Close to tray'));
-    expect(onSave).toHaveBeenCalledTimes(1);
-    expect(onSave).toHaveBeenCalledWith({ closeToTray: false });
-  });
-
-  test('protected locked: close names the provided effective minutes, not the saved auto-lock', () => {
-    for (const minutes of [5, 10, 30] as const) {
-      showNotify({
-        mode: 'locked',
-        effectiveAutoLockMinutes: minutes,
-        settings: settings({ autoLock: 'never' }),
-      });
-      expect(screen.getByText(`${CLOSE_UNTIL} (after ${minutes} min without use)`)).toBeDefined();
-      cleanup();
-    }
-  });
-
-  test('protected locked with no effective minutes says the timing is unavailable, never invented', () => {
-    showNotify({
-      mode: 'locked',
-      effectiveAutoLockMinutes: null,
-      settings: settings({ autoLock: 'never' }),
-    });
-    expect(screen.getByText(`${CLOSE_UNTIL} (auto-lock timing is unavailable)`)).toBeDefined();
-    expect(screen.queryByText(/min without use/)).toBeNull();
-  });
-
-  test('tray unavailable: count and close are disabled, keep the saved state, and say why', async () => {
-    const { user, onSave } = showNotify({
-      trayAvailability: 'unavailable',
-      settings: settings({ trayBadge: true, closeToTray: false }),
-    });
-    for (const name of ['Count in the tray icon', 'Close to tray']) {
-      expect(sw(name).disabled).toBe(true);
-    }
-    expect(sw('Count in the tray icon').getAttribute('aria-checked')).toBe('true');
-    expect(sw('Close to tray').getAttribute('aria-checked')).toBe('false');
-    // Each disabled row says why: the desktop's own words, on both tray rows.
-    expect(screen.getAllByText(TRAY_UNAVAILABLE)).toHaveLength(2);
-    await user.click(sw('Count in the tray icon'));
-    await user.click(sw('Close to tray'));
-    expect(onSave).not.toHaveBeenCalled();
-    // OS notifications do not depend on the tray.
-    expect(sw('Notify about new approvals').disabled).toBe(false);
-  });
-
-  test('tray unknown: disabled with the honest note, never labelled unavailable', () => {
-    showNotify({ trayAvailability: 'unknown' });
-    expect(sw('Count in the tray icon').disabled).toBe(true);
-    expect(sw('Close to tray').disabled).toBe(true);
-    expect(screen.getAllByText(TRAY_UNKNOWN)).toHaveLength(2);
-    expect(screen.queryByText(TRAY_UNAVAILABLE)).toBeNull();
-  });
-
-  test('transition modes: the neutral policy copy for notify and close, nothing of running', () => {
+  test('transition modes: the neutral policy copy for notify, nothing of running', () => {
     for (const mode of TRANSITION_MODES) {
       showNotify({ mode, os: 'windows' });
-      expect(screen.getAllByText(notifierLockPolicyCopy(mode))).toHaveLength(2);
+      expect(screen.getAllByText(notifierLockPolicyCopy(mode))).toHaveLength(1);
       expect(screen.queryByText(NOTIFY_SUB)).toBeNull();
       expect(screen.queryByText(NOT_WHILE_LOCKED)).toBeNull();
-      expect(screen.queryByText(/window closed/)).toBeNull();
       cleanup();
     }
   });
 
-  test('busy freezes the actual controls, not only the row', async () => {
+  test('busy freezes the actual control, not only the row', async () => {
     const { user, onSave } = showNotify({ busy: true });
-    for (const name of ['Notify about new approvals', 'Count in the tray icon', 'Close to tray']) {
-      expect(sw(name).disabled).toBe(true);
-      await user.click(sw(name));
-    }
+    expect(sw('Notify about new approvals').disabled).toBe(true);
+    await user.click(sw('Notify about new approvals'));
     expect(onSave).not.toHaveBeenCalled();
   });
 
-  test('toggles never mutate the settings object, whatever the capabilities say', async () => {
-    const saved = settings({
-      osNotify: true,
-      trayBadge: true,
-      closeToTray: true,
-      autoLock: 'never',
-    });
+  test('toggles never mutate the settings object', async () => {
+    const saved = settings({ osNotify: true });
     const asSaved = JSON.parse(JSON.stringify(saved)) as Settings;
-    const { user, onSave } = showNotify({
-      settings: saved,
-      mode: 'locked',
-      trayAvailability: 'available',
-      effectiveAutoLockMinutes: 5,
-    });
+    const { user, onSave } = showNotify({ settings: saved });
     await user.click(sw('Notify about new approvals'));
-    await user.click(sw('Count in the tray icon'));
-    await user.click(sw('Close to tray'));
-    expect(savedOf(onSave)).toEqual([
-      { osNotify: false },
-      { trayBadge: false },
-      { closeToTray: false },
-    ]);
+    expect(savedOf(onSave)).toEqual([{ osNotify: false }]);
     expect(saved).toEqual(asSaved);
   });
 
@@ -325,10 +239,10 @@ describe('NotificationsSection', () => {
     expect(onSave).toHaveBeenCalledWith({ osNotify: false });
   });
 
-  test('the only controls are the three switches: nothing asks for permission or acts on the tray', () => {
-    showNotify({ trayAvailability: 'unavailable' });
+  test('the only control is the notify switch: nothing asks for permission or acts on the tray', () => {
+    showNotify();
     expect(screen.queryAllByRole('button')).toEqual([]);
-    expect(screen.getAllByRole('switch')).toHaveLength(3);
+    expect(screen.getAllByRole('switch')).toHaveLength(1);
   });
 });
 
