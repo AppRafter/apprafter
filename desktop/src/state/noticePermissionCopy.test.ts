@@ -12,6 +12,7 @@ import {
   noticePermissionNote,
   settingsPermissionNote,
   staticPermissionNote,
+  windowsPermissionNote,
 } from './noticePermissionCopy';
 
 const GRANT = 'macOS allows AppRafter to show notifications.';
@@ -19,6 +20,9 @@ const DENIED =
   'macOS is set not to allow notifications from AppRafter. To change this, allow AppRafter in System Settings › Notifications.';
 const WINDOWS_STATIC =
   'Windows controls banner display. Delivery from an installed copy of AppRafter has not yet been verified.';
+const WINDOWS_GRANTED = 'Windows allows AppRafter’s notifications.';
+const WINDOWS_DENIED = 'Windows is set not to allow AppRafter’s notifications.';
+const WINDOWS_UNKNOWN = 'Whether Windows allows AppRafter’s notifications could not be determined.';
 
 const status = (over: Partial<NoticePermissionStatus> = {}): NoticePermissionStatus => ({
   state: null,
@@ -89,5 +93,44 @@ describe('noticePermissionCopy', () => {
     expect(settingsPermissionNote('macos', status({ state: 'unsupported' }))).toBe(
       noticePermissionNote('unsupported'),
     );
+  });
+
+  test('Windows’s granted sentence is the only claim', () => {
+    expect(windowsPermissionNote('authorized')).toBe(WINDOWS_GRANTED);
+    for (const state of ['denied', 'not_determined', 'quiet', 'unknown', 'unsupported'] as const) {
+      // The exact sentences are pinned by the totals test below; here the only property is
+      // that no other state shares the granted sentence.
+      expect(windowsPermissionNote(state)).not.toBe(WINDOWS_GRANTED);
+    }
+  });
+
+  test('Windows’s denial names no override the read cannot promise', () => {
+    expect(windowsPermissionNote('denied')).toBe(WINDOWS_DENIED);
+    expect(windowsPermissionNote('denied')).not.toContain('change');
+    expect(windowsPermissionNote('denied')).not.toContain('Settings ›');
+  });
+
+  test('Windows’s undetermined and unproduced states claim nothing, and unsupported says the app cannot deliver here', () => {
+    for (const state of ['unknown', 'not_determined', 'quiet'] as const) {
+      expect(windowsPermissionNote(state)).toBe(WINDOWS_UNKNOWN);
+    }
+    expect(windowsPermissionNote('unsupported')).toBe(
+      'AppRafter cannot deliver its own notifications here.',
+    );
+  });
+
+  test('Windows’s bound dialog maps its status honestly; the unbound fallback stays static', () => {
+    expect(settingsPermissionNote('windows', status({ state: 'authorized' }))).toBe(
+      WINDOWS_GRANTED,
+    );
+    expect(settingsPermissionNote('windows', status({ state: 'denied' }))).toBe(WINDOWS_DENIED);
+    expect(settingsPermissionNote('windows', status({ state: 'unknown' }))).toBe(WINDOWS_UNKNOWN);
+    expect(settingsPermissionNote('windows', status({ failed: true }))).toBe(
+      'Notification permission could not be checked.',
+    );
+    expect(settingsPermissionNote('windows', status({ state: null }))).toBe(
+      NOTICE_PERMISSION_UNCHECKED,
+    );
+    expect(settingsPermissionNote('windows', null)).toBe(WINDOWS_STATIC);
   });
 });

@@ -67,6 +67,17 @@
 //! concrete Windows readers live in the `#[cfg(windows)]` `native`
 //! module below, compiled nowhere else and exercised by no host OS, no
 //! shell tool and no network.
+//!
+//! WI-998 adds one more consumer of the same decision, beside the
+//! sender: the foreground permission read (`notice_permission_read`)
+//! answers from THIS route's wired capability — [`read_status`]: the
+//! plugin's presence, the path veto and the installed identity of THIS
+//! exe asked fresh, and only for a verified identity ONE fresh
+//! `ToastNotifier.Setting()` query, mapped by the pure
+//! `notice_permission::windows_setting_permission`. The read is
+//! read-only: no prompt, no toast, no poll. The ask, the first-unlock
+//! introduction and the preference stay the macOS route's alone, and
+//! what the OS then displays is not verified anywhere here.
 
 /// The honest bind refusal: the app does not own the plugin this start.
 pub const PLUGIN_ABSENT: &str = "the app does not own the notification plugin this start";
@@ -164,72 +175,64 @@ mod native {
         tauri_plugin_notification::init()
     }
 
-    /// Binds the Windows route: the path veto, the identity verification,
-    /// action handling registered BEFORE any show (the module docs' order
-    /// is the contract), and the honest hook built around the ONE
-    /// injected reader that checks permission on each send. A later
-    /// change in Windows Settings does not require rebinding the app.
-    pub fn bind<R: Runtime>(
-        app: &AppHandle<R>,
-        activation: NoticeActivationSink,
-        os_notify: NoticePreference,
-    ) -> NoticeHook {
+    /// The route's ONE identity resolution, shared by the sender's bind
+    /// and WI-998's permission read: the plugin's presence this start,
+    /// the path veto, and the installed identity of THIS exe — a Start
+    /// Menu shortcut naming the configured id that targets this binary —
+    /// decided in exactly that order, before any supplied-id status is
+    /// consulted. `Ok(())` is [`super::identity::Identity::Installed`]
+    /// and nothing else; `Err` carries the route's own refusal word
+    /// ([`PLUGIN_ABSENT`], [`DEVELOPMENT_BINARY`], [`UNVERIFIED_IDENTITY`]).
+    fn resolved_identity<R: Runtime>(app: &AppHandle<R>) -> Result<(), &'static str> {
         if app.try_state::<Notification<R>>().is_none() {
-            tracing::warn!(
-                reason = PLUGIN_ABSENT,
-                "the Windows notice route is unavailable"
-            );
-            return NoticeHook::unavailable(PLUGIN_ABSENT);
+            return Err(PLUGIN_ABSENT);
         }
         // Fact 1, the path veto: a development binary names no configured
-        // id, so nothing else is read for it.
-        let exe = match std::env::current_exe() {
-            Ok(exe) => exe,
-            Err(_) => {
-                // No path at all is the strictest veto: exactly the same
-                // refusal word, for the same reason — the id cannot be
-                // claimed from an unknown binary.
-                tracing::warn!(
-                    reason = DEVELOPMENT_BINARY,
-                    "the Windows notice route is unavailable"
-                );
-                return NoticeHook::unavailable(DEVELOPMENT_BINARY);
-            }
-        };
+        // id, so nothing else is read for it. No path at all is the
+        // strictest veto: the same refusal word, for the same reason —
+        // the id cannot be claimed from an unknown binary.
+        let exe = std::env::current_exe().map_err(|_| DEVELOPMENT_BINARY)?;
         if super::identity::in_build_dir(&exe) {
-            tracing::warn!(
-                reason = DEVELOPMENT_BINARY,
-                exe = %exe.display(),
-                "the Windows notice route is unavailable"
-            );
-            return NoticeHook::unavailable(DEVELOPMENT_BINARY);
+            return Err(DEVELOPMENT_BINARY);
         }
         // Fact 2, the installed identity of THIS exe, verified separately
-        // from the path veto and from the supplied id's status.
+        // from the path veto and from the supplied id's status. No
+        // shortcut naming the configured id was found to target this
+        // binary (or the scan could not complete): unverified.
         let shortcut_target = shortcut_target_for(app.config().identifier.as_str(), &exe);
         let canonical_target = shortcut_target
             .as_ref()
             .and_then(|t| dunce::canonicalize(t).ok());
         let canonical_exe = dunce::canonicalize(&exe);
-        let identity = match (canonical_target, canonical_exe) {
-            (Some(target), Ok(exe)) => super::identity::identity_of(false, Some(&target), &exe),
-            _ => {
-                tracing::warn!(
-                    reason = UNVERIFIED_IDENTITY,
-                    id = app.config().identifier.as_str(),
-                    "the Windows notice route is unavailable"
-                );
-                return NoticeHook::unavailable(UNVERIFIED_IDENTITY);
+        match (canonical_target, canonical_exe) {
+            (Some(target), Ok(exe)) => {
+                match super::identity::identity_of(false, Some(&target), &exe) {
+                    super::identity::Identity::Installed => Ok(()),
+                    _ => Err(UNVERIFIED_IDENTITY),
+                }
             }
-        };
-        if identity != super::identity::Identity::Installed {
+            _ => Err(UNVERIFIED_IDENTITY),
+        }
+    }
+
+    /// Binds the Windows route: the canonical identity resolution shared
+    /// with the permission read, action handling registered BEFORE any
+    /// show (the module docs' order is the contract), and the honest hook
+    /// built around the ONE injected reader that checks permission on
+    /// each send. A later change in Windows Settings does not require
+    /// rebinding the app.
+    pub fn bind<R: Runtime>(
+        app: &AppHandle<R>,
+        activation: NoticeActivationSink,
+        os_notify: NoticePreference,
+    ) -> NoticeHook {
+        if let Err(reason) = resolved_identity(app) {
             tracing::warn!(
-                reason = UNVERIFIED_IDENTITY,
+                reason,
                 id = app.config().identifier.as_str(),
-                ?identity,
                 "the Windows notice route is unavailable"
             );
-            return NoticeHook::unavailable(UNVERIFIED_IDENTITY);
+            return NoticeHook::unavailable(reason);
         }
         // Action handling BEFORE any show: every later show is tracked and
         // its id stays mappable to its target. A refusal shows nothing,
@@ -282,14 +285,48 @@ mod native {
             return NoticeHook::unavailable(ACTIONS_REFUSED);
         }
         // A disabled setting can become enabled while the app is running.
-        // Bind by identity, then read Windows' answer on each admitted send.
+        // Bind by the verified identity, then read Windows' answer on
+        // each admitted send.
         let reader = setting_reader(app.config().identifier.clone());
         capability::hook_of(
-            identity,
+            super::identity::Identity::Installed,
             Some(raw_transport(app, tracked)),
             reader,
             os_notify,
         )
+    }
+
+    /// The foreground permission read's Windows answer (WI-998): the
+    /// sender's ONE canonical identity resolution
+    /// ([`resolved_identity`]), asked fresh for THIS read — its refusals
+    /// (plugin absent, development binary, unverified installation) are
+    /// the typed `unsupported` before the id's status is touched, so an
+    /// unclaimed exe makes no grant claim and no denial claim. Only a
+    /// verified identity reaches the ONE non-prompting
+    /// `ToastNotifier.Setting()` query for the configured id — no
+    /// prompt, no toast, no poll, no registry; the plugin's constant
+    /// permission APIs are never consulted. The mapping is the pure
+    /// [`crate::notice_permission::windows_setting_permission`],
+    /// compiled and tested on every OS; this target-only half feeds it,
+    /// and this function creates no notification of any kind.
+    pub fn read_status<R: Runtime>(app: &AppHandle<R>) -> apprafter_desktop_ipc::NoticePermission {
+        use apprafter_desktop_ipc::NoticePermission;
+        // The sender's own decision, asked fresh: every refusal is the
+        // typed unsupported, decided before Windows is asked anything
+        // about the id.
+        if let Err(reason) = resolved_identity(app) {
+            tracing::debug!(
+                reason,
+                id = app.config().identifier.as_str(),
+                "the Windows notification setting is unavailable here"
+            );
+            return NoticePermission::Unsupported;
+        }
+        // And only here: the supplied id's status, ONE fresh
+        // non-prompting query, mapped by the pure table.
+        crate::notice_permission::windows_setting_permission(read_setting(
+            app.config().identifier.as_str(),
+        ))
     }
 
     /// The single injected reader: the fresh, non-prompting
@@ -494,4 +531,4 @@ mod native {
 }
 
 #[cfg(windows)]
-pub use native::{bind, plugin};
+pub use native::{bind, plugin, read_status};

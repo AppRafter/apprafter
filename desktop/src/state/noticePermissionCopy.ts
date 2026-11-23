@@ -3,9 +3,10 @@
 // hold both surfaces to the same sentences. Everything here is honest about what the OS allowed:
 // quiet, unknown and unsupported claim no grant, and a denial names where macOS lets the owner
 // change it. Nothing here asks, reads or invokes: asking is the port's (state/noticePermission),
-// bound to WI-993's typed client at PlatformGate, macOS only. The static words are Windows's
-// alone — the platforms the app-owned Mac permission does not cover keep exactly what they
-// showed before WI-995.
+// bound to WI-993's typed client at PlatformGate, macOS only. Windows has its own live words
+// (WI-998) for the read-only port's answer — a denial there promises no override — while the
+// static words remain the unbound fallback; what Windows then displays is unverified by
+// AppRafter and said so in the README, never in the status.
 import type { Os } from '../ipc/generated/Os';
 import type { NoticePermissionState, NoticePermissionStatus } from './noticePermission';
 
@@ -45,16 +46,42 @@ export function noticePermissionAskExplanation(): string {
 
 /**
  * The note under the notify switch (Settings › Notifications): the live status once the gate has
- * bound the Mac client — refreshed by every open of the dialog, so an authorization granted
- * outside (System Settings) shows next time — and, with no port, exactly the words the dialog
- * showed before WI-995.
+ * bound a port — the Mac client (WI-995) or Windows's read-only one (WI-998) — refreshed by
+ * every open of the dialog, so an authorization changed outside shows next time — and, with no
+ * port, exactly the words the dialog showed before WI-995.
  */
 export function settingsPermissionNote(os: Os, status: NoticePermissionStatus | null): string {
   if (status === null) return staticPermissionNote(os) ?? NOTICE_PERMISSION_UNCHECKED;
   if (status.asking) return ASKING;
   if (status.failed) return READ_FAILED;
   if (status.state === null) return NOTICE_PERMISSION_UNCHECKED;
-  return noticePermissionNote(status.state);
+  return os === 'windows'
+    ? windowsPermissionNote(status.state)
+    : noticePermissionNote(status.state);
+}
+
+/**
+ * Windows's own live words (WI-998), for the state the read-only command answered: they speak of
+ * the authorization Windows records, and the granted sentence simply says that Windows allows
+ * the notifications. The denial promises no override: a policy can set it, and the read cannot
+ * tell which control set it. `not_determined` and `quiet` are states the Windows read never
+ * produces (it has no ask and no quiet hours); should one ever arrive, the words below claim
+ * nothing. What Windows then shows on screen — banners and their clicks — is unverified by
+ * AppRafter and said so in the README, never in this status.
+ */
+export function windowsPermissionNote(state: NoticePermissionState): string {
+  switch (state) {
+    case 'authorized':
+      return 'Windows allows AppRafter’s notifications.';
+    case 'denied':
+      return 'Windows is set not to allow AppRafter’s notifications.';
+    case 'unknown':
+    case 'not_determined':
+    case 'quiet':
+      return 'Whether Windows allows AppRafter’s notifications could not be determined.';
+    case 'unsupported':
+      return 'AppRafter cannot deliver its own notifications here.';
+  }
 }
 
 /** The pre-WI-995 words: Windows's banner note; the other platforms show the neutral one. */

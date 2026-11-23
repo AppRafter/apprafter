@@ -6,8 +6,8 @@
 
 import { afterEach, describe, expect, mock, test } from 'bun:test';
 import { act, renderHook } from '@testing-library/react';
-import type { NoticePermissionRequestOutcome } from './noticePermission';
-import { useNoticePermissionSession } from './noticePermission';
+import type { NoticePermissionRequestOutcome, NoticePermissionState } from './noticePermission';
+import { useNoticePermissionSession, useWindowsNoticePermissionStatus } from './noticePermission';
 
 afterEach(() => {
   // renderHook unmounts its own instance; nothing shared to reset.
@@ -123,5 +123,59 @@ describe('useNoticePermissionSession', () => {
     tryContinue();
     expect(request).toHaveBeenCalledTimes(1);
     expect(session.panel).toEqual({ kind: 'ask', busy: true });
+  });
+});
+
+// The Windows read-only status (WI-998): one read per port, refreshed when the dialog's next
+// mount binds the port again, a failed read claiming nothing, and no way to ask — the interface
+// has no request on it at all.
+describe('useWindowsNoticePermissionStatus', () => {
+  const portOf = (answer: () => Promise<NoticePermissionState>) => ({ read: mock(answer) });
+
+  test('one read per port; the answer lands exactly as the command answered it', async () => {
+    const port = portOf(() => Promise.resolve<NoticePermissionState>('denied'));
+    const { result } = renderHook(() => useWindowsNoticePermissionStatus(port));
+    expect(result.current).toEqual({ state: null, failed: false, asking: false });
+    await act(async () => {});
+    expect(result.current).toEqual({ state: 'denied', failed: false, asking: false });
+    expect(port.read).toHaveBeenCalledTimes(1);
+  });
+
+  test('a failed read claims nothing', async () => {
+    const port = portOf(() => Promise.reject(new Error('the read failed')));
+    const { result } = renderHook(() => useWindowsNoticePermissionStatus(port));
+    await act(async () => {});
+    expect(result.current).toEqual({ state: null, failed: true, asking: false });
+    expect(port.read).toHaveBeenCalledTimes(1);
+  });
+
+  test('no port, no read', async () => {
+    const { result } = renderHook(() => useWindowsNoticePermissionStatus(null));
+    await act(async () => {});
+    expect(result.current).toEqual({ state: null, failed: false, asking: false });
+  });
+
+  test('an answer that lands after the mount died changes nothing', async () => {
+    let resolve!: (state: NoticePermissionState) => void;
+    const port = portOf(() => new Promise<NoticePermissionState>((res) => (resolve = res)));
+    const { result, unmount } = renderHook(() => useWindowsNoticePermissionStatus(port));
+    unmount();
+    await act(async () => resolve('authorized'));
+    expect(result.current).toEqual({ state: null, failed: false, asking: false });
+  });
+
+  test('the next open’s port re-reads: deny→enable shows without a restart', async () => {
+    const first = portOf(() => Promise.resolve<NoticePermissionState>('denied'));
+    const second = portOf(() => Promise.resolve<NoticePermissionState>('authorized'));
+    const { result, rerender } = renderHook(({ port }) => useWindowsNoticePermissionStatus(port), {
+      initialProps: { port: first },
+    });
+    await act(async () => {});
+    expect(result.current.state).toBe('denied');
+    rerender({ port: second });
+    await act(async () => {});
+    expect(result.current).toEqual({ state: 'authorized', failed: false, asking: false });
+    expect(first.read).toHaveBeenCalledTimes(1);
+    expect(second.read).toHaveBeenCalledTimes(1);
   });
 });

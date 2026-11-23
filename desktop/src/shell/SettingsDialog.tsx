@@ -6,7 +6,9 @@
 // own protection is (WI-476; LockSettings); Notifications — the one approval switch, saved
 // through the shared settings mutation, its permission note only what has been checked, and —
 // for macOS, whose client the gate binds (WI-993; WI-995) — the switch's own off→on save, succeeded, as the one
-// explicit gesture that may lead to the macOS request, with no second app confirmation; Tray —
+// explicit gesture that may lead to the macOS request, with no second app confirmation, while
+// Windows's bound read-only port (WI-998) refreshes the real setting per open and can neither
+// request nor introduce; Tray —
 // the tray
 // icon's badge and close-to-tray (WI-901/952; TraySettings), from the tray owner's one shared
 // read, with the saved preferences shown whatever the capability says and no write on a
@@ -39,6 +41,8 @@ import { ToolchainPanel } from '../screens/toolchain/ToolchainPanel';
 import {
   useNoticePermissionPort,
   useNoticePermissionSettingsFlow,
+  useWindowsNoticePermissionPort,
+  useWindowsNoticePermissionStatus,
 } from '../state/noticePermission';
 import { settingsPermissionNote } from '../state/noticePermissionCopy';
 import { osName, rereadAppInfo, usePlatform } from '../state/platform';
@@ -98,14 +102,21 @@ function SettingsBody({
 }) {
   const info = usePlatform();
   const save = useSaveSettings();
-  // The notification permission (WI-995): the row's note is the live status once the port is
-  // bound (the gate provides WI-993's real client on macOS) — refreshed by every open of this
-  // dialog, so an authorization granted outside (System Settings) shows next time — and exactly
-  // the words below otherwise. The switch's off→on is
-  // the explicit gesture: only a save that actually succeeded may lead to the one macOS request,
-  // and no second app confirmation runs before it.
+  // The notification permission (WI-995, WI-998): the row's note is the live status once the
+  // gate has bound a port — the Mac client (with its one explicit ask behind the off→on save) or
+  // Windows's read-only one (the read alone; the switch is the plain save and nothing can be
+  // asked or introduced) — refreshed by every open of this dialog, so an authorization changed
+  // outside shows next time. With no port, exactly the words below.
   const port = useNoticePermissionPort();
   const notify = useNoticePermissionSettingsFlow(port, settings.osNotify, save);
+  const windowsPort = useWindowsNoticePermissionPort();
+  const windowsStatus = useWindowsNoticePermissionStatus(windowsPort);
+  const permissionStatus =
+    info.os === 'macos' && port !== null
+      ? notify.status
+      : info.os === 'windows' && windowsPort !== null
+        ? windowsStatus
+        : null;
   // The tray capability, from the tray owner's one shared read (state/tray.ts): passive, so
   // the dialog can never fetch or listen for the tray itself — a dialog that opens before the
   // owner's first answer honestly shows "not been checked", and a failed read says why.
@@ -152,7 +163,7 @@ function SettingsBody({
         settings={settings}
         os={info.os}
         mode={info.secrets.mode}
-        permissionNote={settingsPermissionNote(info.os, port === null ? null : notify.status)}
+        permissionNote={settingsPermissionNote(info.os, permissionStatus)}
         onSave={notify.onSave}
       />
 

@@ -3,7 +3,10 @@
 // never sees a wire name — the real client (noticePermissionRead / noticePermissionRequest, with
 // the generated NoticePermission / NoticePermissionOutcome) is bound to this port at
 // PlatformGate's known.os boundary, macOS only; everywhere else the port is absent and every
-// surface stays exactly as before WI-995. Nothing here invokes, names a command, or falls back
+// ask surface stays exactly as before WI-995. Windows is the one exception, and it is read-only
+// (WI-998): beside the Mac port the gate binds a Windows port holding the read alone, so
+// Settings can show what the OS records — an open can never request, introduce or toast, and
+// an unlock still reads nothing. Nothing here invokes, names a command, or falls back
 // permissively.
 //
 // The first-unlock ask is one session-scoped trigger held by the LockGate (the one component
@@ -304,4 +307,64 @@ export function useNoticePermissionSettingsFlow(
   );
 
   return { status, onSave };
+}
+
+// The Windows Settings surface (WI-998): a read-only port beside the Mac one — the real client's
+// read alone. No request and no introduction exist here: the platform has no ask behind the read,
+// so an unlock, a toggle, an open or a reopen can arm nothing, prompt nothing and consume no
+// once-per-installation marker.
+
+/**
+ * Windows's read-only Settings port (WI-998), bound by the gate where the macOS port stays null:
+ * `read` is WI-993's real typed client (`notice_permission_read`), whose Windows implementation
+ * is the sender's own identity-before-setting capability. Nothing else is on the interface —
+ * there is no `request` to call and no introduction to take.
+ */
+export interface WindowsNoticePermissionPort {
+  readonly read: () => Promise<NoticePermissionState>;
+}
+
+/** Provided by the gate for Windows (the real read); null everywhere else. */
+export const WindowsNoticePermissionPortContext = createContext<WindowsNoticePermissionPort | null>(
+  null,
+);
+
+export function useWindowsNoticePermissionPort(): WindowsNoticePermissionPort | null {
+  return useContext(WindowsNoticePermissionPortContext);
+}
+
+/**
+ * Windows's Settings status (WI-998): one read per mount of the dialog — the same cadence as the
+ * Mac flow, so every open refreshes the real answer and deny→enable→revoked shows truthfully
+ * with no restart — and nothing else. `asking` is never set: this port has no request to make.
+ * A failed read says so (`failed`) and claims nothing.
+ */
+export function useWindowsNoticePermissionStatus(
+  port: WindowsNoticePermissionPort | null,
+): NoticePermissionStatus {
+  const [status, setStatus] = useState<NoticePermissionStatus>(IDLE_STATUS);
+  const alive = useRef(false);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    if (port === null) return;
+    let reading = true;
+    port
+      .read()
+      .then((state) => {
+        if (reading && alive.current) setStatus({ state, failed: false, asking: false });
+      })
+      .catch((error: unknown) => {
+        console.error('notice permission read failed:', error);
+        if (reading && alive.current) setStatus((s) => ({ ...s, failed: true }));
+      });
+    return () => {
+      reading = false;
+    };
+  }, [port]);
+  return status;
 }

@@ -11,7 +11,11 @@ import type { LockState } from './ipc/generated/LockState';
 import type { Quitting } from './ipc/generated/Quitting';
 import type { Settings } from './ipc/generated/Settings';
 import { resetOperations } from './ipc/operations';
-import { noticePermissionAskExplanation, noticePermissionNote } from './state/noticePermissionCopy';
+import {
+  noticePermissionAskExplanation,
+  noticePermissionNote,
+  windowsPermissionNote,
+} from './state/noticePermissionCopy';
 import { appInfo, authInfo, lockState, settings } from './test/fixtures';
 import { settleIpc, until } from './test/settle';
 
@@ -642,5 +646,114 @@ describe('the notice-permission ask (WI-995)', () => {
     expect(screen.getByRole('note').textContent).toBe(
       'Notification permission has not been checked.',
     );
+  });
+});
+
+// The Windows Settings read (WI-998) over the real typed client: these mounted tests mock only
+// actual Tauri IPC — notice_permission_read by its real name, exactly as WI-993 registered it —
+// and the gate binds the read-only Windows port at its known.os boundary. Held to: nothing
+// reads, asks or introduces at startup, at an unlock, or behind the notify switch; opening
+// Windows Settings reads once by the real command's name and shows the honest status, and a
+// status changed outside shows on the next open; a failed read claims nothing. No test touches
+// the OS.
+describe('the Windows Settings read (WI-998)', () => {
+  let seq = 0;
+  beforeEach(() => {
+    seq = 0;
+  });
+  /** One lock transition, as Rust announces it: the event is the wait, never a clock. */
+  const changeLock = (locked: boolean) =>
+    act(async () => {
+      seq += 1;
+      await emit(LOCK_CHANGED, lockState({ locked, seq, reason: locked ? 'idle' : null }));
+    });
+
+  const reads = () => calls.filter((c) => c.cmd === 'notice_permission_read').length;
+  const asks = () => calls.filter((c) => c.cmd === 'notice_permission_request').length;
+  const takes = () => calls.filter((c) => c.cmd === 'notice_permission_introduction_take').length;
+
+  test('opening Windows Settings reads the real command once; reopening refreshes the answer', async () => {
+    appInfoAnswer = () => appInfo({ os: 'windows' });
+    noticePermissionAnswer = () => 'denied';
+    render(<App />);
+    await screen.findByRole('heading', { name: 'Open a cluster' });
+    await idle();
+    // Nothing at startup: the read belongs to the Settings open alone.
+    expect(reads()).toBe(0);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Settings Ctrl+,' }));
+    await screen.findByRole('dialog', { name: 'Settings' });
+    await until('the open read', () => reads() === 1);
+    expect(screen.getByRole('note').textContent).toBe(windowsPermissionNote('denied'));
+    // Esc closes; the next open re-mounts the dialog and re-reads: deny→enable shows with no
+    // restart.
+    await user.keyboard('{Escape}');
+    await until(
+      'the dialog gone',
+      () => screen.queryByRole('dialog', { name: 'Settings' }) === null,
+    );
+    noticePermissionAnswer = () => 'authorized';
+    await user.click(screen.getByRole('button', { name: 'Settings Ctrl+,' }));
+    await screen.findByRole('dialog', { name: 'Settings' });
+    await until('the reopened read', () => reads() === 2);
+    expect(screen.getByRole('note').textContent).toBe(windowsPermissionNote('authorized'));
+    expect(asks()).toBe(0);
+    expect(takes()).toBe(0);
+  });
+
+  test('an unlock on Windows never reads, asks or introduces', async () => {
+    appInfoAnswer = () => appInfo({ os: 'windows' });
+    noticePermissionAnswer = () => 'unsupported';
+    lockAnswer = () => lockState({ reason: 'startup' });
+    render(<App />);
+    await screen.findByRole('heading', { name: 'AppRafter is locked' });
+    await changeLock(false);
+    await screen.findByRole('heading', { name: 'Open a cluster' });
+    await idle();
+    expect(reads()).toBe(0);
+    expect(asks()).toBe(0);
+    expect(takes()).toBe(0);
+    expect(screen.queryByRole('button', { name: 'Continue' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Not now' })).toBeNull();
+  });
+
+  test('the notify switch saves with no permission command and no grant claim', async () => {
+    appInfoAnswer = () => appInfo({ os: 'windows' });
+    noticePermissionAnswer = () => 'denied';
+    settingsAnswer = () => settings({ osNotify: false });
+    render(<App />);
+    await screen.findByRole('heading', { name: 'Open a cluster' });
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Settings Ctrl+,' }));
+    await screen.findByRole('dialog', { name: 'Settings' });
+    await until('the open read', () => reads() === 1);
+    await user.click(screen.getByRole('switch', { name: 'Notify about new approvals' }));
+    await until('the save', () => calls.some((c) => c.cmd === 'settings_set'));
+    await act(() => settleIpc());
+    expect(calls.filter((c) => c.cmd === 'notice_permission_request')).toEqual([]);
+    expect(calls.filter((c) => c.cmd === 'notice_permission_introduction_take')).toEqual([]);
+    expect(reads()).toBe(1);
+    expect(screen.getByRole('note').textContent).toBe(windowsPermissionNote('denied'));
+  });
+
+  test('a read that fails claims nothing', async () => {
+    appInfoAnswer = () => appInfo({ os: 'windows' });
+    noticePermissionAnswer = () =>
+      Promise.reject({
+        code: DESKTOP_ERROR_CODES.INTERNAL,
+        message: 'the setting could not be read',
+        help: null,
+        causes: [],
+        fields: {},
+      });
+    render(<App />);
+    await screen.findByRole('heading', { name: 'Open a cluster' });
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Settings Ctrl+,' }));
+    await screen.findByRole('dialog', { name: 'Settings' });
+    await until('the read attempt', () => reads() === 1);
+    await screen.findByText('Notification permission could not be checked.');
+    expect(asks()).toBe(0);
+    expect(takes()).toBe(0);
   });
 });

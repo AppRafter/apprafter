@@ -53,6 +53,21 @@
 //! unchanged (the marker is not a permission and never stands in for
 //! one).
 //!
+//! WI-998 gives Windows its own honest answer on the read side, beside
+//! the ask pair: [`read_foreground`] on Windows answers from the send
+//! route's own wired capability
+//! ([`crate::notifier::windows_notice::read_status`]) — the sender's
+//! identity-before-setting decision (the plugin's presence, the path
+//! veto, the installed identity of THIS exe, then ONE fresh
+//! non-prompting `ToastNotifier.Setting()` query), mapped by
+//! [`windows_setting_permission`]. There is nothing to ask on Windows
+//! and this bridge adds none: the ask and the introduction stay the
+//! macOS route's alone ([`route_eligible`] refuses everywhere else), so
+//! a Windows unlock, a Windows toggle, an open or a reopen can request
+//! nothing and consume no marker. A denied, unknown, unverified or
+//! development answer makes no grant claim, and what the OS then
+//! displays is not verified anywhere here.
+//!
 //! # Honesty
 //!
 //! The ask's answer is the OS's own: granted is `authorized`, refused is
@@ -258,7 +273,10 @@ fn route_eligible<R: Runtime>(_: &AppHandle<R>) -> Result<(), &'static str> {
 
 /// The read command's body ([`crate::commands::notice_permission_read`]):
 /// the honest state, or the same locked refusal the gate gives. NEVER an
-/// ask — see [`Foreground::read`].
+/// ask — see [`Foreground::read`]. On Windows the answer is the send
+/// route's own read-only capability
+/// ([`crate::notifier::windows_notice::read_status`]), asked fresh for
+/// this command; the ask route below stays macOS's alone.
 pub fn read_foreground<R: Runtime>(
     app: &AppHandle<R>,
     shell: &Shell,
@@ -266,15 +284,53 @@ pub fn read_foreground<R: Runtime>(
     if shell.lock.is_locked() {
         return Err(DesktopError::Locked);
     }
-    let Some(bridge) = app.try_state::<Foreground>() else {
-        return Ok(NoticePermission::Unsupported);
-    };
-    match route_eligible(app) {
-        Err(reason) => {
-            tracing::debug!(reason, "the notification authorization is unsupported here");
-            Ok(NoticePermission::Unsupported)
+    // WI-998: Windows has a real read and no ask. The sender's
+    // identity-before-setting decision is consulted fresh for THIS
+    // command — plugin, veto, identity, then the one setting query — and
+    // an unverified or development copy answers `unsupported` without a
+    // setting query. If the setting query itself fails, the answer is `unknown`.
+    // The macOS bridge below is untouched, and the ask ([`route_eligible`]
+    // refusing everywhere but macOS) never reaches this branch.
+    #[cfg(target_os = "windows")]
+    {
+        if app.try_state::<Foreground>().is_none() {
+            return Ok(NoticePermission::Unsupported);
         }
-        Ok(()) => Ok(bridge.read()),
+        return Ok(crate::notifier::windows_notice::read_status(app));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let Some(bridge) = app.try_state::<Foreground>() else {
+            return Ok(NoticePermission::Unsupported);
+        };
+        match route_eligible(app) {
+            Err(reason) => {
+                tracing::debug!(reason, "the notification authorization is unsupported here");
+                Ok(NoticePermission::Unsupported)
+            }
+            Ok(()) => Ok(bridge.read()),
+        }
+    }
+}
+
+/// The Windows read's honest mapping (WI-998): the send route's own
+/// capability table ([`crate::notifier::windows_notice::capability`]),
+/// turned into the shared permission union. Pure, compiled and tested on
+/// every OS — only the Windows readers that feed it are target-only. The
+/// OS's own answer decides: `enabled` is `authorized`, every typed
+/// denial is `denied`, a failed read is `unknown`. There is NO
+/// `not_determined` here — Windows's read has no ask behind it, so no
+/// read can arm the macOS request flow — and the identity refusals
+/// (plugin absent, development binary, unverified installation) answer
+/// `unsupported` before any setting is read.
+pub fn windows_setting_permission(
+    setting: crate::notifier::windows_notice::capability::Setting,
+) -> NoticePermission {
+    use crate::notifier::windows_notice::capability::Setting;
+    match setting {
+        Setting::Enabled => NoticePermission::Authorized,
+        Setting::Disabled(_) => NoticePermission::Denied,
+        Setting::Failed => NoticePermission::Unknown,
     }
 }
 

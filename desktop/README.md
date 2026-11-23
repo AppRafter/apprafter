@@ -704,7 +704,17 @@ menu, either directly under Programs or in its AppRafter folder. The shortcut mu
 AppRafter’s app ID and point to the running executable. A copied development binary does
 not acquire notification permission from another installation. For a verified installation,
 the app reads the current Windows notification setting before each send, without prompting.
-Display and click-through still need a check on an installed Windows build.
+
+Settings › Notifications shows the same facts on Windows: each time you open it, the app
+re-checks the verified identity and reads the current Windows notification setting, and the
+note says what the OS records — that Windows allows the notifications, that it is set not to
+allow them (it does not promise you can change a denial, which a policy can set), that the
+setting could not be determined, or that the installation could not be verified. Nothing is
+requested and nothing is remembered for asking on Windows: the permission ask and the
+once-per-installation introduction belong to macOS alone, and an unlock or a switch toggles
+no read. What Windows then actually displays — banners and their clicks — is not verified by
+AppRafter; an owner-side run on an installed Windows build is still needed before delivery
+on Windows can be called verified.
 
 On macOS, only the AppRafter application bundle can send approval notifications. A development
 binary does not use Terminal’s notification permission. Before each send, the app checks

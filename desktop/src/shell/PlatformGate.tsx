@@ -5,8 +5,10 @@
 // the user agent there. Read again where it may have changed (state/platform.ts): after every
 // authentication refusal, heard here; a later read that fails keeps what the first said, without
 // the password field, and is logged. At the same known.os boundary the foreground
-// notification-permission port (WI-995) is bound to WI-993's real typed client — macOS only: on
-// the other platforms the port is absent, so no read and no ask ever leave the page.
+// notification-permission port (WI-995) is bound to WI-993's real typed client — macOS only —
+// and, beside it, Windows's read-only port (WI-998) to that client's read alone: no ask ever
+// leaves the page outside macOS, and on Windows an unlock reads nothing while a Settings open
+// refreshes the real setting.
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { type ReactNode, useEffect, useMemo } from 'react';
 import { ErrorPanel } from '../components/ErrorPanel';
@@ -18,7 +20,12 @@ import {
   uiErrorOf,
 } from '../ipc/api';
 import { DESKTOP_ERROR_CODES } from '../ipc/generated/errors';
-import { type NoticePermissionPort, NoticePermissionPortContext } from '../state/noticePermission';
+import {
+  type NoticePermissionPort,
+  NoticePermissionPortContext,
+  type WindowsNoticePermissionPort,
+  WindowsNoticePermissionPortContext,
+} from '../state/noticePermission';
 import {
   appInfoQuery,
   osFromUserAgent,
@@ -37,6 +44,15 @@ const macNoticePermissionPort: NoticePermissionPort = {
   // true — this call claimed the offer, introduce once now; false —
   // ineligible or already claimed.
   takeIntroduction: async () => (await noticePermissionIntroductionTake()).showIntroduction,
+};
+
+/**
+ * Windows's read (WI-998): the same real client, holding the read alone — no request and no
+ * introduction exist on this port, so an unlock, a toggle or a Settings open can arm nothing
+ * and consume no marker. The ask surfaces stay bound to the macOS port, which is null here.
+ */
+const windowsNoticePermissionPort: WindowsNoticePermissionPort = {
+  read: noticePermissionRead,
 };
 
 export function PlatformGate({ children }: { children: ReactNode }) {
@@ -79,7 +95,11 @@ export function PlatformGate({ children }: { children: ReactNode }) {
     <NoticePermissionPortContext.Provider
       value={known.os === 'macos' ? macNoticePermissionPort : null}
     >
-      <PlatformContext value={known}>{children}</PlatformContext>
+      <WindowsNoticePermissionPortContext.Provider
+        value={known.os === 'windows' ? windowsNoticePermissionPort : null}
+      >
+        <PlatformContext value={known}>{children}</PlatformContext>
+      </WindowsNoticePermissionPortContext.Provider>
     </NoticePermissionPortContext.Provider>
   );
 }

@@ -298,7 +298,13 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > unlocked and showing only the lock screen when locked. A click on a visible notification
 > and the appearance of the tray still need desktop-session checks. The Windows sender
 > checks that a Start menu shortcut belongs to the running app and reads Windows’ notification
-> setting before each send. Display and click-through in an installed Windows build have not
+> setting before each send. On Windows, Settings → Notifications applies the same verified
+> identity each time the dialog opens and reads the current setting, and the note says what
+> the OS records — that Windows allows the notifications, that it is set not to allow them
+> (a denial promises no override, since a policy can set it), that the setting could not be
+> determined, or that the installation could not be verified. Nothing is requested there and
+> no once-per-installation introduction marker is consumed: the ask stays macOS-only. Display
+> and click-through in an installed Windows build have not
 > yet been verified. The macOS sender checks authorization for the running AppRafter app
 > bundle. It does not use Terminal’s permission. In tests with a simulated macOS response,
 > the mounted app requested permission only after **Continue** at unlock or after an explicit

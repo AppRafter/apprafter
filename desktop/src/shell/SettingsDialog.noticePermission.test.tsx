@@ -7,7 +7,8 @@
 // a failed read claims nothing; the switch's off→on asks only after the save actually succeeded,
 // once, with no second app confirmation; a failed save, an already answered state and a
 // duplicate gesture stay their hand; an unsupported read says the app cannot deliver here; and
-// with no port the note is exactly the pre-WI-995 words.
+// with no port the note is exactly the pre-WI-995 words. Windows (WI-998) gets the read-only
+// port: the same refresh cadence, honest notes, and no ask machinery anywhere.
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { type QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
@@ -22,12 +23,15 @@ import {
   NoticePermissionPortContext,
   type NoticePermissionRequestOutcome,
   type NoticePermissionState,
+  type WindowsNoticePermissionPort,
+  WindowsNoticePermissionPortContext,
 } from '../state/noticePermission';
 import {
   NOTICE_PERMISSION_UNCHECKED,
   noticePermissionNote,
   settingsPermissionNote,
   staticPermissionNote,
+  windowsPermissionNote,
 } from '../state/noticePermissionCopy';
 import { PlatformContext } from '../state/platform';
 import { createQueryClient } from '../state/queryClient';
@@ -153,15 +157,18 @@ function refusingPort() {
 async function open(
   client: QueryClient = createQueryClient(),
   port: NoticePermissionPort | null = null,
+  windowsPort: WindowsNoticePermissionPort | null = null,
 ) {
   render(
     <QueryClientProvider client={client}>
       <NoticePermissionPortContext.Provider value={port}>
-        <PlatformContext value={info}>
-          <ToastProvider>
-            <SettingsDialog onClose={mock()} onSecurity={mock()} />
-          </ToastProvider>
-        </PlatformContext>
+        <WindowsNoticePermissionPortContext.Provider value={windowsPort}>
+          <PlatformContext value={info}>
+            <ToastProvider>
+              <SettingsDialog onClose={mock()} onSecurity={mock()} />
+            </ToastProvider>
+          </PlatformContext>
+        </WindowsNoticePermissionPortContext.Provider>
       </NoticePermissionPortContext.Provider>
     </QueryClientProvider>,
   );
@@ -319,5 +326,95 @@ describe('SettingsDialog with a bound notice-permission port', () => {
     await user.click(notifySwitch());
     await screen.findByText(noticePermissionNote('authorized') ?? '');
     expect(calls.filter((c) => /permission|notice/i.test(c.cmd))).toEqual([]);
+  });
+});
+
+// Windows (WI-998): the read-only port. The same refresh cadence as the Mac flow — the read
+// answers once per open, and a status changed outside shows on the next one — honest notes that
+// claim nothing beyond what the command answered, a failed read that claims nothing, a switch
+// that is the plain save with no ask machinery anywhere, and with no port exactly the
+// pre-WI-995 static words.
+describe('SettingsDialog with Windows’s read-only port (WI-998)', () => {
+  /** A read-only port whose read answers `state` (and nothing else: there is no request). */
+  function windowsPort(state: NoticePermissionState) {
+    const read = mock(() => Promise.resolve(state));
+    return { port: { read } as WindowsNoticePermissionPort, read };
+  }
+
+  async function openWindows(port: WindowsNoticePermissionPort | null) {
+    info = appInfo({ os: 'windows' });
+    return open(createQueryClient(), null, port);
+  }
+
+  test('the open reads once and shows the honest status; reopening refreshes it', async () => {
+    let answer: NoticePermissionState = 'denied';
+    const read = mock(() => Promise.resolve(answer));
+    const port = { read } as WindowsNoticePermissionPort;
+    await openWindows(port);
+    await screen.findByText(windowsPermissionNote('denied') ?? '');
+    expect(note().textContent).toBe('Windows is set not to allow AppRafter’s notifications.');
+    expect(read.mock.calls.length).toBe(1);
+    cleanup();
+    answer = 'authorized';
+    await openWindows(port);
+    await screen.findByText(windowsPermissionNote('authorized') ?? '');
+    expect(note().textContent).toBe('Windows allows AppRafter’s notifications.');
+    expect(read.mock.calls.length).toBe(2);
+  });
+
+  test('every answered state claims only what the command said', async () => {
+    for (const state of ['authorized', 'denied', 'unknown', 'unsupported'] as const) {
+      const { port } = windowsPort(state);
+      await openWindows(port);
+      const expected = settingsPermissionNote('windows', { state, failed: false, asking: false });
+      await screen.findByText(expected ?? '');
+      if (state !== 'authorized') {
+        expect(note().textContent).not.toBe(windowsPermissionNote('authorized'));
+      }
+      cleanup();
+    }
+  });
+
+  test('a failed read claims nothing', async () => {
+    const read = mock(() => Promise.reject(new Error('the setting could not be read')));
+    await openWindows({ read } as WindowsNoticePermissionPort);
+    await screen.findByText('Notification permission could not be checked.');
+    expect(note().textContent).not.toContain('Windows allows AppRafter');
+    await act(() => settleIpc());
+    expect(read.mock.calls.length).toBe(1);
+  });
+
+  test('the switch is the plain save: no ask machinery exists behind it', async () => {
+    const request = mock(() => Promise.resolve({ asked: false, state: 'denied' }));
+    const takeIntroduction = mock(() => Promise.resolve(false));
+    const { port, read } = windowsPort('denied');
+    const gated = {
+      read: port.read,
+      // Alien keys on a read-only port must exist for no test: if the flow ever reached for a
+      // request or an introduction, this record would catch it.
+      request,
+      takeIntroduction,
+    } as unknown as WindowsNoticePermissionPort;
+    const { user } = await openWindows(gated);
+    await screen.findByText(windowsPermissionNote('denied') ?? '');
+    await user.click(notifySwitch());
+    await waitFor(() => expect(notifySwitch().getAttribute('aria-checked')).toBe('true'));
+    await act(() => settleIpc());
+    expect(saves().at(-1)?.osNotify).toBe(true);
+    expect(read.mock.calls.length).toBe(1);
+    expect(request).not.toHaveBeenCalled();
+    expect(takeIntroduction).not.toHaveBeenCalled();
+    expect(note().textContent).toBe('Windows is set not to allow AppRafter’s notifications.');
+  });
+
+  test('with no port the note is exactly the pre-WI-995 static words', async () => {
+    await openWindows(null);
+    expect(note().textContent).toBe(staticPermissionNote('windows') ?? '');
+    expect(note().textContent).toBe(
+      'Windows controls banner display. Delivery from an installed copy of AppRafter has not yet been verified.',
+    );
+    await act(() => settleIpc());
+    expect(saves()).toEqual([]);
+    expect(calls.filter((c) => /permission/i.test(c.cmd))).toEqual([]);
   });
 });
