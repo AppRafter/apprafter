@@ -89,7 +89,11 @@ fn recovery() -> (crate::tray::recovery::RecoveryHandle, Arc<RecordedDispatch>) 
 #[test]
 fn an_external_loss_invalidates_the_leaf_then_arms_recovery() {
     let (handle, dispatch) = recovery();
-    let core = CloseCore::new();
+    // WI-953: a BARE core admits no close ask — the consumer is minted
+    // and readied through the real registration transitions first, or
+    // `begin_close_ask` latches the quit path (the loss fixture's
+    // original bare-core assumption).
+    let core = CloseCore::ready_fixture();
     // A genuine current pipeline: the external route may invalidate it.
     let opened = core.begin_close_ask(Duration::from_secs(120), Instant::now());
     assert!(

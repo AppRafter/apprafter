@@ -114,9 +114,19 @@ struct LossProbe {
 }
 
 impl LossProbe {
+    /// The WI-953 correction of the original rig's invalid assumption: a
+    /// BARE [`CloseCore::new`] admits no close ask at all —
+    /// `begin_close_ask` reads the leaf's own readiness fact and a cold
+    /// core latches the quit path instead of opening a pipeline (the
+    /// shell's own cold leaf answers no readiness either). The probe's
+    /// consumer is therefore minted and readied through the REAL
+    /// registration transitions, exactly like production's bound leaf;
+    /// a routed loss then keeps the core open (`invalidate_current`
+    /// never touches the registration), so a later ask reopens
+    /// admission.
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            close: CloseCore::new(),
+            close: CloseCore::ready_fixture(),
             hits: AtomicUsize::new(0),
             routed: Mutex::new(Vec::new()),
         })
