@@ -381,9 +381,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // preference of now, outside every lock. A refused bind, or a platform
     // with no route wired, is the explicit unavailable capability: said
     // once, never a silent drop and never a claim for an OS this start
-    // cannot exercise.
+    // cannot exercise. WI-983: the click's activation sink rides the same
+    // bind — the reveal-first bridge over the weak native root, whose
+    // `navigate` emission is gated on the shell's unlocked state.
     #[cfg(target_os = "linux")]
-    let notice = match crate::notifier::native_notice::NativeNotices::bind(app.handle()) {
+    let notice = match crate::notifier::native_notice::NativeNotices::bind(
+        app.handle(),
+        crate::notifier::notice_actions::activator(Arc::downgrade(&root)),
+    ) {
         Ok(adapter) => {
             tracing::info!("the native approval-notice route is available");
             crate::notifier::runtime::NoticeHook::live(

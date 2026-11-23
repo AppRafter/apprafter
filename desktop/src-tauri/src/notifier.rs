@@ -47,6 +47,12 @@ pub mod items;
 /// proven end to end on an owned private bus by
 /// `tests/notifier_native_bus.rs`.
 pub mod native_notice;
+/// WI-983's activation bridge: the one consumer of a VALIDATED activation
+/// — the target the adapter's own association mapped — turned into the
+/// reveal-first commit and the frozen `navigate` event, only for an
+/// unlocked shell. No plugin name here (`tests/plugin_guard.rs`); the
+/// adapter alone owns it.
+pub mod notice_actions;
 pub mod platform;
 pub mod pulse;
 pub mod reach;

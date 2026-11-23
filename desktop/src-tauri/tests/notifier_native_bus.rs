@@ -592,7 +592,10 @@ fn run() -> i32 {
 
     // The mock app carries the REAL app-owned plugin (via the adapter's
     // `plugin()`, never a direct crate name here): no GTK, no window, no
-    // `app.run` (GOTCHA-643).
+    // `app.run` (GOTCHA-643). WI-983: the click's activation sink is this
+    // probe's recording stand-in for the real bridge — the validated
+    // targets it is called with, in order.
+    let activated = Arc::new(Mutex::new(Vec::<String>::new()));
     let app = match tauri::test::mock_builder()
         .plugin(apprafter_desktop::notifier::native_notice::NativeNotices::plugin())
         .build(tauri::generate_context!())
@@ -606,15 +609,26 @@ fn run() -> i32 {
 
     // The adapter binds on the app that owns the plugin: action handling is
     // registered HERE, before any show ever happens, so the delivered ids
-    // stay in the plugin's tracker and the wire shows the tracked show.
-    let adapter =
-        match apprafter_desktop::notifier::native_notice::NativeNotices::bind(app.handle()) {
+    // stay in the plugin's tracker and the wire shows the tracked show. The
+    // activation sink records what a validated click carries.
+    let adapter = {
+        let activated = Arc::clone(&activated);
+        match apprafter_desktop::notifier::native_notice::NativeNotices::bind(
+            app.handle(),
+            Arc::new(move |target: &str| {
+                activated
+                    .lock()
+                    .expect("the activation record")
+                    .push(target.to_owned());
+            }),
+        ) {
             Ok(adapter) => adapter,
             Err(reason) => {
                 eprintln!("the adapter refused to bind: {reason}");
                 return 1;
             }
-        };
+        }
+    };
 
     // The real notifier: an owned store under an owned CONFIG root, the
     // real registry joins over the scripted cluster, the real runtime with
@@ -686,6 +700,31 @@ fn run() -> i32 {
     await_condition("the duplicate cycle reads", || scripted.call_count() >= 3);
     std::thread::park_timeout(Duration::from_millis(300));
 
+    // WI-983: the click. The owned bus's server reports the notification's
+    // click as the REAL `ActionInvoked` signal — the very wire a desktop
+    // notification server sends — and the adapter's validated activation is
+    // the sink's own record: exactly the target the notice was issued for,
+    // exactly once. The duplicate second: the plugin still tracks the notice
+    // (nothing reported it closed), but the identity was consumed ON USE, so
+    // the same signal again may not activate anything.
+    let click = |what: &'static str| {
+        recorder
+            .emit_signal(
+                None::<&str>,
+                "/org/freedesktop/Notifications",
+                "org.freedesktop.Notifications",
+                "ActionInvoked",
+                &(41u32, "default".to_string()),
+            )
+            .unwrap_or_else(|e| panic!("{what}: the owned bus refused the signal: {e}"));
+    };
+    click("the click signal");
+    await_condition("the native action activates", || {
+        !activated.lock().expect("the activation record").is_empty()
+    });
+    click("the duplicate signal");
+    std::thread::park_timeout(Duration::from_millis(300));
+
     let snapshot_calls = calls.lock().expect("the recorder's calls").clone();
     let mut checks = serde_json::Map::new();
     let insert = |checks: &mut serde_json::Map<String, Json>, key: &str, ok: bool| {
@@ -753,6 +792,21 @@ fn run() -> i32 {
         .count();
     insert(&mut checks, "inbox_durable", approvals == 3);
 
+    // WI-983: the click's own evidence — the sink's record is the whole
+    // activation story. Exactly one activation, exactly the carried target;
+    // the duplicate signal after it answered nothing.
+    let activations = activated.lock().expect("the activation record").clone();
+    insert(
+        &mut checks,
+        "native_action_activates_exact_target",
+        activations == vec!["prod".to_owned()],
+    );
+    insert(
+        &mut checks,
+        "duplicate_identity_cannot_navigate",
+        activations.len() == 1,
+    );
+
     let ok = checks.values().all(|v| v.as_bool() == Some(true));
     emit(
         &owned.evidence,
@@ -764,6 +818,7 @@ fn run() -> i32 {
             "notify_count": snapshot_calls.len(),
             "checks": checks,
             "payload": wire,
+            "activations": activations,
             "synthetic_only": true,
         }),
     );

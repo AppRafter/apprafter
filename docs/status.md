@@ -270,8 +270,17 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > on a loopback fixture, with a synthetic target store rather than a live cluster or
 > real credentials, an event marked read in the visible Inbox stays read — with no
 > duplicate entry and the unread bell still at zero — after the app process exits and a
-> fresh process reads it again. The tray and OS notifications are still pending, as are
-> the same native checks on macOS and Windows.
+> fresh process reads it again.
+>
+> On Linux, **Settings → Notifications → Notify about new approvals** controls system
+> notifications independently of the tray. Approvals found on the first check appear only
+> in the Inbox. Later checks send one notification per target with the number of new
+> approvals, without plan names. A test notification service on a private D-Bus received
+> the notification and sent a click signal; the app handled it once for the issuing target.
+> Separate window and interface tests cover opening that target’s Approvals section when
+> unlocked and showing only the lock screen when locked. A click on a visible notification
+> and the appearance of the tray still need desktop-session checks. The macOS and Windows
+> builds currently save the notification preference but do not send approval notifications.
 > No installer is published yet, and the
 > system sign-in has not yet been checked by hand on real Windows, Mac and Linux
 > machines. Where a computer does not report screen locks or

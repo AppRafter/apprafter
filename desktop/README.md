@@ -664,6 +664,20 @@ On NixOS, the browsers Playwright downloads need `programs.nix-ld.enable = true;
 `programs.nix-ld.libraries`, the libraries they load, which nix-ld's default set does not
 include (NSS, ALSA, Mesa and GTK among them).
 
+To check approval notifications on Linux without a running desktop session, run these inside
+the desktop development shell, from `desktop/`:
+
+```sh
+cargo test --locked --offline -p apprafter-desktop --test notifier_native_bus
+bun test src/shell/Shell.notice.test.tsx
+```
+
+The Rust test starts its own D-Bus notification service. It receives one notification for
+two new approvals on one target, sends the default click action and checks which target the
+native adapter passes to its handler. The Shell test covers the other end: while target A
+is open, a navigation event for B opens B’s Approvals section. Neither test displays a
+system notification on your desktop.
+
 `scripts/test-osauth-linux.sh` tests Linux sign-in against a real polkit and PAM, and the OS
 session watch against real D-Bus daemons. Each case runs in a fresh Debian 13 container with
 its own D-Bus, polkitd and PAM, and touches nothing of your machine's polkit, D-Bus or PAM. The
