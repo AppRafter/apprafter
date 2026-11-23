@@ -45,6 +45,14 @@
 //!    `platform-cli/src` saves a `State` itself ([`STATE_SAVE`], a `.save(…)` call): every
 //!    write goes through `cli_state::State::update`, which reads the file again under the
 //!    store's write lock, so no writer saves a copy it read before the lock.
+//! 10. **The interrupted key-change store (D.4b-e2 Task 1).** `lock::testing`'s
+//!    `stopped_key_change` and its `KeyChangeStop` cuts live behind
+//!    `apprafter-core/test-support`, which no manifest under `cli/` or `desktop/` turns on
+//!    outside `[dev-dependencies]` ([`LOCK_FIXTURE`]): the fixture and the fault injection
+//!    it arms are in no shipped build. L6 keeps the knob names out of the clients
+//!    ([`TEST_ONLY_LOCK_KNOBS`]), and L6b keeps the fixture's symbols out of every
+//!    client's `src` — `cfg(test)` modules included, integration `tests/` permitted
+//!    ([`FIXTURE_SYMBOLS`]).
 //!
 //! The scan reads syntax trees (`syn`), not text, so neither a comment nor
 //! a string can hide or fake a hit, and nothing depends on where an item
@@ -3648,6 +3656,230 @@ mod os_slots_test_support {
         ] {
             assert_eq!(edges("cli/x/Cargo.toml", m), 1, "{m}");
         }
+    }
+}
+
+// ---------------------------------------------------------------------
+// 10: the interrupted key-change store (D.4b-e2 Task 1) stays behind test-support
+// ---------------------------------------------------------------------
+
+/// The `apprafter-core` feature `lock::testing`'s interrupted key-change store lives
+/// behind: it activates the crate's `tempfile` and nothing else, and only a
+/// `[dev-dependencies]` edge may turn it on — the fixture, its `KeyChangeStop` cuts and
+/// the fault injection it arms are in no shipped build (the CLI's recovery walk consumes
+/// the fixture from its tests alone).
+const LOCK_FIXTURE: FeatureRule = FeatureRule {
+    package: "apprafter-core",
+    feature: "test-support",
+    forwarders: &[],
+};
+
+/// The module whose gate the fixture lives behind, and the function the gate must cover:
+/// asked for by name, so a rename or a moved gate leaves the guard loud instead of blind.
+const FIXTURE_MODULE_FILE: &str = "src/lock/mod.rs";
+const FIXTURE_FILE: &str = "src/lock/testing.rs";
+const FIXTURE_FUNCTION: &str = "pub fn stopped_key_change";
+
+/// Whether `a` is the `cfg` `#[cfg(feature = "feature")]`.
+fn gates_on_feature(a: &Attribute, feature: &str) -> bool {
+    a.path().is_ident("cfg")
+        && a.parse_args::<Meta>().is_ok_and(|meta| match meta {
+            Meta::NameValue(nv) => {
+                nv.path.is_ident("feature")
+                    && matches!(
+                        &nv.value,
+                        Expr::Lit(syn::ExprLit {
+                            lit: syn::Lit::Str(s),
+                            ..
+                        }) if s.value() == feature
+                    )
+            }
+            _ => false,
+        })
+}
+
+#[test]
+fn the_interrupted_key_change_store_reaches_no_shipped_build() {
+    let manifests = every_manifest();
+    let hits: Vec<String> = manifests
+        .iter()
+        .flat_map(|(rel, text)| feature_edges(&LOCK_FIXTURE, rel, text))
+        .collect();
+    assert!(
+        hits.is_empty(),
+        "the interrupted key-change store's test-support must never reach a shipped build \
+         (D.4b-e2 Task 1):\n{}",
+        hits.join("\n")
+    );
+    let (_, own) = manifests
+        .iter()
+        .find(|(rel, _)| rel == "cli/apprafter-core/Cargo.toml")
+        .expect("cli/apprafter-core/Cargo.toml is there");
+    let doc: toml::Value = own.parse().unwrap();
+    assert!(
+        doc.get("features")
+            .and_then(|f| f.get(LOCK_FIXTURE.feature))
+            .is_some(),
+        "apprafter-core declares no `{}`: this guard would see nothing",
+        LOCK_FIXTURE.feature
+    );
+    // The gate sits on the module declaration: nothing of `testing` is compiled into a
+    // build without the feature.
+    let lock = crate_dir("apprafter-core").join(FIXTURE_MODULE_FILE);
+    let parsed = syn::parse_file(
+        &fs::read_to_string(&lock).unwrap_or_else(|e| panic!("read {lock:?}: {e}")),
+    )
+    .unwrap_or_else(|e| panic!("parse {lock:?}: {e}"));
+    assert!(
+        parsed.items.iter().any(|item| {
+            matches!(item, Item::Mod(m) if m.ident == "testing" && m.content.is_none()
+                && m.attrs.iter().any(|a| gates_on_feature(a, LOCK_FIXTURE.feature)))
+        }),
+        "{FIXTURE_MODULE_FILE} declares `testing` without the {} gate: the fixture would \
+         be in every build",
+        LOCK_FIXTURE.feature
+    );
+    // ... and the fixture is in the gated file, under the name the guard checks.
+    let testing = crate_dir("apprafter-core").join(FIXTURE_FILE);
+    let text = fs::read_to_string(&testing).unwrap_or_else(|e| panic!("read {testing:?}: {e}"));
+    assert!(
+        text.contains(FIXTURE_FUNCTION),
+        "{FIXTURE_FILE} names no `{FIXTURE_FUNCTION}`: a rename left this guard blind"
+    );
+}
+
+mod lock_fixture_test_support {
+    use super::*;
+
+    fn edges(file: &str, manifest: &str) -> usize {
+        feature_edges(&LOCK_FIXTURE, file, manifest).len()
+    }
+
+    #[test]
+    fn a_dev_dependency_may_enable_it_and_nothing_else_may() {
+        let dev =
+            "[dev-dependencies]\napprafter-core = { path = \"x\", features = [\"test-support\"] }\n";
+        assert_eq!(edges("cli/x/Cargo.toml", dev), 0);
+        for m in [
+            "[dependencies]\napprafter-core = { path = \"x\", features = [\"test-support\"] }\n",
+            "[build-dependencies]\napprafter-core = { path = \"x\", features = [\"test-support\"] }\n",
+            "[target.'cfg(unix)'.dependencies]\ncore = { package = \"apprafter-core\", path = \"x\", features = [\"test-support\"] }\n",
+            "[workspace.dependencies]\napprafter-core = { path = \"x\", features = [\"test-support\"] }\n",
+            "[features]\nwalk = [\"apprafter-core/test-support\"]\n",
+            "[features]\nwalk = [\"apprafter-core?/test-support\"]\n",
+            "[package]\nname = \"apprafter-core\"\n[features]\ntest-support = []\ndefault = [\"test-support\"]\n",
+        ] {
+            assert_eq!(edges("cli/x/Cargo.toml", m), 1, "{m}");
+        }
+    }
+
+    #[test]
+    fn the_desktop_s_test_build_forwards_none_of_it() {
+        let build = "[features]\ntest-build = [\"apprafter-core/test-support\"]\n";
+        assert_eq!(edges("desktop/src-tauri/Cargo.toml", build), 1);
+    }
+}
+
+/// L6b: the interrupted key-change store's symbols — `lock::testing`'s function and its
+/// two types. A client's `src` never names them, its `cfg(test)` modules included: the
+/// fixture drives the recovery walk's own integration `tests/`, which alone may.
+const FIXTURE_SYMBOLS: &[&str] = &["stopped_key_change", "KeyChangeStop", "StoppedKeyChange"];
+
+/// The client sources L6b reads: every CLI workspace member's `src` and the desktop's
+/// three crates' `src` — each whole, test modules included, `tests/` left out.
+fn client_src_dirs() -> Vec<PathBuf> {
+    let repo = cli_dir()
+        .parent()
+        .expect("cli/ sits in the repository")
+        .to_path_buf();
+    let dirs = CLI_MEMBERS
+        .iter()
+        .map(|member| repo.join("cli").join(member).join("src"))
+        .chain(
+            DESKTOP_MEMBERS
+                .iter()
+                .map(|member| repo.join("desktop").join(member).join("src")),
+        )
+        .collect::<Vec<_>>();
+    for dir in &dirs {
+        assert!(dir.is_dir(), "L6b reads {dir:?}, which is not there");
+    }
+    dirs
+}
+
+/// L6b: no client source names the fixture — a `cfg(test)` module of a client's `src` is
+/// client source like any other, scanned as tokens with no test-module skipping; only the
+/// walk's own `tests/` drive it.
+#[test]
+fn clients_name_the_interrupted_key_change_store_only_in_their_integration_tests() {
+    let definition = crate_dir("apprafter-core").join(FIXTURE_FILE);
+    let mut hits = Vec::new();
+    for dir in client_src_dirs() {
+        for file in rust_files(&dir) {
+            // CLI_MEMBERS includes the crate that defines the fixture. Its defining file
+            // and co-located unit tests are not consumers; every other src file is.
+            if file == definition {
+                continue;
+            }
+            let src = fs::read_to_string(&file).unwrap_or_else(|e| panic!("read {file:?}: {e}"));
+            let tokens: TokenStream = src
+                .parse()
+                .unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+            let mut found = Vec::new();
+            idents(tokens, &mut found);
+            for (ident, line) in found {
+                if FIXTURE_SYMBOLS.contains(&ident.as_str()) {
+                    hits.push(format!("{}:{}: {ident}", file.display(), line));
+                }
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "the interrupted key-change store's symbols stay out of every client's sources, \
+         test modules included — only the walk's integration tests/ drive it (L6b):\n{}",
+        hits.join("\n")
+    );
+}
+
+mod fixture_symbols {
+    use super::*;
+
+    /// L6b's per-file scan, for the scanner's own cases.
+    fn hits(src: &str) -> Vec<String> {
+        let tokens: TokenStream = src.parse().unwrap();
+        let mut found = Vec::new();
+        idents(tokens, &mut found);
+        found
+            .into_iter()
+            .filter(|(ident, _)| FIXTURE_SYMBOLS.contains(&ident.as_str()))
+            .map(|(ident, line)| format!("{ident}:{line}"))
+            .collect()
+    }
+
+    #[test]
+    fn a_client_cfg_test_module_is_scanned_like_production_code() {
+        let src = "fn production() { let _ = StoppedKeyChange; }\n\
+                   #[cfg(test)]\n\
+                   mod unit {\n\
+                       #[test]\n\
+                       fn t() { let _ = stopped_key_change; }\n\
+                   }\n";
+        assert_eq!(
+            hits(src),
+            vec![
+                "StoppedKeyChange:1".to_string(),
+                "stopped_key_change:5".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn unrelated_identifiers_and_comments_and_strings_pass() {
+        let src = "// stopped_key_change in a comment\n\
+                   /// `KeyChangeStop` in a doc comment\n\
+                   fn f(key_change_stopped: u8) -> u8 { let stopped = \"KeyChangeStop\"; stopped.len() as u8 + key_change_stopped }\n";
+        assert_eq!(hits(src), Vec::<String>::new());
     }
 }
 

@@ -32,6 +32,11 @@ pub mod slots;
 #[cfg(test)]
 mod slots_tests;
 mod status;
+/// The interrupted key-change store another crate's tests drive (D.4b-e2 Task 1): never in
+/// a shipped build — only a `[dev-dependencies]` turns the feature on
+/// (tests/guards.rs).
+#[cfg(feature = "test-support")]
+pub mod testing;
 pub mod text;
 pub mod ways;
 #[cfg(test)]
