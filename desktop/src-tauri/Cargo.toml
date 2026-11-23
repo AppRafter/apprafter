@@ -110,6 +110,14 @@ async-io = "2"
 # ksni's async-io feature runs on the executor zbus already pulls in, against the same zbus
 # defaults the portal reads with; no AppIndicator, no tray-icon, no new Tauri dbus surface.
 ksni = { version = "~0.3.6", default-features = false, features = ["async-io"] }
+# The generic OS approval notice's native path (WI-980): the app-owned
+# notification plugin, Rust-side only — the webview's capability grants none
+# of its commands (capabilities/main.json5), and `src/notifier/native_notice.rs`
+# is its only naming file besides the app's own (tests/plugin_guard.rs). The
+# 2.7.* path proven in WI-888..891: Linux delivery rides notify-rust/zbus; the
+# owned-private-bus proof is tests/notifier_native_bus.rs, and no claim is made
+# for any other OS this slice did not exercise.
+tauri-plugin-notification = "~2.7"
 
 [target.'cfg(windows)'.dependencies]
 # D.4a T77: the process DACL, the fault dialog and the key's page (src/harden.rs). The version

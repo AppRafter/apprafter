@@ -34,7 +34,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use apprafter_desktop_ipc::Settings;
 use serde::{Deserialize, Serialize};
@@ -77,18 +77,23 @@ pub struct TrayCloseSettings {
 const TRAY_ENABLED: u8 = 1;
 /// Bit 1: the first-close explanation was acknowledged.
 const TRAY_NOTICE_SEEN: u8 = 2;
+/// Bit 2 (WI-980): the `osNotify` preference is on — the native approval
+/// notice's gate, read fresh at dispatch time without the store's mutex.
+const NOTIFY_ENABLED: u8 = 4;
 
-/// The two bits as the store's packed projection keeps them.
-fn packed(enabled: bool, notice_seen: bool) -> u8 {
-    u8::from(enabled) & TRAY_ENABLED | u8::from(notice_seen) << 1
+/// The three bits as the store's packed projection keeps them.
+fn packed(enabled: bool, notice_seen: bool, notify: bool) -> u8 {
+    u8::from(enabled) & TRAY_ENABLED | u8::from(notice_seen) << 1 | u8::from(notify) << 2
 }
 
 pub struct SettingsStore {
     path: PathBuf,
     inner: Mutex<Inner>,
     /// The packed projection of `inner`, published only by committed writes under the
-    /// writer mutex; [`SettingsStore::tray_close_snapshot`] reads it without the lock.
-    tray_close: AtomicU8,
+    /// writer mutex; [`SettingsStore::tray_close_snapshot`] and the notice hook's
+    /// `osNotify` reader (WI-980) read it without the lock. An `Arc` so the notice
+    /// hook's reader can own the projection — never the store — for the app's life.
+    projection: Arc<AtomicU8>,
 }
 
 struct Inner {
@@ -157,7 +162,11 @@ impl SettingsStore {
         };
         // The projection starts as what this load actually found, before the fields move
         // into the guarded `Inner`.
-        let tray_close = packed(current.close_to_tray, notice_seen);
+        let projection = Arc::new(AtomicU8::new(packed(
+            current.close_to_tray,
+            notice_seen,
+            current.os_notify,
+        )));
         Self {
             path,
             inner: Mutex::new(Inner {
@@ -165,7 +174,7 @@ impl SettingsStore {
                 notice_seen,
                 notice,
             }),
-            tray_close: AtomicU8::new(tray_close),
+            projection,
         }
     }
 
@@ -198,8 +207,12 @@ impl SettingsStore {
         inner.notice = None;
         // The one publication of this committed save, still inside the writer mutex: the
         // last writer to leave the section is the one whose projection stays published.
-        self.tray_close.store(
-            packed(inner.current.close_to_tray, inner.notice_seen),
+        self.projection.store(
+            packed(
+                inner.current.close_to_tray,
+                inner.notice_seen,
+                inner.current.os_notify,
+            ),
             Ordering::Release,
         );
         Ok(())
@@ -219,11 +232,30 @@ impl SettingsStore {
     /// publication happens inside the writer's critical section, so the mutex orders
     /// the publications and this acquire load reads one of them whole.
     pub fn tray_close_snapshot(&self) -> TrayCloseSettings {
-        let bits = self.tray_close.load(Ordering::Acquire);
+        let bits = self.projection.load(Ordering::Acquire);
         TrayCloseSettings {
             enabled: bits & TRAY_ENABLED != 0,
             notice_seen: bits & TRAY_NOTICE_SEEN != 0,
         }
+    }
+
+    /// Whether the `osNotify` preference is on — the projection the load
+    /// found or the last committed write published, read without the
+    /// store's mutex (the same coherent-read contract as
+    /// [`Self::tray_close_snapshot`]).
+    pub fn os_notify_enabled(&self) -> bool {
+        self.projection.load(Ordering::Acquire) & NOTIFY_ENABLED != 0
+    }
+
+    /// The notice hook's fresh `osNotify` reader (WI-980): an owned clone
+    /// of the packed projection behind the same read contract as
+    /// [`Self::os_notify_enabled`], so the hook — which the notifier's
+    /// thread calls for the app's whole life — owns only the projection,
+    /// never the store, and every dispatch reads the CURRENT preference,
+    /// outside every lock.
+    pub fn os_notify_reader(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let projection = Arc::clone(&self.projection);
+        Arc::new(move || projection.load(Ordering::Acquire) & NOTIFY_ENABLED != 0)
     }
 
     /// Mark the first-close explanation as acknowledged: `closeToTrayNoticeSeen: true`
@@ -254,8 +286,12 @@ impl SettingsStore {
         inner.notice_seen = true;
         // The one publication of this committed mark, under the same writer mutex as
         // [`SettingsStore::set`]'s: a refused or failed mark never reaches here.
-        self.tray_close.store(
-            packed(inner.current.close_to_tray, inner.notice_seen),
+        self.projection.store(
+            packed(
+                inner.current.close_to_tray,
+                inner.notice_seen,
+                inner.current.os_notify,
+            ),
             Ordering::Release,
         );
         Ok(())
@@ -358,6 +394,28 @@ mod tests {
         assert_eq!(store.get(), Settings::default());
         assert_eq!(store.notice(), None);
         assert!(names(dir.path()).is_empty(), "loading writes nothing");
+    }
+
+    /// WI-980: the `osNotify` projection answers without the store's
+    /// mutex, the load's default is on, and a committed save flips the
+    /// fresh reader's answer at once — the notice hook's gate reads the
+    /// CURRENT preference, never a stale snapshot.
+    #[test]
+    fn the_os_notify_projection_reads_the_current_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = load(dir.path());
+        assert!(store.os_notify_enabled(), "the default is on");
+        let reader = store.os_notify_reader();
+        assert!(reader(), "the reader owns the same projection");
+        let mut off = changed();
+        off.os_notify = false;
+        store.set(off).expect("the save commits");
+        assert!(!store.os_notify_enabled(), "the save publishes the bit");
+        assert!(!reader(), "the fresh reader sees the save");
+        let mut on = changed();
+        on.os_notify = true;
+        store.set(on).expect("the save commits");
+        assert!(reader(), "the reader flips back with the store");
     }
 
     #[test]

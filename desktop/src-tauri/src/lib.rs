@@ -169,22 +169,28 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         // it, each exactly as written (capabilities/main.json5), nothing else.
         .plugin(app::opener_plugin())
         // The capability lets the page write text to the clipboard, nothing else.
-        .plugin(app::clipboard_plugin())
-        .setup({
-            let data_dir = data_dir.clone();
+        .plugin(app::clipboard_plugin());
+    // WI-980: the app owns the real notification plugin on Linux — the
+    // native approval notice's delivery path (`notifier::native_notice`).
+    // Rust-side only: no webview capability is configured for it, the
+    // plugin's JS commands stay ungranted (capabilities/main.json5).
+    #[cfg(target_os = "linux")]
+    let builder = builder.plugin(crate::notifier::native_notice::NativeNotices::plugin());
+    let builder = builder.setup({
+        let data_dir = data_dir.clone();
+        #[cfg(windows)]
+        let auth = auth.clone();
+        move |app| {
+            let main = window::build_main(app.handle(), data_dir.as_deref())?;
+            // Windows: until the prompts have a parent, a request opens nothing.
             #[cfg(windows)]
-            let auth = auth.clone();
-            move |app| {
-                let main = window::build_main(app.handle(), data_dir.as_deref())?;
-                // Windows: until the prompts have a parent, a request opens nothing.
-                #[cfg(windows)]
-                auth.set_window(main.hwnd()?.0 as isize);
-                #[cfg(not(windows))]
-                drop(main);
-                tracing::info!("the main window is open");
-                Ok(())
-            }
-        });
+            auth.set_window(main.hwnd()?.0 as isize);
+            #[cfg(not(windows))]
+            drop(main);
+            tracing::info!("the main window is open");
+            Ok(())
+        }
+    });
     // Cmd+Q quits through the app, not through `terminate:` (see `menu`).
     #[cfg(target_os = "macos")]
     let builder = builder
@@ -367,6 +373,38 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .is_err()
     {
         return Err(std::io::Error::other("the notifier terminal hook was already bound").into());
+    }
+    // WI-980: the native approval-notice hook is wired BEFORE the notifier
+    // starts, over the app-owned adapter (its action handling registered
+    // at bind, before any show) and the CURRENT `osNotify` preference —
+    // the fresh projection reader, so every dispatch decides on the
+    // preference of now, outside every lock. A refused bind, or a platform
+    // with no route wired, is the explicit unavailable capability: said
+    // once, never a silent drop and never a claim for an OS this start
+    // cannot exercise.
+    #[cfg(target_os = "linux")]
+    let notice = match crate::notifier::native_notice::NativeNotices::bind(app.handle()) {
+        Ok(adapter) => {
+            tracing::info!("the native approval-notice route is available");
+            crate::notifier::runtime::NoticeHook::live(
+                adapter.transport(),
+                shell.settings.os_notify_reader(),
+            )
+        }
+        Err(reason) => {
+            tracing::warn!(reason, "the native approval-notice route is unavailable");
+            crate::notifier::runtime::NoticeHook::unavailable(reason)
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let notice = crate::notifier::runtime::NoticeHook::unavailable(
+        "no native notice route is wired on this platform",
+    );
+    if !shell.notifier.set_notice_hook(notice) {
+        return Err(std::io::Error::other(
+            "the notifier was quit before its notice hook could be wired",
+        )
+        .into());
     }
     // WI-812: the native notifier starts here — its one named thread, only
     // after the shell is installed and before the event loop runs: the

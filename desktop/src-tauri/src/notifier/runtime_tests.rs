@@ -44,7 +44,10 @@ use crate::reads::{Dispatcher, ReadAnswer, ReadKind};
 use crate::settings::SettingsStore;
 
 use super::control::{RuntimeControl, Wait};
+use super::notice::NoticeHook;
+use super::notice::NoticeOutcome;
 use super::{refusal_deadline, NotifierRuntime, RuntimeStart, SinkEvent, STARTING_MESSAGE};
+use crate::notifier::words::ApprovalNotice;
 
 /// A test that failed its own event never hangs: the strike guard says so.
 const LONG: Duration = Duration::from_secs(10);
@@ -114,7 +117,12 @@ struct Scripted {
     calls: Mutex<Vec<String>>,
     gate: (Mutex<bool>, Condvar),
     reach: Mutex<ClusterReach>,
-    plans: Mutex<bool>,
+    /// The exact scripted plan names of the fixture target's next reads
+    /// (WI-980): empty is no plans section content; each name is one
+    /// `PendingPlan` with a shared namespace and creation mark, so plan
+    /// identity is exactly the name. `plan-1` alone keeps the shape the
+    /// pre-WI-980 tests scripted through [`Self::set_plans`].
+    plans: Mutex<Vec<String>>,
     observed_cancels: AtomicU64,
 }
 
@@ -125,7 +133,7 @@ impl Scripted {
             calls: Mutex::new(Vec::new()),
             gate: (Mutex::new(true), Condvar::new()),
             reach: Mutex::new(ClusterReach::Reached),
-            plans: Mutex::new(false),
+            plans: Mutex::new(Vec::new()),
             observed_cancels: AtomicU64::new(0),
         })
     }
@@ -140,7 +148,18 @@ impl Scripted {
     }
 
     fn set_plans(&self, waiting: bool) {
-        *lock(&self.plans) = waiting;
+        *lock(&self.plans) = if waiting {
+            vec!["plan-1".to_owned()]
+        } else {
+            Vec::new()
+        };
+    }
+
+    /// WI-980: the exact plan names of the fixture target's next reads —
+    /// two NEW names after a baseline read is the two-events-one-notice
+    /// fixture, the old name repeated proves duplicates stay quiet.
+    fn set_plan_set(&self, names: &[&str]) {
+        *lock(&self.plans) = names.iter().map(|name| (*name).to_owned()).collect();
     }
 
     fn call_count(&self) -> usize {
@@ -188,15 +207,19 @@ impl Dispatcher for Scripted {
             fixture_status(StatusCase::Healthy, fixed_now()).expect("a pure core fixture read");
         report.target.name = target.to_string();
         report.reach = lock(&self.reach).clone();
-        if *lock(&self.plans) {
+        let names = lock(&self.plans).clone();
+        if !names.is_empty() {
             report.plans = Section::Read {
                 value: PendingPlans {
-                    plans: vec![PendingPlan {
-                        namespace: Some("fixture".into()),
-                        name: Some("plan-1".into()),
-                        classification: Some("critical".into()),
-                        created: Some("2026-11-05T00:00:00Z".into()),
-                    }],
+                    plans: names
+                        .into_iter()
+                        .map(|name| PendingPlan {
+                            namespace: Some("fixture".into()),
+                            name: Some(name),
+                            classification: Some("critical".into()),
+                            created: Some("2026-11-05T00:00:00Z".into()),
+                        })
+                        .collect(),
                 },
             };
         }
@@ -857,7 +880,8 @@ fn d5_notifier_runtime_an_unusable_notifier_child_refuses_and_a_change_wake_retr
     };
     assert_eq!(reason.message, super::OPEN_REFUSED_PRIVATE);
     assert_ne!(
-        reason.message, super::OPEN_REFUSAL,
+        reason.message,
+        super::OPEN_REFUSAL,
         "the privacy category is distinct from the generic line"
     );
     assert!(
@@ -1203,7 +1227,7 @@ fn d5_notifier_runtime_the_wake_between_the_generation_and_the_wait_is_never_los
     );
     control.apply_lock_state(false, true, 4);
     assert_eq!(control.generation(), quiet + 2, "leaving it wakes");
-    assert!(!control.paused_now(), "the pause lifted");
+    assert!(!control.protected_paused(), "the pause lifted");
 
     // A repeated fact is no wake; a changed protected one is.
     let control = RuntimeControl::new();
@@ -1213,7 +1237,7 @@ fn d5_notifier_runtime_the_wake_between_the_generation_and_the_wait_is_never_los
     assert_eq!(control.generation(), quiet, "a repeated update never wakes");
     control.apply_lock_state(false, true, 3);
     assert_eq!(control.generation(), quiet + 1, "a real change wakes");
-    assert!(!control.paused_now(), "the pause lifted");
+    assert!(!control.protected_paused(), "the pause lifted");
 }
 
 /// History retention, the reviewer's exact counterexample: 100 protected
@@ -2361,13 +2385,15 @@ fn d5_notifier_freshness_a_files_lock_preserves_the_presentation() {
 #[test]
 fn d5_notifier_freshness_a_held_report_computed_before_a_pause_cannot_resurrect_freshness() {
     let control = RuntimeControl::new();
-    let events = control.commit(
-        Some(running_info(1_000)),
-        current_freshness(60_000),
-        None,
-        None,
-        Some(0),
-    );
+    let events = control
+        .commit(
+            Some(running_info(1_000)),
+            current_freshness(60_000),
+            None,
+            None,
+            Some(0),
+        )
+        .events;
     assert!(!events.is_empty(), "the first answer publishes");
     let (info, fresh) = control.published();
     assert_eq!(
@@ -2382,13 +2408,15 @@ fn d5_notifier_freshness_a_held_report_computed_before_a_pause_cannot_resurrect_
     assert_eq!(fresh, Freshness::Unknown, "the pause invalidates at once");
     assert_eq!(control.pause_epoch(), 1);
     // The paused publication stores, and stays Unknown.
-    let events = control.commit(
-        Some(paused_info(2_000)),
-        Freshness::Unknown,
-        None,
-        None,
-        None,
-    );
+    let events = control
+        .commit(
+            Some(paused_info(2_000)),
+            Freshness::Unknown,
+            None,
+            None,
+            None,
+        )
+        .events;
     assert!(!events.is_empty(), "the paused answer publishes");
     // The unlock restores nothing.
     control.apply_lock_state(false, false, 3_000);
@@ -2397,13 +2425,15 @@ fn d5_notifier_freshness_a_held_report_computed_before_a_pause_cannot_resurrect_
     assert_eq!(fresh, Freshness::Unknown);
     // The held pre-pause report lands after the unlock: accepted info,
     // demoted freshness — the race cannot resurrect.
-    let events = control.commit(
-        Some(running_info(1_000)),
-        current_freshness(60_000),
-        None,
-        None,
-        Some(0),
-    );
+    let events = control
+        .commit(
+            Some(running_info(1_000)),
+            current_freshness(60_000),
+            None,
+            None,
+            Some(0),
+        )
+        .events;
     assert!(!events.is_empty(), "the held info itself lands");
     let (info, fresh) = control.published();
     assert!(matches!(
@@ -2416,13 +2446,15 @@ fn d5_notifier_freshness_a_held_report_computed_before_a_pause_cannot_resurrect_
         "a stale-epoch freshness can never land"
     );
     // The genuine catch-up, sampled after the pause's epoch, lands current.
-    let events = control.commit(
-        Some(running_info(9_000)),
-        current_freshness(60_000),
-        None,
-        None,
-        Some(1),
-    );
+    let events = control
+        .commit(
+            Some(running_info(9_000)),
+            current_freshness(60_000),
+            None,
+            None,
+            Some(1),
+        )
+        .events;
     assert!(!events.is_empty(), "the catch-up publishes");
     let (info, fresh) = control.published();
     assert_eq!(
@@ -2557,6 +2589,438 @@ fn d5_notifier_freshness_unreadable_settings_and_absent_stamps_claim_nothing_fre
             .is_empty(),
         "an absent stamp is never fresh"
     );
+}
+
+// ── WI-980: the native approval-notice dispatch ──────────────────────────
+//
+// The carried notices of one accepted report reach the injected native
+// transport under PER-TARGET admission, decided immediately before each
+// transport call against the epochs the report ORIGINATED under and the
+// facts of now; every suppression shape stays quiet. The transports here
+// are synthetic; the owned-private-bus proof of the REAL adapter is
+// tests/notifier_native_bus.rs.
+
+/// One recorded transport call: the notice's target, verbatim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NoticeCall(String);
+
+/// A shared recording of the synthetic transport's calls.
+type NoticeLog = Arc<Mutex<Vec<NoticeCall>>>;
+
+/// The first-call side effect slot: the mid-dispatch mutation fixture.
+type FirstCallEffect = Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>;
+
+/// A recording transport with a live preference switch and an optional
+/// FIRST-call side effect: the fixture answers `Queued` with a fresh id,
+/// exactly like the real adapter's shape, and a show is a QUEUE — the
+/// owned-bus gate owns the arrival proof.
+struct NoticeFixture {
+    calls: NoticeLog,
+    enabled: Arc<AtomicU64>,
+    first_call: FirstCallEffect,
+}
+
+impl NoticeFixture {
+    fn new() -> Self {
+        Self {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            enabled: Arc::new(AtomicU64::new(1)),
+            first_call: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// A side effect the transport performs on its FIRST call, before
+    /// recording — the mid-dispatch mutation fixture: a toggle write, a
+    /// protected lock or a quit lands INSIDE the batch.
+    fn on_first_call(&self, effect: impl Fn() + Send + Sync + 'static) {
+        *lock(&self.first_call) = Some(Box::new(effect));
+    }
+
+    fn hook(&self) -> NoticeHook {
+        let calls = Arc::clone(&self.calls);
+        let first_call = Arc::clone(&self.first_call);
+        let enabled = Arc::clone(&self.enabled);
+        NoticeHook::live(
+            Arc::new(move |notice: &ApprovalNotice| {
+                {
+                    let mut first = lock(&first_call);
+                    if let Some(effect) = first.take() {
+                        effect();
+                    }
+                }
+                lock(&calls).push(NoticeCall(notice.target.clone()));
+                NoticeOutcome::Queued { id: 7 }
+            }),
+            Arc::new(move || enabled.load(SeqCst) != 0),
+        )
+    }
+
+    fn calls(&self) -> Vec<String> {
+        lock(&self.calls)
+            .iter()
+            .map(|NoticeCall(target)| target.clone())
+            .collect()
+    }
+
+    fn await_calls(&self, what: &str, exactly: usize) {
+        await_condition(what, || lock(&self.calls).len() >= exactly);
+    }
+
+    fn disable_preference(&self) {
+        self.enabled.store(0, SeqCst);
+    }
+}
+
+/// The two notices of one batch: one per target, the cycle's own shape.
+fn two_target_notices() -> Vec<ApprovalNotice> {
+    [
+        ("prod", "prod: 1 change waits for your approval"),
+        ("staging", "staging: 1 change waits for your approval"),
+    ]
+    .into_iter()
+    .map(|(target, body)| ApprovalNotice {
+        target: target.to_owned(),
+        eligible: 1,
+        title: "Approval needed".to_owned(),
+        body: body.to_owned(),
+    })
+    .collect()
+}
+
+fn target_row(name: &str, enabled: bool) -> TargetPulse {
+    TargetPulse {
+        target: name.to_owned(),
+        health: Health::Ok,
+        approvals: None,
+        approvals_unknown_reason: None,
+        reach: None,
+        platform_version: None,
+        checked_at: None,
+        last_contact: None,
+        next_check: None,
+        enabled,
+    }
+}
+
+/// Publish a Running word with both batch targets enabled, through the
+/// very guard a report's publication uses, so each per-target admission
+/// reads a real published row.
+fn publish_enabled_rows(runtime: &NotifierRuntime, staging_enabled: bool) {
+    let publication = runtime.control.commit(
+        Some(NotifierInfo {
+            state: NotifierState::Running,
+            targets: vec![
+                target_row(TARGET, true),
+                target_row("staging", staging_enabled),
+            ],
+        }),
+        Freshness::Unknown,
+        None,
+        None,
+        None,
+    );
+    assert!(publication.accepted, "the fixture word publishes");
+}
+
+/// The positive path, end to end on the real service → runtime →
+/// transport route: a baseline cycle (the first comparable read's plans
+/// are initial markers) stays quiet; ONE later cycle whose commit
+/// genuinely newly persists TWO eligible approvals carries exactly one
+/// generic notice for the target and dispatches it once, with the exact
+/// B100 words; the duplicate cycle after it adds nothing; and the durable
+/// inbox keeps every row — delivery never touches durability.
+#[test]
+fn d5_notifier_runtime_wi980_two_new_approvals_deliver_one_generic_notice() {
+    let pieces = pieces(&[TARGET], true);
+    let fixture = NoticeFixture::new();
+    let runtime = {
+        let runtime = Arc::new(NotifierRuntime::new());
+        // The hook is injected once, before the start — the production
+        // order the shell's wiring will follow.
+        assert!(
+            runtime.set_notice_hook(fixture.hook()),
+            "the hook wires before the start"
+        );
+        let sink = sink_of(&runtime, pieces.events.clone());
+        runtime
+            .start(RuntimeStart {
+                context: Context::for_desktop(pieces.config_root.clone(), "http://127.0.0.1:9"),
+                registry: Registry::new(Arc::clone(&pieces.dispatcher) as Arc<dyn Dispatcher>),
+                app_data_root: pieces.app_data.clone(),
+                clock: pieces.clock.clone(),
+                sink,
+            })
+            .expect("the runtime starts");
+        runtime
+    };
+
+    // Cycle 1: the baseline read carries plans, so they persist as
+    // initial markers — inbox-only facts, no notice, no delivery.
+    pieces.dispatcher.set_plans(true);
+    await_calls("the baseline cycle reads", &pieces.dispatcher, 1);
+    await_info("the baseline answer", &runtime, |info| {
+        matches!(info.state, NotifierState::Running)
+    });
+    await_service("the baseline dispatch settled", &runtime);
+    assert!(
+        fixture.calls().is_empty(),
+        "a baseline-only read never delivers: {:?}",
+        fixture.calls()
+    );
+
+    // Cycle 2: plan-1 repeats (a duplicate), plan-2 and plan-3 are NEW.
+    // Two genuinely new approvals for ONE target fold into ONE notice.
+    pieces
+        .dispatcher
+        .set_plan_set(&["plan-1", "plan-2", "plan-3"]);
+    pieces.clock.advance(61_000);
+    runtime.wake();
+    fixture.await_calls("the new approvals deliver", 1);
+    assert_eq!(
+        fixture.calls(),
+        vec![TARGET.to_owned()],
+        "two new approvals are exactly one generic notice for the target"
+    );
+
+    // Cycle 3: the same plans — nothing is genuinely new, nothing delivers.
+    pieces.clock.advance(61_000);
+    runtime.wake();
+    await_calls("the duplicate cycle reads", &pieces.dispatcher, 3);
+    std::thread::park_timeout(Duration::from_millis(100));
+    assert_eq!(
+        fixture.calls(),
+        vec![TARGET.to_owned()],
+        "a duplicate cycle delivers nothing more"
+    );
+
+    // The inbox stayed durable across every delivery: the baseline's
+    // initial marker and both new approvals are all still there.
+    let service = runtime.service().expect("the service is open");
+    let snapshot = service
+        .snapshot(SystemClock.now_ms())
+        .expect("the snapshot");
+    let approvals = snapshot
+        .items
+        .iter()
+        .filter(|item| item.kind == InboxKind::Approval)
+        .count();
+    assert_eq!(
+        approvals, 3,
+        "the initial marker and both new approvals stayed durable"
+    );
+
+    // The runtime quits cleanly with the hook alive.
+    runtime.quit();
+}
+
+/// Per-target admission, mid-batch mutations: the FIRST transport call's
+/// own side effect — a real ordered toggle write, a protected lock, the
+/// quit — stops the SECOND target, and the same gates pass a fresh
+/// dispatch afterwards, proving the refusal was the moved world, not a
+/// stuck one. A disabled target in the published word is refused on its
+/// own, and a FILES-mode lock (a lock without protection) refuses
+/// nothing: its notices flow exactly as unlocked (O-d1).
+#[test]
+fn d5_notifier_runtime_wi980_per_target_admission_re_evaluates_mid_batch() {
+    // ── a toggle write during the first call stops the second target ──
+    let runtime = Arc::new(NotifierRuntime::new());
+    publish_enabled_rows(&runtime, true);
+    let fixture = NoticeFixture::new();
+    let writer = Arc::clone(&runtime);
+    fixture.on_first_call(move || {
+        // The REAL acknowledgement route a preference write takes: an
+        // ordered toggle commit, which advances the toggle epoch the
+        // dispatch's second admission reads.
+        writer.refresh_toggles(
+            1,
+            Some(super::toggle::ToggleVerdict {
+                settings_unreadable: false,
+                enabled: Vec::new(),
+            }),
+        );
+    });
+    assert!(runtime.set_notice_hook(fixture.hook()), "the hook wires");
+    runtime.dispatch_approval_notices(true, 0, 0, &two_target_notices());
+    assert_eq!(
+        fixture.calls(),
+        vec![TARGET.to_owned()],
+        "the toggle write during the first call stops the second target"
+    );
+    // A FRESH-epoch dispatch delivers what stayed: the refusal was the
+    // moved toggle epoch, never a permanent state.
+    let fresh = two_target_notices().remove(1);
+    runtime.dispatch_approval_notices(true, 1, 0, std::slice::from_ref(&fresh));
+    assert_eq!(
+        fixture.calls(),
+        vec![TARGET.to_owned(), "staging".to_owned()],
+        "the fresh-epoch retry delivers the surviving target"
+    );
+    runtime.quit();
+
+    // ── a protected lock during the first call stops the second target ──
+    let runtime = Arc::new(NotifierRuntime::new());
+    publish_enabled_rows(&runtime, true);
+    let fixture = NoticeFixture::new();
+    let locker = Arc::clone(&runtime);
+    fixture.on_first_call(move || {
+        locker.apply_lock_state(true, true, 5_000);
+    });
+    assert!(runtime.set_notice_hook(fixture.hook()), "the hook wires");
+    runtime.dispatch_approval_notices(true, 0, 0, &two_target_notices());
+    assert_eq!(
+        fixture.calls(),
+        vec![TARGET.to_owned()],
+        "the protected lock during the first call stops the second target"
+    );
+    // The lock lifts; the pause epoch it moved STAYS moved: the old epoch
+    // cannot send even unlocked, and only the CURRENT epoch's dispatch
+    // delivers.
+    runtime.apply_lock_state(false, false, 6_000);
+    let stale = two_target_notices().remove(1);
+    runtime.dispatch_approval_notices(true, 0, 0, std::slice::from_ref(&stale));
+    assert_eq!(
+        fixture.calls(),
+        vec![TARGET.to_owned()],
+        "the old pause epoch cannot send after a protected lock and unlock"
+    );
+    runtime.dispatch_approval_notices(true, 0, 1, std::slice::from_ref(&stale));
+    assert_eq!(
+        fixture.calls(),
+        vec![TARGET.to_owned(), "staging".to_owned()],
+        "the current pause epoch's own dispatch delivers"
+    );
+    runtime.quit();
+
+    // ── the quit during the first call stops the second target ──
+    let runtime = Arc::new(NotifierRuntime::new());
+    publish_enabled_rows(&runtime, true);
+    let fixture = NoticeFixture::new();
+    let quitter = Arc::clone(&runtime);
+    fixture.on_first_call(move || {
+        quitter.quit();
+    });
+    assert!(runtime.set_notice_hook(fixture.hook()), "the hook wires");
+    runtime.dispatch_approval_notices(true, 0, 0, &two_target_notices());
+    assert_eq!(
+        fixture.calls(),
+        vec![TARGET.to_owned()],
+        "the quit during the first call stops the second target"
+    );
+
+    // ── a target disabled in the published word is refused on its own ──
+    let runtime = Arc::new(NotifierRuntime::new());
+    publish_enabled_rows(&runtime, false);
+    let fixture = NoticeFixture::new();
+    assert!(runtime.set_notice_hook(fixture.hook()), "the hook wires");
+    runtime.dispatch_approval_notices(true, 0, 0, &two_target_notices());
+    assert_eq!(
+        fixture.calls(),
+        vec![TARGET.to_owned()],
+        "the disabled target's notice is refused per target"
+    );
+    runtime.quit();
+
+    // ── a FILES-mode lock (locked, unprotected) refuses NOTHING ──
+    let runtime = Arc::new(NotifierRuntime::new());
+    publish_enabled_rows(&runtime, true);
+    let fixture = NoticeFixture::new();
+    assert!(runtime.set_notice_hook(fixture.hook()), "the hook wires");
+    runtime.apply_lock_state(true, false, 7_000);
+    runtime.dispatch_approval_notices(true, 0, 0, &two_target_notices());
+    assert_eq!(
+        fixture.calls(),
+        vec![TARGET.to_owned(), "staging".to_owned()],
+        "a files lock keeps the batch's generic notices flowing (O-d1)"
+    );
+    runtime.quit();
+}
+
+/// The suppression shapes at the dispatcher itself: a refused
+/// (never accepted) publication, the quit, a standing protected pause,
+/// the `osNotify` preference off, and the explicit unavailable
+/// capability each deliver nothing — while the same open gates deliver
+/// the positive control.
+#[test]
+fn d5_notifier_runtime_wi980_the_dispatch_gate_suppresses_every_refused_shape() {
+    let runtime = Arc::new(NotifierRuntime::new());
+    publish_enabled_rows(&runtime, true);
+    let fixture = NoticeFixture::new();
+    let notice = ApprovalNotice {
+        target: TARGET.to_owned(),
+        eligible: 1,
+        title: "Approval needed".to_owned(),
+        body: "prod: 1 change waits for your approval".to_owned(),
+    };
+    let hook = fixture.hook();
+
+    // The positive control first: an accepted publication with open gates
+    // queues once.
+    assert!(runtime.set_notice_hook(hook), "the hook wires");
+    runtime.dispatch_approval_notices(true, 0, 0, std::slice::from_ref(&notice));
+    assert_eq!(fixture.calls().len(), 1, "the positive control delivers");
+
+    // A refused publication — a stale verdict's answer — never dispatches.
+    runtime.dispatch_approval_notices(false, 0, 0, std::slice::from_ref(&notice));
+    assert_eq!(
+        fixture.calls().len(),
+        1,
+        "a refused report delivers nothing"
+    );
+
+    // The quit closes the dispatch for good.
+    runtime.quit();
+    runtime.dispatch_approval_notices(true, 0, 0, std::slice::from_ref(&notice));
+    assert_eq!(fixture.calls().len(), 1, "nothing delivers after quit");
+
+    // A standing protected pause suppresses (a fresh runtime, not quit).
+    let paused = Arc::new(NotifierRuntime::new());
+    publish_enabled_rows(&paused, true);
+    assert!(paused.set_notice_hook(fixture.hook()), "the hook wires");
+    paused.apply_lock_state(true, true, 1_000);
+    paused.dispatch_approval_notices(true, 0, 0, std::slice::from_ref(&notice));
+    assert_eq!(
+        fixture.calls().len(),
+        1,
+        "a protected pause delivers nothing"
+    );
+
+    // The preference off suppresses, whatever the transport could do.
+    fixture.disable_preference();
+    paused.apply_lock_state(false, false, 2_000);
+    paused.dispatch_approval_notices(true, 0, 1, std::slice::from_ref(&notice));
+    assert_eq!(fixture.calls().len(), 1, "osNotify off delivers nothing");
+
+    // The explicit unavailable capability: no transport, and its honest
+    // word is said exactly once per start — never one line per cycle.
+    let unavailable = NoticeHook::unavailable("the adapter refused to bind");
+    assert!(
+        unavailable.take_unavailable_line(),
+        "the unavailable word owes its first line"
+    );
+    assert!(
+        !unavailable.take_unavailable_line(),
+        "the unavailable word is said once per start"
+    );
+    let holder = Arc::new(NotifierRuntime::new());
+    assert!(
+        holder.set_notice_hook(NoticeHook::unavailable("the adapter refused to bind")),
+        "the hook wires"
+    );
+    holder.dispatch_approval_notices(
+        true,
+        0,
+        0,
+        &[ApprovalNotice {
+            target: TARGET.to_owned(),
+            eligible: 1,
+            title: "Approval needed".to_owned(),
+            body: "prod: 1 change waits for your approval".to_owned(),
+        }],
+    );
+
+    // Empty notice lists never touch anything.
+    paused.dispatch_approval_notices(true, 0, 1, &[]);
+    assert_eq!(fixture.calls().len(), 1);
 }
 
 /// WI-917's establishment/ownership fixtures: one coherent suite for the

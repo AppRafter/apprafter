@@ -55,6 +55,16 @@ pub(super) enum Wait {
     Deadline,
 }
 
+/// One atomic publication's answer: the payloadless events to emit outside
+/// every guard, and whether the answer was ACCEPTED — a quitting runtime
+/// accepts nothing, and a stale toggle or pause verdict refuses the info
+/// arm whole. The accepted verdict is WI-980's after-publication hook's
+/// own admission: a refused answer's carried notices deliver nothing.
+pub(super) struct Publication {
+    pub(super) events: Vec<SinkEvent>,
+    pub(super) accepted: bool,
+}
+
 pub(super) struct RuntimeControl {
     state: Mutex<ControlState>,
     wake: Condvar,
@@ -192,6 +202,13 @@ impl RuntimeControl {
     /// resurrect pre-pause freshness. A non-report publication (a refusal
     /// word) replaces the stored freshness with Unknown: never
     /// numeric-current.
+    ///
+    /// The answer carries WI-980's acceptance verdict beside the events:
+    /// whether the ANSWER was accepted — a quitting runtime accepts
+    /// nothing, and a stale toggle or pause verdict refuses the info arm
+    /// whole — so the caller's own after-publication hook (the native
+    /// approval-notice dispatch) can refuse what this guard refused. The
+    /// snapshot arm never carries the verdict: its durability is its own.
     pub(super) fn commit(
         &self,
         info: Option<NotifierInfo>,
@@ -199,12 +216,16 @@ impl RuntimeControl {
         snapshot: Option<InboxSnapshot>,
         epoch: Option<u64>,
         fresh_epoch: Option<u64>,
-    ) -> Vec<SinkEvent> {
+    ) -> Publication {
         let mut state = self.hold();
         let mut events = Vec::new();
         if state.quitting {
-            return events;
+            return Publication {
+                events,
+                accepted: false,
+            };
         }
+        let mut accepted = true;
         let paused_now = state.attached && state.fact == Some((true, true));
         if let Some(mut info) = info {
             let paused_info = matches!(info.state, NotifierState::Paused { .. });
@@ -222,6 +243,10 @@ impl RuntimeControl {
                     state.freshness = freshness;
                     events.push(SinkEvent::Pulse);
                 }
+            } else {
+                // The verdict refused this answer whole: nothing published,
+                // and the caller's own hook refuses with it (WI-980).
+                accepted = false;
             }
         }
         if let Some(snapshot) = snapshot {
@@ -230,7 +255,7 @@ impl RuntimeControl {
                 events.push(SinkEvent::Inbox);
             }
         }
-        events
+        Publication { events, accepted }
     }
 
     /// The toggle write's own publication (WI-819, NOTE-1492): the durable
@@ -458,13 +483,13 @@ impl RuntimeControl {
         self.hold().quitting
     }
 
-    /// Whether the attached cycle stands paused (a protected lock's verdict):
-    /// a report computed before the pause must not overwrite the paused
-    /// state late. Tests' introspection; [`Self::commit`] holds the verdict.
-    #[cfg(test)]
-    pub(super) fn paused_now(&self) -> bool {
-        let state = self.hold();
-        state.attached && state.fact == Some((true, true))
+    /// Whether a protected lock's pause fact STANDS (the dispatch gate's
+    /// own read, WI-980): the last applied `(locked, protected)` pair is
+    /// the standing verdict from its arrival — pre-attach included, a
+    /// born-locked pause suppresses — and a report computed before the
+    /// pause must not overwrite the paused state late either.
+    pub(super) fn protected_paused(&self) -> bool {
+        self.hold().fact == Some((true, true))
     }
 
     /// Wait in the caller's time domain. The runtime supplies an elapsed

@@ -33,12 +33,17 @@ use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 
 /// The files that build or register the real plugins: the app. Only their test modules
 /// (`#[cfg(test)]`, `#[cfg(all(test, …))]`) are scanned.
-const APP: [&str; 4] = [
+const APP: [&str; 5] = [
     "src/app.rs",
     "src/lib.rs",
     "src/single_instance.rs",
     // D.4a T81: the recovery key's Copy, which builds arboard's clipboard.
     "src/secret_clip.rs",
+    // WI-980: the native approval notice's adapter, the app's only builder of the
+    // notification plugin (its `plugin()` is named by lib.rs's builder; its `bind`
+    // registers action handling before any show). Its test modules are scanned like
+    // any app file's.
+    "src/notifier/native_notice.rs",
 ];
 
 /// The app's builders of a real plugin. For the single-instance plugin, the type whose
@@ -104,6 +109,15 @@ const HANDLES: [(&str, &str); 2] = [
     ("tauri_plugin_clipboard_manager", "Clipboard"),
     ("tauri_plugin_opener", "Opener"),
 ];
+
+/// The ONE probe that may NAME a plugin crate outright: a function in its own test file
+/// that runs the real notification plugin inside an env-cleared child on a private bus
+/// the parent test owns and whose only address the child re-verifies (the file's docs —
+/// the same shape [`ALLOWED`] gives builders, none of which applies here: the probe
+/// builds no app builder, it registers the plugin on the mock runtime directly). The
+/// function must start with `sealed();`, so the seal stands before any plugin work, and
+/// the rest of its file stays scanned like any other.
+const CRATE_PROBES: [(&str, &str); 1] = [("tests/notifier_native_bus.rs", "notifier_bus_probe")];
 
 /// Every name of a real plugin in `src` that `file` (relative to the crate) may not make, with
 /// its line.
@@ -203,7 +217,8 @@ fn walk(file: &str, within: Option<&Body>, tokens: TokenStream, out: &mut Vec<(u
                 let builder = BUILDERS.contains(&name.as_str()) && !allowed(file, within, &name);
                 // D.4a T81: arboard reaches the owner's clipboard as the plugins do.
                 let krate = (name.starts_with("tauri_plugin_") || name == "arboard")
-                    && !names_a_handle(&name, &tokens[i + 1..]);
+                    && !names_a_handle(&name, &tokens[i + 1..])
+                    && !crate_probe_allowed(file, within);
                 if builder || krate {
                     out.push((ident.span().start().line, name));
                 }
@@ -227,6 +242,18 @@ fn allowed(file: &str, within: Option<&Body>, builder: &str) -> bool {
     ALLOWED.iter().any(|&(f, function, b, sealed)| {
         f == file && function == body.name && b == builder && (!sealed || body.sealed_first)
     })
+}
+
+/// Whether [`CRATE_PROBES`] lets the function `within`, in `file`, name a plugin crate:
+/// the exact function, in the exact file, and only when its first statement is
+/// `sealed();` — the seal precedes any plugin work.
+fn crate_probe_allowed(file: &str, within: Option<&Body>) -> bool {
+    let Some(body) = within else {
+        return false;
+    };
+    CRATE_PROBES
+        .iter()
+        .any(|&(f, function)| f == file && function == body.name && body.sealed_first)
 }
 
 /// A body whose first statement is `sealed();`.
@@ -294,15 +321,18 @@ fn only_the_app_builds_a_real_plugin() {
         "a real plugin outside the app:\n{}",
         found.join("\n")
     );
-    // The scan saw the files it guards: the rig, the probes, and the app's own.
+    // The scan saw the files it guards: the rig, the probes, the app's own,
+    // and WI-980's adapter and probe.
     for file in [
         "tests/common/mod.rs",
         "tests/common/plugins.rs",
         "tests/sealed_plugins.rs",
         "tests/single_instance.rs",
+        "tests/notifier_native_bus.rs",
         "src/app.rs",
         "src/lib.rs",
         "src/single_instance.rs",
+        "src/notifier/native_notice.rs",
     ] {
         assert!(
             files.iter().any(|p| p.ends_with(file)),
@@ -316,6 +346,15 @@ fn only_the_app_builds_a_real_plugin() {
         assert!(
             src.contains(&format!("fn {function}(")),
             "{file}: no fn {function}"
+        );
+    }
+    // The crate probe's allowance names a function that exists where it says, and it really
+    // starts with its seal — one renamed or unsealed would leave the crate name unguarded.
+    for (file, function) in CRATE_PROBES {
+        let src = fs::read_to_string(root.join(file)).unwrap();
+        assert!(
+            src.contains(&format!("fn {function}() {{\n    sealed();")),
+            "{file}: fn {function} does not start with sealed()"
         );
     }
 }

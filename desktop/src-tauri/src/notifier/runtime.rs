@@ -39,6 +39,13 @@ mod toggle;
 #[path = "runtime_lifetime.rs"]
 mod lifetime;
 
+/// WI-980's native approval-notice dispatch leaf: the after-publication
+/// hook's seam and the one gate that runs outside every lock.
+#[path = "runtime_notice.rs"]
+mod notice;
+
+pub use notice::{NoticeHook, NoticeOutcome, NoticePreference, NoticeTransport};
+
 #[cfg(test)]
 #[path = "runtime_lifetime_tests.rs"]
 mod lifetime_tests;
@@ -67,6 +74,7 @@ use super::cycle::{CycleRefusal, NotifierCycle};
 use super::inbox::{InboxError, StoreKey};
 use super::instance_lock::LockError;
 use super::service::{NotifierService, ServiceError};
+use super::words::ApprovalNotice;
 
 use control::RuntimeControl;
 
@@ -113,7 +121,9 @@ pub type NotifierSink = Box<dyn Fn(SinkEvent) + Send + Sync>;
 
 /// Everything the started thread needs, supplied once by lib.rs: the actual
 /// vault-bearing context, the shared registry, the prepared app-data root,
-/// the app's clock and the emit sink — carried, never read or opened.
+/// the app's clock and the emit sink — carried, never read or opened. The
+/// native approval-notice hook (WI-980) is injected beside it, once, by
+/// [`NotifierRuntime::set_notice_hook`] before this start.
 pub struct RuntimeStart {
     pub context: Context,
     pub registry: Arc<Registry>,
@@ -178,6 +188,9 @@ struct RuntimeInner {
     /// The start's emit sink, shared with the thread: a contact record's
     /// pulse hint goes through the actual sink, outside every guard.
     sink: Option<Arc<dyn Fn(SinkEvent) + Send + Sync>>,
+    /// The start's native approval-notice hook (WI-980): carried to the
+    /// thread, whose dispatches run outside every guard.
+    notice: Option<notice::NoticeHook>,
 }
 
 /// The honest fixed refusal when the thread itself could not be started.
@@ -246,6 +259,7 @@ impl NotifierRuntime {
                 scheduler_failed: false,
                 clock: None,
                 sink: None,
+                notice: None,
             }),
         }
     }
@@ -419,10 +433,10 @@ impl NotifierRuntime {
                 });
                 // A refusal is not numeric-current: the freshness goes with
                 // it (WI-902).
-                for event in self
-                    .control
-                    .commit(Some(info), Freshness::Unknown, None, None, None)
-                {
+                let publication =
+                    self.control
+                        .commit(Some(info), Freshness::Unknown, None, None, None);
+                for event in publication.events {
                     self.emit(event);
                 }
                 return Err(reason);
@@ -519,7 +533,7 @@ impl NotifierRuntime {
     /// publishes under the boundary; returns the caller's error.
     fn fail_start(&self) -> io::Error {
         self.hold().started = false;
-        self.control.commit(
+        let publication = self.control.commit(
             Some(self.state_info(NotifierState::StoreRefused {
                 reason: ui_error(START_FAILED),
             })),
@@ -528,6 +542,9 @@ impl NotifierRuntime {
             None,
             None,
         );
+        for event in publication.events {
+            self.emit(event);
+        }
         io::Error::other(START_FAILED)
     }
 
@@ -537,6 +554,22 @@ impl NotifierRuntime {
     fn simulated_spawn_failure(&self) -> io::Error {
         self.hold().started = true;
         self.fail_start()
+    }
+
+    /// The shell's one-time notice-hook injection (WI-980): the native
+    /// approval-notice transport and the fresh `osNotify` preference
+    /// reader, wired BEFORE [`Self::start`] in the production order — on
+    /// Linux the app-owned plugin adapter (`native_notice`), everywhere
+    /// else the explicit unavailable capability. A start without it runs
+    /// with the honest unavailable word. Answers whether the hook is
+    /// wired: a quit runtime refuses a late injection (false), never
+    /// resurrecting dispatch after the end.
+    pub fn set_notice_hook(&self, hook: NoticeHook) -> bool {
+        if self.control.quitting() {
+            return false;
+        }
+        self.hold().notice = Some(hook);
+        true
     }
 
     /// The tests' stand-in for the thread's own service handle, so the
@@ -721,7 +754,7 @@ impl NotifierRuntime {
             let fresh_epoch = self.control.pause_epoch();
             let deadline = match cycle.run_cycle() {
                 Ok(report) => {
-                    self.publish(
+                    let accepted = self.publish(
                         clock,
                         Some(&service),
                         Some(report.info),
@@ -729,6 +762,18 @@ impl NotifierRuntime {
                         Some(toggles_epoch),
                         Some(fresh_epoch),
                         sink,
+                    );
+                    // WI-980: the carried notices go to the native adapter
+                    // only after an ACCEPTED publication, outside every
+                    // guard, each target admitted immediately before its
+                    // own transport against the epochs this report
+                    // originated under and the facts of now — never from
+                    // a refused report and never by re-reading the Inbox.
+                    self.dispatch_approval_notices(
+                        accepted,
+                        toggles_epoch,
+                        fresh_epoch,
+                        &report.approval_notices,
                     );
                     report.deadline_ms
                 }
@@ -817,7 +862,10 @@ impl NotifierRuntime {
     /// current). `freshness` is the report's own presentation metadata
     /// (WI-902), `fresh_epoch` the protected-pause epoch it was sampled
     /// under — `None` for every non-report publisher, whose answer is
-    /// never numeric-current.
+    /// never numeric-current. Answers whether the answer was ACCEPTED
+    /// (WI-980): a quit, a stale toggle verdict or a stale pause verdict
+    /// refuses the info arm, and only an accepted answer's own caller
+    /// hook may run.
     fn publish(
         &self,
         clock: &Arc<dyn Clock>,
@@ -827,18 +875,133 @@ impl NotifierRuntime {
         epoch: Option<u64>,
         fresh_epoch: Option<u64>,
         sink: &Arc<dyn Fn(SinkEvent) + Send + Sync>,
-    ) {
+    ) -> bool {
         // The durable snapshot first, under no runtime guard.
         let snapshot = service.and_then(|service| service.snapshot(clock.now_ms()).ok());
-        let events = self.control.commit(
+        let publication = self.control.commit(
             info,
             freshness.unwrap_or(Freshness::Unknown),
             snapshot,
             epoch,
             fresh_epoch,
         );
-        for event in events {
+        for event in publication.events {
             sink(event);
         }
+        publication.accepted
+    }
+
+    /// WI-980's after-publication dispatch, on the one scheduler thread,
+    /// holding no guard: the carried notices of one accepted report go to
+    /// the injected native transport, one attempt per notice (the cycle
+    /// carries at most one per target), each outcome logged as its typed
+    /// unit. The publication's own acceptance admits the BATCH; each
+    /// target's admission is then decided immediately before its own
+    /// transport call, against the epochs its report ORIGINATED under and
+    /// the facts of NOW — a toggle write, a protected-pause entry (even
+    /// one already lifted), a standing pause, the quit, a disabled target
+    /// or an `osNotify` preference reading off since the sample sends
+    /// nothing. No transport is the explicit unavailable capability: the
+    /// word is said once per start, and nothing is invented in its place.
+    /// No re-read of the Inbox, no persistence, no re-render: the words
+    /// are WI-977's generic target/count-only B100, and a show is a QUEUE,
+    /// never a confirmed delivery — the bus arrival is the confirmation,
+    /// proven (never assumed) by the owned-private-bus gate.
+    fn dispatch_approval_notices(
+        &self,
+        accepted: bool,
+        toggles_epoch: u64,
+        pause_epoch: u64,
+        notices: &[ApprovalNotice],
+    ) {
+        if notices.is_empty() || !accepted {
+            return;
+        }
+        let hook = match self.hold().notice.clone() {
+            Some(hook) => hook,
+            None => return,
+        };
+        if !(hook.os_notify)() {
+            return;
+        }
+        let Some(transport) = hook.transport.clone() else {
+            if hook.take_unavailable_line() {
+                tracing::info!(
+                    capability = hook.capability(),
+                    "the native approval-notice route is unavailable; carried approval \
+                     notices are logged only"
+                );
+            }
+            return;
+        };
+        for notice in notices {
+            if !self.notice_admitted(toggles_epoch, pause_epoch, &notice.target, &hook) {
+                tracing::info!(
+                    target = %notice.target,
+                    "the approval notice's per-target admission refused"
+                );
+                continue;
+            }
+            match transport(notice) {
+                NoticeOutcome::Queued { id } => {
+                    tracing::info!(
+                        target = %notice.target,
+                        id,
+                        "the approval notice was queued for native delivery; the bus \
+                         arrival is the confirmation"
+                    );
+                }
+                NoticeOutcome::Unavailable(reason) => {
+                    tracing::warn!(
+                        target = %notice.target,
+                        reason,
+                        "the native approval-notice route answered unavailable"
+                    );
+                }
+                NoticeOutcome::Refused(why) => {
+                    tracing::warn!(
+                        target = %notice.target,
+                        why,
+                        "the native approval notice was refused"
+                    );
+                }
+            }
+        }
+    }
+
+    /// One target's admission, decided NOW — the very call before the
+    /// transport, holding no guard. `toggles_epoch` is the toggle verdict
+    /// epoch the report was computed under, `pause_epoch` the
+    /// protected-pause epoch its freshness was sampled under: either no
+    /// longer matching the control's CURRENT epoch means the world moved
+    /// since — a toggle write, or a protected-pause entry (one already
+    /// lifted again still moved its epoch) — and this report's notice is
+    /// a stale generation that sends nothing. A standing protected pause,
+    /// the quit, a target absent from or disabled in the published word,
+    /// and an `osNotify` preference reading off each refuse too. No
+    /// re-read of the Inbox, no store lock, no second admission record.
+    fn notice_admitted(
+        &self,
+        toggles_epoch: u64,
+        pause_epoch: u64,
+        target: &str,
+        hook: &NoticeHook,
+    ) -> bool {
+        if self.control.quitting()
+            || self.control.toggle_epoch() != toggles_epoch
+            || self.control.pause_epoch() != pause_epoch
+            || self.control.protected_paused()
+        {
+            return false;
+        }
+        let admitted_target = self
+            .control
+            .info()
+            .and_then(|info| info.targets.into_iter().find(|row| row.target == target))
+            .is_some_and(|row| row.enabled);
+        if !admitted_target {
+            return false;
+        }
+        (hook.os_notify)()
     }
 }

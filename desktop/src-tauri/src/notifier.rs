@@ -41,6 +41,12 @@ pub mod inbox;
 pub mod inputs;
 pub mod instance_lock;
 pub mod items;
+/// WI-980's app-owned native adapter: the one file beside the app's own
+/// that may name the real notification plugin (`tests/plugin_guard.rs`'s
+/// APP list) — bound by the shell's wiring before the notifier starts,
+/// proven end to end on an owned private bus by
+/// `tests/notifier_native_bus.rs`.
+pub mod native_notice;
 pub mod platform;
 pub mod pulse;
 pub mod reach;
