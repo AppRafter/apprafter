@@ -281,6 +281,10 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > With a file-backed test store, a new approval also reaches the Inbox while the window is
 > locked. A click on that notification leaves the lock screen visible. After unlocking,
 > the target opens only when the user chooses **Open** on the Inbox entry.
+> With a protected test store, the same fixture instead observed no target reads or
+> notifications for 75 seconds while the window was locked. After unlock the app
+> read the pending approval, wrote one Inbox entry and sent one notification.
+> The following poll added neither a second entry nor a second notification.
 >
 > On Linux, **Settings → Notifications → Notify about new approvals** controls system
 > notifications independently of the tray. Approvals found on the first check appear only

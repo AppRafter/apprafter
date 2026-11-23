@@ -679,6 +679,13 @@ file-backed test store, so polling continues while the window is locked. Clickin
 the notification must leave the lock screen visible. After unlocking, no target
 should be open until you choose **Open** on the saved Inbox entry.
 
+For the **protected store**, run `bun run check:d5:approvals:protected`. The app’s
+Security wizard protects a disposable store before the test locks the window. The
+fixture then adds an approval and watches for reads and notifications for longer
+than one polling interval. Both must stay at zero until unlock. After unlock,
+the approval must appear once in the Inbox, with one notification; the next
+poll must not add another of either.
+
 For the narrower protocol and Shell checks, run these from the same directory:
 
 ```sh

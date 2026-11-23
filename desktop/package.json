@@ -13,6 +13,7 @@
     "check:d5": "node scripts/check-d5-screens.mjs",
     "check:d5:approvals": "bash e2e/native/run-approval-journey.sh",
     "check:d5:approvals:locked": "bash e2e/native/run-approval-journey.sh locked",
+    "check:d5:approvals:protected": "bash e2e/native/run-approval-journey.sh protected",
     "tauri": "tauri"
   },
   "dependencies": {
