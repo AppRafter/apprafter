@@ -41,6 +41,17 @@ pub mod inbox;
 pub mod inputs;
 pub mod instance_lock;
 pub mod items;
+/// WI-990's macOS route: the same pinned app-owned notification plugin
+/// (2.7.*) as `native_notice` and `windows_notice`, as the macOS sender
+/// over the SAME generic post-commit hook and B100 words — refusing the
+/// development build (the plugin would borrow `com.apple.Terminal`'s
+/// permission there), requiring the running MAIN BUNDLE to identify
+/// AppRafter, and reading the real `UNUserNotificationCenter`
+/// authorization fresh for every send (never the desktop plugin's constant,
+/// never a prompt: the foreground ask is WI-991's). Kept beside them, not
+/// merged into them: each route owns its platform facts, and this one is a
+/// small module over the ONE shared bounded click table (`notice_routes`).
+pub mod macos_notice;
 /// WI-980's app-owned native adapter: the one file beside the app's own
 /// that may name the real notification plugin (`tests/plugin_guard.rs`'s
 /// APP list) — bound by the shell's wiring before the notifier starts,
@@ -59,6 +70,11 @@ pub mod notice_actions;
 /// episodes coalesce into. Pure arithmetic; no plugin name here
 /// (`tests/plugin_guard.rs`).
 pub mod notice_cutoff;
+/// WI-990's extraction: the ONE bounded consume-on-use click table both
+/// native routes share — neutral, pure memory, no plugin name here
+/// (`tests/plugin_guard.rs`). The Windows route keeps its own public path
+/// (`windows_notice::tracked::Tracked`); the macOS route uses this path.
+pub mod notice_routes;
 /// WI-987's withdrawal gate: the lock transition's one seam between the
 /// shell's lock hook and the adapter's withdrawal — at most one withdrawal
 /// per lock episode, a duplicate lock fact repeats nothing, the unlock

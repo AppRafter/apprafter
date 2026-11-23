@@ -292,7 +292,9 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > and the appearance of the tray still need desktop-session checks. The Windows sender
 > checks that a Start menu shortcut belongs to the running app and reads Windows’ notification
 > setting before each send. Display and click-through in an installed Windows build have not
-> yet been verified. On macOS this build saves the preference but does not send approval notifications.
+> yet been verified. The macOS sender checks authorization for the running AppRafter app
+> bundle. It does not use Terminal’s permission. Display and click-through in a Mac app
+> bundle have not yet been verified.
 > No installer is published yet, and the
 > system sign-in has not yet been checked by hand on real Windows, Mac and Linux
 > machines. Where a computer does not report screen locks or

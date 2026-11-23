@@ -500,7 +500,7 @@ describe('SettingsDialog', () => {
       await open(appInfo({ os }));
       expect(screen.getByRole('note').textContent).toBe(
         os === 'macos'
-          ? 'This build can save your preference, but does not send approval notifications on macOS.'
+          ? 'Approval notifications need permission for the AppRafter app in macOS System Settings. Display and click-through on a Mac have not yet been verified.'
           : 'Windows controls banner display. Delivery from an installed copy of AppRafter has not yet been verified.',
       );
     },

@@ -144,12 +144,42 @@ tauri-plugin-notification = "~2.7"
 windows = { version = "0.62", features = ["UI_Notifications", "Win32_Foundation", "Win32_Storage_EnhancedStorage", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# WI-990: the same pinned app-owned notification plugin as Linux's and
+# Windows' routes (`src/notifier/native_notice.rs`,
+# `src/notifier/windows_notice.rs`), this time as the macOS sender
+# (`src/notifier/macos_notice.rs`): Rust-side only, no webview capability,
+# the plugin's JS commands stay ungranted (capabilities/main.json5). The
+# 2.7.* minor already in the lock — no package is new; its macOS path rides
+# mac-notification-sys and names the app's own bundle id ONLY for a
+# non-development build (in dev it borrows com.apple.Terminal, which the
+# route refuses before anything is shown).
+tauri-plugin-notification = "~2.7"
 # The recovery key's Copy on macOS (D.4a O12, T81; ADR 0068 §3): the general pasteboard written
 # for this Mac only, so Universal Clipboard (Handoff) does not carry the key, and marked
 # concealed for clipboard history apps (src/secret_clip.rs). The versions arboard already links
 # (desktop/Cargo.lock), so no package is new.
 objc2-app-kit    = { version = "~0.3", default-features = false, features = ["std", "NSPasteboard"] }
-objc2-foundation = { version = "~0.3", default-features = false, features = ["std", "NSString"] }
+objc2-foundation = { version = "~0.3", default-features = false, features = ["std", "NSString", "NSBundle"] }
+# WI-990: the honest capability read for the approval-notice route
+# (`src/notifier/macos_notice.rs`) — the real `UNUserNotificationCenter`
+# authorization settings for THIS bundle, fresh for every send, one
+# non-prompting query (no authorization request is ever issued here; the
+# foreground prompt is WI-991's). The 0.3 minor is already in the lock, so
+# no package is new; `currentNotificationCenter` and the center's methods
+# ride the `UNUserNotificationCenter` feature, and with it these gate
+# exactly the generated bindings the read needs: `UNNotificationSettings`
+# the settings class and its `authorizationStatus` (with the
+# `UNAuthorizationStatus` constants), `block2` the completion-handler
+# block. `NSBundle` on the dependency above is the identity check.
+objc2-user-notifications = { version = "~0.3", default-features = false, features = ["std", "UNUserNotificationCenter", "UNNotificationSettings", "block2"] }
+# The completion-handler block the settings read rides (already in the lock
+# through the objc2 stack).
+block2 = "~0.6"
+# The ObjC-exception guard around Apple's documented throwing entry point
+# (`currentNotificationCenter` raises for a process outside an app bundle):
+# a raised exception answers Failed/unverified instead of crashing the
+# start or the send. The helper is already in the lock.
+objc2 = { version = "~0.6", default-features = false, features = ["std", "exception"] }
 
 [dev-dependencies]
 # The mock runtime for tests/ipc_mock.rs and tests/app_menu.rs.

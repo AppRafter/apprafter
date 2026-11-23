@@ -33,7 +33,7 @@ use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 
 /// The files that build or register the real plugins: the app. Only their test modules
 /// (`#[cfg(test)]`, `#[cfg(all(test, …))]`) are scanned.
-const APP: [&str; 6] = [
+const APP: [&str; 7] = [
     "src/app.rs",
     "src/lib.rs",
     "src/single_instance.rs",
@@ -49,6 +49,11 @@ const APP: [&str; 6] = [
     // `cfg(windows)`; its `bind` registers action handling before any show).
     // Its test modules are scanned like any app file's.
     "src/notifier/windows_notice.rs",
+    // WI-990: the macOS sibling route, the app's only other builder of the
+    // notification plugin (its `plugin()` is named by lib.rs's builder behind
+    // `cfg(target_os = "macos")`; its `bind` registers action handling before
+    // any show). Its test modules are scanned like any app file's.
+    "src/notifier/macos_notice.rs",
 ];
 
 /// The app's builders of a real plugin. For the single-instance plugin, the type whose
@@ -339,6 +344,7 @@ fn only_the_app_builds_a_real_plugin() {
         "src/single_instance.rs",
         "src/notifier/native_notice.rs",
         "src/notifier/windows_notice.rs",
+        "src/notifier/macos_notice.rs",
     ] {
         assert!(
             files.iter().any(|p| p.ends_with(file)),

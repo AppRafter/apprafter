@@ -693,6 +693,12 @@ not acquire notification permission from another installation. For a verified in
 the app reads the current Windows notification setting before each send, without prompting.
 Display and click-through still need a check on an installed Windows build.
 
+On macOS, only the AppRafter application bundle can send approval notifications. A development
+binary does not use Terminal’s notification permission. Before each send, the app checks
+the bundle’s current authorization without opening a permission prompt. If macOS has not
+already authorized notifications for AppRafter, it does not send one. Display and click-through
+from a Mac app bundle still need a native check.
+
 `scripts/test-osauth-linux.sh` tests Linux sign-in against a real polkit and PAM, and the OS
 session watch against real D-Bus daemons. Each case runs in a fresh Debian 13 container with
 its own D-Bus, polkitd and PAM, and touches nothing of your machine's polkit, D-Bus or PAM. The

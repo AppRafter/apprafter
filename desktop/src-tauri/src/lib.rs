@@ -181,6 +181,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // show. Rust-side only: no webview capability, as on Linux.
     #[cfg(target_os = "windows")]
     let builder = builder.plugin(crate::notifier::windows_notice::plugin());
+    // WI-990: the same app-owned plugin on macOS — the approval-notice
+    // route (`notifier::macos_notice`) registers it before anything can
+    // show. Rust-side only: no webview capability, as on Linux.
+    #[cfg(target_os = "macos")]
+    let builder = builder.plugin(crate::notifier::macos_notice::plugin());
     let builder = builder.setup({
         let data_dir = data_dir.clone();
         #[cfg(windows)]
@@ -430,7 +435,20 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         crate::notifier::notice_actions::activator(Arc::downgrade(&root)),
         shell.settings.os_notify_reader(),
     );
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    // WI-990: the macOS route binds the same way — the app-owned plugin
+    // adapter, the same activation sink and the fresh `osNotify` reader —
+    // after refusing the development build (the plugin would borrow
+    // `com.apple.Terminal`'s permission there) and requiring the running
+    // main bundle to identify AppRafter. The OS authorization is never a
+    // bind decision: an eligible bundle binds regardless of the initial
+    // answer, and every send reads it fresh, without prompting.
+    #[cfg(target_os = "macos")]
+    let notice = crate::notifier::macos_notice::bind(
+        app.handle(),
+        crate::notifier::notice_actions::activator(Arc::downgrade(&root)),
+        shell.settings.os_notify_reader(),
+    );
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     let notice = crate::notifier::runtime::NoticeHook::unavailable(
         "no native notice route is wired on this platform",
     );
@@ -1304,11 +1322,11 @@ mod tests {
         }
     }
 
-    /// WI-988: the Windows route is wired exactly like Linux's — its own
-    /// cfg'd plugin registration on the builder, its own cfg'd bind before
-    /// the notifier starts (after the install), and the platforms with no
-    /// route keep the explicit unavailable word behind a cfg that no
-    /// longer names Windows.
+    /// WI-988/WI-990: the Windows and macOS routes are wired exactly like
+    /// Linux's — each its own cfg'd plugin registration on the builder,
+    /// each its own cfg'd bind before the notifier starts (after the
+    /// install), and the platforms with no route keep the explicit
+    /// unavailable word behind a cfg that no longer names Windows or macOS.
     #[test]
     fn run_wires_the_windows_notice_route_like_the_linux_one() {
         let run = run_fn();
@@ -1334,8 +1352,10 @@ mod tests {
         };
         let linux_plugin = at(&["NativeNotices", "plugin"]);
         let windows_plugin = at(&["windows_notice", "plugin"]);
+        let macos_plugin = at(&["macos_notice", "plugin"]);
         let linux_bind = at(&["NativeNotices", "bind"]);
         let windows_bind = at(&["windows_notice", "bind"]);
+        let macos_bind = at(&["macos_notice", "bind"]);
         let install = stmts
             .iter()
             .position(|stmt| called(stmt).is_some_and(|(path, _)| path == ["app", "install"]))
@@ -1343,7 +1363,8 @@ mod tests {
         let started = at(&["set_notice_hook"]);
         // The unavailable word's statements: the Linux bind's own refusal
         // arm, then the platforms-without-a-route fallback — which, since
-        // WI-988, must no longer cover Windows.
+        // WI-988 and WI-990, must cover neither Windows nor macOS (each of
+        // those binds answers its own refusal words directly).
         let unavailable: Vec<usize> = stmts
             .iter()
             .enumerate()
@@ -1362,30 +1383,42 @@ mod tests {
             "the Windows plugin rides its own cfg"
         );
         assert_eq!(
+            cfgs(&stmts[macos_plugin]),
+            ["target_os = \"macos\""],
+            "the macOS plugin rides its own cfg"
+        );
+        assert_eq!(
             cfgs(&stmts[windows_bind]),
             ["target_os = \"windows\""],
             "the Windows bind rides its own cfg"
+        );
+        assert_eq!(
+            cfgs(&stmts[macos_bind]),
+            ["target_os = \"macos\""],
+            "the macOS bind rides its own cfg"
         );
         assert_eq!(
             cfgs(&stmts[fallback])
                 .iter()
                 .map(|tokens| tokens.replace(' ', ""))
                 .collect::<Vec<_>>(),
-            ["not(any(target_os=\"linux\",target_os=\"windows\"))"],
-            "the fallback no longer covers Windows"
+            ["not(any(target_os=\"linux\",target_os=\"windows\",target_os=\"macos\"))"],
+            "the fallback no longer covers Windows or macOS"
         );
         assert!(
             linux_plugin < windows_plugin
-                && windows_plugin < install
+                && windows_plugin < macos_plugin
+                && macos_plugin < install
                 && install < linux_bind
                 && linux_bind < windows_bind
-                && windows_bind < fallback
+                && windows_bind < macos_bind
+                && macos_bind < fallback
                 && fallback < started,
-            "both plugins register before the app is built; both binds decide after the \
+            "the plugins register before the app is built; the binds decide after the \
              install and before the hook is set: linux plugin at {linux_plugin}, windows \
-             plugin at {windows_plugin}, the install at {install}, linux bind at \
-             {linux_bind}, windows bind at {windows_bind}, the fallback at {fallback}, \
-             set_notice_hook at {started}"
+             plugin at {windows_plugin}, macOS plugin at {macos_plugin}, the install at \
+             {install}, linux bind at {linux_bind}, windows bind at {windows_bind}, macOS \
+             bind at {macos_bind}, the fallback at {fallback}, set_notice_hook at {started}"
         );
     }
 
