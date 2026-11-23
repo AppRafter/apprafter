@@ -317,7 +317,12 @@ pub(crate) mod tests {
     /// id each time.
     #[test]
     fn a_look_reads_the_vault_id_on_disk() {
-        for change in ["same-generation rewrite", "another vault", "no vault", "not a vault"] {
+        for change in [
+            "same-generation rewrite",
+            "another vault",
+            "no vault",
+            "not a vault",
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let made = locked_store(dir.path(), &[("prod", None)]);
             let store = StoreBinding {
