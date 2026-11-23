@@ -271,7 +271,13 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > card insets). The gate covers
 > the browser app on mocked data only — the native tray, OS notifications and real sign-in
 > are verified separately — and the WebKit browser projects run only where Playwright's own
-> browsers are installed.
+> browsers are installed. On Linux the native reads behind these screens have also been
+> walked in one real WebView build, making real reads through kubectl against a Kubernetes
+> API served on a loopback fixture (a synthetic target store; no live cluster, no kind
+> cluster and no real RBAC in the path): a Forbidden platform read keeps the unrelated
+> sections' current facts on screen, an Unauthorized response is shown as refused
+> credentials rather than an unreachable cluster, and when access is restored the fresh
+> platform version returns in the same tab, without a restart.
 > The notifier's single-writer lock releases in its owning process, so a fork-inherited copy
 > of its file handle can no longer keep the lock held after the app is gone.
 > Native-app acceptance now covers the Inbox and read state on Linux: in an actual

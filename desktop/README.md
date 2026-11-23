@@ -797,6 +797,29 @@ than one polling interval. Both must stay at zero until unlock. After unlock,
 the approval must appear once in the Inbox, with one notification; the next
 poll must not add another of either.
 
+For the **Overview access** walk, run `bun run check:d5:access` from `desktop/`
+in the desktop development shell with the locked dependencies installed. The
+check builds the frontend and a `test-build` app (never `tauri dev` and never
+a regular build, which have no fixture authentication), then drives one real
+WebView on its own virtual display and private D-Bus: unlock, open the fixture
+target with its ordinary **Open** button, and the Overview first shows fresh
+data — a Platform card with "Current version 0.2.81", Backups "Not enabled",
+healthy applications, no access panel. The fixture then refuses only the
+platform read with a real HTTP 403: the Platform card localizes the refusal
+("was not read", "Forbidden") and the Applications card switches to a newly
+held marker the baseline never showed — a real re-read, with no access panel
+and no offline wording. A real HTTP 401 replaces the cards with the
+refused-credentials panel — the target "refused this computer’s credentials",
+the cached-kubeconfig guidance, kubectl's own Unauthorized words in the
+detail, **Retry** and **Run doctor** — and never an offline classification.
+When access is restored, the same tab shows fresh data again (a distinct
+"Current version 0.2.82") and the panel is gone, without a restart. The reads
+run the app's own read path and the real pinned kubectl against a fake
+Kubernetes API on a loopback port: no kind cluster, no real RBAC integration,
+no live cluster or ambient credentials, no network beyond that listener.
+Screenshots and per-stage results land under `e2e/native/.artifacts/`; the
+check's exit is its verdict. It covers Linux only.
+
 For the narrower protocol and Shell checks, run these from the same directory:
 
 ```sh
