@@ -12,6 +12,7 @@
     "e2e": "npx --no-install playwright test -c e2e/playwright.config.ts",
     "check:d5": "node scripts/check-d5-screens.mjs",
     "check:d5:approvals": "bash e2e/native/run-approval-journey.sh",
+    "check:d5:approvals:locked": "bash e2e/native/run-approval-journey.sh locked",
     "tauri": "tauri"
   },
   "dependencies": {

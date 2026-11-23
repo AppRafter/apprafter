@@ -31,6 +31,53 @@ export const LOCK_FIELD = 'form.lock-password-row input';
 export const LOCK_SCREEN = 'main.lock-screen';
 const ENTER = '\uE007';
 
+/** Every JSONL line of an owned evidence file, best-effort ([] when absent). */
+export function readJsonl(file) {
+  try {
+    return fs
+      .readFileSync(file, 'utf8')
+      .split('\n')
+      .filter((line) => line.trim() !== '')
+      .flatMap((line) => {
+        try {
+          return [JSON.parse(line)];
+        } catch {
+          return [];
+        }
+      });
+  } catch {
+    return [];
+  }
+}
+
+/** The bus helper's stop: its stop file, a bounded exit wait, then TERM, then KILL. */
+export async function stopBusRole(child, stopFile) {
+  try {
+    fs.writeFileSync(stopFile, 'stop\n', { mode: 0o600 });
+  } catch {
+    /* the stop file may already be gone with the bus dir */
+  }
+  const exited = await new Promise((resolve) => {
+    const timer = setTimeout(() => resolve('timeout'), 3_000);
+    child.once('exit', (code) => {
+      clearTimeout(timer);
+      resolve(`exit ${code}`);
+    });
+  });
+  if (exited !== 'timeout') return exited;
+  const term = await new Promise((resolve) => {
+    const timer = setTimeout(() => resolve('timeout'), 2_000);
+    child.once('exit', (code) => {
+      clearTimeout(timer);
+      resolve(`exit after TERM ${code}`);
+    });
+    child.kill('SIGTERM');
+  });
+  if (term !== 'timeout') return term;
+  child.kill('SIGKILL');
+  return 'SIGKILL';
+}
+
 /** The journey's environment: an explicit ALLOWLIST over the ambient process
     env plus the four fixture variables — never a blanket spread. Inherited
     ambient services and credentials (any inherited DBUS_SESSION_BUS_ADDRESS,

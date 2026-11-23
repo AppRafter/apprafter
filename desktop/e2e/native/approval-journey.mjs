@@ -43,8 +43,10 @@ import {
   LOCK_FIELD,
   LOCK_SCREEN,
   ownedAddressOf,
+  readJsonl,
   startAppSession,
   startBusDriverGroup,
+  stopBusRole,
   stopGroup,
   waitFor,
   writeBusConf,
@@ -123,24 +125,6 @@ function parseArgs(argv) {
     }
   }
   return { application, busHelper };
-}
-
-function readJsonl(file) {
-  try {
-    return fs
-      .readFileSync(file, 'utf8')
-      .split('\n')
-      .filter((line) => line.trim() !== '')
-      .flatMap((line) => {
-        try {
-          return [JSON.parse(line)];
-        } catch {
-          return [];
-        }
-      });
-  } catch {
-    return [];
-  }
 }
 
 async function main() {
@@ -814,34 +798,6 @@ return JSON.stringify({
     console.log(`evidence: ${evidence}`);
   }
   process.exit(exitCode);
-}
-
-/** The helper's stop: its stop file, a bounded exit wait, then TERM, then KILL. */
-async function stopBusRole(child, stopFile) {
-  try {
-    fs.writeFileSync(stopFile, 'stop\n', { mode: 0o600 });
-  } catch {
-    /* the stop file may already be gone with the bus dir */
-  }
-  const exited = await new Promise((resolve) => {
-    const timer = setTimeout(() => resolve('timeout'), 3_000);
-    child.once('exit', (code) => {
-      clearTimeout(timer);
-      resolve(`exit ${code}`);
-    });
-  });
-  if (exited !== 'timeout') return exited;
-  const term = await new Promise((resolve) => {
-    const timer = setTimeout(() => resolve('timeout'), 2_000);
-    child.once('exit', (code) => {
-      clearTimeout(timer);
-      resolve(`exit after TERM ${code}`);
-    });
-    child.kill('SIGTERM');
-  });
-  if (term !== 'timeout') return term;
-  child.kill('SIGKILL');
-  return 'SIGKILL';
 }
 
 await main();

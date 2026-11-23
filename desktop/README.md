@@ -673,6 +673,12 @@ the notification’s click must open the issuing target’s **Approvals** sectio
 must leave exactly one Inbox approval and one system notification. Screenshots and the
 per-run results are written under `e2e/native/.artifacts/`.
 
+To test what happens when a notification arrives while AppRafter is locked, run
+`bun run check:d5:approvals:locked` from the same directory. This check uses a
+file-backed test store, so polling continues while the window is locked. Clicking
+the notification must leave the lock screen visible. After unlocking, no target
+should be open until you choose **Open** on the saved Inbox entry.
+
 For the narrower protocol and Shell checks, run these from the same directory:
 
 ```sh

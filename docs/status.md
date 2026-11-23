@@ -278,6 +278,9 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > one generic notification; its click signal opens the issuing target’s **Approvals** section
 > in the window. The next poll of the unchanged plan adds no Inbox entry or notification.
 > The test uses an isolated display and a test notification service, not a visible Plasma banner.
+> With a file-backed test store, a new approval also reaches the Inbox while the window is
+> locked. A click on that notification leaves the lock screen visible. After unlocking,
+> the target opens only when the user chooses **Open** on the Inbox entry.
 >
 > On Linux, **Settings → Notifications → Notify about new approvals** controls system
 > notifications independently of the tray. Approvals found on the first check appear only
