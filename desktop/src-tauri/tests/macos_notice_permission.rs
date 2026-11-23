@@ -26,9 +26,12 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use apprafter_desktop::notice_permission::{Facts, Foreground};
+use apprafter_desktop::notice_permission::{Facts, Foreground, take_decision};
+use apprafter_desktop::ops::SystemClock;
+use apprafter_desktop::settings::SettingsStore;
 use apprafter_desktop_ipc::{
-    NoticePermission, NoticePermissionOutcome, ALLOWED_WHILE_LOCKED, COMMANDS,
+    NoticePermission, NoticePermissionIntroduction, NoticePermissionOutcome, Settings,
+    ALLOWED_WHILE_LOCKED, COMMANDS,
 };
 
 fn facts(eligible: bool, visible: bool, os_notify: bool) -> Facts {
@@ -437,6 +440,210 @@ fn a_late_visibility_loss_refuses_the_ask_and_releases_the_flight() {
     assert_eq!(reads.load(Ordering::SeqCst), 3);
 }
 
+/// The WI-997 take's real native decision, over the stand-in bridge and a
+/// REAL store in an owned tempdir — the very [`take_decision`] the
+/// command body runs, with stand-ins standing in for the OS read only.
+/// No webview, no React: the shell itself refuses an ineligible route, a
+/// hidden main window, the preference off, any OS state but
+/// `not_determined`, and a fact that moves after the delayed read —
+/// and claims the offer, once per installation, only when everything
+/// holds, with the osNotify fact re-read inside the store's writer lock.
+
+/// A fresh store over an owned directory: the settings the decision
+/// claims into (`osNotify` on by default), and the file a restart reads.
+fn fresh_store() -> (tempfile::TempDir, SettingsStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SettingsStore::load(dir.path(), &SystemClock);
+    (dir, store)
+}
+
+#[test]
+fn the_take_claims_once_for_an_eligible_not_determined_unlock_and_persists_the_claim() {
+    let (_dir, store) = fresh_store();
+    let (bridge, _state, reads, asks) = stand_in(NoticePermission::NotDetermined, Vec::new());
+    let answer =
+        take_decision(&bridge, passing_facts(), || store.offer_notice_permission_introduction(), || false)
+            .unwrap();
+    assert_eq!(
+        answer,
+        NoticePermissionIntroduction {
+            show_introduction: true
+        },
+        "THIS call durably claimed the offer"
+    );
+    assert!(store.notice_permission_introduction_offered());
+    assert_eq!(store.get().os_notify, true, "osNotify untouched");
+    // The restart: a fresh store over the same directory keeps the claim,
+    // and the next take — same eligible facts — claims nothing.
+    let reloaded = SettingsStore::load(_dir.path(), &SystemClock);
+    assert!(reloaded.notice_permission_introduction_offered());
+    let answer = take_decision(
+        &bridge,
+        passing_facts(),
+        || reloaded.offer_notice_permission_introduction(),
+        || false,
+    )
+    .unwrap();
+    assert_eq!(
+        answer,
+        NoticePermissionIntroduction {
+            show_introduction: false
+        },
+        "already claimed: the webview introduces nothing"
+    );
+    // One deciding read per take; the OS was never asked — the stand-in's
+    // empty ask script would have panicked.
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    assert_eq!(asks.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn the_take_refuses_a_hidden_main_the_preference_off_or_an_ineligible_route_before_anything_is_read() {
+    for (what, these_facts) in [
+        ("a hidden main window", facts(true, false, true)),
+        ("the preference off", facts(true, true, false)),
+        ("an unsupported route or bundle", facts(false, true, true)),
+    ] {
+        let (_dir, store) = fresh_store();
+        let (bridge, _state, reads, asks) = stand_in(NoticePermission::NotDetermined, Vec::new());
+        let answer = take_decision(
+            &bridge,
+            these_facts,
+            || store.offer_notice_permission_introduction(),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(
+            answer,
+            NoticePermissionIntroduction {
+                show_introduction: false
+            },
+            "{what}"
+        );
+        assert!(
+            !store.notice_permission_introduction_offered(),
+            "{what}: nothing was written"
+        );
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "{what}: refused before anything was read"
+        );
+        assert_eq!(asks.load(Ordering::SeqCst), 0, "{what}: never asked");
+    }
+}
+
+#[test]
+fn the_take_refuses_any_os_state_but_not_determined_and_never_asks() {
+    for state in [
+        NoticePermission::Denied,
+        NoticePermission::Authorized,
+        NoticePermission::Quiet,
+        NoticePermission::Unknown,
+        NoticePermission::Unsupported,
+    ] {
+        let (_dir, store) = fresh_store();
+        let (bridge, _state, reads, asks) = stand_in(state, Vec::new());
+        let answer = take_decision(
+            &bridge,
+            passing_facts(),
+            || store.offer_notice_permission_introduction(),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(
+            answer,
+            NoticePermissionIntroduction {
+                show_introduction: false
+            },
+            "{state:?}: already answered — no introduction, no claim"
+        );
+        assert!(!store.notice_permission_introduction_offered(), "{state:?}");
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "{state:?}: the deciding read");
+        assert_eq!(
+            asks.load(Ordering::SeqCst),
+            0,
+            "{state:?}: the OS was never asked"
+        );
+    }
+}
+
+/// The mutable facts are re-asked after the possibly delayed read: a
+/// window that hid or a lock refuses the claim — the claim closure never
+/// runs at all.
+#[test]
+fn a_fact_that_moves_after_the_delayed_read_refuses_the_claim() {
+    let (_dir, store) = fresh_store();
+    let (bridge, _state, reads, asks) = stand_in(NoticePermission::NotDetermined, Vec::new());
+    let answer = take_decision(
+        &bridge,
+        passing_facts(),
+        || panic!("the claim ran past a refused transition"),
+        || true,
+    )
+    .unwrap();
+    assert_eq!(
+        answer,
+        NoticePermissionIntroduction {
+            show_introduction: false
+        }
+    );
+    assert!(!store.notice_permission_introduction_offered());
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert_eq!(asks.load(Ordering::SeqCst), 0);
+}
+
+/// The osNotify fact is re-read INSIDE the store's writer lock: a save
+/// that lands while the read ran — the preference off by the time the
+/// claim's lock holds — refuses the claim without writing anything.
+#[test]
+fn a_preference_that_turns_off_before_the_claim_refuses_inside_the_writer_lock() {
+    let (_dir, store) = fresh_store();
+    let (bridge, _state, _reads, asks) = stand_in(NoticePermission::NotDetermined, Vec::new());
+    let answer = take_decision(
+        &bridge,
+        passing_facts(),
+        || {
+            // The save that lands "while the read ran".
+            store
+                .set(Settings {
+                    os_notify: false,
+                    ..Settings::default()
+                })
+                .unwrap();
+            store.offer_notice_permission_introduction()
+        },
+        || false,
+    )
+    .unwrap();
+    assert_eq!(
+        answer,
+        NoticePermissionIntroduction {
+            show_introduction: false
+        },
+        "the in-lock osNotify re-read refused the claim"
+    );
+    assert!(!store.notice_permission_introduction_offered(), "no marker");
+    assert!(!store.get().os_notify);
+    assert_eq!(asks.load(Ordering::SeqCst), 0);
+}
+
+/// An erroring claim stays the error it is — a degraded settings file
+/// refuses to be written over — and nothing is marked: the caller stays
+/// silent, and no false positive is possible.
+#[test]
+fn an_erroring_claim_stays_the_error_and_marks_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("dir");
+    std::fs::write(&dir, "x").unwrap();
+    let store = SettingsStore::load(&dir, &SystemClock);
+    let (bridge, _state, _reads, asks) = stand_in(NoticePermission::NotDetermined, Vec::new());    let result =
+        take_decision(&bridge, passing_facts(), || store.offer_notice_permission_introduction(), || false);
+    assert!(result.is_err(), "{result:?}");
+    assert!(!store.notice_permission_introduction_offered());
+    assert_eq!(asks.load(Ordering::SeqCst), 0);
+}
+
 /// The honesty guards no macOS compiler could check here, read from the
 /// bridge's sources: the real ask named exactly once, in the bridge's own
 /// macOS wiring — never in the send route the background cycle drives,
@@ -491,9 +698,15 @@ fn the_bridge_s_sources_stay_honest() {
         "the read command's body calls the read"
     );
 
-    // The wrapper pair, MAIN-only by the same label check the tray
-    // handshake uses.
-    for command in ["notice_permission_read", "notice_permission_request"] {
+    // The wrapper trio, MAIN-only by the same label check the tray
+    // handshake uses — the pair (WI-993) and the introduction take beside
+    // them (WI-997), which answers the store's own marker and must never
+    // reach the read or the ask.
+    for command in [
+        "notice_permission_read",
+        "notice_permission_request",
+        "notice_permission_introduction_take",
+    ] {
         let start = commands
             .find(&format!("pub async fn {command}"))
             .expect("the command wrapper exists");
@@ -511,6 +724,24 @@ fn the_bridge_s_sources_stay_honest() {
             "{command} refuses a foreign webview with the codeless safe word"
         );
     }
+    // The take's body reaches only the store: no read, no ask, no OS
+    // service — the marker is persistence alone.
+    let take_start = commands
+        .find("pub async fn notice_permission_introduction_take")
+        .expect("the take command is registered in commands.rs");
+    let take_end = commands[take_start..]
+        .find("\n#[cfg(test)]")
+        .map(|end| take_start + end)
+        .unwrap_or(commands.len());
+    let take_body = &commands[take_start..take_end];
+    assert!(
+        take_body.contains("take_introduction"),
+        "the take command's body calls the store's offer"
+    );
+    assert!(
+        !take_body.contains("request_foreground") && !take_body.contains("read_foreground"),
+        "the take command's body reaches the read or the ask"
+    );
 
     // The app registers the pair and manages the bridge.
     assert!(
@@ -528,6 +759,11 @@ fn the_bridge_s_sources_stay_honest() {
     assert!(COMMANDS.contains(&"notice_permission_request"));
     assert!(!ALLOWED_WHILE_LOCKED.contains(&"notice_permission_read"));
     assert!(!ALLOWED_WHILE_LOCKED.contains(&"notice_permission_request"));
+    // The introduction take (WI-997) rides the same registry: registered,
+    // and never answered while locked — the offer belongs to the same
+    // mounted, unlocked window as the pair.
+    assert!(COMMANDS.contains(&"notice_permission_introduction_take"));
+    assert!(!ALLOWED_WHILE_LOCKED.contains(&"notice_permission_introduction_take"));
 
     // No constant permission answer, no Terminal borrowing, no shell, no
     // SDK tool, no desktop probe, no poll, no sleep: the bridge asks the

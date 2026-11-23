@@ -20,7 +20,7 @@
 //! reader sees the old file or the new one, never a partial write) with mode 0600, as pretty
 //! JSON with a trailing newline, always under [`Settings::CURRENT_VERSION`].
 //!
-//! Beside those settings the file carries one field of this store's own, `closeToTrayNoticeSeen`
+//! Beside those settings the file carries two fields of this store's own. `closeToTrayNoticeSeen`
 //! (default false): the first-close explanation was acknowledged. It is internal on purpose —
 //! no user preference, no part of the frozen [`Settings`] wire type, never sent to or read from
 //! the webview; see [`Stored`]. [`set`](SettingsStore::set) keeps the flag it already holds,
@@ -30,6 +30,18 @@
 //! unreadable or an unreadable-at-all file — the file in place is not the settings in use, so
 //! the mark refuses rather than replace those bytes; an explicit [`set`](SettingsStore::set),
 //! which replaces the file and clears the notice, is what lets it through again.
+//!
+//! `noticePermissionIntroductionOffered` (default false) is the second internal field
+//! (WI-997): the first-unlock notification-permission introduction was offered on this
+//! installation. It lives beside the settings exactly like `closeToTrayNoticeSeen` — no
+//! user preference, no part of the frozen [`Settings`] wire type, never sent to or read
+//! from the webview — so a stale settings save cannot undo it, an ordinary read cannot
+//! re-arm it, and only
+//! [`offer_notice_permission_introduction`](SettingsStore::offer_notice_permission_introduction)
+//! turns it on, with the same lock, the same atomic replace, the same refuse-while-the-notice-
+//! stands rule and the same all-or-nothing rule; a file that cannot be read as the settings
+//! reads as unoffered — nothing suppresses the introduction that the disk does not plainly
+//! say was offered.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -46,11 +58,12 @@ use crate::ops::Clock;
 pub const FILE_NAME: &str = "settings.json";
 
 /// What the file holds: the settings the webview knows, flattened at the top level exactly as
-/// [`Settings`] writes them, plus one field of this store's own.
+/// [`Settings`] writes them, plus two fields of this store's own.
 ///
-/// `closeToTrayNoticeSeen` is internal — no user preference, no part of the frozen wire type,
-/// never sent to or read from the webview. A file without it is simply unmarked (the default),
-/// which is why an older `settings.json` loads without a notice and without a write.
+/// `closeToTrayNoticeSeen` and `noticePermissionIntroductionOffered` are internal — no user
+/// preference, no part of the frozen wire type, never sent to or read from the webview. A file
+/// without either is simply unmarked (the default), which is why an older `settings.json`
+/// loads without a notice and without a write.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Stored {
@@ -60,6 +73,12 @@ struct Stored {
     /// restarts and preference saves without widening [`Settings`].
     #[serde(default)]
     close_to_tray_notice_seen: bool,
+    /// The first-unlock notification-permission introduction was offered (WI-997); kept
+    /// beside the settings like `closeToTrayNoticeSeen`, so it survives restarts, and
+    /// [`SettingsStore::set`] writes it back unchanged, whatever the webview's stale
+    /// [`Settings`] say.
+    #[serde(default)]
+    notice_permission_introduction_offered: bool,
 }
 
 /// The two tray close facts, one coherent copy: whether close-to-tray is on, and whether
@@ -102,6 +121,13 @@ struct Inner {
     /// which cannot carry it: [`SettingsStore::set`] writes it back unchanged, whatever the
     /// webview's stale [`Settings`] say.
     notice_seen: bool,
+    /// Internal only (WI-997): the first-unlock notification-permission
+    /// introduction was offered on this installation. Kept beside `current` in
+    /// [`Stored`], which cannot carry it: [`SettingsStore::set`] writes it back
+    /// unchanged, whatever the webview's stale [`Settings`] say, and no load or
+    /// read ever changes it — nothing can silently re-arm or silently clear the
+    /// introduction.
+    introduction_offered: bool,
     /// What the owner should know about the file as it was loaded; cleared once a change
     /// has replaced that file.
     notice: Option<String>,
@@ -122,11 +148,17 @@ impl SettingsStore {
     /// Read `<dir>/settings.json`. `clock` names the file an unreadable one is moved to.
     pub fn load(dir: &Path, clock: &dyn Clock) -> Self {
         let path = dir.join(FILE_NAME);
-        let (current, notice_seen, notice) = match read(&path) {
-            Read::Missing => (Settings::default(), false, None),
-            Read::Loaded(stored) => (stored.settings, stored.close_to_tray_notice_seen, None),
+        let (current, notice_seen, introduction_offered, notice) = match read(&path) {
+            Read::Missing => (Settings::default(), false, false, None),
+            Read::Loaded(stored) => (
+                stored.settings,
+                stored.close_to_tray_notice_seen,
+                stored.notice_permission_introduction_offered,
+                None,
+            ),
             Read::Newer(version) => (
                 Settings::default(),
+                false,
                 false,
                 Some(format!(
                     "{FILE_NAME} is version {version}, newer than this AppRafter reads \
@@ -148,11 +180,12 @@ impl SettingsStore {
                          overwrites it."
                     ),
                 };
-                (Settings::default(), false, Some(notice))
+                (Settings::default(), false, false, Some(notice))
             }
             // Not moved: nothing says the settings in it are bad.
             Read::Inaccessible(error) => (
                 Settings::default(),
+                false,
                 false,
                 Some(format!(
                     "{FILE_NAME} could not be read ({error}); defaults are in use. The file was \
@@ -172,6 +205,7 @@ impl SettingsStore {
             inner: Mutex::new(Inner {
                 current,
                 notice_seen,
+                introduction_offered,
                 notice,
             }),
             projection,
@@ -184,8 +218,9 @@ impl SettingsStore {
 
     /// Save `settings` and make them current; on an error neither the file nor the current
     /// settings change. The `version` given is ignored: this build writes its own. The
-    /// internal `closeToTrayNoticeSeen` is the one the store already holds — a `Settings`
-    /// cannot carry it — so the webview's stale copy never clears the acknowledgement.
+    /// internal `closeToTrayNoticeSeen` and `noticePermissionIntroductionOffered` are the
+    /// ones the store already holds — a `Settings` cannot carry them — so the webview's
+    /// stale copy never clears either acknowledgement or re-arms the introduction.
     pub fn set(&self, settings: Settings) -> Result<(), DesktopError> {
         let settings = Settings {
             version: Settings::CURRENT_VERSION,
@@ -197,6 +232,7 @@ impl SettingsStore {
         let stored = Stored {
             settings,
             close_to_tray_notice_seen: inner.notice_seen,
+            notice_permission_introduction_offered: inner.introduction_offered,
         };
         let mut bytes = serde_json::to_vec_pretty(&stored)
             .map_err(|e| DesktopError::Internal(format!("settings did not serialise: {e}")))?;
@@ -223,6 +259,68 @@ impl SettingsStore {
     /// succeeded, or a file that said so was loaded.
     pub fn close_to_tray_notice_seen(&self) -> bool {
         self.lock().notice_seen
+    }
+
+    /// Whether the first-unlock notification-permission introduction has been offered on
+    /// this installation (WI-997); false until
+    /// [`offer_notice_permission_introduction`](Self::offer_notice_permission_introduction)
+    /// has succeeded, or a file that said so was loaded. Only the offer ever sets it, and
+    /// no preference save, load or read ever clears it — nothing can silently re-arm or
+    /// silently clear the introduction.
+    pub fn notice_permission_introduction_offered(&self) -> bool {
+        self.lock().introduction_offered
+    }
+
+    /// The first-unlock introduction's one offer (WI-997): claims the
+    /// introduction for this installation — `noticePermissionIntroductionOffered:
+    /// true` beside the settings as they are now, written through the same
+    /// atomic replace, under the same lock and with the same rule as
+    /// [`set`](Self::set) — on an error neither the file nor the flag
+    /// change, so a failed offer never marks anything in memory. The
+    /// answer is the claim's own fact: `Ok(true)` only when THIS call did
+    /// the claiming (the marker was unset and is now durably set);
+    /// `Ok(false)` when the marker was already set (this call claims
+    /// nothing, nothing is written) or when the CURRENT `osNotify`
+    /// preference is off — re-read INSIDE this writer lock, so a save that
+    /// landed between the caller's fact and this lock refuses the claim
+    /// without writing. While the load left a [`notice`](Self::notice),
+    /// the file in place is not the settings in use (a newer, an
+    /// unreadable or an unreadable-at-all file): the offer refuses rather
+    /// than replace those bytes, and stays an error until an explicit
+    /// [`set`](Self::set) — which replaces the file and clears the notice
+    /// — has happened. No preference save, load or read ever clears the
+    /// marker, so nothing can silently re-arm the introduction.
+    pub fn offer_notice_permission_introduction(&self) -> Result<bool, DesktopError> {
+        let mut inner = self.lock();
+        if inner.introduction_offered {
+            return Ok(false);
+        }
+        // The CURRENT osNotify preference, read inside this writer lock:
+        // the offer belongs to the notice-permission introduction, and a
+        // preference that has gone off — however recently — is no ground
+        // to claim it. The read and the write share this lock with
+        // [`set`](Self::set), so the fact and the marker it guards are
+        // always one committed state.
+        if !inner.current.os_notify {
+            return Ok(false);
+        }
+        if let Some(notice) = inner.notice.as_ref() {
+            return Err(DesktopError::SettingsIo(format!(
+                "the first-unlock introduction was not marked: {notice}"
+            )));
+        }
+        let stored = Stored {
+            settings: inner.current.clone(),
+            close_to_tray_notice_seen: inner.notice_seen,
+            notice_permission_introduction_offered: true,
+        };
+        let mut bytes = serde_json::to_vec_pretty(&stored)
+            .map_err(|e| DesktopError::Internal(format!("settings did not serialise: {e}")))?;
+        bytes.push(b'\n');
+        save(&self.path, &bytes)
+            .map_err(|e| DesktopError::SettingsIo(format!("{}: {e}", self.path.display())))?;
+        inner.introduction_offered = true;
+        Ok(true)
     }
 
     /// The tray's close facts as one coherent read — the projection the load found or
@@ -277,6 +375,7 @@ impl SettingsStore {
         let stored = Stored {
             settings: inner.current.clone(),
             close_to_tray_notice_seen: true,
+            notice_permission_introduction_offered: inner.introduction_offered,
         };
         let mut bytes = serde_json::to_vec_pretty(&stored)
             .map_err(|e| DesktopError::Internal(format!("settings did not serialise: {e}")))?;
@@ -335,6 +434,7 @@ fn read(path: &Path) -> Read {
                 ..stored.settings
             },
             close_to_tray_notice_seen: stored.close_to_tray_notice_seen,
+            notice_permission_introduction_offered: stored.notice_permission_introduction_offered,
         }),
         Err(e) => Read::Unreadable(e.to_string()),
     }
@@ -604,6 +704,7 @@ mod tests {
                 serde_json::to_string_pretty(&Stored {
                     settings: changed(),
                     close_to_tray_notice_seen: false,
+                    notice_permission_introduction_offered: false,
                 })
                 .unwrap()
             ),
@@ -669,6 +770,10 @@ mod tests {
 #[cfg(test)]
 #[path = "settings_tray_notice_tests.rs"]
 mod settings_tray_notice_tests;
+
+#[cfg(test)]
+#[path = "settings_notice_permission_tests.rs"]
+mod settings_notice_permission_tests;
 
 #[cfg(test)]
 #[path = "settings_tray_snapshot_tests.rs"]

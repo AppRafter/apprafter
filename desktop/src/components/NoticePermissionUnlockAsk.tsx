@@ -2,7 +2,11 @@
 // The first unlock's foreground ask (WI-995), over the shell's views while it stands: one short
 // reason and an explicit Continue / Not now before any system prompt, shown only when the port
 // is bound (PlatformGate binds WI-993's real client, macOS only), the saved notify switch is on,
-// this session's first real lock→unlock has happened, and the read answers `not_determined`. The
+// this session's first real lock→unlock has happened, the read answers `not_determined`, and the
+// NATIVE take (WI-997) claims the once-per-installation offer for this very call: the shell
+// judges every fact itself — route and bundle, the window, the lock, the saved switch inside
+// the store's writer lock, the OS record — and only a durably claimed offer opens the panel, so
+// Not now (or a quit, or an answer, or any refusal) keeps it away across restarts. The
 // shell mounts WITH an unlock, so the component cannot watch the lock itself — LockGate hands
 // the transition to the session and this takes it on mount (state/noticePermission); the app
 // starting unlocked never takes one, and the switch's saved value is waited for before the
@@ -52,7 +56,24 @@ export function NoticePermissionUnlockAsk(): ReactNode | null {
       .read()
       .then((state) => {
         if (!alive.current || osNotifyNow.current !== true) return;
-        if (state === 'not_determined') session?.openAsk();
+        if (state !== 'not_determined') return;
+        // The native take (WI-997) decides EVERYTHING — route and bundle,
+        // this window's visibility, the lock, the saved switch (re-read
+        // inside the store's writer lock at the claim), and the OS's own
+        // record — and claims the once-per-installation offer only when
+        // all of it holds. `showIntroduction` is true only for that one
+        // durably claimed call; false on any refusal or an already claimed
+        // installation, and a failed take proves nothing — either way this
+        // mount stays silent and never asks.
+        port
+          .takeIntroduction()
+          .then((showIntroduction) => {
+            if (!alive.current || osNotifyNow.current !== true) return;
+            if (showIntroduction) session?.openAsk();
+          })
+          .catch((error: unknown) =>
+            console.error('notice permission introduction offer failed:', error),
+          );
       })
       .catch((error: unknown) => console.error('notice permission read failed:', error));
   }, [port, session]);

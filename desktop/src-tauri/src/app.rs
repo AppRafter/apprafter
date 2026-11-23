@@ -1984,9 +1984,12 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         // The foreground notification-authorization pair (WI-993):
         // MAIN-only, answered to the unlocked window only — the read
         // never asks, the ask single-flights the OS prompt under its own
-        // guards.
+        // guards. The introduction take beside them (WI-997) is the
+        // once-per-installation offer's persistence: no OS service, the
+        // store's own marker.
         commands::notice_permission_read,
         commands::notice_permission_request,
+        commands::notice_permission_introduction_take,
     ]);
     let gate = cell.clone();
     let focus = cell.clone();

@@ -11,6 +11,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { type ReactNode, useEffect, useMemo } from 'react';
 import { ErrorPanel } from '../components/ErrorPanel';
 import {
+  noticePermissionIntroductionTake,
   noticePermissionRead,
   noticePermissionRequest,
   onAuthRefusal,
@@ -32,6 +33,10 @@ import { TitleBar, Wordmark } from './TitleBar';
 const macNoticePermissionPort: NoticePermissionPort = {
   read: noticePermissionRead,
   request: noticePermissionRequest,
+  // The native decision's own field is the boolean the port promises:
+  // true — this call claimed the offer, introduce once now; false —
+  // ineligible or already claimed.
+  takeIntroduction: async () => (await noticePermissionIntroductionTake()).showIntroduction,
 };
 
 export function PlatformGate({ children }: { children: ReactNode }) {

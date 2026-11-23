@@ -713,7 +713,8 @@ already authorized notifications for AppRafter, it does not send one.
 
 When you unlock the app with approval notifications enabled and macOS has not recorded a
 choice, AppRafter explains why it needs permission. **Continue** asks macOS; **Not now**
-leaves your notification setting unchanged. You can also turn **Notify about new approvals**
+leaves your notification setting unchanged. AppRafter remembers that it showed the
+introduction, so restarting the app does not bring it back. You can turn **Notify about new approvals**
 on in Settings to ask. If macOS has denied permission, Settings shows where to change it
 instead of prompting again. The system dialog, banner and click-through still need a check
 on a Mac.

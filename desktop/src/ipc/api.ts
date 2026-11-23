@@ -16,6 +16,7 @@ import type { LockOnPlan } from './generated/LockOnPlan';
 import type { LockSectionInfo } from './generated/LockSectionInfo';
 import type { LockState } from './generated/LockState';
 import type { NoticePermission } from './generated/NoticePermission';
+import type { NoticePermissionIntroduction } from './generated/NoticePermissionIntroduction';
 import type { NoticePermissionOutcome } from './generated/NoticePermissionOutcome';
 import type { NotifierInfo } from './generated/NotifierInfo';
 import type { OpEvent } from './generated/OpEvent';
@@ -109,6 +110,8 @@ export const API_COMMANDS = [
   // The foreground notification-authorization pair (WI-993).
   'notice_permission_read',
   'notice_permission_request',
+  // The first-unlock introduction's once-per-installation offer (WI-997).
+  'notice_permission_introduction_take',
 ] as const satisfies readonly (typeof COMMANDS)[number][];
 
 export type ApiCommand = (typeof API_COMMANDS)[number];
@@ -403,3 +406,18 @@ export const noticePermissionRead = (): Promise<NoticePermission> =>
  */
 export const noticePermissionRequest = (): Promise<NoticePermissionOutcome> =>
   call<NoticePermissionOutcome>('notice_permission_request');
+/**
+ * The first-unlock introduction's once-per-installation offer (WI-997),
+ * decided NATIVELY: `showIntroduction` is true only when THIS call
+ * durably claimed the offer — every eligibility fact (route and bundle,
+ * the visible unlocked MAIN window, the `osNotify` preference re-read
+ * inside the store's writer lock, the OS record still `not_determined`)
+ * held and the claim persisted — so the page may introduce once now.
+ * `false` on any refusal or an already claimed installation: show
+ * nothing. Persistence beside the app's own settings, never an
+ * authorization fact: the honest state stays `noticePermissionRead`'s
+ * answer, and a claim that errors is the error it is — the page stays
+ * silent either way.
+ */
+export const noticePermissionIntroductionTake = (): Promise<NoticePermissionIntroduction> =>
+  call<NoticePermissionIntroduction>('notice_permission_introduction_take');

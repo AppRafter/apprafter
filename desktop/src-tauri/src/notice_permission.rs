@@ -44,6 +44,15 @@
 //!    after the possibly delayed read, still allow it — only then does
 //!    the OS prompt go out.
 //!
+//! WI-997 adds one persistence-only body beside them:
+//! [`take_introduction`], the first-unlock introduction's
+//! once-per-installation offer. It touches no OS service — it answers
+//! the store's own marker, marking it when it was unset — so the
+//! introductory panel is offered once per installation, across
+//! restarts, while the honest read and the ask keep their meanings
+//! unchanged (the marker is not a permission and never stands in for
+//! one).
+//!
 //! # Honesty
 //!
 //! The ask's answer is the OS's own: granted is `authorized`, refused is
@@ -75,7 +84,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use apprafter_desktop_ipc::{NoticePermission, NoticePermissionOutcome, UiError};
+use apprafter_desktop_ipc::{
+    NoticePermission, NoticePermissionIntroduction, NoticePermissionOutcome, UiError,
+};
 use tauri::{AppHandle, Manager, Runtime, WebviewWindow};
 
 use crate::app::Shell;
@@ -308,6 +319,107 @@ pub fn request_foreground<R: Runtime>(
             || shell.lock.is_locked()
             || !shell.settings.os_notify_enabled()
     }))
+}
+
+/// The introduction-take command's decision core (WI-997), the same
+/// shape [`Foreground::request`] gives the ask: the tests' door — stand-
+/// in bridge and closures in, the REAL decision out. Every fact is
+/// decided here, natively, and every refusal is the typed `false` with
+/// nothing written:
+///
+/// 1. the route must be eligible, the MAIN window visible NOW, and the
+///    CURRENT `osNotify` preference on — each refused at initiation
+///    before anything is read or claimed;
+/// 2. the bridge's own read — the possibly delayed OS query — must
+///    answer exactly [`NoticePermission::NotDetermined`]: an answered,
+///    quiet or unreadable record is already the answer, and asking or
+///    claiming over it would introduce for nothing;
+/// 3. the mutable facts are re-asked after that delayed read (the
+///    caller's `transition`): a window that hid or a lock refuses the
+///    claim;
+/// 4. and only then does the claim run — the store's writer lock re-reads
+///    the osNotify preference INSIDE, so a save that landed while the
+///    read ran refuses without writing.
+///
+/// `showIntroduction: true` means THIS call durably claimed the offer;
+/// every other path is `false`. An erroring claim is the error it is —
+/// the caller stays silent either way.
+pub fn take_decision(
+    bridge: &Foreground,
+    facts: Facts,
+    claim: impl FnOnce() -> Result<bool, DesktopError>,
+    transition: impl Fn() -> bool,
+) -> Result<NoticePermissionIntroduction, DesktopError> {
+    let refused = NoticePermissionIntroduction {
+        show_introduction: false,
+    };
+    if !facts.eligible || !facts.visible || !facts.os_notify {
+        return Ok(refused);
+    }
+    if bridge.read() != NoticePermission::NotDetermined {
+        return Ok(refused);
+    }
+    if transition() {
+        return Ok(refused);
+    }
+    let claimed = claim()?;
+    Ok(NoticePermissionIntroduction {
+        show_introduction: claimed,
+    })
+}
+
+/// The introduction-take command's body
+/// ([`crate::commands::notice_permission_introduction_take`], WI-997):
+/// the WHOLE decision is native. It rejects without writing unless every
+/// fact holds — the route and bundle eligible, the MAIN window visible,
+/// unlocked, the current `osNotify` preference on (re-read inside the
+/// store's writer lock at the claim), and the bridge's own read answering
+/// exactly `NotDetermined` — re-asking the mutable facts (visible, lock)
+/// after the possibly delayed read. `showIntroduction` is true only when
+/// THIS call durably claimed the once-per-installation offer; every
+/// refusal — ineligible, already claimed — is the typed `false`, an
+/// erroring claim stays the error it is, and either way the webview
+/// shows nothing on it. The honest authorization never changes: the read
+/// command's answer alone says what the OS allows, and the ask stays the
+/// one explicit path. The lock is re-checked here exactly like the
+/// pair's bodies check it.
+pub fn take_introduction<R: Runtime>(
+    app: &AppHandle<R>,
+    window: &WebviewWindow<R>,
+    shell: &Shell,
+) -> Result<NoticePermissionIntroduction, DesktopError> {
+    if shell.lock.is_locked() {
+        return Err(DesktopError::Locked);
+    }
+    let Some(bridge) = app.try_state::<Foreground>() else {
+        return Ok(NoticePermissionIntroduction {
+            show_introduction: false,
+        });
+    };
+    let eligible = match route_eligible(app) {
+        Ok(()) => true,
+        Err(reason) => {
+            tracing::debug!(reason, "the notification authorization is unsupported here");
+            false
+        }
+    };
+    let facts = Facts {
+        eligible,
+        // A failed visibility ask is no fact of a visible window: the
+        // take refuses, and nothing is claimed or shown.
+        visible: window.is_visible().unwrap_or(false),
+        os_notify: shell.settings.os_notify_enabled(),
+    };
+    take_decision(
+        &bridge,
+        facts,
+        // The claim: the store's writer lock re-reads osNotify inside.
+        || shell.settings.offer_notice_permission_introduction(),
+        // The mutable facts that may have moved while the permission
+        // read ran, asked fresh; the osNotify fact is the claim's own
+        // in-lock check.
+        || !window.is_visible().unwrap_or(false) || shell.lock.is_locked(),
+    )
 }
 
 #[cfg(target_os = "macos")]

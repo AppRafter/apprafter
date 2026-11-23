@@ -176,5 +176,12 @@
     // here.
     "allow-notice-permission-read",
     "allow-notice-permission-request",
+    // The first-unlock introduction's once-per-installation offer
+    // (WI-997): whether this installation was introduced already,
+    // persisting the marker when it was not, so the introductory panel is
+    // offered once across restarts. MAIN-only app command, unlocked
+    // window only; it touches no OS service — the app's own settings
+    // store answers.
+    "allow-notice-permission-introduction-take",
   ],
 }

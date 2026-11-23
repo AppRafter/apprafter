@@ -41,10 +41,17 @@ export type NoticePermissionRequestOutcome = NoticePermissionOutcome;
 /**
  * The presentation port. A read never asks; only `request` may, and only the eligible
  * foreground gestures of WI-995 call it. PlatformGate binds WI-993's real client, macOS only.
+ * `takeIntroduction` is WI-997's once-per-installation offer, decided NATIVELY: `true` only when
+ * THIS call durably claimed the offer — the native decision found the route and bundle
+ * eligible, the MAIN window visible and unlocked, the `osNotify` preference on (re-read inside
+ * the store's writer lock), and the OS record `not_determined`, and the claim was persisted.
+ * `false` on ineligibility or already claimed; a take that errors proves nothing either way.
+ * Persistence beside the app's own settings, never an authorization fact.
  */
 export interface NoticePermissionPort {
   read(): Promise<NoticePermissionState>;
   request(): Promise<NoticePermissionRequestOutcome>;
+  takeIntroduction(): Promise<boolean>;
 }
 
 /** Provided by the gate for macOS (the real WI-993 client); null everywhere else. */

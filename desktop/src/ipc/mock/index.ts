@@ -728,9 +728,13 @@ export function installMockIpc(options: MockOptions = {}): void {
     },
     // WI-993: the browser has no native authorization to read and nothing
     // to ask — the honest `unsupported` state, and the ask refused with
-    // the same state, exactly as the Linux native answers.
+    // the same state, exactly as the Linux native answers. WI-997: the
+    // take's decision is native, so the browser mirrors that same refusal:
+    // an unsupported route claims nothing — `showIntroduction` false,
+    // always, no marker anywhere.
     notice_permission_read: () => 'unsupported',
     notice_permission_request: () => ({ asked: false, state: 'unsupported' }),
+    notice_permission_introduction_take: () => ({ showIntroduction: false }),
     ...(options.tools === 'found' && {
       toolchain_status: () => structuredClone(MOCK_TOOLCHAIN_FOUND),
     }),

@@ -29,7 +29,8 @@ use apprafter_core::top::TopRead;
 use apprafter_core::{SecretString, UiError};
 use apprafter_desktop_ipc::{
     AppInfo, CatalogueSourceArg, DraftId, InboxId, InboxItem, LiveRead, LockOffPlan, LockOnPlan,
-    LockSectionInfo, LockState, NoticePermission, NoticePermissionOutcome, NotifierInfo, OpEvent,
+    LockSectionInfo, LockState, NoticePermission, NoticePermissionIntroduction,
+    NoticePermissionOutcome, NotifierInfo, OpEvent,
     OpId, OpSummary, PlanView, ReadId, Settings, Subscribed, SubscriptionId, TargetAddArgs, Theme,
     TrayInfo, TrayNoticeChoice, TrayNoticeRegistration,
 };
@@ -828,6 +829,36 @@ pub async fn notice_permission_request<R: Runtime>(
     }
     on_shell(&shell, move |shell| {
         crate::notice_permission::request_foreground(&app, &window, shell)
+    })
+    .await
+}
+
+/// The first-unlock introduction's once-per-installation offer (WI-997),
+/// decided NATIVELY: `showIntroduction` is `true` only when this call
+/// durably claimed the offer — this installation had never been
+/// introduced and every native fact held — and `false` for every
+/// refusal: an unsupported route or bundle, a hidden or locked MAIN
+/// window, the `osNotify` preference off (re-read inside the store's
+/// writer lock), an OS state that is already answered, or an offer
+/// already claimed. MAIN-only, answered to the UNLOCKED window only,
+/// like the pair above. The marker is the app's own native,
+/// per-installation record beside its settings — never a permission,
+/// never a preference; the honest authorization stays
+/// [`notice_permission_read`]'s answer alone. A claim that errors stays
+/// the error it is; either way nothing is shown on anything but a
+/// positive, durably claimed answer.
+#[tauri::command]
+pub async fn notice_permission_introduction_take<R: Runtime>(
+    webview: Webview<R>,
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+    shell: ShellState<'_>,
+) -> Result<NoticePermissionIntroduction, UiError> {
+    if webview.label() != crate::window::MAIN {
+        return Err(crate::notice_permission::main_only());
+    }
+    on_shell(&shell, move |shell| {
+        crate::notice_permission::take_introduction(&app, &window, shell)
     })
     .await
 }

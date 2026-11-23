@@ -86,6 +86,13 @@ pub const COMMANDS: &[&str] = &[
     // mounted UI.
     "notice_permission_read",
     "notice_permission_request",
+    // The first-unlock introduction's once-per-installation offer
+    // (WI-997): whether the introduction is still due, marking it when it
+    // was not — the native, per-installation record that keeps the
+    // first-unlock introduction one-time across restarts. MAIN-only,
+    // unlocked-only like the pair above (the offer belongs to the same
+    // mounted, unlocked window), never on the locked allowlist.
+    "notice_permission_introduction_take",
 ];
 
 /// What a locked app still answers; everything else is `apprafter::desktop::locked`.

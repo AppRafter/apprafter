@@ -79,6 +79,7 @@ fn a_mark_survives_a_restart_and_writes_the_usual_file() {
             serde_json::to_string_pretty(&Stored {
                 settings: Settings::default(),
                 close_to_tray_notice_seen: true,
+                notice_permission_introduction_offered: false,
             })
             .unwrap()
         ),

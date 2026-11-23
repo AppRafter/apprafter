@@ -84,7 +84,15 @@ const note = () => screen.getByRole('note');
 function fakePort(state: NoticePermissionState, outcome?: NoticePermissionRequestOutcome) {
   const read = mock(() => Promise.resolve(state));
   const request = mock(() => Promise.resolve(outcome ?? { asked: true, state: 'authorized' }));
-  return { port: { read, request } as NoticePermissionPort, read, request };
+  return {
+    port: {
+      read,
+      request,
+      takeIntroduction: mock(() => Promise.resolve(true)),
+    } as NoticePermissionPort,
+    read,
+    request,
+  };
 }
 
 /** A port whose request the test answers by hand (duplicate clicks, the asking note, outcomes). */
@@ -95,7 +103,16 @@ function heldRequestPort(state: NoticePermissionState) {
     resolve = res;
   });
   const request = mock(() => pending);
-  return { port: { read, request } as NoticePermissionPort, read, request, resolve };
+  return {
+    port: {
+      read,
+      request,
+      takeIntroduction: mock(() => Promise.resolve(true)),
+    } as NoticePermissionPort,
+    read,
+    request,
+    resolve,
+  };
 }
 
 /** A port whose read the test answers by hand (a read still out shows the neutral note). */
@@ -106,14 +123,31 @@ function heldReadPort() {
   });
   const read = mock(() => pending);
   const request = mock(() => Promise.resolve({ asked: true, state: 'authorized' }));
-  return { port: { read, request } as NoticePermissionPort, read, request, resolve };
+  return {
+    port: {
+      read,
+      request,
+      takeIntroduction: mock(() => Promise.resolve(true)),
+    } as NoticePermissionPort,
+    read,
+    request,
+    resolve,
+  };
 }
 
 /** A port whose read rejects. */
 function refusingPort() {
   const read = mock(() => Promise.reject(new Error('the record could not be read')));
   const request = mock(() => Promise.resolve({ asked: true, state: 'authorized' }));
-  return { port: { read, request } as NoticePermissionPort, read, request };
+  return {
+    port: {
+      read,
+      request,
+      takeIntroduction: mock(() => Promise.resolve(true)),
+    } as NoticePermissionPort,
+    read,
+    request,
+  };
 }
 
 async function open(
@@ -142,6 +176,7 @@ describe('SettingsDialog with a bound notice-permission port', () => {
     const port = {
       read,
       request: mock(() => Promise.resolve({ asked: true, state: 'authorized' })),
+      takeIntroduction: mock(() => Promise.resolve(true)),
     } as NoticePermissionPort;
     const client = createQueryClient();
     await open(client, port);

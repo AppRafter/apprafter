@@ -150,6 +150,79 @@ fn the_authorization_request_refuses_without_asking_where_no_macos_route_exists(
     );
 }
 
+// The first-unlock introduction's once-per-installation offer (WI-997)
+// through the real ACL on this Linux test OS: the decision is NATIVE —
+// and here the route is unsupported, so the take answers the typed
+// `false` and writes NO marker: osNotify, the read and the ask stay
+// untouched. The positive, hidden, late-off and denied decisions run the
+// same native core with stand-ins (macos_notice_permission); the locked
+// refusal rides the registry (ipc_mock pins the gate).
+
+/// The take on a platform whose route cannot own the ask: `false`, and
+/// nothing claimed — no marker in the store, no preference moved, and a
+/// second take answers the same typed false.
+#[test]
+fn the_introduction_take_rejects_an_unsupported_route_without_writing_a_marker() {
+    let rig = rig(lock_off());
+    assert!(
+        !rig
+            .shell
+            .settings
+            .notice_permission_introduction_offered(),
+        "a fresh installation is unclaimed"
+    );
+    let reply = invoke(&rig, "notice_permission_introduction_take", json!({}));
+    assert_eq!(reply, Ok(json!({ "showIntroduction": false })), "{reply:?}");
+    assert!(
+        !rig
+            .shell
+            .settings
+            .notice_permission_introduction_offered(),
+        "no marker for an unsupported route"
+    );
+    assert!(
+        rig.shell.settings.get().os_notify,
+        "osNotify untouched by the refusal"
+    );
+    assert_eq!(
+        invoke(&rig, "notice_permission_introduction_take", json!({})),
+        Ok(json!({ "showIntroduction": false })),
+        "nothing was claimed, so nothing changes"
+    );
+}
+
+/// The take is guarded from the window's side like the pair it sits
+/// beside: the capability authorizes exactly the MAIN window, so a
+/// foreign webview's invoke is refused by the ACL itself — before the
+/// gate, before the body, with no answer and nothing marked.
+#[test]
+fn the_introduction_take_is_refused_from_a_foreign_webview_before_the_gate() {
+    let rig = rig(lock_off());
+    let foreign = WebviewWindowBuilder::new(&rig._app, "other", WebviewUrl::default())
+        .build()
+        .unwrap();
+    match invoke_on(&foreign, "notice_permission_introduction_take", json!({})) {
+        Err(Value::String(error)) => {
+            assert!(
+                error.contains("not allowed on window") && error.contains("\"other\""),
+                "{error}"
+            );
+            assert!(
+                error.contains("allow-notice-permission"),
+                "the refusal is the take's own capability: {error}"
+            );
+        }
+        other => panic!("the take answered a foreign webview: {other:?}"),
+    }
+    assert!(
+        !rig
+            .shell
+            .settings
+            .notice_permission_introduction_offered(),
+        "a refused take marked nothing"
+    );
+}
+
 /// The pair is guarded from the window's side too (WI-993): the
 /// capability authorizes exactly the MAIN window, so a foreign webview's
 /// invoke of either command is refused by the ACL itself — before the

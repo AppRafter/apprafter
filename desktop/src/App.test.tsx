@@ -22,6 +22,10 @@ let settingsAnswer: () => unknown;
 /** WI-993's foreground permission commands, as the UI meets them: only macOS is ever answered. */
 let noticePermissionAnswer: () => unknown;
 let noticePermissionRequestAnswer: () => unknown;
+/** WI-997's once-per-installation marker, as the UI meets it: one offer per test's "install". */
+let noticeIntroductionOffered: boolean;
+/** When set, the take fails the way a failed marker write does. */
+let noticeIntroductionFailure: boolean;
 let holdRequest: boolean;
 let releaseRequest: ((outcome: { asked: boolean; state: 'authorized' | 'denied' }) => void) | null;
 /** The page theme when the page said it was ready. */
@@ -37,6 +41,8 @@ beforeEach(() => {
   settingsAnswer = () => settings();
   noticePermissionAnswer = () => 'unsupported';
   noticePermissionRequestAnswer = () => ({ asked: false, state: 'unsupported' });
+  noticeIntroductionOffered = false;
+  noticeIntroductionFailure = false;
   holdRequest = false;
   releaseRequest = null;
   themeAtReveal = undefined;
@@ -59,6 +65,18 @@ beforeEach(() => {
           });
         }
         return noticePermissionRequestAnswer();
+      }
+      if (cmd === 'notice_permission_introduction_take') {
+        // The native take's decision, as the UI meets it on an eligible
+        // macOS: the first take claims the once-per-installation offer
+        // (showIntroduction true), every later one answers false. A write
+        // that fails is the error it is.
+        if (noticeIntroductionFailure) {
+          return refusal('the marker could not be written');
+        }
+        if (noticeIntroductionOffered) return { showIntroduction: false };
+        noticeIntroductionOffered = true;
+        return { showIntroduction: true };
       }
       if (cmd === 'op_list') return [];
       if (cmd === 'target_list')
@@ -317,6 +335,7 @@ describe('the notice-permission ask (WI-995)', () => {
 
   const reads = () => calls.filter((c) => c.cmd === 'notice_permission_read').length;
   const asks = () => calls.filter((c) => c.cmd === 'notice_permission_request').length;
+  const takes = () => calls.filter((c) => c.cmd === 'notice_permission_introduction_take').length;
   const position = (cmd: string) =>
     calls.findIndex((c) => c.cmd === cmd) === -1
       ? Number.POSITIVE_INFINITY
@@ -393,6 +412,75 @@ describe('the notice-permission ask (WI-995)', () => {
     expect(screen.queryByRole('button', { name: 'Not now' })).toBeNull();
   });
 
+  test('Not now keeps the introduction one-time across a restart; the explicit opt-in still asks', async () => {
+    const user = userEvent.setup();
+    appInfoAnswer = () => appInfo({ os: 'macos' });
+    noticePermissionAnswer = () => 'not_determined';
+    lockAnswer = () => lockState({ reason: 'startup' });
+
+    // Session 1: the first unlock explains once; Not now asks macOS for
+    // nothing and saves no preference — only the marker took the offer.
+    render(<App />);
+    await screen.findByRole('heading', { name: 'AppRafter is locked' });
+    await changeLock(false);
+    expect(await screen.findByText(noticePermissionAskExplanation())).toBeDefined();
+    expect(takes()).toBe(1);
+    expect(position('notice_permission_read')).toBeLessThan(
+      position('notice_permission_introduction_take'),
+    );
+    await user.click(screen.getByRole('button', { name: 'Not now' }));
+    await until('the ask closed', () => screen.queryByRole('button', { name: 'Not now' }) === null);
+    expect(asks()).toBe(0);
+    expect(calls.some((c) => c.cmd === 'settings_set')).toBe(false);
+
+    // The restart: fresh session and settings objects (a fresh App holds a
+    // fresh query client), the same installation. The panel must not come
+    // back while macOS still records not_determined.
+    cleanup();
+    await act(() => settleIpc());
+    render(<App />);
+    await screen.findByRole('heading', { name: 'AppRafter is locked' });
+    await changeLock(false);
+    await screen.findByRole('heading', { name: 'Open a cluster' });
+    await act(() => settleIpc());
+    expect(reads()).toBe(2);
+    expect(takes()).toBe(2);
+    expect(asks()).toBe(0);
+    expect(screen.queryByRole('button', { name: 'Continue' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Not now' })).toBeNull();
+
+    // The Settings opt-in is independent of the marker: a later off→on
+    // still asks, after its own save succeeded.
+    settingsAnswer = () => settings({ osNotify: false });
+    await user.click(screen.getByRole('button', { name: 'Settings ⌘,' }));
+    await screen.findByRole('dialog', { name: 'Settings' });
+    await user.click(screen.getByRole('switch', { name: 'Notify about new approvals' }));
+    await until('the off save', () => calls.some((c) => c.cmd === 'settings_set'));
+    await act(() => settleIpc());
+    noticePermissionRequestAnswer = () => ({ asked: true, state: 'authorized' });
+    await user.click(screen.getByRole('switch', { name: 'Notify about new approvals' }));
+    await until('the opt-in request', () => asks() === 1);
+    expect(position('settings_set')).toBeLessThan(position('notice_permission_request'));
+    expect(await screen.findByText('macOS allows AppRafter to show notifications.')).toBeDefined();
+
+    // A later restart with macOS reporting denied: no automatic ask and
+    // no take — the read's honest answer is where the restart stops.
+    cleanup();
+    await act(() => settleIpc());
+    settingsAnswer = () => settings();
+    noticePermissionAnswer = () => 'denied';
+    render(<App />);
+    await screen.findByRole('heading', { name: 'AppRafter is locked' });
+    await changeLock(false);
+    await screen.findByRole('heading', { name: 'Open a cluster' });
+    await act(() => settleIpc());
+    expect(reads()).toBe(4);
+    expect(takes()).toBe(2);
+    expect(asks()).toBe(1);
+    expect(screen.queryByRole('button', { name: 'Continue' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Not now' })).toBeNull();
+  });
+
   test('an already denied read shows nothing at the first unlock', async () => {
     appInfoAnswer = () => appInfo({ os: 'macos' });
     noticePermissionAnswer = () => 'denied';
@@ -425,6 +513,22 @@ describe('the notice-permission ask (WI-995)', () => {
     await act(() => settleIpc());
     expect(asks()).toBe(0);
     expect(screen.queryByRole('button', { name: 'Continue' })).toBeNull();
+  });
+
+  test('a take that fails proves nothing, so this mount introduces nothing and never asks', async () => {
+    appInfoAnswer = () => appInfo({ os: 'macos' });
+    noticePermissionAnswer = () => 'not_determined';
+    noticeIntroductionFailure = true;
+    lockAnswer = () => lockState({ reason: 'startup' });
+    render(<App />);
+    await screen.findByRole('heading', { name: 'AppRafter is locked' });
+    await changeLock(false);
+    await until('the take', () => takes() === 1);
+    await act(() => settleIpc());
+    // Fail closed on eligibility: no confirmed offer, no introduction.
+    expect(screen.queryByRole('button', { name: 'Continue' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Not now' })).toBeNull();
+    expect(asks()).toBe(0);
   });
 
   test('the app starting unlocked never reads or asks', async () => {

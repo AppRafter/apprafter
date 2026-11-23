@@ -55,6 +55,32 @@ pub struct NoticePermissionOutcome {
     pub state: NoticePermission,
 }
 
+/// The first-unlock introduction's once-per-installation offer (WI-997):
+/// the take command's whole answer, decided NATIVELY. The unlocked main
+/// window calls it on the real unlock path, and the shell itself judges
+/// every eligibility fact — the route and bundle, the visible MAIN
+/// window, the current `osNotify` preference (re-read inside the store's
+/// writer lock), the lock, and the OS's own authorization record — and
+/// claims the offer only when all of them hold and this very call
+/// persisted the claim. `showIntroduction: true` therefore means exactly
+/// one thing: this installation had never been introduced, and THIS call
+/// durably claimed it — the webview may introduce once now. `false`:
+/// already offered, or ineligible — the webview introduces nothing, and
+/// nothing was written. This is the app's own native, per-installation
+/// record beside its settings, not a permission, not a preference, and it
+/// says nothing about what the OS allows: the authorization stays the
+/// honest read's answer alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct NoticePermissionIntroduction {
+    /// This call claimed the once-per-installation offer (persisted): the
+    /// caller may introduce once now. `false`: already offered before, or
+    /// the native decision found the take ineligible — nothing was
+    /// written, and the caller introduces nothing.
+    pub show_introduction: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,6 +150,28 @@ mod tests {
         assert_eq!(refused, json!({"asked": false, "state": "denied"}));
     }
 
+    /// The take's answer wires one field, camelCase, and is positive only
+    /// for the one call that claimed the offer natively: every refusal —
+    /// an ineligible route, a hidden or locked main window, the
+    /// preference off, an OS state that is already answered, an offer
+    /// already claimed — is the same typed `false`.
+    #[test]
+    fn an_introduction_wires_its_show_decision_in_camel_case() {
+        let claimed = serialized(&NoticePermissionIntroduction {
+            show_introduction: true,
+        });
+        assert_eq!(claimed, json!({"showIntroduction": true}));
+        let refused = serialized(&NoticePermissionIntroduction {
+            show_introduction: false,
+        });
+        assert_eq!(refused, json!({"showIntroduction": false}));
+        for v in [&claimed, &refused] {
+            let keys: std::collections::BTreeSet<&str> =
+                v.as_object().unwrap().keys().map(String::as_str).collect();
+            assert_eq!(keys, std::collections::BTreeSet::from(["showIntroduction"]), "{v}");
+        }
+    }
+
     #[cfg(feature = "ts")]
     #[test]
     fn the_typescript_declarations_stay_exact() {
@@ -166,5 +214,11 @@ mod tests {
         let outcome = NoticePermissionOutcome::decl(&cfg);
         assert!(outcome.contains("asked: boolean"), "{outcome}");
         assert!(outcome.contains("state: NoticePermission"), "{outcome}");
+
+        let introduction = NoticePermissionIntroduction::decl(&cfg);
+        assert!(
+            introduction.contains("showIntroduction: boolean"),
+            "{introduction}"
+        );
     }
 }

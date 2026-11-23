@@ -302,7 +302,8 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > yet been verified. The macOS sender checks authorization for the running AppRafter app
 > bundle. It does not use Terminal’s permission. In tests with a simulated macOS response,
 > the mounted app requested permission only after **Continue** at unlock or after an explicit
-> opt-in was saved in Settings. A denial showed where to change the system setting.
+> opt-in was saved in Settings. After **Not now**, the introduction stayed dismissed on
+> restart; a later opt-in in Settings still worked. A denial showed where to change the system setting.
 > The system dialog, banner and click-through in a Mac app bundle have not yet been verified.
 > No installer is published yet, and the
 > system sign-in has not yet been checked by hand on real Windows, Mac and Linux
