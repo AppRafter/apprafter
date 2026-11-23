@@ -22,6 +22,7 @@ use std::sync::Arc;
 mod cache_generation;
 mod finish_tests;
 mod lock_off_tests;
+mod matrix_tests;
 
 use cli_core::secrets::{encrypt_for_recipient, Recipient};
 use cli_core::{AccountCheckUnavailable, AccountPasswordRefusal};
