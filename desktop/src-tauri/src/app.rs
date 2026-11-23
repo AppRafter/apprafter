@@ -76,9 +76,9 @@ use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 #[cfg(test)]
 use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -109,6 +109,7 @@ use crate::env::ToolSearchPath;
 use crate::errors::{DesktopError, Refusal};
 use crate::lock::{LockAvailability, LockChange, LockHook, LockMachine};
 use crate::lock_ops::LockOnTable;
+use crate::notifier::notice_withdraw::WithdrawGate;
 use crate::notifier::runtime::NotifierRuntime;
 use crate::ops::{
     panic_message, Clock, EventSink, Executor, OperationManager, PlanParts, SecretGesture,
@@ -486,6 +487,11 @@ pub struct Shell {
     /// driven by the hook, the store-change notice and the quit, and started
     /// on its one thread by `run` only after this shell is installed.
     pub notifier: Arc<NotifierRuntime>,
+    /// The approval-notice withdrawal gate (WI-987): pure, bound once by the
+    /// start's wiring (`lib.rs`, the adapter's enqueue-only withdrawal act).
+    /// The lock hook's facts go through it — at most one withdrawal per lock
+    /// episode, a duplicate lock fact repeats nothing, the unlock re-arms.
+    pub notice_withdraw: Arc<WithdrawGate>,
     /// The authenticator, its answer about what it can do kept ([`AuthCache`]).
     pub auth: Arc<AuthCache>,
     /// The core's view of this process: the target store and the provider API. Its tool search
@@ -771,8 +777,23 @@ impl Shell {
         let tray_wake = tray.wake_handle();
         let tray_handle = tray.handle();
         let tray_stop = tray.stop_handle();
+        // WI-987: the approval-notice withdrawal gate — pure, no IO, no
+        // thread — exists before the hook below does, so every lock fact
+        // reaches it in hook order; the start's wiring binds the adapter's
+        // withdrawal act into it (lib.rs).
+        let notice_withdraw = Arc::new(WithdrawGate::new());
         let hook: LockHook = {
-            let (ops, drafts, vault, clipboard, reads, notifier, page_reads, tray_wake) = (
+            let (
+                ops,
+                drafts,
+                vault,
+                clipboard,
+                reads,
+                notifier,
+                page_reads,
+                tray_wake,
+                notice_withdraw,
+            ) = (
                 ops.clone(),
                 drafts.clone(),
                 vault.clone(),
@@ -781,6 +802,7 @@ impl Shell {
                 notifier.clone(),
                 page_reads.clone(),
                 tray_wake.clone(),
+                notice_withdraw.clone(),
             );
             Box::new(move |state: &LockState, change, protected: bool| {
                 if change == LockChange::Transition {
@@ -804,6 +826,13 @@ impl Shell {
                 // after the registry (B85): pure memory, woken only on a real
                 // change, never a re-entry into the machine.
                 notifier.apply_lock_state(state.locked, protected, state.since_ms);
+                // WI-987: the approval-notice withdrawal gate hears the same
+                // fact — the FIRST locked transition of an episode forwards
+                // once: the adapter invalidates the click routes HERE, on
+                // this thread, and hands the close off (never plugin I/O
+                // under the machine's lock); a duplicate lock fact repeats
+                // nothing, and the unlock re-arms the gate.
+                notice_withdraw.on_lock_state(state.locked, change == LockChange::Transition);
                 // WI-926: after B85 the tray's owned refresh is asked — on updates
                 // AND transitions. Enqueue-only under the machine's lock: a leaf
                 // write and a notify, never a synchronous call back into the
@@ -859,6 +888,7 @@ impl Shell {
             #[cfg(test)]
             before_live_gate: Mutex::new(None),
             notifier,
+            notice_withdraw,
             auth,
             context,
             clock: clock_for_shell,

@@ -34,7 +34,7 @@ use std::io::Write;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Component, Path};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -42,6 +42,7 @@ use apprafter_core::fixtures::report::{fixed_now, status as fixture_status, Stat
 use apprafter_core::migration::{PendingPlan, PendingPlans};
 use apprafter_core::status::Section;
 use apprafter_core::{CancellationToken, Context, CoreError};
+use apprafter_desktop::notifier::native_notice::{CutoffDrive, CutoffJob};
 use apprafter_desktop::notifier::runtime::{NoticeHook, NotifierRuntime, RuntimeStart};
 use apprafter_desktop::notifier::service::NotifierService;
 use apprafter_desktop::ops::{Clock, SystemClock};
@@ -333,6 +334,15 @@ fn the_native_adapter_delivers_one_generic_notice_on_an_owned_private_bus() {
         json!(true),
         "action handling stood before the show: the tracked-show marker is on the wire"
     );
+    // WI-987: the lock-time withdrawal is proven the same way — the
+    // recorder captured the actual CloseNotification pair for BOTH pre-lock
+    // server ids (the tapped one included) and nothing else; a successful
+    // API return never counts.
+    assert_eq!(
+        result["checks"]["withdrawal_closed_both_pre_lock_notices"],
+        json!(true),
+        "the withdrawal asked the owned server to close exactly the pre-lock notifications"
+    );
 
     // The bus itself: the daemon stops, is reaped confirmed, and the root
     // (with its socket) is gone — resource cleanup is measured, not assumed.
@@ -368,10 +378,25 @@ struct Call {
     timeout: i32,
 }
 
+/// One recorded `CloseNotification`, verbatim: who asked, which server id.
+#[derive(Clone)]
+struct CloseCall {
+    sender: String,
+    id: u32,
+}
+
 /// The recorder: owns `org.freedesktop.Notifications` on the OWNED bus,
-/// answers `41` like a real server, keeps every `Notify`.
+/// answers every `Notify` with the next server id starting at `41` like a
+/// real server, keeps every `Notify` and every `CloseNotification` — the
+/// withdrawal's proof is the recorded close, never the API's queued `Ok`.
+/// The `hold` knob parks each `Notify` BEFORE it is answered, so a show's
+/// REGISTRATION can be held after its queueing — the delayed-show-vs-lock
+/// window, made deterministic.
 struct Recorder {
     calls: Arc<Mutex<Vec<Call>>>,
+    closes: Arc<Mutex<Vec<CloseCall>>>,
+    next_id: AtomicU32,
+    hold: Arc<AtomicBool>,
 }
 
 #[zbus::interface(name = "org.freedesktop.Notifications")]
@@ -389,6 +414,12 @@ impl Recorder {
         _hints: HashMap<String, OwnedValue>,
         timeout: i32,
     ) -> u32 {
+        // Parked before the call is even recorded: while held, nothing is
+        // answered, so nothing is registered (the plugin inserts into its
+        // tracker only once the server's id has arrived).
+        while self.hold.load(Ordering::SeqCst) {
+            std::thread::park_timeout(Duration::from_millis(20));
+        }
         self.calls.lock().expect("the recorder's calls").push(Call {
             sender: header.sender().map(|s| s.to_string()).unwrap_or_default(),
             app_name,
@@ -399,7 +430,17 @@ impl Recorder {
             actions,
             timeout,
         });
-        41
+        self.next_id.fetch_add(1, Ordering::SeqCst)
+    }
+
+    fn close_notification(&self, #[zbus(header)] header: Header<'_>, id: u32) {
+        self.closes
+            .lock()
+            .expect("the recorder's closes")
+            .push(CloseCall {
+                sender: header.sender().map(|s| s.to_string()).unwrap_or_default(),
+                id,
+            });
     }
 }
 
@@ -567,6 +608,8 @@ fn run() -> i32 {
     let _ = fs::create_dir_all(&owned.evidence);
 
     let calls = Arc::new(Mutex::new(Vec::<Call>::new()));
+    let closes = Arc::new(Mutex::new(Vec::<CloseCall>::new()));
+    let hold = Arc::new(AtomicBool::new(false));
     let recorder = match zbus::blocking::connection::Builder::address(owned.address.as_str())
         .and_then(|b| b.name("org.freedesktop.Notifications"))
         .and_then(|b| {
@@ -574,6 +617,12 @@ fn run() -> i32 {
                 "/org/freedesktop/Notifications",
                 Recorder {
                     calls: calls.clone(),
+                    closes: closes.clone(),
+                    // The first server id is 41, the proven fixture's; each
+                    // later Notify answers the next one, so a cutoff can be
+                    // pinned to the exact expected ids on the wire.
+                    next_id: AtomicU32::new(41),
+                    hold: Arc::clone(&hold),
                 },
             )
         })
@@ -629,6 +678,46 @@ fn run() -> i32 {
             }
         }
     };
+
+    // WI-987 (cutoff cf10b32d): the shell-side withdrawal gate, bound
+    // exactly as the start's wiring binds it (`lib.rs`) — the adapter's
+    // withdrawal sink — over the production shape's ONE difference: the
+    // drive is this probe's HELD one. Every runner job waits in the hold
+    // until the probe releases it, and every spawn is counted, so the
+    // close's timing against later shows and later lock EPISODES is
+    // decided, not raced, and single-flight coalescing is proven, not
+    // assumed.
+    let held_jobs: Arc<Mutex<Vec<CutoffJob>>> = Arc::new(Mutex::new(Vec::new()));
+    let drives = Arc::new(Mutex::new(0usize));
+    let hold_drive: CutoffDrive = {
+        let held_jobs = Arc::clone(&held_jobs);
+        let drives = Arc::clone(&drives);
+        Arc::new(move |job| {
+            *drives.lock().expect("the drive count") += 1;
+            held_jobs.lock().expect("the held jobs").push(job);
+        })
+    };
+    let gate = apprafter_desktop::notifier::notice_withdraw::WithdrawGate::new();
+    gate.bind(adapter.withdrawal_with(Arc::clone(&hold_drive)))
+        .expect("the withdrawal binds once");
+    let release_one = |what: &'static str| {
+        let job = held_jobs
+            .lock()
+            .expect("the held jobs")
+            .pop()
+            .unwrap_or_else(|| panic!("{what}: no held runner job"));
+        job.run();
+    };
+
+    // Positive control: a lock with NOTHING issued prepares nothing — no
+    // runner job, and the wire stays silent. The unlock re-arms the gate.
+    gate.on_lock_state(true, true);
+    assert_eq!(
+        *drives.lock().expect("the drive count"),
+        0,
+        "a lock with nothing issued starts no runner"
+    );
+    gate.on_lock_state(false, true);
 
     // The real notifier: an owned store under an owned CONFIG root, the
     // real registry joins over the scripted cluster, the real runtime with
@@ -807,6 +896,291 @@ fn run() -> i32 {
         activations.len() == 1,
     );
 
+    // WI-987 (cutoff cf10b32d): the lock-time withdrawal, on the REAL wire.
+    // Cycle 4 adds one more genuinely new approval — the second PRE-LOCK
+    // notice (its server id will be 42), so the first lock's cut covers one
+    // TAPPED id (41: its click identity was consumed by the WI-983 click
+    // above) and one untouched one (42). Both are still tracked by the
+    // server: a tap spent the route, not the notice.
+    scripted.set_plan_set(&["plan-1", "plan-2", "plan-3", "plan-4"]);
+    clock.advance(61_000);
+    runtime.wake();
+    await_condition("the fourth cycle reads", || scripted.call_count() >= 4);
+    await_condition("the second pre-lock notice arrives", || {
+        calls.lock().expect("the recorder's calls").len() == 2
+    });
+    std::thread::park_timeout(Duration::from_millis(300));
+
+    let click_id = |what: &'static str, id: u32| {
+        recorder
+            .emit_signal(
+                None::<&str>,
+                "/org/freedesktop/Notifications",
+                "org.freedesktop.Notifications",
+                "ActionInvoked",
+                &(id, "default".to_string()),
+            )
+            .unwrap_or_else(|e| panic!("{what}: the owned bus refused the signal: {e}"));
+    };
+    // The fixture's direct shows: the SAME production transport (reserve
+    // before show, checked monotonic ids), one generic B100 notice per
+    // call, each queued to the owned server.
+    let transport = adapter.transport();
+    let direct_show =
+        |what: &'static str| match transport(&apprafter_desktop::notifier::words::ApprovalNotice {
+            target: "prod".to_owned(),
+            eligible: 2,
+            title: "Approval needed".to_owned(),
+            body: "prod: 2 changes wait for your approval".to_owned(),
+        }) {
+            apprafter_desktop::notifier::runtime::NoticeOutcome::Queued { id } => id,
+            other => panic!("{what}: the direct show did not queue: {other:?}"),
+        };
+
+    // The lock transition, exactly as the shell's hook drives it: the gate
+    // forwards once; the click routes die SYNCHRONOUSLY, on this thread;
+    // the cut spans every issued id; the runner job itself is HELD — the
+    // recorder has been asked nothing.
+    gate.on_lock_state(true, true);
+    assert_eq!(
+        *drives.lock().expect("the drive count"),
+        1,
+        "exactly one runner job started, held"
+    );
+    assert!(
+        closes.lock().expect("the recorder's closes").is_empty(),
+        "the held runner asked the server nothing yet"
+    );
+    insert(
+        &mut checks,
+        "the_lock_held_the_withdrawal",
+        closes.lock().expect("the recorder's closes").is_empty(),
+    );
+
+    // The routes died at the lock, before any close: a late click for
+    // either pre-lock id answers nothing ALREADY.
+    click_id("the tapped id's late click while the runner is held", 41);
+    std::thread::park_timeout(Duration::from_millis(300));
+    click_id("the untouched id's late click while the runner is held", 42);
+    std::thread::park_timeout(Duration::from_millis(300));
+    insert(
+        &mut checks,
+        "routes_invalidated_before_the_close_ran",
+        activated.lock().expect("the activation record").len() == 1,
+    );
+
+    // While the runner is HELD, the FILES store's cycle is still admitted:
+    // one more genuinely new approval shows (its id 3 is issued AFTER the
+    // cut, beyond it) — it must never be touched by this episode's close.
+    scripted.set_plan_set(&["plan-1", "plan-2", "plan-3", "plan-4", "plan-5"]);
+    clock.advance(61_000);
+    runtime.wake();
+    await_condition("the fifth cycle reads", || scripted.call_count() >= 5);
+    await_condition("the post-lock notice arrives", || {
+        calls.lock().expect("the recorder's calls").len() == 3
+    });
+    std::thread::park_timeout(Duration::from_millis(300));
+
+    // The release: the runner drains the cut ids in bounded batches
+    // outside every guard. The proof is the RECORDED CloseNotification
+    // pair with the expected server ids — both pre-lock ids, the tapped
+    // one included — never the queued API `Ok` (GOTCHA-646).
+    release_one("the first episode's runner");
+    await_condition("both pre-lock closes are recorded", || {
+        closes.lock().expect("the recorder's closes").len() == 2
+    });
+    let recorded_closes = closes.lock().expect("the recorder's closes").clone();
+    let mut closed_ids = recorded_closes
+        .iter()
+        .map(|close| close.id)
+        .collect::<Vec<_>>();
+    closed_ids.sort_unstable();
+    insert(
+        &mut checks,
+        "withdrawal_closed_both_pre_lock_notices",
+        closed_ids == vec![41, 42],
+    );
+    insert(
+        &mut checks,
+        "close_senders_are_the_plugin_s_connection",
+        recorded_closes
+            .iter()
+            .all(|close| !close.sender.is_empty() && close.sender != recorder_name),
+    );
+    insert(
+        &mut checks,
+        "held_close_left_the_post_lock_notice_alone",
+        !closed_ids.contains(&43),
+    );
+
+    // Duplicate lock notification: the same episode repeats nothing — no
+    // runner job, no close, and the post-lock notice stays unharmed.
+    gate.on_lock_state(true, true);
+    assert_eq!(
+        *drives.lock().expect("the drive count"),
+        1,
+        "the duplicate started no runner"
+    );
+    assert_eq!(
+        closes.lock().expect("the recorder's closes").len(),
+        2,
+        "the duplicate closed nothing further"
+    );
+    insert(
+        &mut checks,
+        "duplicate_lock_repeated_nothing",
+        closed_ids == vec![41, 42],
+    );
+
+    // Post-lock normal behavior: the notice the lock let through is still
+    // tracked, and its click still activates.
+    click_id("the post-lock notice's click", 43);
+    await_condition("the post-lock notice still activates", || {
+        activated.lock().expect("the activation record").len() == 2
+    });
+    insert(
+        &mut checks,
+        "post_lock_click_still_activates",
+        *activated.lock().expect("the activation record")
+            == vec!["prod".to_owned(), "prod".to_owned()],
+    );
+
+    // TWO EPISODES vs the HELD runner: a direct show (server id 44) after
+    // this episode's unlock, a lock whose job is HELD again, another
+    // direct show (45), and a further lock — which must COALESCE into the
+    // still-held runner, spawning nothing.
+    assert_eq!(direct_show("the two-episode show X"), 4, "checked ids");
+    await_condition("show X arrives", || {
+        calls.lock().expect("the recorder's calls").len() == 4
+    });
+    std::thread::park_timeout(Duration::from_millis(300));
+    gate.on_lock_state(false, true);
+    gate.on_lock_state(true, true);
+    assert_eq!(
+        *drives.lock().expect("the drive count"),
+        2,
+        "episode two's job"
+    );
+    assert_eq!(direct_show("the two-episode show Y"), 5, "checked ids");
+    await_condition("show Y arrives", || {
+        calls.lock().expect("the recorder's calls").len() == 5
+    });
+    std::thread::park_timeout(Duration::from_millis(300));
+    gate.on_lock_state(false, true);
+    gate.on_lock_state(true, true);
+    assert_eq!(
+        *drives.lock().expect("the drive count"),
+        2,
+        "the third episode coalesced into the held runner: no third spawn"
+    );
+    insert(
+        &mut checks,
+        "two_episodes_coalesced_into_one_runner",
+        *drives.lock().expect("the drive count") == 2,
+    );
+    // The release drains BOTH episodes' cut ids — the earlier episode's
+    // 43 included: a later lock withdraws what the earlier one let
+    // through, and each id closes exactly once.
+    release_one("the coalesced runner");
+    await_condition("both episodes' closes are recorded", || {
+        closes.lock().expect("the recorder's closes").len() == 5
+    });
+    let mut coalesced_ids = closes
+        .lock()
+        .expect("the recorder's closes")
+        .iter()
+        .map(|close| close.id)
+        .collect::<Vec<_>>();
+    coalesced_ids.sort_unstable();
+    insert(
+        &mut checks,
+        "later_episodes_close_their_own_shows",
+        coalesced_ids == (41..=45).collect::<Vec<_>>(),
+    );
+
+    // MORE THAN 32 outstanding: 33 direct shows (ids 6..=38, server ids
+    // 46..=78) — the click table holds only the last 32 routes, but the
+    // cut covers EVERY issued id. One episode, held, then released: all
+    // 33 must be closed, none omitted.
+    for _ in 0..33 {
+        direct_show("an over-32 show");
+    }
+    await_condition("all 33 over-32 shows arrive", || {
+        calls.lock().expect("the recorder's calls").len() == 38
+    });
+    std::thread::park_timeout(Duration::from_millis(300));
+    gate.on_lock_state(false, true);
+    gate.on_lock_state(true, true);
+    assert_eq!(
+        *drives.lock().expect("the drive count"),
+        3,
+        "episode four's job"
+    );
+    release_one("the over-32 runner");
+    await_condition("all 33 over-32 closes are recorded", || {
+        closes.lock().expect("the recorder's closes").len() == 38
+    });
+    let mut over32_ids = closes
+        .lock()
+        .expect("the recorder's closes")
+        .iter()
+        .map(|close| close.id)
+        .collect::<Vec<_>>();
+    over32_ids.sort_unstable();
+    insert(
+        &mut checks,
+        "cutoff_covered_more_than_active_32",
+        over32_ids == (41..=78).collect::<Vec<_>>(),
+    );
+
+    // DELAYED SHOW vs LOCK: the recorder's hold parks a queued show BEFORE
+    // it is answered, so its registration is still pending at the lock —
+    // its id 39 is reserved (route + ledger) and cut, the routes die, and
+    // only then does registration complete. The close FOLLOWS the
+    // registration here, so it still finds the notice and closes it — and
+    // the late-registered notice's route is dead: its click navigates
+    // nothing. The honest bound (said in the adapter's docs and logs, not
+    // claimed away): a show not yet REGISTERED when its batch closes can
+    // still miss its close.
+    hold.store(true, Ordering::SeqCst);
+    assert_eq!(direct_show("the delayed show"), 39, "queued while held");
+    gate.on_lock_state(false, true);
+    gate.on_lock_state(true, true);
+    assert_eq!(
+        *drives.lock().expect("the drive count"),
+        4,
+        "episode five's job"
+    );
+    hold.store(false, Ordering::SeqCst);
+    await_condition("the delayed show registers", || {
+        calls.lock().expect("the recorder's calls").len() == 39
+    });
+    std::thread::park_timeout(Duration::from_millis(300));
+    release_one("the delayed-show runner");
+    await_condition("the delayed show's close is recorded", || {
+        closes.lock().expect("the recorder's closes").len() == 39
+    });
+    let mut final_ids = closes
+        .lock()
+        .expect("the recorder's closes")
+        .iter()
+        .map(|close| close.id)
+        .collect::<Vec<_>>();
+    final_ids.sort_unstable();
+    insert(
+        &mut checks,
+        "delayed_registration_closed_when_the_close_follows",
+        final_ids == (41..=79).collect::<Vec<_>>(),
+    );
+    click_id("the late-registered show's click", 79);
+    std::thread::park_timeout(Duration::from_millis(300));
+    insert(
+        &mut checks,
+        "a_late_registered_show_has_no_post_lock_route",
+        *activated.lock().expect("the activation record")
+            == vec!["prod".to_owned(), "prod".to_owned()],
+    );
+
     let ok = checks.values().all(|v| v.as_bool() == Some(true));
     emit(
         &owned.evidence,
@@ -819,6 +1193,9 @@ fn run() -> i32 {
             "checks": checks,
             "payload": wire,
             "activations": activations,
+            "final_activations": activated.lock().expect("the activation record").clone(),
+            "close_calls": final_ids,
+            "runner_spawns": *drives.lock().expect("the drive count"),
             "synthetic_only": true,
         }),
     );

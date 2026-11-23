@@ -53,6 +53,18 @@ pub mod native_notice;
 /// unlocked shell. No plugin name here (`tests/plugin_guard.rs`); the
 /// adapter alone owns it.
 pub mod notice_actions;
+/// WI-987's cutoff helper (supervisor cutoff cf10b32d): the issuance
+/// ledger behind the lock's withdrawal — intervals of checked monotonic
+/// ids, bounded close batches, one single-flight runner that later lock
+/// episodes coalesce into. Pure arithmetic; no plugin name here
+/// (`tests/plugin_guard.rs`).
+pub mod notice_cutoff;
+/// WI-987's withdrawal gate: the lock transition's one seam between the
+/// shell's lock hook and the adapter's withdrawal — at most one withdrawal
+/// per lock episode, a duplicate lock fact repeats nothing, the unlock
+/// re-arms. No plugin name here (`tests/plugin_guard.rs`); the adapter
+/// alone owns it.
+pub mod notice_withdraw;
 pub mod platform;
 pub mod pulse;
 pub mod reach;

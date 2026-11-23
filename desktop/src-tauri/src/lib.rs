@@ -391,6 +391,18 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     ) {
         Ok(adapter) => {
             tracing::info!("the native approval-notice route is available");
+            // WI-987: the shell's withdrawal gate binds the adapter's
+            // enqueue-only withdrawal act — once, before the notifier
+            // starts — so every later lock transition can withdraw the
+            // tracked approval notices off the lock hook's thread. A
+            // refused bind is a start error, exactly like a refused
+            // notice hook.
+            if shell.notice_withdraw.bind(adapter.withdrawal()).is_err() {
+                return Err(std::io::Error::other(
+                    "the approval-notice withdrawal was already bound",
+                )
+                .into());
+            }
             crate::notifier::runtime::NoticeHook::live(
                 adapter.transport(),
                 shell.settings.os_notify_reader(),

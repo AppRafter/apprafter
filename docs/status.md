@@ -277,6 +277,9 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > in the Inbox. Later checks send one notification per target with the number of new
 > approvals, without plan names. A test notification service on a private D-Bus received
 > the notification and sent a click signal; the app handled it once for the issuing target.
+> At lock, the same service received close requests for 33 outstanding notifications.
+> A later notification from a file-backed store remained open. A notification still queued
+> for delivery can arrive after the close requests; locking does not erase OS history.
 > Separate window and interface tests cover opening that target’s Approvals section when
 > unlocked and showing only the lock screen when locked. A click on a visible notification
 > and the appearance of the tray still need desktop-session checks. The macOS and Windows

@@ -146,6 +146,13 @@ export function StoreProtection(p: StoreProtectionProps) {
           is locked. Static words, shown while lock_info loads, when it answers, and when it
           cannot — the limits and their errors follow, unchanged. */}
       <p className="lock-notes">{NOTIFICATION_PRIVACY}</p>
+      {p.os === 'linux' && (
+        <p className="lock-notes">
+          When AppRafter locks, it asks Linux to close earlier approval notifications. A
+          notification still waiting to be shown can appear after the lock. It names the target and
+          count, not the plan.
+        </p>
+      )}
       {p.error !== null ? (
         <ErrorPanel error={p.error} />
       ) : p.info === null ? (
