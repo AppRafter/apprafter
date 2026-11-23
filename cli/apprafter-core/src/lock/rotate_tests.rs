@@ -19,6 +19,8 @@ use crate::vault::{KdfPolicy, SlotId, VaultId};
 use crate::{Context, CoreError, UiError};
 use std::sync::Arc;
 
+mod cache_generation;
+
 use cli_core::secrets::{encrypt_for_recipient, Recipient};
 use cli_core::{AccountCheckUnavailable, AccountPasswordRefusal};
 use cli_state::{State, StatePaths};

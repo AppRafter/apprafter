@@ -37,7 +37,7 @@ use serde::Serialize;
 use zeroize::Zeroizing;
 
 use crate::context::SecretString;
-use crate::vault::VaultFile;
+use crate::vault::{VaultFile, VaultId};
 
 mod access;
 mod cache;
@@ -195,6 +195,21 @@ impl CacheKey {
         }
     }
 
+    /// The id of the vault whose bytes this key holds (WI-1003): its header, from the very
+    /// bytes read for the key — the vault this key's identity is in. The bounded read of a
+    /// vault id that [`vault_id_on_disk`] does is a watch's; a settle parses what it already
+    /// holds. `None` for the shared age key, which is no vault's.
+    fn vault_id(&self) -> cli_core::Result<Option<VaultId>> {
+        match &self.0 {
+            KeyOf::SharedFile { .. } => Ok(None),
+            KeyOf::StoreVault { vault, path, .. } => {
+                let root = path.parent().unwrap_or(path.as_path());
+                let parsed = VaultFile::parse(vault).map_err(|e| vault_error(root, e))?;
+                Ok(Some(parsed.header().vault_id))
+            }
+        }
+    }
+
     /// What a cache sealed to this key records (F13, D.4b B86): the target store vault this
     /// key's identity is in — the store's id and the vault's, from that vault's header — and
     /// nothing for the shared age key. A vault id names one store key (both change together,
@@ -288,7 +303,10 @@ impl WriteFor {
 
 /// A cache write's key, settled by [`SecretStore::new_cache`] BEFORE the store lock is taken
 /// (a prompt for a locked store's key never runs under the lock), with the lock state it was
-/// settled for: [`SecretStore::write_cache`] refuses another (`store_changed`).
+/// settled for: [`SecretStore::write_cache`] refuses another (`store_changed`). On a locked
+/// store the settle names the store id and the vault id of the key itself (WI-1003), and the
+/// write refuses a vault replaced under the same store id — a key change between the settle
+/// and the write.
 pub struct NewCache {
     target: String,
     secret: CachedSecret,
@@ -303,14 +321,19 @@ pub struct NewCache {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Settled {
     Files,
-    Locked(StoreId),
+    /// The store's id and the vault id of the key settled (WI-1003): a store keeps its id
+    /// when a key change replaces its vault (B63), so the id alone binds nothing.
+    Locked {
+        id: StoreId,
+        vault: VaultId,
+    },
 }
 
 impl Settled {
     fn kind(&self) -> SecretsModeKind {
         match self {
             Settled::Files => SecretsModeKind::Files,
-            Settled::Locked(_) => SecretsModeKind::Locked,
+            Settled::Locked { .. } => SecretsModeKind::Locked,
         }
     }
 }
@@ -852,7 +875,18 @@ impl SecretStore {
                 let key = self.cache_key(target)?;
                 key.recipient()?;
                 let drop_other = self.unopenable_other(&key, target, secret)?;
-                (key, Settled::Locked(id), false, drop_other)
+                // WI-1003: the write is bound to the vault id of the key just settled —
+                // the header of the very bytes this key holds. A store keeps its id when a
+                // key change replaces its vault (B63), so the store id alone let a write
+                // settled before the change overwrite the re-sealed caches with data the
+                // new key cannot open.
+                let Some(vault) = key.vault_id()? else {
+                    return Err(CliError::Other(format!(
+                        "the cache key of the locked store at {} is not the store vault's",
+                        self.store.root().display()
+                    )));
+                };
+                (key, Settled::Locked { id, vault }, false, drop_other)
             }
             StoreState::Incomplete(phase) => return Err(self.incomplete(phase)),
         };
@@ -897,7 +931,10 @@ impl SecretStore {
     /// state at `paths`, under the store lock `held` (D.4a: cache writers take the lock, so no
     /// `lock on` or `lock off` runs between a seal and its write). The lock state is read again
     /// under the lock — another than `new` was settled for is `store_changed`, nothing written
-    /// — and a locked store's write needs `held` held (T28). The state is read again too, so
+    /// — and on a locked store so is the vault id the settled key named (WI-1003): a key
+    /// change replaced the vault under the same store id is `store_changed` too, before
+    /// anything is written. A locked store's write needs `held` held (T28). The state is read
+    /// again too, so
     /// what another writer put in the other slot stays; a kubeconfig clears the legacy
     /// plaintext slot. `replaced_key` (the shared key was lost and replaced): the other cached
     /// secret is dropped when this key cannot open it (WI-457). On a locked store this
@@ -913,7 +950,7 @@ impl SecretStore {
         let now = self.state()?;
         let same = match (&new.settled, &now) {
             (Settled::Files, StoreState::Files) => true,
-            (Settled::Locked(id), StoreState::Locked { id: now_id, .. }) => id == now_id,
+            (Settled::Locked { id, .. }, StoreState::Locked { id: now_id, .. }) => id == now_id,
             _ => false,
         };
         if !same {
@@ -923,11 +960,30 @@ impl SecretStore {
                 now: now.kind(),
             });
         }
-        let locked = matches!(new.settled, Settled::Locked(_));
-        if locked && !held.is_held() {
-            return Err(CliError::VaultNeedsWriteLock {
-                store: self.store.root().to_path_buf(),
-            });
+        let settled_vault = match new.settled {
+            Settled::Files => None,
+            Settled::Locked { vault, .. } => Some(vault),
+        };
+        if let Some(vault) = settled_vault {
+            if !held.is_held() {
+                return Err(CliError::VaultNeedsWriteLock {
+                    store: self.store.root().to_path_buf(),
+                });
+            }
+            // WI-1003: under the write lock, before any modification, the vault id the
+            // settled key named is still the vault on disk's. A key change between the
+            // settle and this write replaced it under the same store id (B63) and re-sealed
+            // every cache to the new key (R3): this write's ciphertext, sealed to the
+            // settled key, would overwrite one nothing opens any more. The same typed
+            // refusal as a replaced `store.yaml`: the caller settles again, and a fresh
+            // settle after the change writes under the new key.
+            if vault_id_on_disk(self.store.root())?.as_ref() != Some(&vault) {
+                return Err(CliError::StoreChanged {
+                    store: self.store.root().to_path_buf(),
+                    prepared: SecretsModeKind::Locked,
+                    now: SecretsModeKind::Locked,
+                });
+            }
         }
         // WI-487: the state is read again under the lock and only this cache's slots change.
         let mut written = None;
@@ -972,8 +1028,10 @@ impl SecretStore {
             written = Some(sealed);
             Ok::<_, CliError>(Write::Save)
         })?;
-        if let (true, Some(sealed)) = (locked, written) {
-            self.access.remember_cache(&sealed, plaintext);
+        if settled_vault.is_some() {
+            if let Some(sealed) = written {
+                self.access.remember_cache(&sealed, plaintext);
+            }
         }
         Ok(CacheWritten {
             created_key: new.created_key,
