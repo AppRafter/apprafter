@@ -15,9 +15,10 @@
 //!
 //! # It composes, it does not compute
 //!
-//! Every signal here already had a reader: the PlatformStack fetch and
-//! the backups' summary lines live in [`crate::commands::platform`],
-//! the platform section's typed rendering in [`crate::render::status`],
+//! Every signal here already had a reader: the PlatformStack fetch lives
+//! in [`crate::commands::platform`], the platform section's and the backup
+//! section's typed rendering in [`crate::render::status`], over the core's
+//! derived facts ([`apprafter_core::status::backups_view_with`], WI-1006),
 //! the application roll-ups in [`crate::commands::app_rollup`], the
 //! MigrationPlan rows in [`crate::commands::migration`]. This module
 //! orders them and owns exactly one thing they did not need: what to
@@ -53,9 +54,9 @@ use crate::commands::k8s_helpers::{
     ensure_kubeconfig_tempfile, kubectl_get_json, kubectl_get_json_cluster_wide,
 };
 use crate::commands::migration::pending_plan_rows;
-use crate::commands::platform::{backup_summary_lines, PLATFORMSTACK_NAME, PLATFORMSTACK_NAMESPACE};
+use crate::commands::platform::{PLATFORMSTACK_NAME, PLATFORMSTACK_NAMESPACE};
 use crate::commands::state_paths::resolve_state_paths_to_report;
-use crate::render::status::{platform_lines, PlatformRead};
+use crate::render::status::{backup_lines, platform_lines, PlatformRead};
 
 pub fn run() -> Result<()> {
     // A report: a store other accounts can change is not refused here (WI-481); the cluster
@@ -135,11 +136,26 @@ pub fn run() -> Result<()> {
     // that cannot run is the failure nobody notices until the day they need
     // the backup, so it is never folded into the condition table. One line
     // when all is well; the detail is `apprafter backup status` (WI-394).
-    if let Ok(Some(json)) = &stack {
+    //
+    // The facts are the core's (WI-1006), derived from the view built above —
+    // FAILING vs not known to be working, pre-reporting operators, grace
+    // windows, retention attention — and the renderer words them. The
+    // ConfigMap read stays as lazy as it was: the callback is asked only for
+    // a Working verdict, best-effort, so a failed read costs the line its
+    // age and nothing else.
+    if let Some(view) = stack_view.as_ref() {
         println!();
-        let last_success = || runner_last_success(json, kc.path());
-        for line in backup_summary_lines(json, last_success, now) {
-            println!("{line}");
+        let last_success = || Ok(runner_last_success(kc.path()));
+        // The typed `BackupHealthy` condition the facts were derived from: the
+        // verdicts carry no message, and the wording names the run judged from
+        // this — a not-known verdict as much as a failing one.
+        let healthy = view.conditions.iter().find(|c| c.type_ == "BackupHealthy");
+        // The only error the facts could carry is a cancellation from the
+        // callback, and this best-effort read raises none.
+        if let Ok(backups) = apprafter_core::status::backups_view_with(view, now, last_success) {
+            for line in backup_lines(&backups, healthy, now) {
+                println!("{line}");
+            }
         }
     }
 
@@ -286,14 +302,11 @@ pub(crate) fn pending_plan_lines(plans: std::result::Result<&[Value], &CliError>
 /// The runner's record of its last successful backup (`lastSuccess` in the
 /// `apprafter-backup-status` ConfigMap), for "last backup 3 hours ago".
 ///
-/// Read only for the "working" line, and best-effort: the age is a courtesy
-/// on a line that stands without it, so a failed read leaves it out rather
-/// than failing `apprafter status`.
-fn runner_last_success(stack: &Value, kubeconfig: &std::path::Path) -> Option<String> {
-    stack
-        .pointer("/spec/backup/enabled")
-        .and_then(Value::as_bool)
-        .filter(|on| *on)?;
+/// Asked only for the core's Working verdict — the facts derivation gates
+/// it ([`apprafter_core::status::backups_view_with`]) — and best-effort: the
+/// age is a courtesy on a line that stands without it, so a failed read
+/// leaves it out rather than failing `apprafter status`.
+fn runner_last_success(kubeconfig: &std::path::Path) -> Option<String> {
     let cm = kubectl_get_json(
         "configmap",
         Some("apprafter-backup-status"),

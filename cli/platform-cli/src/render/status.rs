@@ -1,17 +1,23 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
-//! How `apprafter status` shows the platform section (D.5 d2b, WI-1001): the one line naming
-//! the running release, and the filtered warning table of the conditions a reader of this
-//! surface should look at. Everything renders from the core's [`PlatformStackView`] — the
-//! command converts the PlatformStack it read into the view exactly once, and nothing here
-//! parses raw JSON again — so the same functions render a future ClusterHalf's `platform`
-//! view unchanged.
+//! How `apprafter status` shows the platform and backups sections (D.5 d2b, WI-1001 and
+//! WI-1006): the one line naming the running release, the filtered warning table of the
+//! conditions a reader of this surface should look at, and the short backup lines with
+//! their retention warning. Everything renders from the core's [`PlatformStackView`] and
+//! its derived [`BackupsView`] facts — the command converts the PlatformStack it read into
+//! the view exactly once, the core derives the backup facts (enabled, Working/Failing/
+//! NotKnown/NotReported, the retention `attention` decision) once from that view, and
+//! nothing here parses raw JSON again or re-derives a warning — so the same functions
+//! render a future ClusterHalf's `platform` and `backups` unchanged. What lives here is
+//! the terminal's own: wording, styling and the pointer to `apprafter backup status`.
 //!
 //! The full, unfiltered table is `platform status`'s
 //! ([`crate::render::platform`]); this surface answers "is anything wrong"
 //! and borrows its row and table helpers from there, so the row and
 //! version rules exist once.
 
-use apprafter_core::platform::{ConditionPolarity, NAMESPACE, PlatformStackView};
+use apprafter_core::platform::{ConditionPolarity, ConditionView, PlatformStackView, NAMESPACE};
+use apprafter_core::status::{is_check_verdict, BackupHealth, BackupsView, RetentionFacts};
+use chrono::{DateTime, Utc};
 
 use crate::render::platform::{condition_row, render_conditions_table, ConditionRow};
 
@@ -60,6 +66,274 @@ pub(crate) fn platform_lines(read: PlatformRead<'_>) -> Vec<String> {
             lines
         }
     }
+}
+
+/// Where every backup detail is: the one command the short lines below
+/// point to.
+const BACKUP_DETAIL_COMMAND: &str = "`apprafter backup status`";
+
+/// The backup section of `apprafter status`, from the core's derived facts (WI-394,
+/// WI-1006). Quiet on purpose: backups off is one plain line; a working backup is one line
+/// — how long ago the last backup ran when the runner's own record says. Everything else,
+/// the operator's own message, since when, what to run next, is `apprafter backup status`'s
+/// job; what stays here is that something is wrong — a backup that cannot run still reads
+/// as a problem, in plain words, on a line of its own that points at the detail: a limit
+/// may be documented, never masked (WI-386).
+///
+/// Nothing here decides: `backups.enabled`/`health`/`retention.attention` are the core's
+/// ([`apprafter_core::status::backups_view_with`]) — the same facts a ClusterHalf read
+/// carries — so this cannot turn a failed or unreported backup into a healthy result, and
+/// an `attention` retention fact is always said.
+///
+/// `healthy` is the typed `BackupHealthy` condition the facts were derived from (the
+/// core's find on the same view). The wire's verdicts carry no message, so the typed
+/// platform condition is the message's only home — and the naming of the run judged (the
+/// backups' runner or the weekly check's, [`is_check_verdict`]) reads it, for a `NotKnown`
+/// verdict as for a failing one, for any condition the status API can supply.
+pub(crate) fn backup_lines(
+    backups: &BackupsView,
+    healthy: Option<&ConditionView>,
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    if !backups.enabled {
+        return vec!["Backups: not enabled.".to_string()];
+    }
+    let Some(health) = &backups.health else {
+        // The core never leaves an enabled backup without a verdict; this arm says so
+        // loudly rather than reading as fine should that invariant ever slip.
+        return vec![cli_core::style::warn(&format!(
+            "Backups: not reported — this cluster's operator does not report on them. See \
+             {BACKUP_DETAIL_COMMAND}."
+        ))];
+    };
+    let mut lines = vec![backup_health_line(health, healthy, now)];
+    if let Some(line) = backups
+        .retention
+        .as_ref()
+        .and_then(|r| retention_summary_line(r, now))
+    {
+        lines.push(line);
+    }
+    lines
+}
+
+/// One line for the operator's verdict on the backups, in this surface's few words.
+/// `healthy` — the typed `BackupHealthy` condition — names the run judged when the
+/// verdict's own fact does not carry the message (`NotKnown`).
+fn backup_health_line(
+    health: &BackupHealth,
+    healthy: Option<&ConditionView>,
+    now: DateTime<Utc>,
+) -> String {
+    match health {
+        BackupHealth::Working { last_success } => {
+            match last_success.as_deref().and_then(|t| relative_to(t, now)) {
+                Some(ago) => format!("Backups: working — last backup {ago}."),
+                None => "Backups: working.".to_string(),
+            }
+        }
+        BackupHealth::Failing {
+            reason,
+            since,
+            check_verdict,
+        } => {
+            let span = since
+                .as_deref()
+                .and_then(|t| for_how_long(t, now))
+                .map(|d| format!(" {d}"))
+                .unwrap_or_default();
+            let words =
+                backup_reason_in_words(reason, *check_verdict).unwrap_or_else(|| reason.clone());
+            cli_core::style::warn(&format!(
+                "Backups: FAILING{span} — {words}. See {BACKUP_DETAIL_COMMAND}."
+            ))
+        }
+        BackupHealth::NotKnown { reason } => {
+            // The verdict the wire carries no message for: name the run judged from the
+            // typed platform condition, exactly as a failing verdict's fact does.
+            let check = healthy.is_some_and(|c| is_check_verdict(&c.message));
+            let words = backup_reason_in_words(reason, check).unwrap_or_else(|| reason.clone());
+            cli_core::style::warn(&format!(
+                "Backups: not known to be working — {words}. See {BACKUP_DETAIL_COMMAND}."
+            ))
+        }
+        BackupHealth::NotReported {
+            predates,
+            stale_left,
+        } => match predates {
+            Some(version) => {
+                let left = if *stale_left {
+                    ", and the conditions left on the stack are not current"
+                } else {
+                    ""
+                };
+                cli_core::style::warn(&format!(
+                    "Backups: not reported — the operator of platform {version} does not \
+                     report on them{left}. See {BACKUP_DETAIL_COMMAND}."
+                ))
+            }
+            None => cli_core::style::warn(&format!(
+                "Backups: not reported — this cluster's operator does not report on them. \
+                 See {BACKUP_DETAIL_COMMAND}."
+            )),
+        },
+    }
+}
+
+/// The `Retention:` line of `apprafter status`, without its pointer, or `None` when there
+/// is nothing the reader needs to do. The decision is the fact's own (`attention`, the
+/// core's — enforced retention, a stamp or verdict inside its grace, and a failed check
+/// the Backups line already named are quiet); everything past it is wording, by the
+/// reason's sentence shape.
+fn retention_summary_line(retention: &RetentionFacts, now: DateTime<Utc>) -> Option<String> {
+    if !retention.attention {
+        return None;
+    }
+    let condition = &retention.condition;
+    let headline = if condition.status == "False" {
+        "Retention: NOT ENFORCED"
+    } else {
+        "Retention: not known"
+    };
+    let line = match retention_words(&condition.reason) {
+        Some(RetentionWords::External { why }) => {
+            // A prune run from outside the cluster enforces retention there; the stamp
+            // says when it last ran against this cluster's own repository. An
+            // unparseable one is a stamp that is no answer.
+            match retention
+                .last_prune
+                .as_deref()
+                .and_then(|t| relative_to(t, now))
+            {
+                Some(ago) => {
+                    format!("{headline} — {why}, and `apprafter backup prune` last ran {ago}")
+                }
+                None => format!(
+                    "{headline} — {why}, and `apprafter backup prune` has not run, so the \
+                     repository keeps growing"
+                ),
+            }
+        }
+        Some(RetentionWords::Pending { what }) => format!(
+            "Retention: not known{} — {what}",
+            for_how_long(condition.last_transition.as_deref().unwrap_or(""), now)
+                .map(|d| format!(" {d}"))
+                .unwrap_or_default()
+        ),
+        Some(RetentionWords::Problem { words }) => format!("{headline} — {words}"),
+        // A reason this build has never worded: named as it is, never suppressed — the
+        // core would not have raised `attention` for a quiet cause.
+        None => format!("{headline} — {}", condition.reason),
+    };
+    Some(cli_core::style::warn(&format!(
+        "{line}. See {BACKUP_DETAIL_COMMAND}."
+    )))
+}
+
+/// The sentence shape `apprafter status` gives each `BackupRetention` reason the operator
+/// writes — the words, not the decision: whether the line is said at all is the fact's
+/// `attention`. `Pruned` and `NothingToPrune` (enforced, never said) have no shape here;
+/// an unknown reason falls back to its bare name, loud.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetentionWords {
+    /// Enforced, if at all, by `apprafter backup prune` from outside the cluster; the
+    /// line carries the stamp of its last run.
+    External { why: &'static str },
+    /// Nothing has judged it yet; the line carries how long.
+    Pending { what: &'static str },
+    /// Not enforced; the line says so in these words.
+    Problem { words: &'static str },
+}
+
+fn retention_words(reason: &str) -> Option<RetentionWords> {
+    use RetentionWords::{External, Pending, Problem};
+    Some(match reason {
+        // `enforce: operator`: a choice, as long as someone makes it.
+        "EnforcedOutsideCluster" => External {
+            why: "nothing in the cluster prunes, by choice",
+        },
+        // The scoped key ADR 0050 recommends: pruning belongs outside.
+        "PruneNotPermitted" => External {
+            why: "the cluster's S3 key may not delete",
+        },
+        "NoCheckYet" => Pending {
+            what: "no weekly check has recorded a result",
+        },
+        "NoPruneYet" => Pending {
+            what: "no prune is recorded after the last check",
+        },
+        "PruneFailed" => Problem {
+            words: "the last prune failed",
+        },
+        "CheckFailed" => Problem {
+            words: "the weekly check did not pass, and only a check that passes prunes",
+        },
+        "CheckOff" => Problem {
+            words: "the weekly check is off, and the prune runs after it",
+        },
+        "RecordUnreadable" => Problem {
+            words: "the operator cannot read the backup runner's record, or does not \
+                    understand it",
+        },
+        _ => return None,
+    })
+}
+
+/// "3 hours ago", "just now": how long ago an RFC3339 time was, or `None`
+/// when it does not parse. A time slightly ahead of this machine's clock
+/// (the runner's node runs its own) reads as "just now", not "in 2 minutes".
+fn relative_to(raw: &str, now: DateTime<Utc>) -> Option<String> {
+    let at = DateTime::parse_from_rfc3339(raw).ok()?.with_timezone(&Utc);
+    Some(cli_core::timefmt::humanise_relative(
+        now.signed_duration_since(at).max(chrono::Duration::zero()),
+    ))
+}
+
+/// "for 3 hours" since an RFC3339 time; "just now" for a moment ago; `None`
+/// when it does not parse or lies in the future.
+fn for_how_long(raw: &str, now: DateTime<Utc>) -> Option<String> {
+    let at = DateTime::parse_from_rfc3339(raw).ok()?.with_timezone(&Utc);
+    let ago = cli_core::timefmt::humanise_relative(now.signed_duration_since(at));
+    match ago.strip_suffix(" ago") {
+        Some(span) => Some(format!("for {span}")),
+        None if ago == "just now" => Some(ago),
+        None => None,
+    }
+}
+
+/// Each `BackupHealthy` reason the operator writes, in the few words
+/// `apprafter status` has room for, about the backups or the weekly check.
+/// Every reason is named (a test reads them out of the operator's source,
+/// from beside `backup status`'s next steps), so a new one is a decision
+/// here rather than its bare CamelCase name on a reader's screen.
+pub(crate) fn backup_reason_in_words(reason: &str, check: bool) -> Option<String> {
+    let (runner, job, schedule) = if check {
+        (
+            "the weekly check's runner",
+            "the weekly check Job",
+            "the weekly check's schedule",
+        )
+    } else {
+        ("the backup runner", "a backup Job", "the backup schedule")
+    };
+    Some(match reason {
+        "RunnerUnschedulable" => format!("no node has room for {runner}"),
+        "RunnerNotStarted" => format!("{runner}'s pod has not started"),
+        "RunnerOOMKilled" => format!("{runner} was killed at its memory limit"),
+        "RunnerEvicted" => format!("{runner} was evicted"),
+        "RunnerPreempted" => format!("{runner} had to give its room to another pod"),
+        "RunnerStopped" => format!("{runner} was stopped from outside"),
+        "RunnerFailed" => "the last backup attempt failed".to_string(),
+        "DeadlineExceeded" => format!("{job} ran into its deadline"),
+        "BackoffLimitExceeded" => format!("{job} failed every attempt"),
+        "Failed" => format!("{job} failed"),
+        "RepositoryCheckFailed" => "the weekly repository check failed".to_string(),
+        "ScheduleSuspended" => format!("{schedule} is suspended"),
+        "NoRunYet" => "no backup has run yet".to_string(),
+        "ScheduleNotDeployed" => "the backup schedule is not deployed yet".to_string(),
+        "StateUnreadable" => "the operator cannot read the backup Jobs".to_string(),
+        _ => return None,
+    })
 }
 
 /// The conditions a reader of `apprafter status` should see, by
@@ -601,5 +875,758 @@ mod tests {
               "reason": "ForeignWriter", "message": "spec.source was written by argocd" },
         ]}});
         assert_eq!(rows_for(&stack).len(), 2);
+    }
+
+    // ---- WI-386 / WI-394 / WI-1006: the backup section, from the core's facts ----
+
+    use chrono::{DateTime, TimeZone, Utc};
+
+    /// The day the backup conditions' test times are on, at noon UTC:
+    /// `frozen_now()` predates them by four months.
+    fn sep23_noon() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 9, 23, 12, 0, 0).unwrap()
+    }
+
+    /// A fixed reference moment so relative-date tests do not drift with
+    /// the wall clock.
+    fn frozen_now() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 5, 24, 14, 30, 0).unwrap()
+    }
+
+    fn with_backup(enabled: bool, condition: Option<Value>) -> Value {
+        let mut conditions = vec![json!({ "type": "Ready", "status": "True" })];
+        conditions.extend(condition);
+        json!({
+            "spec": { "backup": { "enabled": enabled } },
+            "status": { "conditions": conditions },
+        })
+    }
+
+    fn backup_condition(status: &str, reason: &str, message: &str) -> Value {
+        json!({ "type": "BackupHealthy", "status": status, "reason": reason,
+                "message": message, "lastTransitionTime": "2026-09-23T03:10:05Z" })
+    }
+
+    fn with_retention(health: Option<Value>, retention: Option<Value>) -> Value {
+        let mut conditions = vec![json!({ "type": "Ready", "status": "True" })];
+        conditions.extend(health);
+        conditions.extend(retention);
+        json!({
+            "spec": { "backup": { "enabled": true } },
+            "status": { "conditions": conditions },
+        })
+    }
+
+    fn retention_condition(status: &str, reason: &str, message: &str) -> Value {
+        json!({ "type": "BackupRetention", "status": status, "reason": reason,
+                "message": message, "lastTransitionTime": "2026-09-20T06:00:41Z" })
+    }
+
+    const UNSCHEDULABLE_MESSAGE: &str = "backup Job apprafter-backup-29312340: its pod \
+        apprafter-backup-29312340-x7k2q has not been scheduled since 2026-09-23T03:00:04Z: \
+        0/1 nodes are available: 1 Insufficient memory.";
+
+    const NOT_PERMITTED_MESSAGE: &str = "retention is not enforced: the cluster's S3 key may not \
+        delete, and the prune after the weekly check at 2026-09-20T06:00:41+00:00 was not \
+        permitted: the storage refused to delete snapshot ecd0be32 (Remove(<snapshot/ecd0be3219>) \
+        failed: client.RemoveObject: Access Denied.), so nothing was deleted. Run `apprafter \
+        backup prune` with full credentials. The repository held 1.2 GiB in 42 snapshot(s) and \
+        310512 blob(s) at 2026-09-20T06:00:44+00:00; +155.1 MiB, +7 snapshot(s), +11020 blob(s) \
+        since 2026-09-13T06:00:40+00:00.";
+
+    /// The section as the command prints it: the stack JSON converted to the
+    /// core's view once, the core's facts derived from that view (the one
+    /// decision path), the lines rendered here. `last_success` is what the
+    /// lazy ConfigMap read would have answered.
+    fn backup_lines_for(
+        stack: &Value,
+        last_success: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Vec<String> {
+        let view = view(stack);
+        let healthy = view.conditions.iter().find(|c| c.type_ == "BackupHealthy");
+        let backups = apprafter_core::status::backups_view_with(&view, now, || {
+            Ok(last_success.map(str::to_string))
+        })
+        .expect("the callback is best-effort and never refuses");
+        backup_lines(&backups, healthy, now)
+    }
+
+    /// WI-394, the owner's words: `apprafter status` says only that backups
+    /// are configured and working, and how long ago the last one ran.
+    #[test]
+    fn a_working_backup_is_one_short_line_with_the_age_of_the_last_backup() {
+        let stack = with_backup(
+            true,
+            Some(backup_condition(
+                "True",
+                "Succeeded",
+                "the last backup, Job apprafter-backup-29312340, succeeded at 2026-09-23T03:01:02Z",
+            )),
+        );
+        // sep23_noon() is 2026-09-23T12:00:00Z.
+        let lines = backup_lines_for(&stack, Some("2026-09-23T02:02:13+00:00"), sep23_noon());
+        assert_eq!(
+            lines,
+            vec!["Backups: working — last backup 10 hours ago.".to_string()]
+        );
+        // No record to date it: still one line, and still working.
+        assert_eq!(
+            backup_lines_for(&stack, None, sep23_noon()),
+            vec!["Backups: working.".to_string()]
+        );
+        assert_eq!(
+            backup_lines_for(&stack, Some("not a time"), sep23_noon()),
+            vec!["Backups: working.".to_string()]
+        );
+        // The operator's message is `backup status`'s detail, not this line's.
+        assert!(!lines[0].contains("apprafter-backup-29312340"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_last_backup_ahead_of_this_clock_reads_as_just_now() {
+        let stack = with_backup(true, Some(backup_condition("True", "Succeeded", "ok")));
+        assert_eq!(
+            backup_lines_for(&stack, Some("2026-09-23T12:02:00Z"), sep23_noon()),
+            vec!["Backups: working — last backup just now.".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_cluster_without_backups_says_so_in_one_line() {
+        let lines = backup_lines_for(
+            &with_backup(false, None),
+            Some("2026-09-23T02:02:13+00:00"),
+            frozen_now(),
+        );
+        assert_eq!(lines, vec!["Backups: not enabled.".to_string()]);
+    }
+
+    /// A failure still reads as one — briefly, in plain words, and pointing
+    /// at the detail — or the summary would mask exactly what WI-386 was
+    /// about: a backup that silently never ran.
+    #[test]
+    fn a_failing_backup_is_one_loud_line_that_names_the_cause_in_words() {
+        let stack = with_backup(
+            true,
+            Some(backup_condition(
+                "False",
+                "RunnerUnschedulable",
+                UNSCHEDULABLE_MESSAGE,
+            )),
+        );
+        // The condition turned False at 03:10:05, about 9 hours before. A last-success
+        // stamp changes nothing here: the age is a Working line's courtesy alone.
+        let lines = backup_lines_for(&stack, Some("2026-09-22T02:02:13Z"), sep23_noon());
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains(
+                "Backups: FAILING for 9 hours — no node has room for the backup runner. See \
+                 `apprafter backup status`."
+            ),
+            "{lines:?}"
+        );
+        // The operator's message and the next steps stay in `backup status`.
+        assert!(!lines[0].contains("Insufficient memory"), "{lines:?}");
+        assert!(!lines[0].contains("Next:"), "{lines:?}");
+        assert!(!lines[0].contains("last backup"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_failure_with_no_transition_time_still_reads_as_failing() {
+        let mut condition = backup_condition("False", "RunnerFailed", "m");
+        condition
+            .as_object_mut()
+            .unwrap()
+            .remove("lastTransitionTime");
+        let lines = backup_lines_for(&with_backup(true, Some(condition)), None, sep23_noon());
+        assert!(
+            lines[0].contains(
+                "Backups: FAILING — the last backup attempt failed. See `apprafter backup status`."
+            ),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_backup_not_known_to_work_is_never_rendered_as_working() {
+        for (reason, words) in [
+            ("NoRunYet", "no backup has run yet"),
+            (
+                "StateUnreadable",
+                "the operator cannot read the backup Jobs",
+            ),
+            (
+                "ScheduleNotDeployed",
+                "the backup schedule is not deployed yet",
+            ),
+        ] {
+            let stack = with_backup(true, Some(backup_condition("Unknown", reason, "why")));
+            let summary = backup_lines_for(&stack, None, frozen_now());
+            assert_eq!(summary.len(), 1, "{reason}: {summary:?}");
+            assert!(
+                summary[0].contains(&format!("Backups: not known to be working — {words}.")),
+                "{reason}: {summary:?}"
+            );
+            assert!(
+                summary[0].ends_with("See `apprafter backup status`."),
+                "{reason}: {summary:?}"
+            );
+        }
+    }
+
+    /// Parity of the weekly-check vs backup wording, for BOTH legacy output
+    /// variants of every verdict this surface words — at a failing status
+    /// (the fact's own `check_verdict`) and at Unknown, whose message the
+    /// typed verdict does not carry and whose words read the typed platform
+    /// condition. The status API can supply any persisted condition,
+    /// whether or not today's operator authors it: an Unknown verdict whose
+    /// message names `repository check …` says the *weekly check's* runner,
+    /// not the backups'.
+    #[test]
+    fn a_verdict_words_the_weekly_check_or_the_backups_by_its_message() {
+        for (reason, backup_message, check_message, backup_words, check_words) in [
+            (
+                "RunnerOOMKilled",
+                "Job apprafter-system/apprafter-backup-29871 was OOMKilled",
+                "repository check Job apprafter-backup-check-29310000 was OOMKilled",
+                "the backup runner was killed at its memory limit",
+                "the weekly check's runner was killed at its memory limit",
+            ),
+            (
+                "ScheduleSuspended",
+                "CronJob apprafter-system/apprafter-backup is suspended: no scheduled backup \
+                 runs until its spec.suspend is cleared",
+                "CronJob apprafter-system/apprafter-backup-check is suspended: no scheduled \
+                 repository check runs until its spec.suspend is cleared",
+                "the backup schedule is suspended",
+                "the weekly check's schedule is suspended",
+            ),
+            (
+                "RunnerUnschedulable",
+                "backup Job apprafter-backup-29312340: its pod has not been scheduled",
+                "repository check Job apprafter-backup-check-29310000: its pod has not been \
+                 scheduled",
+                "no node has room for the backup runner",
+                "no node has room for the weekly check's runner",
+            ),
+            (
+                "DeadlineExceeded",
+                "backup Job apprafter-backup-29312340: failed at 2026-09-21T06:12:00Z \
+                 (DeadlineExceeded)",
+                "repository check Job apprafter-backup-check-29310000: failed at \
+                 2026-09-21T06:12:00Z (DeadlineExceeded)",
+                "a backup Job ran into its deadline",
+                "the weekly check Job ran into its deadline",
+            ),
+            (
+                "Failed",
+                "backup Job apprafter-backup-29312340: failed",
+                "repository check Job apprafter-backup-check-29310000: failed",
+                "a backup Job failed",
+                "the weekly check Job failed",
+            ),
+        ] {
+            for status in ["False", "Unknown"] {
+                let backup =
+                    with_backup(true, Some(backup_condition(status, reason, backup_message)));
+                let lines = backup_lines_for(&backup, None, sep23_noon());
+                assert!(
+                    lines[0].contains(&format!("— {backup_words}.")),
+                    "{status}/{reason} backup message: {lines:?}"
+                );
+                let check =
+                    with_backup(true, Some(backup_condition(status, reason, check_message)));
+                let lines = backup_lines_for(&check, None, sep23_noon());
+                assert!(
+                    lines[0].contains(&format!("— {check_words}.")),
+                    "{status}/{reason} check message: {lines:?}"
+                );
+                // One message, one naming: neither line says both.
+                assert!(
+                    !lines[0].contains(&format!("— {backup_words}.")),
+                    "{status}/{reason} check message must not word the backups: {lines:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_reason_this_build_does_not_know_is_named_as_it_is_in_the_summary() {
+        let stack = with_backup(true, Some(backup_condition("False", "SomethingNew", "why")));
+        let lines = backup_lines_for(&stack, None, frozen_now());
+        assert!(lines[0].contains("FAILING"), "{lines:?}");
+        assert!(lines[0].contains("— SomethingNew."), "{lines:?}");
+    }
+
+    /// Found by review: the operator gives the weekly check's troubles the
+    /// same reasons as the backups', so a suspended check read "the backup
+    /// schedule is suspended" while the nightly backups ran.
+    #[test]
+    fn the_weekly_checks_troubles_are_not_called_the_backups() {
+        for (reason, message, words) in [
+            (
+                "ScheduleSuspended",
+                "CronJob apprafter-system/apprafter-backup-check is suspended: no scheduled \
+                 repository check runs until its spec.suspend is cleared",
+                "the weekly check's schedule is suspended",
+            ),
+            (
+                "ScheduleSuspended",
+                "CronJob apprafter-system/apprafter-backup is suspended: no scheduled backup \
+                 runs until its spec.suspend is cleared",
+                "the backup schedule is suspended",
+            ),
+            (
+                "DeadlineExceeded",
+                "repository check Job apprafter-backup-check-29310000: failed at \
+                 2026-09-21T06:12:00Z (DeadlineExceeded)",
+                "the weekly check Job ran into its deadline",
+            ),
+            (
+                "RunnerUnschedulable",
+                "repository check Job apprafter-backup-check-29310000: its pod has not been \
+                 scheduled",
+                "no node has room for the weekly check's runner",
+            ),
+            (
+                "Failed",
+                "backup Job apprafter-backup-29312340: failed",
+                "a backup Job failed",
+            ),
+        ] {
+            let stack = with_backup(true, Some(backup_condition("False", reason, message)));
+            let lines = backup_lines_for(&stack, None, sep23_noon());
+            assert!(
+                lines[0].contains(&format!("— {words}. See")),
+                "{reason}: {lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn enabled_backups_with_no_condition_do_not_read_as_fine() {
+        // An operator from before the condition existed. Silence here would
+        // be read as "nothing wrong".
+        let lines = backup_lines_for(&with_backup(true, None), None, frozen_now());
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("does not report"), "{lines:?}");
+        assert!(lines[0].contains("`apprafter backup status`"), "{lines:?}");
+    }
+
+    /// Found by review: after a rollback below the release whose operator
+    /// writes these conditions, the older operator carries them forward
+    /// untouched — it copies `status.conditions` and upserts only its own
+    /// types — so the last `True` stayed on the stack, re-evaluated by
+    /// nothing, and this printed "Backups: healthy" over a runner that no
+    /// longer ran. (`backup status`'s side of this, and the platform table's,
+    /// stay with the detail paths in `commands::platform`.)
+    #[test]
+    fn backup_conditions_left_by_a_newer_operator_are_not_read_as_current() {
+        let mut stack = with_retention(
+            Some(backup_condition(
+                "True",
+                "Succeeded",
+                "the last backup, Job apprafter-backup-29312340, succeeded at 2026-09-23T03:01:02Z",
+            )),
+            Some(retention_condition(
+                "True",
+                "Pruned",
+                "forgot 2 snapshot(s)",
+            )),
+        );
+        stack["status"]["currentVersion"] = json!("0.2.79");
+        let lines = backup_lines_for(&stack, Some("2026-09-23T02:02:13Z"), frozen_now());
+        let text = lines.join("\n");
+        assert_eq!(lines.len(), 1, "{text}");
+        assert!(!text.contains("working"), "{text}");
+        assert!(!text.contains("Retention"), "{text}");
+        assert!(text.contains("does not report"), "{text}");
+        assert!(text.contains("platform 0.2.79"), "{text}");
+        assert!(text.contains("not current"), "{text}");
+        assert!(text.contains("`apprafter backup status`"), "{text}");
+
+        // From the release that writes them on, they are read as they are.
+        for version in [
+            apprafter_core::platform::BACKUP_CONDITIONS_SINCE,
+            "0.2.81",
+            "0.3.0",
+            "v0.2.80",
+        ] {
+            stack["status"]["currentVersion"] = json!(version);
+            assert_eq!(
+                backup_lines_for(&stack, None, frozen_now()),
+                vec!["Backups: working.".to_string()],
+                "{version}"
+            );
+        }
+        // A version that does not parse proves nothing either way: the
+        // condition is read rather than hidden.
+        for version in [json!("main"), json!(""), Value::Null] {
+            stack["status"]["currentVersion"] = version.clone();
+            assert_eq!(
+                backup_lines_for(&stack, None, frozen_now()),
+                vec!["Backups: working.".to_string()],
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_old_release_with_no_condition_and_backups_off_says_the_usual() {
+        let mut off = with_backup(false, None);
+        off["status"]["currentVersion"] = json!("0.2.60");
+        assert_eq!(
+            backup_lines_for(&off, None, frozen_now()),
+            vec!["Backups: not enabled.".to_string()]
+        );
+        let mut on = with_backup(true, None);
+        on["status"]["currentVersion"] = json!("0.2.60");
+        let text = backup_lines_for(&on, None, frozen_now()).join("\n");
+        assert!(text.contains("does not report"), "{text}");
+        assert!(!text.contains("not current"), "nothing was left: {text}");
+    }
+
+    // ---- WI-389: retention, under the same section ----
+
+    /// The recommended setup: backups healthy, retention not enforced. Both
+    /// say so, and the healthy line does not swallow the warning.
+    #[test]
+    fn a_key_that_may_not_delete_is_loud_beside_healthy_backups() {
+        let stack = with_retention(
+            Some(backup_condition(
+                "True",
+                "Succeeded",
+                "the last backup succeeded",
+            )),
+            Some(retention_condition(
+                "False",
+                "PruneNotPermitted",
+                NOT_PERMITTED_MESSAGE,
+            )),
+        );
+        // `apprafter status`, before anyone prunes from outside: two short
+        // lines, and the second is the warning.
+        let summary = backup_lines_for(&stack, None, sep23_noon());
+        assert_eq!(summary.len(), 2, "{summary:?}");
+        assert_eq!(summary[0], "Backups: working.");
+        assert!(
+            summary[1].contains(
+                "Retention: NOT ENFORCED — the cluster's S3 key may not delete, and `apprafter \
+                 backup prune` has not run, so the repository keeps growing. See `apprafter \
+                 backup status`."
+            ),
+            "{summary:?}"
+        );
+        assert!(!summary[1].contains("+155.1 MiB"), "{summary:?}");
+        // The recommended setup once it is followed: the operator prunes from
+        // outside on a weekly cadence, and `apprafter status` stays quiet.
+        let mut pruned = stack.clone();
+        pruned["metadata"] = json!({ "annotations": {
+            "apprafter.io/last-prune": "2026-09-19T08:00:00Z" } });
+        assert_eq!(
+            backup_lines_for(&pruned, None, sep23_noon()),
+            vec!["Backups: working.".to_string()]
+        );
+        // A prune that stopped happening is said, with when it last ran.
+        pruned["metadata"]["annotations"]["apprafter.io/last-prune"] =
+            json!("2026-09-01T08:00:00Z");
+        let summary = backup_lines_for(&pruned, None, sep23_noon());
+        assert!(
+            summary[1].contains(
+                "Retention: NOT ENFORCED — the cluster's S3 key may not delete, and `apprafter \
+                 backup prune` last ran 22 days ago."
+            ),
+            "{summary:?}"
+        );
+    }
+
+    /// The explicit opt-out is stated as a choice, not as a failure.
+    #[test]
+    fn retention_chosen_to_run_outside_the_cluster_is_not_called_failing() {
+        let stack = with_retention(
+            Some(backup_condition("True", "Succeeded", "ok")),
+            Some(retention_condition(
+                "False",
+                "EnforcedOutsideCluster",
+                "spec.backup.retention.enforce is operator",
+            )),
+        );
+        // A choice, and not a problem while it is made: quiet in
+        // `apprafter status` for as long as `apprafter backup prune` runs.
+        let mut pruned = stack.clone();
+        pruned["metadata"] = json!({ "annotations": {
+            "apprafter.io/last-prune": "2026-09-22T08:00:00Z" } });
+        assert_eq!(
+            backup_lines_for(&pruned, None, sep23_noon()),
+            vec!["Backups: working.".to_string()]
+        );
+        // Chosen, and then never done: nothing prunes, and that is said.
+        let summary = backup_lines_for(&stack, None, sep23_noon());
+        assert!(
+            summary[1].contains(
+                "Retention: NOT ENFORCED — nothing in the cluster prunes, by choice, and \
+                 `apprafter backup prune` has not run, so the repository keeps growing."
+            ),
+            "{summary:?}"
+        );
+    }
+
+    #[test]
+    fn enforced_retention_adds_nothing_anywhere() {
+        let stack = with_retention(
+            Some(backup_condition("True", "Succeeded", "ok")),
+            Some(retention_condition(
+                "True",
+                "Pruned",
+                "the prune after the weekly check at t: forgot 2 snapshot(s)",
+            )),
+        );
+        // `apprafter status`: the one Backups line, and no Retention line.
+        assert_eq!(
+            backup_lines_for(&stack, None, frozen_now()),
+            vec!["Backups: working.".to_string()]
+        );
+    }
+
+    #[test]
+    fn every_retention_problem_reads_as_one_short_line() {
+        for (status, reason, line) in [
+            (
+                "False",
+                "PruneFailed",
+                "Retention: NOT ENFORCED — the last prune failed.",
+            ),
+            (
+                "False",
+                "CheckOff",
+                "Retention: NOT ENFORCED — the weekly check is off, and the prune runs after it.",
+            ),
+            (
+                "False",
+                "CheckFailed",
+                "Retention: NOT ENFORCED — the weekly check did not pass, and only a check that \
+                 passes prunes.",
+            ),
+            (
+                "Unknown",
+                "RecordUnreadable",
+                "Retention: not known — the operator cannot read the backup runner's record, or \
+                 does not understand it.",
+            ),
+            (
+                "False",
+                "SomethingNew",
+                "Retention: NOT ENFORCED — SomethingNew.",
+            ),
+            (
+                // A reason this build has never worded, at a status it
+                // cannot judge either: still named as it is, never swallowed.
+                "Unknown",
+                "SomethingNew",
+                "Retention: not known — SomethingNew.",
+            ),
+        ] {
+            let stack = with_retention(
+                Some(backup_condition("True", "Succeeded", "ok")),
+                Some(retention_condition(
+                    status,
+                    reason,
+                    "the operator's long message",
+                )),
+            );
+            let lines = backup_lines_for(&stack, None, frozen_now());
+            assert_eq!(lines.len(), 2, "{reason}: {lines:?}");
+            assert!(
+                lines[1].contains(&format!("{line} See `apprafter backup status`.")),
+                "{reason}: {lines:?}"
+            );
+            assert!(
+                !lines[1].contains("the operator's long message"),
+                "{reason}: {lines:?}"
+            );
+        }
+    }
+
+    /// A check that did not pass is said once: the Backups line names it,
+    /// and retention waits on that same check.
+    #[test]
+    fn a_failed_check_is_not_said_twice() {
+        let stack = with_retention(
+            Some(backup_condition("False", "RepositoryCheckFailed", "m")),
+            Some(retention_condition("False", "CheckFailed", "m")),
+        );
+        let lines = backup_lines_for(&stack, None, sep23_noon());
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("the weekly repository check failed"),
+            "{lines:?}"
+        );
+    }
+
+    /// The operator builds both verdicts from one read; when it fails, the
+    /// Backups line says so once.
+    #[test]
+    fn unreadable_backup_objects_are_not_said_twice() {
+        let stack = with_retention(
+            Some(backup_condition("Unknown", "StateUnreadable", "m")),
+            Some(retention_condition("Unknown", "RecordUnreadable", "m")),
+        );
+        let lines = backup_lines_for(&stack, None, sep23_noon());
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("cannot read the backup Jobs"),
+            "{lines:?}"
+        );
+    }
+
+    /// Found by review: a check that never records, because its CronJob is
+    /// gone or the runner cannot write its record, left retention "not known
+    /// yet" for good while `apprafter status` said nothing.
+    #[test]
+    fn retention_not_judged_for_longer_than_a_week_is_said() {
+        // The fixture's transition is 2026-09-20 06:00:41: three days before
+        // sep23_noon() is the first week after enabling, and quiet.
+        for (reason, what) in [
+            ("NoCheckYet", "no weekly check has recorded a result"),
+            ("NoPruneYet", "no prune is recorded after the last check"),
+        ] {
+            let stack = with_retention(
+                Some(backup_condition("True", "Succeeded", "ok")),
+                Some(retention_condition("Unknown", reason, "why")),
+            );
+            assert_eq!(
+                backup_lines_for(&stack, None, sep23_noon()).len(),
+                1,
+                "{reason}"
+            );
+            let a_month_on = Utc.with_ymd_and_hms(2026, 10, 20, 12, 0, 0).unwrap();
+            let lines = backup_lines_for(&stack, None, a_month_on);
+            assert_eq!(lines.len(), 2, "{reason}: {lines:?}");
+            assert!(
+                lines[1].contains(&format!(
+                    "Retention: not known for 1 month — {what}. See `apprafter backup status`."
+                )),
+                "{reason}: {lines:?}"
+            );
+            // No time to measure from: not assumed recent.
+            let mut untimed = stack.clone();
+            untimed["status"]["conditions"][2]
+                .as_object_mut()
+                .unwrap()
+                .remove("lastTransitionTime");
+            let lines = backup_lines_for(&untimed, None, sep23_noon());
+            assert_eq!(lines.len(), 2, "{reason}: {lines:?}");
+            assert!(
+                lines[1].contains(&format!("Retention: not known — {what}.")),
+                "{reason}: {lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn retention_not_known_yet_is_never_rendered_as_enforced() {
+        // Before the first weekly check is the normal state after enabling
+        // or upgrading, so `apprafter status` waits for it quietly; a record
+        // the operator cannot read is a problem, and says so.
+        for (reason, lines_expected) in [
+            ("NoCheckYet", 1),
+            ("NoPruneYet", 1),
+            ("RecordUnreadable", 2),
+        ] {
+            let stack = with_retention(
+                Some(backup_condition("True", "Succeeded", "ok")),
+                Some(retention_condition("Unknown", reason, "why")),
+            );
+            let summary = backup_lines_for(&stack, None, frozen_now());
+            assert_eq!(summary.len(), lines_expected, "{reason}: {summary:?}");
+        }
+    }
+
+    #[test]
+    fn an_operator_that_does_not_report_retention_is_named_once() {
+        // An operator that reports neither condition is named once, by the
+        // Backups line; retention adds nothing to it.
+        let neither = with_retention(None, None);
+        let lines = backup_lines_for(&neither, None, frozen_now());
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("does not report"), "{lines:?}");
+    }
+
+    /// Every `BackupRetention` reason the operator writes is decided —
+    /// through the core's facts, not a table here: quiet only for the
+    /// enforced pair, a line (pointing at the detail) for every other one,
+    /// at an age past every grace. The operator is a separate workspace, so
+    /// its reasons are read out of its source; a reason added there fails
+    /// here until somebody decides.
+    #[test]
+    fn every_retention_reason_the_operator_writes_renders_a_line_when_attention() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../operator/operator-controllers/platform-stack/src/backup_retention.rs");
+        let src =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let reasons: Vec<String> = src
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("pub const REASON_"))
+            .filter_map(|l| l.split_once("= \""))
+            .filter_map(|(_, rest)| rest.split_once('"'))
+            .map(|(name, _)| name.to_string())
+            .collect();
+        assert!(
+            reasons.len() >= 10,
+            "only {reasons:?} parsed out of {} — the declaration shape changed",
+            path.display()
+        );
+        let a_month_on = Utc.with_ymd_and_hms(2026, 10, 20, 12, 0, 0).unwrap();
+        for reason in reasons
+            .iter()
+            .filter(|r| !matches!(r.as_str(), "Pruned" | "NothingToPrune"))
+        {
+            let stack = with_retention(
+                Some(backup_condition("True", "Succeeded", "ok")),
+                Some(retention_condition("Unknown", reason, "why")),
+            );
+            let lines = backup_lines_for(&stack, None, a_month_on);
+            assert_eq!(lines.len(), 2, "{reason}: {lines:?}");
+            assert!(lines[1].contains("Retention:"), "{reason}: {lines:?}");
+            assert!(
+                lines[1].ends_with("See `apprafter backup status`."),
+                "{reason}: {lines:?}"
+            );
+        }
+        // The enforced pair: decided quiet, at any age.
+        for reason in ["Pruned", "NothingToPrune"] {
+            let stack = with_retention(
+                Some(backup_condition("True", "Succeeded", "ok")),
+                Some(retention_condition("True", reason, "why")),
+            );
+            assert_eq!(
+                backup_lines_for(&stack, None, a_month_on),
+                vec!["Backups: working.".to_string()],
+                "{reason}"
+            );
+        }
+    }
+
+    /// "for 3 hours", not "3 hours ago": the failing and pending lines speak
+    /// of a span, not a moment.
+    #[test]
+    fn how_long_reads_as_a_span_not_as_a_moment() {
+        let now = sep23_noon();
+        assert_eq!(
+            for_how_long("2026-09-23T09:00:00Z", now).as_deref(),
+            Some("for 3 hours")
+        );
+        assert_eq!(
+            for_how_long("2026-09-20T12:00:00Z", now).as_deref(),
+            Some("for 3 days")
+        );
+        assert_eq!(
+            for_how_long("2026-09-23T11:59:50Z", now).as_deref(),
+            Some("just now")
+        );
+        // A clock ahead of this one, or a time that does not parse: no span.
+        assert_eq!(for_how_long("2026-09-23T13:00:00Z", now), None);
+        assert_eq!(for_how_long("yesterday", now), None);
     }
 }

@@ -66,8 +66,8 @@ pub const BACKUP_RECORD: KubeGet<'static> = KubeGet {
 };
 
 /// How long retention may go unjudged, or unenforced from outside the cluster, before the
-/// CLI says so: the weekly check's period plus a day (`platform-cli`'s own constant; whole
-/// days, so a stamp 8 days 23 hours old is still quiet and 9 days is not).
+/// CLI says so: the weekly check's period plus a day (whole days, so a stamp 8 days 23
+/// hours old is still quiet and 9 days is not).
 const RETENTION_GRACE_DAYS: i64 = 8;
 
 /// The local half of the report (B64): which target this is about and what was last
@@ -183,8 +183,8 @@ pub struct BackupsView {
     pub retention: Option<RetentionFacts>,
 }
 
-/// The operator's backup verdict, as `backup_summary_lines` reads it — raw fields, never a
-/// sentence.
+/// The operator's backup verdict — raw fields, never a sentence; the terminal's words are
+/// the reader's own (the CLI renderer's).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(
@@ -196,7 +196,7 @@ pub enum BackupHealth {
     /// `BackupHealthy=True`; the runner's own last-success stamp when its record answered.
     Working { last_success: Option<String> },
     /// `BackupHealthy=False`. `check_verdict`: the operator's message judges the weekly
-    /// check rather than the backups (the CLI's predicate).
+    /// check rather than the backups ([`is_check_verdict`] on the condition's message).
     Failing {
         reason: String,
         since: Option<String>,
@@ -436,15 +436,29 @@ where
     })
 }
 
-/// The backup facts of one read stack, in `backup_summary_lines`' order: disabled is quiet
-/// and claims nothing; an operator too old to report is NotReported with the stamp it left;
-/// a missing verdict is NotReported; True is Working — the one case where the runner's own
-/// record is asked, best-effort; False is Failing; anything else NotKnown.
+/// The backup facts of one read stack, in the renderer's order: disabled is quiet and
+/// claims nothing; an operator too old to report is NotReported with the stamp it left;
+/// a missing verdict is NotReported; True is Working — the one case where the runner's
+/// own record is asked, best-effort; False is Failing; anything else NotKnown.
 fn backups_view(
     kube: &dyn Kube,
     view: &PlatformStackView,
     now: DateTime<Utc>,
     cancel: &CancellationToken,
+) -> CoreResult<BackupsView> {
+    backups_view_with(view, now, || runner_last_success(kube, cancel))
+}
+
+/// [`backups_view`] with the runner's last-success record coming from the caller's
+/// `last_success` instead of a [`Kube`] — the seam the legacy CLI reads through (it has no
+/// [`ClusterAccess`], only `kubectl`), so the facts exist once and no client re-derives
+/// them. The callback is lazy: it is called at most once, and only for a `Working` verdict
+/// — the age is a courtesy on a line that stands without it — and its error is the read's,
+/// so a cancellation inside it still cancels [`read_with`].
+pub fn backups_view_with(
+    view: &PlatformStackView,
+    now: DateTime<Utc>,
+    last_success: impl FnOnce() -> CoreResult<Option<String>>,
 ) -> CoreResult<BackupsView> {
     let facts = &view.backups;
     if !facts.enabled {
@@ -471,7 +485,7 @@ fn backups_view(
             }),
             Some(condition) => match condition.status.as_str() {
                 "True" => Some(BackupHealth::Working {
-                    last_success: runner_last_success(kube, cancel)?,
+                    last_success: last_success()?,
                 }),
                 "False" => Some(BackupHealth::Failing {
                     reason: condition.reason.clone(),
@@ -534,14 +548,18 @@ fn runner_last_success(kube: &dyn Kube, cancel: &CancellationToken) -> CoreResul
 }
 
 /// Whether a `BackupHealthy` verdict is about the weekly check rather than the backups:
-/// the operator names the run it judges first (the CLI's own predicate).
-fn is_check_verdict(message: &str) -> bool {
+/// the operator names the run it judges first. The one predicate naming the run judged:
+/// it derives the [`BackupHealth::Failing`] fact's `check_verdict`, and a client words a
+/// `NotKnown` verdict by it against the typed platform condition — the verdict the wire
+/// carries no message for.
+pub fn is_check_verdict(message: &str) -> bool {
     message.starts_with("repository check ")
         || message.starts_with("CronJob apprafter-system/apprafter-backup-check ")
 }
 
 /// Whether the CLI would print its retention warning for this `BackupRetention`
-/// condition: the pure decisions of `retention_summary_line`, not its words. `True` is
+/// condition: the pure decisions behind the CLI renderer's `retention_summary_line`, not
+/// its words. `True` is
 /// enforced; `Pruned` and `NothingToPrune` are; outside-the-cluster enforcement and a
 /// first check still to come are quiet for [`RETENTION_GRACE_DAYS`] whole days; a failed
 /// check or unreadable record the health line already named is not said twice; everything

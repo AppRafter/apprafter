@@ -908,6 +908,75 @@ fn the_backup_record_is_a_courtesy_of_the_working_verdict_only() {
     }
 }
 
+/// The typed seam the legacy CLI reads through ([`backups_view_with`]): the callback is
+/// the lazy last-success read — asked exactly once, and only for a `Working` verdict — its
+/// stamp rides along, and its error is the read's.
+#[test]
+fn backups_view_with_asks_the_callback_once_only_for_a_working_verdict() {
+    let now = now();
+    fn view_of(
+        now: DateTime<Utc>,
+        f: impl FnOnce(fixtures::platform::Stack) -> fixtures::platform::Stack,
+    ) -> PlatformStackView {
+        platform::view(&stack_value(now, f))
+    }
+    let working = view_of(now, |s| {
+        s.backups_on()
+            .condition("BackupHealthy", "True", "Ok", "", Ago::Hours(3))
+    });
+
+    // Working: asked exactly once, and its stamp rides along.
+    let mut asks = 0;
+    let backups = backups_view_with(&working, now, || {
+        asks += 1;
+        Ok(Some("2026-10-16T09:00:00Z".to_string()))
+    })
+    .unwrap();
+    assert_eq!(asks, 1, "one courtesy lookup");
+    assert_eq!(
+        backups.health,
+        Some(BackupHealth::Working {
+            last_success: Some("2026-10-16T09:00:00Z".to_string()),
+        }),
+    );
+
+    // A verdict that is not Working never asks (the one age is a Working line's courtesy).
+    for f in [
+        |s: fixtures::platform::Stack| {
+            s.backups_on().condition(
+                "BackupHealthy",
+                "False",
+                "RunnerOOMKilled",
+                "the backup runner was killed at its memory limit",
+                Ago::Hours(3),
+            )
+        },
+        |s: fixtures::platform::Stack| {
+            s.backups_on().condition(
+                "BackupHealthy",
+                "Unknown",
+                "NoRunYet",
+                "no backup Job has run yet",
+                Ago::Hours(3),
+            )
+        },
+        |s: fixtures::platform::Stack| s.backups_on(),
+    ] {
+        let mut asks = 0;
+        let backups = backups_view_with(&view_of(now, f), now, || {
+            asks += 1;
+            Ok(None)
+        })
+        .unwrap();
+        assert_eq!(asks, 0, "no record for a {:?} verdict", backups.health);
+    }
+
+    // An error from the callback is the read's: a cancellation inside the lazy lookup is
+    // a cancelled read, never a recordless one.
+    let err = backups_view_with(&working, now, || Err(CoreError::Cancelled)).unwrap_err();
+    assert!(matches!(err, CoreError::Cancelled), "{err:?}");
+}
+
 /// Every backup verdict the CLI words, as the report carries it (raw fields, never a
 /// sentence), including the check-vs-backups verdict predicate and the old-operator stamps.
 #[test]
