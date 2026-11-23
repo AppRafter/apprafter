@@ -30,7 +30,7 @@ import {
 } from 'react';
 import { WarningCircleIcon } from '../components/icons';
 import { ToastViewport, useToast } from '../components/Toast';
-import { onStoreChanged } from '../ipc/events';
+import { onNavigate, onStoreChanged } from '../ipc/events';
 import type { LiveRead } from '../ipc/generated/LiveRead';
 import type { Refresh } from '../ipc/generated/Refresh';
 import type { StatusReport } from '../ipc/generated/StatusReport';
@@ -284,6 +284,19 @@ export function Shell() {
       store.then((off) => off()).catch(report('unlisten'));
     };
   }, [client]);
+
+  // The native approval's click (WI-986): NAVIGATE{target,section} rides the same route the
+  // Inbox's own open does (WI-815), so the event reuses the target's tab or opens it exactly
+  // once — never a duplicate, never a move of the active-but-wrong one — and an open app
+  // overlay waits as it waits a bell click. The Shell mounts only unlocked (LockGate owns the
+  // gate), so the listener lives with this mount: the lock and the quit take it down with the
+  // session, and nothing of a torn-down shell answers.
+  useEffect(() => {
+    const navigate = onNavigate(({ target, section }) => openEntry(target, section));
+    return () => {
+      navigate.then((off) => off()).catch(report('unlisten'));
+    };
+  }, [openEntry]);
 
   useListRefresh();
 

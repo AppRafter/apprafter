@@ -5,10 +5,12 @@
 // `inbox-changed` and `pulse-changed` are the notifier's payloadless hints (WI-812/813): each says
 // only "read again", never carrying the data — `inbox_list` and `notifier_info` are its RPCs.
 // `tray-changed` is the tray's payloadless hint (WI-951): it says only "read `tray_info` again".
+// `navigate` carries the shell's next view as plain data (WI-986); its producer is native (WI-983).
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
   INBOX_CHANGED,
   LOCK_CHANGED,
+  NAVIGATE,
   PULSE_CHANGED,
   QUITTING,
   STORE_CHANGED,
@@ -16,6 +18,7 @@ import {
   WINDOW_VISIBILITY,
 } from './generated/events';
 import type { LockState } from './generated/LockState';
+import type { Navigate } from './generated/Navigate';
 import type { Quitting } from './generated/Quitting';
 import type { WindowVisibility } from './generated/WindowVisibility';
 
@@ -59,6 +62,16 @@ export function onPulseChanged(handler: () => void): Promise<UnlistenFn> {
  */
 export function onTrayChanged(handler: () => void): Promise<UnlistenFn> {
   return listen(TRAY_CHANGED, () => handler());
+}
+
+/**
+ * Calls `handler` with the navigation the shell should perform (§4.12): a target name and a
+ * section, never a resolved pointer — where the tab is, what it shows, is the shell's own
+ * session state to answer (WI-986, through the Inbox's own open). The name is frozen (WI-784's
+ * contracts); the native publisher is WI-983's. Resolves with the unlisten.
+ */
+export function onNavigate(handler: (navigate: Navigate) => void): Promise<UnlistenFn> {
+  return listen<Navigate>(NAVIGATE, (event) => handler(event.payload));
 }
 
 /**
