@@ -16,7 +16,8 @@
 //! # It composes, it does not compute
 //!
 //! Every signal here already had a reader: the PlatformStack fetch and
-//! its version/condition summary live in [`crate::commands::platform`],
+//! the backups' summary lines live in [`crate::commands::platform`],
+//! the platform section's typed rendering in [`crate::render::status`],
 //! the application roll-ups in [`crate::commands::app_rollup`], the
 //! MigrationPlan rows in [`crate::commands::migration`]. This module
 //! orders them and owns exactly one thing they did not need: what to
@@ -52,25 +53,9 @@ use crate::commands::k8s_helpers::{
     ensure_kubeconfig_tempfile, kubectl_get_json, kubectl_get_json_cluster_wide,
 };
 use crate::commands::migration::pending_plan_rows;
-use crate::commands::platform::{
-    backup_summary_lines, render_conditions_table, unhealthy_condition_rows, version_summary_line,
-    PLATFORMSTACK_NAME, PLATFORMSTACK_NAMESPACE,
-};
+use crate::commands::platform::{backup_summary_lines, PLATFORMSTACK_NAME, PLATFORMSTACK_NAMESPACE};
 use crate::commands::state_paths::resolve_state_paths_to_report;
-
-/// What the PlatformStack read produced. Three outcomes, not two: an
-/// unreachable cluster and a cluster with no PlatformStack are
-/// different problems with different next steps, and collapsing them
-/// into "not found" sends an operator whose network is down to
-/// re-run `cluster-bootstrap`.
-pub(crate) enum PlatformRead<'a> {
-    Found(&'a Value),
-    /// The cluster answered and has no PlatformStack — bootstrap has
-    /// not finished.
-    Absent,
-    /// The cluster could not be reached, or refused the read.
-    Unreachable(String),
-}
+use crate::render::status::{platform_lines, PlatformRead};
 
 pub fn run() -> Result<()> {
     // A report: a store other accounts can change is not refused here (WI-481); the cluster
@@ -127,10 +112,19 @@ pub fn run() -> Result<()> {
         kc.path(),
     );
     println!();
-    let read = match &stack {
-        Ok(Some(json)) => PlatformRead::Found(json),
-        Ok(None) => PlatformRead::Absent,
-        Err(e) => PlatformRead::Unreachable(e.to_string()),
+    // D.5 d2b (WI-1001): a Found stack becomes the core's typed view exactly
+    // once, here; the platform line and its filtered warning table render
+    // from that view, and nothing downstream re-parses the raw JSON.
+    let stack_view = stack
+        .as_ref()
+        .ok()
+        .and_then(|s| s.as_ref())
+        .map(apprafter_core::platform::view);
+    let read = match (&stack, stack_view.as_ref()) {
+        (Err(e), _) => PlatformRead::Unreachable(e.to_string()),
+        (Ok(None), _) => PlatformRead::Absent,
+        (Ok(Some(_)), Some(view)) => PlatformRead::Found(view),
+        (Ok(Some(_)), None) => unreachable!("a stack that was read has a view"),
     };
     for line in platform_lines(read) {
         println!("{line}");
@@ -258,38 +252,6 @@ fn cannot_be_read(why: &str) -> String {
     ))
 }
 
-/// The platform's own line, plus any condition a reader should look at.
-///
-/// Only the UNHEALTHY conditions, unlike `platform status`, which prints
-/// the whole table. This surface answers "is anything wrong", and a
-/// healthy condition on it is a row the reader has to scan past to find
-/// out that the answer is no.
-pub(crate) fn platform_lines(read: PlatformRead) -> Vec<String> {
-    match read {
-        PlatformRead::Unreachable(why) => vec![cli_core::style::warn(&format!(
-            "Platform: could not read the cluster ({why})"
-        ))],
-        PlatformRead::Absent => vec![cli_core::style::warn(&format!(
-            "Platform: no PlatformStack in {PLATFORMSTACK_NAMESPACE} — \
-             run `apprafter cluster-bootstrap` to finish bringing the cluster up"
-        ))],
-        PlatformRead::Found(json) => {
-            let mut lines = vec![version_summary_line(json)];
-            let unhealthy = unhealthy_condition_rows(json);
-            if !unhealthy.is_empty() {
-                lines.push(cli_core::style::warn(&format!(
-                    "  {} condition(s) not healthy:",
-                    unhealthy.len()
-                )));
-                for row in render_conditions_table(&unhealthy).lines() {
-                    lines.push(cli_core::style::warn(&format!("  {row}")));
-                }
-            }
-            lines
-        }
-    }
-}
-
 /// The MigrationPlans still waiting for a human.
 ///
 /// Speaks on a read failure, and speaks when there is nothing pending,
@@ -350,7 +312,6 @@ fn runner_last_success(stack: &Value, kubeconfig: &std::path::Path) -> Option<St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::platform::RECONCILE_STALLED_SINCE;
     use serde_json::json;
 
     fn state() -> State {
@@ -409,115 +370,8 @@ mod tests {
         assert!(!tier.contains("prod"), "{lines:?}");
     }
 
-    #[test]
-    fn an_unreachable_cluster_says_so_rather_than_reporting_health() {
-        // The failure this defends against: rendering "could not read" as
-        // anything a reader could mistake for "nothing is wrong".
-        let lines = platform_lines(PlatformRead::Unreachable("i/o timeout".to_string()));
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(lines[0].contains("could not read"), "{lines:?}");
-        assert!(lines[0].contains("i/o timeout"), "{lines:?}");
-    }
-
-    #[test]
-    fn a_cluster_without_a_platformstack_is_told_apart_from_an_unreachable_one() {
-        // Different problem, different next step. Collapsing the two sends an
-        // operator whose network is down to re-run `cluster-bootstrap`.
-        let lines = platform_lines(PlatformRead::Absent);
-        assert!(lines[0].contains("cluster-bootstrap"), "{lines:?}");
-        assert!(!lines[0].contains("could not read"), "{lines:?}");
-    }
-
-    #[test]
-    fn a_healthy_platform_is_one_line() {
-        let stack = json!({ "status": {
-            "currentVersion": "0.2.59", "availableVersion": "0.2.59",
-            "conditions": [
-                { "type": "Synced", "status": "True", "reason": "Ok", "message": "" },
-                { "type": "UpgradeAvailable", "status": "False", "reason": "", "message": "" },
-            ]
-        }});
-        let lines = platform_lines(PlatformRead::Found(&stack));
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(lines[0].contains("0.2.59"), "{lines:?}");
-    }
-
-    #[test]
-    fn an_unhealthy_condition_reaches_the_reader() {
-        let stack = json!({ "status": {
-            "currentVersion": "0.2.19",
-            "conditions": [
-                { "type": "YankedVersion", "status": "True",
-                  "reason": "Yanked", "message": "needs.redis is broken in 0.2.19" },
-            ]
-        }});
-        let lines = platform_lines(PlatformRead::Found(&stack));
-        assert!(lines.len() > 1, "{lines:?}");
-        let rendered = lines.join("\n");
-        assert!(rendered.contains("YankedVersion"), "{rendered}");
-        assert!(rendered.contains("not healthy"), "{rendered}");
-    }
-
-    /// A stack whose `Synced` is healthy, with a `ReconcileStalled`
-    /// condition of `stall`'s status (none when `None`), running `current`.
-    fn stack_with_stall(current: &str, stall: Option<&str>) -> Value {
-        let mut conditions =
-            vec![json!({ "type": "Synced", "status": "True", "reason": "Ok", "message": "" })];
-        if let Some(status) = stall {
-            conditions.push(json!({
-                "type": "ReconcileStalled", "status": status, "reason": "ReconcileTimedOut",
-                "message": "the last reconcile did not finish within 120s and was abandoned; \
-                            the other conditions are from the last reconcile that finished"
-            }));
-        }
-        json!({ "status": {
-            "currentVersion": current, "availableVersion": current,
-            "conditions": conditions,
-        }})
-    }
-
-    /// WI-400, as `apprafter status` prints it. `platform.rs` classifies
-    /// the condition and marks one an older release carried forward; these
-    /// pin what of that reaches the reader through [`platform_lines`].
-    #[test]
-    fn a_stalled_platform_reconcile_reaches_the_reader() {
-        let stack = stack_with_stall(RECONCILE_STALLED_SINCE, Some("True"));
-        let rendered = platform_lines(PlatformRead::Found(&stack)).join("\n");
-        assert!(
-            rendered.contains("1 condition(s) not healthy"),
-            "{rendered}"
-        );
-        assert!(rendered.contains("ReconcileStalled"), "{rendered}");
-        assert!(rendered.contains("ReconcileTimedOut"), "{rendered}");
-        assert!(!rendered.contains("NOT CURRENT"), "{rendered}");
-    }
-
-    #[test]
-    fn a_platform_that_is_not_stalled_keeps_its_one_line() {
-        // An operator older than WI-400 writes no such condition, a pass that
-        // finishes removes it, and a `False` (a hand edit) is no stall either.
-        for (current, stall) in [
-            (RECONCILE_STALLED_SINCE, None),
-            (RECONCILE_STALLED_SINCE, Some("False")),
-            ("0.2.80", None),
-        ] {
-            let stack = stack_with_stall(current, stall);
-            let lines = platform_lines(PlatformRead::Found(&stack));
-            assert_eq!(lines.len(), 1, "{current} {stall:?}: {lines:?}");
-        }
-    }
-
-    #[test]
-    fn a_stall_an_older_release_carried_forward_is_marked_not_current() {
-        // 0.2.80 is published, and older than any `RECONCILE_STALLED_SINCE`.
-        let stack = stack_with_stall("0.2.80", Some("True"));
-        let rendered = platform_lines(PlatformRead::Found(&stack)).join("\n");
-        assert!(
-            rendered.contains("1 condition(s) not healthy"),
-            "{rendered}"
-        );
-        assert!(rendered.contains("NOT CURRENT"), "{rendered}");
-    }
+    // The platform section's pure tests — versions and conditions — moved
+    // with the typed renderer to `render::status` (D.5 d2b, WI-1001).
 
     #[test]
     fn no_pending_plans_still_prints_a_line() {
