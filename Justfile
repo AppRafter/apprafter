@@ -136,9 +136,12 @@ desktop-build: _desktop-sysdeps
 # scripts/check-desktop-ipc-types.sh (desktop-check, CI) fails on a stale copy. Needs no
 # WebKitGTK: the ipc crate is Tauri-free.
 #
-# Regenerate the TypeScript IPC types in desktop/src/ipc/generated/.
+# Regenerate the TypeScript IPC types in desktop/src/ipc/generated/. The shared
+# script deletes the directory and runs the complete installer test first, then
+# the whole export suite (WI-996): a selective writer first on an empty
+# destination would fail the run — the per-test mutex orders nothing.
 desktop-ipc-types:
-    cd desktop && cargo test --locked -p apprafter-desktop-ipc --features ts --test export
+    ./scripts/generate-desktop-ipc-types.sh
 
 # Every desktop gate CI runs.
 desktop-check: _desktop-sysdeps

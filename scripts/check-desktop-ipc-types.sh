@@ -14,11 +14,20 @@
 #
 # ## What it does
 #
-# Deletes the directory, runs the export (`desktop/ipc/tests/export.rs`, the
-# same test `just desktop-ipc-types` runs), and compares the result with the
-# git INDEX: `git diff` for changed or deleted files, `git ls-files --others`
-# for new ones. The delete makes the export prove it wrote THIS directory; a
-# moved output would otherwise compare the committed files with themselves.
+# Regenerates from scratch through scripts/generate-desktop-ipc-types.sh — the
+# same entry `just desktop-ipc-types` runs: delete the directory, run the
+# complete installer test (`export_the_typescript_bindings`) first on the empty
+# destination, then the whole export (`desktop/ipc/tests/export.rs`). The
+# delete makes the export prove it wrote THIS directory; a moved output would
+# otherwise compare the committed files with themselves. Running the installer
+# FIRST is what makes that a clean start instead of a race (WI-996): the four
+# selective writers in the same binary require existing outputs and the
+# per-test mutex only serializes them, it does not order them — deleting the
+# directory and running the whole binary let a selective writer win the mutex
+# on the empty destination and fail the run nondeterministically.
+#
+# Then it compares with the git INDEX: `git diff` for changed or deleted
+# files, `git ls-files --others` for new ones.
 #
 # Unlike scripts/check-payload-types.sh this does not restore a backup: the
 # export test rewrites the directory in place on every `cargo test
@@ -51,19 +60,10 @@ fi
 
 GEN="desktop/src/ipc/generated"
 
-rm -rf "$GEN"
-
-if ! (cd desktop && cargo test --locked -p apprafter-desktop-ipc --features ts --test export); then
-    echo "ERROR: the TypeScript export (desktop/ipc/tests/export.rs) failed." >&2
-    exit 1
-fi
-
-if [ ! -d "$GEN" ]; then
-    echo "ERROR: the export ran but did not write $GEN." >&2
-    echo "       Moving the output takes three edits: the test's destination," >&2
-    echo "       GEN= here, and the ignore entry in desktop/biome.json." >&2
-    exit 1
-fi
+# Clean deterministic regeneration, shared with `just desktop-ipc-types`.
+# Exits nonzero — without writing a usable directory — if the installer or the
+# unfiltered export suite fails.
+./scripts/generate-desktop-ipc-types.sh "$@"
 
 # Every file the export wrote must be tracked, ignored or not.
 untracked="$(git ls-files --others -- "$GEN")"
