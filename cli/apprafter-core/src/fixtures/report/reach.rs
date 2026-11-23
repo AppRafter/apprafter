@@ -3,16 +3,17 @@
 //! over a target store this module seeds itself. The fixture families above answer reader
 //! questions with typed fakes; these two cases are the opposite shape — no fake at all,
 //! just a scratch root of our own ([`tempfile::TempDir`]), a desktop-shaped [`Context`]
-//! over the store inside it, and one typed target seeded through `cli_core`'s own save —
-//! so [`crate::status::read`] and [`crate::target::show`] run their whole disk path: the
-//! header from the store, the access open over the state file, the report from whatever
-//! the inputs honestly support.
+//! over the store inside it, and one typed target config seeded through `cli_core`'s own
+//! config-only save (no credentials file written) — so [`crate::status::read`] and
+//! [`crate::target::show`] run their whole disk path: the header from the store, the
+//! access open over the state file, the report from whatever the inputs honestly support.
 //!
 //! Ownership: every path the reads touch is under the one `TempDir` — the store and the
 //! context's home and runtime dirs included. No default HOME, config root, user store,
-//! credentials, provider, kube cluster or tool is named, read or launched: the
-//! unprovisioned target refuses the access open before any kube is built, and
-//! `target show` is disk-only. The `TempDir`'s RAII removes exactly its own directory.
+//! credentials, provider, kube cluster or tool is named, read or launched — the seed's
+//! config-only save writes no credentials file at all — and the unprovisioned target
+//! refuses the access open before any kube is built, `target show` being disk-only. The
+//! `TempDir`'s RAII removes exactly its own directory.
 //!
 //! Honesty: nothing is built, patched or normalized after a read. The failed-open status
 //! is the reader's own `Ok` offline report untouched (`NoCluster`/`NotProvisioned`, every
@@ -48,7 +49,8 @@ const TIER: &str = "solo";
 const SERVER_TYPE: &str = "cx22";
 
 /// One scratch root, owned outright: the fixture's [`tempfile::TempDir`], the
-/// desktop-shaped [`Context`] over the store inside it, and the one typed target — no
+/// desktop-shaped [`Context`] over the store inside it, and the one typed target
+/// config (no credentials file) — no
 /// token, no state file, no active pointer, no lock. Everything the reads below touch is
 /// under the root; its removal stays with the `TempDir`'s RAII.
 struct OwnedStore {
@@ -61,28 +63,26 @@ struct OwnedStore {
 }
 
 impl OwnedStore {
-    /// Seed the store with [`TARGET_NAME`]'s typed config through `cli_core`'s own save:
-    /// no raw state JSON, no business report written by hand — the seed is an *input*
-    /// config, and every output below is a reader's own answer to it.
+    /// Seed the store with [`TARGET_NAME`]'s typed config through `cli_core`'s own
+    /// config-only save: no raw state JSON, no business report written by hand — the seed
+    /// is an *input* config, and every output below is a reader's own answer to it. The
+    /// reads below need only this config, so no credentials file is written (or read).
     fn seed() -> Self {
         let root = tempfile::tempdir().expect("a scratch root of our own");
         let ctx = Context::for_desktop(root.path().join("store"), "http://127.0.0.1:1")
             .with_home_dir(Some(root.path().join("home")));
-        cli_core::save_target(
+        cli_core::save_target_config(
             &ctx.store(),
-            &cli_core::Target {
-                name: TARGET_NAME.to_string(),
-                config: cli_core::TargetConfig {
-                    provider: PROVIDER.to_string(),
-                    region: Some(REGION.to_string()),
-                    default_tier: Some(TIER.to_string()),
-                    server_type: Some(SERVER_TYPE.to_string()),
-                    ..Default::default()
-                },
-                credentials: cli_core::TargetCredentials::default(),
+            TARGET_NAME,
+            &cli_core::TargetConfig {
+                provider: PROVIDER.to_string(),
+                region: Some(REGION.to_string()),
+                default_tier: Some(TIER.to_string()),
+                server_type: Some(SERVER_TYPE.to_string()),
+                ..Default::default()
             },
         )
-        .expect("the typed seed target saves");
+        .expect("the typed seed target config saves");
         Self { root, ctx }
     }
 
@@ -263,18 +263,23 @@ mod tests {
         );
     }
 
-    /// The seed owns only its scratch root: exactly the files a typed `save_target`
-    /// writes — the target's config and credentials plus the store's `auth/.keep`
-    /// sentinel; no state file, no global pointer, no lock — and a refused open writes
+    /// The seed owns only its scratch root: exactly what a typed config-only save
+    /// writes — the target's `config.yaml` plus the store's `auth/.keep`
+    /// sentinel; no state file, no global pointer, no lock, and no credentials file at
+    /// all — and a refused open writes
     /// nothing and materialises no kubeconfig copy.
     #[test]
     fn the_seed_owns_its_root_and_a_refused_open_writes_nothing() {
         let owned = OwnedStore::seed();
         let store = owned.ctx.store();
+        let credentials = store.target_credentials_file(TARGET_NAME);
+        assert!(
+            !credentials.exists(),
+            "the config-only seed writes no credentials file: {credentials:?}"
+        );
         let mut expected = vec![
             store.auth_keep_file(),
             store.target_config_file(TARGET_NAME),
-            store.target_credentials_file(TARGET_NAME),
         ];
         expected.sort();
         assert_eq!(
