@@ -199,7 +199,7 @@ fn leave(window: &mut Window, watch: &mut StoreWatch, me: u32) -> bool {
 /// One instance, reused: a pending connect, a look every second, one request per client.
 fn serve(b: &Bound, key: &LockedKey, init: &InitHeader, hardening: HolderHardening) -> i32 {
     let mut window = Window::open(Window::length(init.minutes, init.window_secs), &SystemClock);
-    let mut watch = StoreWatch::new(&init.store);
+    let mut watch = StoreWatch::new(&init.store, init.vault_id);
     let Ok(event) = event() else {
         return 1;
     };

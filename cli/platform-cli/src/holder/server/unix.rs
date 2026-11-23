@@ -226,7 +226,7 @@ fn bind(p: Prepared) -> Result<Running, Stop> {
         Window::length(p.init.minutes, p.init.window_secs),
         &SystemClock,
     );
-    let watch = StoreWatch::new(&p.init.store);
+    let watch = StoreWatch::new(&p.init.store, p.init.vault_id);
     Ok(Running {
         binding,
         window,

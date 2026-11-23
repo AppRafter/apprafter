@@ -28,6 +28,7 @@ use apprafter_core::secrets::testing::{locked_store, LockedTestStore};
 use apprafter_core::secrets::{
     read_store_file, write_store_file, SecretsMode, StoreFile, StoreId, STORE_FILE,
 };
+use apprafter_core::vault::{rotate, KeptMaterial, RotationIds, SlotKind};
 use apprafter_core::vault::{
     KdfPolicy, OsRandom, RecoveryKey, SlotSecret, VaultFile, VaultId, VAULT_FILE,
 };
@@ -370,6 +371,89 @@ fn a_holder_ends_within_its_look_once_its_store_is_not_locked_with_its_id() {
     }
 }
 
+/// The store's vault after a key change of it (D.4b B6; b2's `vault::rotate`): the same store
+/// id, a new vault id and data key, its recovery key kept — what a finished `lock rekey`
+/// leaves — as bytes, and the new vault id. Nothing is written.
+fn rotated_bytes(root: &Path, locked: &LockedTestStore) -> (Vec<u8>, VaultId) {
+    let path = root.join(VAULT_FILE);
+    let line = locked
+        .recovery_key()
+        .expose()
+        .lines()
+        .nth(1)
+        .unwrap()
+        .to_string();
+    let key = || RecoveryKey::parse(&line).unwrap();
+    let policy = KdfPolicy::active();
+    let opened = VaultFile::parse(&std::fs::read(&path).unwrap())
+        .unwrap()
+        .open(&SlotSecret::RecoveryKey(key()), policy)
+        .unwrap();
+    let recovery = opened
+        .header()
+        .slots
+        .iter()
+        .find(|slot| slot.kind == SlotKind::RecoveryKey)
+        .unwrap()
+        .id;
+    let kept = opened
+        .keep(recovery, KeptMaterial::RecoveryKey(key()), policy)
+        .unwrap();
+    let ids = RotationIds::draw(0, &mut OsRandom).unwrap();
+    let rotated = rotate(
+        &opened,
+        &ids,
+        vec![kept],
+        Vec::new(),
+        "apprafter holder test",
+        policy,
+        &mut OsRandom,
+    )
+    .unwrap();
+    (rotated.bytes, ids.vault_id)
+}
+
+/// [`rotated_bytes`] written over the store's vault as a key change's replace does (a rename
+/// over it), `store.yaml` still `locked` with the same id. The new vault id.
+fn rotate_vault(root: &Path, locked: &LockedTestStore) -> VaultId {
+    use std::os::unix::fs::OpenOptionsExt;
+    let (bytes, vault_id) = rotated_bytes(root, locked);
+    let tmp = root.join("vault.rotated");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .unwrap();
+    file.write_all(&bytes).unwrap();
+    drop(file);
+    std::fs::rename(&tmp, root.join(VAULT_FILE)).unwrap();
+    vault_id
+}
+
+/// D.4b B38 (acceptance: the holder ends on a new vault id): once the store's vault was
+/// replaced by a key change — `store.yaml` still `locked` with the same id — its holder serves
+/// nothing more. The next request is refused as an ended window, finds no holder should the
+/// holder's own look have come first, or — when it connected in the instant that look ended
+/// the holder — meets a closed connection (critic finding 19); either way the request after
+/// it finds none. Never a wait on the clock: the request looks before it serves.
+#[test]
+fn a_holder_ends_once_its_stores_vault_is_another() {
+    let st = store(Spawn::new());
+    let mut s = Live::start(&st.sp, "t inner_start; read _; ask status; ask status");
+    started_pid(&s.next());
+    let rotated = rotate_vault(&st.binding.root, &st._locked);
+    assert_ne!(rotated, st._locked.vault_id);
+    s.go();
+    let first = s.next();
+    assert!(
+        first == "refused window_ended" || first == "none" || first.starts_with("error "),
+        "the holder served a vault it no longer opens: {first}"
+    );
+    assert_eq!(s.next(), "none");
+    s.finish();
+}
+
 /// Holder §2.4: one holder per terminal and store — a second start finds the first, which goes
 /// on serving.
 #[test]
@@ -412,7 +496,8 @@ fn a_stale_socket_is_replaced() {
 }
 
 /// T53: a holder serves only its store — another store's vault is `wrong_store` — and only its
-/// vault's key: started with another vault's id (a rekeyed vault), it answers `key_mismatch`.
+/// vault's key: a vault of its store with another vault id is `key_mismatch`; D.4b B38: started
+/// with another vault's id than the one on disk, it ends.
 #[test]
 fn each_holder_serves_only_its_store_and_its_key() {
     let st = store(Spawn::new());
@@ -426,8 +511,29 @@ fn each_holder_serves_only_its_store_and_its_key() {
     let sp = sp.with_env("HOLDER_TEST_STORE", &st.binding.root);
     let got = session(&sp, "t inner_start; ask item:prod; ask end");
     assert_eq!(&got[1..], ["refused wrong_store", "ended"]);
+    // D.4b B38: a holder started with another vault's id than the one on disk — its key opens
+    // a vault that is no longer there — ends at its first look, right after it binds. Waited
+    // for (LINE_TIMEOUT is a hang guard), then asked: a request racing that exit could meet a
+    // closed connection (critic finding 19).
     let st = store(Spawn::new());
     let sp = st.sp.with_env("HOLDER_TEST_VAULT_ID", "09".repeat(16));
+    let mut s = Live::start(&sp, "t inner_start; read _; ask item:prod");
+    started_pid(&s.next());
+    let lock = lock_of(&sp, &st.binding, s.sid());
+    assert!(
+        gone_within(&lock, LINE_TIMEOUT),
+        "a holder whose key opens another vault than the one on disk outlived its first look"
+    );
+    s.go();
+    assert_eq!(s.next(), "none");
+    s.finish();
+    // T53: a vault of this store the holder's key does not open — another vault id, as a client
+    // that read the vault after a key change sends — is `key_mismatch` while the vault on disk
+    // is still the holder's, which goes on serving.
+    let st = store(Spawn::new());
+    let rotated = st.sp.path("vault.rotated-copy");
+    std::fs::write(&rotated, rotated_bytes(&st.binding.root, &st._locked).0).unwrap();
+    let sp = st.sp.with_env("HOLDER_TEST_VAULT", &rotated);
     let got = session(&sp, "t inner_start; ask item:prod; ask end");
     assert_eq!(&got[1..], ["refused key_mismatch", "ended"]);
 }

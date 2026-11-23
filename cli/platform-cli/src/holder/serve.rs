@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
 //! One request, served (D.4a §3.10, T48, T53, T56). OS-neutral: the window first — an expired or
 //! slept one refuses and ends the holder — then the store: `store.yaml`, re-read at every
-//! request through the core's reader, must still say `locked` with this holder's id, else the
-//! request is refused as an ended window and the holder ends (`watch`; team decision
-//! 2026-10-13) — then the vault the client read, opened with a
+//! request through the core's reader, must still say `locked` with this holder's id, and the
+//! vault on disk must be the one its key opens (D.4b B38), else the request is refused as an
+//! ended window and the holder ends (`watch`; team decision 2026-10-13); a look that cannot
+//! tell serves no secret and ends nothing — then the vault the client read, opened with a
 //! per-request copy of the key through the core's `KeySession::for_store`, which refuses a
 //! vault whose header names another store before it opens anything. The holder names no vault
 //! door of its own (c2's T16 guard over the CLI; d4a-d's
@@ -26,7 +27,7 @@ use super::protocol::{
     HolderItem, HolderStatus, InitHeader, Refusal, Reply, Request, MAX_ARMORED_CACHE, PROTOCOL,
     VERSION,
 };
-use super::watch::store_holds;
+use super::watch::{look, Look};
 use super::window::{HolderClock, Window, WindowState};
 
 /// What a holder holds while it serves: its key (in its locked page), its init, its protections.
@@ -62,14 +63,26 @@ pub(crate) fn handle(
             }
         }
     };
-    // T56, team decision 2026-10-13: the store is re-read before anything is served. One no
-    // longer locked with this holder's id — `lock off` ran, another store's `store.yaml` was
-    // copied over, the file is gone — gets nothing, and the holder ends as an ended window does.
-    if !store_holds(&held.init.store) {
-        return Served {
-            reply: Reply::Refused(Refusal::WindowEnded),
-            end: true,
-        };
+    // T56, team decision 2026-10-13; D.4b B38: the store is looked at before anything is
+    // served. One no longer locked with this holder's id — `lock off` ran, another store's
+    // `store.yaml` was copied over, the file is gone — or whose vault is no longer the one this
+    // holder's key opens — a key change in any terminal — gets nothing, and the holder ends as
+    // an ended window does. A look that cannot tell (an I/O error reading the vault's id)
+    // serves no secret: the request is refused as one the holder cannot serve
+    // (`vault_damaged`, which the client answers by opening the vault itself, C3) and the
+    // holder stays; `Status` and `End` need no vault and are answered.
+    match look(&held.init.store, held.init.vault_id) {
+        Look::Holds => {}
+        Look::Ends => {
+            return Served {
+                reply: Reply::Refused(Refusal::WindowEnded),
+                end: true,
+            };
+        }
+        Look::Unsure if !matches!(req, Request::Status | Request::End) => {
+            return keep(Reply::Refused(Refusal::VaultDamaged));
+        }
+        Look::Unsure => {}
     }
     match req {
         Request::Status => keep(Reply::Status(held.status(left))),
@@ -274,6 +287,51 @@ mod tests {
         }
     }
 
+    /// `w`'s vault after a key change (D.4b B6; b2's `vault::rotate`), as bytes only — never
+    /// written: the same store id, another vault id, its recovery key kept.
+    fn rotated(w: &World) -> Vec<u8> {
+        use apprafter_core::vault::{
+            rotate, KdfPolicy, KeptMaterial, OsRandom, RecoveryKey, RotationIds, SlotKind,
+            SlotSecret, VaultFile,
+        };
+        let line = w
+            .store
+            .recovery_key()
+            .expose()
+            .lines()
+            .nth(1)
+            .unwrap()
+            .to_string();
+        let key = || RecoveryKey::parse(&line).unwrap();
+        let policy = KdfPolicy::active();
+        let opened = VaultFile::parse(&w.vault)
+            .unwrap()
+            .open(&SlotSecret::RecoveryKey(key()), policy)
+            .unwrap();
+        let recovery = opened
+            .header()
+            .slots
+            .iter()
+            .find(|slot| slot.kind == SlotKind::RecoveryKey)
+            .unwrap()
+            .id;
+        let kept = opened
+            .keep(recovery, KeptMaterial::RecoveryKey(key()), policy)
+            .unwrap();
+        let ids = RotationIds::draw(0, &mut OsRandom).unwrap();
+        rotate(
+            &opened,
+            &ids,
+            vec![kept],
+            Vec::new(),
+            "apprafter serve test",
+            policy,
+            &mut OsRandom,
+        )
+        .unwrap()
+        .bytes
+    }
+
     /// T48, T56: a served item is the vault's, and restarts the window; `Status` and a refusal
     /// restart nothing.
     #[test]
@@ -334,8 +392,9 @@ mod tests {
         assert_eq!(left(&mut win, &c), Duration::from_secs(60));
     }
 
-    /// T53: another store's vault is `WrongStore`; this store's vault under a key for another
-    /// vault (a rekeyed vault) is `KeyMismatch`; a damaged one `VaultDamaged`; an oversized one
+    /// T53: another store's vault is `WrongStore`; a vault of this store with another vault id
+    /// is `KeyMismatch` (D.4b B38: a holder whose own vault id is not the one on disk ends
+    /// first, as an ended window); a damaged one `VaultDamaged`; an oversized one
     /// `Malformed`. None is ever an absent token.
     #[test]
     fn every_vault_the_holder_cannot_serve_is_refused_by_its_name() {
@@ -349,10 +408,18 @@ mod tests {
             refused(item("prod", &other.vault), &held(&w.init, &key), &mut win),
             Reply::Refused(Refusal::WrongStore)
         );
+        // D.4b B38: a holder whose init names another vault id than the one on disk is ended
+        // by its look before the vault the client sent is opened.
         let mut rekeyed = w.init.clone();
         rekeyed.vault_id = VaultId([9; 16]);
         assert_eq!(
             refused(item("prod", &w.vault), &held(&rekeyed, &key), &mut win),
+            Reply::Refused(Refusal::WindowEnded)
+        );
+        // A vault of this store with another vault id — what a client that read the vault
+        // after a key change sends — while the vault on disk is still the holder's.
+        assert_eq!(
+            refused(item("prod", &rotated(&w)), &held(&w.init, &key), &mut win),
             Reply::Refused(Refusal::KeyMismatch)
         );
         assert_eq!(
@@ -467,5 +534,71 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// D.4b B38: once the vault on disk is another — a key change in another terminal, its
+    /// `store.yaml` still `locked` with this holder's id — every request, `Status` and `End`
+    /// included, is refused as an ended window and ends the holder: its key opens a vault that
+    /// is no longer there.
+    #[test]
+    fn a_request_after_the_vault_on_disk_changed_is_refused_and_ends_the_holder() {
+        let w = world(&[("prod", Some(TOKEN))]);
+        let other = world(&[("prod", Some(TOKEN))]);
+        let key = *w.store.data_key().expose();
+        let c = Fake::new();
+        let mut win = Window::open(Duration::from_secs(600), &c);
+        let s = handle(Request::Status, &held(&w.init, &key), &mut win, &c);
+        assert!(matches!(s.reply, Reply::Status(_)) && !s.end, "before");
+        std::fs::copy(
+            other.init.store.root.join("vault"),
+            w.init.store.root.join("vault"),
+        )
+        .unwrap();
+        for req in [Request::Status, item("prod", &w.vault), Request::End] {
+            let s = handle(req, &held(&w.init, &key), &mut win, &c);
+            assert_eq!(
+                (s.reply, s.end),
+                (Reply::Refused(Refusal::WindowEnded), true)
+            );
+        }
+    }
+
+    /// D.4b B38 (acceptance: one injected transient read error): a request whose look cannot
+    /// tell — the vault unreadable to this account for the moment — gets no secret: the item is
+    /// refused as one the holder cannot serve (`vault_damaged`, which the client answers by
+    /// opening the vault itself, C3), the holder stays, and `Status` is answered; once the vault
+    /// reads again, the item is served. The forced condition: the test does not run as root.
+    #[cfg(unix)]
+    #[test]
+    fn a_request_the_holder_cannot_check_gets_no_secret_and_the_holder_stays() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no failure mode.
+        assert_ne!(
+            unsafe { libc::geteuid() },
+            0,
+            "as root, a vault of mode 000 still reads"
+        );
+        let w = world(&[("prod", Some(TOKEN))]);
+        let key = *w.store.data_key().expose();
+        let c = Fake::new();
+        let mut win = Window::open(Duration::from_secs(600), &c);
+        let vault = w.init.store.root.join("vault");
+        std::fs::set_permissions(&vault, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let item_then = handle(item("prod", &w.vault), &held(&w.init, &key), &mut win, &c);
+        let status_then = handle(Request::Status, &held(&w.init, &key), &mut win, &c);
+        std::fs::set_permissions(&vault, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            (item_then.reply, item_then.end),
+            (Reply::Refused(Refusal::VaultDamaged), false)
+        );
+        assert!(
+            matches!(status_then.reply, Reply::Status(_)) && !status_then.end,
+            "{status_then:?}"
+        );
+        let s = handle(item("prod", &w.vault), &held(&w.init, &key), &mut win, &c);
+        assert_eq!(
+            s.reply,
+            Reply::Item(Zeroizing::new(TOKEN.as_bytes().to_vec()))
+        );
     }
 }
