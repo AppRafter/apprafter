@@ -30,9 +30,11 @@
 //! first, ties by the rendered row), the cap, the headings and every sentence
 //! (B5, B61). `apprafter status` still reads both lists through the CLI's
 //! kubectl helpers ([`ClusterApplications::read`]) until d5-d2b moves the
-//! command onto the core's read.
+//! command onto the core's read, and derives [`AppRollup`] from them once
+//! (WI-1010) — the print entry points here consume that roll-up, never the
+//! raw lists.
 
-use apprafter_core::rollup::{self, age_secs, AppRegistration, AppRollup, PinnedApp, ProblemApp};
+use apprafter_core::rollup::{age_secs, AppRegistration, AppRollup, PinnedApp, ProblemApp};
 use chrono::{DateTime, Utc};
 use cli_core::{CliError, Result};
 use serde_json::Value;
@@ -81,6 +83,12 @@ impl ClusterApplications {
 /// Placed after everything else because it is the answer to "is anything
 /// wrong?", and the tail of the output is what a terminal leaves on screen.
 ///
+/// `apps` is the roll-up the caller derived ONCE from its single cluster-wide
+/// read — the very [`AppRollup`] [`print_pinned_applications`] rendered the
+/// pins from (WI-1010) — or the error the APPLICATION read failed with.
+/// Deriving it here would compute the pins twice and let the two sections
+/// describe two instants.
+///
 /// THREE DELIBERATE INVERSIONS of the pinned roll-up this sits next to. That
 /// one is decorative and says so; this one is a health signal, and a health
 /// signal has the opposite failure asymmetry:
@@ -101,18 +109,18 @@ impl ClusterApplications {
 ///     the roll-up cannot resolve that way is still listed, and labelled as
 ///     unresolvable, rather than dropped.
 pub(crate) fn print_problem_applications(
-    crs: std::result::Result<&[Value], &CliError>,
-    argo: std::result::Result<&[Value], &CliError>,
+    apps: std::result::Result<&AppRollup, &CliError>,
     now: &DateTime<Utc>,
 ) {
     println!();
-    // ONLY the application read can silence this section. The problem data
-    // lives entirely on the AppRafter CRs; the Argo CD read supplies NAMES.
-    // Discarding a complete problem list because the naming lookup failed
-    // would report "unknown" about state we successfully read, and would make
-    // this section newly dependent on read access to the argocd namespace.
-    let crs = match crs {
-        Ok(c) => c,
+    // The only error this can carry is the APPLICATION read's: the problem
+    // facts live on the AppRafter CRs. A failed Argo CD name lookup is not an
+    // error here at all — it reached the roll-up as `naming_failed`, so the
+    // rows below keep printing, named by their CRs, with a note that says why
+    // — rather than a complete problem list being discarded because its
+    // NAMING lookup failed.
+    let apps = match apps {
+        Ok(a) => a,
         Err(e) => {
             println!(
                 "{}",
@@ -123,7 +131,7 @@ pub(crate) fn print_problem_applications(
             return;
         }
     };
-    for line in problem_lines(&rollup::roll_up(crs, argo.ok(), *now), now) {
+    for line in problem_lines(apps, now) {
         println!("{line}");
     }
 }
@@ -181,18 +189,21 @@ fn problem_window_label(hours: u32) -> String {
 /// Best-effort and silent on failure: this is a decorative section beside a
 /// health signal, and an unreadable application list must not turn the
 /// command into an error. The health signal it sits next to is the one that
-/// speaks up about a failed read.
+/// speaks up about a failed read — and that is also why this takes the pins
+/// the caller already derived ([`AppRollup::pinned`], WI-1010) and never
+/// touches the cluster itself: when the application read failed, the roll-up
+/// was never built and this section is not printed at all.
 ///
 /// It exists because a pin is invisible to a reader of the Git repository, so
 /// without a cluster-wide view an operator would have to run `app status` per
 /// application to discover which ones have stopped receiving builds.
-pub(crate) fn print_pinned_applications(items: &[Value]) {
-    // `items` is the caller's single cluster-wide read (`-A`, empty selector —
-    // `kubectl_get_json` with no namespace does NOT pass `-A` and would
+pub(crate) fn print_pinned_applications(pinned: &[PinnedApp]) {
+    // `pinned` is the caller's roll-up of the ONE cluster-wide read (`-A`, empty
+    // selector — `kubectl_get_json` with no namespace does NOT pass `-A` and would
     // silently list only the kubeconfig's default namespace, which reads as
-    // "nothing is pinned"). It is shared with the problem roll-up so both
-    // sections describe one instant.
-    let lines = pinned_lines(&rollup::pinned(items));
+    // "nothing is pinned") shared with the problem roll-up, so both sections
+    // describe one instant.
+    let lines = pinned_lines(pinned);
     if lines.is_empty() {
         return;
     }
@@ -364,6 +375,7 @@ pub(crate) fn pinned_rows(pinned: &[PinnedApp]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use apprafter_core::rollup;
     use apprafter_core::rollup::live_applications;
     use serde_json::json;
 

@@ -11,7 +11,7 @@
 //! rejected by reverting the change in Git, not via this command
 //! (approve-only, spec.md §3.8).
 
-use apprafter_core::migration::{pending_plans, PendingPlans};
+use apprafter_core::migration::PendingPlans;
 use cli_core::{CliError, Result};
 use serde_json::Value;
 use tabled::{Table, Tabled};
@@ -58,19 +58,10 @@ pub fn list() -> Result<()> {
     Ok(())
 }
 
-/// The plans still waiting for a decision, one line each, for the
-/// `apprafter status` roll-up: the core's facts (`apprafter_core::migration`,
-/// D.5-d1), this module's words.
-///
-/// Filtered rather than counted: "2 plans awaiting approval" sends the
-/// reader to a second command to find out which, and the whole point
-/// of the roll-up is that it is the first command.
-pub(crate) fn pending_plan_rows(items: &[Value]) -> Vec<String> {
-    plan_rows(&pending_plans(items))
-}
-
 /// Pure: `namespace/name (classification)` per waiting plan — no parentheses without a
-/// classification, `?` for a part the object does not carry.
+/// classification, `?` for a part the object does not carry. The rows `apprafter status`
+/// renders from the core's typed [`PendingPlans`] (WI-1010): the derivation happened once,
+/// where the list was read, and no raw Kubernetes list reaches this renderer.
 pub(crate) fn plan_rows(pending: &PendingPlans) -> Vec<String> {
     pending
         .plans
@@ -255,9 +246,18 @@ pub fn reject(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use apprafter_core::migration::pending_plans;
     use serde_json::json;
 
     // ---- 2.23a: the slice `apprafter status` lifts from here ----
+
+    /// The rows `apprafter status` prints (WI-1010): the core's one derivation
+    /// ([`pending_plans`]) off the raw list, then [`plan_rows`] — the exact path the
+    /// command's pending section now runs, with the derivation at the read and the
+    /// renderer holding only the typed `PendingPlans`.
+    fn pending_plan_rows(items: &[Value]) -> Vec<String> {
+        plan_rows(&pending_plans(items))
+    }
 
     fn plan(name: &str, ns: &str, phase: Option<&str>) -> Value {
         let mut v = json!({

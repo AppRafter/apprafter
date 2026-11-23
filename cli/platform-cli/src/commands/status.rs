@@ -41,6 +41,7 @@
 
 use apprafter_core::lock::limits::{LimitClient, SshFacts};
 use apprafter_core::lock::{self, text, LockReport};
+use apprafter_core::migration::PendingPlans;
 use apprafter_core::secrets::SecretsMode;
 use cli_core::{CliError, Result, Tier};
 use cli_state::State;
@@ -53,7 +54,7 @@ use crate::commands::app_rollup::{
 use crate::commands::k8s_helpers::{
     ensure_kubeconfig_tempfile, kubectl_get_json, kubectl_get_json_cluster_wide,
 };
-use crate::commands::migration::pending_plan_rows;
+use crate::commands::migration::plan_rows;
 use crate::commands::platform::{PLATFORMSTACK_NAME, PLATFORMSTACK_NAMESPACE};
 use crate::commands::state_paths::resolve_state_paths_to_report;
 use crate::render::status::{backup_lines, platform_lines, PlatformRead};
@@ -159,23 +160,35 @@ pub fn run() -> Result<()> {
         }
     }
 
-    // ONE cluster-wide application read, shared by both roll-ups, so the
-    // two sections describe one instant.
+    // ONE cluster-wide application read, and the typed roll-up derived from it ONCE
+    // (WI-1010): pins, problem rows and the checked count come off the same list at
+    // the same `now`, so the two sections describe one instant. The pinned section
+    // is decorative and stays silent when the read failed; the problem section is
+    // the one that must speak.
     let apps = ClusterApplications::read(kc.path());
-    if let Ok(items) = &apps.apps {
-        print_pinned_applications(items);
+    match &apps.apps {
+        Ok(items) => {
+            let rollup = apprafter_core::rollup::roll_up(items, apps.argo.as_deref().ok(), now);
+            print_pinned_applications(&rollup.pinned);
+            print_problem_applications(Ok(&rollup), &now);
+        }
+        Err(e) => print_problem_applications(Err(e), &now),
     }
-    print_problem_applications(apps.apps.as_deref(), apps.argo.as_deref(), &now);
 
-    let plans = kubectl_get_json_cluster_wide("migrationplan", None, kc.path()).map(|json| {
-        json.as_ref()
+    // ONE read and ONE derivation (WI-1010): the list is filtered into the core's
+    // typed `PendingPlans` where it was read; the renderer below sees that, never
+    // the raw list.
+    let pending = kubectl_get_json_cluster_wide("migrationplan", None, kc.path()).map(|json| {
+        let items = json
+            .as_ref()
             .and_then(|v| v.get("items"))
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        apprafter_core::migration::pending_plans(items)
     });
     println!();
-    for line in pending_plan_lines(plans.as_deref()) {
+    for line in pending_plan_lines(pending.as_ref()) {
         println!("{line}");
     }
 
@@ -268,14 +281,18 @@ fn cannot_be_read(why: &str) -> String {
     ))
 }
 
-/// The MigrationPlans still waiting for a human.
+/// The MigrationPlans still waiting for a human, rendered from the core's typed
+/// [`PendingPlans`] (WI-1010): the one derivation happened where the list was read,
+/// and no raw Kubernetes list reaches this renderer.
 ///
 /// Speaks on a read failure, and speaks when there is nothing pending,
 /// for the reason the problem roll-up does: this section is part of the
 /// answer to "is anything wrong", and an absent section cannot be told
 /// apart from a check that did not run.
-pub(crate) fn pending_plan_lines(plans: std::result::Result<&[Value], &CliError>) -> Vec<String> {
-    let plans = match plans {
+pub(crate) fn pending_plan_lines(
+    plans: std::result::Result<&PendingPlans, &CliError>,
+) -> Vec<String> {
+    let pending = match plans {
         Ok(p) => p,
         Err(e) => {
             return vec![cli_core::style::warn(&format!(
@@ -283,7 +300,7 @@ pub(crate) fn pending_plan_lines(plans: std::result::Result<&[Value], &CliError>
             ))]
         }
     };
-    let rows = pending_plan_rows(plans);
+    let rows = plan_rows(pending);
     if rows.is_empty() {
         return vec!["Migration plans: none awaiting approval.".to_string()];
     }
@@ -391,18 +408,20 @@ mod tests {
         // Same asymmetry the problem roll-up documents: an absent section
         // cannot be told apart from a check that did not run, and this
         // section is part of the answer to "is anything wrong".
-        let lines = pending_plan_lines(Ok(&[]));
+        let lines = pending_plan_lines(Ok(&PendingPlans::default()));
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("none awaiting approval"), "{lines:?}");
     }
 
     #[test]
     fn a_pending_plan_is_named_and_says_what_it_is_blocking() {
-        let plans = vec![json!({
+        // As the command builds it (WI-1010): the core's one derivation off the
+        // raw list, with this renderer seeing only the typed plans.
+        let pending = apprafter_core::migration::pending_plans(&[json!({
             "metadata": { "name": "web-9f2", "namespace": "demo" },
             "spec": { "risks": { "classification": "data-migration" } }
-        })];
-        let lines = pending_plan_lines(Ok(&plans));
+        })]);
+        let lines = pending_plan_lines(Ok(&pending));
         let rendered = lines.join("\n");
         assert!(rendered.contains("demo/web-9f2"), "{rendered}");
         assert!(rendered.contains("paused"), "{rendered}");
