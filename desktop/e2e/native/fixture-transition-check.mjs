@@ -21,7 +21,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createFixture, FIXTURE_TIME, privateDir, VERSION } from './fixture.mjs';
+import { createFixture, FIXTURE_TIME, FORBIDDEN_STATUS, privateDir, VERSION } from './fixture.mjs';
 
 const REQUEST_TIMEOUT = '5s';
 const KILL_MS = 15000; // our own hang bound: request timeout + start/parse grace
@@ -90,6 +90,37 @@ const namesThePlanEnum = (error, bad) =>
   error.message.includes(JSON.stringify(bad)) &&
   error.message.includes('"empty"') &&
   error.message.includes('"pending"');
+// The platform access phase's twin: the bad value plus all four phase names.
+const namesThePlatformEnum = (error, bad) =>
+  error instanceof TypeError &&
+  error.message.includes(JSON.stringify(bad)) &&
+  error.message.includes('"ok"') &&
+  error.message.includes('"ok-restored"') &&
+  error.message.includes('"forbidden"') &&
+  error.message.includes('"unauthorized"');
+
+// WI-999's one PlatformStack read (the status read's first cluster request).
+const STACK_ARGV = ['get', 'platformstack', 'default', '-n', 'apprafter-system', '-o', 'json'];
+// classify_kubectl's unreachable markers (cli-core diagnose.rs): a refusal
+// whose stderr carried any of these would be a false offline classification.
+const UNREACHABLE_MARKERS = [
+  'connection refused',
+  'i/o timeout',
+  'no route to host',
+  'could not be reached',
+  'dial tcp',
+  'network is unreachable',
+  'unable to connect to the server',
+  'the connection to the server',
+];
+const lowered = (text) => String(text ?? '').toLowerCase();
+const hasAny = (text, words) => words.some((word) => text.includes(word));
+const firstLine = (text) =>
+  String(text ?? '')
+    .split('\n')
+    .map((line) => line.trim())
+    .find((line) => line !== '') ?? '';
+const versionOf = (body) => body?.status?.currentVersion;
 
 async function readApps(checks, exits, label, flags, argv = APPS_ARGV) {
   const run = await runKubectl([...flags, ...argv]);
@@ -347,6 +378,256 @@ async function selfCheck() {
       'dataRoot stays empty (no Inbox/event/prefs preseed)',
       fs.readdirSync(fixture.dataRoot).length === 0,
       fs.readdirSync(fixture.dataRoot).join(','),
+    );
+
+    // ------------------------------------------------------------------
+    // WI-999: the platform access phase walk on its OWN fixture. The same
+    // real pinned kubectl proves each phase's wire shape BEFORE the native
+    // journey keys UI words on it: "ok" is the pinned healthy stack, the
+    // two refusals are kubectl exits with the classifier's exact words (a
+    // refusal must carry the reason's word and NO unreachable marker), and
+    // "ok-restored" is the same identity with the distinct marker version.
+    const stackFixture = await createFixture({ applicationState: 'healthy', platformState: 'ok' });
+    try {
+      const stackCache = join(stackFixture.root, 'cache');
+      privateDir(stackCache);
+      const stackFlags = [
+        '--kubeconfig',
+        stackFixture.kubeconfigPath,
+        `--request-timeout=${REQUEST_TIMEOUT}`,
+        '--cache-dir',
+        stackCache,
+      ];
+      const readStack = async (label) => {
+        const run = await runKubectl([...stackFlags, ...STACK_ARGV]);
+        exits[label] = run.error ? null : run.status;
+        if (run.error) {
+          check(
+            checks,
+            `run ${label}`,
+            false,
+            `${run.error} — kubectl pinned by nix develop .#desktop`,
+          );
+          return null;
+        }
+        if (run.ownBound ?? run.signal) {
+          check(checks, `bounded ${label}`, false, `kubectl died on ${run.ownBound ?? run.signal}`);
+          return null;
+        }
+        try {
+          return JSON.parse(run.stdout);
+        } catch {
+          check(
+            checks,
+            `json ${label}`,
+            false,
+            `exit ${run.status}, stdout was not JSON: ${run.stdout.slice(0, 200)} | stderr: ${run.stderr.slice(0, 200)}`,
+          );
+          return null;
+        }
+      };
+
+      // Phase 1: ok — the pinned healthy baseline whose metadata is the
+      // identity every later phase must keep.
+      const stackOk = await readStack('stackOk');
+      eq(checks, exits.stackOk, 0, 'exit stackOk');
+      eq(checks, stackOk?.kind, 'PlatformStack', 'stackOk kind');
+      eq(checks, stackOk?.apiVersion, `apprafter.io/${VERSION}`, 'stackOk apiVersion');
+      eq(checks, stackOk?.metadata?.name, 'default', 'stackOk name');
+      eq(checks, stackOk?.metadata?.namespace, 'apprafter-system', 'stackOk namespace');
+      eq(checks, readyOf(stackOk)?.status, 'True', 'stackOk Ready=True');
+      eq(checks, versionOf(stackOk), '0.2.81', 'stackOk baseline marker version');
+      const stackIdentity = JSON.stringify(stackOk?.metadata);
+      check(checks, 'stackOk identity', typeof stackIdentity === 'string', stackIdentity);
+
+      // Invalid SWITCH must throw and preserve ok: the repeated read below
+      // is that preservation's proof.
+      let platformSetterError = null;
+      try {
+        stackFixture.setPlatformState('bogus');
+      } catch (error) {
+        platformSetterError = error;
+      }
+      check(
+        checks,
+        'invalid platform setter throws naming the enum',
+        platformSetterError !== null && namesThePlatformEnum(platformSetterError, 'bogus'),
+        platformSetterError?.message ?? 'no error thrown',
+      );
+
+      // Phase 2: forbidden — a REAL 403 Kubernetes Status. kubectl exits
+      // nonzero with the reason's word, never an unreachable or unauthorized
+      // word (Forbidden classifies before Unauthorized), and the detail
+      // kubectl prints is the wire message verbatim.
+      stackFixture.setPlatformState('forbidden');
+      const stackForbiddenRun = await runKubectl([...stackFlags, ...STACK_ARGV]);
+      exits.stackForbidden = stackForbiddenRun.error ? null : stackForbiddenRun.status;
+      check(
+        checks,
+        'exit stackForbidden (403 is a kubectl failure, not a 200)',
+        !stackForbiddenRun.error &&
+          (stackForbiddenRun.ownBound ?? stackForbiddenRun.signal) === null &&
+          stackForbiddenRun.status !== 0,
+        `exit ${stackForbiddenRun.status} signal ${stackForbiddenRun.signal} error ${stackForbiddenRun.error}`,
+      );
+      const forbiddenWords = lowered(stackForbiddenRun.stderr);
+      check(
+        checks,
+        'forbidden stderr names Forbidden and no other kind',
+        hasAny(forbiddenWords, ['forbidden']) &&
+          !forbiddenWords.includes('unauthorized') &&
+          !hasAny(forbiddenWords, UNREACHABLE_MARKERS),
+        firstLine(stackForbiddenRun.stderr),
+      );
+      check(
+        checks,
+        'forbidden stderr quotes the wire message verbatim',
+        stackForbiddenRun.stderr.includes(FORBIDDEN_STATUS.message),
+        firstLine(stackForbiddenRun.stderr),
+      );
+
+      // Phase 3: unauthorized — a REAL 401 Kubernetes Status. The classifier
+      // words: "unauthorized" present, "forbidden" absent, no unreachable
+      // marker — a refused credential must never read as offline.
+      stackFixture.setPlatformState('unauthorized');
+      const stackUnauthorizedRun = await runKubectl([...stackFlags, ...STACK_ARGV]);
+      exits.stackUnauthorized = stackUnauthorizedRun.error ? null : stackUnauthorizedRun.status;
+      check(
+        checks,
+        'exit stackUnauthorized (401 is a kubectl failure, not a 200)',
+        !stackUnauthorizedRun.error &&
+          (stackUnauthorizedRun.ownBound ?? stackUnauthorizedRun.signal) === null &&
+          stackUnauthorizedRun.status !== 0,
+        `exit ${stackUnauthorizedRun.status} signal ${stackUnauthorizedRun.signal} error ${stackUnauthorizedRun.error}`,
+      );
+      const unauthorizedWords = lowered(stackUnauthorizedRun.stderr);
+      check(
+        checks,
+        'unauthorized stderr names Unauthorized and no other kind',
+        unauthorizedWords.includes('unauthorized') &&
+          !unauthorizedWords.includes('forbidden') &&
+          !hasAny(unauthorizedWords, UNREACHABLE_MARKERS),
+        firstLine(stackUnauthorizedRun.stderr),
+      );
+      // The first stderr line, recorded either way: the words the desktop's
+      // refused-credentials panel will quote (bounded evidence, no secrets).
+      checks.push({
+        name: 'unauthorized stderr first line (recorded)',
+        ok: true,
+        detail: firstLine(stackUnauthorizedRun.stderr).slice(0, 200),
+      });
+
+      // Phase 4: ok-restored — the same identity back, with the DISTINCT
+      // restored marker version.
+      stackFixture.setPlatformState('ok-restored');
+      const stackRestored = await readStack('stackRestored');
+      eq(checks, exits.stackRestored, 0, 'exit stackRestored');
+      eq(checks, stackRestored?.kind, 'PlatformStack', 'stackRestored kind');
+      eq(checks, versionOf(stackRestored), '0.2.82', 'stackRestored distinct marker version');
+      eq(checks, readyOf(stackRestored)?.status, 'True', 'stackRestored Ready=True');
+      eq(
+        checks,
+        JSON.stringify(stackRestored?.metadata),
+        stackIdentity,
+        'stackRestored identity identical to the ok baseline',
+      );
+
+      // The refused phases served REAL Status objects: the wire status codes
+      // land in the route log, in order, with discovery 200 throughout.
+      const stackPath =
+        '/apis/apprafter.io/v1alpha1/namespaces/apprafter-system/platformstacks/default';
+      eq(
+        checks,
+        JSON.stringify(
+          stackFixture.routes
+            .filter((route) => route.path === stackPath)
+            .map((route) => route.status),
+        ),
+        '[200,403,401,200]',
+        'platform GET statuses follow the phases in order',
+      );
+      eq(
+        checks,
+        JSON.stringify(stackFixture.platformReads.map((entry) => entry.state)),
+        '["ok","forbidden","unauthorized","ok-restored"]',
+        'platformReads records {state} in read order',
+      );
+      const otherThanStack = stackFixture.routes.filter((route) => route.path !== stackPath);
+      // kubectl's discovery set for a short-form resource read, as this pinned
+      // kubectl actually walks it (probe-recorded): core groups + both served
+      // group versions — all 200 through every refusal phase.
+      const KNOWN_DISCOVERY = [
+        '/api',
+        '/api/v1',
+        '/apis',
+        '/apis/apprafter.io/v1alpha1',
+        '/apis/argoproj.io/v1alpha1',
+      ];
+      check(
+        checks,
+        'discovery and other routes all 200 through every phase',
+        otherThanStack.length > 0 && otherThanStack.every((route) => route.status === 200),
+        JSON.stringify(otherThanStack.filter((route) => route.status !== 200)),
+      );
+      check(
+        checks,
+        'the platform walk hit only known discovery routes',
+        otherThanStack.every((route) => KNOWN_DISCOVERY.includes(route.path)),
+        JSON.stringify([...new Set(otherThanStack.map((route) => route.path))]),
+      );
+
+      // The invalid switch above must have preserved ok; the restored read's
+      // ledger position (4) beside the switch (before phase 2) is that proof.
+      const stackRestoredRepeat = await readStack('stackRestoredRepeat');
+      eq(checks, exits.stackRestoredRepeat, 0, 'exit stackRestoredRepeat');
+      eq(checks, versionOf(stackRestoredRepeat), '0.2.82', 'stackRestoredRepeat keeps the marker');
+      eq(
+        checks,
+        JSON.stringify(stackRestoredRepeat?.metadata),
+        stackIdentity,
+        'stackRestoredRepeat identity identical across reads',
+      );
+      eq(
+        checks,
+        JSON.stringify(stackFixture.platformReads.map((entry) => entry.state)),
+        '["ok","forbidden","unauthorized","ok-restored","ok-restored"]',
+        'platformReads records the repeated restored read',
+      );
+      check(
+        checks,
+        'dataRoot stays empty on the stack fixture (no preseed)',
+        stackFixture.dataRoot ? fs.readdirSync(stackFixture.dataRoot).length === 0 : false,
+        'dataRoot',
+      );
+    } finally {
+      await stackFixture.close();
+    }
+
+    // A bad INITIAL platform phase must be rejected BEFORE any resource is
+    // created: no new root under the factory's artifacts dir.
+    const rootsBeforePlatform = fs.existsSync(artifactsDir)
+      ? fs.readdirSync(artifactsDir).sort()
+      : [];
+    let platformInitialError = null;
+    try {
+      await createFixture({ platformState: 'bogus' });
+    } catch (error) {
+      platformInitialError = error;
+    }
+    check(
+      checks,
+      'invalid initial platform state rejected naming the enum',
+      platformInitialError !== null && namesThePlatformEnum(platformInitialError, 'bogus'),
+      platformInitialError?.message ?? 'no error thrown',
+    );
+    const rootsAfterPlatform = fs.existsSync(artifactsDir)
+      ? fs.readdirSync(artifactsDir).sort()
+      : [];
+    check(
+      checks,
+      'invalid initial platform state created no fixture root',
+      JSON.stringify(rootsAfterPlatform) === JSON.stringify(rootsBeforePlatform),
+      `${rootsBeforePlatform.length} -> ${rootsAfterPlatform.length} artifact entries`,
     );
 
     const ok = checks.every((entry) => entry.ok);

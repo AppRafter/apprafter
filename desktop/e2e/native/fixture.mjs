@@ -44,6 +44,23 @@
 //! served MigrationPlanList; the plan's identity bytes are phase-invariant
 //! once pending and never mutated across reads.
 //!
+//! WI-999 adds the same shape for the ACCESS walk on the one PlatformStack
+//! GET (`kubectl get platformstack default -n apprafter-system -o json`,
+//! the status read's first cluster request): platformState starts "ok" (the
+//! healthy stack every earlier check pins, byte-identical) and the phases
+//! are "forbidden"/"unauthorized" — REAL Kubernetes Status answers with the
+//! matching HTTP codes (403/401), the exact words kubectl quotes and the
+//! core's classifier keys on — and "ok-restored", a healthy stack again,
+//! same identity bytes, with the DISTINCT marker version "0.2.82" so a
+//! restored read is provable in the UI as fresh (never shown before), not
+//! a stale baseline card. Discovery and every other section keep serving
+//! 200 in every phase (the walk's localized 403 needs them). There is NO
+//! HTTP control route: setPlatformState() flips in memory only, and
+//! platformReads records {state, ordinal} for every served PlatformStack
+//! GET. The stack's identity bytes (metadata, Ready condition) are
+//! phase-invariant across "ok" and "ok-restored"; only the marker version
+//! differs.
+//!
 //! This module is the FACTORY alone: importing it defines the factory and
 //! never starts a server, a check or a child process — those live in the
 //! standalone check, `cd desktop && bun e2e/native/fixture-check.mjs`, which
@@ -146,11 +163,61 @@ const MIGRATION_PLAN_LISTS = {
   pending: PENDING_MIGRATION_PLANS,
 };
 
-// Exact resource paths of the four status reads, per the CRDs' scope. The
+// WI-999's platform access phases, on the ONE PlatformStack GET. "ok" serves
+// the exact PLATFORM_STACK above (the body every earlier check pins);
+// "ok-restored" is the SAME identity bytes with the DISTINCT marker version
+// a restored read shows as fresh. The two refusals are REAL Kubernetes
+// Status objects with the matching HTTP codes and the exact reason words
+// kubectl quotes (and the core's classifier keys on): reason Forbidden and
+// reason Unauthorized, messages free of the other's word and of every
+// unreachable marker ("connection refused", "dial tcp", …), so a refused
+// credential can never classify as offline or as the other kind. Built once
+// at module load, never mutated.
+const PLATFORM_READ_PATH =
+  '/apis/apprafter.io/v1alpha1/namespaces/apprafter-system/platformstacks/default';
+const RESTORED_STACK = {
+  ...PLATFORM_STACK,
+  status: { currentVersion: '0.2.82', conditions: [condition('Ready', 'True')] },
+};
+const FORBIDDEN_STATUS = {
+  kind: 'Status',
+  apiVersion: 'v1',
+  metadata: {},
+  status: 'Failure',
+  message:
+    'platformstacks.apprafter.io "default" is forbidden: User "fixture-user" cannot get resource "platformstacks" in API group "apprafter.io" in the namespace "apprafter-system"',
+  reason: 'Forbidden',
+  details: { group: 'apprafter.io', kind: 'platformstacks', name: 'default' },
+  code: 403,
+};
+const UNAUTHORIZED_STATUS = {
+  kind: 'Status',
+  apiVersion: 'v1',
+  metadata: {},
+  status: 'Failure',
+  message: 'Unauthorized',
+  reason: 'Unauthorized',
+  code: 401,
+};
+
+// Exported for the transition check's verbatim-wire assertions: these two
+// objects ARE the refusals the walk's consumers (kubectl, the core's
+// classifier, the desktop's panels) must see byte-for-byte.
+export { FORBIDDEN_STATUS, UNAUTHORIZED_STATUS };
+
+const PLATFORM_RESPONSES = {
+  ok: { code: 200, body: PLATFORM_STACK },
+  'ok-restored': { code: 200, body: RESTORED_STACK },
+  forbidden: { code: 403, body: FORBIDDEN_STATUS },
+  unauthorized: { code: 401, body: UNAUTHORIZED_STATUS },
+};
+
+// Exact resource paths of the status reads, per the CRDs' scope. The
 // apprafter ApplicationList is phase-dependent (APPLICATION_LISTS, chosen
-// per request from the current in-memory state), so it is matched by path.
+// per request from the current in-memory state), so it is matched by path;
+// the PlatformStack GET is WI-999's phase-dependent route (matched before
+// this map). Everything else here is stable.
 const RESOURCES = {
-  '/apis/apprafter.io/v1alpha1/namespaces/apprafter-system/platformstacks/default': PLATFORM_STACK,
   '/apis/argoproj.io/v1alpha1/namespaces/argocd/applications': ARGO_APPLICATIONS,
 };
 const APPLICATION_READ_PATH = '/apis/apprafter.io/v1alpha1/applications';
@@ -268,17 +335,30 @@ const assertMigrationPlanState = (state) => {
     );
   }
 };
+// WI-999's platform phase: the same contract, four names, validated BEFORE
+// any resource is created and at every in-memory switch.
+const assertPlatformState = (state) => {
+  if (!(state in PLATFORM_RESPONSES)) {
+    throw new TypeError(
+      `platformState must be "ok", "ok-restored", "forbidden" or "unauthorized", got ${JSON.stringify(state)}`,
+    );
+  }
+};
 
 export async function createFixture({
   applicationState = 'held',
   migrationPlanState = 'empty',
+  platformState = 'ok',
 } = {}) {
   assertApplicationState(applicationState); // before even the artifacts dir
   assertMigrationPlanState(migrationPlanState); // likewise: nothing built on a bad name
+  assertPlatformState(platformState); // likewise
   let state = applicationState; // read per request: a switch affects only later responses
   const applicationReads = []; // { state, ordinal } — the apprafter ApplicationList ledger
   let planState = migrationPlanState; // read per request, like the application phase
   const migrationPlanReads = []; // { state, ordinal } — the MigrationPlanList ledger
+  let platform = platformState; // read per request, like every other phase
+  const platformReads = []; // { state, ordinal } — the PlatformStack GET ledger
   fs.mkdirSync(ARTIFACTS_DIR, { recursive: true });
   fs.chmodSync(ARTIFACTS_DIR, 0o700);
   const root = fs.mkdtempSync(join(ARTIFACTS_DIR, 'fixture-'));
@@ -288,6 +368,18 @@ export async function createFixture({
   const routes = [];
   const server = createServer((req, res) => {
     const { pathname } = new URL(req.url, 'http://127.0.0.1');
+    // WI-999's phase-dependent PlatformStack GET: the phase decides the whole
+    // answer — the 200 stack or the real Status refusal with its HTTP code —
+    // and the ledger stamps the phase that produced THIS response. Discovery
+    // and every other route keep their normal serving below, in every phase.
+    if (pathname === PLATFORM_READ_PATH) {
+      const response = PLATFORM_RESPONSES[platform];
+      routes.push({ method: req.method ?? 'GET', path: pathname, status: response.code });
+      platformReads.push({ state: platform, ordinal: platformReads.length + 1 });
+      res.writeHead(response.code, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(response.body));
+      return;
+    }
     const body = servedBody(
       pathname,
       baseURL,
@@ -339,6 +431,7 @@ export async function createFixture({
     routes,
     applicationReads,
     migrationPlanReads,
+    platformReads,
     // In-memory phase switch only: no HTTP control route, no product write.
     // Invalid names throw and leave the current phase serving.
     setApplicationState(next) {
@@ -349,6 +442,11 @@ export async function createFixture({
     setMigrationPlanState(next) {
       assertMigrationPlanState(next);
       planState = next;
+    },
+    // The same in-memory contract for the PlatformStack GET's access phase.
+    setPlatformState(next) {
+      assertPlatformState(next);
+      platform = next;
     },
     close,
   };
