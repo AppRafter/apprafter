@@ -339,6 +339,14 @@ export interface StopOutcome {
   readonly tokensKept: readonly string[];
   /** The shared age key the caches went under — `null` where none was used (d4a-f Task 3). */
   readonly ageKey: string | null;
+  /**
+   * WI-1017: the core's line for each `state.json` a key change had left unparsable, which the
+   * run renamed aside — preserved where it was saved, never said restored. Left out of the JSON
+   * when there were none (F7); anything in it that is not a line is dropped, never shown.
+   */
+  readonly setAside: readonly string[];
+  /** The core's line for each state folder no target uses that the run re-sealed, named. */
+  readonly orphans: readonly string[];
 }
 
 const fieldsOf = (result: JsonValue): { [key in string]?: JsonValue } =>
@@ -362,6 +370,8 @@ export function stopOutcome(result: JsonValue): StopOutcome {
     backedOut: f.backedOut === true,
     tokensKept: namesOf(f.tokensKept),
     ageKey: typeof f.ageKey === 'string' ? f.ageKey : null,
+    setAside: namesOf(f.setAside),
+    orphans: namesOf(f.orphans),
   };
 }
 
@@ -452,6 +462,16 @@ export const STOP_BUTTON = 'Stop protecting';
 export const STOPPED_TOAST = 'Secrets are in files again.';
 export const BACKED_OUT_TOAST = 'Backed out: the secrets are in files, as before Protect.';
 
+/**
+ * A notice the core rendered (`LockedOff.setAside`/`orphans`, WI-1017) as the app says it: plain
+ * text — no `backtick` marks a command — as its own sentence.
+ */
+const noticeSentence = (line: string): string => {
+  const plain = line.replaceAll('`', '').trim();
+  const said = plain.charAt(0).toUpperCase() + plain.slice(1);
+  return said.endsWith('.') ? said : `${said}.`;
+};
+
 /** After a Stop protecting: what really happened (UI verifier M3). */
 export function stoppedSummary(o: StopOutcome): string {
   if (o.notLocked) {
@@ -465,6 +485,10 @@ export function stoppedSummary(o: StopOutcome): string {
   }
   // A key path only where one was used (d4a-f Task 3: no cache, no key read or created).
   if (o.ageKey !== null) said.push(`The cached secrets are under the shared age key ${o.ageKey}.`);
+  // The core's own notices (WI-1017): a state file it could not parse is preserved where it was
+  // saved — the line says renamed, never restored — and each orphan folder the run re-sealed.
+  for (const line of o.setAside) said.push(noticeSentence(line));
+  for (const line of o.orphans) said.push(noticeSentence(line));
   return said.join(' ');
 }
 

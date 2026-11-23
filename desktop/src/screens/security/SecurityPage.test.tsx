@@ -12,6 +12,7 @@ import * as api from '../../ipc/api';
 import { endedAwaySnapshot, resetEndedAway } from '../../ipc/away';
 import type { LockOffPlan } from '../../ipc/generated/LockOffPlan';
 import type { SecretsMode } from '../../ipc/generated/SecretsMode';
+import type { JsonValue } from '../../ipc/generated/serde_json/JsonValue';
 import type { UiError } from '../../ipc/generated/UiError';
 import { resetHeldPlans } from '../../ipc/heldPlans';
 import { resetLifecycle, sessionLocked } from '../../ipc/lifecycle';
@@ -119,6 +120,26 @@ function stopFails(error: UiError): void {
     const plan = mockOps().registerPlan(
       { class: 'destructive', title: STOP_PLAN, changes: [], target: null },
       { end: () => ({ error }) },
+      'store_secret',
+    );
+    const answer: LockOffPlan = { plan, needsKey: false };
+    return Promise.resolve(answer);
+  };
+}
+
+/**
+ * op_plan_lock_off plans a Stop protecting whose run completes with `result` — the core's
+ * `LockedOff` JSON as the desktop receives it (WI-1017): the real dialog, toast and
+ * lock-visibility path, on synthetic values the mock's own store never produces.
+ */
+function stopEndsWith(result: JsonValue): void {
+  const at = internals();
+  const invoke = at.invoke;
+  at.invoke = (c, args, options) => {
+    if (c !== 'op_plan_lock_off') return invoke(c, args, options);
+    const plan = mockOps().registerPlan(
+      { class: 'destructive', title: STOP_PLAN, changes: [], target: null },
+      { end: () => ({ result }) },
       'store_secret',
     );
     const answer: LockOffPlan = { plan, needsKey: false };
@@ -319,6 +340,84 @@ describe('the Security page (WI-476)', () => {
       sessionLocked();
     });
     expect(endedAwaySnapshot()).toEqual([{ opId: null, text: STOPPED_TOAST, failed: false }]);
+  });
+
+  // WI-1017: the core's optional `setAside`/`orphans` reach the same completion toast — where
+  // the preserved copy is, which folder was re-sealed — and ride the same lock-visibility
+  // handling. The toasts' clock never runs here, as in N5 above.
+  test('WI-1017: a stop that preserved a state file apart and re-sealed an orphan folder says so in its toast', async () => {
+    const preserved =
+      'the state file of target `prod` did not parse and was renamed to ~/.config/apprafter/targets/prod/state.json.aside: `apprafter import --force --target prod` rebuilds it';
+    const orphan =
+      'a state folder left by an earlier target remove or rename: ~/.config/apprafter/targets/old — delete it unless a target will use that name';
+    const said =
+      'Secrets are in files again. ' +
+      'The state file of target prod did not parse and was renamed to ~/.config/apprafter/targets/prod/state.json.aside: apprafter import --force --target prod rebuilds it. ' +
+      'A state folder left by an earlier target remove or rename: ~/.config/apprafter/targets/old — delete it unless a target will use that name.';
+    const { user } = await open(
+      'locked',
+      () =>
+        stopEndsWith({
+          store: '~/.config/apprafter',
+          notLocked: false,
+          backedOut: false,
+          tokensKept: [],
+          ageKey: null,
+          setAside: [preserved],
+          orphans: [orphan],
+        }),
+      () => () => {},
+    );
+    await user.click(await within(view()).findByRole('button', { name: ACTION_LABELS.stop }));
+    const confirm = await screen.findByRole('dialog', { name: STOP_TITLE });
+    await user.type(within(confirm).getByLabelText(STORE_SECRET_FIELD), MOCK_STORE_PASSWORD);
+    await user.click(within(confirm).getByRole('button', { name: 'Stop protecting' }));
+    // The completion names the notices, in plain text, and never says the preserved file's
+    // contents came back: it was renamed aside, not restored.
+    const toast = await screen.findByText(said);
+    expect(toast.textContent).toContain('did not parse and was renamed to');
+    expect(toast.textContent).not.toContain('`');
+    expect(toast.textContent).not.toMatch(/restored|recovered/);
+    // The notices ride the kept-away toast: still shown when the app locks, kept whole.
+    act(() => {
+      sessionLocked();
+    });
+    expect(endedAwaySnapshot()).toEqual([{ opId: null, text: said, failed: false }]);
+  });
+
+  // WI-1017: notice data that is not a line is dropped — no crash, no arbitrary object shown.
+  test('WI-1017: malformed notice data is dropped, and the ordinary completion still stands', async () => {
+    const { user } = await open(
+      'locked',
+      () =>
+        stopEndsWith({
+          store: '~/.config/apprafter',
+          notLocked: false,
+          backedOut: false,
+          tokensKept: [],
+          ageKey: null,
+          setAside: [
+            42,
+            { where: '/etc/passwd' },
+            null,
+            ['nested'],
+            'a state file in a folder no target uses did not parse and was renamed to ~/.config/apprafter/targets/broken/state.json.aside',
+          ],
+          orphans: { notAnArray: true },
+        }),
+      () => () => {},
+    );
+    await user.click(await within(view()).findByRole('button', { name: ACTION_LABELS.stop }));
+    const confirm = await screen.findByRole('dialog', { name: STOP_TITLE });
+    await user.type(within(confirm).getByLabelText(STORE_SECRET_FIELD), MOCK_STORE_PASSWORD);
+    await user.click(within(confirm).getByRole('button', { name: 'Stop protecting' }));
+    const toast = await screen.findByText(
+      'Secrets are in files again. A state file in a folder no target uses did not parse and was renamed to ~/.config/apprafter/targets/broken/state.json.aside.',
+    );
+    expect(toast.textContent).not.toContain('[object');
+    expect(toast.textContent).not.toContain('/etc/passwd');
+    expect(toast.textContent).not.toContain('42');
+    expect(toast.textContent).not.toContain('nested');
   });
 
   // WI-483 (from N5): a lock flow's failure is not a toast but an ErrorPanel in its overlay, and

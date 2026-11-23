@@ -214,11 +214,54 @@ describe("this computer's limits (rule 1)", () => {
           finishing,
         ),
       ]),
-    stopOutcome: () => [],
+    stopOutcome: () => [
+      stopOutcome({
+        setAside: [
+          'the state file of target `prod` did not parse and was renamed to ~/s/prod.state.aside',
+        ],
+        orphans: [
+          'a state folder left by an earlier target remove or rename: ~/s/targets/old — delete it unless a target will use that name',
+        ],
+      }),
+      stopOutcome({ setAside: [1, { where: '/e/v' }, true, ['x']], orphans: 'malformed' }),
+    ],
     stoppedSummary: () => [
-      stoppedSummary({ notLocked: true, backedOut: false, tokensKept: [], ageKey: null }),
-      stoppedSummary({ notLocked: false, backedOut: true, tokensKept: ['prod'], ageKey: '~/k' }),
-      stoppedSummary({ notLocked: false, backedOut: false, tokensKept: [], ageKey: null }),
+      stoppedSummary({
+        notLocked: true,
+        backedOut: false,
+        tokensKept: [],
+        ageKey: null,
+        setAside: [],
+        orphans: [],
+      }),
+      stoppedSummary({
+        notLocked: false,
+        backedOut: true,
+        tokensKept: ['prod'],
+        ageKey: '~/k',
+        setAside: [],
+        orphans: [],
+      }),
+      stoppedSummary({
+        notLocked: false,
+        backedOut: false,
+        tokensKept: [],
+        ageKey: null,
+        setAside: [],
+        orphans: [],
+      }),
+      stoppedSummary({
+        notLocked: false,
+        backedOut: false,
+        tokensKept: [],
+        ageKey: null,
+        setAside: [
+          'the state file of target `prod` did not parse and was renamed to ~/s/prod.state.aside',
+        ],
+        orphans: [
+          'a state folder left by an earlier target remove or rename: ~/s/targets/old — delete it unless a target will use that name',
+        ],
+      }),
     ],
   };
 
@@ -380,6 +423,56 @@ describe('the state of the store', () => {
     expect(stoppedSummary(keyed)).toBe(
       'Secrets are in files again. The cached secrets are under the shared age key ~/.config/apprafter/age.key.',
     );
+  });
+
+  // WI-1017: the core's `LockedOff.setAside`/`orphans`, surfaced in the stop's completion.
+  describe('a stop that preserved a state file apart (WI-1017)', () => {
+    /** The core's two rendered lines, byte for byte (`set_aside_line`, `orphan_line`). */
+    const SET_ASIDE =
+      'the state file of target `prod` did not parse and was renamed to ~/.config/apprafter/targets/prod/state.json.aside: `apprafter import --force --target prod` rebuilds it';
+    const ORPHAN =
+      'a state folder left by an earlier target remove or rename: ~/.config/apprafter/targets/old — delete it unless a target will use that name';
+
+    test('setAside and orphans are read as lines; missing, malformed or non-line entries are dropped', () => {
+      expect(stopOutcome({}).setAside).toEqual([]);
+      expect(stopOutcome({}).orphans).toEqual([]);
+      expect(stopOutcome({ setAside: null, orphans: 'no' }).setAside).toEqual([]);
+      expect(stopOutcome({ orphans: 7 }).orphans).toEqual([]);
+      const full = stopOutcome({
+        setAside: [SET_ASIDE, 42, null, { where: '/e/v' }, ['x']],
+        orphans: [ORPHAN],
+      });
+      expect(full.setAside).toEqual([SET_ASIDE]);
+      expect(full.orphans).toEqual([ORPHAN]);
+    });
+
+    test('the summary says where the preserved copy is and which folder was re-sealed, in plain text', () => {
+      const said = stoppedSummary(stopOutcome({ setAside: [SET_ASIDE], orphans: [ORPHAN] }));
+      expect(said).toBe(
+        'Secrets are in files again. ' +
+          'The state file of target prod did not parse and was renamed to ~/.config/apprafter/targets/prod/state.json.aside: apprafter import --force --target prod rebuilds it. ' +
+          'A state folder left by an earlier target remove or rename: ~/.config/apprafter/targets/old — delete it unless a target will use that name.',
+      );
+      // Plain text: no `backtick` marks a command (the file's own rule).
+      expect(said).not.toContain('`');
+      // The preserved file is named apart: never said put back in use, never recovered.
+      expect(said).toContain('did not parse and was renamed to');
+      expect(said).not.toMatch(/restored|recovered/);
+    });
+
+    test('without notices the summary is what it was: ordinary output unchanged', () => {
+      expect(stoppedSummary(stopOutcome({}))).toBe('Secrets are in files again.');
+      expect(stoppedSummary(stopOutcome({ setAside: [], orphans: [] }))).toBe(
+        'Secrets are in files again.',
+      );
+      expect(stoppedSummary(stopOutcome({ ageKey: '~/k', setAside: [], orphans: [] }))).toBe(
+        'Secrets are in files again. The cached secrets are under the shared age key ~/k.',
+      );
+      // A store that was not protected: its run wrote nothing, so nothing is named.
+      expect(stoppedSummary(stopOutcome({ notLocked: true, setAside: [SET_ASIDE] }))).toBe(
+        'This target store was not protected: another run put its secrets back in files first.',
+      );
+    });
   });
   test('a mistyped recovery key says what Rust found, never what was typed', () => {
     expect(recoveryKeyLine({ reason: 'mismatch' })).toBe('That is not the key shown.');
