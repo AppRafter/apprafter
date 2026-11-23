@@ -41,7 +41,7 @@ use crate::prompt::words::SecretWords;
 use crate::prompt::{Asker, PromptError, Terminal};
 use crate::render::core_error::{report, report_with_help};
 use crate::render::reporter::CliReporter;
-use crate::vault_access::{ask_and_open, prompt_refusal, sentence, ATTEMPTS};
+use crate::vault_access::{ask_and_open_saying, prompt_refusal, sentence, ATTEMPTS};
 use crate::{holder_window, limits_client};
 
 /// C11.
@@ -115,6 +115,16 @@ const AGENT_NOTE: &str = "This stops an AI agent that runs AppRafter as you from
 /// C23.
 const CLEAR_AGAIN: &str = "The secrets will be on disk in clear again: any program running \
                            as you, an AI agent included, can read them.\n";
+/// D.4b-e2 Task 6: what `lock off` says after a wrong opener at an interrupted key change's
+/// store — earlier secrets may still open its vault, and which recovery key is valid depends
+/// on whether the change wrote its replacement — so the person tries the earlier secret they
+/// may still have. Said, never promised: no way in is named that a prompt does not try, no
+/// question added, nothing typed logged or kept.
+const ROTATE_RETRY: &str =
+    "An earlier secret of this store may still open its vault: the interrupted key change \
+     may not have written its replacement, and which recovery key is valid depends on \
+     whether it did. If you still have an earlier lock password, account password or \
+     recovery key, try it.\n";
 
 pub(crate) fn run(action: LockCommand) -> miette::Result<()> {
     match action {
@@ -288,12 +298,13 @@ fn off(asker: &dyn Asker) -> miette::Result<()> {
     }
     let opened = match plan.payload.store_id() {
         Some(id) if plan.payload.needs_secret() => Some(
-            ask_and_open(
+            ask_and_open_saying(
                 asker,
                 &root,
                 id,
                 "",
-                &|words: &SecretWords| confirm_question(words, &shown),
+                &|words| confirm_question(words, &shown),
+                off_retry_line(plan.payload.start()).unwrap_or(""),
                 KdfPolicy::active(),
             )
             .map_err(miette::Report::new)?,
@@ -855,7 +866,27 @@ fn no_terminal(way: Option<LockOnWay>) -> CliError {
 
 /// `lock off`'s plan (C21–C23).
 fn off_plan_text(plan: &Plan<LockOffPayload>, shown: &str) -> String {
-    let mut out = match plan.payload.start() {
+    let mut out = off_plan_head(plan.payload.start(), shown);
+    for change in &plan.changes {
+        out.push_str(&plan_line(change));
+    }
+    if plan.payload.needs_secret() {
+        out.push_str(CLEAR_AGAIN);
+    }
+    out
+}
+
+/// The head of `lock off`'s plan, as the state it starts from says it (C21–C23): an
+/// interrupted `lock on` backed out, an interrupted `lock off` finished, the ordinary unlock
+/// — and, the interrupted key change's lead (d4b-e2 Task 6, AC3), a neutral line that says an
+/// earlier key change did not finish, naming no mutation leaf this branch has not shipped.
+/// Every other start keeps D.4a's line byte for byte.
+fn off_plan_head(start: &LockOffStart, shown: &str) -> String {
+    match start {
+        LockOffStart::Rotate { .. } => format!(
+            "An earlier key change did not finish: put the secrets of the target store at \
+             {shown} back in files:\n"
+        ),
         LockOffStart::BackOutNoVault
         | LockOffStart::Unlock {
             from: SecretsMode::Locking,
@@ -872,14 +903,17 @@ fn off_plan_text(plan: &Plan<LockOffPayload>, shown: &str) -> String {
              at {shown} back in files:\n"
         ),
         _ => format!("Put the secrets of the target store at {shown} back in files:\n"),
-    };
-    for change in &plan.changes {
-        out.push_str(&plan_line(change));
     }
-    if plan.payload.needs_secret() {
-        out.push_str(CLEAR_AGAIN);
+}
+
+/// The line [`off`]'s prompt says after an unsuccessful opening — the interrupted key
+/// change's alone ([`ROTATE_RETRY`]); every other start prompts as it shipped, saying
+/// nothing.
+fn off_retry_line(start: &LockOffStart) -> Option<&'static str> {
+    match start {
+        LockOffStart::Rotate { .. } => Some(ROTATE_RETRY),
+        _ => None,
     }
-    out
 }
 
 /// A cached secret's wire name, as a sentence names it.
@@ -2639,5 +2673,264 @@ mod off_result_tests {
         let aside = got.find("preserved, not recovered").unwrap();
         let orphan = got.find("orphan folder:").unwrap();
         assert!(aside < orphan, "{got}");
+    }
+}
+
+/// WI-1021: the interrupted rotation's `lock off` — its plan head, the line its prompt says
+/// only after a wrong opener, and the factored loop driving both against a real store (the
+/// prompt engine's `Script`; the real `lock::open_at` opens). The genuine interrupted-change
+/// path — the cut, the PTTY, the decryption walk — is the parent WI-1020's.
+#[cfg(test)]
+mod rotate_off_tests {
+    use apprafter_core::lock::{LockOffStart, OpenedVault, PromptSlots};
+    use apprafter_core::secrets::testing::locked_store;
+    use apprafter_core::secrets::{SecretsMode, StoreId};
+    use apprafter_core::vault::{KdfPolicy, SlotInput, VaultId};
+    use apprafter_core::{CoreResult, SecretString};
+
+    use super::{off_plan_head, off_retry_line, NOT_THE_KEY, ROTATE_RETRY};
+    use crate::prompt::words::SecretWords;
+    use crate::prompt::Script;
+    use crate::vault_access::{ask_until, Asking};
+
+    /// A rotation start: the store id the tests use, the vault the change proposed (its
+    /// bytes matter to no word here).
+    fn rotate() -> LockOffStart {
+        LockOffStart::Rotate {
+            id: StoreId::parse("0123456789abcdef").unwrap(),
+            to: VaultId([0; 16]),
+        }
+    }
+
+    /// The id the other starts carry.
+    fn id() -> StoreId {
+        StoreId::parse("0123456789abcdef").unwrap()
+    }
+
+    /// The interrupted rotation's plan says what it does, in a lead that names no leaf this
+    /// branch has not shipped: an earlier key change did not finish, and its secrets go back
+    /// to files.
+    #[test]
+    fn the_rotations_plan_says_its_secrets_go_back_to_files() {
+        assert_eq!(
+            off_plan_head(&rotate(), "~/store"),
+            "An earlier key change did not finish: put the secrets of the target store at \
+             ~/store back in files:\n"
+        );
+    }
+
+    /// Every other start's head is byte for byte what shipped before the rotation had its
+    /// own: the ordinary unlock, the back-out of an interrupted `lock on`, the finish of an
+    /// interrupted `lock off`.
+    #[test]
+    fn every_other_head_is_unchanged() {
+        let shown = "~/store";
+        let ordinary = "Put the secrets of the target store at ~/store back in files:\n";
+        assert_eq!(off_plan_head(&LockOffStart::NotLocked, shown), ordinary);
+        assert_eq!(
+            off_plan_head(
+                &LockOffStart::Unlock {
+                    id: id(),
+                    from: SecretsMode::Locked
+                },
+                shown
+            ),
+            ordinary
+        );
+        let back_out =
+            "Back out of the interrupted `apprafter lock on` of the target store at ~/store:\n";
+        assert_eq!(
+            off_plan_head(&LockOffStart::BackOutNoVault, shown),
+            back_out
+        );
+        assert_eq!(
+            off_plan_head(
+                &LockOffStart::Unlock {
+                    id: id(),
+                    from: SecretsMode::Locking
+                },
+                shown
+            ),
+            back_out
+        );
+        let finish = "Finish the interrupted `apprafter lock off`: put the secrets of the \
+                      target store at ~/store back in files:\n";
+        assert_eq!(
+            off_plan_head(&LockOffStart::FinishNoVault { id: id() }, shown),
+            finish
+        );
+        assert_eq!(
+            off_plan_head(
+                &LockOffStart::Unlock {
+                    id: id(),
+                    from: SecretsMode::Unlocking
+                },
+                shown
+            ),
+            finish
+        );
+    }
+
+    /// The line about earlier secrets is the rotation's alone: no other start of `lock off`
+    /// says anything after a wrong opener.
+    #[test]
+    fn only_the_rotation_says_what_earlier_secrets_may_do() {
+        assert_eq!(off_retry_line(&rotate()), Some(ROTATE_RETRY));
+        for start in [
+            LockOffStart::NotLocked,
+            LockOffStart::BackOutNoVault,
+            LockOffStart::FinishNoVault { id: id() },
+            LockOffStart::Unlock {
+                id: id(),
+                from: SecretsMode::Locked,
+            },
+            LockOffStart::Unlock {
+                id: id(),
+                from: SecretsMode::Locking,
+            },
+            LockOffStart::Unlock {
+                id: id(),
+                from: SecretsMode::Unlocking,
+            },
+        ] {
+            assert_eq!(off_retry_line(&start), None, "{start:?}");
+        }
+    }
+
+    /// The line says what an earlier secret may still open — and nothing more: no promise it
+    /// works, no reason why not (that walk is the parent's), no command this branch does not
+    /// ship, and no new question asked.
+    #[test]
+    fn the_line_about_earlier_secrets_promises_nothing() {
+        assert!(ROTATE_RETRY.contains("may still open"), "{ROTATE_RETRY}");
+        assert!(
+            ROTATE_RETRY.contains(
+                "which recovery key is valid depends on whether the interrupted key \
+                 change wrote its replacement"
+            ) || ROTATE_RETRY.contains("which recovery key is valid depends on whether it did"),
+            "{ROTATE_RETRY}"
+        );
+        assert!(!ROTATE_RETRY.contains("will open"), "{ROTATE_RETRY}");
+        assert!(!ROTATE_RETRY.contains("always"), "{ROTATE_RETRY}");
+        for not_shipped in ["lock rekey", "lock recovery", "lock slot add"] {
+            assert!(
+                !ROTATE_RETRY.contains(not_shipped),
+                "`{not_shipped}` is not this branch's: {ROTATE_RETRY}"
+            );
+        }
+        assert!(!ROTATE_RETRY.contains("[y/N]"), "{ROTATE_RETRY}");
+        assert!(ROTATE_RETRY.ends_with('\n'), "{ROTATE_RETRY}");
+    }
+
+    /// The words the test's prompt uses: the store opens with its recovery key alone, so the
+    /// question names that and nothing else, as `confirm_question` shapes it.
+    fn asked(words: &SecretWords) -> String {
+        format!("{} of ~/store, to confirm: ", words.head())
+    }
+
+    /// The store's recovery key as typed: its two lines.
+    fn key_of(made: &apprafter_core::secrets::testing::LockedTestStore) -> String {
+        made.recovery_key().expose().to_string()
+    }
+
+    /// A recovery key with one character of its first group flipped: the shape of a real
+    /// key, a checksum that refuses it.
+    fn mistyped(right: &str) -> String {
+        let (prefix, data) = right.split_at(right.find('\n').unwrap() + 1);
+        let mut chars: Vec<char> = data.chars().collect();
+        chars[0] = if chars[0] == 'Q' { 'P' } else { 'Q' };
+        format!("{prefix}{}", chars.into_iter().collect::<String>())
+    }
+
+    /// The interrupted rotation's `lock off` at the prompt, through the factored loop with
+    /// its real opening and its real line: a wrong opener is told in its kinds, then what an
+    /// earlier secret may still open — and the recovery key typed next opens the real store,
+    /// one of the same three attempts per answer.
+    #[test]
+    fn the_rotations_prompt_tells_what_an_earlier_secret_may_do_and_the_retry_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = locked_store(dir.path(), &[("prod", None)]);
+        let words = SecretWords::of(PromptSlots::default());
+        let root = dir.path().to_path_buf();
+        let key = key_of(&made);
+        let script = Script::new(vec![Ok("the earlier secret"), Ok(key.as_str())]);
+        let asked = asked(&words);
+        let asking = Asking {
+            intro: "",
+            question: &asked,
+            words: &words,
+            machine: None,
+            account: None,
+            policy: KdfPolicy::active(),
+        };
+        let id = made.store_id.clone();
+        let mut open = |secret: SecretString| -> CoreResult<OpenedVault> {
+            apprafter_core::lock::open_at(
+                &root,
+                &id,
+                SlotInput::from_input(secret, None),
+                KdfPolicy::active(),
+            )
+        };
+        let opened = ask_until(
+            &script,
+            &root,
+            &asking,
+            off_retry_line(&rotate()).unwrap_or(""),
+            &mut open,
+        )
+        .unwrap();
+        assert_eq!(opened.vault_id, made.vault_id, "the retry opened");
+        assert_eq!(script.asked(), vec![asked.clone(), asked]);
+        assert_eq!(script.told(), format!("{NOT_THE_KEY}{ROTATE_RETRY}"));
+    }
+
+    /// A mistyped recovery key at the rotation's prompt keeps its own error, word for word,
+    /// and costs one of the same attempts; the line about earlier secrets follows it, and
+    /// the key typed right next opens the real store.
+    #[test]
+    fn the_rotations_mistyped_key_keeps_its_error_and_the_line_follows() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = locked_store(dir.path(), &[("prod", None)]);
+        let words = SecretWords::of(PromptSlots::default());
+        let root = dir.path().to_path_buf();
+        let key = key_of(&made);
+        let slip = mistyped(&key);
+        let script = Script::new(vec![Ok(slip.as_str()), Ok(key.as_str())]);
+        let asked = asked(&words);
+        let asking = Asking {
+            intro: "",
+            question: &asked,
+            words: &words,
+            machine: None,
+            account: None,
+            policy: KdfPolicy::active(),
+        };
+        let id = made.store_id.clone();
+        let mut open = |secret: SecretString| -> CoreResult<OpenedVault> {
+            apprafter_core::lock::open_at(
+                &root,
+                &id,
+                SlotInput::from_input(secret, None),
+                KdfPolicy::active(),
+            )
+        };
+        let opened = ask_until(
+            &script,
+            &root,
+            &asking,
+            off_retry_line(&rotate()).unwrap_or(""),
+            &mut open,
+        )
+        .unwrap();
+        assert_eq!(opened.vault_id, made.vault_id);
+        let told = script.told();
+        let error_end = told.find('\n').unwrap();
+        assert!(
+            told.starts_with("The recovery key is mistyped near group"),
+            "{told}"
+        );
+        assert!(told[error_end + 1..].starts_with(ROTATE_RETRY), "{told}");
+        assert_eq!(script.asked(), vec![asked.clone(), asked]);
     }
 }
