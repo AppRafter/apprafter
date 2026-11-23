@@ -391,7 +391,7 @@ impl StoreLock {
     /// question about this store goes to the sentinel as anywhere else.
     pub fn holder_now(paths: &TargetStorePaths) -> Result<LockHolder> {
         let sentinel = paths.lock_file();
-        let own = HELD_SENTINELS.with(|held| held.borrow().iter().any(|p| *p == sentinel));
+        let own = HELD_SENTINELS.with(|held| held.borrow().contains(&sentinel));
         if own {
             return Ok(LockHolder::ThisThread);
         }

@@ -614,8 +614,8 @@ fn the_fake_kubectl_insists_on_the_mandatory_cache_pair() {
     // The actual normalizer runs against the fake's record: the marker it
     // names is the owned, absolute, no-follow ordinary empty file, and the
     // normalized argv is EXACTLY the verbs — both cache tokens consumed.
-    assert_eq!(retained_marker(&logged), marker);
-    assert_eq!(normalized_call(&logged, &marker), "get events");
+    assert_eq!(retained_marker(logged), marker);
+    assert_eq!(normalized_call(logged, &marker), "get events");
 
     fs::write(&log, b"").unwrap();
     let without_pair = std::process::Command::new(&fake)
@@ -648,7 +648,7 @@ fn the_fake_kubectl_insists_on_the_mandatory_cache_pair() {
     fs::write(&target, b"real").unwrap();
     fs::remove_file(&marker).unwrap();
     std::os::unix::fs::symlink(&target, &marker).unwrap();
-    let refused = refused_retained_marker(&logged);
+    let refused = refused_retained_marker(logged);
     assert!(
         refused.contains("is a link"),
         "the link is refused no-follow: {refused}"
@@ -666,7 +666,7 @@ fn the_fake_kubectl_insists_on_the_mandatory_cache_pair() {
     // 2. a nonempty ordinary file — the empty predicate refuses it.
     fs::remove_file(&marker).unwrap();
     fs::write(&marker, b"left in place").unwrap();
-    let refused = refused_retained_marker(&logged);
+    let refused = refused_retained_marker(logged);
     assert!(refused.contains("is not empty"), "{refused}");
     assert_eq!(
         fs::read(&marker).unwrap(),
@@ -682,7 +682,7 @@ fn the_fake_kubectl_insists_on_the_mandatory_cache_pair() {
     fs::create_dir_all(&wrong_root).unwrap();
     let wrong = wrong_root.join("kubectl-no-cache");
     fs::write(&wrong, b"").unwrap();
-    let refused = refused_normalized(&logged, &wrong);
+    let refused = refused_normalized(logged, &wrong);
     assert!(
         refused.contains("the expected marker"),
         "a wrong owned empty marker is refused by the pin: {refused}"
