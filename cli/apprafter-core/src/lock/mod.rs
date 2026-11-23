@@ -51,11 +51,13 @@ pub use open::{
     check_password, open_at, open_slot_at, set_unlock_timeout, OpenedVault, SlotOpened,
 };
 pub use rotate::{
-    begin_rotate, drop_takes_the_word, execute_rotate, Again, Answered, DroppedSlot, KeysRotated,
+    begin_rotate, drop_takes_the_word, execute_finish_rotate, execute_rotate, Again, Answered,
+    DroppedSlot, FinishRotatePayload, FinishWhat, KeyChangeFinished, KeyChangePlan, KeysRotated,
     RotateAnswer, RotateMaterial, RotateQuestion, DROP,
 };
 pub use rotate::{
-    plan_rotate, DropWhy, RotateKind, RotatePayload, RotateRow, SlotFate, StoreKeyLine,
+    plan_finish_rotate, plan_key_change, plan_rotate, DropWhy, RotateKind, RotatePayload,
+    RotateRow, SlotFate, StoreKeyLine,
 };
 pub use slots::{
     account_password_label, check_account_password, execute_slot_add, execute_slot_remove,

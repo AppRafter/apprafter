@@ -90,6 +90,13 @@ use cli_core::KeyChangeLeft;
 
 use crate::secrets::vault_id_on_disk;
 
+mod finish;
+
+pub use finish::{
+    execute_finish_rotate, plan_finish_rotate, plan_key_change, FinishRotatePayload, FinishWhat,
+    KeyChangeFinished, KeyChangePlan,
+};
+
 /// Which key change (B68; ADR 0069 §2 reading 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -983,7 +990,6 @@ struct Run<'a> {
     store: &'a TargetStorePaths,
     held: &'a StoreLock,
     id: &'a StoreId,
-    kind: RotateKind,
     /// `store.yaml` as the lock found it: `locked`.
     before: &'a StoreFile,
     /// The vault's header as the lock found it: the old vault's.
@@ -1074,7 +1080,6 @@ pub fn execute_rotate(
         store: &store,
         held: &held,
         id: &payload.id,
-        kind: payload.kind,
         before: &before,
         old: current.header(),
         new_vault: parts.ids.vault_id,
@@ -1138,6 +1143,7 @@ pub fn execute_rotate(
     Ok(Outcome::Completed {
         result: outcome(
             &run,
+            payload.kind,
             parts.rows,
             &parts.ids.new_slots,
             parts.opened_with,
@@ -1310,8 +1316,10 @@ fn slot_infos(header: &VaultHeader) -> Vec<SlotInfo> {
 }
 
 /// R6: what the change did, from the vault on disk (`now`) and each row as it ended.
+#[allow(clippy::too_many_arguments)]
 fn outcome(
     run: &Run<'_>,
+    kind: RotateKind,
     rows: Vec<(RotateRow, Settled)>,
     added: &[SlotId],
     opened_with: SlotRef,
@@ -1341,7 +1349,7 @@ fn outcome(
     KeysRotated {
         store: run.root.display().to_string(),
         store_id: run.id.to_string(),
-        kind: run.kind,
+        kind,
         vault_id: run.new_vault.to_string(),
         opened_with,
         kept,

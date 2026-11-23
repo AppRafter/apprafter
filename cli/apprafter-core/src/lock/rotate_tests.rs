@@ -797,11 +797,14 @@ const TOKEN_C: &str = "ccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 
 /// This computer's Windows Hello keys, played (B15): each call recorded with the slot's id
 /// and whether `store.yaml` at that moment still said `rotating` and listed the slot in
-/// `hello_drop` — read from the file system at the call, never from timing.
+/// `hello_drop` — read from the file system at the call, never from timing. The record API
+/// (`delete`) and the ID-only API (`delete_by_id`) record separately, so a test can tell
+/// which one ran.
 #[derive(Debug)]
 struct HelloRecorder {
     root: PathBuf,
     calls: Mutex<Vec<(String, bool)>>,
+    id_calls: Mutex<Vec<(String, bool)>>,
 }
 
 impl HelloRecorder {
@@ -809,11 +812,16 @@ impl HelloRecorder {
         HelloRecorder {
             root: root.to_path_buf(),
             calls: Mutex::new(Vec::new()),
+            id_calls: Mutex::new(Vec::new()),
         }
     }
 
     fn calls(&self) -> Vec<(String, bool)> {
         self.calls.lock().unwrap().clone()
+    }
+
+    fn id_calls(&self) -> Vec<(String, bool)> {
+        self.id_calls.lock().unwrap().clone()
     }
 }
 
@@ -828,6 +836,16 @@ impl HelloKeys for HelloRecorder {
             .lock()
             .unwrap()
             .push((slot.id.to_string(), listed));
+        HelloKeyDeleted::Deleted
+    }
+
+    fn delete_by_id(&self, _store: &StoreId, id: &SlotId) -> HelloKeyDeleted {
+        let listed = read_store_file(&self.root)
+            .ok()
+            .flatten()
+            .and_then(|file| file.rotation)
+            .is_some_and(|rotation| rotation.hello_drop.contains(id));
+        self.id_calls.lock().unwrap().push((id.to_string(), listed));
         HelloKeyDeleted::Deleted
     }
 }

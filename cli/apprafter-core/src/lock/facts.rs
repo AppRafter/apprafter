@@ -13,6 +13,7 @@ use serde::Serialize;
 
 use crate::secrets::StoreId;
 use crate::vault::MachineId;
+use crate::vault::SlotId;
 use crate::vault::SlotRecord;
 
 /// The operating system the slot backend plays (B15): the scripted stand-in names the one it
@@ -164,6 +165,20 @@ pub trait HelloKeys: Send + Sync + fmt::Debug {
     /// Deletes this computer's key of `slot`, a Windows Hello slot of store `store`'s vault —
     /// the key's name is the client's (d4b-w1) — and says what became of it.
     fn delete(&self, store: &StoreId, slot: &SlotRecord) -> HelloKeyDeleted;
+
+    /// Deletes this computer's key of the Windows Hello slot `id` of `store`'s vault, by
+    /// its id alone, and says what became of it. A finish of an interrupted key change
+    /// holds no slot record — the rotated vault replaced the old one — and the key's name
+    /// is the client's, from the id (d4b-w1); no slot record is invented for this. The
+    /// default is the conservative one: the key is kept, and said so, until a client
+    /// implements the deletion (d4b-w2's native glue).
+    fn delete_by_id(&self, _store: &StoreId, _id: &SlotId) -> HelloKeyDeleted {
+        HelloKeyDeleted::Kept {
+            why: "this AppRafter cannot delete a Windows Hello key by its slot id alone \
+                  yet; the key stays on this computer"
+                .to_string(),
+        }
+    }
 }
 
 /// What became of this computer's key of one Windows Hello slot (D.4b B25): `lock off`
