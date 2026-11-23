@@ -33,6 +33,7 @@ const PROMPTS: &[&str] = &[
     "passphrase",
     "Lock password",
     "Account password",
+    "Recovery key",
     "lock password",
     "recovery key",
     "Unlock the target store at",

@@ -8,7 +8,8 @@
 //! holder. Every `lock slot list` case runs the command without a terminal, as a script or an
 //! agent would; that it prints and exits 0 there is the proof that it asked nothing. The
 //! goldens pin `lock slot list`'s bytes (`common::golden`, one case per test, named whole so
-//! `golden.rs`'s orphan guard finds them); `lock status`'s established lines are asserted, not
+//! `golden.rs`'s orphan guard finds them) and the prompts of a locked store's commands
+//! (`common::transcript`, same); `lock status`'s established lines are asserted, not
 //! re-golden. Unix, as the stand-in's spawns are.
 #![cfg(unix)]
 
@@ -23,7 +24,7 @@ use apprafter_core::vault::{VaultFile, VaultId};
 use common::golden::check;
 use common::spawn::Spawn;
 use common::terminal::{converse, line, shown_recovery_key, Ended, Step};
-use common::transcript::normalize;
+use common::transcript::{check_transcript, normalize};
 
 const TOKEN: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 /// The account password the stand-in's system takes (25 characters: no short-password
@@ -138,9 +139,8 @@ fn slot_ids(sp: &Spawn) -> Vec<String> {
 /// already has.
 fn flip_mode(sp: &Spawn, mode: SecretsMode, rotating_to: Option<VaultId>) {
     let root = sp.store();
-    let held =
-        cli_core::StoreLock::exclusive(&cli_core::TargetStorePaths::for_root(root.clone()))
-            .unwrap();
+    let held = cli_core::StoreLock::exclusive(&cli_core::TargetStorePaths::for_root(root.clone()))
+        .unwrap();
     let mut file = read_store_file(&root).unwrap().unwrap();
     file.secrets = mode;
     file.rotation = rotating_to.map(|to| Rotation {
@@ -166,10 +166,15 @@ fn run(sp: &Spawn, args: &[&str]) -> (Option<i32>, String, String) {
 fn check_stdout(case: &str, sp: &Spawn, code: Option<i32>, out: &str) {
     let doc = format!(
         "[exit {}]\n[stdout]\n{}",
-        code.map(|c| c.to_string()).unwrap_or_else(|| "signal".into()),
+        code.map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".into()),
         normalize(sp, out)
     );
-    let name = sp.root().file_name().expect("the root's name").to_string_lossy();
+    let name = sp
+        .root()
+        .file_name()
+        .expect("the root's name")
+        .to_string_lossy();
     assert!(
         !doc.contains(name.as_ref()),
         "golden `{case}`: the sandbox root survived normalisation:\n{doc}"
@@ -197,6 +202,28 @@ fn default_run(sp: &Spawn) -> Ended {
     )
 }
 
+/// The stand-in's call log beside `script` (d4b-d: `<script>.calls`).
+fn calls_log(script: &Path) -> PathBuf {
+    let mut log = script.as_os_str().to_owned();
+    log.push(".calls");
+    PathBuf::from(log)
+}
+
+/// Rewrites the stand-in's script to `lines` over [`DEFAULTS`] and forgets its calls: the next
+/// command is judged by other facts than the one that locked the store.
+fn rewrite(script: &Path, lines: &str) {
+    std::fs::write(script, format!("{DEFAULTS}{lines}")).unwrap();
+    let _ = std::fs::remove_file(calls_log(script));
+}
+
+/// The store [`default_run`] leaves, its recovery key as a person types it back: locked with
+/// this computer's account password (the stand-in's synthetic check, never the runner's OS).
+fn default_store(sp: &Spawn) -> String {
+    let end = default_run(sp);
+    assert!(end.status.success(), "{}", end.terminal);
+    shown_recovery_key(&end.terminal)
+}
+
 /// B30 (acceptance 1, 2): a locked store whose account-password slot this computer made lists
 /// both slots by their short ids, the account one with its costs beneath its label, and no
 /// only-the-recovery-key line; it ran without a terminal, exit 0, and it left the store's
@@ -212,10 +239,7 @@ fn a_locked_store_lists_each_slot_by_its_short_id_with_its_costs() {
     let asked = checks(&script);
     let (code, out, err) = run(&sp, &["lock", "slot", "list"]);
     assert_eq!(code, Some(0), "{err}");
-    assert!(
-        out.starts_with("Slots of the target store at "),
-        "{out}"
-    );
+    assert!(out.starts_with("Slots of the target store at "), "{out}");
     let ids = slot_ids(&sp);
     assert_eq!(ids.len(), 2, "{out}");
     let under = " ".repeat(17); // "  " + the 15 columns a label starts under
@@ -253,7 +277,11 @@ fn a_locked_store_lists_each_slot_by_its_short_id_with_its_costs() {
     );
     // The eligibility judgement may read this computer's facts (B27: its machine id), but it
     // spends no account-password check — no OS authentication (the `Check` the stand-in logs).
-    assert_eq!(checks(&script), asked, "the list spent no account-password check");
+    assert_eq!(
+        checks(&script),
+        asked,
+        "the list spent no account-password check"
+    );
     assert_eq!(std::fs::read(sp.store().join("vault")).unwrap(), vault);
     assert_eq!(
         std::fs::read(sp.store().join("store.yaml")).unwrap(),
@@ -321,11 +349,7 @@ fn a_store_in_files_says_it_has_no_slots() {
     seeded(&sp);
     let (code, out, err) = run(&sp, &["lock", "slot", "list"]);
     assert_eq!(code, Some(0), "{err}");
-    assert_eq!(
-        out.lines().count(),
-        1,
-        "one line, no slot rows: {out}"
-    );
+    assert_eq!(out.lines().count(), 1, "one line, no slot rows: {out}");
     check_stdout("lock/slot_list_files", &sp, code, &out);
 }
 
@@ -406,8 +430,127 @@ fn lock_status_shows_the_rows_and_keeps_its_established_lines() {
     seeded(&files);
     let (code, out, err) = run(&files, &["lock", "status"]);
     assert_eq!(code, Some(0), "{err}");
-    assert!(
-        !out.contains("Slots:") && !out.contains("slot "),
-        "{out}"
+    assert!(!out.contains("Slots:") && !out.contains("slot "), "{out}");
+}
+
+/// B27 (acceptance: the prompt over the kinds typed text tries, one prompt per command): a
+/// store locked with this computer's account password asks for it by name, and that password
+/// opens it — at `lock off`'s prompt, asked once; opening a slot asks the system nothing
+/// (B13). Synthetic account fixture only: the stand-in plays the system's check, so no OS
+/// authentication of the runner takes part.
+#[test]
+fn the_prompt_names_the_account_password_and_takes_it() {
+    let _one = one_at_a_time();
+    let (sp, script) = scripted(VERIFIED);
+    default_store(&sp);
+    let end = converse(
+        &sp,
+        &["lock", "off"],
+        &[
+            Step::Expect("Account password or recovery key of "),
+            line(ACCOUNT),
+        ],
     );
+    assert!(end.status.success(), "{}", end.terminal);
+    assert_eq!(
+        end.terminal
+            .matches("Account password or recovery key of ")
+            .count(),
+        1,
+        "{}",
+        end.terminal
+    );
+    assert_eq!(
+        checks(&script),
+        1,
+        "opening a slot asks the system nothing (B13)"
+    );
+    check_transcript("lock/prompt_account_password", &sp, &end);
+}
+
+/// B69 (acceptance: the after-a-change hint): three wrong answers at a prompt that tries this
+/// computer's account password end `unlock_failed`, after what still opens the store if that
+/// password changed — no command this AppRafter does not ship among it.
+#[test]
+fn three_wrong_answers_say_what_still_opens_after_a_password_change() {
+    let _one = one_at_a_time();
+    let (sp, _) = scripted(VERIFIED);
+    default_store(&sp);
+    let asked = "Account password or recovery key: ";
+    let wrong = "That is neither the account password nor the recovery key of this store.";
+    let end = converse(
+        &sp,
+        &["unlock"],
+        &[
+            Step::Expect(asked),
+            line("not it, 1"),
+            Step::Expect(wrong),
+            Step::Expect(asked),
+            line("not it, 2"),
+            Step::Expect(wrong),
+            Step::Expect(asked),
+            line("not it, 3"),
+            Step::Expect("If the password of account `walker` changed since its slot was added"),
+        ],
+    );
+    assert_eq!(end.status.code(), Some(1), "{}", end.terminal);
+    assert!(
+        end.terminal.contains("apprafter::secrets::unlock_failed"),
+        "{}",
+        end.terminal
+    );
+    let plain = end.terminal.replace('\r', "");
+    for not_shipped in ["lock slot add", "lock rekey", "lock recovery"] {
+        assert!(
+            !plain.contains(not_shipped),
+            "`{not_shipped}` is not this branch's: {}",
+            end.terminal
+        );
+    }
+    check_transcript("lock/prompt_after_a_password_change", &sp, &end);
+}
+
+/// B76: a store whose account-password slot was made on another machine id — the stand-in now
+/// plays a computer of another id — says first that only the recovery key opens it here, asks
+/// for it, and the recovery key opens it.
+#[test]
+fn only_the_recovery_key_opens_a_store_whose_account_password_slot_is_another_computers() {
+    let _one = one_at_a_time();
+    let (sp, script) = scripted(VERIFIED);
+    let key = default_store(&sp);
+    rewrite(&script, OTHER_MACHINE);
+    let end = converse(
+        &sp,
+        &["lock", "off"],
+        &[
+            Step::Expect("Only the recovery key opens this store on this computer: "),
+            Step::Expect("Recovery key of "),
+            Step::Type(format!("{key}\r").into_bytes()),
+        ],
+    );
+    assert!(end.status.success(), "{}", end.terminal);
+    check_transcript("lock/prompt_only_recovery_key_here", &sp, &end);
+}
+
+/// B30, B76: without the stand-in — this build's real backend behind the `APPRAFTER_SANDBOX`
+/// fence — the machine id is not asked, the store's account-password slot is not tried, and
+/// the prompt says so first and asks for the recovery key, which opens it. The runner's OS is
+/// asked nothing: the fence refuses the backend before any fact (B82).
+#[test]
+fn under_the_fence_the_account_password_slot_is_not_tried_and_the_prompt_says_so() {
+    let _one = one_at_a_time();
+    let (sp, _) = scripted(VERIFIED);
+    let key = default_store(&sp);
+    let sp = sp.without_env(STAND_IN);
+    let end = converse(
+        &sp,
+        &["lock", "off"],
+        &[
+            Step::Expect("Only the recovery key can be tried here: "),
+            Step::Expect("Recovery key of "),
+            Step::Type(format!("{key}\r").into_bytes()),
+        ],
+    );
+    assert!(end.status.success(), "{}", end.terminal);
+    check_transcript("lock/prompt_account_password_not_tried", &sp, &end);
 }

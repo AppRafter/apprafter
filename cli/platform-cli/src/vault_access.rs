@@ -3,8 +3,9 @@
 //! the `VaultAccess` every CLI context carries (`crate::context`). A read on a locked store is
 //! served by this terminal's unlock window when one is open (`crate::holder_window`, hook A at
 //! the top of `session`; never in a process that prompted or holds a key, rule 9); otherwise the
-//! command asks for the lock password or the recovery key at its controlling terminal — once —
-//! and its answer opens this terminal's window (hook B in `Inner::key_for`, D.4a T56).
+//! command asks for one of the store's secrets — in words over the kinds it tries on this
+//! computer (D.4b B27, `prompt::words`) — at its controlling terminal, once, and its answer opens
+//! this terminal's window (hook B in `Inner::key_for`, D.4a T56).
 //!
 //! - **Where it asks.** Only at the controlling terminal (`crate::prompt`); anywhere else a
 //!   locked store is `store_locked{no_terminal}`. The prompt names the store, its targets, the
@@ -27,25 +28,18 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use apprafter_core::lock::{self, OpenedVault, SlotFacts};
 use apprafter_core::secrets::{KeySession, StoreId, VaultAccess, VaultRequest, VaultSession};
+use apprafter_core::vault::MachineId;
 use apprafter_core::vault::{KdfPolicy, SlotInput};
 use apprafter_core::{CoreError, SecretString, Zeroizing};
 use cli_core::secrets::{CacheKeyKind, CachedSecret, Recipient, UndecryptableWhy};
 use cli_core::{CliError, LockedWhy};
 
 use crate::context::into_cli_error;
+use crate::prompt::words::SecretWords;
 use crate::prompt::{Asker, PromptError, Terminal};
 
 /// How many wrong secrets one prompt takes (sudo's `passwd_tries`).
 pub(crate) const ATTEMPTS: u32 = 3;
-
-/// The inline prompt's question where its answer opens no window (surface C28: the next command
-/// asks again); `holder_window::inline_prompt` asks C28's other form when it will.
-pub(crate) const INLINE_PROMPT: &str =
-    "Lock password or recovery key (asked again by the next command): ";
-
-/// What a wrong secret is told (surface C29).
-pub(crate) const WRONG_SECRET: &str =
-    "That is neither the lock password nor the recovery key of this store.\n";
 
 /// The process's access, which every CLI context carries.
 pub(crate) fn process() -> Arc<CliVaultAccess> {
@@ -98,41 +92,95 @@ fn locked(root: &Path, reason: LockedWhy) -> CliError {
 }
 
 /// Asks at `asker`, up to [`ATTEMPTS`] times, for a secret that opens the vault of the store at
-/// `root` (`id`): `intro` once (when not empty), then `prompt` per attempt. A wrong secret and a
-/// mistyped recovery key are told and cost one attempt; anything else the vault says ends it.
+/// `root` (`id`), in words over the kinds typed text tries on this computer (D.4b B27,
+/// [`SecretWords`]): `intro` once (when not empty), with the store's own line when only its
+/// recovery key can open it here (B76), then `question`'s words per attempt. A wrong secret and
+/// a mistyped recovery key are told and cost one attempt; after the last, what to do if this
+/// computer's account password changed (B69); anything else the vault says ends it. A store
+/// whose vault cannot be read is refused before anything is asked: no secret would open it.
 pub(crate) fn ask_and_open(
     asker: &dyn Asker,
     root: &Path,
     id: &StoreId,
     intro: &str,
-    prompt: &str,
+    question: &dyn Fn(&SecretWords) -> String,
     policy: &'static KdfPolicy,
 ) -> cli_core::Result<OpenedVault> {
-    let refused = prompt_refusal(root);
     if !asker.present() {
-        return Err(refused(PromptError::NoTerminal));
+        return Err(prompt_refusal(root)(PromptError::NoTerminal));
+    }
+    let facts = slot_facts();
+    let words = store_words(root, id, policy, &*facts)?;
+    let account = crate::os_slots::process().account_name();
+    let asked = question(&words);
+    let asking = Asking {
+        intro,
+        question: &asked,
+        words: &words,
+        machine: facts.machine_id().id().cloned(),
+        account: account.as_deref(),
+        policy,
+    };
+    ask_with(asker, root, id, &asking)
+}
+
+/// The words of a prompt for the store at `root` (`id`) on this computer (D.4b B27, B76): what
+/// its vault's header and `facts` say typed text tries here.
+pub(crate) fn store_words(
+    root: &Path,
+    id: &StoreId,
+    policy: &KdfPolicy,
+    facts: &dyn SlotFacts,
+) -> cli_core::Result<SecretWords> {
+    lock::prompt_slots(root, id, policy, facts)
+        .map(SecretWords::of)
+        .map_err(into_cli_error)
+}
+
+/// One prompt for a store's secret, its words settled ([`ask_and_open`]).
+pub(crate) struct Asking<'a> {
+    pub(crate) intro: &'a str,
+    pub(crate) question: &'a str,
+    pub(crate) words: &'a SecretWords,
+    /// This computer's machine id: typed text reaches this computer's account-password slot
+    /// only with it (B27).
+    pub(crate) machine: Option<MachineId>,
+    /// The account B69's hint names, as the os-slots glue knows it.
+    pub(crate) account: Option<&'a str>,
+    pub(crate) policy: &'static KdfPolicy,
+}
+
+/// [`ask_and_open`]'s questions and answers, its words given.
+pub(crate) fn ask_with(
+    asker: &dyn Asker,
+    root: &Path,
+    id: &StoreId,
+    asking: &Asking<'_>,
+) -> cli_core::Result<OpenedVault> {
+    let refused = prompt_refusal(root);
+    let mut intro = asking.intro.to_string();
+    if let Some(line) = asking.words.first() {
+        intro.push_str(line);
     }
     if !intro.is_empty() {
-        asker.tell(intro).map_err(&refused)?;
+        asker.tell(&intro).map_err(&refused)?;
     }
-    let machine = slot_facts().machine_id().id().cloned();
     for _ in 0..ATTEMPTS {
-        let input = asker.ask(prompt).map_err(&refused)?;
-        match lock::open_at(
-            root,
-            id,
-            SlotInput::from_input(input, machine.clone()),
-            policy,
-        ) {
+        let input = asker.ask(asking.question).map_err(&refused)?;
+        let input = SlotInput::from_input(input, asking.machine.clone());
+        match lock::open_at(root, id, input, asking.policy) {
             Ok(opened) => return Ok(opened),
             Err(CoreError::Cli(CliError::UnlockFailed { .. })) => {
-                asker.tell(WRONG_SECRET).map_err(&refused)?
+                asker.tell(asking.words.wrong()).map_err(&refused)?
             }
             Err(CoreError::RecoveryKeyInvalid { reason }) => asker
                 .tell(&format!("{}.\n", sentence(&reason.message())))
                 .map_err(&refused)?,
             Err(e) => return Err(into_cli_error(e)),
         }
+    }
+    if let Some(hint) = asking.words.last_hint(asking.account) {
+        asker.tell(&hint).map_err(&refused)?;
     }
     Err(CliError::UnlockFailed {
         store: root.to_path_buf(),
@@ -285,20 +333,15 @@ impl Inner {
             return Ok(key);
         }
         // The window shapes the question — and asks this terminal's holder for it (d4a-h F3) —
-        // only where a question is shown: with no terminal, `ask_and_open` refuses before it
-        // asks, and a holder looked for by this command's session is not looked for again
-        // (T-lazy-2).
-        let question = if self.asker.present() {
-            crate::holder_window::inline_prompt(root, id, INLINE_PROMPT)
-        } else {
-            INLINE_PROMPT.to_string()
-        };
+        // only once a question is shown: with no terminal, `ask_and_open` refuses before it asks
+        // or reads anything, and a holder looked for by this command's session is not looked for
+        // again (T-lazy-2). The question's words follow the store's slots (D.4b B27).
         let opened = ask_and_open(
             &*self.asker,
             root,
             id,
             &self.intro(root),
-            &question,
+            &|words: &SecretWords| crate::holder_window::inline_prompt(root, id, words),
             self.policy,
         )?;
         crate::holder_window::after_prompt(
@@ -528,6 +571,7 @@ impl VaultSession for CliSession {
 mod tests {
     use std::sync::Arc;
 
+    use apprafter_core::lock::PromptSlots;
     use apprafter_core::secrets::testing::{locked_store, LockedTestStore};
     use apprafter_core::Context;
 
@@ -553,6 +597,107 @@ mod tests {
         }))
         .unwrap();
         Store { dir, made, hetzner }
+    }
+
+    /// D.4b B27: the store these tests ask opens with its recovery key alone
+    /// (`locked_store`), so a prompt asks for that and nothing else.
+    const KEY_ASKED: &str = "Recovery key (asked again by the next command): ";
+    /// What a wrong answer at that prompt is told.
+    const NOT_THE_KEY: &str = "That is not the recovery key of this store.\n";
+
+    /// D.4b B76: a store only whose recovery key opens it here is said so before the first
+    /// question, and asked for its recovery key alone.
+    #[test]
+    fn a_store_only_its_recovery_key_opens_here_says_so_first() {
+        let s = store();
+        let words = SecretWords::of(PromptSlots {
+            account_password_elsewhere: true,
+            others_not_tried: true,
+            ..PromptSlots::default()
+        });
+        let script = Script::new(vec![Ok(&key(&s))]);
+        let root = s.dir.path().join("store");
+        let asked = words.inline();
+        let asking = Asking {
+            intro: "",
+            question: &asked,
+            words: &words,
+            machine: None,
+            account: None,
+            policy: KdfPolicy::active(),
+        };
+        let opened = ask_with(&script, &root, &s.made.store_id, &asking).unwrap();
+        assert_eq!(opened.vault_id, s.made.vault_id);
+        assert!(
+            script
+                .told()
+                .starts_with("Only the recovery key opens this store on this computer: "),
+            "{}",
+            script.told()
+        );
+        assert_eq!(script.asked(), vec![KEY_ASKED.to_string()]);
+    }
+
+    /// D.4b B69: three wrong answers at a prompt that tries this computer's account password
+    /// end `unlock_failed`, each told in its kinds, and then what still opens the store if
+    /// that password changed, naming the account.
+    #[test]
+    fn three_wrong_answers_end_with_what_still_opens_after_a_password_change() {
+        let s = store();
+        let words = SecretWords::of(PromptSlots {
+            account_password: true,
+            ..PromptSlots::default()
+        });
+        let script = Script::new(vec![Ok("one"), Ok("two"), Ok("three")]);
+        let root = s.dir.path().join("store");
+        let asked = words.inline();
+        let asking = Asking {
+            intro: "",
+            question: &asked,
+            words: &words,
+            machine: None,
+            account: Some("walker"),
+            policy: KdfPolicy::active(),
+        };
+        let got = ask_with(&script, &root, &s.made.store_id, &asking);
+        assert!(matches!(got, Err(CliError::UnlockFailed { .. })), "{got:?}");
+        let told = script.told();
+        assert_eq!(
+            told.matches(
+                "That is neither the account password nor the recovery key of this store.\n"
+            )
+            .count(),
+            3,
+            "{told}"
+        );
+        assert!(
+            told.contains("If the password of account `walker` changed since its slot was added"),
+            "{told}"
+        );
+        assert!(told.ends_with("or the recovery key.\n"), "{told}");
+    }
+
+    /// D.4b (F15): a store whose vault cannot be read is refused before anything is asked —
+    /// no secret would open it.
+    #[test]
+    fn a_vault_that_cannot_be_read_is_refused_before_anything_is_asked() {
+        let s = store();
+        let root = s.dir.path().join("store");
+        std::fs::write(root.join("vault"), b"not a vault at all").unwrap();
+        let script = Script::new(vec![Ok(&key(&s))]);
+        let got = ask_and_open(
+            &script,
+            &root,
+            &s.made.store_id,
+            "",
+            &|words: &SecretWords| words.inline(),
+            KdfPolicy::active(),
+        );
+        assert!(
+            matches!(got, Err(CliError::VaultUnreadable { .. })),
+            "{got:?}"
+        );
+        assert!(script.asked().is_empty(), "asked: {:?}", script.asked());
     }
 
     /// The store's recovery key as typed: its two lines.
@@ -621,7 +766,7 @@ mod tests {
                 .to_string(),
             s.made.recipient().to_string()
         );
-        assert_eq!(script.asked(), vec![INLINE_PROMPT.to_string()]);
+        assert_eq!(script.asked(), vec![KEY_ASKED.to_string()]);
         let told = script.told();
         assert!(
             told.contains(
@@ -644,7 +789,7 @@ mod tests {
             CliError::UnlockFailed { attempts, .. } => assert_eq!(attempts, ATTEMPTS),
             e => panic!("expected unlock_failed, got {e:?}"),
         }
-        assert_eq!(script.told().matches(WRONG_SECRET).count(), 3);
+        assert_eq!(script.told().matches(NOT_THE_KEY).count(), 3);
     }
 
     /// T62: a mistyped recovery key names its group and costs one attempt.

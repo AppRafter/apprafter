@@ -177,7 +177,7 @@ fn the_default_locks_with_the_account_password_checked_once() {
         &sp,
         &["lock", "off"],
         &[
-            Step::Expect("Lock password or recovery key of "),
+            Step::Expect("Account password or recovery key of "),
             line(ACCOUNT),
         ],
     );

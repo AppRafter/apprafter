@@ -19,6 +19,7 @@ use cli_core::{CliError, LockedWhy};
 use crate::holder::client::{HolderClient, HolderError, HolderToEnd, Reached};
 use crate::holder::protocol::{HolderItem, HolderUnavailable, InitHeader, Refusal, StoreBinding};
 use crate::holder::spawn::{start_holder, HolderStarted};
+use crate::prompt::words::SecretWords;
 
 /// Where this terminal's holder lives, taken from the context once: on Unix its socket's base
 /// (`Context::holder_base`), on Windows the directory of its pid file (`Context::runtime_dir`).
@@ -653,16 +654,18 @@ impl Window {
     /// A command's own prompt here (C28): T59's note to print before it, if any, and its
     /// question — the window its answer opens; inside this terminal's open window, that a
     /// change to the store asks there too (F3); else that the next command asks again.
-    fn ask_line(&self, root: &Path, id: &StoreId, asked_again: &str) -> (Option<String>, String) {
+    fn ask_line(
+        &self,
+        root: &Path,
+        id: &StoreId,
+        head: &str,
+        asked_again: &str,
+    ) -> (Option<String>, String) {
         let note = self.serving_holder(root, id);
         let question = match self.would_open(root) {
-            Some(n) => {
-                format!("Lock password or recovery key (unlocks this terminal for {n} min): ")
-            }
+            Some(n) => format!("{head} (unlocks this terminal for {n} min): "),
             None if self.serving.load(Ordering::SeqCst) => {
-                "Lock password or recovery key (a change to the store asks even in an unlocked \
-                 terminal): "
-                    .to_string()
+                format!("{head} (a change to the store asks even in an unlocked terminal): ")
             }
             None => asked_again.to_string(),
         };
@@ -775,16 +778,17 @@ pub(crate) fn diagnostic_session(req: &VaultRequest<'_>) -> Option<Arc<dyn Vault
     WINDOW.get()?.session(req, false)
 }
 
-/// The question of a command's own prompt (C28; d's `Inner::key_for` asks it): "(unlocks this
-/// terminal for <n> min)" when its answer will open a window here; that a change to the store
-/// asks even in an unlocked terminal when this terminal's window serves (F3); else
-/// `asked_again`, d's "(asked again by the next command)" (critic-d4a-e finding 7). A holder of
-/// this terminal that does not answer is named first, on stderr (T59).
-pub(crate) fn inline_prompt(root: &Path, id: &StoreId, asked_again: &str) -> String {
+/// The question of a command's own prompt (C28; d's `Inner::key_for` asks it), over the kinds
+/// `words` names (D.4b B27): "(unlocks this terminal for <n> min)" when its answer will open a
+/// window here; that a change to the store asks even in an unlocked terminal when this
+/// terminal's window serves (F3); else d's "(asked again by the next command)" (critic-d4a-e
+/// finding 7). A holder of this terminal that does not answer is named first, on stderr (T59).
+pub(crate) fn inline_prompt(root: &Path, id: &StoreId, words: &SecretWords) -> String {
+    let asked_again = words.inline();
     let Some(w) = WINDOW.get() else {
-        return asked_again.to_string();
+        return asked_again;
     };
-    let (note, question) = w.ask_line(root, id, asked_again);
+    let (note, question) = w.ask_line(root, id, words.head(), &asked_again);
     if let Some(note) = note {
         eprintln!("{note}");
     }
@@ -841,9 +845,6 @@ pub(crate) fn terminal_present() -> bool {
     crate::prompt::secret::terminal_present()
 }
 
-/// C27's question; the window's length is in the line before it.
-const UNLOCK_PROMPT: &str = "Lock password or recovery key: ";
-
 /// D3: ask at this terminal — `intro` once (C27's first line, ending in a newline), then C27's
 /// question, d's three attempts, `unlock_failed`, its 5-minute `store_locked{timed_out}` and
 /// Ctrl-C — and open the vault of the store `id` names in this process (D1, inside d's loop).
@@ -853,7 +854,7 @@ pub(crate) fn ask_and_open(ctx: &Context, id: &StoreId, intro: &str) -> miette::
         ctx.config_root(),
         id,
         intro,
-        UNLOCK_PROMPT,
+        &|words: &SecretWords| format!("{}: ", words.head()),
         apprafter_core::vault::KdfPolicy::active(),
     )
     .map_err(miette::Report::new)?;
@@ -2063,6 +2064,10 @@ mod session_tests {
         }
     }
 
+    /// What these tests' prompts ask for (a store of a lock password and its recovery key: the
+    /// words are the caller's, D.4b B27).
+    const HEAD: &str = "Lock password or recovery key";
+
     /// The question a command's own prompt asks inside this terminal's open window (F3).
     const IN_WINDOW: &str =
         "Lock password or recovery key (a change to the store asks even in an unlocked terminal): ";
@@ -2082,7 +2087,7 @@ mod session_tests {
         });
         let asked = "(asked again by the next command)";
         assert_eq!(
-            w.ask_line(&e.root, &e.locked.store_id, asked),
+            w.ask_line(&e.root, &e.locked.store_id, HEAD, asked),
             (None, IN_WINDOW.to_string())
         );
         assert_eq!(kinds(&seen), ["status"]);
@@ -2118,7 +2123,7 @@ mod session_tests {
         let seen = fake_at(&e.socket, vec![None]);
         let w = window_at(&e, no_start);
         assert_eq!(
-            w.ask_line(&e.root, &e.locked.store_id, asked),
+            w.ask_line(&e.root, &e.locked.store_id, HEAD, asked),
             (
                 Some(no_window_note(&HolderUnavailable::NotResponding {
                     pid: Some(std::process::id())
@@ -2146,7 +2151,7 @@ mod session_tests {
         let _held = super::tests::hold_lock(&e.lock, 4343);
         let w = window_at(&e, no_start);
         assert_eq!(
-            w.ask_line(&e.root, &e.locked.store_id, asked),
+            w.ask_line(&e.root, &e.locked.store_id, HEAD, asked),
             (
                 Some(no_window_note(&HolderUnavailable::NotResponding {
                     pid: Some(4343)
@@ -2181,7 +2186,7 @@ mod session_tests {
         let w = window_at(&e, |_, _, _, _, _| Ok(HolderStarted::Started { pid: 1 }));
         w.no_holder.store(true, Ordering::SeqCst);
         assert_eq!(
-            w.ask_line(&e.root, &e.locked.store_id, "(asked again)"),
+            w.ask_line(&e.root, &e.locked.store_id, HEAD, "(asked again)"),
             (
                 None,
                 "Lock password or recovery key (unlocks this terminal for 5 min): ".to_string()

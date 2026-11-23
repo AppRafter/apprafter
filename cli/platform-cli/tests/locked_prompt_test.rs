@@ -15,7 +15,9 @@ use common::terminal::{converse, converse_with, line, Step};
 
 const TOKEN: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const YAML: &str = "apiVersion: v1\nkind: Config\nclusters: []\n";
-const ASKED: &str = "Lock password or recovery key (asked again by the next command): ";
+/// D.4b B27: this file's store opens with its recovery key alone (`locked_store`), so a prompt
+/// asks for that and nothing else.
+const ASKED: &str = "Recovery key (asked again by the next command): ";
 const INTRO: &str = "is locked, and `apprafter kubeconfig` needs its secrets.";
 
 /// `prod` in a locked store, the CLI default, its kubeconfig cached under the store's own key.
@@ -104,7 +106,7 @@ fn a_kubeconfig_into_a_pipe_is_named_outside_the_lock() {
 fn three_wrong_secrets_are_unlock_failed() {
     let sp = Spawn::new();
     locked(&sp);
-    let wrong = "neither the lock password nor the recovery key";
+    let wrong = "That is not the recovery key of this store.";
     let end = converse(
         &sp,
         &["kubeconfig"],

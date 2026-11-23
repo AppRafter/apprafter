@@ -36,7 +36,7 @@ pub mod text;
 pub mod ways;
 #[cfg(test)]
 mod ways_tests;
-pub use prompt::PromptSlots;
+pub use prompt::{prompt_slots, PromptSlots};
 pub use status::status;
 
 pub use facts::{BackoffFact, CheckBackend, PasswordFact, WayFacts};

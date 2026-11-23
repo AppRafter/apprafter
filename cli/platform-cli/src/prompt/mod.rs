@@ -5,6 +5,7 @@
 //! with a script ([`Script`]) and run against the terminal ([`Terminal`]).
 
 pub(crate) mod secret;
+pub(crate) mod words;
 
 use apprafter_core::SecretString;
 

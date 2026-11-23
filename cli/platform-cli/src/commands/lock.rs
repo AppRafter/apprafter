@@ -37,6 +37,7 @@ use crate::context::{cli_context, diagnostic_context, ProcessEnv};
 use crate::holder::protocol::HolderUnavailable;
 use crate::holder::spawn::HolderStarted;
 use crate::os_slots::OsSlots;
+use crate::prompt::words::SecretWords;
 use crate::prompt::{Asker, PromptError, Terminal};
 use crate::render::core_error::{report, report_with_help};
 use crate::render::reporter::CliReporter;
@@ -292,7 +293,7 @@ fn off(asker: &dyn Asker) -> miette::Result<()> {
                 &root,
                 id,
                 "",
-                &format!("Lock password or recovery key of {shown}, to confirm: "),
+                &|words: &SecretWords| confirm_question(words, &shown),
                 KdfPolicy::active(),
             )
             .map_err(miette::Report::new)?,
@@ -342,6 +343,14 @@ fn off_window_said(ended: CoreResult<holder_window::Ended>) -> Option<String> {
         ),
         Ok(Ended::None) | Err(_) => None,
     }
+}
+
+/// The question of a leaf that changes how the store opens or puts it back in files — `lock
+/// off` today — over the kinds `words` names (D.4b B27, B60): any one of the store's secrets
+/// confirms it. A store of a lock password and its recovery key keeps D.4a's line byte for
+/// byte.
+fn confirm_question(words: &SecretWords, shown: &str) -> String {
+    format!("{} of {shown}, to confirm: ", words.head())
 }
 
 /// The new lock password (O2; surface C10–C13 as §3.11 amends them): asked, refused only when

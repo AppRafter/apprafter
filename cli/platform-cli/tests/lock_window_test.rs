@@ -24,7 +24,9 @@ use common::spawn::{holder_holds, open_pty, Spawn};
 /// 64 ASCII alphanumerics: the store's token, the one the mock accepts.
 const TOKEN: &str = "abababababababababababababababababababababababababababababababab";
 /// The copy deck's prompt (C27, C28, C24): what the terminal shows when a command asks.
-const PROMPT: &str = "Lock password or recovery key";
+/// D.4b B27: this file's store opens with its recovery key alone (`locked_store`), so every
+/// prompt asks for that.
+const PROMPT: &str = "Recovery key";
 /// How long a session may take to show what a test waits for.
 const LIMIT: Duration = Duration::from_secs(30);
 
@@ -304,10 +306,7 @@ fn the_inline_prompt_starts_a_window() {
 "$1" target ip </dev/null; echo "step: second $?"
 "$1" lock now; echo "step: now $?""#,
     );
-    t.shows(
-        "Lock password or recovery key (unlocks this terminal for 5 min): ",
-        1,
-    );
+    t.shows("Recovery key (unlocks this terminal for 5 min): ", 1);
     t.type_line(&key);
     assert_eq!(t.step(), "first 0", "{}", t.screen());
     t.shows(
@@ -375,10 +374,7 @@ fn a_change_inside_the_window_asks_and_leaves_the_window_alone() {
     assert!(!screen.contains("(unlocks this terminal for"), "{screen}");
     assert!(!screen.contains("No unlock window"), "{screen}");
     assert!(
-        screen.contains(
-            "Lock password or recovery key (a change to the store asks even in an unlocked \
-             terminal): "
-        ),
+        screen.contains("Recovery key (a change to the store asks even in an unlocked terminal): "),
         "{screen}"
     );
     assert_eq!(
