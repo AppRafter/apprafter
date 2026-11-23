@@ -77,6 +77,8 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+#[cfg(test)]
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -542,6 +544,14 @@ pub struct Shell {
     tray: Mutex<Option<TrayDelivery>>,
     tray_handle: DeliveryHandle,
     tray_stop: TrayStop,
+    /// cfg(test) fixture output tap (WI-979): THIS shell's own bounded
+    /// sample channel. The production adapter hands each built sample to
+    /// it nonblocking, so concurrent fixture shells observe only their own
+    /// samples — no process-global registry, no broadcast; the registering
+    /// fixture's guard unregisters on drop. Never present in production
+    /// builds.
+    #[cfg(test)]
+    tray_tap: Mutex<Option<mpsc::SyncSender<Sample>>>,
     /// The bound close coordinator (WI-950): cold until the
     /// explicit activation binds one — never constructed by any pure
     /// constructor. The settings saves and the quit route through it
@@ -866,6 +876,8 @@ impl Shell {
             tray: Mutex::new(Some(tray)),
             tray_handle,
             tray_stop,
+            #[cfg(test)]
+            tray_tap: Mutex::new(None),
             close_coordinator: Mutex::new(None),
             reserved_tray_backend: AtomicBool::new(false),
             close_quit_reserved: AtomicBool::new(false),
@@ -1532,7 +1544,7 @@ impl Shell {
                 menu: tray_lock_menu(shell.lock.manual_lock_availability()),
             };
             #[cfg(test)]
-            shell_tray_tests::tap_sample(&sample);
+            shell_tray_tests::tap_sample(&shell, &sample);
             drop(shell);
             sample
         });

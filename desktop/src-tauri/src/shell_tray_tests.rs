@@ -6,15 +6,16 @@
 //! actual exit observation — over an owned rig with fake authentication
 //! and a manual clock. No host app_info/authentication/store services, no
 //! native bus, no driven Tauri: the run()-glue stays AST-structural in
-//! lib.rs. Sample OUTPUT is observed through a cfg(test) tap only; the
-//! production closure is never replaced. Every wait is bounded (a timeout
-//! is an observed failure, never a pass), and nothing is asserted while a
-//! gate it owns is still closed.
+//! lib.rs. Sample OUTPUT is observed through each fixture's own cfg(test)
+//! tap only — never a process-wide registry; the production closure is
+//! never replaced. Every wait is bounded (a timeout is an observed
+//! failure, never a pass), and nothing is asserted while a gate it owns is
+//! still closed.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -53,26 +54,46 @@ const POLL_STEP: Duration = Duration::from_millis(5);
 /// honestly TimedOut, never waited for.
 const EXIT_BUDGET: Duration = Duration::from_millis(300);
 
-/// The cfg(test) OUTPUT tap: the production adapter calls this guard-free
-/// after building each sample; registered receivers each get a clone. It
-/// never replaces the production closure's collection.
-static TAPS: OnceLock<Mutex<Vec<mpsc::SyncSender<Sample>>>> = OnceLock::new();
+/// The cfg(test) OUTPUT tap, per Shell (WI-979): the production adapter
+/// hands each of THIS shell's samples to the one tap registered on it —
+/// no process-wide registry, no broadcast, no cross-delivery between
+/// concurrent fixture shells. Recording is nonblocking (`try_send`): a
+/// full or gone receiver can never stall the production sampling, and the
+/// registration guard's drop unregisters, so a fixture's cleanup leaves
+/// no channel behind (and can never touch another shell's tap — none is
+/// shared). It never replaces the production closure's collection.
+pub(super) fn tap_sample(shell: &Shell, sample: &Sample) {
+    if let Some(tap) = shell.tray_tap.lock().expect("the tray tap slot").as_ref() {
+        let _ = tap.try_send(sample.clone());
+    }
+}
 
-pub(super) fn tap_sample(sample: &Sample) {
-    if let Some(taps) = TAPS.get() {
-        for tap in taps.lock().expect("the tap registry").iter() {
-            let _ = tap.send(sample.clone());
+/// One registration's lifetime: dropping it unregisters THIS shell's tap
+/// through its own weak handle — a dropped shell has nothing left to
+/// clear, and no global state exists to leak.
+struct TapGuard {
+    shell: Weak<Shell>,
+}
+
+impl Drop for TapGuard {
+    fn drop(&mut self) {
+        if let Some(shell) = self.shell.upgrade() {
+            *shell.tray_tap.lock().expect("the tray tap slot") = None;
         }
     }
 }
 
-fn register_tap() -> mpsc::Receiver<Sample> {
+/// Registers the shell's OWN output tap: the receiver sees only this
+/// shell's samples from here on, and the guard unregisters on drop.
+fn register_tap(shell: &Arc<Shell>) -> (mpsc::Receiver<Sample>, TapGuard) {
     let (tx, rx) = mpsc::sync_channel(1024);
-    TAPS.get_or_init(|| Mutex::new(Vec::new()))
-        .lock()
-        .expect("the tap registry")
-        .push(tx);
-    rx
+    *shell.tray_tap.lock().expect("the tray tap slot") = Some(tx);
+    (
+        rx,
+        TapGuard {
+            shell: Arc::downgrade(shell),
+        },
+    )
 }
 
 /// The next tap output; a timeout is an observed failure.
@@ -486,7 +507,7 @@ fn the_production_adapter_carries_actual_lock_clock_badge_snapshot_truths() {
         unlocked(Settings::default()),
         Arc::new(FakeAuthenticator::new()),
     );
-    let rx = register_tap();
+    let (rx, _tap) = register_tap(&r.shell);
     r.shell.tray_start().expect("the production start");
     r.shell.lock.lock(apprafter_desktop_ipc::LockReason::Manual);
     let sample = wait_sample(&rx, "the adapter's sample of the manual lock");
@@ -527,7 +548,7 @@ fn settings_save_asks_a_failed_save_does_not() {
         unlocked(Settings::default()),
         Arc::new(FakeAuthenticator::new()),
     );
-    let rx = register_tap();
+    let (rx, _tap) = register_tap(&r.shell);
     r.shell.tray_start().expect("the production start");
     let mut changed = Settings::default();
     changed.tray_badge = false;
@@ -567,7 +588,7 @@ fn settings_save_asks_a_failed_save_does_not() {
 #[test]
 fn an_unavailable_authenticator_maps_to_the_honest_menu_word() {
     let r = rig(unlocked(Settings::default()), Arc::new(NoAuthenticator));
-    let rx = register_tap();
+    let (rx, _tap) = register_tap(&r.shell);
     r.shell.tray_start().expect("the production start");
     r.shell.tray_wake.wake();
     let sample = wait_sample(&rx, "the unavailable-auth sample");
@@ -594,7 +615,7 @@ fn a_protected_store_keeps_the_lock_eligible_with_the_saved_switch_off() {
         }),
         Arc::new(FakeAuthenticator::new()),
     );
-    let rx = register_tap();
+    let (rx, _tap) = register_tap(&r.shell);
     r.shell.lock.set_protected(true);
     r.shell.tray_start().expect("the production start");
     r.shell.tray_wake.wake();
@@ -613,7 +634,7 @@ fn a_store_change_outside_the_guards_asks_the_refresh() {
         unlocked(Settings::default()),
         Arc::new(FakeAuthenticator::new()),
     );
-    let rx = register_tap();
+    let (rx, _tap) = register_tap(&r.shell);
     r.shell.tray_start().expect("the production start");
     std::fs::create_dir_all(r.shell.context.config_root()).expect("the rig config root");
     std::fs::write(r.shell.context.config_root().join("store.yaml"), b"garbage")
@@ -632,7 +653,7 @@ fn quit_closes_admission_stops_the_seam_and_unknowns_capability_while_the_owner_
         unlocked(Settings::default()),
         Arc::new(FakeAuthenticator::new()),
     );
-    let rx = register_tap();
+    let (rx, _tap) = register_tap(&r.shell);
     r.shell.tray_start().expect("the production start");
     let drops = Arc::new(AtomicUsize::new(0));
     let (core, seam_ptr) = scripted(TrayCapability::Available, Arc::clone(&drops));
@@ -729,7 +750,7 @@ fn a_duplicate_start_keeps_the_running_capability_and_a_busy_start_proves_nothin
         unlocked(Settings::default()),
         Arc::new(FakeAuthenticator::new()),
     );
-    let rx = register_tap();
+    let (rx, _tap) = register_tap(&r.shell);
     r.shell.tray_start().expect("the production start");
     let (_core, seam_ptr) = scripted(TrayCapability::Available, Arc::new(AtomicUsize::new(0)));
     r.shell
@@ -801,7 +822,7 @@ fn the_production_backstop_samples_the_real_adapter_without_any_ask() {
         unlocked(Settings::default()),
         Arc::new(FakeAuthenticator::new()),
     );
-    let rx = register_tap();
+    let (rx, _tap) = register_tap(&r.shell);
     r.shell.tray_start().expect("the production start");
     let began = Instant::now();
     let sample = wait_sample(&rx, "the unasked backstop sample");
@@ -892,7 +913,7 @@ fn dropping_the_shell_reclaims_the_delivery_and_the_stop_handle_degrades() {
 #[test]
 fn a_real_runtime_snapshot_arrives_fresh_and_expires_through_the_real_adapter() {
     let rig = runtime_rig(|_shell| Box::new(|_: SinkEvent| {}));
-    let rx = register_tap();
+    let (rx, _tap) = register_tap(&rig.shell);
     rig.shell.tray_start().expect("the production start");
     await_running(&rig, "the first cycle");
     let drops = Arc::new(AtomicUsize::new(0));
@@ -970,7 +991,6 @@ fn a_real_pulse_routes_through_the_production_sink_to_the_tray() {
     let inboxes = Arc::new(AtomicUsize::new(0));
     let pulses_for_sink = Arc::clone(&pulses);
     let inboxes_for_sink = Arc::clone(&inboxes);
-    let rx = register_tap();
     let rig = runtime_rig(|shell| {
         super::notifier_sink(
             {
@@ -988,6 +1008,7 @@ fn a_real_pulse_routes_through_the_production_sink_to_the_tray() {
             shell.tray_wake(),
         )
     });
+    let (rx, _tap) = register_tap(&rig.shell);
     await_running(&rig, "the establish cycle");
     assert!(
         pulses.load(SeqCst) >= 1,
@@ -1021,7 +1042,7 @@ fn a_real_pulse_routes_through_the_production_sink_to_the_tray() {
 #[test]
 fn files_locks_keep_polling_and_counts_while_protected_locks_pause_through_the_real_adapter() {
     let rig = runtime_rig(|_shell| Box::new(|_: SinkEvent| {}));
-    let rx = register_tap();
+    let (rx, _tap) = register_tap(&rig.shell);
     rig.shell.tray_start().expect("the production start");
     await_running(&rig, "the first cycle");
     let drops = Arc::new(AtomicUsize::new(0));
@@ -1179,7 +1200,7 @@ fn an_update_without_a_transition_still_asks_the_tray() {
         unlocked(Settings::default()),
         Arc::new(FakeAuthenticator::new()),
     );
-    let rx = register_tap();
+    let (rx, _tap) = register_tap(&r.shell);
     r.shell.tray_start().expect("the production start");
     r.shell.lock.lock(LockReason::Manual);
     let _ = wait_sample(&rx, "the transition's ask");
@@ -1230,7 +1251,7 @@ fn tray_asks_restart_no_idle_deadline_and_drop_no_held_key() {
         |_| {},
     );
     assert!(shell.auth.settled(LONG), "the authenticator never answered");
-    let rx = register_tap();
+    let (rx, _tap) = register_tap(&shell);
     shell.tray_start().expect("the production start");
     shell
         .unlock_with_password(Zeroizing::new(store.recovery_key().expose().to_string()))
