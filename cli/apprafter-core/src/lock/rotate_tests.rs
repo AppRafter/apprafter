@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 mod cache_generation;
 mod finish_tests;
+mod lock_off_tests;
 
 use cli_core::secrets::{encrypt_for_recipient, Recipient};
 use cli_core::{AccountCheckUnavailable, AccountPasswordRefusal};
@@ -189,11 +190,11 @@ fn only_rotating_carries_a_key_change_s_fields() {
 
 /// B63, rule 10, F2, F13: every read of a store whose key change did not finish refuses it
 /// as such — never a key, never "locked" — and so do the lock flows until it is finished:
-/// `lock on` would plan a new vault over it, `lock off` would leave caches sealed to a key
-/// no vault holds (d4b-c2b brings `lock off` from it), a slot write would carry the retiring
-/// store key on.
+/// `lock on` would plan a new vault over it, a slot write would carry the retiring store key
+/// on. `lock off` is the exception since d4b-c2b Task 4: from an interrupted change it plans
+/// the return to files (`lock_off_tests`).
 #[test]
-fn a_rotating_store_refuses_every_read_and_every_lock_flow() {
+fn a_rotating_store_refuses_every_read_and_every_lock_flow_except_lock_off() {
     let (_dir, ctx, made) = store_of();
     say_rotating(ctx.config_root(), VaultId([0xa5; 16]), Vec::new());
     let ctx = ctx.with_vault_access(made.access());
@@ -213,7 +214,6 @@ fn a_rotating_store_refuses_every_read_and_every_lock_flow() {
     assert!(rotating(
         plan_on(&ctx, None, WayAsked::LockPassword).unwrap_err()
     ));
-    assert!(rotating(plan_off(&ctx).unwrap_err()));
     assert!(rotating(
         plan_slot_add(&ctx, SlotAddKind::Password, &UnknownFacts).unwrap_err()
     ));

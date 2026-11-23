@@ -26,13 +26,13 @@ use crate::vault::{SlotInput, VaultId};
 /// let go only when the test says so. [`Holder::take`] returns once the lock is held;
 /// [`Holder::release`] lets it go and joins. A test that fails between the two drops `go`'s
 /// sender, which ends the holder's wait with an error: never a hang.
-struct Holder {
+pub(super) struct Holder {
     go: std::sync::mpsc::Sender<()>,
     handle: std::thread::JoinHandle<()>,
 }
 
 impl Holder {
-    fn take(store: cli_core::TargetStorePaths) -> Holder {
+    pub(super) fn take(store: cli_core::TargetStorePaths) -> Holder {
         let (held_tx, held_rx) = std::sync::mpsc::channel();
         let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
         let handle = std::thread::spawn(move || {
@@ -47,7 +47,7 @@ impl Holder {
         Holder { go: go_tx, handle }
     }
 
-    fn release(self) {
+    pub(super) fn release(self) {
         self.go.send(()).unwrap();
         self.handle.join().unwrap();
     }
@@ -62,7 +62,7 @@ fn rotating_kit() -> Kit {
 }
 
 /// A flow refusal's pass-through `CliError`.
-fn cli(e: &CoreError) -> &CliError {
+pub(super) fn cli(e: &CoreError) -> &CliError {
     let CoreError::Cli(e) = e else {
         panic!("{e:?}")
     };
@@ -70,7 +70,7 @@ fn cli(e: &CoreError) -> &CliError {
 }
 
 /// The running answer, typed: its code, and a retry-when-finished help.
-fn running(e: &CliError) -> bool {
+pub(super) fn running(e: &CliError) -> bool {
     use miette::Diagnostic as _;
     if !matches!(e, CliError::KeyChangeRunning { .. }) {
         return false;
@@ -84,7 +84,7 @@ fn running(e: &CliError) -> bool {
 }
 
 /// The interrupted answer, as the finish commands' door left it.
-fn interrupted(e: &CliError) -> bool {
+pub(super) fn interrupted(e: &CliError) -> bool {
     matches!(
         e,
         CliError::LockIncomplete {
@@ -118,9 +118,11 @@ fn a_reader_is_told_running_while_the_writer_holds_and_interrupted_once_free() {
 
 /// The lock flows refuse a rotating store whose write lock another process holds with the
 /// running answer too — `lock rekey` and `lock recovery`'s plan, `lock on`, `lock off`'s
-/// plan, a slot add and a slot remove — and once the lock is free, with the interrupted
-/// one. (`lock off`'s steps under the store lock keep the interrupted answer: a thread
-/// under its own lock is answered from that.)
+/// plan, a slot add and a slot remove — and once the lock is free, with the interrupted one
+/// for every flow except `lock off`: since d4b-c2b Task 4 a free interrupted change is
+/// provable, and `lock off` plans its return to files (`lock_off_tests`). (`lock off`'s
+/// steps under the store lock keep the interrupted answer: a thread under its own lock is
+/// answered from that.)
 #[test]
 fn the_lock_flows_tell_running_from_interrupted() {
     let kit = rotating_kit();
@@ -139,12 +141,19 @@ fn the_lock_flows_tell_running_from_interrupted() {
     for err in [
         plan_rotate(&kit.ctx, RotateKind::Recovery, &UnknownFacts).unwrap_err(),
         plan_on(&kit.ctx, None, WayAsked::LockPassword).unwrap_err(),
-        plan_off(&kit.ctx).unwrap_err(),
         plan_slot_add(&kit.ctx, SlotAddKind::Password, &UnknownFacts).unwrap_err(),
         plan_slot_remove(&kit.ctx, "password", &UnknownFacts).unwrap_err(),
     ] {
         assert!(interrupted(cli(&err)), "{err:?}");
     }
+    // `lock off` plans: an interrupted key change, its write lock free.
+    let plan = plan_off(&kit.ctx).unwrap();
+    assert!(
+        matches!(plan.payload.start(), LockOffStart::Rotate { .. }),
+        "{:?}",
+        plan.payload.start()
+    );
+    assert!(plan.payload.needs_secret());
 }
 
 /// A thread that already holds the store lock is answered from that alone: the
@@ -242,7 +251,7 @@ fn a_store_another_account_can_change_is_never_an_interrupted_key_change() {
 /// still retiring the old store key, `store.yaml` says `rotating` — a crash-matrix state.
 /// Returns the new vault id and the recovery key the interrupted run showed, which opens
 /// the store now.
-fn interrupt_at_reseal(kit: &Kit) -> (String, String) {
+pub(super) fn interrupt_at_reseal(kit: &Kit) -> (String, String) {
     let (plan, material, shown) = asked(
         kit,
         RotateKind::Rekey,
