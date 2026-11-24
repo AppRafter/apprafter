@@ -1180,8 +1180,9 @@ mod status {
         assert!(fake_kube::calls(&sb).is_empty());
     }
 
-    /// The CLI default names a target that is gone (B65): today the missing target's header and
-    /// "run `apprafter apply`", exit 0; B8 (5) refuses it with `target_not_found`.
+    /// The CLI default names a target that is gone (B65): the typed `target_not_found`
+    /// refusal, exit 1, before anything is printed (B8 (5)) — no header, no
+    /// "run `apprafter apply`" against a deleted target, and no kubectl call.
     #[test]
     fn dangling() {
         let sb = dangling_sandbox();

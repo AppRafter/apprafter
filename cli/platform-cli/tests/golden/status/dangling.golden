@@ -1,12 +1,12 @@
 $ apprafter status
-[exit 0]
+[exit 1]
 [stdout]
-Target: gone
-  cluster:  (unset)
-  tier:     (unset)
-  provider: (unset)
-  secrets:  in files (readable by any program running as you)
-
-Platform: could not read the cluster (state has no hetzner_cloud section; run `apprafter apply` first)
-  applications and migration plans not checked — no cluster connection
 [stderr]
+Error: apprafter::target::not_found
+
+  × target `gone` not found (available: prod)
+  help: No target named `gone` is configured here. `apprafter target list`
+        lists the targets that are; `apprafter target add gone --provider
+        hetzner-cloud …` creates it. An empty `available:` list means this
+        store has no targets yet — start with `apprafter target add`.
+

@@ -57,7 +57,6 @@ use apprafter_core::secrets::SecretsMode;
 use apprafter_core::status::{read_with, Section};
 use apprafter_core::{CancellationToken, CoreError};
 use cli_core::Result;
-use cli_state::State;
 use tracing::debug;
 
 use crate::commands::app_rollup::{print_pinned_applications, print_problem_applications};
@@ -82,18 +81,18 @@ pub fn run() -> Result<()> {
     // configuration, with the tier rule the CLI used to re-derive (B64), and no secret
     // is touched. The target resolved here is also the one the cluster half opens below:
     // never a second resolution of the active pointer, which could name another target
-    // by the time it runs. A pointer left naming a removed target cannot become a
-    // [`TargetRef`], and keeps the header this command has always printed for it — read
-    // as absent, unset fields and all — until WI-526's dangling-target diagnostics say
-    // otherwise (their own deliberate commit).
+    // by the time it runs. A pointer left naming a removed target refuses before
+    // anything is printed, as `top` does (B65, B8 (5)): the typed `target_not_found`
+    // with its own way forward (`apprafter target list`, `apprafter target add`) and
+    // exit 1 — never a header for a target that is not there, and never the cluster
+    // half's no-server words, which would send the operator to `apply` against a
+    // deleted target. The store's own I/O error on the same read propagates as itself;
+    // only the typed missing target is the refusal.
     let ctx = crate::context::legacy_context()?;
-    let target = apprafter_core::TargetRef::named(&ctx, &resolved.target_name).ok();
-    let header = match &target {
-        Some(target) => {
-            apprafter_core::status::header(&ctx, target).map_err(crate::context::into_cli_error)?
-        }
-        None => legacy_local_header(&resolved)?,
-    };
+    let target = apprafter_core::TargetRef::named(&ctx, &resolved.target_name)
+        .map_err(crate::context::into_cli_error)?;
+    let header =
+        apprafter_core::status::header(&ctx, &target).map_err(crate::context::into_cli_error)?;
     for line in target_header_lines(&header) {
         println!("{line}");
     }
@@ -118,37 +117,14 @@ pub fn run() -> Result<()> {
     // refusal ends the report with the local half alone: a missing `kubectl`
     // is one typed diagnosis with its install hint (WI-1046), never a "spawn
     // kubectl" per section and never a server timeout. A pointer that names
-    // no target has no cluster to open; it keeps today's local bytes until
-    // WI-1047's dangling-target diagnostics replace them, and this command
-    // never re-resolves the active pointer to read some other cluster.
+    // no target never reaches here — it was refused above (B65) — and this
+    // command never re-resolves the active pointer to read some other cluster.
     let now = chrono::Utc::now();
     let cancel = CancellationToken::new();
-    let access = match &target {
-        Some(target) => match ClusterAccess::open(&ctx, target, &cancel) {
-            Ok(access) => access,
-            Err(e) => {
-                print_access_refusal(&ctx, target, e);
-                return Ok(());
-            }
-        },
-        None => {
-            // The refusal's words keep the old order too: the store's privacy
-            // first (WI-475), then the missing target's no-server words (B5) —
-            // a pointer that names no target has no state to hold a server.
-            let message = match cli_core::store_privacy::ensure_private(&resolved.store) {
-                Err(e) => e.to_string(),
-                Ok(()) => crate::render::core_error::NO_SERVER.to_string(),
-            };
-            println!();
-            for line in platform_lines(PlatformRead::Unreachable(message)) {
-                println!("{line}");
-            }
-            println!(
-                "{}",
-                cli_core::style::warn(
-                    "  applications and migration plans not checked — no cluster connection"
-                )
-            );
+    let access = match ClusterAccess::open(&ctx, &target, &cancel) {
+        Ok(access) => access,
+        Err(e) => {
+            print_access_refusal(&ctx, &target, e);
             return Ok(());
         }
     };
@@ -324,33 +300,6 @@ pub(crate) fn target_header_lines(header: &apprafter_core::status::TargetHeader)
         format!("  tier:     {}", text(header.tier.clone())),
         format!("  provider: {}", text(header.provider.clone())),
     ]
-}
-
-/// The local header for a pointer that names no target — the one shape the core's
-/// [`TargetRef`] cannot carry (its constructors refuse it, B8 (5)), and the behavior
-/// WI-526's dangling-target diagnostics will replace. Until then the bytes stand: the
-/// state read as this command has always read it, the tier derived exactly as the
-/// core's [`apprafter_core::status::header`] derives it (state first, the target
-/// configuration's default best-effort). An ordinary target never reaches this — its
-/// header is the core's one read.
-fn legacy_local_header(
-    resolved: &crate::commands::state_paths::ResolvedStatePaths,
-) -> Result<apprafter_core::status::TargetHeader> {
-    let state = State::load_or_default(&resolved.paths)?;
-    let configured_tier =
-        cli_core::target::load_target_config(&resolved.store, &resolved.target_name)
-            .ok()
-            .and_then(|c| c.default_tier);
-    Ok(apprafter_core::status::TargetHeader {
-        name: resolved.target_name.clone(),
-        cluster_name: state.cluster_name.clone(),
-        tier: state
-            .tier
-            .as_ref()
-            .map(|t| t.to_string())
-            .or(configured_tier),
-        provider: state.provider.clone(),
-    })
 }
 
 /// The store's lock report for the `secrets:` line: this terminal's window as its holder says
