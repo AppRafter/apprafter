@@ -513,28 +513,63 @@ written to, when a cached secret goes back under it.
 
 ### `apprafter::secrets::unlock_failed` {#unlock-failed}
 
-Three answers at the prompt opened nothing. The prompt takes the lock
-password or the recovery key, either one.
+None of the three answers opened the store. The prompt lists the ways it
+can open on this computer.
 
-**Fix.** Run the command again with the lock password, or with the recovery
-key if the password is lost. If neither opens the store, see [Every way into
+**Fix.** Use the store's recovery key or one of the passwords the prompt
+lists. If your account password changed after its slot was added, try the
+previous password. If no available method opens the store, see [Every way into
 a locked store is lost](#locked-store-lost).
 
 ### `apprafter::secrets::lock_incomplete` {#lock-incomplete}
 
-An earlier `apprafter lock on` or `apprafter lock off` stopped before it
+An earlier `apprafter lock on`, `apprafter lock off` or key change
+(`apprafter lock rekey`, `apprafter lock recovery`) stopped before it
 finished — Ctrl-C, a closed terminal, a crash. Until one finishes or backs
 out, commands that need the store's secrets refuse, because some may be only
-in the vault. Nothing was lost: no copy in clear is removed before the vault
-has been written and checked.
+in the vault, or — after an unfinished key change — some caches may still
+need to be re-encrypted with the new store key.
 
 **Fix.** For an interrupted `lock on`, run `apprafter lock on` again. If it
 had written the vault, it asks for both the lock password and the recovery
 key it showed and finishes; if not, it starts over, and the recovery key
 shown before is not valid. Without one of the two, `apprafter lock off`
 backs out with the other, and a new `apprafter lock on` starts over. For an
-interrupted `lock off`, run `apprafter lock off` again. `apprafter doctor`
-names the state.
+interrupted `lock off`, run `apprafter lock off` again. For an interrupted
+key change, run `apprafter lock rekey` or `apprafter lock recovery` again —
+[key_change_stopped](#key-change-stopped) says what either asks and how to
+read its outcome. `apprafter doctor` names the state.
+
+### `apprafter::secrets::key_change_running` {#key-change-running}
+
+Another AppRafter process is changing this store's keys. `apprafter doctor`
+reports `Secrets: a key change is running`.
+
+**Fix.** Wait for that process to finish, then retry your original command.
+Do not start another key change or edit `store.yaml`.
+
+### `apprafter::secrets::key_change_stopped` {#key-change-stopped}
+
+A key change stopped. The message tells you which keys to keep:
+
+- **The new vault was not written and the store opens as before.** Keep
+  the original recovery key. Any newly shown key is invalid. Fix the reported
+  error; retry only if you still want to start a key change.
+- **The new vault was not written, but the lock state could not be restored.**
+  Resume with a secret that opened the original vault.
+- **The new vault was written.** Resume with the new recovery key if one
+  was issued, or another secret the change kept.
+- **AppRafter could not tell which vault was written.** Keep the original
+  key and any newly issued key. Use a secret that opens the vault on disk.
+
+To resume an **interrupted** change, run either `apprafter lock rekey` or
+`apprafter lock recovery` in a terminal. Both ask for a fresh secret, even
+in an unlocked terminal. `Finished` means the pending change completed;
+`Restored` means the previous vault is still in use. `Nothing to do` means
+another run already resolved it.
+
+Use `apprafter lock off` only if you intend to remove store protection: it
+returns the secrets to files readable by programs running as you.
 
 ### `apprafter::secrets::files_not_kept` {#files-not-kept}
 
@@ -563,9 +598,13 @@ with a `vault` beside it. A `vault` with no `store.yaml` beside it is
 refused the same way. AppRafter then treats the store as locked and uses
 none of its secrets.
 
-**Fix.** If a newer AppRafter wrote it, upgrade. Otherwise fix it by hand —
-`secrets:` is one of `files`, `locking`, `locked` or `unlocking` — or restore
-it from a backup. Never delete it while the store's `vault` exists.
+`rotating` is a valid state. An unreadable or inconsistent file is not
+evidence of an interrupted change.
+
+**Fix.** Address the cause in the error message. If a newer AppRafter wrote
+the file, upgrade. If the store is damaged, restore it from a consistent
+backup. Do not guess a value for `secrets:` or delete `store.yaml` while its
+vault exists.
 
 ### `apprafter::secrets::vault_unreadable` {#vault-unreadable}
 

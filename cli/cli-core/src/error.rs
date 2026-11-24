@@ -2087,9 +2087,10 @@ pub enum CliError {
         code(apprafter::secrets::store_file_unreadable),
         help(
             "AppRafter treats the store as locked and uses none of its secrets until this file \
-             reads again. Fix it by hand (`secrets:` is `files`, `locking`, `locked` or \
-             `unlocking`) or restore it from a backup; never delete it while the store's \
-             `vault` exists."
+             can be read. Check the error above. If a newer AppRafter wrote the file, \
+             upgrade; if it is damaged, restore the store from a consistent backup. \
+             Do not change `secrets:` to guess the state, and never delete it while the \
+             store's `vault` exists."
         )
     )]
     StoreFileUnreadable { path: PathBuf, detail: String },
