@@ -8,7 +8,9 @@
 // read action is a request through a callback — nothing is marked, mutated or copied here.
 // Loading, errors and transport belong to a later caller: this leaf neither invents an empty
 // list nor a loading story for data it was never given. The All/Unread/target controls are
-// presentation filters only — no source health, no staleness, no dedupe, no event words.
+// presentation filters only — no source health, no staleness, no dedupe, no event words. A
+// selected target whose entries a live refresh took away stays a visible, truthfully named
+// chip, and the empty state says so and offers the one-click way back to all targets.
 import type { ReactNode } from 'react';
 import { useState } from 'react';
 import { Button } from '../../components/Button';
@@ -76,6 +78,8 @@ function InboxPanelReady({
   for (const item of items) {
     if (!targets.includes(item.target)) targets.push(item.target);
   }
+  // A live refresh can take the selected target's last entry away; the choice itself stays.
+  const targetGone = targetFilter !== ALL_TARGETS && !targets.includes(targetFilter);
 
   // The two UI filters only narrow what is shown; counts and props stay exactly as they came.
   const visible = items.filter(
@@ -84,6 +88,29 @@ function InboxPanelReady({
       (targetFilter === ALL_TARGETS || item.target === targetFilter),
   );
   const days = groupInboxByDay(visible, nowMs, timeZone);
+
+  // An empty list says why: a target the refresh emptied offers the way back to all targets; a
+  // target whose every entry is read says so; only a truly empty inbox says "Nothing here.".
+  const emptyPanel = targetGone ? (
+    <StatePanel
+      title={`No notifications for ${targetFilter}.`}
+      actions={
+        <Button size={28} onClick={() => setTargetFilter(ALL_TARGETS)}>
+          Show all targets
+        </Button>
+      }
+    />
+  ) : readFilter === 'unread' && items.length > 0 ? (
+    <StatePanel
+      title={
+        targetFilter === ALL_TARGETS
+          ? 'No unread notifications.'
+          : `No unread notifications for ${targetFilter}.`
+      }
+    />
+  ) : (
+    <StatePanel title="Nothing here." />
+  );
 
   return (
     <section className="inbox-panel">
@@ -113,31 +140,32 @@ function InboxPanelReady({
           options={[
             { value: ALL_TARGETS, label: 'All targets' },
             ...targets.map((target) => ({ value: target, label: target })),
+            // The selected chip never disappears mid-session: an emptied target stays on,
+            // labeled by what is true about it now.
+            ...(targetGone ? [{ value: targetFilter, label: `${targetFilter} (no entries)` }] : []),
           ]}
           onChange={setTargetFilter}
         />
       </div>
-      {days.length === 0 ? (
-        <StatePanel title="Nothing here." />
-      ) : (
-        days.map((day) => (
-          <section className="inbox-day" key={day.key}>
-            <h2 className="inbox-day-label">{day.label}</h2>
-            <div className="inbox-rows">
-              {day.items.map((item) => (
-                <InboxRow
-                  key={item.id}
-                  item={item}
-                  timeZone={timeZone}
-                  busy={busy}
-                  onOpen={onOpen}
-                  onMark={onMark}
-                />
-              ))}
-            </div>
-          </section>
-        ))
-      )}
+      {days.length === 0
+        ? emptyPanel
+        : days.map((day) => (
+            <section className="inbox-day" key={day.key}>
+              <h2 className="inbox-day-label">{day.label}</h2>
+              <div className="inbox-rows">
+                {day.items.map((item) => (
+                  <InboxRow
+                    key={item.id}
+                    item={item}
+                    timeZone={timeZone}
+                    busy={busy}
+                    onOpen={onOpen}
+                    onMark={onMark}
+                  />
+                ))}
+              </div>
+            </section>
+          ))}
     </section>
   );
 }

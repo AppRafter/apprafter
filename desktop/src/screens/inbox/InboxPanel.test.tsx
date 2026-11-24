@@ -240,14 +240,57 @@ describe('InboxPanel', () => {
     expect(document.querySelectorAll('.inbox-day').length).toBe(0);
   });
 
-  test('a filter that empties the list shows Nothing here, not a loading story', async () => {
+  test('an all-read inbox is distinct from an empty inbox under the Unread filter', async () => {
     const user = userEvent.setup();
     render(
       <InboxPanel {...props({ items: pack.items.filter((item) => item.read), unreadCount: 0 })} />,
     );
     await user.click(screen.getByRole('radio', { name: 'Unread (0)' }));
     expect(rows().length).toBe(0);
-    expect(screen.getByRole('heading', { name: 'Nothing here.' })).toBeDefined();
+    expect(screen.getByRole('heading', { name: 'No unread notifications.' })).toBeDefined();
+  });
+
+  test('a live refresh that empties the selected target keeps the chip, explains the gap, and one click shows the rest', async () => {
+    const user = userEvent.setup();
+    const view = render(<InboxPanel {...props()} />);
+    await user.click(screen.getByRole('radio', { name: 'fixture-stage' }));
+    expect(rows().length).toBe(2);
+    // A live readback takes both fixture-stage entries away; fixture-prod stays, 8 unread.
+    const stageGone = pack.items.filter((item) => item.target !== 'fixture-stage');
+    view.rerender(<InboxPanel {...props({ items: stageGone, unreadCount: 8 })} />);
+    // The selection survives visibly: the chip stays, truthfully named and still checked.
+    const chip = screen.getByRole('radio', {
+      name: 'fixture-stage (no entries)',
+    }) as HTMLInputElement;
+    expect(chip.checked).toBe(true);
+    // Counts and mark actions stay the caller's global facts, not a recount.
+    expect(screen.getByRole('radio', { name: 'Unread (8)' })).toBeDefined();
+    expect(buttonOf('Mark all read').disabled).toBe(false);
+    // The empty state names the vanished target and offers the one-click way back.
+    expect(
+      screen.getByRole('heading', { name: 'No notifications for fixture-stage.' }),
+    ).toBeDefined();
+    await user.click(buttonOf('Show all targets'));
+    expect(rows().length).toBe(17);
+    expect((screen.getByRole('radio', { name: 'All targets' }) as HTMLInputElement).checked).toBe(
+      true,
+    );
+    // A living target whose every entry is read says so under Unread — not "Nothing here.".
+    const stageRead: PanelProps['items'] = [
+      ...stageGone,
+      ...pack.items
+        .filter((item) => item.target === 'fixture-stage')
+        .map((item) => ({ ...item, read: true })),
+    ];
+    view.rerender(<InboxPanel {...props({ items: stageRead, unreadCount: 8 })} />);
+    await user.click(screen.getByRole('radio', { name: 'Unread (8)' }));
+    expect(rows().length).toBe(8);
+    await user.click(screen.getByRole('radio', { name: 'fixture-stage' }));
+    expect(rows().length).toBe(0);
+    expect(
+      screen.getByRole('heading', { name: 'No unread notifications for fixture-stage.' }),
+    ).toBeDefined();
+    expect(screen.queryByRole('button', { name: 'Show all targets' })).toBeNull();
   });
 
   test('the banner slot carries the caller’s node — the accepted notifier copy, not new words', () => {
