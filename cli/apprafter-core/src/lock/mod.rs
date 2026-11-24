@@ -68,8 +68,8 @@ pub use rotate::{
 };
 pub use slots::{
     account_password_label, check_account_password, execute_slot_add, execute_slot_remove,
-    plan_slot_add, plan_slot_remove, SlotAddKind, SlotAddPayload, SlotAdded, SlotRemovePayload,
-    SlotRemoved,
+    key_change_refusal, plan_slot_add, plan_slot_remove, SlotAddKind, SlotAddPayload, SlotAdded,
+    SlotRemovePayload, SlotRemoved,
 };
 pub use ways::{first_slot, FirstSecret, FirstSlot, FirstStep};
 pub use ways::{AccountChecked, AccountPasswordCheck};

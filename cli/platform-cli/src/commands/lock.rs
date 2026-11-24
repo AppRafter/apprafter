@@ -15,9 +15,9 @@ use std::sync::Arc;
 
 use apprafter_core::lock::text;
 use apprafter_core::lock::{
-    self, check_password, HolderUnavailableReason, LockOffPayload, LockOffStart, LockOnInput,
-    LockOnPayload, LockOnStart, LockReport, LockedOff, LockedOn, MachineLimit, PasswordAdvice,
-    PasswordProblem, RecoveryKeyProblem, SlotOpened, SlotView, UnlockWindow,
+    self, check_password, HelloKeyDeleted, HolderUnavailableReason, LockOffPayload, LockOffStart,
+    LockOnInput, LockOnPayload, LockOnStart, LockReport, LockedOff, LockedOn, MachineLimit,
+    PasswordAdvice, PasswordProblem, RecoveryKeyProblem, SlotOpened, SlotView, UnlockWindow,
 };
 use apprafter_core::lock::{FirstSecret, FirstStep};
 use apprafter_core::lock::{HostOs, LockOnWay, SlotFacts, WayFallback};
@@ -1033,6 +1033,31 @@ fn off_result(done: &LockedOff, shown: &str) -> String {
         let line = crate::prompt::printable(line).replace('\n', "?");
         out.push_str(&format!("  orphan folder: {line}\n"));
     }
+    // B25 (WI-1020): what became of this computer's Windows Hello key of each slot this run
+    // said goodbye to, exactly as the core's typed result carries it — the slot's own name,
+    // its id as surfaces show it, and, where a key was kept, the core's reason. Nothing here
+    // claims a native operation of this build: every result arrived from the core's client
+    // hook, and a kept key is said so. A notice is one row, and names are printable only, as
+    // the lines above. Empty lists add nothing: the ordinary result is byte for byte as
+    // before.
+    for gone in &done.hello_keys {
+        let label = crate::prompt::printable(&gone.label).replace('\n', "?");
+        let slot = crate::prompt::printable(text::short_id(&gone.slot)).replace('\n', "?");
+        let became = match &gone.deleted {
+            HelloKeyDeleted::Deleted => "deleted from this computer".to_string(),
+            HelloKeyDeleted::OtherComputer => {
+                "stays on the computer its slot was made on".to_string()
+            }
+            HelloKeyDeleted::NotHere => "was not on this computer".to_string(),
+            HelloKeyDeleted::Kept { why } => {
+                format!("kept on this computer: {}", crate::prompt::printable(why))
+            }
+        }
+        .replace('\n', "?");
+        out.push_str(&format!(
+            "  Windows Hello key of `{label}` (slot {slot}): {became}\n"
+        ));
+    }
     out
 }
 
@@ -1099,10 +1124,21 @@ pub(crate) fn unlock(timeout: Option<u32>) -> miette::Result<()> {
     // in files: the window would open a vault whose every secret is then refused. Read only.
     cli_core::store_privacy::ensure_private(&ctx.store()).map_err(miette::Report::new)?;
     if let Some(phase) = incomplete {
-        return Err(miette::Report::new(CliError::LockIncomplete {
-            store: ctx.config_root().to_path_buf(),
-            phase,
-        }));
+        // B84 c (WI-1005, WI-1020) through the core's own reader (`lock::key_change_refusal`,
+        // never a lock probe here): a `rotating` store whose write lock another process holds
+        // is a key change running right now — typed, retry when it ends, never the
+        // interrupted refusal; with the lock free it stays the interrupted one. The probe's
+        // own refusals pass through as themselves. Every other phase keeps the interrupted
+        // refusal, as before.
+        let refused = if phase == LockPhase::Rotating {
+            apprafter_core::lock::key_change_refusal(&ctx.store())
+        } else {
+            CliError::LockIncomplete {
+                store: ctx.config_root().to_path_buf(),
+                phase,
+            }
+        };
+        return Err(miette::Report::new(refused));
     }
     // T61, T69: nothing can be asked here, so nothing else is looked at.
     if !holder_window::terminal_present() {
@@ -2546,7 +2582,7 @@ mod now_tests {
 /// lead-in. Pure string work: no store, no key, no process.
 #[cfg(test)]
 mod off_result_tests {
-    use apprafter_core::lock::{DroppedCache, LockedOff};
+    use apprafter_core::lock::{DroppedCache, HelloKeyDeleted, HelloKeyGone, LockedOff};
 
     use super::off_result;
 
@@ -2673,6 +2709,81 @@ mod off_result_tests {
         let aside = got.find("preserved, not recovered").unwrap();
         let orphan = got.find("orphan folder:").unwrap();
         assert!(aside < orphan, "{got}");
+    }
+
+    /// WI-1020: each Windows Hello result the core returned is one row naming the slot's
+    /// own name and id (its first 8 characters, as surfaces show ids), and what became of
+    /// the key — the core's typed result, a kept key with its own reason — after the
+    /// notices, and never a claim of a native operation of this build.
+    #[test]
+    fn hello_goodbyes_name_each_slot_and_what_became_of_its_key() {
+        let mut done = unlocked();
+        done.hello_keys = vec![
+            HelloKeyGone {
+                slot: "0123456789abcdef0123456789abcdef".to_string(),
+                label: "Windows Hello of walker on box-a".to_string(),
+                deleted: HelloKeyDeleted::Deleted,
+            },
+            HelloKeyGone {
+                slot: "fedcba9876543210fedcba9876543210".to_string(),
+                label: "Windows Hello".to_string(),
+                deleted: HelloKeyDeleted::OtherComputer,
+            },
+            HelloKeyGone {
+                slot: "11111111111111111111111111111111".to_string(),
+                label: "Windows Hello of walker on box-a".to_string(),
+                deleted: HelloKeyDeleted::NotHere,
+            },
+            HelloKeyGone {
+                slot: "22222222222222222222222222222222".to_string(),
+                label: "Windows Hello of walker on box-a".to_string(),
+                deleted: HelloKeyDeleted::Kept {
+                    why: "this AppRafter cannot reach Windows Hello".to_string(),
+                },
+            },
+        ];
+        let expected = [
+            "Unlocked for good: the secrets of ~/store are in files again, and its vault is \
+             deleted.",
+            "  Windows Hello key of `Windows Hello of walker on box-a` (slot 01234567): \
+             deleted from this computer",
+            "  Windows Hello key of `Windows Hello` (slot fedcba98): stays on the computer \
+             its slot was made on",
+            "  Windows Hello key of `Windows Hello of walker on box-a` (slot 11111111): was \
+             not on this computer",
+            "  Windows Hello key of `Windows Hello of walker on box-a` (slot 22222222): kept \
+             on this computer: this AppRafter cannot reach Windows Hello",
+        ]
+        .join("\n");
+        assert_eq!(off_result(&done, "~/store"), expected + "\n");
+    }
+
+    /// WI-1020: a kept key's reason is the core's own words, shown whole but on one row: a
+    /// control byte or a planted LF in an untrusted name, id or reason is masked, never the
+    /// truth around it, and no row claims a deletion that did not happen.
+    #[test]
+    fn a_kept_hello_key_says_its_reason_whole_on_one_row() {
+        let mut done = unlocked();
+        done.hello_keys = vec![HelloKeyGone {
+            slot: "33333333\n4444".to_string(),
+            label: "Windows Hello of wal\u{7}ker".to_string(),
+            deleted: HelloKeyDeleted::Kept {
+                why: "the system refused the deletion\nand the key still signs".to_string(),
+            },
+        }];
+        let got = off_result(&done, "~/store");
+        assert!(!got.chars().any(|c| c.is_control() && c != '\n'), "{got:?}");
+        let notices = got
+            .strip_prefix(&off_result(&unlocked(), "~/store"))
+            .expect("ordinary success header");
+        assert_eq!(notices.lines().count(), 1, "{got:?}");
+        assert!(
+            got.contains(
+                "  Windows Hello key of `Windows Hello of wal?ker` (slot 33333333): kept on \
+                 this computer: the system refused the deletion?and the key still signs\n"
+            ),
+            "{got}"
+        );
     }
 }
 

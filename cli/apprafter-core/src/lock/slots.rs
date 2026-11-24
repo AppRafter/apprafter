@@ -549,7 +549,11 @@ pub(crate) fn key_change_running(store: &TargetStorePaths) -> cli_core::Result<b
 /// before (`lock_incomplete{rotating}`). The probe's own refusals — a store another
 /// account can change, or a sentinel that cannot be asked — pass through as themselves,
 /// never as either diagnosis. Every other phase keeps [`Self::incomplete`].
-pub(crate) fn key_change_refusal(store: &TargetStorePaths) -> CliError {
+///
+/// Public as the client adapter (WI-1020): a client flow that has read the store's mode
+/// as `Rotating` asks here, and never re-probes the lock itself — the zero-wait probe and
+/// its refusals stay this crate's (`key_change_running` is crate-private).
+pub fn key_change_refusal(store: &TargetStorePaths) -> CliError {
     match StoreLock::holder_now(store) {
         Ok(cli_core::target::LockHolder::AnotherProcess) => CliError::KeyChangeRunning {
             store: store.root().to_path_buf(),
