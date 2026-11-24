@@ -9,14 +9,14 @@ use cli_core::CliError;
 
 use crate::context::Context;
 use crate::error::CoreResult;
-use crate::lock::facts::{MachineFact, SlotFacts};
+use crate::lock::facts::{MachineFact, PasswordChangedFact, SlotFacts};
 use crate::lock::limits::{detect_limits, LimitClient};
 use crate::lock::{LockReport, SlotNote, SlotRefusalView, SlotView, UnlockWindow};
 use crate::secrets::{
     read_vault, vault_error, vault_on_disk, vault_path, LockSlotKind, SecretsMode, StoreFile,
 };
 use crate::vault::{
-    SlotBody, SlotId, SlotKind, VaultError, VaultFile, VaultHeader, VaultResult,
+    SlotBody, SlotId, SlotKind, SlotRecord, VaultError, VaultFile, VaultHeader, VaultResult,
     DEFAULT_UNLOCK_TIMEOUT_MIN,
 };
 
@@ -102,11 +102,15 @@ fn slot_views(ctx: &Context, file: &StoreFile, facts: &dyn SlotFacts) -> CoreRes
         Err(e) => return Err(e.into()),
     };
     let parsed = VaultFile::parse(&bytes).map_err(|e| vault_error(root, e))?;
+    // d4b-f Task 1: the full report is the one reader of the account password's change
+    // time — asked here, past the mirror branches above, which have no header to set it
+    // against, and never by a prompt or a removal plan (their `header_views`).
     // F4: the context's policy — this build's, unless a test overrides it.
-    Ok(header_views(
+    Ok(reported_header_views(
         parsed.header(),
         parsed.slot_policy(super::kdf_policy(ctx)),
         facts,
+        || facts.account_password_changed(),
     ))
 }
 
@@ -115,11 +119,27 @@ fn slot_views(ctx: &Context, file: &StoreFile, facts: &dyn SlotFacts) -> CoreRes
 /// deriving anything. A body this build cannot read is a newer AppRafter's; an
 /// account-password slot is judged by the client's facts — the OS it plays and this
 /// computer's machine id — never the OS itself, and a fact the client could not ask is said
-/// so; a second slot of a typed kind is never tried (the prompt takes the first).
+/// so; a second slot of a typed kind is never tried (the prompt takes the first). This
+/// reading consults no change time (d4b-f Task 1): "when the account password changed" is
+/// the full report's question alone — a prompt and a removal plan, which read the slots to
+/// say what opens here, ask nothing of it.
 pub(super) fn header_views(
     header: &VaultHeader,
     verdicts: Vec<(SlotId, VaultResult<()>)>,
     facts: &dyn SlotFacts,
+) -> Vec<SlotView> {
+    reported_header_views(header, verdicts, facts, || PasswordChangedFact::Unknown)
+}
+
+/// [`header_views`] as the full report shows it, told `changed` — when this account's
+/// password last changed, as the client read it ([`PasswordChangedFact`]; d4b-f Task 1):
+/// the local enrolled account slot, the one a prompt here tries, that a confirmed later
+/// change predates wears [`SlotNote::AccountPasswordChanged`].
+fn reported_header_views(
+    header: &VaultHeader,
+    verdicts: Vec<(SlotId, VaultResult<()>)>,
+    facts: &dyn SlotFacts,
+    changed: impl Fn() -> PasswordChangedFact,
 ) -> Vec<SlotView> {
     let machine = facts.machine_id();
     let this_os = facts.os().has_account_password_slot();
@@ -153,6 +173,17 @@ pub(super) fn header_views(
                         if may_change {
                             notes.push(SlotNote::MachineIdMayChange);
                         }
+                        // B41 (d4b-f Task 1): the enrolled slot this computer opens the
+                        // store with, and only it, is said to predate a confirmed change.
+                        // A second of the kind is a forged or damaged header: its
+                        // enrolled time invents nothing.
+                        if first_here == Some(i)
+                            && verdict.is_ok()
+                            && enrolled_at(slot)
+                                .is_some_and(|enrolled| changed_after(changed(), enrolled))
+                        {
+                            notes.push(SlotNote::AccountPasswordChanged);
+                        }
                     }
                     MachineFact::Id(_) | MachineFact::NoId => {
                         refused = Some(SlotRefusalView::GestureNotHere);
@@ -181,6 +212,38 @@ pub(super) fn header_views(
         .collect()
 }
 
+/// A day, in seconds.
+const SECS_PER_DAY: u64 = 86_400;
+
+/// An account-password slot's enrolment time, when its body is one: an opaque body is a
+/// newer AppRafter's, and tells no time.
+fn enrolled_at(slot: &SlotRecord) -> Option<u64> {
+    match &slot.body {
+        SlotBody::OsPassword { enrolled_at, .. } => Some(*enrolled_at),
+        _ => None,
+    }
+}
+
+/// Whether `changed` — when this account's password last changed, as the client's OS told
+/// it (d4b-f Task 1) — is a confirmed change after the account-password slot enrolled at
+/// `enrolled_at`: a later day on Linux's day clock, a later second on macOS's clock, and
+/// no coarser reading of a finer one. The same day or second confirms nothing, a time
+/// before the epoch is no change at all (GOTCHA-328), nothing read says nothing, and the
+/// slot keeps opening with the password it was enrolled with whatever is said here.
+fn changed_after(changed: PasswordChangedFact, enrolled_at: u64) -> bool {
+    match changed {
+        PasswordChangedFact::Day { days_since_epoch } => {
+            let enrolled_day = i64::try_from(enrolled_at / SECS_PER_DAY).unwrap_or(i64::MAX);
+            days_since_epoch > enrolled_day
+        }
+        PasswordChangedFact::At { unix_seconds } => {
+            let enrolled = i64::try_from(enrolled_at).unwrap_or(i64::MAX);
+            unix_seconds > enrolled
+        }
+        PasswordChangedFact::Unknown => false,
+    }
+}
+
 /// What `store.yaml`'s mirror can say of a slot without its vault: an account-password
 /// slot's standing costs, and that whether it opens here was not checked.
 fn mirror_notes(kind: LockSlotKind) -> Vec<SlotNote> {
@@ -200,7 +263,7 @@ mod tests {
 
     use super::*;
     use crate::context::SecretString;
-    use crate::lock::facts::{FixedFacts, HostOs};
+    use crate::lock::facts::{FixedFacts, HostOs, PasswordChangedFact};
     use crate::lock::limits::{DisplayKind, LimitClient, SshFacts, TerminalFacts};
     use crate::lock::UnlockWindow;
     use crate::lock::{SlotNote, UnknownFacts};
@@ -477,6 +540,148 @@ mod tests {
             .iter()
             .all(|s| s.refused == Some(SlotRefusalView::GestureNotHere)
                 && s.notes.contains(&SlotNote::OsPasswordOtherComputer)));
+    }
+
+    /// d4b-f Task 1 (WI-1031 acceptance 1): a confirmed later day — Linux's day clock — or
+    /// later second — macOS's clock — notes only the local enrolled account slot, the one a
+    /// prompt here tries: never the recovery key, another computer's slot, or a second of
+    /// the kind (a header no write of the core makes, whose enrolled time invents nothing).
+    #[test]
+    fn a_confirmed_later_change_notes_only_the_local_enrolled_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = locked_store(dir.path(), &[("prod", None)]);
+        with_slots(
+            dir.path(),
+            &made,
+            vec![account("on a", 0xa), account("on b", 0xb)],
+            vec![account("forged on a", 0xa)],
+        );
+        let s = |facts: &dyn SlotFacts| {
+            status(&fast(dir.path()), UnlockWindow::Closed, &client(), facts)
+                .unwrap()
+                .slots
+        };
+        // `account`'s slots enroll at 1_760_000_000: day 20_370.
+        const ENROLLED: i64 = 1_760_000_000;
+        let day = |days_since_epoch| FixedFacts {
+            changed: PasswordChangedFact::Day { days_since_epoch },
+            ..FixedFacts::on(0xa)
+        };
+        let at = |unix_seconds| FixedFacts {
+            changed: PasswordChangedFact::At { unix_seconds },
+            ..FixedFacts::on(0xa)
+        };
+        let later_day = s(&day(ENROLLED / 86_400 + 1));
+        assert_eq!(
+            later_day[1].notes,
+            [
+                SlotNote::AccountPasswordOffline,
+                SlotNote::ManagesStore,
+                SlotNote::AccountPasswordChanged
+            ],
+            "{:?}",
+            later_day[1]
+        );
+        assert_eq!(
+            later_day[0].notes,
+            Vec::<SlotNote>::new(),
+            "the recovery key"
+        );
+        assert!(
+            !later_day[2]
+                .notes
+                .contains(&SlotNote::AccountPasswordChanged),
+            "another computer's slot: {:?}",
+            later_day[2].notes
+        );
+        assert!(
+            !later_day[3]
+                .notes
+                .contains(&SlotNote::AccountPasswordChanged),
+            "a second of the kind: {:?}",
+            later_day[3].notes
+        );
+        let later_second = s(&FixedFacts {
+            may_change: Some(true),
+            ..at(ENROLLED + 1)
+        });
+        assert_eq!(
+            later_second[1].notes,
+            [
+                SlotNote::AccountPasswordOffline,
+                SlotNote::ManagesStore,
+                SlotNote::MachineIdMayChange,
+                SlotNote::AccountPasswordChanged
+            ],
+            "{:?}",
+            later_second[1]
+        );
+    }
+
+    /// d4b-f Task 1 (WI-1031 acceptance 1): the same day, the same or an earlier second, a
+    /// pre-epoch day (NixOS's configured password, GOTCHA-328), a time before the epoch,
+    /// and nothing read — the trait's default, so a fenced or absent client — say no
+    /// change on any slot; a machine id this client could not read is "not checked here",
+    /// never a change.
+    #[test]
+    fn an_unconfirmed_change_notes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = locked_store(dir.path(), &[("prod", None)]);
+        with_slots(dir.path(), &made, vec![account("on a", 0xa)], Vec::new());
+        let s = |facts: &dyn SlotFacts| {
+            status(&fast(dir.path()), UnlockWindow::Closed, &client(), facts)
+                .unwrap()
+                .slots
+        };
+        const ENROLLED: i64 = 1_760_000_000;
+        let day = |days_since_epoch| FixedFacts {
+            changed: PasswordChangedFact::Day { days_since_epoch },
+            ..FixedFacts::on(0xa)
+        };
+        let at = |unix_seconds| FixedFacts {
+            changed: PasswordChangedFact::At { unix_seconds },
+            ..FixedFacts::on(0xa)
+        };
+        for (name, facts) in [
+            ("same day", day(ENROLLED / 86_400)),
+            ("a pre-epoch day", day(1)),
+            ("same second", at(ENROLLED)),
+            ("earlier second", at(ENROLLED - 1)),
+            ("a time before the epoch", at(0)),
+            ("not told", FixedFacts::on(0xa)),
+        ] {
+            let slots = s(&facts);
+            assert!(
+                slots
+                    .iter()
+                    .all(|v| !v.notes.contains(&SlotNote::AccountPasswordChanged)),
+                "{name}: {slots:?}"
+            );
+        }
+        // Facts the client cannot answer — under the fence, without a backend — invent
+        // nothing.
+        let unknown = status(
+            &fast(dir.path()),
+            UnlockWindow::Closed,
+            &client(),
+            &UnknownFacts,
+        )
+        .unwrap()
+        .slots;
+        assert!(
+            unknown
+                .iter()
+                .all(|v| !v.notes.contains(&SlotNote::AccountPasswordChanged)),
+            "{unknown:?}"
+        );
+        let unchecked = s(&FixedFacts {
+            machine: MachineFact::Unknown,
+            ..at(ENROLLED + 60)
+        });
+        assert!(unchecked[1].notes.contains(&SlotNote::NotCheckedHere),);
+        assert!(!unchecked[1]
+            .notes
+            .contains(&SlotNote::AccountPasswordChanged));
     }
 
     /// B18, B77 (WI-498 acceptance 3): a second lock-password slot, and a second slot with

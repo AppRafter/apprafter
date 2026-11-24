@@ -82,6 +82,15 @@ pub trait SlotFacts: Send + Sync + fmt::Debug {
     fn machine_id_may_change(&self) -> Option<bool> {
         None
     }
+
+    /// When this account's password last changed ([`PasswordChangedFact`]; d4b-f Task 1):
+    /// the full lock report's question alone, set against a local account-password slot's
+    /// `enrolled_at`. A prompt and a removal plan never call this — their reading of the
+    /// slots asks what opens here, never when the password changed — so a client may read
+    /// the account database only here.
+    fn account_password_changed(&self) -> PasswordChangedFact {
+        PasswordChangedFact::Unknown
+    }
 }
 
 /// Every fact unknown: what both clients pass until the os-slots glue answers them (d4b-e1a,
@@ -134,6 +143,24 @@ pub enum PasswordFact {
     /// None, an empty one, or a locked one: no password the system checks opens the account.
     NoPassword,
     /// Not readable here (macOS tells an empty password from a set one only at a check).
+    Unknown,
+}
+
+/// When this account's password last changed, as precisely as the client's OS tells it
+/// (B41; d4b-f Task 1): the full lock report sets it against an account-password slot's
+/// `enrolled_at`, and nothing else reads it — a prompt and a removal plan have no call to
+/// ask when the password changed, for the slot opens with the password it was enrolled
+/// with whatever the system says about later ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordChangedFact {
+    /// Linux `passwd -S`: a day, as days since 1970-01-01 — a change on a day later than
+    /// the slot's enrolment day, and no finer, can be confirmed here.
+    Day { days_since_epoch: i64 },
+    /// macOS `passwordLastSetTime`: whole seconds since the epoch.
+    At { unix_seconds: i64 },
+    /// Not told — or told as 1970-01-02 or earlier, which no real change has (NixOS writes
+    /// day 1 for a password set in its configuration, and day 0 means "change at next
+    /// login", GOTCHA-328): never a confirmed change.
     Unknown,
 }
 
@@ -225,16 +252,20 @@ pub(crate) struct FixedFacts {
     pub os: HostOs,
     pub machine: MachineFact,
     pub may_change: Option<bool>,
+    /// When this account's password last changed, as d4b-f's report reads it.
+    pub changed: PasswordChangedFact,
 }
 
 #[cfg(test)]
 impl FixedFacts {
-    /// Linux, whose machine id is 16 bytes all `which`, not in a container.
+    /// Linux, whose machine id is 16 bytes all `which`, not in a container, and whose
+    /// password change time is not told.
     pub(crate) fn on(which: u8) -> FixedFacts {
         FixedFacts {
             os: HostOs::Linux,
             machine: MachineFact::Id(MachineId::new(&[which; 16]).unwrap()),
             may_change: Some(false),
+            changed: PasswordChangedFact::Unknown,
         }
     }
 }
@@ -251,6 +282,10 @@ impl SlotFacts for FixedFacts {
 
     fn machine_id_may_change(&self) -> Option<bool> {
         self.may_change
+    }
+
+    fn account_password_changed(&self) -> PasswordChangedFact {
+        self.changed
     }
 }
 
@@ -281,5 +316,23 @@ mod tests {
             .id()
             .is_some());
         assert!(MachineFact::NoId.id().is_none());
+    }
+
+    /// d4b-f Task 1: a client that cannot ask answers "unknown", never a change time it
+    /// made up; a test's facts carry exactly the time the test set.
+    #[test]
+    fn the_change_time_is_unknown_until_a_client_tells_it() {
+        assert_eq!(
+            UnknownFacts.account_password_changed(),
+            PasswordChangedFact::Unknown
+        );
+        let at = PasswordChangedFact::At {
+            unix_seconds: 1_760_000_001,
+        };
+        let fixed = FixedFacts {
+            changed: at,
+            ..FixedFacts::on(1)
+        };
+        assert_eq!(fixed.account_password_changed(), at);
     }
 }

@@ -44,7 +44,7 @@ mod ways_tests;
 pub use prompt::{prompt_slots, PromptSlots};
 pub use status::status;
 
-pub use facts::{BackoffFact, CheckBackend, PasswordFact, WayFacts};
+pub use facts::{BackoffFact, CheckBackend, PasswordChangedFact, PasswordFact, WayFacts};
 pub use facts::{HelloKeyDeleted, HelloKeys, NoHelloKeys};
 pub use facts::{HostOs, MachineFact, SlotFacts, UnknownFacts};
 pub use faults::FaultPoint;

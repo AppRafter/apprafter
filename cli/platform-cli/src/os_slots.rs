@@ -29,13 +29,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use apprafter_core::lock::{
     self, AccountChecked, AccountPasswordCheck, BackoffFact, CheckBackend, HostOs, MachineFact,
-    PasswordFact, SlotFacts, WayFacts,
+    PasswordChangedFact, PasswordFact, SlotFacts, WayFacts,
 };
 use apprafter_core::vault::{MachineId, NewSlot};
 use apprafter_core::{EnvSource, SecretString, Zeroizing};
 use apprafter_os_slots::{
     fence, AccountPassword, BackoffState, BackoffWait, CheckOutcome, HostFacts, InputRefused,
-    NoMachineId, Os, PasswordState, PasswordStatus, SystemHost, Unavailable,
+    NoMachineId, Os, PasswordChanged, PasswordState, PasswordStatus, SystemHost, Unavailable,
 };
 use cli_core::{AccountCheckUnavailable, AccountPasswordRefusal, AccountPasswordUnusable};
 
@@ -165,6 +165,15 @@ impl SlotFacts for OsSlots {
             Backend::Ready { host, .. } => Some(host.environment().machine_id_may_change()),
         }
     }
+
+    fn account_password_changed(&self) -> PasswordChangedFact {
+        match &self.backend {
+            // Under the fence, or in a unit test: the account database is not asked, so no
+            // change time is known (module docs).
+            Backend::Absent => PasswordChangedFact::Unknown,
+            Backend::Ready { account, .. } => changed_fact(account.password_status().changed),
+        }
+    }
 }
 
 impl WayFacts for OsSlots {
@@ -291,6 +300,17 @@ fn password_fact(status: PasswordStatus) -> PasswordFact {
         PasswordState::Usable => PasswordFact::Usable,
         PasswordState::Locked | PasswordState::Empty => PasswordFact::NoPassword,
         PasswordState::Unknown => PasswordFact::Unknown,
+    }
+}
+
+/// When the account's password last changed, as the report weighs it (B41, d4b-f): the OS's
+/// answer in the core's words — the day, the second, or unknown where the OS told nothing a
+/// later change can be confirmed from.
+fn changed_fact(changed: PasswordChanged) -> PasswordChangedFact {
+    match changed {
+        PasswordChanged::Day { days_since_epoch } => PasswordChangedFact::Day { days_since_epoch },
+        PasswordChanged::At { unix_seconds } => PasswordChangedFact::At { unix_seconds },
+        PasswordChanged::Unknown => PasswordChangedFact::Unknown,
     }
 }
 
@@ -430,6 +450,32 @@ mod tests {
         assert_eq!(
             facts("account walker\n").account_name().as_deref(),
             Some("walker")
+        );
+    }
+
+    /// B41, d4b-f Task 1: the change time the backend answers reads as the core's fact —
+    /// the day, the second, or unknown where the OS tells nothing — and without a backend
+    /// it is unknown: the account database is not asked.
+    #[test]
+    fn the_change_time_reads_as_the_backend_answers_it() {
+        let fact = |script: &str| scripted(script).0.account_password_changed();
+        // 2030-01-01, as days since 1970-01-01.
+        assert_eq!(
+            fact("status usable day 2030-01-01\n"),
+            PasswordChangedFact::Day {
+                days_since_epoch: 21_915
+            }
+        );
+        assert_eq!(
+            fact("status usable at 1760000001\n"),
+            PasswordChangedFact::At {
+                unix_seconds: 1_760_000_001
+            }
+        );
+        assert_eq!(fact("status usable\n"), PasswordChangedFact::Unknown);
+        assert_eq!(
+            OsSlots::absent().account_password_changed(),
+            PasswordChangedFact::Unknown
         );
     }
 

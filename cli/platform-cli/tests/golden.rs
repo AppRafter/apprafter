@@ -366,6 +366,10 @@ fn every_golden_file_has_a_case() {
         include_str!("lock_test.rs"),
         include_str!("lock_on_ways_test.rs"),
         include_str!("lock_slots_test.rs"),
+        include_str!("lock_rotate_test.rs"),
+        include_str!("lock_rotate_test/account.rs"),
+        include_str!("lock_rotate_test/interrupted.rs"),
+        include_str!("lock_off_interrupted_test.rs"),
         include_str!("golden_reads.rs"),
     ];
     let root = golden_root();
@@ -395,9 +399,7 @@ fn every_golden_file_has_a_case() {
         .collect();
     assert!(
         orphans.is_empty(),
-        "golden files with no case in golden.rs, golden_doctor.rs, golden_reads.rs, \
-         lock_test.rs or lock_on_ways_test.rs (restore the case or delete the file): \
-         {orphans:?}"
+        "golden files with no registered case (restore the case or delete the file): {orphans:?}"
     );
 }
 
