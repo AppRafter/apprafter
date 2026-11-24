@@ -8,7 +8,11 @@
 //! fixture's password is a never-real literal and the asserts name only the note's words. The
 //! full report is the one reader of the typed change time, so the last case proves a
 //! prompt-opening `lock off` — the prompt path — spends no `Status` call at all, and says no
-//! change. Unix, as the stand-in's spawns are. Built only with the dev-only feature
+//! change. WI-1043 closes the doctor gap with the same facts: a real `doctor --no-ping` on the
+//! enrolled (locked) store says the change once, from the report's typed date — a confirmed
+//! later day only, never on the same day or another computer — with no account-password check
+//! and no prompt; the tool rows doctor probes are GOTCHA-66 stand-ins. Unix, as the stand-in's
+//! spawns are. Built only with the dev-only feature
 //! `test-os-slots` (`cargo test --all-features`, every CI leg); a plain build compiles this
 //! target empty.
 #![cfg(all(unix, feature = "test-os-slots"))]
@@ -394,4 +398,115 @@ fn the_prompt_path_asks_no_change_time() {
         "the prompt path asked the change time: {log:?}"
     );
     assert!(!end.terminal.contains(CHANGED_NOTE));
+}
+
+/// The doctor row for the changed slot (`apprafter_core::doctor::account_password_rows`), for
+/// the prepared store's account-password slot — the label `DEFAULTS` names.
+const DOCTOR_CHANGED_TITLE: &str =
+    "The account password changed after the `account password of walker on box-a` slot was added";
+/// That row's fix (`CHANGED_ACCOUNT_PASSWORD_FIX` in `apprafter_core::doctor`): the previous
+/// password or the recovery key, and the shipped command that lists the store's slots.
+const DOCTOR_CHANGED_ADVICE: &str = "Changing your account password does not update this slot. \
+     Use the previous password or the recovery key. `apprafter lock slot list` shows which \
+     methods can open the store on this computer.";
+
+/// WI-1043 acceptance 1: the date fact carries through `SlotView` into a real
+/// `doctor --no-ping` on the enrolled (still locked) store — exactly one changed-password
+/// warning, with the previous-password/recovery-key advice — read from the report's typed
+/// change time, having spent no account-password check (no OS authentication, B13), asking no
+/// password and no provider (`--no-ping`, and the spawn's closed Hetzner port), and writing no
+/// vault byte. The tool rows stand in for the real ones (GOTCHA-66); the machine-limit rows
+/// doctor also shows on a locked store depend on the host running the suite, so nothing here
+/// asserts them (as `locked_doctor_test.rs` does), and the store is never opened.
+#[test]
+fn doctor_warns_once_on_a_confirmed_later_day() {
+    let _one = one_at_a_time();
+    let tools = common::stand_in::tool_stand_ins(cli_core::tools::ALL);
+    let (sp, script) = scripted(VERIFIED);
+    let sp = sp.with_path(tools.path().to_path_buf());
+    let end = default_run(&sp);
+    assert!(end.status.success(), "enrollment exited {}", end.status);
+    let enrolled_at = enrolled_at(&sp);
+    rewrite(&script, &day_line(enrolled_at / 86_400 + 1));
+    let vault = std::fs::read(sp.store().join("vault")).unwrap();
+    let (code, out, err) = run(&sp, &["doctor", "--no-ping"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out.matches(DOCTOR_CHANGED_TITLE).count(), 1, "{out}");
+    assert_eq!(out.matches(DOCTOR_CHANGED_ADVICE).count(), 1, "{out}");
+    // The report was consulted (the typed change time), and it cost no OS authentication.
+    assert!(
+        calls(&script).iter().any(|c| c.starts_with("Status")),
+        "{:?}",
+        calls(&script)
+    );
+    assert_eq!(
+        checks(&script),
+        0,
+        "doctor spent an account-password check: {:?}",
+        calls(&script)
+    );
+    // doctor never opens the store: no account-password prompt, in either stream.
+    assert!(!out.contains("Account password of walker"), "{out}");
+    assert!(!err.contains("Account password of walker"), "{err}");
+    assert!(
+        std::fs::read(sp.store().join("vault")).unwrap() == vault,
+        "doctor changed the vault"
+    );
+}
+
+/// WI-1043 acceptance 1: the doctor warning needs the confirmed later date on the computer
+/// that made the slot — the same day says none though the report asked, and another
+/// computer's slot cannot invent one and is not asked about the change at all (as WI-1031's
+/// `lock slot list` shows the same facts); neither run spends an account-password check.
+#[test]
+fn doctor_says_no_change_on_the_same_day_or_another_computer() {
+    let _one = one_at_a_time();
+    let tools = common::stand_in::tool_stand_ins(cli_core::tools::ALL);
+    let (sp, script) = scripted(VERIFIED);
+    let sp = sp.with_path(tools.path().to_path_buf());
+    let end = default_run(&sp);
+    assert!(end.status.success(), "enrollment exited {}", end.status);
+    let enrolled_at = enrolled_at(&sp);
+    // The same day: the change is not confirmed, though the report asked.
+    rewrite(&script, &day_line(enrolled_at / 86_400));
+    let (code, out, err) = run(&sp, &["doctor", "--no-ping"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        !out.contains(DOCTOR_CHANGED_TITLE) && !out.contains(DOCTOR_CHANGED_ADVICE),
+        "{out}"
+    );
+    assert_eq!(
+        checks(&script),
+        0,
+        "doctor spent an account-password check: {:?}",
+        calls(&script)
+    );
+    assert!(
+        calls(&script).iter().any(|c| c.starts_with("Status")),
+        "the report still asked, and earned nothing: {:?}",
+        calls(&script)
+    );
+    assert!(!out.contains("Account password of walker"), "{out}");
+    // Another computer: the slot does not open here — doctor says so — and no change is said,
+    // nor asked of the stand-in's system.
+    rewrite(
+        &script,
+        &format!("{OTHER_MACHINE}{}", day_line(enrolled_at / 86_400 + 1)),
+    );
+    let (code, out, err) = run(&sp, &["doctor", "--no-ping"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.contains("slot does not open on this computer"),
+        "the other computer's slot is a fact of its own: {out}"
+    );
+    assert!(
+        !out.contains(DOCTOR_CHANGED_TITLE) && !out.contains(DOCTOR_CHANGED_ADVICE),
+        "{out}"
+    );
+    assert_eq!(checks(&script), 0, "{:?}", calls(&script));
+    assert!(
+        !calls(&script).iter().any(|c| c.starts_with("Status")),
+        "an unrelated computer was queried for password status: {:?}",
+        calls(&script)
+    );
 }

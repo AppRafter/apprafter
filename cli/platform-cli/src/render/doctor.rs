@@ -270,8 +270,11 @@ pub(crate) fn hint(c: &Check) -> Option<String> {
             "the resolver could not answer for `{host}`: check your DNS settings, VPN or proxy"
         ),
         CheckFix::Explain { text } => text.clone(),
-        CheckFix::ProtectSecrets => "`apprafter lock on` encrypts them in a vault that opens only \
-             with your lock password or the recovery key"
+        // WI-1043: every method the shipped lock can open a store with, as `lock on` itself
+        // offers it — the account password where this computer can check it (Linux, macOS),
+        // the separate lock password, the recovery key.
+        CheckFix::ProtectSecrets => "`apprafter lock on` encrypts them with your account password \
+             on this computer (Linux, macOS) or a separate lock password, plus a recovery key"
             .to_string(),
         CheckFix::FinishLock {
             phase: SecretsMode::Unlocking,
@@ -866,8 +869,8 @@ mod tests {
         assert!(
             shown.contains(
                 "  ℹ Secrets in files (readable by any program running as you)\n      hint: \
-                 `apprafter lock on` encrypts them in a vault that opens only with your lock \
-                 password or the recovery key\n"
+                 `apprafter lock on` encrypts them with your account password on this computer \
+                 (Linux, macOS) or a separate lock password, plus a recovery key\n"
             ),
             "{shown}"
         );
