@@ -75,6 +75,7 @@ use apprafter_core::vault::{KdfPolicy, SlotInput};
 use apprafter_core::SecretString;
 use common::spawn::Spawn;
 use common::terminal::{converse, converse_with, line, shown_recovery_key, Step};
+use common::transcript::check_transcript;
 
 const TOKEN: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const PASSWORD: &str = "correct horse battery staple";
@@ -360,6 +361,8 @@ fn rekey_keeps_the_typed_way_in_and_re_seals_the_cache() {
         cached_kubeconfig(&sp, NEW_PASSWORD).as_deref(),
         Some(CACHE_YAML)
     );
+    // The whole dialogue, byte for byte (E2 Task 9's canonical PTY golden).
+    check_transcript("lock/rekey_lock_password_store", &sp, &end);
 }
 
 /// `lock recovery` replaces the key and shows it only at the terminal: the new key's
@@ -444,6 +447,8 @@ fn recovery_replaces_the_key_and_shows_it_only_at_the_terminal() {
         opens_with(&sp.store(), PASSWORD),
         "the lock password is kept"
     );
+    // The whole dialogue, byte for byte (E2 Task 9's canonical PTY golden).
+    check_transcript("lock/recovery_lock_password_store", &sp, &end);
 }
 
 /// Exactly three wrong answers at the opener: refused, the wrong line three times, no

@@ -1,0 +1,34 @@
+[exit 0]
+[terminal]
+Replace the keys of the target store at <SANDBOX>/apprafter-config (targets: prod):
+  replace vault key                          a new data key and vault id; every way in that is kept is re-made under them, under its own id
+  replace the store's own key                replaced; 1 cached secret re-encrypted, of 1 target
+  keep    account password of walker on box-a kept if you open the store with it now, or type it when asked; Enter asks again, and only typing `drop` drops it
+  keep    recovery key                       kept if you open the store with it now, or type it when asked; Enter makes a new one, shown once and typed back
+  update  store.yaml                         `secrets: rotating` until every cached secret is re-encrypted and the old store key is out of the vault, then `locked`
+  note    kept by typing it here: the vault checks the secret against its slot once more — one more derivation of that slot's key
+Anyone who can open this store with your account password — an agent you gave it to for `sudo`, or one that saw you type it — can also change how it opens: give it a lock password and a recovery key only they know and remove yours, which locks you out of it. Run agents under a separate OS user or in a sandbox; on a computer where an agent gets your account password, use a separate lock password instead.
+Anyone with a copy of the vault and this computer's id — any program running as you — can try to guess your account password offline; each computer you add it on is one more such copy. On another computer, after you reinstall the system, or if this computer's id changes, only the recovery key opens this store (and a lock password, if you add one): keep the recovery key at hand, or add a lock password to a store you use on more than one computer. After you change your account password, the old one keeps opening the store until you add the new one.
+  note    with every answer right, password-based key derivation runs at most 4 times starting this change — 1 to open the store, 3 for each of the 1 way in kept by typing. Wrong answers can add more work.
+Copies of the vault made before this — a backup, a snapshot — still open with the old secrets and give the old store key: it decrypts the caches in copies of the targets' state files made before this, and the Hetzner tokens as they are now. Caches written or re-encrypted from now on open only with the new store key. To end the rest: renew the tokens (`apprafter target add <t> --renew`) and the cluster credentials at their source, and delete earlier copies you can.
+This store has no lock password; the change will not add one.
+Confirm with a secret that opens this store on this computer.
+Account password or recovery key of <SANDBOX>/apprafter-config, to start: 
+The recovery key of <SANDBOX>/apprafter-config (slot <SLOT>): type it to keep it, or press Enter to have a new one made: 
+Rotating...
+  Marking the key change
+  Writing the new vault
+  Re-encrypting cached secrets
+  Retiring the old store key
+  Handing over Windows Hello keys of the ways in dropped
+  Finishing
+[stdout]
+Rekeyed: the secrets of <SANDBOX>/apprafter-config are in its vault, opened by your account password on this computer or the recovery key.
+A command that needs them asks for your account password or the recovery key in its terminal; a command with no terminal is refused.
+  ✓ opened with account password of walker on box-a (slot <SLOT>) — its fresh secret started this change
+  ✓ account password of walker on box-a (slot <SLOT>) kept
+  ✓ recovery key (slot <SLOT>) kept
+  ✓ 1 cached secret(s) re-encrypted
+Done: the store key has been replaced.
+In other terminals, this store's unlock windows normally close within a few seconds. An older version may keep its window until the next use or timeout. To reopen a window, run `apprafter unlock` in that terminal.
+Copies of the vault made before this — a backup, a snapshot — still open with the old secrets and give the old store key: it decrypts the caches in copies of the targets' state files made before this, and the Hetzner tokens as they are now. Caches written or re-encrypted from now on open only with the new store key. To end the rest: renew the tokens (`apprafter target add <t> --renew`) and the cluster credentials at their source, and delete earlier copies you can.

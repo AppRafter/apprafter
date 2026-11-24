@@ -37,6 +37,8 @@ use apprafter_core::{Context, SecretString};
 use cli_core::TargetStorePaths;
 #[cfg(unix)]
 use common::terminal::{converse, line, Ended, Step};
+#[cfg(unix)]
+use common::transcript::check_transcript;
 
 /// The scratch target's token, the format-valid never-real literal: it sits in the vault
 /// behind its marker, as a real store's would, and comes back in clear when `lock off`
@@ -391,6 +393,9 @@ fn lock_off_at_r2_refuses_the_earlier_key_and_reports_preserved_and_orphan_notic
         "the orphan notice did not name the actual folder"
     );
     returned_to_files(&sp, &age_key);
+    // The whole dialogue, byte for byte (E2 Task 9's canonical PTY golden): the set-aside's
+    // `state.json.corrupt-<epoch>` stamp is the transcript normaliser's masked epoch.
+    check_transcript("lock/lock_off_rotating", &sp, &end);
 }
 
 /// A key change another process is running right now (B84 c: its write lock held) refuses

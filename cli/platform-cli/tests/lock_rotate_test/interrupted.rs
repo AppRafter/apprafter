@@ -40,6 +40,7 @@ use super::{
     cached_kubeconfig, converse, is_locked, line, one_at_a_time, opens_with, seal_cache, store_id,
     Spawn, Step, CACHE_YAML, TOKEN,
 };
+use crate::common::transcript::check_transcript;
 
 /// The interrupted change the fixture makes at the spawn's store: the test owns and seeds
 /// the store (`locked_store`), reads its id and recovery key, then the fixture runs the real
@@ -129,6 +130,8 @@ fn a_stopped_change_finishes_and_its_shown_key_opens() {
         !opens_with(&sp.store(), &old_key),
         "the replaced key is out"
     );
+    // The whole dialogue, byte for byte (E2 Task 9's canonical PTY golden).
+    check_transcript("lock/finish_by_recovery", &sp, &end);
 }
 
 /// R1: a change stopped after the marker, before any vault was written, is put back —
@@ -180,6 +183,8 @@ fn a_stopped_change_whose_keys_were_never_written_is_put_back() {
         !opens_with(&sp.store(), &shown),
         "a key shown by an unfinished run opens nothing (B80)"
     );
+    // The whole dialogue, byte for byte (E2 Task 9's canonical PTY golden).
+    check_transcript("lock/finish_not_written", &sp, &end);
 }
 
 /// §4.5's blind spot at the real terminal: the fixture stops a `lock recovery` at R2, the
@@ -261,4 +266,6 @@ fn a_locked_retiring_vault_pivots_start_into_one_prompted_finish() {
     assert_eq!(cached_kubeconfig(&sp, &shown).as_deref(), Some(CACHE_YAML));
     assert!(opens_with(&sp.store(), &shown));
     assert!(!opens_with(&sp.store(), &old_key), "the retired key is out");
+    // The whole dialogue, byte for byte (E2 Task 9's canonical PTY golden).
+    check_transcript("lock/finish_put_back", &sp, &end);
 }

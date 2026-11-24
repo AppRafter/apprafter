@@ -9,9 +9,8 @@
 //! prompt has been shown, a caller's callback runs while this conversation waits at it, the
 //! way WI-1025's overtaken finisher meets the finisher that beats it. A window journey instead
 //! runs a whole session of its own ([`converse_in_session`]): the session command's shell leads
-//! it at the same bounded engine, with stdout at the terminal too, so every command of its
-//! script shares that session's unlock window — which a command leading a session of its own
-//! could never see (T52).
+//! the controlling terminal, so every command in the script shares its unlock window. Standard
+//! output stays on a separate pipe unless the script explicitly redirects it.
 
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;

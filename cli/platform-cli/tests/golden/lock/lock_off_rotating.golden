@@ -1,0 +1,23 @@
+[exit 0]
+[terminal]
+An earlier key change did not finish: put the secrets of the target store at <SANDBOX>/apprafter-config back in files:
+  move    Hetzner token of `prod`            vault → credentials.yaml
+  update  cached secrets of `prod`           its cached kubeconfig: re-sealed from the vault to the shared age key at <SANDBOX>/home/.config/apprafter/age.key; dropped if none of the vault's age keys — its own and the one an interrupted key change retires — can open it, and `apprafter kubeconfig --refresh --target prod` fetches it again
+  create  shared age key <SANDBOX>/home/.config/apprafter/age.key created: the key every target store in files shares
+  delete  <SANDBOX>/apprafter-config/vault after every token and cache written to files was read back
+  update  left-over                          its state file does not parse: renamed aside on this run, never deleted, and named
+The secrets will be on disk in clear again: any program running as you, an AI agent included, can read them.
+Recovery key of <SANDBOX>/apprafter-config, to confirm: 
+That is not the recovery key of this store.
+An earlier secret of this store may still open its vault: the interrupted key change may not have written its replacement, and which recovery key is valid depends on whether it did. If you still have an earlier lock password, account password or recovery key, try it.
+Recovery key of <SANDBOX>/apprafter-config, to confirm: 
+Unlocking...
+  Opening the vault
+  Writing the secrets to files
+  Checking the files
+  Removing the vault
+[stdout]
+Unlocked for good: the secrets of <SANDBOX>/apprafter-config are in files again, and its vault is deleted.
+Created the shared age key at <SANDBOX>/home/.config/apprafter/age.key: the cached secrets are encrypted to it.
+  preserved, not recovered: a state file in a folder no target uses did not parse and was renamed to <SANDBOX>/apprafter-config/state/left-over/.apprafter/state.json.corrupt-<EPOCH>
+  orphan folder: a state folder left by an earlier target remove or rename: <SANDBOX>/apprafter-config/state/left-over — delete it unless a target will use that name

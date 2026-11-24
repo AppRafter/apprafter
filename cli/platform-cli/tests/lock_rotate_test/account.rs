@@ -43,6 +43,7 @@ use std::sync::Arc;
 
 use crate::common::spawn::Spawn;
 use crate::common::terminal::{converse, line, shown_recovery_key, Step};
+use crate::common::transcript::check_transcript;
 use apprafter_core::lock::{
     execute_slot_add, open_at, plan_slot_add, MachineFact, SlotAddKind, SlotFacts, PASSWORD_LABEL,
 };
@@ -410,6 +411,8 @@ fn a_moved_store_rekeys_by_the_retained_recovery_key_and_drops_the_other_machine
         !opens_with(&sp, ACCOUNT),
         "the moved account slot opens nothing here"
     );
+    // The whole dialogue, byte for byte (E2 Task 9's canonical PTY golden).
+    check_transcript("lock/rekey_roamed_store", &sp, &end);
 }
 
 /// `lock rekey` on the default store — the account way in and the recovery key, no lock
@@ -509,6 +512,8 @@ fn rekey_keeps_both_default_ways_without_adding_a_lock_password() {
         Some(CACHE_YAML),
         "the re-sealed cache does not decrypt with the account way in"
     );
+    // The whole dialogue, byte for byte (E2 Task 9's canonical PTY golden).
+    check_transcript("lock/rekey_default_store", &sp, &end);
 }
 
 /// `lock recovery` on the default store, opened by the existing recovery key: the account
@@ -642,4 +647,6 @@ fn recovery_reasks_on_enter_and_keeps_the_default_account_slot() {
         Some(CACHE_YAML),
         "the re-sealed cache does not decrypt with the account way in"
     );
+    // The whole dialogue, byte for byte (E2 Task 9's canonical PTY golden).
+    check_transcript("lock/recovery_default_store", &sp, &end);
 }
