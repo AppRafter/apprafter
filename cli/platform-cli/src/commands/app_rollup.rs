@@ -34,9 +34,10 @@
 //! (WI-1010) — the print entry points here consume that roll-up, never the
 //! raw lists.
 
+use apprafter_core::error::UiError;
 use apprafter_core::rollup::{age_secs, AppRegistration, AppRollup, PinnedApp, ProblemApp};
 use chrono::{DateTime, Utc};
-use cli_core::{CliError, Result};
+use cli_core::Result;
 use serde_json::Value;
 
 use crate::commands::app::{problem_times, problem_when};
@@ -85,9 +86,10 @@ impl ClusterApplications {
 ///
 /// `apps` is the roll-up the caller derived ONCE from its single cluster-wide
 /// read — the very [`AppRollup`] [`print_pinned_applications`] rendered the
-/// pins from (WI-1010) — or the error the APPLICATION read failed with.
-/// Deriving it here would compute the pins twice and let the two sections
-/// describe two instants.
+/// pins from (WI-1010) — or the read's own refusal, the typed section's
+/// `NotRead` error ([`UiError`], whose message is the `CliError` the read
+/// raised, byte for byte — B2). Deriving it here would compute the pins twice
+/// and let the two sections describe two instants.
 ///
 /// THREE DELIBERATE INVERSIONS of the pinned roll-up this sits next to. That
 /// one is decorative and says so; this one is a health signal, and a health
@@ -109,7 +111,7 @@ impl ClusterApplications {
 ///     the roll-up cannot resolve that way is still listed, and labelled as
 ///     unresolvable, rather than dropped.
 pub(crate) fn print_problem_applications(
-    apps: std::result::Result<&AppRollup, &CliError>,
+    apps: std::result::Result<&AppRollup, &UiError>,
     now: &DateTime<Utc>,
 ) {
     println!();
@@ -125,7 +127,8 @@ pub(crate) fn print_problem_applications(
             println!(
                 "{}",
                 cli_core::style::warn(&format!(
-                    "Applications: could not read ({e}) — problem state unknown."
+                    "Applications: could not read ({}) — problem state unknown.",
+                    e.message
                 ))
             );
             return;
