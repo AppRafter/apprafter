@@ -185,9 +185,16 @@ fn reported_header_views(
                             notes.push(SlotNote::AccountPasswordChanged);
                         }
                     }
-                    MachineFact::Id(_) | MachineFact::NoId => {
+                    MachineFact::Id(_) => {
                         refused = Some(SlotRefusalView::GestureNotHere);
                         notes.push(SlotNote::OsPasswordOtherComputer);
+                    }
+                    MachineFact::NoId => {
+                        refused = Some(SlotRefusalView::GestureNotHere);
+                        // WI-1032: a computer with no machine id cannot open any
+                        // account-password slot, this one included — not "made on another
+                        // computer", which need not be true.
+                        notes.push(SlotNote::NoMachineId);
                     }
                     MachineFact::Unknown => notes.push(SlotNote::NotCheckedHere),
                 }
@@ -536,10 +543,11 @@ mod tests {
             machine: MachineFact::NoId,
             ..FixedFacts::on(0xa)
         });
-        assert!(no_id[1..]
-            .iter()
-            .all(|s| s.refused == Some(SlotRefusalView::GestureNotHere)
-                && s.notes.contains(&SlotNote::OsPasswordOtherComputer)));
+        assert!(no_id[1..].iter().all(|s| {
+            s.refused == Some(SlotRefusalView::GestureNotHere)
+                && s.notes.contains(&SlotNote::NoMachineId)
+                && !s.notes.contains(&SlotNote::OsPasswordOtherComputer)
+        }));
     }
 
     /// d4b-f Task 1 (WI-1031 acceptance 1): a confirmed later day — Linux's day clock — or

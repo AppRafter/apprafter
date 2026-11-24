@@ -40,6 +40,9 @@ const VERIFIED: &str = "check verified-if walker-account-password-1\n";
 /// A machine id that is not the stand-in's: a slot made with the default one must not open
 /// here (B70, B76).
 const OTHER_MACHINE: &str = "machine-id 8888888888888888888888888888888f\n";
+/// This computer positively has no machine id (WI-1032): the stand-in answers as the Linux
+/// reader does when `/etc/machine-id` is missing.
+const NO_MACHINE: &str = "machine-id missing\n";
 const CONFIRM: &str = "Type the recovery key to confirm you saved it";
 
 /// One run that derives keys at a time.
@@ -341,6 +344,55 @@ fn a_store_only_its_recovery_key_opens_here_says_so() {
     check_stdout("lock/slot_list_recovery_only", &sp, code, &out);
 }
 
+/// B76, WI-1032: the same store, listed by a computer that positively has no machine id —
+/// the stand-in answers `machine-id missing` — names the actual reason on the slot's row,
+/// once, and never "made on another computer"; after the rows it says only the recovery
+/// key opens the store here.
+#[test]
+fn a_computer_with_no_machine_id_lists_its_own_reason() {
+    let _one = one_at_a_time();
+    let (sp, script) = scripted(VERIFIED);
+    let end = default_run(&sp);
+    assert!(end.status.success(), "{}", end.terminal);
+    rewrite(&script, NO_MACHINE);
+    // `rewrite` forgot the stand-in's call log: the count starts at 0 here, and the list
+    // must spend none of the account-password checks it may read.
+    let asked = checks(&script);
+    let (code, out, err) = run(&sp, &["lock", "slot", "list"]);
+    assert_eq!(code, Some(0), "{err}");
+    let ids = slot_ids(&sp);
+    let under = " ".repeat(17); // "  " + the 15 columns a label starts under
+    assert!(
+        out.contains(&format!(
+            "  slot {}  account password of walker on box-a\n",
+            short(&ids[0])
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "{under}this computer has no machine id: an account-password slot cannot open \
+             here, wherever it was made\n"
+        )),
+        "{out}"
+    );
+    assert!(!out.contains("made on another computer"), "{out}");
+    assert!(
+        !out.contains("does not open here: this OS has no slot of its kind"),
+        "the note says why; the refusal is not repeated: {out}"
+    );
+    assert!(out.ends_with(
+        "On this computer only the recovery key opens this store: none of its other slots \
+         opens here.\n"
+    ));
+    assert_eq!(
+        checks(&script),
+        asked,
+        "the list spent no account-password check"
+    );
+    check_stdout("lock/slot_list_no_machine_id", &sp, code, &out);
+}
+
 /// B30 (acceptance 2, the honest no-slots case): a store in files says it has no slots and
 /// what protects them, and nothing else.
 #[test]
@@ -532,6 +584,39 @@ fn only_the_recovery_key_opens_a_store_whose_account_password_slot_is_another_co
     );
     assert!(end.status.success(), "{}", end.terminal);
     check_transcript("lock/prompt_only_recovery_key_here", &sp, &end);
+}
+
+/// B76, WI-1032: a computer that positively has no machine id says its own reason first —
+/// not "made on another computer" — asks for the recovery key, and the recovery key opens
+/// the store.
+#[test]
+fn only_the_recovery_key_opens_a_store_on_a_computer_with_no_machine_id() {
+    let _one = one_at_a_time();
+    let (sp, script) = scripted(VERIFIED);
+    let key = default_store(&sp);
+    rewrite(&script, NO_MACHINE);
+    let end = converse(
+        &sp,
+        &["lock", "off"],
+        &[
+            Step::Expect(
+                "Only the recovery key opens this store on this computer: it has no \
+                 machine id, so its account-password slot cannot open here.",
+            ),
+            Step::Expect("Recovery key of "),
+            Step::Type(format!("{key}\r").into_bytes()),
+        ],
+    );
+    assert!(end.status.success(), "{}", end.terminal);
+    let plain = end.terminal.replace('\r', "");
+    assert!(!plain.contains("made on another computer"), "{plain}");
+    for not_shipped in ["lock slot add", "lock rekey", "lock recovery"] {
+        assert!(
+            !plain.contains(not_shipped),
+            "`{not_shipped}` is not this branch's: {}",
+            end.terminal
+        );
+    }
 }
 
 /// B30, B76: without the stand-in — this build's real backend behind the `APPRAFTER_SANDBOX`

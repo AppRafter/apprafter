@@ -7,4 +7,4 @@
  * its own. The Windows Hello notes and `AccountPasswordChanged` are produced from d4b-w1
  * and d4b-f.
  */
-export type SlotNote = { "kind": "account_password_offline" } | { "kind": "account_password_changed" } | { "kind": "os_password_other_computer" } | { "kind": "manages_store" } | { "kind": "hello_prompt_unnamed" } | { "kind": "hello_other_computer" } | { "kind": "hello_key_missing" } | { "kind": "hello_software_key" } | { "kind": "not_checked_here" } | { "kind": "machine_id_may_change" };
+export type SlotNote = { "kind": "account_password_offline" } | { "kind": "account_password_changed" } | { "kind": "os_password_other_computer" } | { "kind": "no_machine_id" } | { "kind": "manages_store" } | { "kind": "hello_prompt_unnamed" } | { "kind": "hello_other_computer" } | { "kind": "hello_key_missing" } | { "kind": "hello_software_key" } | { "kind": "not_checked_here" } | { "kind": "machine_id_may_change" };

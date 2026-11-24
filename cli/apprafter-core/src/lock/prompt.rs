@@ -30,6 +30,9 @@ pub struct PromptSlots {
     /// An account-password slot made on another computer, or before this computer's id
     /// changed (B70, B76): not tried here.
     pub account_password_elsewhere: bool,
+    /// An account-password slot on a computer that positively has no machine id
+    /// (WI-1032): it cannot open here, whichever computer made it.
+    pub account_password_no_id: bool,
     /// An account-password slot this AppRafter could not ask this computer about (B30: under
     /// `APPRAFTER_SANDBOX`'s fence, without a backend): not tried here.
     pub account_password_unchecked: bool,
@@ -57,6 +60,7 @@ impl PromptSlots {
             if slot.kind == LockSlotKind::OsPassword {
                 out.account_password_elsewhere |=
                     slot.notes.contains(&SlotNote::OsPasswordOtherComputer);
+                out.account_password_no_id |= slot.notes.contains(&SlotNote::NoMachineId);
                 out.account_password_unchecked |= unchecked;
             }
         }
@@ -160,6 +164,20 @@ mod tests {
         )
     }
 
+    /// One on a computer with no machine id at all (WI-1032): it cannot open here,
+    /// whichever computer made it.
+    fn no_id_here() -> SlotView {
+        view(
+            LockSlotKind::OsPassword,
+            Some(SlotRefusalView::GestureNotHere),
+            &[
+                SlotNote::AccountPasswordOffline,
+                SlotNote::ManagesStore,
+                SlotNote::NoMachineId,
+            ],
+        )
+    }
+
     /// B27, B76: what a prompt tries here is told from each slot's refusal and notes; only the
     /// recovery key opens the store here when it has ways in and none of them is tried.
     #[test]
@@ -207,6 +225,27 @@ mod tests {
             }
         );
         assert!(fenced.only_the_recovery_key_here());
+        // WI-1032: a computer with no machine id says its own reason, and a surviving
+        // lock password stays tried beside it.
+        let idless = PromptSlots::of(&[no_id_here(), key()]);
+        assert_eq!(
+            idless,
+            PromptSlots {
+                account_password_no_id: true,
+                others_not_tried: true,
+                ..none
+            }
+        );
+        assert!(idless.only_the_recovery_key_here());
+        let idless_with_lock = PromptSlots::of(&[no_id_here(), password(), key()]);
+        assert!(
+            idless_with_lock.lock_password && idless_with_lock.account_password_no_id,
+            "{idless_with_lock:?}"
+        );
+        assert!(
+            !idless_with_lock.only_the_recovery_key_here(),
+            "its lock password is tried"
+        );
         let weak = view(
             LockSlotKind::Password,
             Some(SlotRefusalView::KdfTooWeak),
@@ -280,6 +319,24 @@ mod tests {
         assert!(
             on_8.account_password_elsewhere && on_8.only_the_recovery_key_here(),
             "{on_8:?}"
+        );
+        // WI-1032: a computer that positively has no machine id says its own reason, not
+        // "made on another computer".
+        let idless = prompt_slots(
+            &root,
+            &made.store_id,
+            fast,
+            &FixedFacts {
+                machine: MachineFact::NoId,
+                ..FixedFacts::on(7)
+            },
+        )
+        .unwrap();
+        assert!(
+            idless.account_password_no_id
+                && !idless.account_password_elsewhere
+                && idless.only_the_recovery_key_here(),
+            "{idless:?}"
         );
         let other = dir.path().join("other");
         locked_store(&other, &[("prod", None)]);

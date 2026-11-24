@@ -228,6 +228,10 @@ pub fn note_line(note: &SlotNote) -> &'static str {
             "made on another computer, or before this computer's id changed: it does not open \
              here"
         }
+        SlotNote::NoMachineId => {
+            "this computer has no machine id: an account-password slot cannot open here, \
+             wherever it was made"
+        }
         SlotNote::ManagesStore => "whoever knows it can also change how the store opens",
         SlotNote::HelloPromptUnnamed => "its Windows Hello dialog does not say which program asks",
         SlotNote::HelloOtherComputer => {
@@ -497,6 +501,7 @@ mod tests {
             N::AccountPasswordOffline,
             N::AccountPasswordChanged,
             N::OsPasswordOtherComputer,
+            N::NoMachineId,
             N::ManagesStore,
             N::HelloPromptUnnamed,
             N::HelloOtherComputer,

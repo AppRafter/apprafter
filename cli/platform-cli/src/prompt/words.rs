@@ -29,6 +29,11 @@ const ONLY_KEY_ELSEWHERE: &str = "Only the recovery key opens this store on this
 const ONLY_KEY_UNCHECKED: &str = "Only the recovery key can be tried here: this AppRafter did \
      not ask this computer for its machine id (APPRAFTER_SANDBOX is set, or the system could not \
      be asked), so the store's account-password slot is not tried.\n";
+/// WI-1032: the same when this computer positively has no machine id — the account-password
+/// slot cannot open here, and "made on another computer" would not be true.
+const ONLY_KEY_NO_ID: &str = "Only the recovery key opens this store on this computer: it has \
+     no machine id, so its account-password slot cannot open here. `apprafter lock slot list` \
+     says which of its slots open here.\n";
 /// B76: the same for any other way in this build does not try here.
 const ONLY_KEY_THIS_BUILD: &str = "Only the recovery key opens this store here: this AppRafter \
      cannot use its other ways in on this computer (`apprafter lock slot list` says why).\n";
@@ -42,6 +47,11 @@ const ELSEWHERE_HINT: &str = "This store's account-password slot was made on ano
 const UNCHECKED_HINT: &str = "This store's account-password slot was not tried: this \
      AppRafter did not ask this computer for its machine id (APPRAFTER_SANDBOX is set, or the \
      system could not be asked).\n";
+/// WI-1032's hint after the last wrong answer, where the lock password is tried and the
+/// store's account-password slot cannot open: this computer has no machine id.
+const NO_ID_HINT: &str = "This store's account-password slot does not open here: this \
+     computer has no machine id to open it with. Open the store with the lock password or the \
+     recovery key.\n";
 
 /// A prompt's words for one store on this computer (module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +103,8 @@ impl SecretWords {
         }
         Some(if s.account_password_elsewhere {
             ONLY_KEY_ELSEWHERE
+        } else if s.account_password_no_id {
+            ONLY_KEY_NO_ID
         } else if s.account_password_unchecked {
             ONLY_KEY_UNCHECKED
         } else {
@@ -114,6 +126,8 @@ impl SecretWords {
         }
         if s.account_password_elsewhere {
             Some(ELSEWHERE_HINT.to_string())
+        } else if s.account_password_no_id {
+            Some(NO_ID_HINT.to_string())
         } else if s.account_password_unchecked {
             Some(UNCHECKED_HINT.to_string())
         } else {
@@ -205,6 +219,18 @@ mod tests {
             s.others_not_tried = true;
         });
         assert_eq!(unchecked.first(), Some(ONLY_KEY_UNCHECKED));
+        // WI-1032: a computer with no machine id says its own reason first — never
+        // "made on another computer", which need not be true.
+        let idless = words(|s| {
+            s.account_password_no_id = true;
+            s.others_not_tried = true;
+        });
+        assert_eq!(idless.first(), Some(ONLY_KEY_NO_ID));
+        assert!(ONLY_KEY_NO_ID.starts_with(
+            "Only the recovery key opens this store on this computer: it has no machine id, \
+             so its account-password slot cannot open here."
+        ));
+        assert!(!ONLY_KEY_NO_ID.contains("another computer"), "{ONLY_KEY_NO_ID}");
         let newer = words(|s| s.others_not_tried = true);
         assert_eq!(newer.first(), Some(ONLY_KEY_THIS_BUILD));
         assert_eq!(
@@ -264,13 +290,26 @@ mod tests {
             s.others_not_tried = true;
         });
         assert_eq!(unchecked.last_hint(None).as_deref(), Some(UNCHECKED_HINT));
+        // WI-1032: the lock password stays a valid input, and the hint names it and the
+        // recovery key — the viable methods — with the computer's own reason.
+        let idless = words(|s| {
+            s.lock_password = true;
+            s.account_password_no_id = true;
+            s.others_not_tried = true;
+        });
+        assert_eq!(
+            idless.head(),
+            LOCK_PASSWORD_OR_KEY,
+            "the surviving lock password is still tried"
+        );
+        assert_eq!(idless.last_hint(None).as_deref(), Some(NO_ID_HINT));
         assert_eq!(words(|s| s.lock_password = true).last_hint(None), None);
         let only = words(|s| {
             s.account_password_elsewhere = true;
             s.others_not_tried = true;
         });
         assert_eq!(only.last_hint(None), None, "the first line said it");
-        for words in [account, both, elsewhere, unchecked] {
+        for words in [account, both, elsewhere, unchecked, idless] {
             let told = [
                 words.head(),
                 words.wrong(),

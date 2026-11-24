@@ -244,6 +244,11 @@ pub enum SlotNote {
     /// An account-password slot made on another computer, or before this computer's id
     /// changed: not tried here (B70, B76).
     OsPasswordOtherComputer,
+    /// This computer has no machine id at all (WI-1032): an account-password slot cannot
+    /// open here, whichever computer made it — said instead of
+    /// [`SlotNote::OsPasswordOtherComputer`], whose "another computer" would not be true,
+    /// and distinct from [`SlotNote::NotCheckedHere`], where the id was not asked for.
+    NoMachineId,
     /// Whoever opens the store with it can also change how it opens (O-b8, B61).
     ManagesStore,
     /// The Windows Hello dialog does not name the program that asks (O-b5; d4b-w1).
@@ -576,6 +581,7 @@ mod tests {
                 SlotNote::OsPasswordOtherComputer,
                 "os_password_other_computer",
             ),
+            (SlotNote::NoMachineId, "no_machine_id"),
             (SlotNote::ManagesStore, "manages_store"),
             (SlotNote::HelloPromptUnnamed, "hello_prompt_unnamed"),
             (SlotNote::HelloOtherComputer, "hello_other_computer"),
