@@ -218,11 +218,16 @@ pub enum CheckFix {
     /// The cached kubeconfig does not decrypt with the age key at `path`: it was cached under
     /// another key (a lost one that a new key replaced) or is damaged. The target whose it is,
     /// for the refetch under the key there is (WI-457 review #8). `key` says which key (D.4a
-    /// §3.13).
+    /// §3.13). `retired_key` is the error's own typed reason (WI-1042): the store's record says
+    /// the cache was sealed to a store key an earlier key change of this store retired (B86) —
+    /// the one rotation doctor vouches for, and only on a store-vault key
+    /// (`secrets::cache::retired` raises it). An ordinary mismatch or damage is `false`, and so
+    /// is any shared-file key.
     CacheUndecryptable {
         target: String,
         path: String,
         key: CacheKeyView,
+        retired_key: bool,
     },
     /// `reason`, never `kind`: that is the tag.
     ClusterUnreachable {
@@ -1512,23 +1517,22 @@ fn kube_api(
         Err(CoreError::Cli(e @ CliError::StoreNotPrivate { .. })) => {
             return Ok(refused_skip(base, &e))
         }
-        // A key that does not open the cache: its own fix, which names the refetch (review #8).
+        // A key that does not open the cache: its own fix, which names the refetch (review #8),
+        // and the error's own reason, that a retired record is said by (WI-1042).
         Err(CoreError::Cli(cli_core::CliError::CacheUndecryptable {
             target: whose,
             path,
             key,
+            reason,
             ..
         })) => {
-            return Ok(Check {
-                status: CheckStatus::Fail,
-                detail: None,
-                fix: Some(CheckFix::CacheUndecryptable {
-                    target: whose,
-                    path,
-                    key: key.into(),
-                }),
-                ..base
-            })
+            return Ok(cache_undecryptable_row(
+                base,
+                whose,
+                path,
+                key.into(),
+                reason,
+            ))
         }
         Err(e) => {
             return Ok(Check {
@@ -1587,6 +1591,31 @@ fn age_key_missing(base: Check, target: &TargetRef, path: String, s: &HetznerClo
                 s.kubeconfig_sealed_to,
                 Some(cli_state::SealedTo::StoreVault { .. })
             ),
+        }),
+        ..base
+    }
+}
+
+/// The Kube API row of a cache its key cannot open (WI-457 review #8): a fail row whose fix
+/// names the target whose it is and the key that failed — and, from the error's own reason
+/// (WI-1042), whether that record says a key change of this store retired the key the cache
+/// was sealed to (B86). Only the store's own record says that; a mismatch or damage stays
+/// `false`, and no shared-file key is ever retired.
+fn cache_undecryptable_row(
+    base: Check,
+    target: String,
+    path: String,
+    key: CacheKeyView,
+    reason: cli_core::secrets::UndecryptableWhy,
+) -> Check {
+    Check {
+        status: CheckStatus::Fail,
+        detail: None,
+        fix: Some(CheckFix::CacheUndecryptable {
+            target,
+            path,
+            key,
+            retired_key: reason == cli_core::secrets::UndecryptableWhy::RetiredKey,
         }),
         ..base
     }
@@ -4137,12 +4166,49 @@ mod tests {
                 target: "prod".into(),
                 path: ctx.age_key_path().display().to_string(),
                 key: CacheKeyView::SharedFile,
+                retired_key: false,
             })
         );
         assert!(
             std::fs::read_dir(ctx.runtime_dir()).map_or(true, |mut d| d.next().is_none()),
             "nothing is decrypted to disk"
         );
+    }
+
+    /// WI-1042: the projection carries the error's own typed reason as `retired_key`, and only
+    /// for a record naming a retired key — never for a mismatch or a damaged copy, and the row
+    /// itself stays the plain fail row. Focused: the reason in, the fix out; no store, no
+    /// cluster, no key material.
+    #[test]
+    fn the_cache_fix_says_retired_only_for_a_retired_record() {
+        use cli_core::secrets::UndecryptableWhy;
+        let projected = |reason| {
+            cache_undecryptable_row(
+                row(
+                    CheckId::KubeApiReachable,
+                    CheckStatus::Skipped,
+                    TITLE_KUBE_API,
+                ),
+                "prod".into(),
+                "/s/vault".into(),
+                CacheKeyView::StoreVault,
+                reason,
+            )
+        };
+        let retired = projected(UndecryptableWhy::RetiredKey);
+        let Some(CheckFix::CacheUndecryptable { retired_key, .. }) = retired.fix else {
+            panic!("{:?}", retired.fix)
+        };
+        assert!(retired_key);
+        assert_eq!(retired.status, CheckStatus::Fail);
+        assert_eq!(retired.detail, None);
+        for reason in [UndecryptableWhy::NotForThisKey, UndecryptableWhy::Damaged] {
+            let Some(CheckFix::CacheUndecryptable { retired_key, .. }) = projected(reason).fix
+            else {
+                panic!("{reason:?}: {:?}", projected(reason).fix)
+            };
+            assert!(!retired_key, "{reason:?}");
+        }
     }
 
     #[test]
@@ -4721,9 +4787,10 @@ mod tests {
                 target: "p".into(),
                 path: "/s/vault".into(),
                 key: CacheKeyView::StoreVault,
+                retired_key: false,
             })
             .unwrap(),
-            serde_json::json!({"kind": "cache_undecryptable", "target": "p", "path": "/s/vault", "key": "store_vault"})
+            serde_json::json!({"kind": "cache_undecryptable", "target": "p", "path": "/s/vault", "key": "store_vault", "retiredKey": false})
         );
         assert_eq!(
             serde_json::to_value(CheckId::SameUserPrograms).unwrap(),

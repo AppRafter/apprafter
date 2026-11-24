@@ -210,6 +210,7 @@ describe('fixText', () => {
         target: 'prod-eu',
         path: '/k/age.key',
         key: 'shared_file',
+        retiredKey: false,
       }),
     ).toBe(
       'The cached kubeconfig does not decrypt with the age key at /k/age.key: it was cached ' +
@@ -271,10 +272,47 @@ describe('fixText', () => {
         target: 'prod-eu',
         path: '/s/vault',
         key: 'store_vault',
+        retiredKey: false,
       }),
     ).toBe(
-      "The cached kubeconfig does not open with this target store's own key: an older AppRafter or another program wrote it. Fetch the kubeconfig from the server again, which caches it under the store's key.",
+      "The cached kubeconfig does not open with this store's key. The copy may be damaged or encrypted with a different key. Fetch the kubeconfig from the server again to cache it under the store's current key.",
     );
+  });
+
+  // WI-1042: a store record naming a key an earlier key change retired is said as the record
+  // says it — the refetch described, no other program accused, no shared key to restore.
+  test('a store record naming a retired key says what the record says, not another program', () => {
+    expect(
+      fixed({
+        kind: 'cache_undecryptable',
+        target: 'prod-eu',
+        path: '/s/vault',
+        key: 'store_vault',
+        retiredKey: true,
+      }),
+    ).toBe(
+      'The cache record names a store key retired by an earlier key change. Fetch the kubeconfig ' +
+        "from the server again to cache it under the store's current key.",
+    );
+    // Without that record we cannot attribute the mismatch to a key change.
+    expect(
+      fixed({
+        kind: 'cache_undecryptable',
+        target: 'prod-eu',
+        path: '/s/vault',
+        key: 'store_vault',
+        retiredKey: false,
+      }),
+    ).not.toContain('an earlier key change');
+    expect(
+      fixed({
+        kind: 'cache_undecryptable',
+        target: 'prod-eu',
+        path: '/s/vault',
+        key: 'store_vault',
+        retiredKey: true,
+      }),
+    ).not.toContain('another program');
   });
 
   test('a fix names a screen or a fact, never a CLI flag, but for the kubeconfig fetch (D.12)', () => {
@@ -293,7 +331,13 @@ describe('fixText', () => {
       { kind: 'install_tool', tool: 'helm' },
       { kind: 'age_key_missing', target: 'prod-eu', path: '/k', sealedToLostVault: false },
       { kind: 'age_key_missing', target: 'prod-eu', path: '/k', sealedToLostVault: true },
-      { kind: 'cache_undecryptable', target: 'prod-eu', path: '/k', key: 'shared_file' },
+      {
+        kind: 'cache_undecryptable',
+        target: 'prod-eu',
+        path: '/k',
+        key: 'shared_file',
+        retiredKey: false,
+      },
       { kind: 'cluster_unreachable', reason: 'unreachable' },
       { kind: 'node_unreachable', address: '203.0.113.10' },
       { kind: 'dns', host: 'api.hetzner.cloud' },
@@ -301,7 +345,20 @@ describe('fixText', () => {
       { kind: 'finish_lock', phase: 'locking' },
       { kind: 'unlock_first' },
       { kind: 'protect_ssh_key', path: '/k' },
-      { kind: 'cache_undecryptable', target: 'prod-eu', path: '/k', key: 'store_vault' },
+      {
+        kind: 'cache_undecryptable',
+        target: 'prod-eu',
+        path: '/k',
+        key: 'store_vault',
+        retiredKey: false,
+      },
+      {
+        kind: 'cache_undecryptable',
+        target: 'prod-eu',
+        path: '/s/vault',
+        key: 'store_vault',
+        retiredKey: true,
+      },
     ];
     for (const fix of fixes) {
       const text = fixed(fix);

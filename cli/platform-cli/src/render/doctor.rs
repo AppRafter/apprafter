@@ -227,14 +227,25 @@ pub(crate) fn hint(c: &Check) -> Option<String> {
              `apprafter kubeconfig --refresh --target {target}` fetches the kubeconfig again \
              under a new key, after listing what the new key cannot read and asking"
         ),
+        // The record identifies an old key, not who wrote or restored this copy.
+        CheckFix::CacheUndecryptable {
+            target,
+            key: CacheKeyView::StoreVault,
+            retired_key: true,
+            ..
+        } => format!(
+            "the cache record names a store key retired by an earlier key change: run \
+             `apprafter kubeconfig --refresh --target {target}` to \
+             fetch it from the node again under the store's key"
+        ),
         // A locked store's own key: the node is the authentic source (D.4a T38).
         CheckFix::CacheUndecryptable {
             target,
             key: CacheKeyView::StoreVault,
             ..
         } => format!(
-            "the cached kubeconfig does not open with this store's own key (an older AppRafter or \
-             another program wrote it): run `apprafter kubeconfig --refresh --target {target}` to \
+            "the cached kubeconfig does not open with this store's key. The copy may be damaged \
+             or encrypted with a different key. Run `apprafter kubeconfig --refresh --target {target}` to \
              fetch it from the node again under the store's key"
         ),
         // A lost key replaced by a new one leaves every other target's cache like this.
@@ -242,6 +253,7 @@ pub(crate) fn hint(c: &Check) -> Option<String> {
             target,
             path,
             key: CacheKeyView::SharedFile,
+            ..
         } => format!(
             "the cached kubeconfig does not decrypt with the age key at `{path}`: it was cached \
              under another key, or the copy is damaged. Point `APPRAFTER_AGE_KEY` at the key it \
@@ -758,6 +770,7 @@ mod tests {
                 target: "p".into(),
                 path: "/k/age.key".into(),
                 key: CacheKeyView::SharedFile,
+                retired_key: false,
             },
         ))
         .unwrap();
@@ -948,6 +961,7 @@ mod tests {
                 target: "p".into(),
                 path: "/s/vault".into(),
                 key: CacheKeyView::StoreVault,
+                retired_key: false,
             },
         ))
         .unwrap();
@@ -955,6 +969,55 @@ mod tests {
             vault.contains("`apprafter kubeconfig --refresh --target p`")
                 && !vault.contains("APPRAFTER_AGE_KEY"),
             "{vault}"
+        );
+    }
+
+    /// WI-1042: a store record naming a retired key is worded as what the record says, with
+    /// the same refetch — no APPRAFTER_AGE_KEY, no "another program" — while the ambiguous
+    /// store-vault row does not attribute the mismatch to a particular cause.
+    #[test]
+    fn a_retired_store_key_is_said_as_the_record_says_it() {
+        let fail = |fix| {
+            check(
+                CheckId::KubeApiReachable,
+                CheckStatus::Fail,
+                "t",
+                None,
+                Some(fix),
+            )
+        };
+        let retired = hint(&fail(CheckFix::CacheUndecryptable {
+            target: "p".into(),
+            path: "/s/vault".into(),
+            key: CacheKeyView::StoreVault,
+            retired_key: true,
+        }))
+        .unwrap();
+        assert!(retired.contains("the cache record names"), "{retired}");
+        assert!(
+            retired.contains("retired by an earlier key change"),
+            "{retired}"
+        );
+        assert!(
+            retired.contains("`apprafter kubeconfig --refresh --target p`"),
+            "{retired}"
+        );
+        for not in ["APPRAFTER_AGE_KEY", "another program", "older AppRafter"] {
+            assert!(!retired.contains(not), "{not:?} in {retired}");
+        }
+        // Without that evidence, neither a rotation nor a different writer is established.
+        let ambiguous = hint(&fail(CheckFix::CacheUndecryptable {
+            target: "p".into(),
+            path: "/s/vault".into(),
+            key: CacheKeyView::StoreVault,
+            retired_key: false,
+        }))
+        .unwrap();
+        assert_eq!(
+            ambiguous,
+            "the cached kubeconfig does not open with this store's key. The copy may be damaged \
+             or encrypted with a different key. Run `apprafter kubeconfig --refresh --target p` to \
+             fetch it from the node again under the store's key"
         );
     }
 

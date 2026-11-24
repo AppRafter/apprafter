@@ -156,10 +156,15 @@ export function fixText(check: Check, target: string | null): string | null {
     case 'cache_undecryptable':
       // No command either (WI-457 review #8): what a lost key replaced by a new one leaves on
       // every other target, and the way back, described as what it does. On a locked store's own
-      // key the server is the authentic source (D.4a T38): only the fetch.
-      return fix.key === 'store_vault'
-        ? "The cached kubeconfig does not open with this target store's own key: an older AppRafter or another program wrote it. Fetch the kubeconfig from the server again, which caches it under the store's key."
-        : `The cached kubeconfig does not decrypt with the age key at ${fix.path}: it was cached under another key, or the copy is damaged. Restore the key it was cached with, or fetch the kubeconfig from the server again, which caches it under this key.`;
+      // key the server is the authentic source (D.4a T38): only the fetch. WI-1042: a store
+      // record naming a key an earlier key change retired (B86) is said as the record says it —
+      // not as an older program's work, and not with the shared key's advice.
+      if (fix.key === 'store_vault') {
+        return fix.retiredKey
+          ? "The cache record names a store key retired by an earlier key change. Fetch the kubeconfig from the server again to cache it under the store's current key."
+          : "The cached kubeconfig does not open with this store's key. The copy may be damaged or encrypted with a different key. Fetch the kubeconfig from the server again to cache it under the store's current key.";
+      }
+      return `The cached kubeconfig does not decrypt with the age key at ${fix.path}: it was cached under another key, or the copy is damaged. Restore the key it was cached with, or fetch the kubeconfig from the server again, which caches it under this key.`;
     case 'cluster_unreachable':
       return kubeText(fix.reason, target);
     case 'node_unreachable':
