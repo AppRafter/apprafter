@@ -16,7 +16,8 @@ use crate::error::{CoreError, CoreResult};
 use crate::kube::{Kube, KubeErrorKind, KubectlKube};
 use crate::lock::limits::{LimitClient, SshFacts};
 use crate::lock::{
-    self, text, LockReport, MachineLimit, SlotFacts, SlotRefusalView, SlotView, UnlockWindow,
+    self, text, LockReport, MachineLimit, SlotFacts, SlotNote, SlotRefusalView, SlotView,
+    UnlockWindow,
 };
 use crate::net;
 use crate::provider::{self, SUPPORTED_PROVIDERS};
@@ -111,6 +112,17 @@ pub enum CheckId {
     /// Hibernation writes an open window's key to disk (overview rule 1, d4a-f): Info,
     /// static, on a locked or locking store.
     Hibernation,
+    /// The account-password slot opens only on the computer that made it, and a copy of the
+    /// vault is faster to guess its password offline there (Q1, O-b1; d4b-f): Info, once per
+    /// store, from the report's typed note.
+    AccountPasswordSlot,
+    /// Whoever opens the store with the account password can also change how it opens
+    /// (O-b8, B61; d4b-f): Info, once per store, from the report's typed note.
+    StoreManagement,
+    /// The account password changed after this computer's slot was added, which the system
+    /// told (B41; d4b-f): Warn, once per store, only where the report carries the typed
+    /// changed note (its producer is WI-1031).
+    AccountPasswordChanged,
 }
 
 /// Why a target's token should be renewed.
@@ -1906,7 +1918,8 @@ const HARDENING_FIX: &str = "The operating system refused one of the protections
 /// never used, always reported). The target `checked` has its own token and kubeconfig rows.
 fn locked_facts(ctx: &Context, r: &LockReport, checked: Option<&str>) -> Vec<Check> {
     let secrets = ctx.secrets();
-    let mut rows = Vec::new();
+    // D4b-f Task 4: the account-password rows first, the changed one a warning among them.
+    let mut rows = account_password_rows(&r.slots);
     if let Ok(Some(file)) = secrets.store_file() {
         let mirrored: Vec<(LockSlotKind, &str)> = file
             .slots
@@ -1983,6 +1996,67 @@ fn locked_facts(ctx: &Context, r: &LockReport, checked: Option<&str>) -> Vec<Che
                 )
             });
         }
+    }
+    rows
+}
+
+/// The changed slot's advice: the accepted prompt's words (the previous one, or the recovery
+/// key) and the shipped command that lists the store's slots — no slot add or remove here,
+/// for none is shipped.
+const CHANGED_ACCOUNT_PASSWORD_FIX: &str = "Changing your account password does not update \
+     this slot. Use the previous password or the recovery key. `apprafter lock slot list` \
+     shows which methods can open the store on this computer.";
+
+/// The account-password rows (D4b-f Task 4), from the report's typed slot notes: the changed
+/// warning first, where the system told the change time of a local slot (B41; the note's
+/// producer is WI-1031), then one fact per store each for what the machine-bound slot costs
+/// offline (Q1, O-b1) and for what opening the store allows (O-b8, B61). Read from the notes:
+/// nothing is derived here, and no probe asks the operating system anything.
+fn account_password_rows(slots: &[SlotView]) -> Vec<Check> {
+    let mut rows = Vec::new();
+    let account_slots = || slots.iter().filter(|s| s.kind == LockSlotKind::OsPassword);
+    if let Some(changed) =
+        account_slots().find(|s| s.notes.contains(&SlotNote::AccountPasswordChanged))
+    {
+        rows.push(Check {
+            fix: Some(explain(CHANGED_ACCOUNT_PASSWORD_FIX)),
+            ..row(
+                CheckId::AccountPasswordChanged,
+                CheckStatus::Warn,
+                format!(
+                    "The account password changed after the `{}` slot was added",
+                    changed.label.replace(char::is_control, "?")
+                ),
+            )
+        });
+    }
+    let any = |note| account_slots().any(|s| s.notes.contains(&note));
+    if any(SlotNote::AccountPasswordOffline) {
+        rows.push(Check {
+            fix: Some(explain(
+                "Someone with a copy of the vault and the ID of the computer where this \
+                 slot was added can guess your account password offline. Keep the recovery \
+                 key available if you move the store or reinstall the system.",
+            )),
+            ..row(
+                CheckId::AccountPasswordSlot,
+                CheckStatus::Info,
+                "The account-password slot is bound to the computer that made it",
+            )
+        });
+    }
+    if any(SlotNote::ManagesStore) {
+        rows.push(Check {
+            fix: Some(explain(text::plan_note_line(
+                &SlotNote::ManagesStore,
+                LockSlotKind::OsPassword,
+            ))),
+            ..row(
+                CheckId::StoreManagement,
+                CheckStatus::Info,
+                "Whoever opens this store can change how it opens",
+            )
+        });
     }
     rows
 }
@@ -4586,6 +4660,19 @@ mod tests {
             serde_json::to_value(CheckId::Hibernation).unwrap(),
             "hibernation"
         );
+        // D4b-f Task 4 (WI-1036): the account-password rows' stable wire names.
+        assert_eq!(
+            serde_json::to_value(CheckId::AccountPasswordSlot).unwrap(),
+            "account_password_slot"
+        );
+        assert_eq!(
+            serde_json::to_value(CheckId::StoreManagement).unwrap(),
+            "store_management"
+        );
+        assert_eq!(
+            serde_json::to_value(CheckId::AccountPasswordChanged).unwrap(),
+            "account_password_changed"
+        );
     }
 
     const SEALED_STUB: &str =
@@ -5477,6 +5564,116 @@ mod tests {
             .all(|c| c.status == CheckStatus::Warn && c.id == CheckId::Secrets));
         assert!(
             matches!(&rows[0].fix, Some(CheckFix::Explain { text }) if text.contains("`apprafter lock slot remove <id>`"))
+        );
+    }
+
+    /// D4b-f Task 4 (WI-1036): the changed warning only where the typed changed note exists,
+    /// first among the account-password rows, and one Info row per store each for the
+    /// machine-bound slot and for what opening the store allows — no duplicates, and none of
+    /// the three on a recovery-only store. The fixes are the accepted wording: the full cost
+    /// sentences, and for the changed slot only what is shipped (`lock slot list`; no slot
+    /// add or remove exists).
+    #[test]
+    fn the_account_password_rows_warn_first_once_and_only_from_their_notes() {
+        use crate::lock::SlotNote as N;
+        use crate::secrets::LockSlotKind as K;
+        let slot = |kind, label: &str, notes: &[N]| SlotView {
+            id: None,
+            kind,
+            label: label.into(),
+            refused: None,
+            notes: notes.to_vec(),
+        };
+        let changed = slot(
+            K::OsPassword,
+            "account\npassword",
+            &[
+                N::AccountPasswordOffline,
+                N::ManagesStore,
+                N::AccountPasswordChanged,
+            ],
+        );
+        let rows = account_password_rows(&[changed, slot(K::RecoveryKey, "recovery key", &[])]);
+        assert_eq!(
+            rows.iter()
+                .map(|c| (c.id, c.status, c.title.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    CheckId::AccountPasswordChanged,
+                    CheckStatus::Warn,
+                    "The account password changed after the `account?password` slot was added",
+                ),
+                (
+                    CheckId::AccountPasswordSlot,
+                    CheckStatus::Info,
+                    "The account-password slot is bound to the computer that made it",
+                ),
+                (
+                    CheckId::StoreManagement,
+                    CheckStatus::Info,
+                    "Whoever opens this store can change how it opens",
+                ),
+            ]
+        );
+        assert!(
+            matches!(
+                &rows[0].fix,
+                Some(CheckFix::Explain { text })
+                    if text.contains("previous password")
+                        && text.contains("the recovery key")
+                        && text.contains("`apprafter lock slot list`")
+                        && !text.contains("slot add")
+                        && !text.contains("slot remove")
+            ),
+            "{:?}",
+            rows[0].fix
+        );
+        assert!(
+            matches!(
+                &rows[1].fix,
+                Some(CheckFix::Explain { text }) if text.contains("guess your account password offline")
+            ),
+            "{:?}",
+            rows[1].fix
+        );
+        assert!(
+            matches!(
+                &rows[2].fix,
+                Some(CheckFix::Explain { text }) if text.contains("change how it opens")
+            ),
+            "{:?}",
+            rows[2].fix
+        );
+        // The change time the system did not tell (unknown): no warning, the facts stay.
+        let unchecked = slot(
+            K::OsPassword,
+            "account password",
+            &[N::AccountPasswordOffline, N::ManagesStore],
+        );
+        let rows = account_password_rows(&[unchecked.clone()]);
+        assert_eq!(
+            rows.iter().map(|c| c.id).collect::<Vec<_>>(),
+            [CheckId::AccountPasswordSlot, CheckId::StoreManagement]
+        );
+        // Notes on several slots stay one row per store.
+        let rows = account_password_rows(&[
+            unchecked,
+            slot(
+                K::OsPassword,
+                "second of its kind",
+                &[N::AccountPasswordOffline, N::ManagesStore],
+            ),
+        ]);
+        assert_eq!(
+            rows.iter().map(|c| c.id).collect::<Vec<_>>(),
+            [CheckId::AccountPasswordSlot, CheckId::StoreManagement]
+        );
+        // A recovery-only store: none of the three.
+        assert!(account_password_rows(&[slot(K::RecoveryKey, "recovery key", &[])]).is_empty());
+        // Another slot kind can carry the same management note without using an account password.
+        assert!(
+            account_password_rows(&[slot(K::WindowsHello, "Hello", &[N::ManagesStore])]).is_empty()
         );
     }
 
