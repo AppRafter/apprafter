@@ -136,12 +136,20 @@ post-launch work is not a roadmap phase and has no subscribe control.
 > **The store lock is `🚧`** until it has been walked through on every system. It is built and
 > tested on Linux, macOS and Windows, and walked through end to end on Linux, in real terminals
 > and desktop sessions and against a real cluster; on macOS and Windows, real terminals, sleep,
-> the clipboard and the app's process protections have not yet been checked by hand. It stops an
-> AI agent that oversteps, and only raises the bar for a program running as you that sets out to
-> get past it. The lock protects secrets at rest: while a command or the app uses one, it is in
-> that process's memory and, for a kubeconfig, in a file programs running as you can read, and the
-> SSH key that fetches kubeconfigs stays outside the lock. The guide lists every limit, and how to
-> run AI agents under a separate account.
+> the clipboard and the app's process protections have not yet been checked by hand.
+>
+> On Linux and macOS the CLI can protect a store with the account password on its enrolling
+> computer; a separate lock password is the alternative. Both come with a recovery key.
+> `apprafter lock slot list` shows which methods work here. The CLI can replace keys and
+> resume an interrupted key change. These flows have been tested in isolated Linux terminals;
+> the [OS checks with test accounts](adr/0069-store-lock-everyday-slots-and-key-rotation.md)
+> do not qualify installed macOS or Windows builds. For a store with only an account-password
+> slot and a recovery key, use the recovery key in Desktop.
+>
+> The lock protects secrets at rest. A program running as you may still use an unlocked
+> window or read a kubeconfig while it is in use. The SSH key that fetches kubeconfigs
+> stays outside the lock. The guide explains these limits and how to run an agent under a
+> separate account.
 
 ---
 
