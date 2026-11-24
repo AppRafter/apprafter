@@ -46,6 +46,10 @@
 //!   store, reads its id and recovery key, and the fixture drives the real `lock recovery`
 //!   to its cut — named as its own [`KeyChangeStop`], never a raw `FaultPoint` — returning
 //!   only the key it shown.
+//! * [`race`] — WI-1025's overtaken finish: while terminal A waits at its opener prompt,
+//!   terminal B (another PTY of the same Spawn) finishes or puts the change back and wins
+//!   the durable bytes; A answers for the generation B left and succeeds as a no-op whose
+//!   words name the other run's outcome (B39), every post-B byte untouched.
 #![cfg(unix)]
 
 #[cfg(feature = "test-os-slots")]
@@ -54,6 +58,8 @@ mod account;
 mod common;
 #[path = "lock_rotate_test/interrupted.rs"]
 mod interrupted;
+#[path = "lock_rotate_test/race.rs"]
+mod race;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

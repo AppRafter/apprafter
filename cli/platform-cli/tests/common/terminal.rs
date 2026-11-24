@@ -4,7 +4,10 @@
 //! controlling terminal by the spawn point ([`Spawn::std_at_terminal`]); stdout is a pipe. Each
 //! step waits for the text the terminal must show before it types — a key typed earlier would
 //! meet the terminal before the prompt made it raw — and the end reads back, through the
-//! master, whether the terminal was put back (ECHO and ICANON set). Unix only.
+//! master, whether the terminal was put back (ECHO and ICANON set). Unix only. One
+//! conversation may also hold the floor for a peer ([`converse_rendezvous`]): once a matched
+//! prompt has been shown, a caller's callback runs while this conversation waits at it, the
+//! way WI-1025's overtaken finisher meets the finisher that beats it.
 
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -59,14 +62,14 @@ pub fn converse_with(
     steps: &[Step],
     wire: impl FnOnce(&mut Command),
 ) -> Ended {
-    converse_on(sp, args, steps, false, false, wire)
+    converse_on(sp, args, steps, false, false, wire, None)
 }
 
 /// [`converse`] with stdout at the terminal too, as a shell runs a command: what asks only
 /// where stdin and stdout are both terminals — the `target add` and `repo creds add` wizards —
 /// asks here (WI-478). `Ended::stdout` is then empty: everything shows in `terminal`.
 pub fn converse_at_terminal(sp: &Spawn, args: &[&str], steps: &[Step]) -> Ended {
-    converse_on(sp, args, steps, true, false, |_| {})
+    converse_on(sp, args, steps, true, false, |_| {}, None)
 }
 
 /// [`converse`] with everything the terminal shows held back from the steps until the
@@ -75,11 +78,39 @@ pub fn converse_at_terminal(sp: &Spawn, args: &[&str], steps: &[Step]) -> Ended 
 /// the order the race leaves, the child reaped before its last output reached the steps, made
 /// certain.
 pub fn converse_holding_output(sp: &Spawn, args: &[&str], steps: &[Step]) -> Ended {
-    converse_on(sp, args, steps, false, true, |_| {})
+    converse_on(sp, args, steps, false, true, |_| {}, None)
+}
+
+/// [`converse`] that runs `at` once, the moment an [`Step::Expect`] of `steps` has matched
+/// `at_prompt` — the after-match rendezvous two racing conversations need (WI-1025): this
+/// conversation sits at that prompt while `at` drives its peer to the peer's own exit over
+/// another PTY of the same [`Spawn`], then goes on answering. Bounded like every step: `at`
+/// runs at most once per conversation, inside this conversation's own [`STEP_TIMEOUT`] bounds —
+/// no clock of its own, no host probe, no sleep.
+pub fn converse_rendezvous(
+    sp: &Spawn,
+    args: &[&str],
+    steps: &[Step],
+    at_prompt: &str,
+    at: &mut dyn FnMut(),
+) -> Ended {
+    converse_on(sp, args, steps, false, false, |_| {}, Some((at_prompt, at)))
+}
+
+/// Fires the conversation's rendezvous when the just-matched `want` is its prompt — once per
+/// conversation, so a repeated match cannot re-run the peer.
+fn fire_rendezvous(want: &str, rendezvous: Option<&mut (&str, &mut dyn FnMut())>, met: &mut bool) {
+    if let Some((at_prompt, run)) = rendezvous {
+        if !*met && want == *at_prompt {
+            *met = true;
+            run();
+        }
+    }
 }
 
 /// The conversation: stdin and stderr at the pty, and stdout too when `stdout_at_terminal`,
-/// else a pipe read on its own thread. `hold_until_exit`: [`converse_holding_output`].
+/// else a pipe read on its own thread. `hold_until_exit`: [`converse_holding_output`];
+/// `rendezvous`: [`converse_rendezvous`].
 fn converse_on(
     sp: &Spawn,
     args: &[&str],
@@ -87,6 +118,7 @@ fn converse_on(
     stdout_at_terminal: bool,
     hold_until_exit: bool,
     wire: impl FnOnce(&mut Command),
+    mut rendezvous: Option<(&str, &mut dyn FnMut())>,
 ) -> Ended {
     let (master, slave) = open_pty();
     let out = stdout_at_terminal.then(|| slave.try_clone().expect("dup the slave"));
@@ -150,6 +182,8 @@ fn converse_on(
     // `drained` delivers once: whether a step has had it, so the end waits only when none did.
     let mut terminal_closed = false;
     let mut matched = 0usize;
+    // The rendezvous runs at most once, where its prompt matched (WI-1025).
+    let mut met_rendezvous = false;
     for step in steps {
         match step {
             Step::Expect(want) => {
@@ -157,6 +191,7 @@ fn converse_on(
                 loop {
                     if let Some(at) = shown_at(matched, want) {
                         matched += at + want.len();
+                        fire_rendezvous(want, rendezvous.as_mut(), &mut met_rendezvous);
                         break;
                     }
                     if let Some(status) = exited(&mut child) {
@@ -171,6 +206,7 @@ fn converse_on(
                         }
                         if let Some(at) = shown_at(matched, want) {
                             matched += at + want.len();
+                            fire_rendezvous(want, rendezvous.as_mut(), &mut met_rendezvous);
                             break;
                         }
                         panic!("exited {status} before showing {want:?}:\n{}", text(&seen));
