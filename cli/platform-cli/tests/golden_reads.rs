@@ -567,8 +567,10 @@ mod status {
         );
     }
 
-    /// Every read refused. Today each section still asks; B9 stops after the first (d5-d2b),
-    /// and this case moves then, in its own commit.
+    /// Every read refused. B9, as WI-1045 enforces it: the shared read stops at
+    /// the first transport failure — exactly ONE attempted resource read, and
+    /// the report says the skipped sections were not checked instead of asking
+    /// a cluster that gave no answer.
     #[test]
     fn unreachable() {
         let sb = cluster();
@@ -579,17 +581,76 @@ mod status {
         );
         assert_eq!(
             fake_kube::calls(&sb),
-            [
-                key(&PLATFORMSTACK),
-                key(&APPLICATIONS),
-                key(&REGISTRATIONS),
-                key(&PLANS)
-            ]
+            [key(&PLATFORMSTACK)],
+            "one attempt, no further reads: not the workloads, not the plans"
         );
+        // The one attempt's whole argv (overview §6.1) carries the client's own
+        // flags beside the mandatory no-cache pair (WI-1045): the explicit
+        // materialised kubeconfig, the context's standard request timeout, and
+        // the `--cache-dir <marker>` pair the guarded builder stamps. Presence
+        // and values here — the flags' order stays the builder's historical one
+        // in this intermediate step, and WI-1046 moves the reads onto the core's
+        // `KubectlKube` with its own argv. The fake drops the client flags for
+        // its answer table but logs them here.
+        let argv = fake_kube::argv(&sb);
+        assert_eq!(argv.len(), 1, "{argv:?}");
+        let call = &argv[0];
+        let flag_value = |flag: &str| {
+            call.windows(2)
+                .find(|w| w[0] == flag)
+                .map(|w| w[1].clone())
+        };
+        assert_eq!(
+            call.iter().filter(|a| a.as_str() == "--kubeconfig").count(),
+            1,
+            "the materialised kubeconfig is named explicitly: {call:?}"
+        );
+        let kubeconfig = flag_value("--kubeconfig").expect("--kubeconfig carries a value");
+        let name = kubeconfig.rsplit('/').next().unwrap_or_default();
+        assert!(
+            name.starts_with("kubeconfig-") && name.ends_with(".yaml"),
+            "the value is the runtime-dir kubeconfig, never the ambient one: {kubeconfig:?}"
+        );
+        let timeout = format!(
+            "--request-timeout={}s",
+            apprafter_core::DEFAULT_REQUEST_TIMEOUT.as_secs().max(1)
+        );
+        assert_eq!(
+            call.iter().filter(|a| a.as_str() == timeout).count(),
+            1,
+            "the context's standard request timeout rides the attempt: {call:?}"
+        );
+        assert_eq!(
+            call.iter().filter(|a| a.as_str() == "--cache-dir").count(),
+            1,
+            "the mandatory no-cache pair is present: {call:?}"
+        );
+        let marker = flag_value("--cache-dir").expect("--cache-dir carries a value");
+        assert!(
+            marker.ends_with(cli_core::kubectl_cache::MARKER_FILE_NAME),
+            "the pair's value is the marker path: {marker:?}"
+        );
+        // And the call's own argv is the read's, whole.
+        for argument in [
+            "get",
+            "platformstack",
+            "default",
+            "-n",
+            "apprafter-system",
+            "-o",
+            "json",
+        ] {
+            assert!(
+                call.iter().any(|a| a == argument),
+                "`{argument}` in the read's own argv: {call:?}"
+            );
+        }
     }
 
-    /// The PlatformStack read refused, every other read answered: the sections B9 will stop
-    /// reading.
+    /// The PlatformStack read refused, every other read answered: B9 (WI-1045)
+    /// stops at the transport failure all the same. A cluster that gave no
+    /// answer to the first request is not asked again, however well it would
+    /// have answered — the answered arms below stay unused.
     #[test]
     fn unreachable_then_readable() {
         let now = Utc::now();
@@ -607,6 +668,11 @@ mod status {
                 )]),
             );
         run_status(&sb, fake, "status/unreachable_then_readable");
+        assert_eq!(
+            fake_kube::calls(&sb),
+            [key(&PLATFORMSTACK)],
+            "no read follows the transport failure: not the workloads, not the plans"
+        );
     }
 
     /// Every read 401: the cached credentials no longer open the cluster (B70's `unauthorized`).
@@ -620,7 +686,8 @@ mod status {
         );
     }
 
-    /// A 403 on the PlatformStack alone; the other kinds read (B70: that section's `NotRead`).
+    /// A 403 on the PlatformStack alone; the other kinds read (B70: that section's `NotRead`,
+    /// and the server ANSWERED — the read continues, WI-1045).
     #[test]
     fn forbidden_platformstack() {
         let now = Utc::now();
@@ -628,6 +695,16 @@ mod status {
         let fake =
             healthy_with(now, &Stack::healthy(now).json()).fail(&PLATFORMSTACK, 1, FORBIDDEN_STACK);
         run_status(&sb, fake, "status/forbidden_platformstack");
+        assert_eq!(
+            fake_kube::calls(&sb),
+            [
+                key(&PLATFORMSTACK),
+                key(&APPLICATIONS),
+                key(&REGISTRATIONS),
+                key(&PLANS)
+            ],
+            "a 403 is an answered refusal, not a transport failure: the workloads and plans still read (B70)"
+        );
     }
 
     #[test]

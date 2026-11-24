@@ -28,56 +28,24 @@
 //! (D.5 overview B90), read at the caller's `now` (B62) and shared with
 //! AppRafter Desktop. This module owns the words: the order (most recent
 //! first, ties by the rendered row), the cap, the headings and every sentence
-//! (B5, B61). `apprafter status` still reads both lists through the CLI's
-//! kubectl helpers ([`ClusterApplications::read`]) until d5-d2b moves the
-//! command onto the core's read, and derives [`AppRollup`] from them once
-//! (WI-1010) — the print entry points here consume that roll-up, never the
-//! raw lists.
+//! (B5, B61). The lists are read by the core's shared reader (WI-1040,
+//! WI-1045) — `apprafter_core::rollup::read_with` inside
+//! `apprafter_core::status::read_with` — and the print entry points here
+//! consume that typed roll-up, never the raw lists.
+//!
+//! Nothing here renders differently from the way it rendered under
+//! `platform status`. The move is a move.
 
 use apprafter_core::error::UiError;
 use apprafter_core::rollup::{age_secs, AppRegistration, AppRollup, PinnedApp, ProblemApp};
 use chrono::{DateTime, Utc};
-use cli_core::Result;
-use serde_json::Value;
 
 use crate::commands::app::{problem_times, problem_when};
-use crate::commands::k8s_helpers::kubectl_get_json_by_selector;
 
 /// Most problem rows printed before the tail is summarised. A roll-up that
 /// scrolls the terminal at exactly the moment something is wrong is one the
 /// reader stops using.
 const PROBLEM_ROW_CAP: usize = 10;
-
-/// The two cluster-wide reads both roll-ups share, taken ONCE.
-///
-/// One read, not two: the pinned list and the problem list are printed
-/// as one report, and two independent fetches would let the two
-/// sections describe two different instants — and would double the cost
-/// on a large cluster for nothing.
-///
-/// Each side keeps its own `Result` rather than being unwrapped here,
-/// because the two sections must fail differently: the pinned section
-/// is decorative and stays silent, and the problem section must NOT
-/// (see [`print_problem_applications`]).
-pub(crate) struct ClusterApplications {
-    pub(crate) apps: Result<Vec<Value>>,
-    pub(crate) argo: Result<Vec<Value>>,
-}
-
-impl ClusterApplications {
-    /// Read both lists through an already-resolved kubeconfig path.
-    pub(crate) fn read(kubeconfig: &std::path::Path) -> Self {
-        Self {
-            apps: kubectl_get_json_by_selector("application.apprafter.io", "", None, kubeconfig),
-            argo: kubectl_get_json_by_selector(
-                "application.argoproj.io",
-                "",
-                Some(crate::commands::app::ARGOCD_NAMESPACE),
-                kubeconfig,
-            ),
-        }
-    }
-}
 
 /// The cluster's application-health verdict (2.22h / D16), printed LAST.
 ///
@@ -380,7 +348,7 @@ mod tests {
     use super::*;
     use apprafter_core::rollup;
     use apprafter_core::rollup::live_applications;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     /// B61: the rows `apprafter status` prints for these CRs — the core's facts at `now`
     /// (`rollup::problems`), then [`problem_rows`]. The tests below keep their fixtures and

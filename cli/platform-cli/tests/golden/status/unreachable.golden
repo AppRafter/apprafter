@@ -9,10 +9,5 @@ Target: prod
 
 Platform: could not read the cluster (kubectl get platformstack failed (exit Some(1)): The connection to the server 127.0.0.1:1 was refused - did you specify the right host or port?
 )
-
-Applications: could not read (kubectl get application.apprafter.io -l  failed (exit Some(1)): The connection to the server 127.0.0.1:1 was refused - did you specify the right host or port?
-) — problem state unknown.
-
-Migration plans: could not read (kubectl get migrationplan failed (exit Some(1)): The connection to the server 127.0.0.1:1 was refused - did you specify the right host or port?
-) — approval state unknown.
+  applications and migration plans not checked — the cluster did not answer
 [stderr]

@@ -19,13 +19,15 @@
 //! [`apprafter_core::status::read_with`], the same shared reader Desktop
 //! renders — the typed platform, backups, applications and plans of one pass
 //! over one kubeconfig. The reads run through the CLI's own kubectl helpers
-//! ([`KubectlReads`]), so the argv and the error texts are the ones this
-//! command has always had (B1, B2); what this module adds to them is the
-//! order, the local half, and what to print when the cluster cannot be
-//! reached. The facts the shared read derives — the reach (B70), the section
-//! verdicts, `NotChecked` vs `NotRead` — are no longer re-derived here. The
-//! platform section's and the backup section's typed rendering live in
-//! [`crate::render::status`]; the application roll-ups in
+//! ([`KubectlReads`]) — the guarded launch and the error texts this command
+//! has always had (B1, B2), now carrying the client's own flags beside the
+//! mandatory no-cache marker (WI-1045): the explicit materialised kubeconfig
+//! and the context's standard request timeout; what this module adds to them
+//! is the order, the local half, and what to print when the cluster cannot
+//! be reached. The facts the shared read derives — the reach (B70), the
+//! section verdicts, `NotChecked` vs `NotRead` — are no longer re-derived
+//! here. The platform section's and the backup section's typed rendering
+//! live in [`crate::render::status`]; the application roll-ups in
 //! [`crate::commands::app_rollup`]; the MigrationPlan rows in
 //! [`crate::commands::migration`].
 //!
@@ -46,7 +48,7 @@
 
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::error::UiError;
-use apprafter_core::kube::{Kube, KubeGet, KubeList, KubeScope, KubeVersion};
+use apprafter_core::kube::{Kube, KubeGet, KubeList, KubeVersion};
 use apprafter_core::lock::limits::{LimitClient, SshFacts};
 use apprafter_core::lock::{self, text, LockReport};
 use apprafter_core::migration::PendingPlans;
@@ -58,13 +60,9 @@ use cli_state::State;
 use serde_json::Value;
 use tracing::debug;
 
-use crate::commands::app_rollup::{
-    print_pinned_applications, print_problem_applications, ClusterApplications,
-};
-use crate::commands::k8s_helpers::{
-    ensure_kubeconfig_tempfile, kubectl_get_json, kubectl_get_json_by_selector,
-    kubectl_get_json_cluster_wide,
-};
+use crate::commands::app_rollup::{print_pinned_applications, print_problem_applications};
+use crate::commands::helper_interrupt::{refuse_if_interrupted, Noted as _};
+use crate::commands::k8s_helpers::{ensure_kubeconfig_tempfile, prepared_kubectl};
 use crate::commands::migration::plan_rows;
 use crate::commands::state_paths::resolve_state_paths_to_report;
 use crate::render::status::{backup_lines, platform_lines, PlatformRead};
@@ -91,8 +89,7 @@ pub fn run() -> Result<()> {
     let ctx = crate::context::legacy_context()?;
     let header = match apprafter_core::TargetRef::named(&ctx, &resolved.target_name) {
         Ok(target) => {
-            apprafter_core::status::header(&ctx, &target)
-                .map_err(crate::context::into_cli_error)?
+            apprafter_core::status::header(&ctx, &target).map_err(crate::context::into_cli_error)?
         }
         Err(_) => legacy_local_header(&resolved)?,
     };
@@ -140,12 +137,18 @@ pub fn run() -> Result<()> {
     // [`apprafter_core::status::ClusterHalf`], the same `read_with` Desktop
     // renders, from one pass over the kubeconfig this command materialised.
     // The reads run through the CLI's own kubectl helpers ([`KubectlReads`])
-    // — the argv and the error texts are the ones this command has always had
-    // (B1, B2) — and `read_with` fails only on a cancellation.
+    // — the guarded launch this command has always had, so a `kubectl` that
+    // cannot even start fails at exec with the OS's own error, exactly as it
+    // did before (the missing-tool diagnosis is WI-1046's commit) — now with
+    // the client's own flags on every query (WI-1045): the explicit
+    // materialised kubeconfig and the context's standard request timeout, so
+    // a cluster with no answer costs one timed read per attempt, and
+    // `read_with` fails only on a cancellation.
     let now = chrono::Utc::now();
     let cancel = CancellationToken::new();
     let kube = KubectlReads {
         kubeconfig: kc.path().to_path_buf(),
+        timeout: ctx.request_timeout(),
     };
     let half = read_with(&kube, now, &cancel).map_err(crate::context::into_cli_error)?;
 
@@ -159,9 +162,7 @@ pub fn run() -> Result<()> {
     // age is said. The typed `BackupHealthy` condition — the message's home
     // the wire's verdicts do not carry — is found on the very view the
     // platform line above rendered from.
-    if let (Some(backups), Section::Read { value: Some(view) }) =
-        (&half.backups, &half.platform)
-    {
+    if let (Some(backups), Section::Read { value: Some(view) }) = (&half.backups, &half.platform) {
         println!();
         let healthy = view.conditions.iter().find(|c| c.type_ == "BackupHealthy");
         for line in backup_lines(backups, healthy, now) {
@@ -169,16 +170,25 @@ pub fn run() -> Result<()> {
         }
     }
 
-    // WI-526 compatibility, deleted by the unreachable-short-circuit commit:
-    // B9 stops the shared read after an unreachable FIRST read, and the typed
-    // sections it skipped say `NotChecked`. Today's report still asks each of
-    // them and words its own failure — a cluster that answers nothing names
-    // every section's error, and a cluster that answers late
-    // (`unreachable_then_readable`) still shows what it answered. Until that
-    // deliberate flip, keep asking what was skipped: the platform error above
-    // is the shared read's own, and no read below happens twice.
+    // B9, decided where it belongs — in the shared read (WI-1045): a first
+    // request that could not reach the server is the only cluster contact
+    // this report makes. `read_with` stopped there; the sections it skipped
+    // are the typed `NotChecked`, and the report says so in place of counts
+    // it does not have — an absent section would read as "nothing wrong" or
+    // as a check that never ran. No further read asks a cluster that gave no
+    // answer: not the workloads, not the Argo CD registrations, not the
+    // migration plans.
     if matches!(half.reach, ClusterReach::Unreachable { .. }) {
-        ask_skipped_sections(kc.path(), &now);
+        debug_assert!(
+            matches!(half.apps, Section::NotChecked) && matches!(half.plans, Section::NotChecked),
+            "an unreachable first read leaves every skipped section NotChecked"
+        );
+        println!(
+            "{}",
+            cli_core::style::warn(
+                "  applications and migration plans not checked — the cluster did not answer"
+            )
+        );
         return Ok(());
     }
 
@@ -192,7 +202,7 @@ pub fn run() -> Result<()> {
         Section::NotRead { error } => print_problem_applications(Err(error), &now),
         Section::NotChecked => unreachable!(
             "read_with reads the applications whenever the first read was not unreachable, \
-             and that case asked them above"
+             and an unreachable first read ended the report above"
         ),
     }
 
@@ -201,9 +211,9 @@ pub fn run() -> Result<()> {
     let plans = match &half.plans {
         Section::Read { value } => Ok(value),
         Section::NotRead { error } => Err(error),
-        Section::NotChecked => unreachable!(
-            "read_with reads the plans whenever it reads the applications"
-        ),
+        Section::NotChecked => {
+            unreachable!("read_with reads the plans whenever it reads the applications")
+        }
     };
     println!();
     for line in pending_plan_lines(plans) {
@@ -237,97 +247,53 @@ fn platform_read(
     }
 }
 
-/// The sections an unreachable first read skipped, asked the way this command
-/// asked them before the shared read (WI-1040's only compatibility shim, and
-/// WI-526 deletes it): the applications' roll-up and the plans, ONE read of
-/// each, each speaking its own failure. The renderers are the typed ones, so
-/// a refusal rides as the same [`UiError`] projection the shared read carries
-/// — same words, byte for byte.
-fn ask_skipped_sections(kubeconfig: &std::path::Path, now: &chrono::DateTime<chrono::Utc>) {
-    let apps = ClusterApplications::read(kubeconfig);
-    match &apps.apps {
-        Ok(items) => {
-            let rollup = apprafter_core::rollup::roll_up(items, apps.argo.as_deref().ok(), *now);
-            print_pinned_applications(&rollup.pinned);
-            print_problem_applications(Ok(&rollup), now);
-        }
-        Err(e) => {
-            let error = UiError::from_diagnostic(e);
-            print_problem_applications(Err(&error), now);
-        }
-    }
-
-    let pending = kubectl_get_json_cluster_wide("migrationplan", None, kubeconfig).map(|json| {
-        let items = json
-            .as_ref()
-            .and_then(|v| v.get("items"))
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        apprafter_core::migration::pending_plans(items)
-    });
-    println!();
-    match pending.as_ref() {
-        Ok(p) => {
-            for line in pending_plan_lines(Ok(p)) {
-                println!("{line}");
-            }
-        }
-        Err(e) => {
-            let error = UiError::from_diagnostic(e);
-            for line in pending_plan_lines(Err(&error)) {
-                println!("{line}");
-            }
-        }
-    }
-}
-
-/// The cluster reads behind the shared half (WI-1040): the CLI's own kubectl
-/// helpers ([`crate::commands::k8s_helpers`]) presented as the core's [`Kube`],
-/// so [`apprafter_core::status::read_with`] — the reader Desktop uses —
-/// derives the report while every call stays the argv those helpers have
-/// always run and every failure stays the very [`CliError`] they have always
-/// produced (B1, B2: passed through, so every line that quotes it stays byte
-/// for byte). The kubeconfig is the file this command materialised; the
-/// helpers keep their own no-cache marker, their own environment and their
-/// post-signal refusal, exactly as every other CLI read does.
-///
-/// The CLI hands no cancellation token to its children; the token `read_with`
-/// checks between reads never trips here.
+/// Only status applies its request timeout here. The shared query's argv preserves its
+/// namespace and selector; the CLI's guarded launch still reports a missing tool at exec.
 struct KubectlReads {
     kubeconfig: std::path::PathBuf,
+    timeout: std::time::Duration,
 }
 
-/// The core's read scope in the helpers' language: no `-n` is the kubeconfig's
-/// own namespace ([`KubeScope::Default`]) and a named namespace is that
-/// namespace; the cluster-wide shape belongs to the helper that passes `-A`.
-fn scope_namespace(scope: KubeScope<'_>) -> Option<&str> {
-    match scope {
-        KubeScope::Default | KubeScope::AllNamespaces => None,
-        KubeScope::Namespace(namespace) => Some(namespace),
+impl KubectlReads {
+    fn query(&self, site: &str, args: Vec<String>) -> Result<std::process::Output> {
+        refuse_if_interrupted()?;
+        prepared_kubectl(site)?
+            .arg("--kubeconfig")
+            .arg(&self.kubeconfig)
+            .arg(format!(
+                "--request-timeout={}s",
+                self.timeout.as_secs().max(1)
+            ))
+            .args(args)
+            .env("KUBECONFIG", &self.kubeconfig)
+            .output()
+            .noted()
+            .map_err(|e| CliError::Other(format!("spawn kubectl: {e}")))
     }
 }
 
 impl Kube for KubectlReads {
     fn get(&self, q: &KubeGet<'_>, _cancel: &CancellationToken) -> CoreResult<Option<Value>> {
-        // A cluster-wide get is `-A`, never the kubeconfig's default namespace:
-        // the plans read (`migration::PLANS`) asks every namespace. The named
-        // and default shapes are the plain getter's.
-        let read = match q.scope {
-            KubeScope::AllNamespaces => {
-                kubectl_get_json_cluster_wide(q.resource, None, &self.kubeconfig)
-            }
-            _ => kubectl_get_json(q.resource, q.name, scope_namespace(q.scope), &self.kubeconfig),
-        };
-        read.map_err(CoreError::Cli)
+        let out = self.query("get -o json", q.args())?;
+        cli_core::diagnose::interpret_get_json_output(
+            q.resource,
+            out.status.success(),
+            out.status.code(),
+            &out.stdout,
+            &String::from_utf8_lossy(&out.stderr),
+        )
+        .map_err(CoreError::Cli)
     }
 
     fn list(&self, q: &KubeList<'_>, _cancel: &CancellationToken) -> CoreResult<Vec<Value>> {
-        kubectl_get_json_by_selector(
+        let out = self.query("get -l -o json", q.args())?;
+        cli_core::diagnose::interpret_list_json_output(
             q.resource,
             q.selector,
-            scope_namespace(q.scope),
-            &self.kubeconfig,
+            out.status.success(),
+            out.status.code(),
+            &out.stdout,
+            &String::from_utf8_lossy(&out.stderr),
         )
         .map_err(CoreError::Cli)
     }
@@ -389,7 +355,11 @@ fn legacy_local_header(
     Ok(apprafter_core::status::TargetHeader {
         name: resolved.target_name.clone(),
         cluster_name: state.cluster_name.clone(),
-        tier: state.tier.as_ref().map(|t| t.to_string()).or(configured_tier),
+        tier: state
+            .tier
+            .as_ref()
+            .map(|t| t.to_string())
+            .or(configured_tier),
         provider: state.provider.clone(),
     })
 }
@@ -689,10 +659,7 @@ mod tests {
             secrets_line(Ok(report(mode, UnlockWindow::Closed)), key_change)
         };
         assert_eq!(
-            secrets_line(
-                Ok(report(M::Files, UnlockWindow::NoTerminal)),
-                None
-            ),
+            secrets_line(Ok(report(M::Files, UnlockWindow::NoTerminal)), None),
             "  secrets:  in files (readable by any program running as you)"
         );
         assert_eq!(
@@ -743,10 +710,7 @@ mod tests {
             unobserved,
             "  secrets:  cannot tell whether a key change is running — `apprafter doctor` says more"
         );
-        let unreadable = secrets_line(
-            Err("the vault /s/vault is damaged: x".into()),
-            None,
-        );
+        let unreadable = secrets_line(Err("the vault /s/vault is damaged: x".into()), None);
         assert!(
             unreadable.contains("cannot be read (the vault /s/vault is damaged: x)"),
             "{unreadable}"
