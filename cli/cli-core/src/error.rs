@@ -1147,12 +1147,14 @@ fn slot_refused_message(store: &Path, reason: SlotRefusal) -> String {
     let s = store.display();
     match reason {
         SlotRefusal::KdfTooWeak => format!(
-            "the lock password of the target store at {s} is kept with key-derivation settings \
-             weaker than this AppRafter accepts"
+            "a secret of the target store at {s} — its lock password, or your account \
+             password on this computer — is kept with key-derivation settings weaker than \
+             this AppRafter accepts"
         ),
         SlotRefusal::KdfOutOfRange => format!(
-            "the lock password of the target store at {s} is kept with key-derivation settings \
-             beyond what this AppRafter computes"
+            "a secret of the target store at {s} — its lock password, or your account \
+             password on this computer — is kept with key-derivation settings beyond what \
+             this AppRafter computes"
         ),
         SlotRefusal::NoUsableSlot => {
             format!("the target store at {s} has no slot this AppRafter can open with that secret")
@@ -1179,11 +1181,13 @@ fn slot_refused_message(store: &Path, reason: SlotRefusal) -> String {
 
 fn slot_refused_help(reason: SlotRefusal) -> String {
     match reason {
-        // D.4b B24 (T22): `lock rekey` asks for one of the store's secrets first — the
-        // recovery key opens the store — and sets a new lock password under this build's
-        // settings.
+        // D.4b B24 (T22, WI-1029): the refused settings may sit on the store's lock-password
+        // slot or on this computer's account-password slot. Rekey replaces the former
+        // if present and drops an account-password slot it cannot use.
         SlotRefusal::KdfTooWeak | SlotRefusal::KdfOutOfRange => "Run `apprafter lock rekey` \
-             and give the recovery key when it asks; it sets a new lock password."
+             and open the store with its recovery key. This sets a new lock password only \
+             where the store has one. It drops any account-password slot whose key-derivation \
+             settings this AppRafter refuses."
             .to_string(),
         // B29, with the account-password slot's binding to its computer (B54).
         SlotRefusal::NoUsableSlot => "This AppRafter cannot open this store's other slots \
@@ -3626,12 +3630,12 @@ mod tests {
              "Run this again once that AppRafter has finished"),
             (CliError::SlotRefused { store: s(), reason: SlotRefusal::KdfTooWeak },
              "apprafter::secrets::slot_refused",
-             "the lock password of the target store at /s is kept with key-derivation settings weaker than this AppRafter accepts",
-             "`apprafter lock rekey`"),
+             "a secret of the target store at /s — its lock password, or your account password on this computer — is kept with key-derivation settings weaker than this AppRafter accepts",
+             "open the store with its recovery key"),
             (CliError::SlotRefused { store: s(), reason: SlotRefusal::KdfOutOfRange },
              "apprafter::secrets::slot_refused",
-             "the lock password of the target store at /s is kept with key-derivation settings beyond what this AppRafter computes",
-             "`apprafter lock rekey`"),
+             "a secret of the target store at /s — its lock password, or your account password on this computer — is kept with key-derivation settings beyond what this AppRafter computes",
+             "sets a new lock password only where the store has one"),
             (CliError::SlotRefused { store: s(), reason: SlotRefusal::NoUsableSlot },
              "apprafter::secrets::slot_refused",
              "the target store at /s has no slot this AppRafter can open with that secret",
@@ -3739,6 +3743,18 @@ mod tests {
             let h = help_of(&err);
             assert!(h.contains(help), "{code}: {h}");
             assert!(!h.contains("file an issue"), "{code}: {h}");
+        }
+        // WI-1029 (B24): for both key-derivation refusals the help covers either typed slot,
+        // names the recovery-key way in, and says what `lock rekey` replaces and drops —
+        // never an unconditional promise of a new lock password, and no unshipped command.
+        for reason in [SlotRefusal::KdfTooWeak, SlotRefusal::KdfOutOfRange] {
+            let h = help_of(&CliError::SlotRefused { store: s(), reason });
+            assert!(h.contains("its recovery key"), "{h}");
+            assert!(h.contains("`apprafter lock rekey`"), "{h}");
+            assert!(h.contains("only where the store has one"), "{h}");
+            assert!(h.contains("drops any account-password slot"), "{h}");
+            assert!(!h.contains("it sets a new lock password"), "{h}");
+            assert!(!h.contains("lock slot add"), "{h}");
         }
     }
 
