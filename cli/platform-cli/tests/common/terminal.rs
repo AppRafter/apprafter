@@ -7,7 +7,11 @@
 //! master, whether the terminal was put back (ECHO and ICANON set). Unix only. One
 //! conversation may also hold the floor for a peer ([`converse_rendezvous`]): once a matched
 //! prompt has been shown, a caller's callback runs while this conversation waits at it, the
-//! way WI-1025's overtaken finisher meets the finisher that beats it.
+//! way WI-1025's overtaken finisher meets the finisher that beats it. A window journey instead
+//! runs a whole session of its own ([`converse_in_session`]): the session command's shell leads
+//! it at the same bounded engine, with stdout at the terminal too, so every command of its
+//! script shares that session's unlock window — which a command leading a session of its own
+//! could never see (T52).
 
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -62,14 +66,14 @@ pub fn converse_with(
     steps: &[Step],
     wire: impl FnOnce(&mut Command),
 ) -> Ended {
-    converse_on(sp, args, steps, false, false, wire, None)
+    converse_on(sp, Run::Args(args), steps, false, false, wire, None)
 }
 
 /// [`converse`] with stdout at the terminal too, as a shell runs a command: what asks only
 /// where stdin and stdout are both terminals — the `target add` and `repo creds add` wizards —
 /// asks here (WI-478). `Ended::stdout` is then empty: everything shows in `terminal`.
 pub fn converse_at_terminal(sp: &Spawn, args: &[&str], steps: &[Step]) -> Ended {
-    converse_on(sp, args, steps, true, false, |_| {}, None)
+    converse_on(sp, Run::Args(args), steps, true, false, |_| {}, None)
 }
 
 /// [`converse`] with everything the terminal shows held back from the steps until the
@@ -78,7 +82,7 @@ pub fn converse_at_terminal(sp: &Spawn, args: &[&str], steps: &[Step]) -> Ended 
 /// the order the race leaves, the child reaped before its last output reached the steps, made
 /// certain.
 pub fn converse_holding_output(sp: &Spawn, args: &[&str], steps: &[Step]) -> Ended {
-    converse_on(sp, args, steps, false, true, |_| {}, None)
+    converse_on(sp, Run::Args(args), steps, false, true, |_| {}, None)
 }
 
 /// [`converse`] that runs `at` once, the moment an [`Step::Expect`] of `steps` has matched
@@ -94,7 +98,32 @@ pub fn converse_rendezvous(
     at_prompt: &str,
     at: &mut dyn FnMut(),
 ) -> Ended {
-    converse_on(sp, args, steps, false, false, |_| {}, Some((at_prompt, at)))
+    converse_on(
+        sp,
+        Run::Args(args),
+        steps,
+        false,
+        false,
+        |_| {},
+        Some((at_prompt, at)),
+    )
+}
+
+/// [`converse`] over a session of its own ([`Spawn::in_session`], test-only): the script's
+/// `/bin/sh` leads that session at the pseudo-terminal, with stdout on a separate pipe, and
+/// every command of the script is a member of the session — the one way a journey of several
+/// commands shares this terminal's unlock window (D.4a T52, T48; WI-1030's six cells). The
+/// bounded engine is [`converse_on`]'s, unchanged: one reader, one writer, every step under
+/// [`STEP_TIMEOUT`], the session killed at the deadline — only the command differs.
+pub fn converse_in_session(sp: &Spawn, script: &str, steps: &[Step]) -> Ended {
+    converse_on(sp, Run::Session(script), steps, false, false, |_| {}, None)
+}
+
+/// What a conversation runs: one command by name, or a whole session script
+/// ([`Spawn::in_session`]).
+enum Run<'a> {
+    Args(&'a [&'a str]),
+    Session(&'a str),
 }
 
 /// Fires the conversation's rendezvous when the just-matched `want` is its prompt — once per
@@ -110,10 +139,11 @@ fn fire_rendezvous(want: &str, rendezvous: Option<&mut (&str, &mut dyn FnMut())>
 
 /// The conversation: stdin and stderr at the pty, and stdout too when `stdout_at_terminal`,
 /// else a pipe read on its own thread. `hold_until_exit`: [`converse_holding_output`];
-/// `rendezvous`: [`converse_rendezvous`].
+/// `rendezvous`: [`converse_rendezvous`]; `run`: one command or a session script
+/// ([`converse_in_session`]).
 fn converse_on(
     sp: &Spawn,
-    args: &[&str],
+    run: Run<'_>,
     steps: &[Step],
     stdout_at_terminal: bool,
     hold_until_exit: bool,
@@ -122,7 +152,11 @@ fn converse_on(
 ) -> Ended {
     let (master, slave) = open_pty();
     let out = stdout_at_terminal.then(|| slave.try_clone().expect("dup the slave"));
-    let mut cmd = sp.std_at_terminal(args, slave);
+    let session = matches!(run, Run::Session(_));
+    let mut cmd = match run {
+        Run::Args(args) => sp.std_at_terminal(args, slave),
+        Run::Session(script) => sp.in_session(script, Some(slave)),
+    };
     match out {
         Some(slave) => cmd.stdout(Stdio::from(slave)),
         None => cmd.stdout(Stdio::piped()),
@@ -172,6 +206,26 @@ fn converse_on(
     };
     let text =
         |seen: &Arc<Mutex<Vec<u8>>>| String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
+    let diagnostic = || {
+        if session {
+            "[private terminal]".to_owned()
+        } else {
+            text(&seen)
+        }
+    };
+    let timeout = if session {
+        Duration::from_secs(45)
+    } else {
+        STEP_TIMEOUT
+    };
+    let stop = |child: &mut std::process::Child| {
+        if session {
+            // SAFETY: in_session created a new session led by this still-unreaped child.
+            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
     // Where `want` shows after the first `matched` bytes, from that offset.
     let shown_at = |matched: usize, want: &str| {
         let shown = seen.lock().unwrap();
@@ -187,7 +241,7 @@ fn converse_on(
     for step in steps {
         match step {
             Step::Expect(want) => {
-                let deadline = Instant::now() + STEP_TIMEOUT;
+                let deadline = Instant::now() + timeout;
                 loop {
                     if let Some(at) = shown_at(matched, want) {
                         matched += at + want.len();
@@ -209,13 +263,12 @@ fn converse_on(
                             fire_rendezvous(want, rendezvous.as_mut(), &mut met_rendezvous);
                             break;
                         }
-                        panic!("exited {status} before showing {want:?}:\n{}", text(&seen));
+                        panic!("exited {status} before showing {want:?}:\n{}", diagnostic());
                     }
-                    assert!(
-                        Instant::now() < deadline,
-                        "{want:?} not shown within {STEP_TIMEOUT:?}:\n{}",
-                        text(&seen)
-                    );
+                    if Instant::now() >= deadline {
+                        stop(&mut child);
+                        panic!("{want:?} not shown within {timeout:?}:\n{}", diagnostic());
+                    }
                     std::thread::sleep(Duration::from_millis(20));
                 }
             }
@@ -228,14 +281,14 @@ fn converse_on(
             }
         }
     }
-    let deadline = Instant::now() + STEP_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(status) = exited(&mut child) {
             break status;
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            panic!("no exit within {STEP_TIMEOUT:?}:\n{}", text(&seen));
+            stop(&mut child);
+            panic!("no exit within {timeout:?}:\n{}", diagnostic());
         }
         std::thread::sleep(Duration::from_millis(20));
     };

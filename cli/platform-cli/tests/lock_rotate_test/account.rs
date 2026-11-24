@@ -57,6 +57,11 @@ use super::{
     NEW_PASSWORD, NEW_PROMPT, PASSWORD, REPEAT,
 };
 
+/// G-FRESH over every way in (WI-1030): the six verb×opener cells in an open window. This
+/// file is reached by `#[path]` itself, so the child's own path is spelled here.
+#[path = "account/fresh.rs"]
+mod fresh;
+
 /// The account password the stand-in's system takes (25 characters: no short-password
 /// question).
 const ACCOUNT: &str = "walker-account-password-1";

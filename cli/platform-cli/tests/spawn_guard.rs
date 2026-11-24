@@ -210,6 +210,13 @@ const ALLOWED: &[(&str, &str, Rule)] = &[
         "converse_on",
         Rule::AtTerminal,
     ),
+    // Same bounded conversation engine, over an owned shell session for multi-command
+    // unlock-window journeys. Only its call to Spawn::in_session is allowed here.
+    (
+        "platform-cli/tests/common/terminal.rs",
+        "converse_on",
+        Rule::InSession,
+    ),
     // L5 (D.4a T23): a test build of `lock on` refuses a store outside APPRAFTER_SANDBOX; the
     // case removes the fence to see it, every other variable still in the scratch root.
     (
