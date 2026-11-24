@@ -123,6 +123,12 @@ pub enum CheckId {
     /// told (B41; d4b-f): Warn, once per store, only where the report carries the typed
     /// changed note (its producer is WI-1031).
     AccountPasswordChanged,
+    /// The store's slots as the ways in, judged as a prompt judges them
+    /// ([`lock::PromptSlots`]; D.4b B76, d4b-f): Warn where the store has other ways in and
+    /// only its recovery key opens it here, and where a KDF is refused, a newer kind, a
+    /// duplicate or no recovery-key slot remains; Info for a slot tied to another computer
+    /// or not checked here.
+    LockSlots,
 }
 
 /// Why a target's token should be renewed.
@@ -1900,19 +1906,30 @@ const SLOT_DRIFT_FIX: &str = "store.yaml only mirrors the vault's slots for disp
 #[cfg(unix)]
 const FOREIGN_OWNER_FIX: &str = "AppRafter running as you did not write a vault another account \
      owns. Restore it from a backup you trust.";
-const NO_RECOVERY_FIX: &str = "Without a recovery key, a forgotten lock password loses every \
-     secret in the vault. While the lock password still opens it, run `apprafter lock off` and \
-     then `apprafter lock on`, which makes a new recovery key.";
-const SECOND_OF_KIND_FIX: &str = "Only the first slot of a kind is tried, so that a damaged or \
-     forged vault header cannot make every attempt slower. `apprafter lock slot remove <id>` \
-     removes the extra one (`apprafter lock slot list` shows its id); if you did not add it, a \
-     program that can write the vault did.";
+const NO_RECOVERY_FIX: &str = "If you can still open the store, run `apprafter lock recovery` \
+     to create a recovery key. Otherwise restore a backup for which you have a working secret.";
+/// B18, B77 (d4b-f): only what ships is named — `lock slot list` lists the slots; no slot
+/// add or remove is registered.
+const SECOND_OF_KIND_FIX: &str = "Only the first slot of a kind is tried, so that a damaged \
+     or forged vault header cannot make every attempt slower. `apprafter lock slot list` \
+     shows the store's slots and which of them open it here; if you did not add the extra \
+     one, a program that can write the vault did.";
+/// B76 (d4b-f): the protective warning's advice, the shipped diagnostic only — no slot add
+/// or remove is registered.
+const ONLY_RECOVERY_HERE_FIX: &str = "This store has other ways in, and none of them opens \
+     it on this computer. `apprafter lock slot list` shows each one and why; keep the \
+     recovery key safe until one of them opens it here again.";
+/// A slot whose typed refusal is `gesture_not_here` with no note of another computer (B70):
+/// this OS has no slot of its kind. The refusal's own meaning, and the shipped list.
+const NOT_HERE_FIX: &str = "This computer has no slot of this kind, so it cannot open the \
+     store here. `apprafter lock slot list` shows the ways the store opens.";
 const HARDENING_FIX: &str = "The operating system refused one of the protections the unlock \
      window's holder puts on its key; the window works without it. `apprafter lock now` ends \
      the window.";
 
 /// The facts beside a locked store (§3.13), each a warning: a slot list in `store.yaml` unlike
-/// the vault's (T29), a slot this build refuses or no recovery-key slot (T22, O8), the vault
+/// the vault's (T29), and — under their own `lock_slots` rows — a slot this build refuses, a
+/// slot that does not open here, or no recovery-key slot (T22, O8, B76; d4b-f), the vault
 /// file's mode or owner (T27), an override variable set (T35), another target's token this
 /// store never uses (T42, T34) and another target's kubeconfig in clear (T38, overview rule 2:
 /// never used, always reported). The target `checked` has its own token and kubeconfig rows.
@@ -2061,71 +2078,127 @@ fn account_password_rows(slots: &[SlotView]) -> Vec<Check> {
     rows
 }
 
-/// A slot this build refuses (T22) and a vault with no recovery-key slot (O8), each a warning:
-/// a refused password slot is either faster to guess offline than this build allows or cannot
-/// open the vault, and without a recovery key a forgotten lock password loses the vault. Read
-/// from the report's slot views: nothing is derived.
+/// A slot's label on one safe line: every control character shown as `?`, as the CLI's
+/// rows show them — never a raw control byte, never a second line.
+fn safe_label(label: &str) -> String {
+    label.replace(char::is_control, "?")
+}
+
+/// The `lock_slots` rows (D.4b B76, d4b-f), judged as a prompt judges the store's slots:
+/// [`lock::PromptSlots::of`] over the report's slot views, the shared availability verdict,
+/// so doctor agrees with the CLI prompt about what opens the store on this computer. A
+/// protective warning where the store has other ways in and none of them opens it here —
+/// never on an intentionally recovery-only store, and never where a lock password opens
+/// it; Info for a slot tied to another computer, or one this AppRafter could not check
+/// here; Warn for a refused KDF, a newer kind, a second slot of a kind, and a vault with
+/// no recovery-key slot. Each label is on one safe line; a remote or unchecked slot's fix
+/// is the typed note's own words (which WI-1032 consumes too); the fixes name only what
+/// ships (`lock slot list`, `lock rekey`, `lock off`/`lock on`). Read from the views
+/// alone: nothing is derived, and no host is asked.
 fn slot_facts(slots: &[SlotView], store: &Path) -> Vec<Check> {
     let refusal = |reason| CliError::SlotRefused {
         store: store.to_path_buf(),
         reason,
     };
-    let mut rows: Vec<Check> = slots
-        .iter()
-        .filter_map(|s| {
-            let (title, fix) = match s.refused? {
-                SlotRefusalView::KdfTooWeak => (
-                    format!(
-                        "The `{}` slot uses key-derivation settings weaker than this AppRafter \
-                         accepts: a copy of the vault is faster to guess than it allows",
-                        s.label
-                    ),
-                    help_of(&refusal(SlotRefusal::KdfTooWeak)),
+    let mut rows: Vec<Check> = Vec::new();
+    let has_recovery = slots.iter().any(|s| s.kind == LockSlotKind::RecoveryKey);
+    if has_recovery && lock::PromptSlots::of(slots).only_the_recovery_key_here() {
+        rows.push(Check {
+            fix: Some(explain(ONLY_RECOVERY_HERE_FIX)),
+            ..row(
+                CheckId::LockSlots,
+                CheckStatus::Warn,
+                "Only the recovery key opens this store on this computer",
+            )
+        });
+    }
+    rows.extend(slots.iter().filter_map(|s| {
+        let label = safe_label(&s.label);
+        // A refused KDF, a newer kind or a second of a kind first: the build's own
+        // refusal, which holds whatever the machine facts said (Warn).
+        let (status, title, fix) = match s.refused {
+            Some(SlotRefusalView::KdfTooWeak) => (
+                CheckStatus::Warn,
+                format!(
+                    "The `{label}` slot uses key-derivation settings weaker than this \
+                     AppRafter accepts: a copy of the vault is faster to guess than it allows"
                 ),
-                SlotRefusalView::KdfOutOfRange => (
-                    format!(
-                        "The `{}` slot uses key-derivation settings beyond what this AppRafter \
-                         computes: it cannot open the vault",
-                        s.label
-                    ),
-                    help_of(&refusal(SlotRefusal::KdfOutOfRange)),
+                help_of(&refusal(SlotRefusal::KdfTooWeak)),
+            ),
+            Some(SlotRefusalView::KdfOutOfRange) => (
+                CheckStatus::Warn,
+                format!(
+                    "The `{label}` slot uses key-derivation settings beyond what this \
+                     AppRafter computes: it cannot open the vault"
                 ),
-                // B41: a slot this build refuses is a warning.
-                SlotRefusalView::NewerKind => (
-                    format!(
-                        "The `{}` slot was made by a newer AppRafter: this one cannot open it",
-                        s.label
-                    ),
-                    help_of(&refusal(SlotRefusal::NoUsableSlot)),
+                help_of(&refusal(SlotRefusal::KdfOutOfRange)),
+            ),
+            // B41: a slot this build refuses is a warning.
+            Some(SlotRefusalView::NewerKind) => (
+                CheckStatus::Warn,
+                format!(
+                    "The `{label}` slot was made by a newer AppRafter: this one cannot open it"
                 ),
-                // B18, B77: a second slot of a typed kind in the header is a warning.
-                SlotRefusalView::SecondOfKind => (
-                    format!(
-                        "The vault holds a second {} slot, `{}`: it is never tried",
-                        if s.kind == LockSlotKind::Password {
-                            "lock-password"
-                        } else {
-                            "account-password"
-                        },
-                        s.label
-                    ),
-                    SECOND_OF_KIND_FIX.to_string(),
+                help_of(&refusal(SlotRefusal::NoUsableSlot)),
+            ),
+            // B18, B77: a second slot of a typed kind in the header is a warning.
+            Some(SlotRefusalView::SecondOfKind) => (
+                CheckStatus::Warn,
+                format!(
+                    "The vault holds a second {} slot, `{label}`: it is never tried",
+                    if s.kind == LockSlotKind::Password {
+                        "lock-password"
+                    } else {
+                        "account-password"
+                    }
                 ),
-                // B70: another computer's slot, or one this OS cannot open, is a fact, not a
-                // fault: d4b-f's `lock_slots` row says it, as Info.
-                SlotRefusalView::GestureNotHere => return None,
-            };
-            Some(Check {
-                fix: Some(explain(&fix)),
-                ..row(CheckId::Secrets, CheckStatus::Warn, title)
-            })
+                SECOND_OF_KIND_FIX.to_string(),
+            ),
+            // B30, B70, B76 (d4b-f): another computer's slot, or one this OS cannot open,
+            // is a fact, not a fault: Info, with the typed note's own words where the
+            // report carries one.
+            Some(SlotRefusalView::GestureNotHere) => (
+                CheckStatus::Info,
+                format!("The `{label}` slot does not open on this computer"),
+                // An unavailable account slot carries its machine-specific reason in
+                // addition to the two standing notes about the account password.
+                s.notes
+                    .iter()
+                    .find(|n| {
+                        s.kind == LockSlotKind::OsPassword
+                            && !matches!(
+                                n,
+                                SlotNote::AccountPasswordOffline | SlotNote::ManagesStore
+                            )
+                    })
+                    .map_or(NOT_HERE_FIX, text::note_line)
+                    .to_string(),
+            ),
+            // B30 (d4b-f): a slot this AppRafter could not ask this computer about is
+            // said so: Info, the typed note's own words.
+            None if s.notes.contains(&SlotNote::NotCheckedHere) => (
+                CheckStatus::Info,
+                format!("The `{label}` slot could not be checked on this computer"),
+                text::note_line(&SlotNote::NotCheckedHere).to_string(),
+            ),
+            None => return None,
+        };
+        // The usual KDF hint starts with the recovery key; if there is no such slot,
+        // the missing-recovery row below explains the remaining options.
+        let needs_recovery_hint = matches!(
+            s.refused,
+            Some(SlotRefusalView::KdfTooWeak | SlotRefusalView::KdfOutOfRange)
+        );
+        Some(Check {
+            fix: (has_recovery || !needs_recovery_hint).then(|| explain(&fix)),
+            ..row(CheckId::LockSlots, status, title)
         })
-        .collect();
-    if !slots.iter().any(|s| s.kind == LockSlotKind::RecoveryKey) {
+    }));
+    if !has_recovery {
         rows.push(Check {
             fix: Some(explain(NO_RECOVERY_FIX)),
             ..row(
-                CheckId::Secrets,
+                CheckId::LockSlots,
                 CheckStatus::Warn,
                 "The vault has no recovery-key slot",
             )
@@ -4673,6 +4746,11 @@ mod tests {
             serde_json::to_value(CheckId::AccountPasswordChanged).unwrap(),
             "account_password_changed"
         );
+        // d4b-f Task (WI-1038): the lock_slots row's stable wire name.
+        assert_eq!(
+            serde_json::to_value(CheckId::LockSlots).unwrap(),
+            "lock_slots"
+        );
     }
 
     const SEALED_STUB: &str =
@@ -5471,9 +5549,11 @@ mod tests {
         ));
     }
 
-    /// T22, O8 (d4a-f): a slot this build refuses is a warning saying what that means, with the
-    /// refusal's own help; a vault with no recovery-key slot is a warning; a vault with its
-    /// recovery key and no refused slot is no row. (A refused slot cannot be made here without
+    /// T22, O8 (d4a-f; d4b-f WI-1038): a slot this build refuses is a warning saying what that
+    /// means, with the refusal's own help; a vault with no recovery-key slot is a warning; a
+    /// vault with its recovery key and no refused slot is no row. Where the refused slot was
+    /// the store's only other way in, the protective `lock_slots` warning stands first
+    /// (`lock::PromptSlots`, the shared verdict). (A refused slot cannot be made here without
     /// deriving a weak key: the rows are built from the report's slot views.)
     #[test]
     fn a_refused_slot_or_no_recovery_key_is_a_warning() {
@@ -5500,16 +5580,31 @@ mod tests {
             store,
         );
         assert_eq!(
-            weak.iter().map(|c| (c.status, c.title.as_str())).collect::<Vec<_>>(),
-            [(
-                CheckStatus::Warn,
-                "The `lock password` slot uses key-derivation settings weaker than this AppRafter accepts: a copy of the vault is faster to guess than it allows"
-            )]
+            weak.iter()
+                .map(|c| (c.id, c.status, c.title.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    CheckId::LockSlots,
+                    CheckStatus::Warn,
+                    "Only the recovery key opens this store on this computer"
+                ),
+                (
+                    CheckId::LockSlots,
+                    CheckStatus::Warn,
+                    "The `lock password` slot uses key-derivation settings weaker than this AppRafter accepts: a copy of the vault is faster to guess than it allows"
+                )
+            ]
         );
         assert!(
-            matches!(&weak[0].fix, Some(CheckFix::Explain { text }) if text.contains("`apprafter lock rekey`")),
+            matches!(&weak[0].fix, Some(CheckFix::Explain { text }) if text.contains("`apprafter lock slot list`")),
             "{:?}",
             weak[0].fix
+        );
+        assert!(
+            matches!(&weak[1].fix, Some(CheckFix::Explain { text }) if text.contains("`apprafter lock rekey`")),
+            "{:?}",
+            weak[1].fix
         );
         let lone = slot_facts(
             &[slot(K::Password, "lock password", Some(V::KdfOutOfRange))],
@@ -5522,11 +5617,19 @@ mod tests {
                 "The vault has no recovery-key slot"
             ]
         );
+        assert!(lone.iter().all(|c| c.id == CheckId::LockSlots));
+        assert!(
+            lone[0].fix.is_none(),
+            "do not recommend an absent recovery key"
+        );
+        assert!(matches!(&lone[1].fix, Some(CheckFix::Explain { text })
+            if text.contains("`apprafter lock recovery`") && text.contains("backup")));
     }
 
-    /// D.4b B18, B41 (WI-498 acceptance 3): a second slot of a typed kind and a slot a newer
-    /// AppRafter made are warnings; another computer's slot is none here (d4b-f's `lock_slots`
-    /// row says it, as Info).
+    /// D.4b B18, B41 (WI-498 acceptance 3; d4b-f WI-1038): a second slot of a typed kind and a
+    /// slot a newer AppRafter made are warnings; another computer's slot is a fact, not a
+    /// fault — Info, the typed note's own words, under `lock_slots`. With the lock password
+    /// still tried, there is no protective warning (B76).
     #[test]
     fn a_second_slot_of_its_kind_or_a_newer_one_is_a_warning() {
         use crate::lock::{SlotRefusalView as V, SlotView};
@@ -5538,32 +5641,281 @@ mod tests {
             refused,
             notes: Vec::new(),
         };
+        let remote = SlotView {
+            refused: Some(V::GestureNotHere),
+            notes: vec![
+                crate::lock::SlotNote::AccountPasswordOffline,
+                crate::lock::SlotNote::ManagesStore,
+                crate::lock::SlotNote::OsPasswordOtherComputer,
+            ],
+            ..slot(K::OsPassword, "account password of walker on box-b", None)
+        };
         let rows = slot_facts(
             &[
                 slot(K::Password, "lock password", None),
                 slot(K::Password, "forged", Some(V::SecondOfKind)),
                 slot(K::Unknown, "from the future", Some(V::NewerKind)),
-                slot(
-                    K::OsPassword,
-                    "account password of walker on box-b",
-                    Some(V::GestureNotHere),
-                ),
+                remote,
                 slot(K::RecoveryKey, "recovery key", None),
             ],
             Path::new("/s"),
         );
         assert_eq!(
-            rows.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(),
+            rows.iter()
+                .map(|c| (c.id, c.status, c.title.as_str()))
+                .collect::<Vec<_>>(),
             [
-                "The vault holds a second lock-password slot, `forged`: it is never tried",
-                "The `from the future` slot was made by a newer AppRafter: this one cannot open it",
+                (
+                    CheckId::LockSlots,
+                    CheckStatus::Warn,
+                    "The vault holds a second lock-password slot, `forged`: it is never tried"
+                ),
+                (
+                    CheckId::LockSlots,
+                    CheckStatus::Warn,
+                    "The `from the future` slot was made by a newer AppRafter: this one cannot open it"
+                ),
+                (
+                    CheckId::LockSlots,
+                    CheckStatus::Info,
+                    "The `account password of walker on box-b` slot does not open on this computer"
+                ),
             ]
         );
-        assert!(rows
-            .iter()
-            .all(|c| c.status == CheckStatus::Warn && c.id == CheckId::Secrets));
+        // The typed note's own words, which WI-1032 consumes too.
         assert!(
-            matches!(&rows[0].fix, Some(CheckFix::Explain { text }) if text.contains("`apprafter lock slot remove <id>`"))
+            matches!(&rows[2].fix, Some(CheckFix::Explain { text })
+                if text == crate::lock::text::note_line(&crate::lock::SlotNote::OsPasswordOtherComputer)),
+            "{:?}",
+            rows[2].fix
+        );
+        // Only what ships is named: no slot add or remove is registered.
+        assert!(
+            matches!(&rows[0].fix, Some(CheckFix::Explain { text })
+                if text.contains("`apprafter lock slot list`")
+                    && !text.contains("slot add")
+                    && !text.contains("slot remove")),
+            "{:?}",
+            rows[0].fix
+        );
+    }
+
+    /// B76 (WI-1038): the protective warning follows the shared prompt verdict, not a count
+    /// of slots. A store whose account-password slot was made elsewhere, with its recovery
+    /// key, warns that only the recovery key opens it here; an intentionally recovery-only
+    /// store has no row at all; a store its lock password still opens has no protective
+    /// warning; a slot this AppRafter could not check here is Info in the typed note's own
+    /// words; a label is on one safe line, no control byte in it.
+    #[test]
+    fn the_protective_warning_follows_the_shared_prompt_verdict() {
+        use crate::lock::{SlotNote as N, SlotRefusalView as V, SlotView};
+        use crate::secrets::LockSlotKind as K;
+        let slot = |kind, label: &str, refused: Option<V>, notes: &[N]| SlotView {
+            id: None,
+            kind,
+            label: label.into(),
+            refused,
+            notes: notes.to_vec(),
+        };
+        let key = || slot(K::RecoveryKey, "recovery key", None, &[]);
+        let elsewhere = || {
+            slot(
+                K::OsPassword,
+                "account password of walker on box-b",
+                Some(V::GestureNotHere),
+                &[N::AccountPasswordOffline, N::OsPasswordOtherComputer],
+            )
+        };
+        let store = Path::new("/s");
+        let protective = |rows: &[Check]| {
+            rows.iter()
+                .find(|c| {
+                    c.id == CheckId::LockSlots
+                        && c.title == "Only the recovery key opens this store on this computer"
+                })
+                .map(|c| (c.status, c.fix.clone()))
+        };
+        let rows = slot_facts(&[elsewhere(), key()], store);
+        let (warn_status, warn_fix) = protective(&rows).expect("the protective warning");
+        assert_eq!(warn_status, CheckStatus::Warn);
+        assert!(
+            matches!(&warn_fix, Some(CheckFix::Explain { text })
+                if text.contains("`apprafter lock slot list`")
+                    && !text.contains("slot add")
+                    && !text.contains("slot remove")),
+            "{:?}",
+            warn_fix
+        );
+        // The remote slot itself: Info, the typed note's own words — never a host fact of
+        // doctor's own.
+        let remote = rows
+            .iter()
+            .find(|c| c.title == "The `account password of walker on box-b` slot does not open on this computer")
+            .expect("the remote slot's row");
+        assert_eq!(
+            (remote.id, remote.status),
+            (CheckId::LockSlots, CheckStatus::Info)
+        );
+        assert!(
+            matches!(&remote.fix, Some(CheckFix::Explain { text })
+                if text == crate::lock::text::note_line(&N::OsPasswordOtherComputer)),
+            "{:?}",
+            remote.fix
+        );
+
+        // An intentionally recovery-only store: nothing else was enrolled, so nothing to
+        // protect against — no row at all.
+        assert!(slot_facts(&[key()], store).is_empty());
+        // A lock password still opens the store: no protective warning, the remote fact
+        // stays.
+        let mixed = slot_facts(
+            &[
+                slot(K::Password, "lock password", None, &[]),
+                elsewhere(),
+                key(),
+            ],
+            store,
+        );
+        assert!(protective(&mixed).is_none(), "{mixed:?}");
+        assert_eq!(mixed.len(), 1, "{mixed:?}");
+        // A slot this AppRafter could not check here: Info, the note's own words, and the
+        // protective warning stands (nothing opens the store here but the key).
+        let unchecked = slot_facts(
+            &[
+                slot(
+                    K::OsPassword,
+                    "account password",
+                    None,
+                    &[N::NotCheckedHere],
+                ),
+                key(),
+            ],
+            store,
+        );
+        assert_eq!(
+            unchecked
+                .iter()
+                .map(|c| (c.id, c.status, c.title.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    CheckId::LockSlots,
+                    CheckStatus::Warn,
+                    "Only the recovery key opens this store on this computer"
+                ),
+                (
+                    CheckId::LockSlots,
+                    CheckStatus::Info,
+                    "The `account password` slot could not be checked on this computer"
+                ),
+            ]
+        );
+        assert!(
+            matches!(&unchecked[1].fix, Some(CheckFix::Explain { text })
+                if text == crate::lock::text::note_line(&N::NotCheckedHere)),
+            "{:?}",
+            unchecked[1].fix
+        );
+
+        // A label is on one safe line: every control character shown as `?`.
+        let raw = slot_facts(
+            &[
+                slot(
+                    K::OsPassword,
+                    "account\npassword\u{7}",
+                    Some(V::GestureNotHere),
+                    &[N::OsPasswordOtherComputer],
+                ),
+                key(),
+            ],
+            store,
+        );
+        let safe = raw
+            .iter()
+            .find(|c| c.title != "Only the recovery key opens this store on this computer")
+            .unwrap();
+        assert!(
+            safe.title
+                .starts_with("The `account?password?` slot does not open"),
+            "{:?}",
+            safe.title
+        );
+        assert!(!safe.title.contains('\n') && !safe.title.contains('\u{7}'));
+        assert!(!raw.iter().any(|c| c.title.contains('\n')));
+    }
+
+    /// WI-1038, the real report path: doctor's rows come from the shared prompt verdict over
+    /// the vault's header, as read by `lock::status` — the same store warns that only its
+    /// recovery key opens it on a computer its account-password slot was not made on, and
+    /// carries no such warning on the computer it was made on. The WI-1036 rows stand beside
+    /// them.
+    #[test]
+    fn doctor_warns_only_where_only_the_recovery_key_opens_the_store() {
+        use crate::lock::facts::FixedFacts;
+        use crate::vault::{MachineId, NewSlot, OsRandom, VaultFile, VAULT_FILE};
+        let dir = tempfile::tempdir().unwrap();
+        let made = crate::secrets::testing::locked_store(dir.path(), &[("prod", None)]);
+        let path = dir.path().join(VAULT_FILE);
+        let mut opened = VaultFile::parse(&std::fs::read(&path).unwrap())
+            .unwrap()
+            .open_with_key(made.data_key(), made.vault_id)
+            .unwrap();
+        opened
+            .add_slot(
+                NewSlot::OsPassword {
+                    secret: SecretString::new("walker-account-password-1"),
+                    label: "account password of walker on box-7".into(),
+                    enrolled_at: 1_760_000_000,
+                    machine: MachineId::new(&[7; 16]).unwrap(),
+                },
+                &crate::vault::KdfPolicy::INSECURE_FAST,
+                &mut OsRandom,
+            )
+            .unwrap();
+        let sealed = opened.seal("apprafter 0.0.0-test", &mut OsRandom).unwrap();
+        let store = cli_core::target::TargetStorePaths::for_root(dir.path().to_path_buf());
+        let held = cli_core::StoreLock::exclusive(&store).unwrap();
+        crate::vault::file::replace(&path, &sealed, &held).unwrap();
+        drop(held);
+        let ctx = Context::for_desktop(dir.path().to_path_buf(), "http://127.0.0.1:1")
+            .with_kdf_policy(&crate::vault::KdfPolicy::INSECURE_FAST)
+            .with_no_ping(true);
+        let rows_on = |facts: &dyn SlotFacts| {
+            lock_rows(
+                &ctx,
+                &UnlockWindow::NoTerminal,
+                &quiet(),
+                facts,
+                Some("prod"),
+            )
+            .into_iter()
+            .filter(|c| c.id == CheckId::LockSlots)
+            .collect::<Vec<_>>()
+        };
+        // On the computer the slot was made on: it opens here, so only the recovery key
+        // does not — no lock_slots row at all.
+        assert!(
+            rows_on(&FixedFacts::on(7)).is_empty(),
+            "{:?}",
+            rows_on(&FixedFacts::on(7))
+        );
+        // On another computer: the slot was enrolled and does not open here — the
+        // protective warning and the remote fact, nothing more.
+        let rows = rows_on(&FixedFacts::on(8));
+        assert_eq!(
+            rows.iter()
+                .map(|c| (c.status, c.title.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    CheckStatus::Warn,
+                    "Only the recovery key opens this store on this computer"
+                ),
+                (
+                    CheckStatus::Info,
+                    "The `account password of walker on box-7` slot does not open on this computer"
+                ),
+            ]
         );
     }
 
