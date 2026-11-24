@@ -10,16 +10,19 @@ each target's Hetzner API token, the cached kubeconfig and Argo CD admin
 password, and the key that decrypts them.
 
 `apprafter lock on` moves one target store's secrets into an encrypted vault
-that opens only with your lock password or its recovery key, typed at a
-terminal. This page is the recipe; how the vault, the unlock window and the
-terminal binding work is [How the store lock works](../how-it-works/the-store-lock.md).
+that opens only with a secret of yours — on Linux and macOS your account
+password on that computer, by default; a separate lock password where you
+choose one — or its recovery key, typed at a terminal. This page is the
+recipe; how the vault, the slots, the unlock window and the terminal binding
+work is [How the store lock works](../how-it-works/the-store-lock.md).
 
 !!! warning "There is no reset"
-    AppRafter cannot open a locked store without its lock password or its
-    recovery key. Keep the recovery key somewhere other than this computer.
-    The recovery key opens nothing without the vault file: include the
+    AppRafter cannot open a locked store without one of its secrets: the
+    account password its slot was made with, the lock password if you chose
+    one, or the recovery key. Keep the recovery key somewhere other than this
+    computer. The recovery key opens nothing without the vault file: include the
     store's `vault` in your backups — it is encrypted, and a copy is as
-    strong as your lock password. If every way in is lost, the way back is
+    strong as the secret that opens it. If every way in is lost, the way back is
     to [rebuild the store's secrets from their
     sources](troubleshooting.md#locked-store-lost).
 
@@ -28,9 +31,10 @@ terminal binding work is [How the store lock works](../how-it-works/the-store-lo
 The lock stops an agent that oversteps — one that runs `apprafter`, or reads
 the store's files, to do something you did not ask for. On a locked store:
 
-- a command that needs a secret asks for the lock password at its own
-  terminal. A command started without one — a script, a CI job, an agent's
-  tool — is refused with
+- a command that needs a secret asks for one of the store's secrets at its
+  own terminal — the kinds it names are the slots this computer can try, the
+  account password, the lock password or the recovery key. A command started
+  without one — a script, a CI job, an agent's tool — is refused with
   [`apprafter::secrets::store_locked`](troubleshooting.md#store-locked);
 - at rest, the store's files hold no secret in clear: the tokens and the
   store's own age key are in the vault, and the cached kubeconfigs and Argo
@@ -55,7 +59,8 @@ you can read; the SSH key that fetches kubeconfigs stays outside the lock.
 Against a program running as you that sets out to get past the lock — an
 agent turned by a prompt injection, for example — the lock only raises the
 bar: it slows such a program, and does not stop it. Such a program can read
-the lock password as you type it, change what your shell runs, or type into a
+a secret — the account password included — as you type it, change what your
+shell runs, or type into a
 terminal you have unlocked. Against that, the defence is a boundary the
 operating system enforces: [run the agent under another account without
 administrator rights, or in a sandbox](#a-boundary-for-the-agent). Neither
@@ -70,23 +75,58 @@ In a terminal of your own — not one an agent runs in:
 apprafter lock on
 ```
 
-It shows what moves where, asks for a new lock password twice, shows a
+It shows what moves where, sets up **one everyday way in**, shows a
 recovery key once and asks you to type it back in full, and then moves the
 secrets. The store is locked when it ends, and no terminal is unlocked yet.
 
-**The lock password.** Use 15 characters or more: anyone who copies the vault
+**The everyday way in.** On Linux and macOS it is your **account password**,
+checked with the system once, now: type it at AppRafter's prompt — a
+fingerprint reader does not count — and know that a wrong one may count as a
+failed login on systems that lock an account after failed logins. The slot
+it makes opens the store from then on without asking the system again, but
+only on this computer: it is bound to the machine id, so on another
+computer, after a reinstall or once the id changes, only the recovery key
+opens the store — or a lock password, if you add one. The account password
+also changes how the store opens: whoever knows it — an agent you gave it to
+for `sudo`, or one that saw you type it — can take over the store's
+management, so [keep agents out of your
+account](#a-boundary-for-the-agent). And after you change the account
+password, the previous one keeps opening the store — the slot opens with the
+password it was made with; to make the slot with the new one, turn the lock
+off and on again.
+
+**A separate lock password.** `apprafter lock on --lock-password` asks for a
+new lock password twice instead — only AppRafter's prompt ever sees it — and
+then the recovery key. Use it on a computer where an agent gets your account
+password, or for a store you use on more than one computer. `lock on` takes
+this flow by itself where this computer cannot check the account password,
+and says why in its first lines: the `APPRAFTER_SANDBOX` fence (agents and
+tests set it), no libpam or none of the sign-in services AppRafter uses set
+up (Linux), no check that sees what was typed (macOS), no account entry for
+the user running AppRafter, the process running under no_new_privs — a
+sandbox such as Flatpak or bubblewrap, or a service started with
+`NoNewPrivileges=`, where the system's set-uid or set-gid password verifier
+cannot gain its privileges, so a check could not succeed —, no machine id to
+bind the slot to, no folder of yours for the record that spaces out failed
+checks, or no usable password on the account. On Windows, until AppRafter
+supports Windows Hello, it is this flow with the reason said. A wrong
+password at the check is never a fallback: it ends the run with nothing
+written.
+
+Use 15 characters or more for a lock password: anyone who copies the vault
 file — an AI agent running as you can — can try passwords against it
 offline, as fast as their hardware allows; the key derivation only slows
-each guess. AppRafter sets no minimum, and warns below 15. A phrase of
-several words is easier to type and harder to guess. A password cannot be
-empty, and cannot have the shape of a recovery key, because one prompt takes
-either.
+each guess. AppRafter sets no minimum, and warns below 15 — for an account
+password too, which anyone with a copy of the vault and this computer's id
+can guess offline the same way. A phrase of several words is easier to type
+and harder to guess. A password cannot be empty, and cannot have the shape
+of a recovery key, because one prompt takes either.
 
-**The recovery key.** It opens the store if the lock password is lost, and it
-is shown only once. Copy it somewhere other than this computer — a password
-manager on another device, or paper — then type it back when asked: a mistake
-in your copy shows now rather than on the day you need it. Clear the screen
-afterwards; a terminal multiplexer keeps scrollback of its own.
+**The recovery key.** It opens the store where the everyday secret does not,
+and it is shown only once. Copy it somewhere other than this computer — a
+password manager on another device, or paper — then type it back when asked:
+a mistake in your copy shows now rather than on the day you need it. Clear
+the screen afterwards; a terminal multiplexer keeps scrollback of its own.
 
 **How long an unlock lasts.** 5 minutes by default. `--timeout` sets another
 default, from 1 to 1440 minutes (a day), or `0` for a store where every
@@ -97,12 +137,12 @@ apprafter lock on --timeout 15
 ```
 
 On a store that is already locked, the same command changes the default,
-after asking for the lock password.
+after asking for a fresh secret of the store.
 
 If `lock on` is interrupted, run it again: once it has written the vault, it
-finishes by asking for both the lock password and the recovery key it
-showed. Without one of them, `apprafter lock off` backs out with the other,
-and a new `apprafter lock on` starts over with a new recovery key.
+finishes by asking for both the everyday secret it set up and the recovery
+key it showed. Without one of them, `apprafter lock off` backs out with the
+other, and a new `apprafter lock on` starts over with a new recovery key.
 
 ## Work with a locked store {#unlock}
 
@@ -110,8 +150,10 @@ and a new `apprafter lock on` starts over with a new recovery key.
 apprafter unlock
 ```
 
-It asks for the lock password, or the recovery key, and opens an **unlock
-window** in this terminal. Until it ends, commands started from this terminal
+It asks for a secret of the store — the prompt names the kinds it tries on
+this computer: your account password, the lock password, the recovery key —
+and opens an **unlock window** in this terminal. Until it ends, commands
+started from this terminal
 use the store's secrets without asking. A command run without `unlock` asks
 for itself, and its answer opens the window too.
 
@@ -125,19 +167,27 @@ for itself, and its answer opens the window too.
   without, and with no window its Kubernetes API row is still skipped: "the
   target store is locked".
 - It ends when its time runs out, when the terminal closes or its shell
-  exits, when the computer sleeps, when the store's lock is turned off, and
-  with `apprafter lock now`.
+  exits, when the computer sleeps, when the store's lock is turned off, when
+  a key change replaces the vault, and with `apprafter lock now`.
 - **Everything started from that terminal can use it, an AI agent
   included.** Unlock in a terminal no agent runs in, or give the store a
   window of `0`.
-- Four things ask for the lock password even inside a window, because they
-  change the store rather than read it: adding, renewing, renaming or
-  removing a target (`target add`, `target add --renew`, `target rename`,
-  `target remove`, `import`), `apprafter unlock` itself, changing the default
-  window with `apprafter lock on --timeout <minutes>`, and `apprafter lock off`.
-  An agent inside your window can use the store's secrets while it lasts, but
-  cannot add a target, replace a token, lengthen future windows or remove the
-  lock.
+- A wrong answer is asked again; three wrong ones end the command. If the
+  store's account-password slot was made on another computer, or before this
+  computer's id changed, the prompt says so before the first question, and
+  only the recovery key opens the store here — the lock password too, where
+  the store has one. If your
+  account password changed after the slot was made, the previous one still
+  opens it ([`unlock_failed`](troubleshooting.md#unlock-failed)).
+- Five things ask for a fresh secret of the store even inside a window,
+  because they change the store rather than read it: adding, renewing,
+  renaming or removing a target (`target add`, `target add --renew`,
+  `target rename`, `target remove`, `import`), `apprafter unlock` itself,
+  changing the default window with `apprafter lock on --timeout <minutes>`,
+  changing the keys with `apprafter lock rekey` or `apprafter lock recovery`,
+  and `apprafter lock off`. An agent inside your window can use
+  the store's secrets while it lasts, but cannot add a target, replace a
+  token, lengthen future windows, change the keys or remove the lock.
 - **Answer a prompt only for a command you started.** It names the command
   and the program that started it. If it names one you did not run — an
   agent's tool, say — press Ctrl-C: answering would open the window for it.
@@ -149,6 +199,62 @@ for itself, and its answer opens the window too.
 A kubeconfig or Argo CD password you print with `apprafter kubeconfig` or
 `apprafter argocd-password` and save to a file is outside the lock from then
 on; the CLI says so when its output does not go to a terminal.
+
+## The ways in, and changing the keys {#change-keys}
+
+`apprafter lock slot list` prints every way the locked store opens: each
+slot's short id and label, whether this AppRafter opens it on this computer,
+and what it costs. It asks nothing, opens nothing, changes nothing. Where
+only the recovery key opens the store on this computer — the account slot
+was made on another computer, or before this computer's id changed — the
+list says so.
+
+Two commands replace the keys. Both show what will happen to each slot,
+then ask you to type a secret that opens the store, even inside an unlock
+window:
+
+- `apprafter lock recovery` makes a **new recovery key**. You can keep a
+  working everyday method by proving it. Use it when the old key may have leaked,
+  or simply to replace an old paper key with a new one.
+- `apprafter lock rekey` replaces the keys and sets a **new lock password**
+  where the store has one. If an account password was exposed, start the
+  change with the recovery key instead. Type `drop` when asked about the
+  account-password slot. Opening with that password would keep its slot.
+
+What happens to each way in is said in the plan, and asked where it is not
+settled. A typed secret — the lock password, the account password — is kept
+by typing it at its question, or by opening the store with it; Enter never
+keeps or drops it, and only typing `drop` drops it, said before the question
+where dropping it would leave only the recovery key. The recovery key is
+typed to keep it, or Enter has a new one made and shown once, to type back.
+An account slot made on another computer, or before this computer's id
+changed, is dropped: it needs the original machine id.
+
+Both commands replace the vault's data key, its id and the store's own age
+key, and re-encrypt every cached kubeconfig and Argo CD password — seconds
+per target. The store's unlock windows end with them, and so does an
+unlocked desktop's hold on the store: a window's key was the old one. A new
+recovery key shown during the dialogue is not active just because you typed
+it back. Keep the previous key until the change finishes and you have
+opened the store with the new key.
+
+What a key change does not reach is said in its plan and its outcome: copies
+of the vault made before it — a backup, a snapshot — still open with the old
+secrets and give the old store key, and the Hetzner tokens and cluster
+credentials themselves are unchanged. If a copy was exposed, replace the
+credentials at their source and revoke the old ones there. After replacing
+a Hetzner token, use `apprafter target add <t> --renew` to save its replacement
+in AppRafter. That command does not revoke the old token. Restoring an older
+backup brings back the old vault
+([Back it up](#backup)).
+
+During a key change, `apprafter lock status` can still report on the store,
+but commands that need its secrets must wait. If the change was interrupted,
+run `apprafter lock rekey` or `apprafter lock recovery` to finish it, or
+`apprafter lock off` to return the secrets to files
+([`lock_incomplete`](troubleshooting.md#lock-incomplete),
+[`key_change_stopped`](troubleshooting.md#key-change-stopped)).
+
 
 ## Give an agent a store of its own {#playground}
 
@@ -249,7 +355,7 @@ apprafter lock off
 ```
 
 It shows what goes back where and warns that the secrets will be on disk in
-clear again, then asks for the lock password or the recovery key — even
+clear again, then asks for a fresh secret of the store — even
 inside an unlock window. It ends this terminal's unlock window, writes each
 token back to its target's `credentials.yaml`, re-encrypts any cached
 secrets to the shared age key — `~/.config/apprafter/age.key`, or the file
@@ -266,12 +372,17 @@ on the locked store: renew that token first — at a terminal,
 ## Back it up {#backup}
 
 - Back up the store's `vault` and `store.yaml` together, with the rest of the
-  target store. Both can go in your backups: the vault is encrypted, and a
-  copy is as strong as your lock password, since it can be attacked
-  offline; `store.yaml` holds no secret.
+  target store. Both can go in your backups — `store.yaml` holds no secret —
+  and the vault is encrypted: a copy is as strong as the secret that opens
+  it, the account password or the lock password you chose, since either can
+  be attacked offline. An account-password slot needs this computer's machine
+  id as well, which a copy of the home folder does not carry; a full-disk
+  backup of the computer does.
 - Keep the recovery key apart from that backup, and off this computer.
-- A restored store opens with the lock password or the recovery key it had
-  when the backup was made.
+- A restored store opens as the store did when the backup was made: the same
+  account password on the same computer, the same lock password and recovery
+  key. A key change made after the backup does not reach the copy — its old
+  secrets still open it.
 
 ## What doctor and lock status show {#what-doctor-and-lock-status-show}
 
@@ -282,8 +393,8 @@ apprafter doctor
 
 ```text
 Target store:   ~/.config/apprafter (id 3f9c0a1b7d2e4c56; targets: prod, staging)
-Secrets:        locked — in the vault, opened by a password or the recovery key
-Slots:          lock password · recovery key
+Secrets:        locked — in the vault, opened by your account password or the recovery key
+Slots:          account password of walker on this computer · recovery key
 This terminal:  unlocked, 3 min left (a window lasts 5 min, restarted by each command that uses it)
 This computer:
   ⚠ The SSH key ~/.ssh/id_ed25519 that reaches your nodes has no passphrase
@@ -306,7 +417,7 @@ store, only when the store is locked or a `lock on` did not finish:
 | Secrets locked, but the vault cannot be read | the vault is missing, damaged, from a newer AppRafter, or another store's | [`vault_unreadable`](troubleshooting.md#vault-unreadable) |
 | Secrets: whether they are locked cannot be read | `store.yaml` cannot be read | [`store_file_unreadable`](troubleshooting.md#store-file-unreadable) |
 | Secrets: turning the lock on (or off) did not finish | `lock on` or `lock off` was interrupted | run it again |
-| Token and cluster rows skipped: "the target store is locked" | doctor with the ping, with no unlock window open in this terminal (`doctor --no-ping` skips only the Kubernetes API row) | `apprafter unlock`, then `apprafter doctor` again |
+| Token or cluster rows skipped: "the target store is locked" | A check needs a secret and this terminal has no unlock window. `--no-ping` skips token verification and the node's SSH check; it does not disable the Kubernetes API check. | `apprafter unlock`, then `apprafter doctor` again |
 | A target's credentials file holds a token in clear | doctor, beside a locked store | renew that target's token, as the row says |
 | A target's credentials file names another target store's vault | doctor, on any store for the target it checks, and beside a locked store for every target | renew that target's token, as the row says |
 | A target's state file holds a kubeconfig in clear | doctor, beside a locked store | `apprafter kubeconfig --refresh --target <name>` |
@@ -358,8 +469,10 @@ secrets are, with a link to the Security page.
   back comes from where you saved it.
 - While the store's secrets are protected, unlocking the app opens them: the
   lock screen asks for the lock password or the recovery key on every operating
-  system. Windows Hello, Touch ID and your system password cannot open the
-  vault yet. While the app is unlocked it holds the store's key. Locking it,
+  system. If you used the CLI to enroll only your account password and a
+  recovery key, use the recovery key in Desktop. Desktop does not yet open
+  that slot, or unlock the vault with Windows Hello or Touch ID.
+  While the app is unlocked it holds the store's key. Locking it,
   the idle timeout, quitting, and the computer sleeping or its screen locking
   where the computer tells the app, end that: from then on the app starts no
   new read of a secret. A read already decrypting ends, and an operation you

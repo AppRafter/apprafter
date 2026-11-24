@@ -349,8 +349,13 @@ distributions on a Windows Server 2025 runner. None ran on a person's machine or
   own failures are recorded: three of them locked the account, after which the right password
   failed both for the program and for `su`, until the unlock time or a reset. On Debian the wrong
   password then returns "permission denied" rather than "authentication failure".
-- `passwd -S` for one's own account works without privileges on both, and says whether the password
-  is set, locked or empty. `chage -l` works too. Both give the last change as a date, not a time.
+- `passwd -S` for one's own account answers on both — through `passwd`'s set-uid bit: the reading
+  is the setuid wrapper's, not the launching process's. It says `<name> P|L|NP` — the password
+  set, locked or none — with the last change as a date, not a time. Where the wrapper cannot
+  gain its privileges (no_new_privs, the set-uid bit dropped, a `nosuid` mount, NixOS's profile
+  `passwd`), the shadow is unreadable and it prints `<name> P` from `/etc/passwd`'s `x`
+  placeholder, whatever the password is, with no change day: there it tells neither set, locked
+  nor empty. `chage -l` works too, and gives the last change as a date.
 
 **macOS (PAM through OpenPAM, and Open Directory), from a program running as a normal user.**
 

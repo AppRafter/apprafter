@@ -116,9 +116,9 @@ pub enum CheckBackend {
     /// The user running AppRafter has no account entry.
     NoAccount,
     /// Linux: AppRafter runs with no_new_privs (a sandbox such as Flatpak or bubblewrap, a
-    /// service started with `NoNewPrivileges=`): the system's set-uid password helper cannot
-    /// read the password database, so the system would refuse even the right password and may
-    /// count it (WI-545).
+    /// service started with `NoNewPrivileges=`): the system's set-uid or set-gid password
+    /// helper cannot read the password database, so the system would refuse even the right
+    /// password and may count it (WI-545).
     NoNewPrivs,
 }
 

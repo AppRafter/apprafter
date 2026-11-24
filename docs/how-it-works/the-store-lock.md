@@ -1,5 +1,5 @@
 ---
-description: "What apprafter lock on changes in a target store: the vault and its slots, the store's own age key, how a locked store is opened, the per-terminal unlock window and what binds it, where a secret is while it is used, and what the lock does not stop."
+description: "What apprafter lock on changes in a target store: the vault and its slots — the lock password, the recovery key, the account password — the store's own age key, how a locked store is opened, the key changes that replace the keys, the per-terminal unlock window and what binds it, where a secret is while it is used, and what the lock does not stop."
 ---
 
 # How the store lock works
@@ -13,10 +13,12 @@ Read it when you are deciding whether the lock answers the threat you have
 in mind, when an unlock window behaved in a way you did not expect, or when
 you are backing up or moving a locked store.
 
-The decision is [ADR 0068](../adr/0068-target-store-lock.md): an opt-in lock
-per target store, with no operating-system keyring behind it. It stops an AI
-agent that oversteps, and only raises the bar for a program running as you
-that sets out to get past it.
+The decisions are [ADR 0068](../adr/0068-target-store-lock.md): an opt-in lock
+per target store, with no operating-system keyring behind it, and
+[ADR 0069](../adr/0069-store-lock-everyday-slots-and-key-rotation.md): the
+everyday slots, `lock slot list`, and the key changes `lock rekey` and
+`lock recovery`. The lock stops an AI agent that oversteps, and only raises
+the bar for a program running as you that sets out to get past it.
 
 ## What a locked store keeps where {#layout}
 
@@ -102,6 +104,37 @@ from the slot's secret.
   of three. It goes through no Argon2: its 256 random bits are what make it
   hard to guess. Its checksum turns a mistyped character into a message —
   naming the group, where it can — never a wrong key.
+- **The account password (Linux, macOS).** Argon2id derives the wrapping key
+  from the password under the same policy as a lock password, combined with
+  a secret from this computer's machine id — on Linux the 32 characters of
+  `/etc/machine-id`, on macOS the 16 bytes `gethostuuid()` returns. The
+  binding makes the slot one per computer and keeps it off copies: a vault
+  on another computer, after a reinstall, or after the id changed does not
+  open there, and a copy of the vault alone tests no guess. The password is
+  checked with the system once, when the slot is added — one PAM call on
+  Linux (`libpam.so.0` loaded at run time), the `chkpasswd` service on
+  macOS — and only then: the check must ask the typed text exactly once, and
+  a stack that succeeds without asking is refused as not checked. Opening
+  the slot never calls the system again: the key check decides, so no unlock
+  counts as a failed sign-in. After the account password changes, the slot
+  still opens with the previous one.
+
+The Windows Hello slot is not in this release: on Windows `lock on` falls
+back to a lock password, and says so. It falls back, naming the reason in its
+plan's first lines, wherever this computer cannot check the account password
+(`cli/apprafter-core/src/lock/ways.rs`): the `APPRAFTER_SANDBOX` fence; no
+libpam, or none of the PAM services a check may use, set up (Linux); no PAM
+service that checks the typed text (macOS); no account entry for the user
+running AppRafter; the process running under Linux no_new_privs — a sandbox
+such as Flatpak or bubblewrap, or a service started with `NoNewPrivileges=`,
+where the system's set-uid or set-gid password verifier cannot gain its
+privileges to read the password database, so a check would refuse even the
+right password and may count it (`cli/os-slots/src/privileges.rs`); no
+machine id; no place that is the account's alone for the back-off's record;
+no usable password on the account — a fact where the system tells it, else
+the answer of an empty entry. A back-off in force refuses the run instead,
+and a wrong password never falls back: nothing is written and no recovery
+key is shown.
 
 Every slot first checks a key commitment, so a wrong secret is told apart
 from a damaged slot before anything is decrypted; a failed decryption is
@@ -135,6 +168,45 @@ Every write to the vault takes the store's write lock and reads
 `store.yaml` again under it: a write prepared before another process turned
 the lock on or off is refused rather than applied to the wrong store.
 
+## Changing how a store opens {#changing}
+
+`apprafter lock slot list` reads the vault's header and this computer's
+facts and prints each slot: its short id, its label, this build's refusal in
+words where it does not open here, and its costs. It asks nothing, opens
+nothing, and asks no holder (`cli/platform-cli/src/commands/lock_slots.rs`).
+
+Any slot's fresh secret — typed at a prompt; never a window's holder, and
+never the key an unlocked app holds — can change how the store opens:
+`lock rekey`, `lock recovery`, `lock off`, and `lock on --timeout` on a
+locked store. An agent started inside a person's window, without a secret of
+its own, changes nothing.
+
+`lock rekey` and `lock recovery` (`cli/apprafter-core/src/lock/rotate.rs`)
+replace the vault's data key, its vault id and the store's own age key, keep
+the store id, and keep each proven slot under its own slot id. The plan
+printed first lists every slot's fate. `rekey` sets a new lock password
+where the store has one, and keeps the recovery key typed to it or makes a
+new one; `recovery` makes a new recovery key and keeps the everyday secret
+it proved. A typed slot is dropped only by typing `drop`; an account-password
+slot is kept when its password proved it in that run, else dropped — as is
+one made on another computer, whose machine id this one does not have. The
+change is resumable: while its caches are being re-encrypted `store.yaml`
+reads `rotating`. Secret reads are refused, but `lock status` can still
+report what is happening. After an interruption, `lock rekey` or
+`lock recovery` finishes it with one fresh secret — or `lock off` opens each
+cache with either key and returns the secrets to files. A key change that
+fails before its new vault is durable backs out to `locked` by itself; one
+another process is running is told from an interrupted one by the store's
+write lock. Holders watch `store.yaml` and the vault's id: every unlock
+window of the store, and an unlocked desktop's hold, ends within about five
+seconds of the write.
+
+What a key change does not reach is said in its plan and outcome: copies of
+the vault made before it still open with the old secrets and hold the old
+store key; the Hetzner tokens and cluster credentials themselves are
+unchanged (renew them at their source); restoring an older backup brings
+back the old vault.
+
 ## Opening a locked store {#opening}
 
 Every read of a token or a cache goes through one door
@@ -154,6 +226,15 @@ order:
    the command; five minutes without one is `store_locked`;
 5. otherwise `store_locked`.
 
+The prompt names the kinds it tries on this computer — the account password,
+the lock password, the recovery key: the vault's slots this computer can
+open, an account-password slot only on the machine that made it, under the
+machine id it was made with. Each answer is tried against its slot's key
+check alone, offline: an account password is never checked with the system
+when it opens the store, and a wrong answer is never a failed sign-in.
+Where only the recovery key opens the store on this computer, the prompt
+says so before the first question.
+
 `doctor`, `whoami`, `status`'s `secrets:` line, `target show`, `target list`
 and `lock status` never ask: they read through an open window, or report the
 store as locked. Reading through a window is using it: every item the
@@ -163,8 +244,9 @@ token through it — and `doctor`'s Kubernetes API check when it opens the
 cached kubeconfig; `doctor --no-ping` reads no token through it.
 
 A write to the vault — adding, renewing, renaming or removing a target,
-`import`, changing the default window, `lock off` — never uses a window: the
-command asks, and uses the key it derived itself.
+`import`, changing the default window, a key change (`lock rekey`,
+`lock recovery`), `lock off` — never uses a window: the command asks for a
+fresh secret of any slot, and uses the key it derived itself.
 
 `HCLOUD_TOKEN` and `APPRAFTER_AGE_KEY` are refused on a locked store before
 anything is asked: a value from the environment would pass the lock

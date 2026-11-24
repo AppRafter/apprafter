@@ -464,13 +464,13 @@ kubeconfig, `apprafter argocd-password --refresh --target <name>` for
 an Argo CD admin password. Neither asks, since the key they cache under
 exists.
 
-On a target store that `apprafter lock on` has locked, the key is the
-store's own, in its vault: a cache it does not open was written by an older
-AppRafter or by another program, or the copy is damaged, and whoever holds
-the key it was written for can read it until it is replaced. Replace it
-with the same `--refresh` commands; on a locked store they ask for the lock
-password, unless an unlock window is open in this terminal.
-`APPRAFTER_AGE_KEY` is refused there.
+On a locked store, the key is the store's own, in its vault. If the cache
+record names a key retired by a key change, the cache may predate that
+change or have been restored from an earlier backup. Otherwise the reason
+is unknown: the copy may be damaged or encrypted with another key. Use the
+same `--refresh` commands to fetch a new copy. Without an unlock window
+you will be asked for a secret that opens the store. `APPRAFTER_AGE_KEY`
+cannot replace a locked store's own key.
 
 ### `apprafter::secrets::store_locked` {#store-locked}
 
@@ -484,7 +484,7 @@ provisioning, so no server was created.
 
 **Fix.** In your own terminal run `apprafter unlock`, then run the command
 from that terminal while the window is open. A command started without a
-terminal cannot ask for the lock password, by design.
+terminal cannot ask for a secret to open the store.
 
 In AppRafter the same code says that AppRafter holds no key for the store:
 AppRafter locked, or the store was locked from a terminal while AppRafter
@@ -503,8 +503,8 @@ before it asks for anything. Commands that need neither still run, and
 `target add` still stores `HCLOUD_TOKEN` as the target's new token (a renewal
 at a terminal asks for it instead).
 
-**Fix.** Unset the variable; the command then asks for the lock password at
-its terminal. To work with a value from the environment on purpose — in CI,
+**Fix.** Unset the variable and unlock the store when prompted. To work
+with a value from the environment on purpose — in CI,
 say — use a target store of its own that is not locked, with its own
 `APPRAFTER_CONFIG_DIR` — [Give an agent a store of its
 own](protecting-secrets-from-agents.md#playground). `apprafter lock off` is the one command that takes
@@ -641,16 +641,38 @@ copy of every token.
 
 ### `apprafter::secrets::slot_refused` {#slot-refused}
 
-The vault's lock-password slot uses key-derivation settings this AppRafter
-refuses — weaker than it accepts, or beyond what it computes — or none of the
-vault's slots is one this AppRafter knows. `apprafter lock status` names a
-refused slot.
+`apprafter lock slot list` shows which methods can open the vault here and
+why a slot was refused. A lock-password or account-password slot may use
+key-derivation settings that are too weak or beyond what this version
+computes.
 
-**Fix.** Open the store with its recovery key instead — every prompt takes
-it — then run `apprafter lock off` and `apprafter lock on`, which sets a new
-lock password with current settings. Between the two the store's secrets
-are in files, in clear; `lock on` shows a new recovery key, and the old one
-stops working. For slots a newer AppRafter made, upgrade.
+**Fix.** For refused key-derivation settings, run `apprafter lock rekey` and
+open the store with its recovery key. It replaces a separate lock password
+if the store has one, and drops an account-password slot it cannot use. The
+secrets stay encrypted. For a newer slot type, use a version that supports
+it. If no available method opens the store and you have no recovery key,
+see [Every way into a locked store is lost](#locked-store-lost).
+
+### `apprafter::secrets::account_password_refused` {#account-password-refused}
+
+When setting up an account-password slot, AppRafter needs the system to
+verify the password you typed. A fingerprint sign-in does not verify it.
+If the system rejected the password, repeated attempts may count towards
+an account lockout. If another check is running or AppRafter gives a wait
+time, let that check or wait finish.
+
+On Linux, `no_new_privs` prevents the system's set-uid or set-gid password
+verifier from gaining the access it needs. For example, in a Flatpak or a
+service with `NoNewPrivileges=yes`, `apprafter lock on` explains why it
+offers a separate lock password instead. For an existing account-password
+slot, what matters is whether the sandbox sees the enrolling machine id.
+A container with its own id needs another enrolled method, such as the
+recovery key.
+
+**Fix.** To protect the store without a system password check, run
+`apprafter lock on --lock-password` and choose a separate lock password.
+Opening an already enrolled slot is different: it uses the password from
+enrollment and the original machine id, without checking your login again.
 
 ### `apprafter::secrets::cache_not_sealed` {#cache-not-sealed}
 
