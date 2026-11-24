@@ -69,7 +69,7 @@ pub type KubeconfigFile = apprafter_core::runtime::MaterialisedKubeconfig;
 /// typed cause's display text preserved — `CliError::Other` carries no typed source, so
 /// the flattened message is what the CLI shows — and builds no command at all: nothing is
 /// launched, there is no fallback.
-pub(super) fn prepared_kubectl(site: &str) -> Result<Command> {
+fn prepared_kubectl(site: &str) -> Result<Command> {
     process_env::command("kubectl")
         .map_err(|e| CliError::Other(format!("prepare kubectl {site} (no-cache marker): {e}")))
 }

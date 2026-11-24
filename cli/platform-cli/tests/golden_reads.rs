@@ -584,28 +584,20 @@ mod status {
             [key(&PLATFORMSTACK)],
             "one attempt, no further reads: not the workloads, not the plans"
         );
-        // The one attempt's whole argv (overview §6.1) carries the client's own
-        // flags beside the mandatory no-cache pair (WI-1045): the explicit
-        // materialised kubeconfig, the context's standard request timeout, and
-        // the `--cache-dir <marker>` pair the guarded builder stamps. Presence
-        // and values here — the flags' order stays the builder's historical one
-        // in this intermediate step, and WI-1046 moves the reads onto the core's
-        // `KubectlKube` with its own argv. The fake drops the client flags for
-        // its answer table but logs them here.
+        // The one attempt's whole argv (overview §6.1) is the core's `KubectlKube`
+        // (WI-1046): the client's own flags in front — the explicit materialised
+        // kubeconfig and the context's standard request timeout (WI-1045) — then the
+        // read's own argv, then the mandatory no-cache pair LAST (ADR 0072). The fake
+        // drops the client flags for its answer table but logs them here.
         let argv = fake_kube::argv(&sb);
         assert_eq!(argv.len(), 1, "{argv:?}");
         let call = &argv[0];
-        let flag_value = |flag: &str| {
-            call.windows(2)
-                .find(|w| w[0] == flag)
-                .map(|w| w[1].clone())
-        };
         assert_eq!(
-            call.iter().filter(|a| a.as_str() == "--kubeconfig").count(),
-            1,
-            "the materialised kubeconfig is named explicitly: {call:?}"
+            call.first().map(String::as_str),
+            Some("--kubeconfig"),
+            "the client's flags come first: {call:?}"
         );
-        let kubeconfig = flag_value("--kubeconfig").expect("--kubeconfig carries a value");
+        let kubeconfig = &call[1];
         let name = kubeconfig.rsplit('/').next().unwrap_or_default();
         assert!(
             name.starts_with("kubeconfig-") && name.ends_with(".yaml"),
@@ -616,35 +608,28 @@ mod status {
             apprafter_core::DEFAULT_REQUEST_TIMEOUT.as_secs().max(1)
         );
         assert_eq!(
-            call.iter().filter(|a| a.as_str() == timeout).count(),
-            1,
+            call.get(2).map(String::as_str),
+            Some(timeout.as_str()),
             "the context's standard request timeout rides the attempt: {call:?}"
         );
+        // And the call's own argv follows, whole, before the trailing cache pair.
+        let own = ["get", "platformstack", "default", "-n", "apprafter-system", "-o", "json"];
         assert_eq!(
-            call.iter().filter(|a| a.as_str() == "--cache-dir").count(),
-            1,
-            "the mandatory no-cache pair is present: {call:?}"
+            &call[3..3 + own.len()],
+            own,
+            "the read's own argv, unchanged by the client's flags: {call:?}"
         );
-        let marker = flag_value("--cache-dir").expect("--cache-dir carries a value");
+        let pair = &call[3 + own.len()..];
+        assert_eq!(
+            pair.first().map(String::as_str),
+            Some("--cache-dir"),
+            "the mandatory no-cache pair trails the whole command: {call:?}"
+        );
+        let marker = pair.get(1).expect("--cache-dir carries a value");
         assert!(
             marker.ends_with(cli_core::kubectl_cache::MARKER_FILE_NAME),
             "the pair's value is the marker path: {marker:?}"
         );
-        // And the call's own argv is the read's, whole.
-        for argument in [
-            "get",
-            "platformstack",
-            "default",
-            "-n",
-            "apprafter-system",
-            "-o",
-            "json",
-        ] {
-            assert!(
-                call.iter().any(|a| a == argument),
-                "`{argument}` in the read's own argv: {call:?}"
-            );
-        }
     }
 
     /// The PlatformStack read refused, every other read answered: B9 (WI-1045)
@@ -733,8 +718,9 @@ mod status {
         assert!(fake_kube::calls(&sb).is_empty());
     }
 
-    /// No `kubectl` on `PATH`: the child can start no real one (B8 (3) makes this
-    /// `tool_not_found`).
+    /// No `kubectl` on `PATH`: the typed `tool_not_found` before anything is decrypted or
+    /// asked (B8 (3), B63) — one diagnosis with its install hint, and the sections that
+    /// were not checked said once (WI-1046).
     #[test]
     fn kubectl_missing() {
         cluster().golden("status/kubectl_missing", &["status"]);
@@ -749,13 +735,22 @@ mod status {
         assert!(fake_kube::calls(&sb).is_empty());
     }
 
-    /// A locked store and no `kubectl`: today the store refuses first; B63 says `tool_not_found`
-    /// before `store_locked` (B8 (3)).
+    /// A locked store and no `kubectl`: `tool_not_found` before `store_locked` (B63; B8 (3))
+    /// — the store is never asked, nothing is decrypted, and the report says which tool is
+    /// missing once (WI-1046).
     #[test]
     fn locked_kubectl_missing() {
         let sb = Sandbox::new();
         fake_kube::locked_cluster_target(&sb, "prod");
         sb.golden("status/locked_kubectl_missing", &["status"]);
+
+        // Repeat with a controlling terminal that *could* ask, but supply no input.
+        // The command must finish with the install hint instead of waiting for a secret.
+        let sp = crate::common::spawn::Spawn::new().with_store(&sb.path("apprafter-config"));
+        let end = crate::common::terminal::converse(&sp, &["status"], &[]);
+        assert!(end.status.success());
+        assert!(end.stdout.contains("Install kubectl:"));
+        assert!(!end.terminal.contains("Unlock the target store"));
     }
 
     #[test]

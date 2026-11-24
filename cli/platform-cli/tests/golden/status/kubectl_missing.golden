@@ -7,9 +7,12 @@ Target: prod
   provider: hetzner-cloud
   secrets:  in files (readable by any program running as you)
 
-Platform: could not read the cluster (spawn kubectl: No such file or directory (os error <N>))
-
-Applications: could not read (spawn kubectl: No such file or directory (os error <N>)) — problem state unknown.
-
-Migration plans: could not read (spawn kubectl: No such file or directory (os error <N>)) — approval state unknown.
+Platform: could not read the cluster (`kubectl` is required by `apprafter` (talking to the cluster) but is not on PATH)
+  Install kubectl:
+    • macOS      brew install kubectl
+    • Debian     apt install kubectl
+    • Nix        nix profile install nixpkgs#kubectl
+    • Windows    winget install Kubernetes.kubectl
+    • other      https://kubernetes.io/docs/tasks/tools/
+  applications and migration plans not checked — no cluster connection
 [stderr]

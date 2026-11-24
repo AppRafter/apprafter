@@ -18,18 +18,20 @@
 //! Every signal here already had a reader, and the cluster half now has ONE:
 //! [`apprafter_core::status::read_with`], the same shared reader Desktop
 //! renders — the typed platform, backups, applications and plans of one pass
-//! over one kubeconfig. The reads run through the CLI's own kubectl helpers
-//! ([`KubectlReads`]) — the guarded launch and the error texts this command
-//! has always had (B1, B2), now carrying the client's own flags beside the
-//! mandatory no-cache marker (WI-1045): the explicit materialised kubeconfig
-//! and the context's standard request timeout; what this module adds to them
-//! is the order, the local half, and what to print when the cluster cannot
-//! be reached. The facts the shared read derives — the reach (B70), the
-//! section verdicts, `NotChecked` vs `NotRead` — are no longer re-derived
-//! here. The platform section's and the backup section's typed rendering
-//! live in [`crate::render::status`]; the application roll-ups in
-//! [`crate::commands::app_rollup`]; the MigrationPlan rows in
-//! [`crate::commands::migration`].
+//! over one kubeconfig. The reads run through the one [`ClusterAccess`] this
+//! command opens for the target the header named — the core's `KubectlKube`,
+//! the guarded launch every D.5 reader uses, carrying the client's own flags
+//! beside the mandatory no-cache marker (WI-1045): the explicit materialised
+//! kubeconfig and the context's standard request timeout. What this module
+//! adds to them is the order, the local half, and what to print when the
+//! cluster cannot be reached: the access's ONE refusal — a missing `kubectl`
+//! among them (WI-1046) — ends the report with the local half alone, the
+//! diagnosis said once, never a "spawn kubectl" per section. The facts the
+//! shared read derives — the reach (B70), the section verdicts, `NotChecked`
+//! vs `NotRead` — are no longer re-derived here. The platform section's and
+//! the backup section's typed rendering live in [`crate::render::status`];
+//! the application roll-ups in [`crate::commands::app_rollup`]; the
+//! MigrationPlan rows in [`crate::commands::migration`].
 //!
 //! # Degradation is the point, not a fallback
 //!
@@ -46,23 +48,19 @@
 //! failing contract on a command people put in a shell prompt is a
 //! promise this does not make.
 
-use apprafter_core::cluster::ClusterReach;
+use apprafter_core::cluster::{ClusterAccess, ClusterReach};
 use apprafter_core::error::UiError;
-use apprafter_core::kube::{Kube, KubeGet, KubeList, KubeVersion};
 use apprafter_core::lock::limits::{LimitClient, SshFacts};
 use apprafter_core::lock::{self, text, LockReport};
 use apprafter_core::migration::PendingPlans;
 use apprafter_core::secrets::SecretsMode;
 use apprafter_core::status::{read_with, Section};
-use apprafter_core::{CancellationToken, CoreError, CoreResult};
-use cli_core::{CliError, Result};
+use apprafter_core::{CancellationToken, CoreError};
+use cli_core::Result;
 use cli_state::State;
-use serde_json::Value;
 use tracing::debug;
 
 use crate::commands::app_rollup::{print_pinned_applications, print_problem_applications};
-use crate::commands::helper_interrupt::{refuse_if_interrupted, Noted as _};
-use crate::commands::k8s_helpers::{ensure_kubeconfig_tempfile, prepared_kubectl};
 use crate::commands::migration::plan_rows;
 use crate::commands::state_paths::resolve_state_paths_to_report;
 use crate::render::status::{backup_lines, platform_lines, PlatformRead};
@@ -82,16 +80,19 @@ pub fn run() -> Result<()> {
     // The local header is the core's (WI-1040): [`apprafter_core::status::header`] — the
     // half Desktop renders — makes the ONE read of the target's state and of its
     // configuration, with the tier rule the CLI used to re-derive (B64), and no secret
-    // is touched. A pointer left naming a removed target cannot become a [`TargetRef`],
-    // and keeps the header this command has always printed for it — read as absent,
-    // unset fields and all — until WI-526's dangling-target diagnostics say otherwise
-    // (their own deliberate commit).
+    // is touched. The target resolved here is also the one the cluster half opens below:
+    // never a second resolution of the active pointer, which could name another target
+    // by the time it runs. A pointer left naming a removed target cannot become a
+    // [`TargetRef`], and keeps the header this command has always printed for it — read
+    // as absent, unset fields and all — until WI-526's dangling-target diagnostics say
+    // otherwise (their own deliberate commit).
     let ctx = crate::context::legacy_context()?;
-    let header = match apprafter_core::TargetRef::named(&ctx, &resolved.target_name) {
-        Ok(target) => {
-            apprafter_core::status::header(&ctx, &target).map_err(crate::context::into_cli_error)?
+    let target = apprafter_core::TargetRef::named(&ctx, &resolved.target_name).ok();
+    let header = match &target {
+        Some(target) => {
+            apprafter_core::status::header(&ctx, target).map_err(crate::context::into_cli_error)?
         }
-        Err(_) => legacy_local_header(&resolved)?,
+        None => legacy_local_header(&resolved)?,
     };
     for line in target_header_lines(&header) {
         println!("{line}");
@@ -111,16 +112,35 @@ pub fn run() -> Result<()> {
     // reported in place rather than returned. `?` on any of these would
     // throw away output the reader can act on.
     //
-    // ONE kubeconfig acquisition (D.4a T44), and its failure still ends the
-    // report with the local half alone — the platform line, then the warning
-    // that nothing else was checked. That ending is the behavior WI-526's
-    // dangling-target diagnostics commit will re-shape; this slice keeps the
-    // bytes (WI-1040).
-    let kc = match ensure_kubeconfig_tempfile() {
-        Ok(kc) => kc,
-        Err(e) => {
+    // ONE cluster access (D.5 B60, B63): [`ClusterAccess::open`] for the very
+    // target the header named — the store's privacy, the server, `kubectl`
+    // before anything is decrypted or asked, then the cached secret. Its one
+    // refusal ends the report with the local half alone: a missing `kubectl`
+    // is one typed diagnosis with its install hint (WI-1046), never a "spawn
+    // kubectl" per section and never a server timeout. A pointer that names
+    // no target has no cluster to open; it keeps today's local bytes until
+    // WI-1047's dangling-target diagnostics replace them, and this command
+    // never re-resolves the active pointer to read some other cluster.
+    let now = chrono::Utc::now();
+    let cancel = CancellationToken::new();
+    let access = match &target {
+        Some(target) => match ClusterAccess::open(&ctx, target, &cancel) {
+            Ok(access) => access,
+            Err(e) => {
+                print_access_refusal(&ctx, target, e);
+                return Ok(());
+            }
+        },
+        None => {
+            // The refusal's words keep the old order too: the store's privacy
+            // first (WI-475), then the missing target's no-server words (B5) —
+            // a pointer that names no target has no state to hold a server.
+            let message = match cli_core::store_privacy::ensure_private(&resolved.store) {
+                Err(e) => e.to_string(),
+                Ok(()) => crate::render::core_error::NO_SERVER.to_string(),
+            };
             println!();
-            for line in platform_lines(PlatformRead::Unreachable(e.to_string())) {
+            for line in platform_lines(PlatformRead::Unreachable(message)) {
                 println!("{line}");
             }
             println!(
@@ -135,22 +155,12 @@ pub fn run() -> Result<()> {
 
     // The cluster half is the core's shared reader (WI-1040): ONE typed
     // [`apprafter_core::status::ClusterHalf`], the same `read_with` Desktop
-    // renders, from one pass over the kubeconfig this command materialised.
-    // The reads run through the CLI's own kubectl helpers ([`KubectlReads`])
-    // — the guarded launch this command has always had, so a `kubectl` that
-    // cannot even start fails at exec with the OS's own error, exactly as it
-    // did before (the missing-tool diagnosis is WI-1046's commit) — now with
-    // the client's own flags on every query (WI-1045): the explicit
-    // materialised kubeconfig and the context's standard request timeout, so
-    // a cluster with no answer costs one timed read per attempt, and
-    // `read_with` fails only on a cancellation.
-    let now = chrono::Utc::now();
-    let cancel = CancellationToken::new();
-    let kube = KubectlReads {
-        kubeconfig: kc.path().to_path_buf(),
-        timeout: ctx.request_timeout(),
-    };
-    let half = read_with(&kube, now, &cancel).map_err(crate::context::into_cli_error)?;
+    // renders, over the access opened above — its `KubectlKube` gives every
+    // read the client's own flags (the explicit materialised kubeconfig and
+    // the context's standard request timeout, WI-1045) beside the mandatory
+    // no-cache marker, so a cluster with no answer costs one timed read per
+    // attempt, and `read_with` fails only on a cancellation.
+    let half = read_with(access.kube(), now, &cancel).map_err(crate::context::into_cli_error)?;
 
     println!();
     for line in platform_lines(platform_read(&half.platform)) {
@@ -226,14 +236,12 @@ pub fn run() -> Result<()> {
 /// The typed platform section's three speeches (B12), converted once for the
 /// renderer this command has always used ([`platform_lines`], D.5 d2b): what
 /// the shared read answered, a cluster with no stack, or the read's own
-/// refusal — the `CliError` the read raised, byte for byte (B2).
+/// refusal — the `UiError` the read raised, byte for byte (B2).
 ///
-/// `NotChecked` cannot reach this shape from
-/// [`apprafter_core::status::read_with`]: it answers the platform read or
-/// carries its refusal. The only `NotChecked` platform is a failed ACCESS
-/// (`status::read_with_opener`), whose door this command's kubeconfig
-/// acquisition still is until WI-526's separate commits move it — and that
-/// failure ends the report above.
+/// `NotChecked` cannot reach this shape at all: this command calls
+/// [`apprafter_core::status::read_with`] only on an opened
+/// [`ClusterAccess`], and a refused access ends the report before the read
+/// starts.
 fn platform_read(
     section: &Section<Option<apprafter_core::platform::PlatformStackView>>,
 ) -> PlatformRead<'_> {
@@ -247,75 +255,56 @@ fn platform_read(
     }
 }
 
-/// Only status applies its request timeout here. The shared query's argv preserves its
-/// namespace and selector; the CLI's guarded launch still reports a missing tool at exec.
-struct KubectlReads {
-    kubeconfig: std::path::PathBuf,
-    timeout: std::time::Duration,
+/// The report when the ONE cluster access is refused (`ClusterReach::from_error` decides
+/// what it is), in place and with exit 0 — `doctor` owns the failing contract: the platform
+/// line carries the refusal's own words (B2), a missing `kubectl` is followed by the typed
+/// error's own install hint (WI-1046) — said once, instead of one "spawn kubectl" per
+/// section — and the warning says which cluster sections were not checked. No read follows
+/// a refused access.
+fn print_access_refusal(
+    ctx: &apprafter_core::Context,
+    target: &apprafter_core::TargetRef,
+    e: CoreError,
+) {
+    println!();
+    let hint = tool_missing_install_hint(&e);
+    // The words are the CLI's for this access's error: a lost age key keeps its target and
+    // lost vault (D.5-e F16), everything else renders as it always did.
+    let cli = crate::context::into_cli_error_for(ctx, target)(e);
+    for line in platform_lines(PlatformRead::Unreachable(cli.to_string())) {
+        println!("{line}");
+    }
+    for line in hint {
+        println!("{line}");
+    }
+    println!(
+        "{}",
+        cli_core::style::warn(
+            "  applications and migration plans not checked — no cluster connection"
+        )
+    );
 }
 
-impl KubectlReads {
-    fn query(&self, site: &str, args: Vec<String>) -> Result<std::process::Output> {
-        refuse_if_interrupted()?;
-        prepared_kubectl(site)?
-            .arg("--kubeconfig")
-            .arg(&self.kubeconfig)
-            .arg(format!(
-                "--request-timeout={}s",
-                self.timeout.as_secs().max(1)
-            ))
-            .args(args)
-            .env("KUBECONFIG", &self.kubeconfig)
-            .output()
-            .noted()
-            .map_err(|e| CliError::Other(format!("spawn kubectl: {e}")))
+/// The install hint for a refusal whose typed condition is [`ClusterReach::ToolMissing`]:
+/// the typed error's own hint — the same words `top`'s report shows — each line indented as
+/// this report's lines are. Empty for every other refusal (its line already says the way),
+/// so a missing tool is never confused with a cluster that did not answer.
+fn tool_missing_install_hint(e: &CoreError) -> Vec<String> {
+    if !matches!(ClusterReach::from_error(e), ClusterReach::ToolMissing { .. }) {
+        return Vec::new();
     }
-}
-
-impl Kube for KubectlReads {
-    fn get(&self, q: &KubeGet<'_>, _cancel: &CancellationToken) -> CoreResult<Option<Value>> {
-        let out = self.query("get -o json", q.args())?;
-        cli_core::diagnose::interpret_get_json_output(
-            q.resource,
-            out.status.success(),
-            out.status.code(),
-            &out.stdout,
-            &String::from_utf8_lossy(&out.stderr),
-        )
-        .map_err(CoreError::Cli)
-    }
-
-    fn list(&self, q: &KubeList<'_>, _cancel: &CancellationToken) -> CoreResult<Vec<Value>> {
-        let out = self.query("get -l -o json", q.args())?;
-        cli_core::diagnose::interpret_list_json_output(
-            q.resource,
-            q.selector,
-            out.status.success(),
-            out.status.code(),
-            &out.stdout,
-            &String::from_utf8_lossy(&out.stderr),
-        )
-        .map_err(CoreError::Cli)
-    }
-
-    // The report asks no /version and no raw path — those are `platform
-    // status`'s detail and `top`'s screens. The trait is Desktop's whole API;
-    // these arms name the seam rather than pretend to an answer.
-    fn server_version(&self, _cancel: &CancellationToken) -> CoreResult<KubeVersion> {
-        Err(CoreError::Cli(CliError::Other(
-            "apprafter status reads no /version".into(),
-        )))
-    }
-
-    fn raw(
-        &self,
-        _path: &str,
-        _cancel: &CancellationToken,
-    ) -> CoreResult<std::result::Result<Value, String>> {
-        Err(CoreError::Cli(CliError::Other(
-            "apprafter status reads no raw paths".into(),
-        )))
-    }
+    let hint = match e {
+        CoreError::Cli(cli_core::CliError::ExternalToolNotFound { install, .. }) => {
+            install.clone()
+        }
+        CoreError::ToolUnsupported { .. } => {
+            crate::render::core_error::cli_help(e).unwrap_or_default()
+        }
+        // The reach's shape is one of the two above; a new one must be given its hint here
+        // rather than silently losing it.
+        _ => return Vec::new(),
+    };
+    hint.lines().map(|l| format!("  {l}")).collect()
 }
 
 /// The local half: which target this is and what the CLI last recorded
@@ -482,6 +471,7 @@ pub(crate) fn pending_plan_lines(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cli_core::CliError;
     use serde_json::json;
 
     /// The header facts as the core's [`apprafter_core::status::header`] derives them
@@ -537,6 +527,80 @@ mod tests {
 
     // The platform section's pure tests — versions and conditions — moved
     // with the typed renderer to `render::status` (D.5 d2b, WI-1001).
+
+    // ---- WI-1046: the refused access's one diagnosis ----
+
+    fn tool_not_found() -> CoreError {
+        CoreError::from(CliError::ExternalToolNotFound {
+            tool: "kubectl".into(),
+            needed_by: "apprafter".into(),
+            purpose: "talking to the cluster".into(),
+            install: "Install kubectl:\n  • macOS      brew install kubectl".into(),
+        })
+    }
+
+    /// The typed missing-tool error earns the error's own install hint, line for line and
+    /// indented as this report's lines are: which tool is missing is said once in the
+    /// platform line, the hint says how to get it — the same words `top`'s report shows.
+    /// Nothing here spawns kubectl to find out.
+    #[test]
+    fn a_missing_kubectl_carries_the_typed_install_hint() {
+        let e = tool_not_found();
+        assert!(
+            matches!(ClusterReach::from_error(&e), ClusterReach::ToolMissing { .. }),
+            "the typed missing tool is the ToolMissing reach"
+        );
+        let hint = tool_missing_install_hint(&e);
+        assert_eq!(hint.len(), 2, "{hint:?}");
+        assert!(hint[0].contains("Install kubectl:"), "{hint:?}");
+        assert!(hint[1].contains("brew install kubectl"), "{hint:?}");
+        assert!(hint.iter().all(|l| l.starts_with("  ")), "{hint:?}");
+        // The real table's hint carries every platform's way in, whole.
+        let real = tool_missing_install_hint(&CoreError::from(CliError::ExternalToolNotFound {
+            tool: "kubectl".into(),
+            needed_by: "apprafter".into(),
+            purpose: "talking to the cluster".into(),
+            install: cli_core::tools::KUBECTL.install.to_string(),
+        }));
+        assert!(real.len() >= 5, "{real:?}");
+        assert!(real.iter().any(|l| l.contains("apt install kubectl")), "{real:?}");
+        assert!(
+            real.iter().any(|l| l.contains("nix profile install")),
+            "{real:?}"
+        );
+    }
+
+    /// The other ToolMissing shape — a shim that cannot be run — takes the typed error's
+    /// own CLI help as its hint; every refusal that is NOT a missing tool takes none, its
+    /// platform line already saying the way: no second diagnosis, no hint where the words
+    /// are not. A no-server target stays its own reach, before any tool question.
+    #[test]
+    fn only_a_missing_tool_carries_an_install_hint() {
+        let shim = CoreError::ToolUnsupported {
+            tool: "kubectl".into(),
+            path: "C:\\bin\\kubectl.cmd".into(),
+        };
+        let hint = tool_missing_install_hint(&shim);
+        assert!(!hint.is_empty(), "{hint:?}");
+        assert!(hint.join(" ").contains(".exe"), "{hint:?}");
+
+        let no_server = CoreError::NoCluster {
+            target: "prod".into(),
+            why: apprafter_core::cluster::NoClusterWhy::NotProvisioned,
+        };
+        assert!(
+            matches!(
+                ClusterReach::from_error(&no_server),
+                ClusterReach::NoCluster { .. }
+            ),
+            "no server is its own reach, decided before any tool question"
+        );
+        assert!(tool_missing_install_hint(&no_server).is_empty());
+        assert!(tool_missing_install_hint(&CoreError::from(CliError::Other(
+            "the target store is locked".into()
+        )))
+        .is_empty());
+    }
 
     #[test]
     fn no_pending_plans_still_prints_a_line() {

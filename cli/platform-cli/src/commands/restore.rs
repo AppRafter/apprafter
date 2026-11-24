@@ -3495,8 +3495,7 @@ fn record_suspended_argo(
 ///
 /// One cluster read of the registrations, then the pure join in
 /// [`argo_apps_for_cr`]. The registrations all live in the `argocd`
-/// namespace — same list `app_index::AppIndex::read` and
-/// `app_rollup::ClusterApplications::read` take.
+/// namespace — the same list `app_index::AppIndex::read` uses.
 fn argo_apps_for(
     cr_name: &str,
     cr_namespace: &str,

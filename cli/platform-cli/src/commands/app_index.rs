@@ -199,13 +199,8 @@ pub(crate) enum Resolution {
 impl AppIndex {
     /// Read both cluster-wide lists and join them. EXACTLY two reads.
     ///
-    /// Modelled on `app_rollup::ClusterApplications::read`, with one
-    /// deliberate inversion: that struct keeps each side's `Result`
-    /// because its two sections must fail differently. Here they must
-    /// not. A failed Argo CD read would leave every workload
-    /// unattributed, which does not read as "the read failed" — it reads
-    /// as "nothing is registered", the single most misleading answer this
-    /// index can give. So both sides propagate.
+    /// Propagate errors from either list: if the Argo CD read fails,
+    /// unregistered and unreadable cannot be distinguished.
     pub(crate) fn read(kubeconfig: &Path) -> Result<Self> {
         // `-A`, via the `None` namespace. `kubectl_get_json` without a
         // namespace does NOT pass `-A`: it falls through to the
