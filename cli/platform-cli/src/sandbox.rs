@@ -126,6 +126,46 @@ impl fmt::Display for SandboxRootRefused {
 
 impl std::error::Error for SandboxRootRefused {}
 
+/// WI-1026: a key change over a store with an account-password way in plans only with this
+/// computer's machine id (F12 — never a guess that drops the way in), and the fence
+/// withholds this computer's OS facts on purpose (B16, B82). The plan refuses here rather
+/// than guessing: the fence's own boundary, as its own diagnostic — never a machine
+/// diagnosis, and never a suggestion to leave the fence.
+#[derive(Debug, miette::Diagnostic)]
+#[diagnostic(
+    code(apprafter::sandbox::os_auth),
+    help(
+        "This is the fence's boundary, not a fault of this computer: the plan keeps or \
+         drops the account-password way in only where the machine id may be read."
+    )
+)]
+pub(crate) struct OsAuthFenced {
+    /// The verb whose plan refused: `rekey` or `recovery`.
+    verb: &'static str,
+}
+
+impl OsAuthFenced {
+    /// The fence's words for the key-change verb `verb`.
+    pub(crate) fn new(verb: &'static str) -> Self {
+        Self { verb }
+    }
+}
+
+impl fmt::Display for OsAuthFenced {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "`apprafter lock {}` plans a key change of this store, which opens with your \
+             account password, only with this computer's machine id — and the {} fence \
+             deliberately withholds this computer's OS facts: the change is not planned \
+             inside the fence",
+            self.verb, SANDBOX_ENV
+        )
+    }
+}
+
+impl std::error::Error for OsAuthFenced {}
+
 /// Refuse to go on when `APPRAFTER_SANDBOX` is set and a location resolves outside it (module
 /// docs). Called once, by `run()`, between argument parsing and the startup checks.
 pub(crate) fn enforce(env: &dyn EnvSource, command: &crate::cli::Commands) -> miette::Result<()> {

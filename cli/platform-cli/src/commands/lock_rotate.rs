@@ -40,11 +40,12 @@ use apprafter_core::lock::{
     self, text, Again, Answered, FinishRotatePayload, FinishWhat, HelloKeyGone, KeyChangeFinished,
     KeyChangePlan, KeysRotated, OpenedVault, PasswordAdvice, RotateAnswer, RotateKind,
     RotateMaterial, RotatePayload, RotateQuestion, RotateRow, SlotFate, SlotNote, SlotRef,
+    WayFacts,
 };
 use apprafter_core::secrets::{LockSlotKind, SecretsMode};
 use apprafter_core::vault::{KdfPolicy, SlotInput};
 use apprafter_core::{CancellationToken, Context, CoreError, CoreResult, Plan, SecretString};
-use cli_core::{CliError, LockPhase};
+use cli_core::{AccountCheckUnavailable, AccountPasswordRefusal, CliError, LockPhase};
 
 use crate::commands::target::completed;
 use crate::context::into_cli_error;
@@ -58,9 +59,24 @@ pub(crate) fn rotate(asker: &dyn Asker, kind: RotateKind) -> miette::Result<()> 
     crate::vault_access::insecure_kdf_note();
     let ctx = crate::context::cli_context()?;
     let facts = crate::vault_access::slot_facts();
+    // The same backend `facts` is (`vault_access::slot_facts` is this process's `OsSlots`,
+    // made once): whether the fence refused it — known before anything is asked of this
+    // computer.
+    let backend_fenced = crate::os_slots::process().fenced();
     let (shown, targets) = super::lock::named(&ctx);
     let (shown, targets) = (one_line(&shown), one_line(&targets));
-    match lock::plan_key_change(&ctx, kind, &*facts).map_err(report)? {
+    let planned = match lock::plan_key_change(&ctx, kind, &*facts) {
+        Err(e) if is_the_fenced_machine_id_plan_refusal(&e, backend_fenced) => {
+            return Err(miette::Report::new(crate::sandbox::OsAuthFenced::new(
+                match kind {
+                    RotateKind::Rekey => "rekey",
+                    RotateKind::Recovery => "recovery",
+                },
+            )));
+        }
+        planned => planned,
+    };
+    match planned.map_err(report)? {
         KeyChangePlan::Start(plan) => start(asker, &ctx, plan, &shown, &targets),
         KeyChangePlan::Finish(plan) => finish(asker, &ctx, plan, &shown, &targets),
     }
@@ -952,15 +968,16 @@ fn everyday_of_outcome(done: &KeysRotated) -> LockSlotKind {
     }
 }
 
-/// With no terminal the verb is refused before anything is asked (C38's class): what it
-/// would ask, said in words. The plan has run already — a store in files, an unsupported
-/// shape or a change running right now refuses before this.
+/// With no terminal the verb is refused before anything is asked (C38's class): short
+/// truthful words (WI-1026's correction) — no enumeration of the questions a store may or
+/// may not bring. The plan has run already — a store in files, an unsupported shape or a
+/// change running right now refuses before this.
 fn no_terminal(kind: RotateKind) -> CliError {
     let (verb, asks) = match kind {
         RotateKind::Rekey => (
             "rekey",
-            "asks for a fresh secret of the store, a new lock password and a recovery key \
-             shown once",
+            "needs a terminal to confirm a fresh store secret and may show a new recovery \
+             key",
         ),
         RotateKind::Recovery => (
             "recovery",
@@ -972,6 +989,28 @@ fn no_terminal(kind: RotateKind) -> CliError {
         help: "It cannot be scripted: whoever owns the secrets types them at the terminal."
             .to_string(),
     }
+}
+
+/// Whether `e` is exactly the plan's account refusal a fenced backend's unknown machine id
+/// causes (WI-1026): the core refuses to plan a key change over a store with an
+/// account-password way in when it did not read this computer's machine id (F12 — never a
+/// guess that drops the way in), and under the fence that id is unknown because the backend
+/// is deliberately absent (B16, B82), not because this computer has none. Only that typed
+/// error, and only when the backend really is fenced: an ordinary missing id is no error
+/// (the plan names the slot's drop), a change running right now and every other refusal
+/// keep their own words. The refusal becomes the fence's own `os_auth` diagnostic
+/// ([`crate::sandbox::OsAuthFenced`]) — the precise typed match is the whole mapping.
+fn is_the_fenced_machine_id_plan_refusal(e: &CoreError, backend_fenced: bool) -> bool {
+    backend_fenced
+        && matches!(
+            e,
+            CoreError::Cli(CliError::AccountPasswordRefused {
+                reason: AccountPasswordRefusal::Unavailable {
+                    what: AccountCheckUnavailable::NoMachineId,
+                },
+                ..
+            })
+        )
 }
 
 /// The same for a finish, which asks only the store's fresh secret.
@@ -1168,5 +1207,99 @@ mod tests {
             "{RETIRING_REUSED}"
         );
         assert!(RETIRING_REUSED.contains("not asked again"));
+    }
+
+    /// WI-1026 (correction): with no terminal the rekey refusal is short truthful words —
+    /// no enumeration of the questions a store may bring — while `lock recovery` and the
+    /// interrupted-Finish refusal keep their own distinct words; and the plan's account
+    /// refusal becomes the fence's own `os_auth` diagnostic only for that one typed error
+    /// and only behind a fence — an open backend's same error, a wrong password, a change
+    /// running right now and any other error keep their own words.
+    #[test]
+    fn the_fence_mapping_is_scoped_and_the_no_terminal_words_name_askable_questions() {
+        use miette::Diagnostic as _;
+        let message = |kind| match no_terminal(kind) {
+            CliError::UsageRefused { message, .. } => message,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            message(RotateKind::Rekey),
+            "`apprafter lock rekey` needs a terminal to confirm a fresh store secret and \
+             may show a new recovery key: run it in a terminal"
+        );
+        assert_eq!(
+            message(RotateKind::Recovery),
+            "`apprafter lock recovery` asks for a fresh secret of the store and shows a new \
+             recovery key: run it in a terminal"
+        );
+        let finish = match no_terminal_finish() {
+            CliError::UsageRefused { message, .. } => message,
+            other => panic!("{other:?}"),
+        };
+        assert!(
+            finish.contains("to finish its interrupted key change"),
+            "{finish}"
+        );
+        assert!(
+            !finish.contains("a new lock password only where"),
+            "{finish}"
+        );
+        let machine_id_refusal = || {
+            CoreError::Cli(CliError::AccountPasswordRefused {
+                reason: AccountPasswordRefusal::Unavailable {
+                    what: AccountCheckUnavailable::NoMachineId,
+                },
+                messages: Vec::new(),
+            })
+        };
+        assert!(is_the_fenced_machine_id_plan_refusal(
+            &machine_id_refusal(),
+            true
+        ));
+        assert!(
+            !is_the_fenced_machine_id_plan_refusal(&machine_id_refusal(), false),
+            "an open backend's unknown machine id keeps the core's own machine words"
+        );
+        let others = [
+            CoreError::Cli(CliError::AccountPasswordRefused {
+                reason: AccountPasswordRefusal::Wrong,
+                messages: Vec::new(),
+            }),
+            CoreError::Cli(CliError::KeyChangeRunning {
+                store: std::path::PathBuf::from("/s"),
+            }),
+            CoreError::NoActiveTarget,
+        ];
+        for other in &others {
+            assert!(
+                !is_the_fenced_machine_id_plan_refusal(other, true),
+                "{other:?} is not the fence's to name"
+            );
+        }
+        let fence = crate::sandbox::OsAuthFenced::new("rekey");
+        assert_eq!(
+            fence.code().map(|c| c.to_string()).as_deref(),
+            Some("apprafter::sandbox::os_auth")
+        );
+        let said = fence.to_string();
+        assert!(
+            said.contains("APPRAFTER_SANDBOX fence")
+                && said.contains("not planned inside the fence"),
+            "{said}"
+        );
+        assert!(
+            !said.contains("machine id cannot be read"),
+            "the fence's words never diagnose the machine: {said}"
+        );
+        let help = fence.help().map(|h| h.to_string()).unwrap_or_default();
+        assert_eq!(
+            help,
+            "This is the fence's boundary, not a fault of this computer: the plan keeps or \
+             drops the account-password way in only where the machine id may be read."
+        );
+        assert!(
+            !help.contains("outside") && !help.contains("unset"),
+            "the fence's help never suggests leaving the fence: {help}"
+        );
     }
 }
