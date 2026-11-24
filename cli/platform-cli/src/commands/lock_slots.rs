@@ -44,15 +44,23 @@ fn list() -> miette::Result<()> {
     };
     let facts = crate::vault_access::slot_facts();
     let r = lock::status(&ctx, UnlockWindow::NoTerminal, &quiet, &*facts).map_err(report)?;
-    print!("{}", list_text(&r));
+    // One typed observation beside the read-only report (WI-1024): the lock is asked only
+    // where the store reads `secrets: rotating`, zero-wait, never a secret.
+    let key_change = lock::key_change_state(&r, &ctx.store());
+    print!("{}", list_text(&r, key_change.as_ref()));
     Ok(())
 }
 
 /// What `lock slot list` prints (B30, B76): the store's state, each slot's rows, and — where
 /// the store has ways in and only its recovery key opens it here — that line. A store whose
 /// lock state is not settled (a change in progress, or one that did not finish) is said to be
-/// just that: what was writing it, and when it will end, is not known here.
-fn list_text(r: &LockReport) -> String {
+/// just that: what was writing it, and when it will end, is not known here. A rotating store
+/// says what its lock observes (WI-1024): a key change running right now gets retry words
+/// only; a confirmed-free one that the earlier change did not finish, and what finishes it;
+/// an observation that could not be made carries its own refusal — never read as either
+/// state.
+fn list_text(r: &LockReport, key_change: Option<&apprafter_core::lock::KeyChangeState>) -> String {
+    use apprafter_core::lock::KeyChangeState;
     let store = printable(&r.store);
     let mut out = match r.mode {
         SecretsMode::Files => {
@@ -71,11 +79,27 @@ fn list_text(r: &LockReport) -> String {
              finish: try again once it ends, or `apprafter lock off` to put the secrets back \
              in files:\n"
         ),
-        SecretsMode::Rotating => format!(
-            "Slots of the target store at {store} — a key change is in progress or did not \
-             finish: try again once it ends, or `apprafter lock off` to return the secrets to \
-             files:\n"
-        ),
+        SecretsMode::Rotating => match key_change {
+            Some(KeyChangeState::Running) => format!(
+                "Slots of the target store at {store} — a key change is running right now: \
+                 check again once it ends:\n"
+            ),
+            Some(KeyChangeState::Interrupted) => format!(
+                "Slots of the target store at {store} — an earlier key change (`apprafter \
+                 lock rekey` or `apprafter lock recovery`) did not finish: run either \
+                 again, or `apprafter lock off` to return the secrets to files:\n"
+            ),
+            other => {
+                let why = match other {
+                    Some(KeyChangeState::Uncheckable(e)) => format!(" ({e})"),
+                    _ => String::new(),
+                };
+                format!(
+                    "Slots of the target store at {store} — cannot tell whether a key change \
+                     is running{why}:\n"
+                )
+            }
+        },
     };
     for row in slot_rows(&r.slots, "  ") {
         out.push_str(&row);
@@ -256,33 +280,39 @@ mod tests {
     /// files has no slots.
     #[test]
     fn the_list_says_the_state_and_when_only_the_recovery_key_opens_here() {
-        let open_here = list_text(&report(
-            SecretsMode::Locked,
-            vec![account(Vec::new(), None), key()],
-        ));
+        let open_here = list_text(
+            &report(
+                SecretsMode::Locked,
+                vec![account(Vec::new(), None), key()],
+            ),
+            None,
+        );
         assert!(
             open_here.starts_with("Slots of the target store at ~/.config/apprafter:\n"),
             "{open_here}"
         );
         assert!(!open_here.contains(ONLY_KEY_LISTED), "{open_here}");
-        let elsewhere = list_text(&report(
-            SecretsMode::Locked,
-            vec![
-                account(
-                    vec![SlotNote::OsPasswordOtherComputer],
-                    Some(SlotRefusalView::GestureNotHere),
-                ),
-                key(),
-            ],
-        ));
+        let elsewhere = list_text(
+            &report(
+                SecretsMode::Locked,
+                vec![
+                    account(
+                        vec![SlotNote::OsPasswordOtherComputer],
+                        Some(SlotRefusalView::GestureNotHere),
+                    ),
+                    key(),
+                ],
+            ),
+            None,
+        );
         assert!(elsewhere.ends_with(ONLY_KEY_LISTED), "{elsewhere}");
-        let files = list_text(&report(SecretsMode::Files, Vec::new()));
+        let files = list_text(&report(SecretsMode::Files, Vec::new()), None);
         assert_eq!(
             files,
             "The target store at ~/.config/apprafter is not locked: its secrets are in files, \
              so it has no slots. `apprafter lock on` protects them.\n"
         );
-        let locking = list_text(&report(SecretsMode::Locking, vec![key()]));
+        let locking = list_text(&report(SecretsMode::Locking, vec![key()]), None);
         assert!(
             locking.contains("a lock change is in progress or did not finish"),
             "{locking}"
@@ -291,36 +321,90 @@ mod tests {
             !locking.contains("an earlier"),
             "an unsettled state is never attributed to an earlier run: {locking}"
         );
-        let unlocking = list_text(&report(SecretsMode::Unlocking, vec![key()]));
+        let unlocking = list_text(&report(SecretsMode::Unlocking, vec![key()]), None);
         assert!(
             unlocking.contains("an unlock is in progress or did not finish"),
             "{unlocking}"
         );
     }
 
-    /// A rotating store says its state first — the commands that began such a change are not
-    /// this branch's, so none is named — then its rows.
+    /// A rotating store says what its lock observes (WI-1024) — a held writer retry words
+    /// only, a confirmed-free store that the earlier change did not finish and what
+    /// finishes it, a refused probe its own refusal and never either state — then its
+    /// rows.
     #[test]
     fn a_rotating_store_names_its_state_then_its_rows() {
-        let rotating = list_text(&report(
-            SecretsMode::Rotating,
-            vec![account(Vec::new(), None), key()],
-        ));
-        assert!(
-            rotating.starts_with(
-                "Slots of the target store at ~/.config/apprafter — a key change is in \
-                 progress or did not finish: try again once it ends, or `apprafter lock off` \
-                 to return the secrets to files:\n"
+        use apprafter_core::lock::KeyChangeState;
+        let store = "~/.config/apprafter";
+        let interrupted = list_text(
+            &report(
+                SecretsMode::Rotating,
+                vec![account(Vec::new(), None), key()],
             ),
-            "{rotating}"
+            Some(&KeyChangeState::Interrupted),
         );
-        assert!(rotating.contains("slot 3a4b5c6d  account password of walker on box-a\n"));
-        assert!(rotating.ends_with("slot 7e8f9a0b  recovery key\n"));
-        for not_shipped in ["lock rekey", "lock recovery"] {
-            assert!(
-                !rotating.contains(not_shipped),
-                "`{not_shipped}` is not shipped: {rotating}"
-            );
-        }
+        assert!(
+            interrupted.starts_with(
+                "Slots of the target store at ~/.config/apprafter — an earlier key change \
+                 (`apprafter lock rekey` or `apprafter lock recovery`) did not finish: run \
+                 either again, or `apprafter lock off` to return the secrets to files:\n"
+            ),
+            "{interrupted}"
+        );
+        assert!(interrupted.contains("slot 3a4b5c6d  account password of walker on box-a\n"));
+        assert!(interrupted.ends_with("slot 7e8f9a0b  recovery key\n"));
+        let running = list_text(
+            &report(
+                SecretsMode::Rotating,
+                vec![account(Vec::new(), None), key()],
+            ),
+            Some(&KeyChangeState::Running),
+        );
+        assert!(
+            running.starts_with(
+                "Slots of the target store at ~/.config/apprafter — a key change is running \
+                 right now: check again once it ends:\n"
+            ),
+            "{running}"
+        );
+        assert!(
+            !running.contains("did not finish") && !running.contains("lock off"),
+            "a running change is never given repair advice: {running}"
+        );
+        let uncheckable = list_text(
+            &report(
+                SecretsMode::Rotating,
+                vec![account(Vec::new(), None), key()],
+            ),
+            Some(&KeyChangeState::Uncheckable(cli_core::CliError::StoreNotPrivate {
+                path: "/s".into(),
+                problem: cli_core::error::StoreFolderProblem::WritableByOthers,
+            })),
+        );
+        assert!(
+            uncheckable.starts_with(
+                "Slots of the target store at ~/.config/apprafter — cannot tell whether a key \
+                 change is running (other accounts can write to /s"
+            ),
+            "{uncheckable}"
+        );
+        assert!(
+            !uncheckable.contains("did not finish") && !uncheckable.contains("running right now"),
+            "an uncheckable store is never read as either state: {uncheckable}"
+        );
+        let unobserved = list_text(
+            &report(
+                SecretsMode::Rotating,
+                vec![account(Vec::new(), None), key()],
+            ),
+            None,
+        );
+        assert!(
+            unobserved.starts_with(
+                "Slots of the target store at ~/.config/apprafter — cannot tell whether a key \
+                 change is running:\n"
+            ),
+            "{unobserved}"
+        );
     }
 }

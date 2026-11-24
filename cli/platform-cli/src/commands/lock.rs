@@ -1137,7 +1137,10 @@ pub(crate) fn status() -> miette::Result<()> {
     let facts = crate::vault_access::slot_facts();
     let lock_report =
         apprafter_core::lock::status(&ctx, window, &client, &*facts).map_err(report)?;
-    print!("{}", render_status(&lock_report));
+    // One typed observation beside the read-only report (WI-1024): the lock is asked only
+    // where the store reads `secrets: rotating`, zero-wait, never a secret.
+    let key_change = apprafter_core::lock::key_change_state(&lock_report, &ctx.store());
+    print!("{}", render_status(&lock_report, key_change.as_ref()));
     Ok(())
 }
 
@@ -1390,8 +1393,13 @@ const AT_REST: &str = "The lock protects secrets at rest. While a command or the
 /// Where `lock status`'s slot rows start: under the values of its labelled lines.
 const STATUS_INDENT: &str = "                ";
 
-/// The `lock status` text (§3.13).
-pub(crate) fn render_status(r: &LockReport) -> String {
+/// The `lock status` text (§3.13). `key_change` is the lock's one typed observation beside
+/// the report (WI-1024): asked by the caller only where the report says `secrets: rotating`,
+/// `None` for every other mode.
+pub(crate) fn render_status(
+    r: &LockReport,
+    key_change: Option<&apprafter_core::lock::KeyChangeState>,
+) -> String {
     let mut lines = Vec::new();
     let targets = if r.targets.is_empty() {
         "no targets".to_string()
@@ -1402,7 +1410,7 @@ pub(crate) fn render_status(r: &LockReport) -> String {
         Some(id) => format!("Target store:   {} (id {id}; {targets})", r.store),
         None => format!("Target store:   {} ({targets})", r.store),
     });
-    lines.push(format!("Secrets:        {}", secrets_text(r)));
+    lines.push(format!("Secrets:        {}", secrets_text(r, key_change)));
     if r.mode != SecretsMode::Files {
         let slots: Vec<String> = r.slots.iter().map(slot_text).collect();
         lines.push(format!("Slots:          {}", slots.join(" · ")));
@@ -1439,7 +1447,10 @@ pub(crate) fn render_status(r: &LockReport) -> String {
     lines.iter().map(|l| format!("{l}\n")).collect()
 }
 
-fn secrets_text(r: &LockReport) -> String {
+fn secrets_text(
+    r: &LockReport,
+    key_change: Option<&apprafter_core::lock::KeyChangeState>,
+) -> String {
     match r.mode {
         SecretsMode::Files => {
             "in files — readable by any program running as you; `apprafter lock on` protects them"
@@ -1452,11 +1463,24 @@ fn secrets_text(r: &LockReport) -> String {
         SecretsMode::Unlocking => {
             "unlocking — an earlier `apprafter lock off` did not finish: run it again".into()
         }
-        SecretsMode::Rotating => "rotating — an earlier key change (`apprafter lock rekey` or \
-                                  `apprafter lock recovery`) did not finish: run either \
-                                  again, or `apprafter lock off` to return the secrets to \
-                                  files"
-            .into(),
+        SecretsMode::Rotating => match key_change {
+            Some(apprafter_core::lock::KeyChangeState::Running) => {
+                "rotating — a key change is running right now: check again once it ends".into()
+            }
+            Some(apprafter_core::lock::KeyChangeState::Interrupted) => {
+                "rotating — an earlier key change (`apprafter lock rekey` or `apprafter lock \
+                 recovery`) did not finish: run either again, or `apprafter lock off` to \
+                 return the secrets to files"
+                    .into()
+            }
+            other => {
+                let why = match other {
+                    Some(apprafter_core::lock::KeyChangeState::Uncheckable(e)) => format!(" ({e})"),
+                    _ => String::new(),
+                };
+                format!("rotating — cannot tell whether a key change is running{why}")
+            }
+        },
     }
 }
 
@@ -2350,8 +2374,8 @@ mod tests {
 #[cfg(test)]
 mod status_render_tests {
     use apprafter_core::lock::{
-        HolderHardening, HolderUnavailableReason, LockReport, MachineLimit, SlotRefusalView,
-        SlotView, UnlockWindow,
+        HolderHardening, HolderUnavailableReason, KeyChangeState, LockReport, MachineLimit,
+        SlotRefusalView, SlotView, UnlockWindow,
     };
     use apprafter_core::secrets::{LockSlotKind, SecretsMode};
 
@@ -2434,7 +2458,7 @@ mod status_render_tests {
             ],
         );
         assert_eq!(
-            render_status(&r),
+            render_status(&r, None),
             text(&[
                 "Target store:   ~/.config/apprafter (id 3f9c0a1b7d2e4c56; targets: prod, staging)",
                 "Secrets:        locked — in the vault, opened by a password or the recovery key",
@@ -2484,13 +2508,13 @@ mod status_render_tests {
                 "This terminal:  unlocked, 42 s left (a window lasts 1 min, restarted by each command that uses it); its holder is apprafter 0.0.1\n",
             ),
         ] {
-            let got = render_status(&locked(window.clone(), vec![]));
+            let got = render_status(&locked(window.clone(), vec![]), None);
             assert!(got.contains(line), "{window:?}:\n{got}");
         }
         let weak = render_status(&locked(
             open(60, 5, env!("CARGO_PKG_VERSION"), false),
             vec![],
-        ));
+        ), None);
         assert!(
             weak.contains(
                 "  ⚠ The unlock window's key is less protected than usual: its memory is not locked against paging\n"
@@ -2499,17 +2523,17 @@ mod status_render_tests {
         );
         let mut refused = locked(UnlockWindow::Closed, vec![]);
         refused.slots[0].refused = Some(SlotRefusalView::KdfTooWeak);
-        assert!(render_status(&refused).contains(
+        assert!(render_status(&refused, None).contains(
             "Slots:          lock password (refused by this build: kdf_too_weak) · recovery key\n"
         ));
-        assert!(render_status(&locked(UnlockWindow::Closed, vec![]))
+        assert!(render_status(&locked(UnlockWindow::Closed, vec![]), None)
             .contains("This computer:  nothing to report\n"));
         let fallback = render_status(&locked(
             UnlockWindow::Closed,
             vec![MachineLimit::RuntimeDirFallback {
                 path: "/s/run".into(),
             }],
-        ));
+        ), None);
         assert!(
             fallback.contains(
                 "This terminal:  no unlock window (holder base: /s/run, XDG_RUNTIME_DIR is not set)\n"
@@ -2530,7 +2554,7 @@ mod status_render_tests {
         let mut r = locked(UnlockWindow::Closed, vec![]);
         r.slots[0].refused = Some(SlotRefusalView::KdfTooWeak);
         r.slots[0].notes = vec![apprafter_core::lock::SlotNote::ManagesStore];
-        let got = render_status(&r);
+        let got = render_status(&r, None);
         assert!(
             got.contains(
                 "Slots:          lock password (refused by this build: kdf_too_weak) · recovery \
@@ -2554,7 +2578,7 @@ mod status_render_tests {
         files.mode = SecretsMode::Files;
         files.store_id = None;
         files.slots = vec![];
-        let got = render_status(&files);
+        let got = render_status(&files, None);
         assert!(
             got.starts_with("Target store:   ~/.config/apprafter (targets: prod, staging)\n"),
             "{got}"
@@ -2568,19 +2592,61 @@ mod status_render_tests {
         );
         let mut locking = locked(UnlockWindow::Closed, vec![]);
         locking.mode = SecretsMode::Locking;
-        assert!(render_status(&locking).contains(
+        assert!(render_status(&locking, None).contains(
             "Secrets:        locking — an earlier `apprafter lock on` did not finish: run it again, or `apprafter lock off` to back out\n"
         ));
         let mut unlocking = locked(UnlockWindow::Closed, vec![]);
         unlocking.mode = SecretsMode::Unlocking;
-        assert!(render_status(&unlocking).contains(
+        assert!(render_status(&unlocking, None).contains(
             "Secrets:        unlocking — an earlier `apprafter lock off` did not finish: run it again\n"
         ));
         let mut rotating = locked(UnlockWindow::Closed, vec![]);
         rotating.mode = SecretsMode::Rotating;
-        assert!(render_status(&rotating).contains(
+        // The observation the report carried (WI-1024): held writer — retry words only,
+        // never the interrupted repair advice; confirmed free — the interrupted line, as
+        // before; an observation that could not be made — its own refusal, never either
+        // state. Without an observation nothing is inferred either.
+        assert!(render_status(&rotating, Some(&KeyChangeState::Interrupted)).contains(
             "Secrets:        rotating — an earlier key change (`apprafter lock rekey` or `apprafter lock recovery`) did not finish: run either again, or `apprafter lock off` to return the secrets to files\n"
         ));
+        let running = render_status(&rotating, Some(&KeyChangeState::Running));
+        assert!(
+            running.contains(
+                "Secrets:        rotating — a key change is running right now: check again once it ends\n"
+            ),
+            "{running}"
+        );
+        assert!(
+            !running.contains("did not finish") && !running.contains("lock off"),
+            "a running change is never given recovery advice: {running}"
+        );
+        let uncheckable = render_status(
+            &rotating,
+            Some(&KeyChangeState::Uncheckable(
+                cli_core::CliError::StoreNotPrivate {
+                    path: "/s".into(),
+                    problem: cli_core::error::StoreFolderProblem::WritableByOthers,
+                },
+            )),
+        );
+        assert!(
+            uncheckable.contains(
+                "Secrets:        rotating — cannot tell whether a key change is running (other accounts can write to /s"
+            )
+                && uncheckable.contains("until that is fixed)\n"),
+            "{uncheckable}"
+        );
+        assert!(
+            !uncheckable.contains("did not finish") && !uncheckable.contains("running right now"),
+            "an uncheckable store is never read as either state: {uncheckable}"
+        );
+        let unobserved = render_status(&rotating, None);
+        assert!(
+            unobserved.contains(
+                "Secrets:        rotating — cannot tell whether a key change is running\n"
+            ),
+            "{unobserved}"
+        );
     }
 }
 

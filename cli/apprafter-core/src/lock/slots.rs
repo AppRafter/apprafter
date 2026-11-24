@@ -36,7 +36,7 @@ use super::facts::{MachineFact, SlotFacts};
 use super::faults::{self, FaultPoint};
 use super::on::{change, title, vault_err};
 use super::open::{OpenedVault, PasswordAdvice};
-use super::{SlotNote, SlotRef, SlotView};
+use super::{LockReport, SlotNote, SlotRef, SlotView};
 use crate::context::{Context, SecretString};
 use crate::error::{CoreError, CoreResult};
 use crate::op::{ChangeAction, Outcome, Plan, PlanClass};
@@ -542,6 +542,47 @@ pub(crate) fn key_change_running(store: &TargetStorePaths) -> cli_core::Result<b
     Ok(StoreLock::holder_now(store)? == cli_core::target::LockHolder::AnotherProcess)
 }
 
+/// What a read-only surface reports of a store whose `store.yaml` reads `secrets: rotating`
+/// (WI-1024): the one typed, non-secret, nonblocking observation behind
+/// [`key_change_refusal`], carried to `status`'s secrets line, `lock status` and
+/// `lock slot list` next to their read-only [`LockReport`] — never inside it, whose wire
+/// shape is frozen for the desktop (D.4a c2). The probe is [`key_change_running`]'s — one
+/// reader of the sentinel, so the surfaces and the refusals can never disagree (T73): a
+/// held write lock is a key change running right now, a free one an earlier change that
+/// did not finish, and the probe's own refusals are carried as themselves — never read as
+/// either state.
+#[derive(Debug)]
+pub enum KeyChangeState {
+    /// Another process holds the store's write lock: a key change is running right now.
+    Running,
+    /// The write lock is free: no change is running, so the store's `secrets: rotating` is
+    /// an earlier key change that did not finish.
+    Interrupted,
+    /// The observation could not be made — a store another account can change, or a
+    /// sentinel that cannot be asked — carried as its own refusal.
+    Uncheckable(CliError),
+}
+
+/// The observation a surface reports beside its read-only [`LockReport`] (WI-1024): `None`
+/// for every mode but [`SecretsMode::Rotating`] — no other mode probes this lock.
+pub fn key_change_state(
+    report: &LockReport,
+    store: &TargetStorePaths,
+) -> Option<KeyChangeState> {
+    (report.mode == SecretsMode::Rotating).then(|| observed(store))
+}
+
+/// [`KeyChangeState`] without a report at hand: [`key_change_running`]'s answer, typed.
+/// The bool probe stays the one reader of the sentinel — this classifies, it never asks
+/// again (WI-1024).
+fn observed(store: &TargetStorePaths) -> KeyChangeState {
+    match key_change_running(store) {
+        Ok(true) => KeyChangeState::Running,
+        Ok(false) => KeyChangeState::Interrupted,
+        Err(e) => KeyChangeState::Uncheckable(e),
+    }
+}
+
 /// The refusal a reader or a lock flow meets on a store whose `store.yaml` reads
 /// `secrets: rotating` (WI-1005, B84 c): while another process holds the store's write
 /// lock, a key change is running — typed `key_change_running`, retry when it has
@@ -552,17 +593,19 @@ pub(crate) fn key_change_running(store: &TargetStorePaths) -> cli_core::Result<b
 ///
 /// Public as the client adapter (WI-1020): a client flow that has read the store's mode
 /// as `Rotating` asks here, and never re-probes the lock itself — the zero-wait probe and
-/// its refusals stay this crate's (`key_change_running` is crate-private).
+/// its refusals stay this crate's (`key_change_running` is crate-private). The reporting
+/// surfaces ask the same probe through [`key_change_state`] instead, whose answer is
+/// words, not a refusal (WI-1024).
 pub fn key_change_refusal(store: &TargetStorePaths) -> CliError {
-    match StoreLock::holder_now(store) {
-        Ok(cli_core::target::LockHolder::AnotherProcess) => CliError::KeyChangeRunning {
+    match observed(store) {
+        KeyChangeState::Running => CliError::KeyChangeRunning {
             store: store.root().to_path_buf(),
         },
-        Ok(_) => CliError::LockIncomplete {
+        KeyChangeState::Interrupted => CliError::LockIncomplete {
             store: store.root().to_path_buf(),
             phase: LockPhase::Rotating,
         },
-        Err(e) => e,
+        KeyChangeState::Uncheckable(e) => e,
     }
 }
 
@@ -818,5 +861,140 @@ fn remains_line(
             "on this computer the store then opens only with the recovery key; it opens \
              with: {labels}"
         )
+    }
+}
+
+#[cfg(test)]
+mod key_change_state_tests {
+    //! The one typed observation (WI-1024), against a store the test owns: the probe's
+    //! three answers, no store.yaml read at all — the mode gate lives in
+    //! [`super::key_change_state`], proved through its `None` for a non-rotating report.
+
+    use std::path::Path;
+
+    use super::super::status;
+    use super::*;
+    use crate::context::Context;
+    use crate::lock::{UnlockWindow, UnknownFacts};
+    use crate::secrets::testing::locked_store;
+
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A scratch store's paths, its context beside it (`status`'s report wants one).
+    fn scratch() -> (tempfile::TempDir, TargetStorePaths) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TargetStorePaths::for_root(dir.path().join("store"));
+        locked_store(store.root(), &[("prod", None)]);
+        (dir, store)
+    }
+
+    /// A report over `root`'s store, mode as given: `key_change_state` probes only where
+    /// the report says `rotating` — no other mode asks the sentinel anything.
+    fn report(dir: &Path, mode: SecretsMode) -> crate::lock::LockReport {
+        let ctx = Context::for_desktop(dir.join("store"), "http://127.0.0.1:1");
+        let client = crate::lock::limits::LimitClient::Cli {
+            terminal: None,
+            ssh: crate::lock::limits::SshFacts::default(),
+        };
+        let mut r = status::status(&ctx, UnlockWindow::Closed, &client, &UnknownFacts).unwrap();
+        r.mode = mode;
+        r
+    }
+
+    /// A store nobody holds is an interrupted key change: the sentinel answers free.
+    #[test]
+    fn a_free_lock_is_interrupted() {
+        let (_dir, store) = scratch();
+        assert!(matches!(
+            observed(&store),
+            KeyChangeState::Interrupted
+        ));
+    }
+
+    /// A store this thread holds is its own holder's business — `ThisThread` is never a
+    /// running key change (B84 c: a flow under its own lock is not refused as one).
+    #[test]
+    fn this_threads_own_lock_is_interrupted_too() {
+        let (_dir, store) = scratch();
+        let held = StoreLock::exclusive(&store).unwrap();
+        assert!(matches!(
+            observed(&store),
+            KeyChangeState::Interrupted
+        ));
+        drop(held);
+        assert!(matches!(
+            observed(&store),
+            KeyChangeState::Interrupted
+        ));
+    }
+
+    /// Another process holding the write lock is a key change running right now — here
+    /// another thread of this test, whose lock of the same sentinel conflicts (flock).
+    #[test]
+    fn another_holders_lock_is_running() {
+        let (_dir, store) = scratch();
+        let holder = std::thread::spawn({
+            let sentinel = store.lock_file();
+            move || {
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(sentinel)
+                    .unwrap();
+                file.try_lock().unwrap();
+                file
+            }
+        });
+        let held = holder.join().unwrap();
+        assert!(matches!(observed(&store), KeyChangeState::Running));
+        drop(held);
+        assert!(matches!(
+            observed(&store),
+            KeyChangeState::Interrupted
+        ));
+    }
+
+    /// The probe's own refusal is carried, never read as a state: a store other accounts
+    /// can write is `store_not_private` in the observation (Unix, the mode is this test's).
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_probe_is_uncheckable_never_a_state() {
+        let (_dir, store) = scratch();
+        std::fs::set_permissions(store.root(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(matches!(
+            observed(&store),
+            KeyChangeState::Uncheckable(cli_core::CliError::StoreNotPrivate {
+                problem: cli_core::error::StoreFolderProblem::WritableByOthers,
+                ..
+            })
+        ));
+        std::fs::set_permissions(store.root(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(
+            observed(&store),
+            KeyChangeState::Interrupted
+        ));
+    }
+
+    /// The report gate: only a rotating report observes; every other mode probes nothing.
+    #[test]
+    fn only_a_rotating_report_observes() {
+        let (dir, store) = scratch();
+        for mode in [
+            SecretsMode::Files,
+            SecretsMode::Locked,
+            SecretsMode::Locking,
+            SecretsMode::Unlocking,
+        ] {
+            assert!(matches!(
+                key_change_state(&report(dir.path(), mode), &store),
+                None
+            ));
+        }
+        assert!(matches!(
+            key_change_state(&report(dir.path(), SecretsMode::Rotating), &store),
+            Some(KeyChangeState::Interrupted)
+        ));
     }
 }

@@ -84,8 +84,15 @@ pub fn run() -> Result<()> {
         println!("{line}");
     }
     // D.4a T66, T73: where this store keeps its secrets, and this terminal's window. Never a
-    // prompt; the cluster half below asks as every cluster command does.
-    println!("{}", secrets_line(read_lock_report()));
+    // prompt; the cluster half below asks as every cluster command does. Beside the report,
+    // one typed observation of the lock when the store reads `secrets: rotating` (WI-1024):
+    // the same zero-wait probe the refusals classify, never a wait, never a secret.
+    let report = read_lock_report();
+    let key_change = match &report {
+        Ok(r) => apprafter_core::lock::key_change_state(r, &resolved.store),
+        Err(_) => None,
+    };
+    println!("{}", secrets_line(report, key_change.as_ref()));
 
     // The local half is already on screen, so from here every failure is
     // reported in place rather than returned. `?` on any of these would
@@ -245,8 +252,14 @@ fn read_lock_report() -> std::result::Result<LockReport, String> {
 
 /// The `secrets:` line under the header (D.4a §3.13): files, locked with its slots and this
 /// terminal's window, an interrupted lock (warn-styled), or why it cannot be read — a failed
-/// read never reads as a state.
-pub(crate) fn secrets_line(report: std::result::Result<LockReport, String>) -> String {
+/// read never reads as a state. A `secrets: rotating` store says what its lock observes
+/// (WI-1024): a key change running right now gets retry words only, an interrupted one the
+/// recovery advice as before, and an observation that could not be made carries its own
+/// refusal — never read as either state.
+pub(crate) fn secrets_line(
+    report: std::result::Result<LockReport, String>,
+    key_change: Option<&apprafter_core::lock::KeyChangeState>,
+) -> String {
     match report {
         Ok(r) => match r.mode {
             SecretsMode::Files => {
@@ -264,11 +277,28 @@ pub(crate) fn secrets_line(report: std::result::Result<LockReport, String>) -> S
             SecretsMode::Unlocking => cli_core::style::warn(
                 "  secrets:  an earlier `apprafter lock off` did not finish — run it again",
             ),
-            SecretsMode::Rotating => cli_core::style::warn(
-                "  secrets:  an earlier key change (`apprafter lock rekey` or `apprafter lock \
-                 recovery`) did not finish — run either again, or `apprafter lock off` to \
-                 return the secrets to files",
-            ),
+            SecretsMode::Rotating => match key_change {
+                Some(apprafter_core::lock::KeyChangeState::Running) => cli_core::style::warn(
+                    "  secrets:  a key change is running right now — check again once it ends",
+                ),
+                Some(apprafter_core::lock::KeyChangeState::Interrupted) => cli_core::style::warn(
+                    "  secrets:  an earlier key change (`apprafter lock rekey` or \
+                     `apprafter lock recovery`) did not finish — run either again, or \
+                     `apprafter lock off` to return the secrets to files",
+                ),
+                other => {
+                    let why = match other {
+                        Some(apprafter_core::lock::KeyChangeState::Uncheckable(e)) => {
+                            format!(" ({e})")
+                        }
+                        _ => String::new(),
+                    };
+                    cli_core::style::warn(&format!(
+                        "  secrets:  cannot tell whether a key change is running{why} — \
+                         `apprafter doctor` says more"
+                    ))
+                }
+            },
         },
         Err(why) => cannot_be_read(&why),
     }
@@ -473,9 +503,13 @@ mod tests {
     }
 
     /// D.4a §3.13: the `secrets:` line in every state; never a secret, never the vault.
+    /// A rotating store says what its lock observes (WI-1024): held writer — retry words
+    /// only; confirmed free — the interrupted advice; a refused probe — the refusal itself,
+    /// never either state.
     #[test]
     fn the_secrets_line_says_where_the_secrets_are() {
         use apprafter_core::lock::HolderHardening;
+        use apprafter_core::lock::KeyChangeState;
         use apprafter_core::secrets::SecretsMode as M;
         let open = UnlockWindow::Open {
             left_secs: 170,
@@ -489,30 +523,68 @@ mod tests {
                 process_dacl: None,
             },
         };
+        let line = |mode, key_change: Option<&KeyChangeState>| {
+            secrets_line(Ok(report(mode, UnlockWindow::Closed)), key_change)
+        };
         assert_eq!(
-            secrets_line(Ok(report(M::Files, UnlockWindow::NoTerminal))),
+            secrets_line(
+                Ok(report(M::Files, UnlockWindow::NoTerminal)),
+                None
+            ),
             "  secrets:  in files (readable by any program running as you)"
         );
         assert_eq!(
-            secrets_line(Ok(report(M::Locked, open))),
+            secrets_line(Ok(report(M::Locked, open)), None),
             "  secrets:  locked (password, recovery key) · unlocked in this terminal, 3 min left"
         );
         assert_eq!(
-            secrets_line(Ok(report(M::Locked, UnlockWindow::Closed))),
+            line(M::Locked, None),
             "  secrets:  locked (password, recovery key) · no unlock window in this terminal"
         );
-        assert!(secrets_line(Ok(report(M::Locking, UnlockWindow::Closed)))
+        assert!(line(M::Locking, None)
             .contains("an earlier `apprafter lock on` did not finish — run it again, or `apprafter lock off` to back out"));
-        assert!(secrets_line(Ok(report(M::Unlocking, UnlockWindow::Closed)))
+        assert!(line(M::Unlocking, None)
             .contains("an earlier `apprafter lock off` did not finish — run it again"));
         assert!(
-            secrets_line(Ok(report(M::Rotating, UnlockWindow::Closed))).contains(
+            line(M::Rotating, Some(&KeyChangeState::Interrupted)).contains(
                 "an earlier key change (`apprafter lock rekey` or `apprafter lock recovery`) did \
              not finish — run either again, or `apprafter lock off` to return the secrets to \
              files"
             )
         );
-        let unreadable = secrets_line(Err("the vault /s/vault is damaged: x".into()));
+        let running = line(M::Rotating, Some(&KeyChangeState::Running));
+        assert_eq!(
+            running,
+            "  secrets:  a key change is running right now — check again once it ends"
+        );
+        assert!(
+            !running.contains("did not finish") && !running.contains("lock off"),
+            "a running change is never given recovery advice: {running}"
+        );
+        let uncheckable = line(
+            M::Rotating,
+            Some(&KeyChangeState::Uncheckable(CliError::Other(
+                "the store is not private".into(),
+            ))),
+        );
+        assert_eq!(
+            uncheckable,
+            "  secrets:  cannot tell whether a key change is running (the store is not \
+             private) — `apprafter doctor` says more"
+        );
+        assert!(
+            !uncheckable.contains("did not finish") && !uncheckable.contains("running right now"),
+            "an uncheckable store is never read as either state: {uncheckable}"
+        );
+        let unobserved = line(M::Rotating, None);
+        assert_eq!(
+            unobserved,
+            "  secrets:  cannot tell whether a key change is running — `apprafter doctor` says more"
+        );
+        let unreadable = secrets_line(
+            Err("the vault /s/vault is damaged: x".into()),
+            None,
+        );
         assert!(
             unreadable.contains("cannot be read (the vault /s/vault is damaged: x)"),
             "{unreadable}"

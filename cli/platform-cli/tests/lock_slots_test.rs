@@ -378,25 +378,27 @@ fn an_unfinished_lock_change_is_said_without_saying_what_wrote_it() {
     check_stdout("lock/slot_list_locking", &sp, code, &out);
 }
 
-/// An unfinished key change's store: the state said first, naming no command of a key change —
-/// none is this branch's — then the vault's rows.
+/// An interrupted key change's store: the state said first — what did not finish, and the
+/// commands that finish it or return the secrets to files — then the vault's rows.
 #[test]
-fn an_unfinished_key_change_is_said_without_naming_its_commands() {
+fn an_interrupted_key_change_says_what_did_not_finish_and_what_finishes_it() {
     let sp = Spawn::new();
     let made = locked(&sp);
     flip_mode(&sp, SecretsMode::Rotating, Some(made.vault_id));
     let (code, out, err) = run(&sp, &["lock", "slot", "list"]);
     assert_eq!(code, Some(0), "{err}");
     assert!(
-        out.contains("a key change is in progress or did not finish"),
+        out.contains(
+            "an earlier key change (`apprafter lock rekey` or `apprafter lock recovery`) \
+             did not finish: run either again, or `apprafter lock off` to return the \
+             secrets to files"
+        ),
         "{out}"
     );
-    for not_shipped in ["lock rekey", "lock recovery"] {
-        assert!(
-            !out.contains(not_shipped),
-            "`{not_shipped}` is not this branch's: {out}"
-        );
-    }
+    assert!(
+        !out.contains("is in progress"),
+        "the lock is free, so no change is in progress: {out}"
+    );
     check_stdout("lock/slot_list_rotating", &sp, code, &out);
 }
 
