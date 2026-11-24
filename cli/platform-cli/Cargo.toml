@@ -54,6 +54,16 @@ name              = "lock_slots_test"
 path              = "tests/lock_slots_test.rs"
 required-features = ["test-os-slots"]
 
+# D.4b-e2: the key-change verbs' PTY walks (WI-1023) — `lock rekey`, `lock recovery`, and the
+# finish of a genuinely interrupted change over the core's stopped-store fixture. One explicit
+# test binary: its `interrupted` submodule lives at tests/lock_rotate_test/, which Cargo
+# resolves only for a target declared this way. No feature gate: the stores are made by the
+# binary itself or by the fixture over the build's own policy, so plain and feature builds
+# both run it.
+[[test]]
+name = "lock_rotate_test"
+path = "tests/lock_rotate_test.rs"
+
 [features]
 tool-stand-in = []
 # D.4b B15, B16 (dev-only): the account-password check and this computer's facts come from the

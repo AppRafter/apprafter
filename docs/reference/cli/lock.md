@@ -20,6 +20,8 @@ Subcommands:
 - [`apprafter lock now`](#apprafter-lock-now) — End the unlock window in this terminal now.
 - [`apprafter lock off`](#apprafter-lock-off) — Put this target store's secrets back on disk in clear — readable by any program running as you — and delete the vault.
 - [`apprafter lock on`](#apprafter-lock-on) — Move this target store's secrets into an encrypted vault: its targets' Hetzner tokens, a new age key of its own, and the cached kubeconfigs and Argo CD passwords re-encrypted to it.
+- [`apprafter lock recovery`](#apprafter-lock-recovery) — Make a new recovery key for this locked target store, keeping its lock password.
+- [`apprafter lock rekey`](#apprafter-lock-rekey) — Replace the keys of this locked target store: a new lock password where it has one, and — typed to keep it, or newly made — a recovery key.
 - [`apprafter lock slot`](#apprafter-lock-slot) — The ways this locked target store opens — its slots: list them.
 - [`apprafter lock status`](#apprafter-lock-status) — Whether this target store is locked, how it opens (its slots), the unlock window left in this terminal, and what this computer lets other programs running as you do
 
@@ -70,6 +72,34 @@ Examples:
 apprafter lock on
 apprafter lock on --lock-password
 apprafter lock on --timeout 15
+```
+
+## `apprafter lock recovery`
+
+Make a new recovery key for this locked target store, keeping its lock password. Shows every slot's planned fate first, and asks for a fresh secret of the store even inside an unlock window. Also finishes an interrupted key change instead of starting a second one
+
+```text
+Usage: apprafter lock recovery
+```
+
+Examples:
+
+```sh
+apprafter lock recovery
+```
+
+## `apprafter lock rekey`
+
+Replace the keys of this locked target store: a new lock password where it has one, and — typed to keep it, or newly made — a recovery key. Shows every slot's planned fate first, and asks for a fresh secret of the store even inside an unlock window. Also finishes an interrupted key change instead of starting a second one
+
+```text
+Usage: apprafter lock rekey
+```
+
+Examples:
+
+```sh
+apprafter lock rekey
 ```
 
 ## `apprafter lock slot`

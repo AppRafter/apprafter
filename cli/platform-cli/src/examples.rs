@@ -404,6 +404,14 @@ pub const EXAMPLES: &[CommandExamples] = &[
         ],
     },
     CommandExamples {
+        path: &["lock", "recovery"],
+        lines: &["apprafter lock recovery"],
+    },
+    CommandExamples {
+        path: &["lock", "rekey"],
+        lines: &["apprafter lock rekey"],
+    },
+    CommandExamples {
         path: &["lock", "slot", "list"],
         lines: &["apprafter lock slot list"],
     },

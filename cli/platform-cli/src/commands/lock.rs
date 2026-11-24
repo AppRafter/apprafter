@@ -45,22 +45,22 @@ use crate::vault_access::{ask_and_open_saying, prompt_refusal, sentence, ATTEMPT
 use crate::{holder_window, limits_client};
 
 /// C11.
-const REPEAT: &str = "Repeat the lock password: ";
+pub(crate) const REPEAT: &str = "Repeat the lock password: ";
 /// C12.
-const DIFFER: &str = "The two passwords differ. Try again.\n";
+pub(crate) const DIFFER: &str = "The two passwords differ. Try again.\n";
 /// O2: the two refusals that replace a minimum.
-const EMPTY: &str = "The lock password cannot be empty.\n";
+pub(crate) const EMPTY: &str = "The lock password cannot be empty.\n";
 const KEY_SHAPED_REFUSED: &str = "That has the shape of a recovery key, so it would never be \
                                   tried as a password. Choose another.\n";
 /// O2: after C13.
 const ANYWAY: &str = "Use it anyway? [y/N] ";
 /// C15, as §3.11 amends it (O12).
-const CONFIRM: &str = "Type the recovery key to confirm you saved it (the \
+pub(crate) const CONFIRM: &str = "Type the recovery key to confirm you saved it (the \
                        `APPRAFTER-RECOVERY-KEY-1` prefix is optional): ";
 /// A resume's answer that is not the slot's secret (C29's resume form).
-const NOT_THE_PASSWORD: &str = "That is not the lock password of this store.\n";
-const NOT_THE_KEY: &str = "That is not the recovery key of this store.\n";
-const NOT_THE_ACCOUNT_PASSWORD: &str =
+pub(crate) const NOT_THE_PASSWORD: &str = "That is not the lock password of this store.\n";
+pub(crate) const NOT_THE_KEY: &str = "That is not the recovery key of this store.\n";
+pub(crate) const NOT_THE_ACCOUNT_PASSWORD: &str =
     "That is not the account password this store's slot on this computer was made with.\n";
 /// D.4b B55, B56 (d4b-e1a): the account password's check, said before its prompt.
 const ACCOUNT_CHECK_NOTE: &str = "Your account password is checked with the system once, now. \
@@ -98,6 +98,10 @@ const OPENS_WITHOUT_ACCOUNT_PASSWORD: &str = "It opens this store where your acc
                                               reinstall the system, or once this computer's \
                                               id changes. AppRafter cannot open a locked \
                                               store without one of its secrets.";
+/// B80, for a store of nothing but its recovery key (a key change on one): what the new key
+/// opens, where no typed way in remains.
+const OPENS_WITHOUT_ANYTHING_TYPED: &str = "It opens this store by itself: nothing else opens \
+     it. AppRafter cannot open a locked store without its recovery key.";
 /// D.4b (d4b-c3's Deviation 10, d4b-e1a): an interrupted run this AppRafter cannot finish, and
 /// its one way out.
 const CANNOT_FINISH: &str = "This AppRafter cannot finish that run: besides the recovery key, its \
@@ -133,6 +137,8 @@ pub(crate) fn run(action: LockCommand) -> miette::Result<()> {
             lock_password,
         } => on(&Terminal, timeout, lock_password),
         LockCommand::Off => off(&Terminal),
+        LockCommand::Rekey => super::lock_rotate::rotate(&Terminal, lock::RotateKind::Rekey),
+        LockCommand::Recovery => super::lock_rotate::rotate(&Terminal, lock::RotateKind::Recovery),
         LockCommand::Now => now(),
         LockCommand::Status => status(),
         LockCommand::Slot { action } => super::lock_slots::run(action),
@@ -140,7 +146,7 @@ pub(crate) fn run(action: LockCommand) -> miette::Result<()> {
 }
 
 /// The store root as the person reads it, and its targets in words.
-fn named(ctx: &Context) -> (String, String) {
+pub(crate) fn named(ctx: &Context) -> (String, String) {
     let shown = cli_core::paths::abbreviate_home(ctx.config_root(), ctx.home_dir());
     let names = cli_core::list_target_names(&ctx.store()).unwrap_or_default();
     let targets = if names.is_empty() {
@@ -153,7 +159,7 @@ fn named(ctx: &Context) -> (String, String) {
 
 /// The progress of a lock flow (surface C16): each stage as it starts, on stderr; notices and
 /// warnings as every command prints them.
-struct Progress;
+pub(crate) struct Progress;
 
 impl Reporter for Progress {
     fn report(&self, event: Event) {
@@ -330,7 +336,8 @@ fn off(asker: &dyn Asker) -> miette::Result<()> {
 /// it closed; or, rule 1, that its holder does not answer and could not be ended — the store
 /// goes back to files while that holder keeps the store's key until it is stopped. Never a
 /// reason to stop `lock off`: a holder that hung must not keep a person from leaving the lock.
-fn off_window_said(ended: CoreResult<holder_window::Ended>) -> Option<String> {
+/// A key change's arms say the same after their vault has changed (B38).
+pub(crate) fn off_window_said(ended: CoreResult<holder_window::Ended>) -> Option<String> {
     use holder_window::Ended;
     match ended {
         Ok(Ended::Closed | Ended::Stopped) => {
@@ -369,17 +376,11 @@ fn confirm_question(words: &SecretWords, shown: &str) -> String {
 /// — kept only on `y` / `yes` after C13's warning.
 fn new_password(asker: &dyn Asker, shown: &str) -> Result<SecretString, PromptError> {
     loop {
-        let password = asker.ask(&format!("New lock password for {shown}: "))?;
+        let password = asker.ask(&new_password_prompt(shown))?;
         let advice = match check_password(&password) {
             Ok(advice) => advice,
             Err(CoreError::LockPasswordRefused { reason }) => {
-                asker.tell(match reason {
-                    PasswordProblem::Empty => EMPTY,
-                    PasswordProblem::RecoveryKeyShape => KEY_SHAPED_REFUSED,
-                    PasswordProblem::TooLong { .. } => {
-                        "A lock password can be at most 1024 bytes long. Choose a shorter one.\n"
-                    }
-                })?;
+                asker.tell(password_problem_line(&reason))?;
                 continue;
             }
             Err(other) => {
@@ -393,12 +394,7 @@ fn new_password(asker: &dyn Asker, shown: &str) -> Result<SecretString, PromptEr
             continue;
         }
         if let Some(PasswordAdvice::Short { chars, recommended }) = advice {
-            asker.tell(&format!(
-                "This lock password has {chars} characters; {recommended} or more is \
-                 recommended. Anyone who copies this store's vault file, an AI agent running as \
-                 you included, can try passwords against it offline, as fast as their hardware \
-                 allows. A long phrase is easier to type and harder to guess.\n"
-            ))?;
+            asker.tell(&short_password_line(chars, recommended))?;
             let answer = asker.answer(ANYWAY)?;
             if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
                 continue;
@@ -408,16 +404,48 @@ fn new_password(asker: &dyn Asker, shown: &str) -> Result<SecretString, PromptEr
     }
 }
 
-/// C14 with O8's sentences: the key, shown once with its slot's id after B80's words, and
-/// what it opens — where the everyday slot does not (D.4b B70, B80).
-fn recovery_text(
+/// O2's question for a new lock password, naming the store (`lock on` here, `lock rekey`
+/// the same way).
+pub(crate) fn new_password_prompt(shown: &str) -> String {
+    format!("New lock password for {shown}: ")
+}
+
+/// What the vault refuses a new lock password for (O2, T62): the words `lock on` says and
+/// `lock rekey` says before it asks again.
+pub(crate) fn password_problem_line(problem: &PasswordProblem) -> &'static str {
+    match problem {
+        PasswordProblem::Empty => EMPTY,
+        PasswordProblem::RecoveryKeyShape => KEY_SHAPED_REFUSED,
+        PasswordProblem::TooLong { .. } => {
+            "A lock password can be at most 1024 bytes long. Choose a shorter one.\n"
+        }
+    }
+}
+
+/// O2's advice for a short lock password the run keeps (C13): `lock on` says it before
+/// `Use it anyway?`; `lock rekey` says it and keeps (S21 — said, never refused).
+pub(crate) fn short_password_line(chars: u32, recommended: u32) -> String {
+    format!(
+        "This lock password has {chars} characters; {recommended} or more is recommended. \
+         Anyone who copies this store's vault file, an AI agent running as you included, \
+         can try passwords against it offline, as fast as their hardware allows. A long \
+         phrase is easier to type and harder to guess.\n"
+    )
+}
+
+/// C14 with O8's sentences: the key, shown once with its slot's id after `head`'s words, and
+/// what it opens — where the everyday way in does not (D.4b B70, B80). `everyday` `None`:
+/// nothing typed remains, and the key opens the store by itself. `lock on` says
+/// [`KEY_VALID_WHEN`]; a key change says the core's valid-when-done notice.
+pub(crate) fn key_text(
+    head: &str,
     shown: &str,
     vault_shown: &str,
     key: &SecretString,
-    everyday: LockSlotKind,
+    everyday: Option<LockSlotKind>,
     slot: &str,
 ) -> Zeroizing<String> {
-    let mut text = Zeroizing::new(String::from(KEY_VALID_WHEN));
+    let mut text = Zeroizing::new(String::from(head));
     text.push_str(&format!(
         "Recovery key for {shown} · slot {slot} — shown only now; write the id on the paper \
          too:\n\n"
@@ -427,10 +455,10 @@ fn recovery_text(
         text.push_str(line);
         text.push('\n');
     }
-    let opens = if everyday == LockSlotKind::OsPassword {
-        OPENS_WITHOUT_ACCOUNT_PASSWORD
-    } else {
-        OPENS_WITHOUT_LOCK_PASSWORD
+    let opens = match everyday {
+        Some(LockSlotKind::OsPassword) => OPENS_WITHOUT_ACCOUNT_PASSWORD,
+        Some(_) => OPENS_WITHOUT_LOCK_PASSWORD,
+        None => OPENS_WITHOUT_ANYTHING_TYPED,
     };
     text.push_str(&format!(
         "\n{opens} Keep the recovery key somewhere other than this computer. The recovery key \
@@ -438,6 +466,24 @@ fn recovery_text(
          encrypted. Clear this screen once it is saved.\n"
     ));
     text
+}
+
+/// `lock on`'s recovery-key text: [`key_text`] under its own notice (C14).
+fn recovery_text(
+    shown: &str,
+    vault_shown: &str,
+    key: &SecretString,
+    everyday: LockSlotKind,
+    slot: &str,
+) -> Zeroizing<String> {
+    key_text(
+        KEY_VALID_WHEN,
+        shown,
+        vault_shown,
+        key,
+        Some(everyday),
+        slot,
+    )
 }
 
 /// The recovery key shown at the terminal, then typed back whole until it matches (T25, O12):
@@ -635,18 +681,23 @@ fn ask_slot(
     })
 }
 
-/// One plan line (surface C2–C6, C22): the action, what it acts on, the detail.
-fn plan_line(c: &PlannedChange) -> String {
+/// One plan line (surface C2–C6, C22; a key change's fates, B68): the action, what it acts
+/// on, the detail.
+pub(crate) fn plan_line(c: &PlannedChange) -> String {
     let action = match c.action {
         ChangeAction::Move => "move",
         ChangeAction::Create => "create",
         ChangeAction::Update => "update",
         ChangeAction::Delete => "delete",
         ChangeAction::Keep => "keep",
+        ChangeAction::Replace => "replace",
         _ => "change",
     };
     let what = match c.kind.as_str() {
         "Credentials" => format!("Hetzner token of `{}`", c.object),
+        // A key change's row for the caches as a whole (B65): the core's own words, not a
+        // target's name to wrap in quotes.
+        "Cache" if c.object == "cached secrets" => "cached secrets".to_string(),
         "Cache" => format!("cached secrets of `{}`", c.object),
         "AgeKey" if c.object == "this store" => "age key of this store".to_string(),
         "AgeKey" => format!("shared age key {}", c.object),
@@ -732,22 +783,34 @@ fn recovery_slot(plan: &Plan<LockOnPayload>) -> Option<String> {
     Some(text::short_id(&id.to_string()).to_owned())
 }
 
-/// What a command of a locked store asks for, by its everyday slot (C7, C16; D.4b B55).
-fn secret_words(everyday: LockSlotKind) -> &'static str {
+/// What a command of a locked store asks for, by its everyday slot (C7, C16; D.4b B55; a
+/// key change's outcome says the same, B68 — the recovery key where nothing typed remains).
+pub(crate) fn secret_words(everyday: LockSlotKind) -> &'static str {
     match everyday {
         LockSlotKind::OsPassword => "your account password or the recovery key",
         LockSlotKind::WindowsHello => "Windows Hello or the recovery key",
+        LockSlotKind::RecoveryKey => "the recovery key",
         _ => "the lock password or the recovery key",
     }
 }
 
-/// What a locked store opens with, by its everyday slot (C16; D.4b B55).
-fn opened_by_words(everyday: LockSlotKind) -> &'static str {
+/// What a locked store opens with, by its everyday slot (C16; D.4b B55; a key change's
+/// outcome says the same — the recovery key where nothing typed remains).
+pub(crate) fn opened_by_words(everyday: LockSlotKind) -> &'static str {
     match everyday {
         LockSlotKind::OsPassword => "your account password on this computer or the recovery key",
         LockSlotKind::WindowsHello => "Windows Hello on this computer or the recovery key",
+        LockSlotKind::RecoveryKey => "the recovery key",
         _ => "the lock password or the recovery key",
     }
+}
+
+/// The interrupted key change's retry line — the upstream private `ROTATE_RETRY` const of
+/// the integrated base (D.4b-e2 Task 6), handed here so the key change's finish prompt can
+/// say it after a rejected opener: an earlier secret may still open the store's vault. A
+/// function, not a re-export: the const itself stays private where it landed.
+pub(super) fn rotate_retry_line() -> &'static str {
+    ROTATE_RETRY
 }
 
 /// Why a plan takes a separate lock password, as its first lines say it (D.4b B55, B88): the
@@ -917,7 +980,7 @@ fn off_retry_line(start: &LockOffStart) -> Option<&'static str> {
 }
 
 /// A cached secret's wire name, as a sentence names it.
-fn noun(secret: &str) -> &str {
+pub(crate) fn noun(secret: &str) -> &str {
     match secret {
         "argocd_password" => "Argo CD admin password",
         other => other,

@@ -27,6 +27,8 @@ const TOKEN: &str = "abababababababababababababababababababababababababababababa
 /// D.4b B27: this file's store opens with its recovery key alone (`locked_store`), so every
 /// prompt asks for that.
 const PROMPT: &str = "Recovery key";
+/// What a wrong fresh answer is told at this store's prompts (C29's kinds: recovery only).
+const WRONG_LINE: &str = "That is not the recovery key of this store.";
 /// How long a session may take to show what a test waits for.
 const LIMIT: Duration = Duration::from_secs(30);
 
@@ -485,6 +487,124 @@ fn lock_off_ends_this_terminals_window() {
         "a holder of this terminal outlived lock off"
     );
     t.finish();
+}
+
+/// G-FRESH (D.4b-e2 AC2): with this terminal's unlock window open — `unlock` answered, then
+/// `lock status` reporting the window — `lock rekey` still asks its own fresh opener at the
+/// controlling terminal (`…, to start:` — the window is never an answer), the typed answer
+/// is taken, and the opener's own proof keeps the recovery key with no further question
+/// (B68). Once the vault has changed, the run ends this terminal's window: `The unlock
+/// window in this terminal is closed.` on the terminal and `lock status` reporting `no
+/// unlock window` after it. The journey derives no password, so it runs in plain and
+/// feature builds alike. Store bytes and openability beyond the session are
+/// `lock_rotate_test`'s journeys.
+#[test]
+fn rekey_asks_fresh_in_an_open_window_and_ends_it_when_the_vault_changes() {
+    let (sp, key, _) = store("http://127.0.0.1:1");
+    let mut t = Terminal::start(
+        &sp,
+        r#""$1" unlock; echo "step: unlock $?"
+"$1" lock status; echo "step: unlocked $?"
+"$1" lock rekey; echo "step: rekey $?"
+"$1" lock status; echo "step: closed $?""#,
+    );
+    // The window: the fixture's own holder for its own store, opened by `unlock`.
+    t.shows(PROMPT, 1);
+    t.type_line(&key);
+    assert_eq!(t.step(), "unlock 0");
+    t.shows("Unlocked in this terminal for 5 min", 1);
+    assert_eq!(t.step(), "unlocked 0");
+    assert!(
+        t.stdout().contains("This terminal:  unlocked, "),
+        "the preexisting window was not reported"
+    );
+    // The fresh prompt, despite the open window — and its answer, typed here. The
+    // opener's own proof keeps the recovery key: no further question exists (B68).
+    t.shows(", to start: ", 1);
+    t.type_line(&key);
+    t.shows("Rotating...", 1);
+    assert_eq!(t.step(), "rekey 0");
+    assert!(t.stdout().contains("Rekeyed:"));
+    // The vault changed: this terminal's window ended with the change.
+    assert_eq!(t.step(), "closed 0");
+    assert!(
+        t.stdout().contains("This terminal:  no unlock window"),
+        "the window was not reported closed"
+    );
+    t.finish();
+}
+
+/// G-FRESH for recovery: with the window open, wrong fresh answers at the opener
+/// are refused three times and the run ends `unlock_failed` — the window stays open (`lock
+/// status` still reports it) and the vault is byte for byte what it was. The next `lock
+/// recovery` in the same terminal takes the right answer, finishes, and the window ends with
+/// the changed vault. No password derivation: a recovery-key store, plain and feature
+/// builds alike.
+#[test]
+fn recovery_requires_a_fresh_secret_and_keeps_the_window_only_on_refusal() {
+    let (sp, key, _) = store("http://127.0.0.1:1");
+    let root = sp.store();
+    let vault = root.join("vault");
+    let mut t = Terminal::start(
+        &sp,
+        r#""$1" unlock; echo "step: unlock $?"
+"$1" lock status; echo "step: before $?"
+"$1" lock recovery; echo "step: refused $?"
+"$1" lock status; echo "step: alive $?"
+"$1" lock recovery; echo "step: done $?"
+"$1" lock status; echo "step: closed $?""#,
+    );
+    t.shows(PROMPT, 1);
+    t.type_line(&key);
+    assert_eq!(t.step(), "unlock 0");
+    assert_eq!(t.step(), "before 0");
+    assert!(t.stdout().contains("This terminal:  unlocked, "));
+    let vault_before = std::fs::read(&vault).expect("the vault on disk reads");
+    // Three wrong fresh answers: refused each time, then the run itself.
+    for attempt in 1..=3 {
+        t.shows(", to start: ", attempt);
+        t.type_line("not the recovery key");
+        t.shows(WRONG_LINE, attempt);
+    }
+    assert_eq!(t.step(), "refused 1");
+    assert!(
+        std::fs::read(&vault).expect("the vault on disk reads") == vault_before,
+        "the refused run changed the vault"
+    );
+    assert!(
+        std::fs::read_to_string(root.join("store.yaml"))
+            .expect("store.yaml reads")
+            .contains("secrets: locked"),
+        "the refused run changed the store's lock state"
+    );
+    // The old window is still open after the refusal.
+    assert_eq!(t.step(), "alive 0");
+    assert_eq!(t.stdout().matches("This terminal:  unlocked, ").count(), 2);
+    // A fresh successful answer and confirmation of the newly issued recovery key.
+    t.shows(", to start: ", 4);
+    t.type_line(&key);
+    t.shows("Type the recovery key to confirm you saved it", 1);
+    let new_key = common::terminal::shown_recovery_key(&t.screen());
+    t.type_line(&new_key);
+    t.shows("Rotating...", 1);
+    assert_eq!(t.step(), "done 0");
+    assert!(t.stdout().contains("Recovered:"));
+    assert_eq!(t.step(), "closed 0");
+    assert!(
+        t.stdout().contains("This terminal:  no unlock window"),
+        "the window was not reported closed"
+    );
+    let screen = t.finish();
+    assert_eq!(
+        screen.matches(WRONG_LINE).count(),
+        3,
+        "the wrong line was not told exactly three times"
+    );
+    assert_eq!(
+        screen.matches(", to start: ").count(),
+        4,
+        "expected three rejected opener attempts and one successful fresh attempt"
+    );
 }
 
 /// The pid of `parent`'s child named `apprafter`, once it runs (Linux `/proc`).

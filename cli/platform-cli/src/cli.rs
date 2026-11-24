@@ -1663,6 +1663,16 @@ pub enum LockCommand {
     /// as you — and delete the vault. Asks for the lock password or the recovery key, even
     /// inside an unlock window. Also backs out of an interrupted `apprafter lock on`.
     Off,
+    /// Replace the keys of this locked target store: a new lock password where it has one,
+    /// and — typed to keep it, or newly made — a recovery key. Shows every slot's planned
+    /// fate first, and asks for a fresh secret of the store even inside an unlock window.
+    /// Also finishes an interrupted key change instead of starting a second one.
+    Rekey,
+    /// Make a new recovery key for this locked target store, keeping its lock password.
+    /// Shows every slot's planned fate first, and asks for a fresh secret of the store even
+    /// inside an unlock window. Also finishes an interrupted key change instead of starting
+    /// a second one.
+    Recovery,
     /// End the unlock window in this terminal now. Asks nothing.
     Now,
     /// Whether this target store is locked, how it opens (its slots), the unlock window left in

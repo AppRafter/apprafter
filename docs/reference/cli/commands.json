@@ -2478,6 +2478,38 @@
     {
       "path": [
         "lock",
+        "recovery"
+      ],
+      "aliases": [],
+      "about": "Make a new recovery key for this locked target store, keeping its lock password. Shows every slot's planned fate first, and asks for a fresh secret of the store even inside an unlock window. Also finishes an interrupted key change instead of starting a second one",
+      "long_about": null,
+      "usage": "Usage: apprafter lock recovery",
+      "hidden": false,
+      "examples": [
+        "apprafter lock recovery"
+      ],
+      "args": [],
+      "positionals": []
+    },
+    {
+      "path": [
+        "lock",
+        "rekey"
+      ],
+      "aliases": [],
+      "about": "Replace the keys of this locked target store: a new lock password where it has one, and — typed to keep it, or newly made — a recovery key. Shows every slot's planned fate first, and asks for a fresh secret of the store even inside an unlock window. Also finishes an interrupted key change instead of starting a second one",
+      "long_about": null,
+      "usage": "Usage: apprafter lock rekey",
+      "hidden": false,
+      "examples": [
+        "apprafter lock rekey"
+      ],
+      "args": [],
+      "positionals": []
+    },
+    {
+      "path": [
+        "lock",
         "slot"
       ],
       "aliases": [],
