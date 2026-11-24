@@ -24,20 +24,37 @@
 //!   question, bounds the run at three password derivations on the terminal (the
 //!   elsewhere-made slot is never tried), and the surviving recovery key and the new
 //!   password both open the actual persisted vault bytes.
+//! * `rekey_keeps_both_default_ways_without_adding_a_lock_password` — the enrolled default
+//!   store itself (account + recovery, no lock-password slot ever added): `lock rekey`
+//!   opened by the account password, the existing recovery key typed whole to keep it. The
+//!   plan itself promises no lock password is added and none is asked; both slots survive
+//!   under their own ids, the vault on disk is a new generation, both ways in still open
+//!   it, the cache seeded before the change decrypts with the winning generation, and the
+//!   system was asked for nothing beyond the enrollment's one check.
+//! * `recovery_reasks_on_enter_and_keeps_the_default_account_slot` — `lock recovery` on
+//!   the same default store, opened by the existing recovery key: Enter at the account
+//!   slot's keep question re-asks once instead of dropping it (B87), the account password
+//!   then keeps it, and the new key's words name the retained account way in. The account
+//!   slot keeps its id, the recovery key's slot id is new, the old key opens nothing, and
+//!   the seeded cache decrypts with the winning generation.
 #![cfg(unix)]
+
+use std::sync::Arc;
 
 use crate::common::spawn::Spawn;
 use crate::common::terminal::{converse, line, shown_recovery_key, Step};
 use apprafter_core::lock::{
     execute_slot_add, open_at, plan_slot_add, MachineFact, SlotAddKind, SlotFacts, PASSWORD_LABEL,
 };
+use apprafter_core::secrets::FixedVaultAccess;
 use apprafter_core::vault::{
     KdfPolicy, MachineId, NewSlot, SlotInput, SlotKind, VaultFile, VAULT_FILE,
 };
 use apprafter_core::{CancellationToken, Context, NullReporter, Outcome, SecretString};
 
 use super::{
-    one_at_a_time, seeded, store_id, type_key, CONFIRM, NEW_PASSWORD, NEW_PROMPT, PASSWORD, REPEAT,
+    is_locked, no_file_carries, one_at_a_time, seeded, store_id, type_key, CACHE_YAML, CONFIRM,
+    NEW_PASSWORD, NEW_PROMPT, PASSWORD, REPEAT,
 };
 
 /// The account password the stand-in's system takes (25 characters: no short-password
@@ -179,6 +196,89 @@ fn opens_with(sp: &Spawn, secret: &str) -> bool {
     .is_ok()
 }
 
+/// This computer's machine id as the enrollment's script named it, for the in-process opens.
+fn machine_a() -> MachineId {
+    MachineId::new(MACHINE_A_HEX.as_bytes()).expect("a synthetic Linux machine id")
+}
+
+/// The vault file's bytes, whole: a change that rotated is proved by inequality.
+fn vault_bytes(sp: &Spawn) -> Vec<u8> {
+    std::fs::read(sp.store().join(VAULT_FILE)).unwrap()
+}
+
+/// The vault's slots as sorted (kind, slot id) pairs — the durable slot identity, compared
+/// whatever order the header keeps.
+fn slot_ids(sp: &Spawn) -> Vec<(String, String)> {
+    let bytes = std::fs::read(sp.store().join(VAULT_FILE)).unwrap();
+    let vault = VaultFile::parse(&bytes).unwrap();
+    let mut ids: Vec<(String, String)> = vault
+        .header()
+        .slots
+        .iter()
+        .map(|slot| (format!("{:?}", slot.kind), slot.id.to_string()))
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// `prod`'s kubeconfig cached under the store key the account way in opens on the original
+/// synthetic machine, as a change's re-seal will find it — the parent's `seal_cache` cannot
+/// open an account-protected vault, for its opener carries no machine id.
+fn seal_cache_as(sp: &Spawn, secret: &str) {
+    let root = sp.store();
+    let opened = open_at(
+        &root,
+        &store_id(&root),
+        SlotInput::from_input(SecretString::new(secret), Some(machine_a())),
+        KdfPolicy::active(),
+    )
+    .expect("the vault on disk opens");
+    let ctx = Context::for_desktop(root.clone(), "http://127.0.0.1:1").with_vault_access(Arc::new(
+        FixedVaultAccess::new(opened.key.clone(), opened.vault_id),
+    ));
+    let store = cli_core::TargetStorePaths::for_root(root);
+    let paths = cli_state::StatePaths::for_active_target(&store, "prod");
+    // Match a provisioned target: the real cache writer refuses to invent provider state.
+    std::fs::create_dir_all(paths.state_dir()).unwrap();
+    std::fs::write(
+        paths.state_file(),
+        r#"{"hetzner_cloud":{"server_id":7,"server_name":"test-node"}}"#,
+    )
+    .unwrap();
+    let new = ctx
+        .secrets()
+        .new_cache("prod", cli_core::secrets::CachedSecret::Kubeconfig, true)
+        .expect("a cache key");
+    let held = cli_core::StoreLock::exclusive(&store).expect("the store's write lock");
+    ctx.secrets()
+        .write_cache(&held, &paths, new, CACHE_YAML, false)
+        .expect("the cache written");
+}
+
+/// `prod`'s kubeconfig cached in the state on disk, opened with the store key of the vault
+/// the account way in opens — the persisted proof that a change re-sealed the cache under
+/// the winning generation.
+fn cached_kubeconfig_as(sp: &Spawn, secret: &str) -> Option<String> {
+    let root = sp.store();
+    let opened = open_at(
+        &root,
+        &store_id(&root),
+        SlotInput::from_input(SecretString::new(secret), Some(machine_a())),
+        KdfPolicy::active(),
+    )
+    .expect("the vault on disk opens");
+    let ctx = Context::for_desktop(root.clone(), "http://127.0.0.1:1").with_vault_access(Arc::new(
+        FixedVaultAccess::new(opened.key.clone(), opened.vault_id),
+    ));
+    let store = cli_core::TargetStorePaths::for_root(root);
+    let paths = cli_state::StatePaths::for_active_target(&store, "prod");
+    let state = cli_state::State::load_or_default(&paths).ok()?;
+    ctx.secrets()
+        .cached_kubeconfig(&state.hetzner_cloud?, "prod")
+        .ok()?
+        .map(|yaml| yaml.as_str().to_string())
+}
+
 /// `lock recovery` on the mixed store, opened by the account password: the lock-password
 /// slot is dropped by its word, the account way in survives — and the new key's display
 /// says so, never recovery-only. The kept account slot and the new key open the persisted
@@ -304,5 +404,237 @@ fn a_moved_store_rekeys_by_the_retained_recovery_key_and_drops_the_other_machine
     assert!(
         !opens_with(&sp, ACCOUNT),
         "the moved account slot opens nothing here"
+    );
+}
+
+/// `lock rekey` on the default store — the account way in and the recovery key, no lock
+/// password slot ever added: opened by the account password (whose proof keeps the account
+/// slot without a question), the existing recovery key typed whole keeps it. The plan
+/// itself promises no lock password is added, none is asked, both slots survive under
+/// their own ids, the vault on disk is a new generation, both ways in still open it, the
+/// cache seeded before the change decrypts with the winning generation, and the system was
+/// asked for nothing beyond the enrollment's own check.
+#[test]
+fn rekey_keeps_both_default_ways_without_adding_a_lock_password() {
+    let _one = one_at_a_time();
+    let (sp, script) = scripted(MACHINE_A_HEX);
+    let recovery_key = enrolled(&sp);
+    assert!(
+        header_is(&sp, &[SlotKind::OsPassword, SlotKind::RecoveryKey]),
+        "the default store: account and recovery alone, no lock password"
+    );
+    seal_cache_as(&sp, ACCOUNT);
+    let before = slot_ids(&sp);
+    let vault_before = vault_bytes(&sp);
+    let end = converse(
+        &sp,
+        &["lock", "rekey"],
+        &[
+            Step::Expect("Replace the keys of the target store at "),
+            Step::Expect("Account password or recovery key of "),
+            Step::Expect(", to start: "),
+            line(ACCOUNT),
+            Step::Expect("The recovery key of "),
+            Step::Expect("or press Enter to have a new one made: "),
+            line(&recovery_key),
+            Step::Expect("Rotating..."),
+        ],
+    );
+    assert!(end.status.success(), "rekey exited {}", end.status);
+    assert!(end.restored);
+    assert!(
+        !end.terminal.contains(ACCOUNT) && !end.terminal.contains(&recovery_key),
+        "a typed secret was echoed"
+    );
+    assert!(
+        end.terminal
+            .contains("This store has no lock password; the change will not add one."),
+        "the plan did not promise to leave the lock password out"
+    );
+    assert!(
+        !end.terminal.contains(NEW_PROMPT),
+        "a new lock password was asked on a store without one"
+    );
+    assert!(
+        end.terminal.contains("at most 4 times"),
+        "the derivation bound did not name the opener and the kept way in"
+    );
+    assert!(end.stdout.contains("Rekeyed:"));
+    assert_eq!(
+        end.stdout.matches(") kept").count(),
+        2,
+        "both ways in were not each named kept"
+    );
+    assert!(
+        !end.stdout.contains(") replaced") && !end.stdout.contains(") added"),
+        "a slot was named replaced or added where both were kept"
+    );
+    assert!(
+        end.stdout
+            .contains("opened with account password of walker on box-a (slot "),
+        "the result did not name the account slot the change started with"
+    );
+    let after = slot_ids(&sp);
+    assert_eq!(after, before, "a keeping change changed a slot id");
+    assert!(
+        !after.iter().any(|(kind, _)| kind == "Password"),
+        "a lock password slot appeared"
+    );
+    assert_ne!(
+        vault_bytes(&sp),
+        vault_before,
+        "the vault generation did not change on disk"
+    );
+    assert!(is_locked(&sp));
+    assert!(
+        opens_with(&sp, ACCOUNT),
+        "the account way in does not open after the change it started"
+    );
+    assert!(
+        opens_with(&sp, &recovery_key),
+        "the kept recovery key does not open"
+    );
+    assert_eq!(
+        checks(&script),
+        1,
+        "no system check beyond the enrollment's own"
+    );
+    assert_eq!(
+        cached_kubeconfig_as(&sp, ACCOUNT).as_deref(),
+        Some(CACHE_YAML),
+        "the re-sealed cache does not decrypt with the account way in"
+    );
+}
+
+/// `lock recovery` on the default store, opened by the existing recovery key: the account
+/// slot's keep question is answered with Enter — which re-asks once instead of dropping
+/// the way in (B87) — and the account password then keeps it, proved by the core. The new
+/// key's words name the retained account way in; the account slot keeps its id, the
+/// recovery key's slot id is new, the replaced key opens nothing, the vault on disk is a
+/// new generation, and the seeded cache decrypts with the winning generation.
+#[test]
+fn recovery_reasks_on_enter_and_keeps_the_default_account_slot() {
+    let _one = one_at_a_time();
+    let (sp, script) = scripted(MACHINE_A_HEX);
+    let old_key = enrolled(&sp);
+    seal_cache_as(&sp, ACCOUNT);
+    let before = slot_ids(&sp);
+    let vault_before = vault_bytes(&sp);
+    let end = converse(
+        &sp,
+        &["lock", "recovery"],
+        &[
+            Step::Expect("Make a new recovery key for the target store at "),
+            Step::Expect("Account password or recovery key of "),
+            Step::Expect(", to start: "),
+            line(&old_key),
+            Step::Expect("Type it to keep it, or type `drop` to drop it."),
+            Step::Expect("account password of walker on box-a (slot "),
+            line(""),
+            Step::Expect("Enter does not keep account password"),
+            Step::Expect("account password of walker on box-a (slot "),
+            line(ACCOUNT),
+            Step::Expect("This recovery key opens the store only when AppRafter says Done"),
+            Step::Expect(CONFIRM),
+            Step::TypeFrom(type_key),
+            Step::Expect("Rotating..."),
+        ],
+    );
+    assert!(end.status.success(), "recovery exited {}", end.status);
+    assert!(end.restored);
+    let shown = shown_recovery_key(&end.terminal);
+    let groups = shown.split_once(' ').expect("the shown key's groups").1;
+    assert!(
+        !end.terminal.contains(ACCOUNT) && !end.terminal.contains(&old_key),
+        "a typed secret was echoed"
+    );
+    assert_eq!(
+        end.terminal.matches("Enter does not keep").count(),
+        1,
+        "the empty answer was not met by exactly one re-ask"
+    );
+    assert_eq!(
+        end.terminal
+            .matches("Type it to keep it, or type `drop` to drop it.")
+            .count(),
+        1,
+        "the keep-or-drop line was said again at the re-ask"
+    );
+    assert_eq!(
+        end.terminal.matches(groups).count(),
+        1,
+        "the shown key's groups appeared at the terminal more than once — an echo"
+    );
+    assert!(
+        end.terminal
+            .contains("It opens this store where your account password does not"),
+        "the new key's words did not name the kept account way in"
+    );
+    assert!(
+        !end.terminal.contains("nothing else opens it"),
+        "the new key was shown as recovery-only where the account way in survives"
+    );
+    assert!(
+        !end.stdout.contains("APPRAFTER-RECOVERY-KEY-1") && !end.stdout.contains(groups),
+        "the shown key reached the stdout pipe"
+    );
+    assert!(
+        no_file_carries(&sp.store(), groups),
+        "the shown key reached a store file"
+    );
+    assert!(end.stdout.contains("Recovered:"));
+    assert_eq!(
+        end.stdout.matches(") kept").count(),
+        1,
+        "the account slot was not the one kept slot"
+    );
+    assert!(
+        end.stdout.contains(") replaced") && end.stdout.contains(") added"),
+        "the recovery key's replacement was not named"
+    );
+    assert!(end.stdout.contains("Keep the previous recovery key"));
+    let after = slot_ids(&sp);
+    assert_eq!(
+        after.len(),
+        2,
+        "the header is not the account slot and the recovery key alone"
+    );
+    assert_eq!(
+        after.iter().find(|(kind, _)| kind == "OsPassword"),
+        before.iter().find(|(kind, _)| kind == "OsPassword"),
+        "the kept account slot changed its id"
+    );
+    assert_ne!(
+        after.iter().find(|(kind, _)| kind == "RecoveryKey"),
+        before.iter().find(|(kind, _)| kind == "RecoveryKey"),
+        "the replaced recovery key kept its slot id"
+    );
+    assert_ne!(
+        vault_bytes(&sp),
+        vault_before,
+        "the vault generation did not change on disk"
+    );
+    assert!(is_locked(&sp));
+    assert!(
+        opens_with(&sp, ACCOUNT),
+        "the kept account way in does not open"
+    );
+    assert!(
+        opens_with(&sp, &shown),
+        "the shown recovery key does not open"
+    );
+    assert!(
+        !opens_with(&sp, &old_key),
+        "the replaced recovery key still opens the store"
+    );
+    assert_eq!(
+        checks(&script),
+        1,
+        "no system check beyond the enrollment's own"
+    );
+    assert_eq!(
+        cached_kubeconfig_as(&sp, ACCOUNT).as_deref(),
+        Some(CACHE_YAML),
+        "the re-sealed cache does not decrypt with the account way in"
     );
 }
