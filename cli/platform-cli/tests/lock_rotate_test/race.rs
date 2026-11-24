@@ -10,7 +10,8 @@
 //! whose words say what the other run did (`Nothing to do: another run finished …` /
 //! `… backed … out already`, exit 0) — never the winner's words (`Finished:` / `Restored:`) —
 //! and must leave the winner's durable bytes byte for byte: the winning vault stays, the
-//! store stays locked under the same id, and no rotation follows.
+//! store stays locked under the same id, and no rotation follows. The no-op says neither
+//! `Done:` nor anything of other terminals' windows; the winner says its own (B80's cue).
 //!
 //! No host probe, no account, no cluster, no env switch, no clock of its own: the only
 //! coordination is the two children's own PTYs, every step and every exit bounded by the
@@ -141,6 +142,13 @@ fn a_second_finisher_preserves_the_completed_rotation() {
         !won.stdout.contains("Nothing to do"),
         "the second finisher spoke the overtaken run's words"
     );
+    // The winner's own durable success says Done.
+    assert!(
+        won.stdout
+            .lines()
+            .any(|line| line == "Done: the interrupted key change is complete."),
+        "the winning finisher did not say Done"
+    );
     assert!(won.restored, "the second finisher left its terminal raw");
     assert_eq!(
         lost.status.code(),
@@ -159,6 +167,16 @@ fn a_second_finisher_preserves_the_completed_rotation() {
     assert!(
         lost.stdout.contains("this run wrote nothing"),
         "the overtaken finisher did not own that it wrote nothing"
+    );
+    // The no-op rotated nothing and ended no window: no Done cue, no other-terminals
+    // claim.
+    assert!(
+        !lost.stdout.contains("Done:"),
+        "the overtaken no-op said a post-commit cue"
+    );
+    assert!(
+        !lost.stdout.contains("unlock windows"),
+        "the no-op implied it moved other terminals' windows"
     );
     assert!(
         !lost.stdout.contains("Finished:"),
@@ -229,6 +247,13 @@ fn a_second_finisher_preserves_the_restored_vault() {
             .contains("Restored: the proposed keys were never written."),
         "the second finisher did not say it put the lock state back"
     );
+    // The winning back-out names the shown-but-never-written key.
+    assert!(
+        won.stdout.contains(
+            "If the interrupted change showed a new recovery key, that key cannot open this store."
+        ),
+        "the winning back-out did not explain the shown-but-never-written key"
+    );
     assert!(
         !won.stdout.contains("Nothing to do"),
         "the second finisher spoke the overtaken run's words"
@@ -251,6 +276,16 @@ fn a_second_finisher_preserves_the_restored_vault() {
     assert!(
         lost.stdout.contains("this run wrote nothing"),
         "the overtaken finisher did not own that it wrote nothing"
+    );
+    // The no-op rotated nothing and ended no window: no Done cue, no other-terminals
+    // claim.
+    assert!(
+        !lost.stdout.contains("Done:"),
+        "the overtaken no-op said a post-commit cue"
+    );
+    assert!(
+        !lost.stdout.contains("unlock windows"),
+        "the no-op implied it moved other terminals' windows"
     );
     assert!(
         !lost.stdout.contains("Restored:"),

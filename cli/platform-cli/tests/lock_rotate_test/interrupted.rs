@@ -12,11 +12,14 @@
 //! returning it as [`StoppedKeyChange::shown`]. The cuts are the fixture's own
 //! [`KeyChangeStop`] — never a raw `FaultPoint`:
 //!
-//! * `VaultRotated` (R2) → `lock recovery` finishes the change: `Finished:` on stdout, the
+//! * `VaultRotated` (R2) → `lock recovery` finishes the change: `Finished:` and the
+//!   resumed change's `Done:` cue with the other terminals' windows on stdout, the
 //!   store locked under the same store id, the shown key still opening the vault on disk,
 //!   the replaced key gone.
-//! * `StoreFileRotating` (R1) → `lock recovery` puts the lock state back: `Nothing was
-//!   written:` on stdout, the store locked under the same store id over its own vault,
+//! * `StoreFileRotating` (R1) → `lock recovery` puts the lock state back: `Restored:` —
+//!   the proposed keys were never written — on stdout, with the shown-but-never-written
+//!   key named as opening nothing and no `Done:` cue or other-terminals claim, the store
+//!   locked under the same store id over its own vault,
 //!   which the old recovery key still opens — and the key the interrupted run shown opens
 //!   nothing (B80: it was never written).
 //! * `VaultRotated` with the fixture's own pre-stop `locked` marker restored over the
@@ -100,6 +103,23 @@ fn a_stopped_change_finishes_and_its_shown_key_opens() {
     assert!(end.status.success(), "finish exited {}", end.status);
     assert!(end.restored);
     assert!(end.stdout.contains("Finished:"));
+    // B80's promise falls due here: the resumed change that actually finished says Done —
+    // the key the interrupted run shown now opens — and a real generation change describes
+    // the other terminals' windows and the way back in.
+    assert!(
+        end.stdout
+            .lines()
+            .any(|line| line == "Done: the interrupted key change is complete."),
+        "the resumed change that finished did not say Done"
+    );
+    assert!(
+        end.stdout
+            .contains("In other terminals, this store's unlock windows normally close")
+            && end
+                .stdout
+                .contains("run `apprafter unlock` in that terminal"),
+        "the other terminals' windows and the way back in were not described"
+    );
     assert!(is_locked(&sp));
     assert!(
         opens_with(&sp.store(), &shown),
@@ -134,6 +154,22 @@ fn a_stopped_change_whose_keys_were_never_written_is_put_back() {
         end.stdout
             .contains("Restored: the proposed keys were never written."),
         "back-out must say the proposed keys never reached disk"
+    );
+    // B80: the shown-but-never-written key is named as unusable — and a back-out says
+    // neither Done nor anything of other terminals' windows.
+    assert!(
+        end.stdout.contains(
+            "If the interrupted change showed a new recovery key, that key cannot open this store."
+        ),
+        "the back-out did not explain the shown-but-never-written key"
+    );
+    assert!(
+        !end.stdout.contains("Done:"),
+        "a back-out said the post-commit cue"
+    );
+    assert!(
+        !end.stdout.contains("unlock windows"),
+        "a back-out claimed other terminals' windows"
     );
     assert!(is_locked(&sp));
     assert!(
@@ -210,6 +246,12 @@ fn a_locked_retiring_vault_pivots_start_into_one_prompted_finish() {
         "the same opener was requested twice"
     );
     assert!(end.stdout.contains("Finished:"));
+    // The resumed change that finished says Done.
+    assert!(
+        end.stdout
+            .contains("Done: the interrupted key change is complete."),
+        "the pivoted finish did not say Done"
+    );
     assert!(is_locked(&sp));
     assert_eq!(
         vault_id_on_disk(&sp.store()).expect("the vault id reads"),

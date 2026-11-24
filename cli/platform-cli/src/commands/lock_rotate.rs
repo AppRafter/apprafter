@@ -21,7 +21,12 @@
 //! id and the valid-when-done notice, then typed back in full (B80, T25, O12). Wrong and
 //! malformed answers are bounded to [`ATTEMPTS`] per question; a cancel or an exhausted
 //! bound ends the run before the store lock: nothing has been written, and a recovery key
-//! the run showed opens nothing (B80). This terminal's unlock window is ended only on an
+//! the run showed opens nothing (B80) — and the result never says Done. The promise is kept
+//! only where it falls due: after the durable write, the result says `Done` on stdout — the
+//! shown key named where this run showed one — and a real generation change says what
+//! happens to the unlock windows of other terminals and how to unlock there again
+//! (`apprafter lock on`), as a current holder's watcher normally behaves, never a
+//! wall-clock promise. This terminal's unlock window is ended only on an
 //! actual success (the vault changed; the holder follows it, B38) — never on a refusal or a
 //! finish that wrote nothing.
 //!
@@ -756,6 +761,33 @@ const RETIRING_REUSED: &str = "The secret you typed opened the store's vault, wh
      interrupted key change left unfinished: it finishes with the same secret, and you are \
      not asked again.\n";
 
+/// B80's promise kept, where it falls due: a result line on stdout said only after the
+/// change is durably written — never on a cancel, a back-out or a no-op. Where this run
+/// showed the new recovery key, the cue names that key; otherwise the change itself.
+const DONE_SHOWN_KEY_LINE: &str = "Done: the new recovery key now opens this store.\n";
+
+const DONE_LINE: &str = "Done: the store key has been replaced.\n";
+
+/// The same for a finish that completed the interrupted change: the earlier run's work is
+/// this store's now, and the promise that run made at its terminal falls due here.
+const DONE_FINISH_LINE: &str = "Done: the interrupted key change is complete.\n";
+
+/// After a real generation change (B38): what happens to the unlock windows of other
+/// terminals, and the way back in. What a current holder's watcher normally does — it
+/// re-checks the store every few seconds (`holder::watch`'s `STORE_LOOK`) and ends on a
+/// changed vault — said as the normal course, never a wall-clock promise: an unsure read
+/// retries first, and a window held by an older AppRafter without the watcher does not end
+/// by itself.
+const OTHER_WINDOWS_LINE: &str = "In other terminals, this store's unlock windows normally \
+     close within a few seconds. An older version may keep its window until the next use \
+     or timeout. To reopen a window, run `apprafter unlock` in that terminal.\n";
+
+/// The back-out's truth about a key an interrupted run may have shown (B80): it was never
+/// written, so it opens nothing. Hedged — this run cannot know whether the interrupted run
+/// got as far as showing one — and said of no other terminal's windows.
+const NOT_WRITTEN_KEY_LINE: &str = "If the interrupted change showed a new recovery key, \
+     that key cannot open this store.\n";
+
 /// The Finish plan: what is finished — the change as it stands, or its lock state put back
 /// where its proposed keys were never written — its own cost (one derivation for the
 /// opener, nothing minted), and what the change leaves exposed (B65).
@@ -777,10 +809,16 @@ fn finish_plan_text(plan: &Plan<FinishRotatePayload>, shown: &str, targets: &str
 }
 
 /// What a key change did (B65, B51): every slot's fate as it ended, what the caches and
-/// folders did, this computer's Windows Hello hand-over — then what the change leaves
-/// exposed, and the previous recovery key's keep-until line last.
+/// folders did, this computer's Windows Hello hand-over — then B80's promise kept, the
+/// `Done` cue for the key where this run showed one and for the change otherwise, with the
+/// other terminals' windows and the way back in — then what the change leaves exposed, and
+/// the previous recovery key's keep-until line last.
 fn start_result(done: &KeysRotated, shown: &str) -> String {
     let everyday = everyday_of_outcome(done);
+    let shown_key = done
+        .added
+        .iter()
+        .any(|slot| slot.kind == LockSlotKind::RecoveryKey);
     let mut out = format!(
         "{}: the secrets of {shown} are in its vault, opened by {}.\nA command that needs \
          them asks for {} in its terminal; a command with no terminal is refused.\n",
@@ -821,12 +859,15 @@ fn start_result(done: &KeysRotated, shown: &str) -> String {
         &done.orphans,
         &done.hello_keys,
     ));
+    if shown_key {
+        // B80's promise falls due to the key this run showed and had typed back.
+        out.push_str(DONE_SHOWN_KEY_LINE);
+    } else {
+        out.push_str(DONE_LINE);
+    }
+    out.push_str(OTHER_WINDOWS_LINE);
     out.push_str(&format!("{}\n", text::KEY_CHANGE_LEAVES));
-    if done
-        .added
-        .iter()
-        .any(|slot| slot.kind == LockSlotKind::RecoveryKey)
-    {
+    if shown_key {
         out.push_str(&format!("{}\n", text::KEEP_PREVIOUS_RECOVERY_KEY));
     }
     out
@@ -834,8 +875,10 @@ fn start_result(done: &KeysRotated, shown: &str) -> String {
 
 /// What a finish did, named honestly (§5.4): finished, or its proposed keys never written,
 /// or nothing this run's to write — each in its own words. A finished change says what its
-/// steps did, then what the change leaves exposed (B65) and the keep-until line (B51), as
-/// its outcome ends with.
+/// steps did, then B80's promise kept for the resumed change with the other terminals'
+/// windows and the way back in, then what the change leaves exposed (B65) and that this
+/// run generated no keys. The back-out alone adds the shown-but-never-written key's truth
+/// (B80); the two no-ops say neither Done nor anything of a rotation.
 fn finish_result(done: &KeyChangeFinished, shown: &str) -> String {
     let mut out = match done.what {
         FinishWhat::Finished => format!(
@@ -870,8 +913,14 @@ fn finish_result(done: &KeyChangeFinished, shown: &str) -> String {
             &done.orphans,
             &done.hello_keys,
         ));
+        out.push_str(DONE_FINISH_LINE);
+        out.push_str(OTHER_WINDOWS_LINE);
         out.push_str(&format!("{}\n", text::KEY_CHANGE_LEAVES));
         out.push_str("This run completed the earlier change; it did not generate new keys.\n");
+    } else if done.what == FinishWhat::NotWritten {
+        // B80: the key an interrupted run may have shown opens nothing — and no word here
+        // implies a rotation or an ended window.
+        out.push_str(NOT_WRITTEN_KEY_LINE);
     }
     out
 }
@@ -1207,6 +1256,121 @@ mod tests {
             "{RETIRING_REUSED}"
         );
         assert!(RETIRING_REUSED.contains("not asked again"));
+    }
+
+    /// B80's cue is the result's own line, gated to durable success: a run shown the new
+    /// key is told Done about that key, with the retention advice still the result's last
+    /// word; a run that kept the old key is told Done about the change. A finished resume
+    /// says its own Done with the other terminals' windows and the way back in; the
+    /// back-out alone names the shown-but-never-written key — never Done, never other
+    /// terminals' windows — and the no-ops say neither.
+    #[test]
+    fn the_done_cues_are_exact_lines_gated_to_durable_success() {
+        let key = SlotRef {
+            id: "k".into(),
+            kind: LockSlotKind::RecoveryKey,
+            label: "x".into(),
+        };
+        let password = SlotRef {
+            id: "p".into(),
+            kind: LockSlotKind::Password,
+            label: "x".into(),
+        };
+        let rotated = |added: Vec<SlotRef>| KeysRotated {
+            store: "prod".into(),
+            store_id: "s".into(),
+            kind: RotateKind::Recovery,
+            vault_id: "v".into(),
+            opened_with: password.clone(),
+            kept: Vec::new(),
+            replaced: Vec::new(),
+            added,
+            dropped: Vec::new(),
+            caches_resealed: 0,
+            caches_left: Vec::new(),
+            orphans: Vec::new(),
+            set_aside: Vec::new(),
+            hello_keys: Vec::new(),
+        };
+        let shown = start_result(&rotated(vec![key.clone()]), "prod");
+        assert!(shown.contains(DONE_SHOWN_KEY_LINE), "{shown}");
+        assert!(
+            !shown.contains(DONE_LINE),
+            "the generic cue where this run showed the key"
+        );
+        assert!(shown.contains(OTHER_WINDOWS_LINE), "{shown}");
+        assert!(
+            shown.ends_with(&format!("{}\n", text::KEEP_PREVIOUS_RECOVERY_KEY)),
+            "the retention advice is still the result's last word: {shown}"
+        );
+        let kept = start_result(&rotated(Vec::new()), "prod");
+        assert!(kept.contains(DONE_LINE), "{kept}");
+        assert!(
+            !kept.contains(DONE_SHOWN_KEY_LINE),
+            "a run that kept the old key cannot cue about a shown key"
+        );
+        assert!(
+            !kept.contains(text::KEEP_PREVIOUS_RECOVERY_KEY),
+            "no key was issued this run"
+        );
+        let finished = KeyChangeFinished {
+            store: "prod".into(),
+            store_id: "s".into(),
+            what: FinishWhat::Finished,
+            vault_id: "v".into(),
+            opened_with: key.clone(),
+            caches_resealed: 0,
+            caches_left: Vec::new(),
+            orphans: Vec::new(),
+            set_aside: Vec::new(),
+            hello_keys: Vec::new(),
+        };
+        let done = finish_result(&finished, "prod");
+        assert!(done.contains(DONE_FINISH_LINE), "{done}");
+        assert!(done.contains(OTHER_WINDOWS_LINE), "{done}");
+        assert!(
+            done.ends_with(
+                "This run completed the earlier change; it did not generate new keys.\n"
+            ),
+            "{done}"
+        );
+        let restored = finish_result(
+            &KeyChangeFinished {
+                what: FinishWhat::NotWritten,
+                ..finished.clone()
+            },
+            "prod",
+        );
+        assert!(restored.contains(NOT_WRITTEN_KEY_LINE), "{restored}");
+        assert!(
+            !restored.contains("Done"),
+            "a back-out said Done: {restored}"
+        );
+        assert!(
+            !restored.contains(OTHER_WINDOWS_LINE),
+            "a back-out claimed other terminals' windows"
+        );
+        for noop in [FinishWhat::AlreadyFinished, FinishWhat::AlreadyBackedOut] {
+            let out = finish_result(
+                &KeyChangeFinished {
+                    what: noop,
+                    ..finished.clone()
+                },
+                "prod",
+            );
+            assert!(
+                !out.contains("Done"),
+                "{noop:?} implied a fresh rotation: {out}"
+            );
+            assert!(
+                !out.contains("unlock windows"),
+                "{noop:?} claimed other terminals' windows"
+            );
+            assert!(
+                !out.contains("recovery key"),
+                "{noop:?} spoke of a shown key"
+            );
+        }
     }
 
     /// WI-1026 (correction): with no terminal the rekey refusal is short truthful words —

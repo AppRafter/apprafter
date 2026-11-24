@@ -18,14 +18,18 @@
 //! * `rekey_keeps_the_typed_way_in_and_re_seals_the_cache` — the rekey plan at the
 //!   terminal, a fresh opener (the old lock password), the new lock password twice, the old
 //!   recovery key typed to keep it; exit 0; stdout names replaced and kept slots, the
-//!   re-sealed cache, what the change leaves and the keep-until line; the store is locked;
+//!   re-sealed cache, what the change leaves, the keep-until line, the change's `Done` cue
+//!   (no shown-key cue — nothing was shown) and the other terminals' windows with the way
+//!   back in; the store is locked;
 //!   the new lock password opens the vault on disk, the old one does not, the retained old
 //!   recovery key still does; the cache written before the change decrypts with the new
 //!   store key exactly.
 //! * `recovery_replaces_the_key_and_shows_it_only_at_the_terminal` — the recovery plan, the
 //!   fresh opener keeping the lock password, the new key shown once and typed back; exit
 //!   0; the new key's groups appear at the terminal (it is shown there) but in no stdout
-//!   byte and no store file; the new key opens the vault on disk, the old one no longer
+//!   byte and no store file; the shown key's `Done` cue is on stdout (never the
+//!   pre-confirmation promise), with the other terminals' windows and the way back in; the
+//!   new key opens the vault on disk, the old one no longer
 //!   does, the lock password still does.
 //! * `three_wrong_answers_at_the_opener_change_nothing` — exactly three typed answers,
 //!   none of them the store's; exit 1; the wrong line told exactly three times; no later
@@ -34,7 +38,8 @@
 //! * `a_cancel_after_the_new_key_is_shown_writes_nothing_and_the_shown_key_opens_nothing`
 //!   — the new key shown, then Ctrl-C before it is typed back: exit 1 as cancelled, the
 //!   owned stderr file and the stdout pipe carry no key byte, the key's groups appear at
-//!   the controlling terminal exactly once (its display; an echo would be two), the
+//!   the controlling terminal exactly once (its display; an echo would be two), no
+//!   `Done` cue reaches stdout, the
 //!   durable store bytes are what they were, and the shown key opens nothing (B80).
 //! * `a_held_store_refuses_rekey_and_recovery_before_any_question_or_write` — the store's
 //!   write lock held by another writer (the test's own sentinel, no host probes): each
@@ -318,6 +323,29 @@ fn rekey_keeps_the_typed_way_in_and_re_seals_the_cache() {
         !end.stdout.contains("Keep the previous recovery key"),
         "the retained recovery key was incorrectly described as replaced"
     );
+    // B80's promise kept on the pipe, and only about what this run did: it kept the old
+    // recovery key, so the cue names the change — never "the recovery key shown above" —
+    // and a real generation change describes the other terminals' windows and the way
+    // back in.
+    assert!(
+        end.stdout
+            .lines()
+            .any(|line| line == "Done: the store key has been replaced."),
+        "the post-commit cue was not said"
+    );
+    assert!(
+        !end.stdout
+            .contains("the new recovery key now opens this store"),
+        "a run that kept the old recovery key cued about a shown key"
+    );
+    assert!(
+        end.stdout
+            .contains("In other terminals, this store's unlock windows normally close")
+            && end
+                .stdout
+                .contains("run `apprafter unlock` in that terminal"),
+        "the other terminals' windows and the way back in were not described"
+    );
     assert!(is_locked(&sp));
     assert!(
         opens_with(&sp.store(), NEW_PASSWORD),
@@ -389,6 +417,27 @@ fn recovery_replaces_the_key_and_shows_it_only_at_the_terminal() {
     );
     assert!(end.stdout.contains("Recovered:"));
     assert!(end.stdout.contains("Keep the previous recovery key"));
+    // B80's promise kept on the pipe: the exact post-success cue about the key this run
+    // showed — the pre-confirmation notice itself stays at the terminal, never on stdout —
+    // with the other terminals' windows and the way back in.
+    assert!(
+        end.stdout
+            .lines()
+            .any(|line| line == "Done: the new recovery key now opens this store."),
+        "the shown key's post-commit cue was not said"
+    );
+    assert!(
+        !end.stdout.contains("only when AppRafter says Done"),
+        "the pre-confirmation promise reached the stdout pipe"
+    );
+    assert!(
+        end.stdout
+            .contains("In other terminals, this store's unlock windows normally close")
+            && end
+                .stdout
+                .contains("run `apprafter unlock` in that terminal"),
+        "the other terminals' windows and the way back in were not described"
+    );
     assert!(opens_with(&sp.store(), &new_key), "the new key opens");
     assert!(!opens_with(&sp.store(), &old_key), "the old key is retired");
     assert!(
@@ -480,6 +529,12 @@ fn a_cancel_after_the_new_key_is_shown_writes_nothing_and_the_shown_key_opens_no
         "the cancel did not stop the run at exit 1"
     );
     assert!(end.restored, "the terminal was not put back");
+    // B80: the promise falls due nowhere on a cancel — the post-commit cue is a result
+    // line, and stdout here carries none.
+    assert!(
+        !end.stdout.contains("Done"),
+        "a cancelled run said a post-commit cue on stdout"
+    );
     let shown = shown_recovery_key(&end.terminal);
     let groups = shown.split_once(' ').expect("the shown key's groups").1;
     assert_eq!(
