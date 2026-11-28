@@ -39,6 +39,7 @@
 //! table, colour or signal crate. And it holds env reads in the crates below
 //! the core, and in the CLI, to a count that only goes down.
 
+pub mod apps;
 pub mod cancel;
 pub mod cluster;
 pub mod context;

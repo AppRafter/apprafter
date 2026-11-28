@@ -53,10 +53,8 @@ use serde_json::Value;
 use crate::commands::k8s_helpers::ensure_kubeconfig_tempfile;
 use crate::commands::port_forward::{open_in_browser, spawn_kubectl_port_forward, wait_ready};
 
-// The Argo CD join (ADR 0062) — `CrRef`, `is_apprafter_workload`, `apprafter_app_refs` — is
-// `apprafter_core::rollup`'s since D.5-d1: one copy for `app open`, `app status`, the roll-up
-// and AppRafter Desktop. This module's callers name it from here, as before it moved.
-pub(crate) use apprafter_core::rollup::{apprafter_app_refs, is_apprafter_workload, CrRef};
+// `app open` and its callers use the same Argo CD workload references as the roll-up.
+pub(crate) use apprafter_core::rollup::{apprafter_app_refs, CrRef};
 
 const DEFAULT_LOCAL_PORT: u16 = 8080;
 const LOCAL_PORT_MAX_PROBES: u16 = 10;

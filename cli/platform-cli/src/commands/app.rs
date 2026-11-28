@@ -49,7 +49,6 @@ use crate::commands::k8s_helpers::{
 use crate::commands::reconcile_timeout::{self, CLAIM_KIND};
 
 pub(crate) const ARGOCD_NAMESPACE: &str = apprafter_core::rollup::ARGOCD_NAMESPACE;
-const APPRAFTER_MANAGED_LABEL: &str = "apprafter.io/managed-by=apprafter";
 const APPRAFTER_SOURCE_ANNOTATION: &str = "apprafter.io/source";
 /// Argo CD cascade-deletion finalizer (background variant). EXACT string
 /// per the Argo CD docs — note `resources-finalizer` (NOT
@@ -1057,17 +1056,22 @@ pub fn list(project: &str, all_projects: bool, all_managed: bool) -> Result<()> 
     let parsed: Value = serde_json::from_slice(&out.stdout)
         .map_err(|e| CliError::Other(format!("kubectl JSON parse: {e}")))?;
 
-    let filtered = filter_apps_for_list(&parsed, project, all_projects);
+    // D.6 (WI-1049): the rows are the core's typed projection
+    // ([`apprafter_core::apps::rows`]) — the same filter, environment resolution, workload
+    // count, repo display and health fold Desktop renders. This command still acquires
+    // through its own kubectl site above; transport parity is its own step. The cells
+    // below are this CLI's words about those facts.
+    let rows = list_rows(&parsed, project, all_projects);
 
-    if filtered.is_empty() {
+    if rows.is_empty() {
         for line in empty_list_lines(project, all_projects, all_managed) {
             println!("{line}");
         }
         return Ok(());
     }
 
-    let rows: Vec<AppRow> = filtered.iter().map(app_row).collect();
-    println!("{}", Table::new(&rows));
+    let table: Vec<AppRow> = rows.iter().map(app_row).collect();
+    println!("{}", Table::new(&table));
     // Printed once, under the table, and only when there is a table —
     // the early return above owns the empty case. `app_rollup`'s
     // single trailing `run \`apprafter app status <name>\`` line is the
@@ -1098,39 +1102,26 @@ pub(crate) const HEALTH_COLUMN_NOTE: &str =
 /// listing those alongside a developer's apps would bury the answer.
 /// `--all-managed` is the opt-in that drops the filter.
 pub(crate) fn list_label_selector(all_managed: bool) -> Option<&'static str> {
-    (!all_managed).then_some(APPRAFTER_MANAGED_LABEL)
+    (!all_managed).then_some(apprafter_core::apps::MANAGED_SELECTOR)
 }
 
-/// Pure helper — narrow a `kubectl get applications -o json` payload to the
-/// rows `app list` shows. Extracted from [`list`] so the AppProject filter
-/// is testable without a cluster.
-///
-/// INVARIANT: without `--all-projects` an Application whose
-/// `spec.project` is absent is DROPPED, not kept — the filter is an
-/// allow-list on an exact match, so an unparseable CR cannot leak into a
-/// project-scoped listing.
-pub(crate) fn filter_apps_for_list(
+/// The payload `kubectl get applications -o json` answered with, as the
+/// core's typed rows (D.6, WI-1049): the items it listed — a payload
+/// without `items` is an empty one, never an error — filtered and
+/// projected by [`apprafter_core::apps::rows`]. One site for the
+/// extraction so [`list`] and the offline tests drive the same
+/// composition.
+pub(crate) fn list_rows(
     payload: &Value,
     project: &str,
     all_projects: bool,
-) -> Vec<Value> {
+) -> Vec<apprafter_core::apps::AppListRow> {
     let items: Vec<Value> = payload
         .get("items")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    if all_projects {
-        return items;
-    }
-    items
-        .into_iter()
-        .filter(|app| {
-            app.pointer("/spec/project")
-                .and_then(Value::as_str)
-                .map(|p| p == project)
-                .unwrap_or(false)
-        })
-        .collect()
+    apprafter_core::apps::rows(&items, project, all_projects)
 }
 
 /// Pure helper — what `app list` says when nothing matched. Extracted
@@ -2551,11 +2542,10 @@ pub(crate) fn format_probes_line(cr: &Value) -> Option<String> {
 /// `metadata.labels."apprafter.io/environment"`, falling back to
 /// `status.environment`, then `(base)`.
 pub(crate) fn deployment_environment(app: &Value) -> String {
-    app.pointer("/metadata/labels/apprafter.io~1environment")
-        .and_then(Value::as_str)
-        .or_else(|| app.pointer("/status/environment").and_then(Value::as_str))
-        .unwrap_or("(base)")
-        .to_string()
+    // D.6 (WI-1049): the resolution — label → status → none — is the core's
+    // ([`apprafter_core::apps::deployment_environment`]), shared with Desktop and with the
+    // row projection `app list` renders; only the `(base)` word is this CLI's.
+    apprafter_core::apps::deployment_environment(app).unwrap_or_else(|| "(base)".to_string())
 }
 
 /// Sort key for deterministic per-env section ordering: environment
@@ -5792,88 +5782,31 @@ pub(crate) fn normalise_git_url(url: &str) -> String {
 /// as `https://` tells the reader their Argo CD clones over a protocol
 /// it does not. So anything that is not an HTTP(S) scheme passes
 /// through untouched, `.git` suffix included.
-pub(crate) fn display_repo_url(repo: &str) -> String {
-    repo.strip_prefix("https://")
-        .or_else(|| repo.strip_prefix("http://"))
-        .unwrap_or(repo)
-        .to_string()
+/// The `REPO` cell — the URL a reader sees: the scheme stripped for width, and a password
+/// embedded in the authority reduced away. D.6 (WI-1049) moved that rule into the core's
+/// row projection ([`apprafter_core::apps::display_repo_url`]), so this cell is the shared
+/// fact rendered, never a second copy of it; `None` is a registration with no `repoURL`.
+pub(crate) fn repo_cell(row: &apprafter_core::apps::AppListRow) -> String {
+    row.repo.clone().unwrap_or_else(|| "?".to_string())
 }
 
-/// The `WORKLOADS` cell — how many `apprafter.io/Application` CRs this
-/// registration deploys, out of Argo CD's `status.resources[]`.
+/// The `WORKLOADS` cell — how many `apprafter.io/Application` CRs this registration
+/// deploys, out of Argo CD's `status.resources[]`.
 ///
-/// Counted here rather than via `app_open::apprafter_app_refs`: that
-/// helper DROPS an entry whose `name` is missing and resolves a
-/// namespace per entry, neither of which a count needs, and wiring a
-/// display cell to a resolution helper would couple this column to
-/// changes made for `app open`'s reasons.
-///
-/// `status.resources` is absent until Argo CD has synced once, and the
-/// answer there is the em-dash — the unmeasured marker this repo already
-/// uses — never `0`, which would read as "broken" for an application
-/// that is merely new.
-pub(crate) fn workload_count_cell(app: &Value) -> String {
-    let Some(resources) = app.pointer("/status/resources").and_then(Value::as_array) else {
-        return "—".to_string();
-    };
-    resources
-        .iter()
-        .filter(|r| app_open::is_apprafter_workload(r))
-        .count()
-        .to_string()
+/// The count is a fact of the core's row projection
+/// ([`apprafter_core::apps::workload_count`], D.6 WI-1049). `None` there means
+/// unmeasured — `status.resources` is absent until Argo CD has synced once — and renders
+/// as the em-dash, the unmeasured marker this repo already uses, never `0`, which would
+/// read as "broken" for an application that is merely new.
+pub(crate) fn workload_count_cell(row: &apprafter_core::apps::AppListRow) -> String {
+    match row.workloads {
+        Some(n) => n.to_string(),
+        None => "—".to_string(),
+    }
 }
 
-/// Argo CD's health codes, **healthiest first**.
-///
-/// Two sources, and they agree. gitops-engine's `pkg/health/health.go`
-/// declares `healthOrder = [Healthy, Suspended, Progressing, Missing,
-/// Degraded, Unknown]` and its `IsWorse` compares positions in exactly
-/// that slice. `platform-stack/cue/component_argocd.cue` (the
-/// `resource.customizations.health.apprafter.io_Application` block)
-/// depends on position 1 by name:
-///
-/// > `Suspended` is the SECOND-healthiest code, so it overrides
-/// > `Healthy` and nothing else — the pin is invisible on the tile
-/// > whenever a sibling managed resource is `Progressing`, including a
-/// > repository that renders several apps into one Argo Application.
-///
-/// That masking note is why [`workload_health_cell`] exists. Anyone
-/// reordering this slice is changing which workload a multi-workload row
-/// speaks for, and must read that chart block first.
-const HEALTH_ORDER: &[&str] = &[
-    "Healthy",
-    "Suspended",
-    "Progressing",
-    "Missing",
-    "Degraded",
-    "Unknown",
-];
-
-/// Position in [`HEALTH_ORDER`]; higher is worse.
-///
-/// An unrecognised code sorts **worst of all** — one past the end of the
-/// slice. This is a deliberate divergence from gitops-engine's
-/// `IsWorse`, which leaves an unmatched code at index `0` and so treats
-/// a status it has never heard of as the HEALTHIEST thing in the set.
-/// Here that would be the exact failure this cell was written to end: a
-/// fold that silently renders a word it does recognise while a workload
-/// sits in a state this table cannot name. Sorting it worst makes it the
-/// word the cell prints, verbatim, so the reader learns of it.
-fn health_rank(status: &str) -> usize {
-    HEALTH_ORDER
-        .iter()
-        .position(|h| *h == status)
-        .unwrap_or(HEALTH_ORDER.len())
-}
-
-/// The `HEALTH` cell folded over every workload the registration
-/// deploys, or `None` when it tracks no AppRafter workload at all.
-///
-/// `None` — not `"Unknown"`, not `"—"` — so the caller falls back to the
-/// registration's own `/status/health/status`. Two real cases land
-/// there: a registration Argo CD has not synced yet, and a raw
-/// YAML/Helm/Kustomize app surfaced by `--all-managed`, which deploys no
-/// AppRafter CR and whose only health verdict IS the registration's.
+/// The `HEALTH` cell rendered from the core's typed verdict
+/// ([`apprafter_core::apps::Health`], D.6 WI-1049).
 ///
 /// When every workload agrees the cell is that word **verbatim**, which
 /// is what keeps today's entire (N=1) fleet byte-identical to the
@@ -5882,60 +5815,39 @@ fn health_rank(status: &str) -> usize {
 /// difference is the difference between a bad deploy and an outage.
 ///
 /// The `· <k> pinned` suffix exists because of the masking note on
-/// [`HEALTH_ORDER`]: `Suspended` outranks `Healthy` and nothing else, so
-/// a single `Progressing` sibling hides a rollback pin on the Argo CD
-/// tile — and `app list` is the only listing in the product where a pin
-/// surfaces at all. The suffix is omitted when the aggregate is itself
-/// `Suspended`, which already says it.
+/// [`apprafter_core::apps::HEALTH_ORDER`]: `Suspended` outranks `Healthy`
+/// and nothing else, so a single `Progressing` sibling hides a rollback
+/// pin on the Argo CD tile — and `app list` is the only listing in the
+/// product where a pin surfaces at all. The suffix is omitted when the
+/// aggregate is itself `Suspended`, which already says it.
 ///
-/// NOT what this fixes: `health.status` here is Argo CD's verdict on the
+/// A verdict with no workload behind it is the registration's own
+/// ([`apprafter_core::apps::Health::Registration`]) — the shape an
+/// unsynced registration and a raw YAML/Helm/Kustomize app under
+/// `--all-managed` both take; a `None` there is a registration Argo CD
+/// has not health-checked at all, and `Unknown` is what this table calls
+/// an absent verdict.
+///
+/// NOT what this cell fixes: the verdict here is Argo CD's on the
 /// **CRs**, and the chart's health script reads only `status.phase`,
 /// which the operator sets to `Ready` as soon as it applies the
 /// Deployment. A CrashLooping app reads `Healthy` in every one of these
 /// cells. That is older and separate; the footer under the table says so
 /// rather than letting the column imply pod visibility.
-pub(crate) fn workload_health_cell(app: &Value) -> Option<String> {
-    let resources = app.pointer("/status/resources").and_then(Value::as_array)?;
-    let healths: Vec<&str> = resources
-        .iter()
-        .filter(|r| app_open::is_apprafter_workload(r))
-        // An entry Argo CD has not yet health-checked has no `health`
-        // key at all; `Unknown` is what the rest of this file calls that.
-        .map(|r| {
-            r.pointer("/health/status")
-                .and_then(Value::as_str)
-                .unwrap_or("Unknown")
-        })
-        .collect();
-    let (first, rest) = healths.split_first()?;
-
-    if rest.iter().all(|h| h == first) {
-        return Some((*first).to_string());
-    }
-
-    // `max_by_key` would keep the LAST maximum, and two *different*
-    // unrecognised codes tie at the bottom rank — naming the later one
-    // would be arbitrary. Strictly-greater keeps the first, i.e. the
-    // order Argo CD records the resources in.
-    let worst = healths
-        .iter()
-        .copied()
-        .reduce(|acc, h| {
-            if health_rank(h) > health_rank(acc) {
-                h
-            } else {
-                acc
+pub(crate) fn health_cell(health: &apprafter_core::apps::Health) -> String {
+    use apprafter_core::apps::Health;
+    match health {
+        Health::Bundle { fold } if fold.worst_count == fold.total => fold.worst.clone(),
+        Health::Bundle { fold } => {
+            let mut cell = format!("{} {}/{}", fold.worst, fold.worst_count, fold.total);
+            if fold.pinned > 0 && fold.worst != "Suspended" {
+                cell.push_str(&format!(" · {} pinned", fold.pinned));
             }
-        })
-        .unwrap_or("Unknown");
-    let worst_count = healths.iter().filter(|h| **h == worst).count();
-    let mut cell = format!("{worst} {worst_count}/{}", healths.len());
-
-    let pinned = healths.iter().filter(|h| **h == "Suspended").count();
-    if pinned > 0 && worst != "Suspended" {
-        cell.push_str(&format!(" · {pinned} pinned"));
+            cell
+        }
+        Health::Registration { status: Some(s) } => s.clone(),
+        Health::Registration { status: None } => "Unknown".to_string(),
     }
-    Some(cell)
 }
 
 /// Derive a sane Application name from a normalised repo URL.
@@ -6680,54 +6592,39 @@ fn apply_application_manifest(manifest: &Value, kubeconfig_path: &Path) -> Resul
     Ok(())
 }
 
-fn app_row(app: &Value) -> AppRow {
-    let name = app
-        .pointer("/metadata/name")
-        .and_then(Value::as_str)
-        .unwrap_or("?")
-        .to_string();
-    let namespace = app
-        .pointer("/spec/destination/namespace")
-        .and_then(Value::as_str)
-        .unwrap_or("?")
-        .to_string();
-    let repo = display_repo_url(
-        app.pointer("/spec/source/repoURL")
-            .and_then(Value::as_str)
-            .unwrap_or("?"),
-    );
-    let sync = app
-        .pointer("/status/sync/status")
-        .and_then(Value::as_str)
-        .unwrap_or("Unknown")
-        .to_string();
+/// One table row, rendered from the core's typed projection (D.6, WI-1049): the words a
+/// missing fact gets (`?`, `(base)`, the em-dash, `Unknown`) are this CLI's — the facts
+/// themselves and their interpretation live in [`apprafter_core::apps`], and every cell
+/// helper below maps exactly one of them.
+fn app_row(row: &apprafter_core::apps::AppListRow) -> AppRow {
+    let name = row.name.clone().unwrap_or_else(|| "?".to_string());
+    let namespace = row
+        .destination_namespace
+        .clone()
+        .unwrap_or_else(|| "?".to_string());
+    let repo = repo_cell(row);
     // ADR 0062: fold the verdict over every workload in the bundle, so a
     // minority `Degraded` cannot hide behind a majority `Healthy` and a
     // rollback pin cannot be masked by a `Progressing` sibling. Falls
     // back to the registration's own health when it tracks no AppRafter
     // workload — an unsynced registration, or a raw-YAML app under
     // `--all-managed`.
-    let health = workload_health_cell(app).unwrap_or_else(|| {
-        app.pointer("/status/health/status")
-            .and_then(Value::as_str)
-            .unwrap_or("Unknown")
-            .to_string()
-    });
+    let health = health_cell(&row.health);
     // ADR 0044 (1.83j): which environment this deployment targets. Reuses
     // the same label → status → `(base)` resolution as the `app status`
     // per-env aggregation so the two surfaces never disagree.
-    let env = deployment_environment(app);
+    let env = row.env.clone().unwrap_or_else(|| "(base)".to_string());
     // ADR 0062: the row stands for a BUNDLE of 1..N workloads, so it has
     // to say how many. No extra cluster read — `list` already fetched
     // `status.resources[]`.
-    let workloads = workload_count_cell(app);
+    let workloads = workload_count_cell(row);
     AppRow {
         name,
         env,
         namespace,
         workloads,
         repo,
-        sync,
+        sync: row.sync.clone().unwrap_or_else(|| "Unknown".to_string()),
         health,
     }
 }
@@ -9706,6 +9603,15 @@ mod tests {
         assert_eq!(rows[1].argo_name, "api-staging");
     }
 
+    /// The row `app list` renders for one registration — through the REAL
+    /// path, the core's projection (D.6, WI-1049) with the project filter
+    /// dropped — so every assertion below pins the composed surface, not a
+    /// copy of the logic it exercises.
+    fn row_of(app: &Value) -> AppRow {
+        let rows = apprafter_core::apps::rows(std::slice::from_ref(app), "apps", true);
+        app_row(rows.first().expect("the one row"))
+    }
+
     #[test]
     fn app_row_populates_env_column_from_label_then_status_then_base() {
         // ADR 0044 (1.83j PART 2): `app list` surfaces an ENV column so a
@@ -9719,19 +9625,19 @@ mod tests {
             },
             "spec": { "project": "apps", "source": { "repoURL": "r", "targetRevision": "main" } }
         });
-        assert_eq!(app_row(&labelled).env, "staging");
+        assert_eq!(row_of(&labelled).env, "staging");
 
         let from_status = serde_json::json!({
             "metadata": { "name": "web-prod" },
             "status": { "environment": "prod" }
         });
-        assert_eq!(app_row(&from_status).env, "prod");
+        assert_eq!(row_of(&from_status).env, "prod");
 
         let base_only = serde_json::json!({
             "metadata": { "name": "legacy" },
             "spec": { "project": "apps" }
         });
-        assert_eq!(app_row(&base_only).env, "(base)");
+        assert_eq!(row_of(&base_only).env, "(base)");
     }
 
     #[test]
@@ -9746,7 +9652,7 @@ mod tests {
                 {"group": "apprafter.io", "kind": "Application", "name": "web", "namespace": "shop"}
             ]}
         });
-        let row = app_row(&app);
+        let row = row_of(&app);
         assert_eq!(row.workloads, "2", "the Namespace is not a workload");
         assert_eq!(row.namespace, "shop");
         assert_eq!(
@@ -9762,19 +9668,24 @@ mod tests {
         // repo's unmeasured marker.
         let app = serde_json::json!({"metadata": {"name": "fresh"},
                          "spec": {"source": {"repoURL": "https://x/y"}}});
-        assert_eq!(app_row(&app).workloads, "\u{2014}");
+        assert_eq!(row_of(&app).workloads, "\u{2014}");
     }
 
     #[test]
-    fn app_row_keeps_a_non_https_repo_url_verbatim() {
+    fn app_row_keeps_a_non_https_remote_spellings_recognisable() {
         // DELIBERATELY not normalise_git_url: that REWRITES ssh:// to
         // https://, which is right on the write path and a lie here —
         // `--all-managed` surfaces registrations this CLI never wrote, and
         // showing an ssh remote as https tells the reader their Argo CD
-        // clones over a protocol it does not.
+        // clones over a protocol it does not. The SCHEME and the path
+        // survive; the login (`git@`) does not — the display says which
+        // remote and what protocol, never who clones (WI-1049).
         let app = serde_json::json!({"metadata": {"name": "x"},
                          "spec": {"source": {"repoURL": "ssh://git@github.com/acme/x"}}});
-        assert_eq!(app_row(&app).repo, "ssh://git@github.com/acme/x");
+        assert_eq!(row_of(&app).repo, "ssh://github.com/acme/x");
+        let scp = serde_json::json!({"metadata": {"name": "y"},
+                         "spec": {"source": {"repoURL": "git@github.com:acme/y.git"}}});
+        assert_eq!(row_of(&scp).repo, "github.com:acme/y.git");
     }
 
     #[test]
@@ -9789,7 +9700,7 @@ mod tests {
             {"group": "argoproj.io", "kind": "Application", "name": "theirs"},
             {"group": "apprafter.io", "kind": "ServiceProvider", "name": "pg"}
         ]}});
-        assert_eq!(app_row(&app).workloads, "1");
+        assert_eq!(row_of(&app).workloads, "1");
     }
 
     /// A registration deploying one workload per entry in `healths`.
@@ -9822,16 +9733,16 @@ mod tests {
         // N=1 is today's entire fleet. It must render exactly as before, or
         // this is a cosmetic change to every existing user's table.
         for h in ["Healthy", "Degraded", "Progressing", "Missing"] {
-            assert_eq!(app_row(&argo_with_workload_health(&[h])).health, h);
+            assert_eq!(row_of(&argo_with_workload_health(&[h])).health, h);
         }
         let three_agreeing = argo_with_workload_health(&["Healthy", "Healthy", "Healthy"]);
-        assert_eq!(app_row(&three_agreeing).health, "Healthy");
+        assert_eq!(row_of(&three_agreeing).health, "Healthy");
     }
 
     #[test]
     fn health_cell_is_cardinal_when_workloads_disagree() {
         let app = argo_with_workload_health(&["Healthy", "Degraded", "Healthy"]);
-        assert_eq!(app_row(&app).health, "Degraded 1/3");
+        assert_eq!(row_of(&app).health, "Degraded 1/3");
     }
 
     #[test]
@@ -9840,13 +9751,13 @@ mod tests {
         // else, so a Progressing sibling hides the pin on the Argo tile. The
         // cell must say it anyway; this listing is the only place a pin
         // shows up at all.
-        let cell = app_row(&argo_with_workload_health(&["Suspended", "Progressing"])).health;
+        let cell = row_of(&argo_with_workload_health(&["Suspended", "Progressing"])).health;
         assert!(cell.contains("1 pinned"), "got {cell}");
         // …and NOT when the aggregate is already the word `Suspended`
         // (it outranks Healthy, so it wins that pair): the suffix would
         // only repeat what the cell already says.
         assert_eq!(
-            app_row(&argo_with_workload_health(&["Suspended", "Healthy"])).health,
+            row_of(&argo_with_workload_health(&["Suspended", "Healthy"])).health,
             "Suspended 1/2"
         );
     }
@@ -9858,7 +9769,7 @@ mod tests {
         let app = json!({"metadata": {"name": "x"},
                          "spec": {"source": {"repoURL": "https://x/y"}},
                          "status": {"health": {"status": "Progressing"}}});
-        assert_eq!(app_row(&app).health, "Progressing");
+        assert_eq!(row_of(&app).health, "Progressing");
     }
 
     #[test]
@@ -9872,11 +9783,11 @@ mod tests {
         // the previous test's subject, and duplicating it would make both
         // tests flip on one defect.
         let one_degraded = argo_with_workload_health(&["Degraded", "Missing", "Missing"]);
-        assert_eq!(app_row(&one_degraded).health, "Degraded 1/3");
+        assert_eq!(row_of(&one_degraded).health, "Degraded 1/3");
         let one_missing = argo_with_workload_health(&["Missing", "Progressing", "Progressing"]);
-        assert_eq!(app_row(&one_missing).health, "Missing 1/3");
+        assert_eq!(row_of(&one_missing).health, "Missing 1/3");
         assert_eq!(
-            app_row(&argo_with_workload_health(&["Progressing", "Healthy"])).health,
+            row_of(&argo_with_workload_health(&["Progressing", "Healthy"])).health,
             "Progressing 1/2"
         );
     }
@@ -9888,12 +9799,12 @@ mod tests {
         // behind the majority word. This fold puts it last instead, so the
         // reader is told a workload is in a state the table cannot name.
         assert_eq!(
-            app_row(&argo_with_workload_health(&["Healthy", "Quiesced"])).health,
+            row_of(&argo_with_workload_health(&["Healthy", "Quiesced"])).health,
             "Quiesced 1/2"
         );
         // Including against Degraded, the worst code that is recognised.
         assert_eq!(
-            app_row(&argo_with_workload_health(&["Degraded", "Quiesced"])).health,
+            row_of(&argo_with_workload_health(&["Degraded", "Quiesced"])).health,
             "Quiesced 1/2"
         );
     }
@@ -9913,7 +9824,7 @@ mod tests {
                 {"group": "apprafter.io", "kind": "Application", "name": "b"}
             ]}
         });
-        assert_eq!(app_row(&app).health, "Unknown 1/2");
+        assert_eq!(row_of(&app).health, "Unknown 1/2");
     }
 
     #[test]
@@ -9933,7 +9844,7 @@ mod tests {
                  "health": {"status": "Healthy"}}
             ]}
         });
-        let row = app_row(&app);
+        let row = row_of(&app);
         assert_eq!(row.workloads, "1");
         // `starts_with`, not equality: whether one agreeing workload
         // renders verbatim is the subject of
@@ -11551,7 +11462,7 @@ mod add_path_tests {
 }
 
 #[cfg(test)]
-mod list_filter_tests {
+mod list_rows_tests {
     use super::*;
     use serde_json::json;
 
@@ -11563,36 +11474,38 @@ mod list_filter_tests {
         ]})
     }
 
+    /// The rows' names, in order — what the assertions below read.
+    fn names(rows: &[apprafter_core::apps::AppListRow]) -> Vec<Option<String>> {
+        rows.iter().map(|r| r.name.clone()).collect()
+    }
+
     #[test]
     fn a_project_scoped_listing_keeps_only_that_projects_applications() {
-        let kept = filter_apps_for_list(&payload(), "apps", false);
-        assert_eq!(kept.len(), 1, "{kept:?}");
-        assert_eq!(kept[0].pointer("/metadata/name").unwrap(), "web");
+        let rows = list_rows(&payload(), "apps", false);
+        assert_eq!(names(&rows), [Some("web".to_string())], "{rows:?}");
     }
 
     #[test]
     fn an_application_with_no_project_is_dropped_from_a_scoped_listing() {
         // INVARIANT: the filter is an allow-list on an exact match, so an
         // unparseable CR cannot leak into a project-scoped listing.
-        let kept = filter_apps_for_list(&payload(), "apps", false);
+        let rows = list_rows(&payload(), "apps", false);
         assert!(
-            !kept
-                .iter()
-                .any(|a| a.pointer("/metadata/name").unwrap() == "orphan"),
-            "{kept:?}"
+            !rows.iter().any(|r| r.name.as_deref() == Some("orphan")),
+            "{rows:?}"
         );
     }
 
     #[test]
     fn all_projects_keeps_every_item_including_the_project_less_one() {
-        let kept = filter_apps_for_list(&payload(), "apps", true);
-        assert_eq!(kept.len(), 3, "{kept:?}");
+        let rows = list_rows(&payload(), "apps", true);
+        assert_eq!(rows.len(), 3, "{rows:?}");
     }
 
     #[test]
     fn a_payload_without_items_yields_no_rows_rather_than_panicking() {
-        assert!(filter_apps_for_list(&json!({}), "apps", false).is_empty());
-        assert!(filter_apps_for_list(&json!({ "items": null }), "apps", true).is_empty());
+        assert!(list_rows(&json!({}), "apps", false).is_empty());
+        assert!(list_rows(&json!({ "items": null }), "apps", true).is_empty());
     }
 
     #[test]
