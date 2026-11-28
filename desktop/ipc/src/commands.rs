@@ -58,6 +58,10 @@ pub const COMMANDS: &[&str] = &[
     // D.6 (WI-1053): the Applications tab's read-only list, over the same
     // live-read path — named target, page-owned id, reservation at dispatch.
     "app_list",
+    // D.6 (WI-1057): one exact named registration's status (an optional
+    // workload pick beside it), over the same live-read path — the
+    // selectors ride the arguments and are reserved with the id.
+    "app_status",
     "read_cancel",
     "op_start_node_status",
     "notifier_info",

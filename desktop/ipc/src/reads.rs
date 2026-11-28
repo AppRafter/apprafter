@@ -2,14 +2,15 @@
 //! Live reads as the webview sees them (D.5-g): an answer even when the read failed.
 //!
 //! Every read the desktop makes over a target's cluster — `status`, `top`, `platform
-//! status` — becomes a [`LiveRead`]: what the cluster made of the read, the report when
+//! status`, and the D.6 application reads (`app list`, `app status`) — becomes a
+//! [`LiveRead`]: what the cluster made of the read, the report when
 //! there is one, and nothing invented when there is not (§4.12: a failed read is an
 //! answer — its Core-classified reach with no report — and only a cancel is the command's
 //! error). `node status` keeps the existing async lifecycle: its typed result is
 //! [`NodeStatusOutcome`]. No reader runs here: these are pure projections of results the
 //! desktop already has.
 
-use apprafter_core::apps::AppListRow;
+use apprafter_core::apps::{AppListRow, NamedRegistration};
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::error::{CoreError, CoreResult};
 use apprafter_core::node::NodeStatus;
@@ -136,10 +137,27 @@ impl LiveRead<Vec<AppListRow>> {
     }
 }
 
+impl LiveRead<NamedRegistration> {
+    /// An `app status` read's envelope (D.6, WI-1057): `Ok` means the read of the
+    /// exact named registration answered — `Reached`, `Missing` included, because
+    /// the exact get answered and found nothing (a reached report, never a transport
+    /// failure and never a fabricated empty status). The whole typed answer moves
+    /// whole: a partial child answer (one workload fact refused) stays inside the
+    /// report, exactly as Core made it; nothing is rebuilt here. A cancel stays the
+    /// command's error, never a reach.
+    pub fn from_app_status(result: CoreResult<NamedRegistration>, at: u64) -> CoreResult<Self> {
+        projected(result, at, |_| ClusterReach::Reached)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
+    use apprafter_core::apps::{
+        CrFacts, PodFacts, RegistrationStatus, SelectedWorkload, SiblingFacts, WorkloadDetail,
+        WorkloadRef,
+    };
     use apprafter_core::cluster::NoClusterWhy;
     use apprafter_core::kube::KubeErrorKind;
     use apprafter_core::node::SwapProvisionState;
@@ -381,8 +399,9 @@ mod tests {
         );
     }
 
+    /// A cancel propagates from every read and never becomes a reach (§4.12).
     #[test]
-    fn a_cancel_propagates_from_all_three_reads_and_never_becomes_a_reach() {
+    fn a_cancel_propagates_from_all_reads_and_never_becomes_a_reach() {
         let results = [
             LiveRead::<StatusReport>::from_status(Err(CoreError::Cancelled), 7)
                 .map(|envelope| format!("{envelope:?}")),
@@ -391,6 +410,8 @@ mod tests {
             LiveRead::<PlatformReport>::from_platform(Err(CoreError::Cancelled), 7)
                 .map(|envelope| format!("{envelope:?}")),
             LiveRead::<Vec<AppListRow>>::from_apps(Err(CoreError::Cancelled), 7)
+                .map(|envelope| format!("{envelope:?}")),
+            LiveRead::<NamedRegistration>::from_app_status(Err(CoreError::Cancelled), 7)
                 .map(|envelope| format!("{envelope:?}")),
         ];
         for result in results {
@@ -480,6 +501,110 @@ mod tests {
             unreachable.reach,
             ClusterReach::Unreachable { .. }
         ));
+    }
+
+    /// One typed registration answer with a PARTIAL child read (WI-1057): the
+    /// primary's facts given, the drill-in's CR found and its pods refused —
+    /// exactly what a reached report carries whole, the refusal the child's own.
+    fn registration_with_partial_child() -> NamedRegistration {
+        NamedRegistration::Found {
+            status: Box::new(RegistrationStatus {
+                row: app_row("web-prod"),
+                application: Some("web".into()),
+                workloads: vec![WorkloadRef {
+                    namespace: Some("web".into()),
+                    name: "web".into(),
+                }],
+                siblings: SiblingFacts::Unlabelled,
+                selected: SelectedWorkload::Read {
+                    detail: WorkloadDetail {
+                        workload: WorkloadRef {
+                            namespace: Some("web".into()),
+                            name: "web".into(),
+                        },
+                        cr: CrFacts::Found {
+                            phase: Some("Ready".into()),
+                        },
+                        pods: PodFacts::Failed {
+                            reason: KubeErrorKind::Unreachable,
+                        },
+                    },
+                },
+            }),
+        }
+    }
+
+    #[test]
+    fn an_app_status_read_answers_whole_and_a_missing_stays_a_reached_report() {
+        let at = 1_759_000_000_000;
+        // Missing IS a reached answer: the exact get answered and found nothing.
+        // The report carries it; the reach stays reached; nothing is fabricated
+        // and nothing is reclassified as a transport failure.
+        let envelope =
+            LiveRead::<NamedRegistration>::from_app_status(Ok(NamedRegistration::Missing), at)
+                .unwrap();
+        assert_eq!(envelope.reach, ClusterReach::Reached, "{envelope:?}");
+        assert_eq!(
+            envelope.report,
+            Some(NamedRegistration::Missing),
+            "{envelope:?}"
+        );
+        assert_eq!(envelope.at, at);
+        let v = serde_json::to_value(&envelope).unwrap();
+        assert_eq!(v["report"], json!({ "registration": "missing" }), "{v}");
+        assert_eq!(v["reach"], json!({ "status": "reached" }), "{v}");
+    }
+
+    #[test]
+    fn an_app_status_read_moves_a_partial_child_answer_whole() {
+        let at = 1_759_000_000_000;
+        let answer = registration_with_partial_child();
+        let envelope = LiveRead::<NamedRegistration>::from_app_status(Ok(answer.clone()), at)
+            .expect("a reached report is the envelope");
+        assert_eq!(envelope.reach, ClusterReach::Reached, "{envelope:?}");
+        assert_eq!(envelope.report.as_ref(), Some(&answer), "{envelope:?}");
+        assert_eq!(envelope.at, at);
+        // The refused pod read stays the CHILD fact's own, inside the report —
+        // never the envelope's reach, never dropped, never rebuilt.
+        let v = serde_json::to_value(&envelope).unwrap();
+        assert_eq!(v["report"]["registration"], json!("found"), "{v}");
+        let selected = &v["report"]["status"]["selected"];
+        assert_eq!(selected["selected"], json!("read"), "{v}");
+        assert_eq!(
+            selected["detail"]["cr"],
+            json!({ "cr": "found", "phase": "Ready" }),
+            "{v}"
+        );
+        assert_eq!(selected["detail"]["pods"]["kind"], json!("failed"), "{v}");
+    }
+
+    #[test]
+    fn a_failed_app_status_read_answers_a_classified_reach_and_a_cancel_is_the_error() {
+        let at = 1_759_000_000_000;
+        // A 403: the cluster answered the request with a refusal — the read's
+        // own Core classification, no report, never a Missing standing in for it.
+        let envelope = LiveRead::<NamedRegistration>::from_app_status(
+            Err(CoreError::Kube {
+                kind: KubeErrorKind::Forbidden,
+                detail: "403".into(),
+            }),
+            at,
+        )
+        .unwrap();
+        assert!(envelope.report.is_none(), "{envelope:?}");
+        assert_eq!(envelope.at, at);
+        let ClusterReach::Failed { error } = envelope.reach else {
+            panic!("expected the failed reach, got {:?}", envelope.reach);
+        };
+        assert_eq!(
+            error.code.as_deref(),
+            Some("apprafter::cluster::kube_failed")
+        );
+        // A cancel is the command's error, never a reach.
+        match LiveRead::<NamedRegistration>::from_app_status(Err(CoreError::Cancelled), at) {
+            Ok(envelope) => panic!("a cancelled read fabricated an answer: {envelope:?}"),
+            Err(e) => assert!(matches!(e, CoreError::Cancelled), "{e:?}"),
+        }
     }
 
     #[test]

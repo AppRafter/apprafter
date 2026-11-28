@@ -16,7 +16,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use apprafter_core::apps::{AppListRow, BundleHealth, Health as AppListHealth};
+use apprafter_core::apps::{AppListRow, BundleHealth, Health as AppListHealth, NamedRegistration};
 use apprafter_core::cancel::CancellationToken;
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::error::CoreError;
@@ -59,6 +59,9 @@ struct Scripted {
     /// error a failure case chose — the registry's own `Arc<CoreError>` shape,
     /// whole and never cloned's payload.
     apps: Mutex<Result<Vec<AppListRow>, Arc<CoreError>>>,
+    /// The app status read's typed answer (WI-1057): the whole
+    /// `NamedRegistration`, or the one shared error — same shape as `apps`.
+    app_status: Mutex<Result<NamedRegistration, Arc<CoreError>>>,
 }
 
 impl Scripted {
@@ -68,12 +71,21 @@ impl Scripted {
             open: (Mutex::new(false), Condvar::new()),
             checked_at,
             apps: Mutex::new(Ok(Vec::new())),
+            app_status: Mutex::new(Ok(NamedRegistration::Missing)),
         }
     }
 
     /// The apps read answers `answer`.
     fn set_apps(&self, answer: Result<Vec<AppListRow>, Arc<CoreError>>) {
         *self.apps.lock().unwrap_or_else(PoisonError::into_inner) = answer;
+    }
+
+    /// The app status read answers `answer`.
+    fn set_app_status(&self, answer: Result<NamedRegistration, Arc<CoreError>>) {
+        *self
+            .app_status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = answer;
     }
 
     /// The test lets the read answer.
@@ -129,6 +141,14 @@ impl Dispatcher for Scripted {
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone();
                 Ok(ReadAnswer::Apps(answer?))
+            }
+            ReadKind::AppStatus { .. } => {
+                let answer = self
+                    .app_status
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                Ok(ReadAnswer::AppStatus(answer?))
             }
         }
     }

@@ -27,7 +27,12 @@
 //!   re-enters the lock seam without a deadlock (B85);
 //! - kinds do not coalesce across, and joining after the answer shares it;
 //! - the real adapter names its target against the store for all three kinds, before
-//!   anything else runs.
+//!   anything else runs;
+//! - an app status read's registration and workload pick ARE the kind (WI-1057):
+//!   identical selectors share one run and its answer; differing registrations or
+//!   picks on one target run as separate overlapped reads and never exchange
+//!   answers; cancelling one consumer of a shared app status run leaves the other
+//!   and its read alive.
 
 use std::fs;
 use std::path::PathBuf;
@@ -38,6 +43,7 @@ use std::thread;
 use std::time::Duration;
 
 use apprafter_core::cancel::CancellationToken;
+use apprafter_core::apps::{AppListRow, Health, NamedRegistration, RegistrationStatus};
 use apprafter_core::context::Context;
 use apprafter_core::error::CoreError;
 use apprafter_core::fixtures::report as fixture_report;
@@ -114,6 +120,10 @@ fn answer_of(kind: ReadKind) -> ReadAnswer {
             fixture_report::platform(PlatformCase::Stack, fixed_now()).expect("a fixture report"),
         )),
         ReadKind::Apps => ReadAnswer::Apps(Vec::new()),
+        // A Missing answer IS a reached answer (WI-1057): the exact get answered,
+        // nothing there. The selectors' own echo lives in the dedicated tests'
+        // fixture; this shared one only needs one honest answer per call.
+        ReadKind::AppStatus { .. } => ReadAnswer::AppStatus(NamedRegistration::Missing),
     }
 }
 
@@ -243,7 +253,7 @@ impl Dispatcher for Scripted {
         kind: ReadKind,
         cancel: &CancellationToken,
     ) -> Result<ReadAnswer, Arc<CoreError>> {
-        self.script.record(target, kind);
+        self.script.record(target, kind.clone());
         // The trip itself is the event the tests wait for: registered as a callback,
         // it runs on the tripping thread inside `cancel`, so a flag set here is set
         // before whoever tripped the token can return.
@@ -329,6 +339,73 @@ fn gated(script: Arc<Script>) -> (Arc<dyn Dispatcher>, Arc<Gate>) {
         ignore_cancel: false,
     });
     (dispatcher, gate)
+}
+
+// --- WI-1057: the app status read's selectors are part of the coalescing key.
+
+/// The app-status echo fixture: every `AppStatus` read answers `Found`, carrying
+/// the asked registration's own name in its row — so a test can tell WHICH
+/// selector's run answered and prove a consumer never receives another selector's
+/// report. Calls are recorded, gated, and honor cancellation like [`Scripted`]'s.
+struct Echo {
+    script: Arc<Script>,
+    gate: Arc<Gate>,
+}
+
+impl Dispatcher for Echo {
+    fn read(
+        &self,
+        target: &str,
+        kind: ReadKind,
+        cancel: &CancellationToken,
+    ) -> Result<ReadAnswer, Arc<CoreError>> {
+        self.script.record(target, kind.clone());
+        self.gate.wait_open(cancel);
+        if cancel.is_cancelled() {
+            return Err(Arc::new(CoreError::Cancelled));
+        }
+        match kind {
+            ReadKind::AppStatus { registration, .. } => Ok(ReadAnswer::AppStatus(
+                NamedRegistration::Found {
+                    status: Box::new(echo_status(&registration)),
+                },
+            )),
+            other => Ok(answer_of(other)),
+        }
+    }
+}
+
+/// One registration's echo answer: the registration's own name is the row's
+/// (`Missing` never arises here — the point is which selector's report a
+/// consumer received). Everything else is unpinned and read from nowhere.
+fn echo_status(registration: &str) -> RegistrationStatus {
+    RegistrationStatus {
+        row: AppListRow {
+            name: Some(registration.to_string()),
+            env: None,
+            destination_namespace: None,
+            workloads: None,
+            repo: None,
+            sync: None,
+            health: Health::Registration { status: None },
+        },
+        application: Some(registration.to_string()),
+        workloads: Vec::new(),
+        siblings: apprafter_core::apps::SiblingFacts::Unlabelled,
+        selected: apprafter_core::apps::SelectedWorkload::NotRequested,
+    }
+}
+
+/// An echo dispatcher over `script`, with its gate returned beside it.
+fn echo(script: Arc<Script>) -> (Arc<dyn Dispatcher>, Arc<Gate>) {
+    let gate = Gate::closed();
+    (
+        Arc::new(Echo {
+            script,
+            gate: Arc::clone(&gate),
+        }),
+        gate,
+    )
 }
 
 #[test]
@@ -563,6 +640,169 @@ fn kinds_of_one_target_do_not_coalesce_across() {
     drop(c);
 }
 
+// WI-1057: an app status read's registration and workload pick ARE the kind —
+// identical selectors on one target coalesce onto one run and its one answer;
+// different registrations, or different workload picks, never share a run, and
+// a consumer only ever receives its own selector's report.
+
+/// Which selector an echo answer carried: the registration named in the row.
+fn echoed_registration(answer: &ReadAnswer) -> String {
+    let ReadAnswer::AppStatus(NamedRegistration::Found { status }) = answer else {
+        panic!("the echo answers a found registration: {answer:?}");
+    };
+    status
+        .row
+        .name
+        .clone()
+        .expect("the echo names its registration")
+}
+
+#[test]
+fn an_app_status_s_identical_selectors_share_one_read_and_its_answer() {
+    let script = Arc::new(Script::default());
+    let (dispatcher, gate) = echo(script.clone());
+    let registry = Registry::new(dispatcher);
+    let kind = || ReadKind::AppStatus {
+        registration: "web-prod".into(),
+        workload: Some("web".into()),
+    };
+    let a = registry.join("prod", kind()).expect("admission is open");
+    let b = registry.join("prod", kind()).expect("admission is open");
+    script.await_calls(1);
+    assert_eq!(script.count(), 1, "one underlying read for both consumers");
+    gate.open();
+    let (Answer::Made(Outcome::Made(Ok(left))), Answer::Made(Outcome::Made(Ok(right)))) =
+        (a.wait(), b.wait())
+    else {
+        panic!("both consumers receive the read's own answer");
+    };
+    assert_eq!(left, right, "one answer, shared");
+    assert_eq!(
+        echoed_registration(&left),
+        "web-prod",
+        "the shared answer is the asked registration's"
+    );
+    drop(a);
+    drop(b);
+}
+
+#[test]
+fn two_registrations_on_one_target_never_share_a_read_or_its_answer() {
+    let script = Arc::new(Script::default());
+    let (dispatcher, gate) = echo(script.clone());
+    let registry = Registry::new(dispatcher);
+    let web = registry
+        .join(
+            "prod",
+            ReadKind::AppStatus {
+                registration: "web-prod".into(),
+                workload: None,
+            },
+        )
+        .expect("admission is open");
+    let api = registry
+        .join(
+            "prod",
+            ReadKind::AppStatus {
+                registration: "api-prod".into(),
+                workload: None,
+            },
+        )
+        .expect("admission is open");
+    // Overlapping: both reads are in flight together, held by the one gate.
+    script.await_calls(2);
+    assert_eq!(
+        script.count(),
+        2,
+        "different registrations are different reads, even overlapped"
+    );
+    gate.open();
+    let Answer::Made(Outcome::Made(Ok(web_answer))) = web.wait() else {
+        panic!("the web registration's read answers");
+    };
+    let Answer::Made(Outcome::Made(Ok(api_answer))) = api.wait() else {
+        panic!("the api registration's read answers");
+    };
+    assert_eq!(
+        echoed_registration(&web_answer),
+        "web-prod",
+        "the web consumer receives only the web registration's report"
+    );
+    assert_eq!(
+        echoed_registration(&api_answer),
+        "api-prod",
+        "the api consumer receives only the api registration's report"
+    );
+    drop(web);
+    drop(api);
+}
+
+#[test]
+fn two_workload_picks_on_one_registration_never_share_a_read_or_its_answer() {
+    let script = Arc::new(Script::default());
+    let (dispatcher, gate) = echo(script.clone());
+    let registry = Registry::new(dispatcher);
+    // The selectors differ ONLY in the workload pick — same registration, same
+    // target — and every pick that changes the answer changes the read.
+    let asked = ["web", "worker"];
+    let mut interests = Vec::new();
+    for workload in asked {
+        interests.push(
+            registry
+                .join(
+                    "prod",
+                    ReadKind::AppStatus {
+                        registration: "web-prod".into(),
+                        workload: Some(workload.to_string()),
+                    },
+                )
+                .expect("admission is open"),
+        );
+    }
+    script.await_calls(asked.len());
+    assert_eq!(
+        script.count(),
+        asked.len(),
+        "different workload picks are different reads, even overlapped"
+    );
+    gate.open();
+    for (interest, workload) in interests.iter().zip(asked) {
+        let Answer::Made(Outcome::Made(Ok(answer))) = interest.wait() else {
+            panic!("the {workload} pick's read answers");
+        };
+        assert_eq!(
+            echoed_registration(&answer),
+            "web-prod",
+            "every pick reads the same registration"
+        );
+    }
+}
+
+#[test]
+fn cancelling_one_consumer_of_a_shared_app_status_leaves_the_other_alive() {
+    let script = Arc::new(Script::default());
+    let (dispatcher, gate) = echo(script.clone());
+    let registry = Registry::new(dispatcher);
+    let kind = ReadKind::AppStatus {
+        registration: "web-prod".into(),
+        workload: None,
+    };
+    let a = registry.join("prod", kind.clone()).expect("admission is open");
+    let b = registry.join("prod", kind).expect("admission is open");
+    script.await_calls(1);
+    a.cancel();
+    // The read goes on for `b`: opening the gate lets it answer with its own
+    // selector's report — the cancelled interest shared the same key, never the
+    // answer.
+    gate.open();
+    let Answer::Made(Outcome::Made(Ok(answer))) = b.wait() else {
+        panic!("the surviving consumer still receives the read's answer");
+    };
+    assert_eq!(echoed_registration(&answer), "web-prod", "{answer:?}");
+    assert_eq!(script.count(), 1, "one underlying read throughout");
+    drop(b);
+}
+
 #[test]
 fn joining_after_the_answer_shares_it_until_the_last_interest_goes() {
     let script = Arc::new(Script::default());
@@ -603,7 +843,7 @@ fn the_real_adapter_names_its_target_against_the_store_for_every_kind() {
     let cancel = CancellationToken::new();
     for kind in [ReadKind::Status, ReadKind::Top, ReadKind::Platform] {
         let error = reads
-            .read("ghost", kind, &cancel)
+            .read("ghost", kind.clone(), &cancel)
             .expect_err("a target the store does not contain is refused");
         let CoreError::TargetNotFound { name, available } = &*error else {
             panic!("the named-target guard answers, not anything else: {kind:?}");

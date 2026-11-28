@@ -38,7 +38,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use apprafter_core::apps::AppListRow;
+use apprafter_core::apps::{AppListRow, NamedRegistration};
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::doctor::{
     Check, CheckFix, CheckGroup, CheckId, CheckStatus, DoctorReport, GroupId, RenewWhy,
@@ -210,11 +210,28 @@ fn preview_d5_bindings_manifest() {
     // correction v2 made them answered while locked (the allowlist grew 8 to 10); WI-953 added
     // the three readiness commands, answered while locked too (57 / 13); WI-993 added
     // the two foreground authorization commands, unlocked-only (59 / 13); WI-997 added
-    // the one introduction take (60 / 13). D.6 adds one unlocked-only app list.
-    assert_eq!(COMMANDS.len(), 61);
+    // the one introduction take (60 / 13). D.6 adds two unlocked-only reads: the
+    // app list (WI-1053) and the app status (WI-1057) — 62 / 13.
+    assert_eq!(COMMANDS.len(), 62);
     assert_eq!(ALLOWED_WHILE_LOCKED.len(), 13);
     assert!(COMMANDS.contains(&"app_list") && !ALLOWED_WHILE_LOCKED.contains(&"app_list"));
-    for name in ["AppListRow.ts", "AppListHealth.ts", "BundleHealth.ts", "Health.ts"] {
+    assert!(COMMANDS.contains(&"app_status") && !ALLOWED_WHILE_LOCKED.contains(&"app_status"));
+    for name in [
+        "AppListRow.ts",
+        "AppListHealth.ts",
+        "BundleHealth.ts",
+        "Health.ts",
+        // WI-1057: the named registration's whole answer and its dependency closure.
+        "NamedRegistration.ts",
+        "RegistrationStatus.ts",
+        "WorkloadRef.ts",
+        "WorkloadDetail.ts",
+        "CrFacts.ts",
+        "PodFacts.ts",
+        "NoPodRead.ts",
+        "SiblingFacts.ts",
+        "SelectedWorkload.ts",
+    ] {
         assert!(files2.contains(Path::new(name)), "{name} missing");
     }
     assert!(
@@ -657,6 +674,7 @@ fn export_tray_commands_selective() {
     const LATER_AUTHORIZATION_COMMANDS: [&str; 2] =
         ["notice_permission_read", "notice_permission_request"];
     const LATER_INTRODUCTION_COMMANDS: [&str; 1] = ["notice_permission_introduction_take"];
+    const LATER_APP_STATUS_COMMANDS: [&str; 1] = ["app_status"];
     let _serial = writes();
     let tmp = tempfile::tempdir().unwrap();
     let files = render_into(tmp.path());
@@ -759,9 +777,22 @@ fn export_tray_commands_selective() {
             .collect()
     };
     let introduction_to_do = committed_set == without_introduction(&rendered_set);
+    let without_app_status = |names: &BTreeSet<String>| -> BTreeSet<String> {
+        names
+            .iter()
+            .filter(|name| !LATER_APP_STATUS_COMMANDS.contains(&name.as_str()))
+            .cloned()
+            .collect()
+    };
+    let app_status_to_do = committed_set == without_app_status(&rendered_set);
     let landed = committed_set == rendered_set;
     assert!(
-        still_to_do || readiness_to_do || authorization_to_do || introduction_to_do || landed,
+        still_to_do
+            || readiness_to_do
+            || authorization_to_do
+            || introduction_to_do
+            || app_status_to_do
+            || landed,
         "the committed registry drifted: {committed_commands:?}"
     );
     assert_eq!(
@@ -772,7 +803,7 @@ fn export_tray_commands_selective() {
 
     // The source of truth agrees: the crate's own registry is exactly the
     // render's, and nothing else moved.
-    assert_eq!(COMMANDS.len(), 61, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 62, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -838,6 +869,7 @@ fn export_notice_readiness_selective() {
     const LATER_AUTHORIZATION_COMMANDS: [&str; 2] =
         ["notice_permission_read", "notice_permission_request"];
     const LATER_INTRODUCTION_COMMANDS: [&str; 1] = ["notice_permission_introduction_take"];
+    const LATER_APP_STATUS_COMMANDS: [&str; 1] = ["app_status"];
     let _serial = writes();
     let tmp = tempfile::tempdir().unwrap();
     let files = render_into(tmp.path());
@@ -939,15 +971,23 @@ fn export_notice_readiness_selective() {
             .collect()
     };
     let introduction_to_do = committed_set == without_introduction(&rendered_set);
+    let without_app_status = |names: &BTreeSet<String>| -> BTreeSet<String> {
+        names
+            .iter()
+            .filter(|name| !LATER_APP_STATUS_COMMANDS.contains(&name.as_str()))
+            .cloned()
+            .collect()
+    };
+    let app_status_to_do = committed_set == without_app_status(&rendered_set);
     let landed = committed_set == rendered_set;
     assert!(
-        still_to_do || authorization_to_do || introduction_to_do || landed,
+        still_to_do || authorization_to_do || introduction_to_do || app_status_to_do || landed,
         "the committed registry drifted: {committed_commands:?}"
     );
 
     // The source of truth agrees: the crate's own registry is exactly the
     // render's, and nothing else moved.
-    assert_eq!(COMMANDS.len(), 61, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 62, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -1057,7 +1097,11 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         // visits LineView itself, so LineView must be rooted to emit LineView.ts.
         LiveRead<StatusReport>, LiveRead<TopRead>, LiveRead<PlatformReport>, ReadId,
         // D.6: the row exports its distinct AppListHealth and BundleHealth dependencies.
-        AppListRow,
+        // WI-1057 roots the named registration's whole typed answer beside it — the
+        // envelope's concrete read and the answer type, whose dependency closure
+        // (RegistrationStatus, the workload/sibling/child facts) renders each into
+        // its own file.
+        AppListRow, LiveRead<NamedRegistration>, NamedRegistration,
         Outcome<NodeStatus>, NodeStatus, ClusterReach, Health, StatusReport, TopRead,
         PlatformReport, Line, LineView, NotifierState, NotifierInfo, TargetPulse, InboxId,
         InboxKind, GapReason, CheckGap, InboxItem, NavigationSection, WindowVisibility, Navigate,

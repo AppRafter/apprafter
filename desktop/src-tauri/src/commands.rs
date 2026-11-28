@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use apprafter_core::apps::AppListRow;
+use apprafter_core::apps::{AppListRow, NamedRegistration};
 use apprafter_core::platform::PlatformReport;
 use apprafter_core::session::WhoamiReport;
 use apprafter_core::ssh::{SshKeyCandidate, SshKeyInfo};
@@ -622,6 +622,25 @@ pub async fn app_list(
 ) -> Result<LiveRead<Vec<AppListRow>>, UiError> {
     on_shell_ui(&shell, move |shell| {
         read_commands::app_list(shell, target, read_id)
+    })
+    .await
+}
+
+/// One target's status read of one exact named registration (D.6, WI-1057),
+/// owned by the page's `readId`: the registration and its optional workload
+/// pick select the read, the whole typed answer moves back (`Missing` is a
+/// reached answer carried as the report); a failed read is its Core-classified
+/// reach with no report; a cancel is the cancelled error.
+#[tauri::command]
+pub async fn app_status(
+    shell: ShellState<'_>,
+    target: String,
+    registration: String,
+    workload: Option<String>,
+    read_id: ReadId,
+) -> Result<LiveRead<NamedRegistration>, UiError> {
+    on_shell_ui(&shell, move |shell| {
+        read_commands::app_status(shell, target, registration, workload, read_id)
     })
     .await
 }

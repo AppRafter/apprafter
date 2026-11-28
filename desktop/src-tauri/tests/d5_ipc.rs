@@ -9,7 +9,7 @@
 #[allow(dead_code)]
 mod common;
 
-use apprafter_desktop_ipc::errors;
+use apprafter_desktop_ipc::{errors, Settings};
 use common::{invoke, invoke_on, lock_off, rig, rig_live_reads};
 use serde_json::{json, Value};
 use tauri::{WebviewUrl, WebviewWindowBuilder};
@@ -192,6 +192,187 @@ fn an_unsafe_read_id_owns_no_app_list_and_the_read_never_starts() {
         }
         other => panic!("an unsafe id answered an app list: {other:?}"),
     }
+}
+
+// The D.6 app status (WI-1057) through the same real path: the registered
+// command, the dispatch reservation — which demands the registration the
+// command will run with — the lock and the startup fence, and the
+// named-target guard's store verdict, never a fabricated answer.
+
+/// The app status through the real ACL on an owned store that holds no target:
+/// the real adapter's named-target guard is Core's own `TargetNotFound`, and
+/// the command's answer is that verdict as the read's reach — `report` present
+/// and null (never a fabricated registration answer), the receipt instant a
+/// number, nothing invented for the missing workload pick.
+#[test]
+fn an_app_status_through_the_real_acl_answers_the_target_store_s_own_verdict() {
+    let rig = rig_live_reads(lock_off());
+    let reply = invoke(
+        &rig,
+        "app_status",
+        json!({
+            "target": "ghost",
+            "registration": "web-prod",
+            "workload": null,
+            "readId": 11,
+        }),
+    );
+    let Ok(envelope) = reply else {
+        panic!("a failed read is an answer, not an error: {reply:?}");
+    };
+    assert_eq!(envelope["report"], Value::Null, "{envelope}");
+    assert_eq!(envelope["reach"]["status"], json!("failed"), "{envelope}");
+    assert_eq!(
+        envelope["reach"]["error"]["code"],
+        json!("apprafter::target::not_found"),
+        "{envelope}"
+    );
+    assert_eq!(envelope["reach"]["error"]["fields"]["name"], json!("ghost"));
+    assert!(envelope["at"].is_u64(), "{envelope}");
+    // The id ended with the answer: a fresh read may own it again.
+    let second = invoke(
+        &rig,
+        "app_status",
+        json!({
+            "target": "ghost",
+            "registration": "web-prod",
+            "readId": 11,
+        }),
+    );
+    assert!(second.is_ok(), "{second:?}");
+}
+
+/// The app status on a store the startup fence refused: the refusal is the
+/// WRAPPER's dispatch answer — the exact typed fence, before any command body
+/// exists, with nothing reserved and nothing run.
+#[test]
+fn a_fenced_registry_refuses_the_app_status_at_dispatch() {
+    let rig = rig(lock_off());
+    let reply = invoke(
+        &rig,
+        "app_status",
+        json!({
+            "target": "prod",
+            "registration": "web-prod",
+            "readId": 11,
+        }),
+    );
+    match reply {
+        Err(Value::Object(error)) => {
+            assert_eq!(
+                error["code"],
+                json!("apprafter::desktop::outside_sandbox"),
+                "{error:?}"
+            );
+        }
+        other => panic!("the fence did not refuse at dispatch: {other:?}"),
+    }
+}
+
+/// A ReadId beyond JavaScript's safe integers owns nothing of the app status:
+/// the reservation is refused at dispatch, and the command answers honestly as
+/// unowned — the read never starts.
+#[test]
+fn an_unsafe_read_id_owns_no_app_status_and_the_read_never_starts() {
+    let rig = rig_live_reads(lock_off());
+    let unsafe_id = (1u64 << 53) + 11;
+    let reply = invoke(
+        &rig,
+        "app_status",
+        json!({
+            "target": "prod",
+            "registration": "web-prod",
+            "readId": unsafe_id,
+        }),
+    );
+    match reply {
+        Err(Value::Object(error)) => {
+            assert_eq!(error["code"], json!(errors::INTERNAL), "{error:?}");
+            assert!(
+                error["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("not an owned read")),
+                "{error:?}"
+            );
+        }
+        other => panic!("an unsafe id answered an app status: {other:?}"),
+    }
+}
+
+/// A locked app refuses the app status before any body runs: the read is not on
+/// the locked allowlist, and the gate answers the lock's own refusal — never a
+/// read started into a closed world.
+#[test]
+fn a_locked_app_refuses_the_app_status_before_anything_runs() {
+    let rig = rig(Settings::default());
+    assert_eq!(
+        invoke(&rig, "lock_status", json!({})).unwrap()["locked"],
+        true
+    );
+    let reply = invoke(
+        &rig,
+        "app_status",
+        json!({
+            "target": "prod",
+            "registration": "web-prod",
+            "readId": 11,
+        }),
+    );
+    match reply {
+        Err(Value::Object(error)) => {
+            assert_eq!(error["code"], json!(errors::LOCKED), "{error:?}");
+        }
+        other => panic!("a locked app answered an app status: {other:?}"),
+    }
+}
+
+/// A shape the command will never run reserves nothing: a missing registration,
+/// a registration typed as a number, a workload typed as a number, a missing
+/// read id — each is refused by the command's own argument parser (the
+/// reservation demands the whole app-status shape), and the SAME read id is
+/// still free for a valid request afterwards. One id throughout: had any
+/// malformed shape reserved it, the final valid request would answer the
+/// dispatch's duplicate refusal instead of a read.
+#[test]
+fn a_malformed_app_status_reserves_nothing_and_its_id_stays_free() {
+    let rig = rig_live_reads(lock_off());
+    let id = 12;
+    let malformed = [
+        // The registration is the read's identity: without it nothing runs.
+        json!({ "target": "prod", "readId": id }),
+        // A registration that is not a name is not a shape the command runs.
+        json!({ "target": "prod", "registration": 7, "readId": id }),
+        // The optional pick, when present, is a workload's name or nothing.
+        json!({ "target": "prod", "registration": "web-prod", "workload": 7, "readId": id }),
+        // No id, no ownership.
+        json!({ "target": "prod", "registration": "web-prod" }),
+    ];
+    for args in malformed {
+        match invoke(&rig, "app_status", args.clone()) {
+            Err(Value::String(error)) => {
+                assert!(
+                    error.contains("invalid args") && error.contains("command `app_status`"),
+                    "{args}: the command's own parser refuses: {error}"
+                );
+            }
+            other => panic!("{args}: a malformed app status reached a read: {other:?}"),
+        }
+    }
+    // The whole time, the id was never owned: a valid request takes it and the
+    // store answers its own verdict (the ghost target here, as everywhere).
+    let valid = invoke(
+        &rig,
+        "app_status",
+        json!({
+            "target": "ghost",
+            "registration": "web-prod",
+            "readId": id,
+        }),
+    );
+    let Ok(envelope) = valid else {
+        panic!("the id stayed free for a valid request: {valid:?}");
+    };
+    assert_eq!(envelope["reach"]["error"]["code"], json!("apprafter::target::not_found"));
 }
 
 // The foreground notification-authorization pair (WI-993) through the

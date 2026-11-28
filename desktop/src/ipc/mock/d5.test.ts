@@ -12,6 +12,8 @@ import { settleIpc } from '../../test/settle';
 import * as api from '../api';
 import { IpcError } from '../api';
 import { D5_FIXTURES } from '../generated/fixtures/d5-reports';
+import type { LiveRead } from '../generated/LiveRead';
+import type { NamedRegistration } from '../generated/NamedRegistration';
 import type { OpEvent } from '../generated/OpEvent';
 import { PROD_EU_CASES } from './d5';
 import { nodeOutcome, platformFixture, statusFixture, topFixture } from './d5-fixtures';
@@ -21,6 +23,19 @@ afterEach(async () => {
   await settleIpc();
   clearMocks();
 });
+
+/**
+ * The found report a test asserts on (WI-1057): narrows the wire union once —
+ * `found` with its facts, never `missing` — loudly, so the rest of the test reads
+ * the typed facts without repeating the discrimination.
+ */
+const foundReport = (envelope: LiveRead<NamedRegistration>) => {
+  const { report } = envelope;
+  if (report?.registration !== 'found') {
+    throw new Error(`expected the found registration, got ${JSON.stringify(report)}`);
+  }
+  return report;
+};
 
 /** The IpcError a call rejected with. */
 const refused = async (call: () => Promise<unknown>): Promise<IpcError> => {
@@ -206,6 +221,205 @@ describe('the app list (D.6, WI-1053)', () => {
     await api.lockNow();
     const error = await refused(() => pending);
     expect(error.error.code).toBe('apprafter::op::cancelled');
+    expect(mockD5State().pendingReads.size).toBe(0);
+  });
+});
+
+describe('the app status (D.6, WI-1057)', () => {
+  test('answers a list row opened whole, and no pick on two workloads a chooser', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const envelope = await api.appStatus('prod-eu', 'web-prod', null, 41);
+    expect(envelope.reach).toEqual({ status: 'reached' });
+    expect(envelope.at).toBe(1_700_000_000_000);
+    const report = foundReport(envelope);
+    // The row is the SAME projection the list rendered, whole.
+    expect(report.status.row).toEqual({
+      name: 'web-prod',
+      env: 'production',
+      destinationNamespace: 'web',
+      workloads: 2,
+      repo: 'git.example/acme/web',
+      sync: 'Synced',
+      health: {
+        source: 'bundle',
+        fold: { worst: 'Healthy', worstCount: 2, total: 2, pinned: 0 },
+      },
+    });
+    expect(report.status.application).toBe('web');
+    expect(report.status.workloads).toEqual([
+      { namespace: 'web', name: 'web' },
+      { namespace: 'web', name: 'web-worker' },
+    ]);
+    expect(report.status.siblings).toEqual({ siblings: 'listed', rows: [] });
+    // Two workloads and no pick: a CHOOSER, not a read.
+    expect(report.status.selected).toEqual({
+      selected: 'not_asked',
+      why: { why: 'choose_workload', available: ['web', 'web-worker'] },
+    });
+  });
+
+  test('descends into the picked workload, and the empty pod list is a fact', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const web = await api.appStatus('prod-eu', 'web-prod', 'web', 42);
+    expect(foundReport(web).status.selected).toEqual({
+      selected: 'read',
+      detail: {
+        workload: { namespace: 'web', name: 'web' },
+        cr: { cr: 'found', phase: 'Ready' },
+        pods: {
+          kind: 'listed',
+          pods: [
+            {
+              name: 'web-7d9f',
+              phase: 'Running',
+              ready: 1,
+              containers: 1,
+              restarts: 0,
+              waiting: null,
+            },
+            {
+              name: 'web-k2vm',
+              phase: 'Running',
+              ready: 1,
+              containers: 1,
+              restarts: 0,
+              waiting: null,
+            },
+          ],
+        },
+      },
+    });
+    // The worker's selector matched nothing in its namespace: the honest EMPTY
+    // list is a fact, never a failure and never a fabricated pod.
+    const worker = await api.appStatus('prod-eu', 'web-prod', 'web-worker', 43);
+    expect(foundReport(worker).status.selected).toEqual({
+      selected: 'read',
+      detail: {
+        workload: { namespace: 'web', name: 'web-worker' },
+        cr: { cr: 'found', phase: 'Ready' },
+        pods: { kind: 'listed', pods: [] },
+      },
+    });
+    // The api bundle's crash-looping container, the kubelet's own words.
+    const apiRead = await api.appStatus('prod-eu', 'api-prod', 'api', 44);
+    expect(foundReport(apiRead).status.selected).toMatchObject({
+      selected: 'read',
+      detail: {
+        workload: { namespace: 'api', name: 'api' },
+        pods: {
+          kind: 'listed',
+          pods: [
+            expect.objectContaining({ name: 'api-5xq1', ready: 2, restarts: 0 }),
+            {
+              name: 'api-9zr4',
+              phase: 'Running',
+              ready: 0,
+              containers: 2,
+              restarts: 7,
+              waiting: 'CrashLoopBackOff',
+            },
+          ],
+        },
+      },
+    });
+  });
+
+  test('the unsynced registration answers not_synced, an unknown pick the chooser’s unknown_workload', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    // The legacy unlabelled registration, nothing synced: no child read, no
+    // sibling scope, the application label absent.
+    const docs = await api.appStatus('prod-eu', 'docs-prod', null, 45);
+    expect(docs.report).toEqual({
+      registration: 'found',
+      status: {
+        row: {
+          name: 'docs-prod',
+          env: null,
+          destinationNamespace: 'docs',
+          workloads: null,
+          repo: null,
+          sync: null,
+          health: { source: 'registration', status: null },
+        },
+        application: null,
+        workloads: [],
+        siblings: { siblings: 'unlabelled' },
+        selected: { selected: 'not_asked', why: { why: 'not_synced' } },
+      },
+    });
+    // A pick the registration does not deploy: the typed unknown, carrying what
+    // it DOES deploy.
+    const typos = await api.appStatus('prod-eu', 'web-prod', 'typo-workload', 46);
+    expect(foundReport(typos).status.selected).toEqual({
+      selected: 'not_asked',
+      why: {
+        why: 'unknown_workload',
+        asked: 'typo-workload',
+        available: ['web', 'web-worker'],
+      },
+    });
+  });
+
+  test('a registration the target does not hold answers missing as a reached report', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const envelope = await api.appStatus('prod-eu', 'ghost-app', null, 47);
+    expect(envelope.reach).toEqual({ status: 'reached' });
+    expect(envelope.report).toEqual({ registration: 'missing' });
+    expect(envelope.at).toBe(1_700_000_000_000);
+    // An unknown target is the store's own refusal, as for every read.
+    const ghost = await api.appStatus('ghost', 'web-prod', null, 48);
+    expect(ghost.report).toBeNull();
+    expect(ghost.reach).toMatchObject({
+      status: 'failed',
+      error: { code: 'apprafter::target::not_found', fields: { name: 'ghost' } },
+    });
+  });
+
+  test('a malformed shape refuses as its arguments and fabricates no call', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    // The pick, when present, is a name or null — never a number: refused as its
+    // arguments, before any read exists — no trace entry, no pending id, nothing
+    // reserved.
+    await expect(
+      api.appStatus('prod-eu', 'web-prod', 7 as unknown as string, 49),
+    ).rejects.toMatchObject({ command: 'app_status' });
+    expect(mockD5State().trace.filter((entry) => entry.kind === 'app-status')).toEqual([]);
+    expect(mockD5State().pendingReads.size).toBe(0);
+    // The well-formed read with the same id works — nothing was reserved.
+    const envelope = await api.appStatus('prod-eu', 'web-prod', null, 49);
+    expect(envelope.report?.registration).toBe('found');
+    expect(mockD5State().trace).toContainEqual({ kind: 'app-status', id: '49' });
+  });
+
+  test('a blank name is a shape the command runs: Core’s typed missing, reached', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const blank = await api.appStatus('prod-eu', '', null, 52);
+    expect(blank).toEqual({
+      reach: { status: 'reached' },
+      report: { registration: 'missing' },
+      at: 1_700_000_000_000,
+    });
+  });
+
+  test('read_cancel trips the held app status read, and the lock cancels it too', async () => {
+    installMockIpc({ opDelayMs: 0, holdReads: ['app-status'] });
+    await api.unlock();
+    const pending = api.appStatus('prod-eu', 'web-prod', 'web', 50);
+    await api.readCancel(50);
+    const error = await refused(() => pending);
+    expect(error.error.code).toBe('apprafter::op::cancelled');
+    expect(mockD5State().pendingReads.has(50)).toBe(false);
+    // The lock's sweep is the same machinery: every in-flight read goes.
+    const held = api.appStatus('prod-eu', 'web-prod', 'web', 51);
+    await api.lockNow();
+    const locked = await refused(() => held);
+    expect(locked.error.code).toBe('apprafter::op::cancelled');
     expect(mockD5State().pendingReads.size).toBe(0);
   });
 });

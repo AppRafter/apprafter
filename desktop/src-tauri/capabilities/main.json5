@@ -140,6 +140,9 @@
     "allow-platform-show",
     // D.6: read managed applications for the named target in the unlocked main window.
     "allow-app-list",
+    // D.6 (WI-1057): one exact named registration's status, with an optional
+    // workload pick, in the unlocked main window — the same live-read path.
+    "allow-app-status",
     // The page gives its own read up; an ended or unknown id is no error.
     "allow-read-cancel",
     // `node status` on one named target: the existing operation lifecycle

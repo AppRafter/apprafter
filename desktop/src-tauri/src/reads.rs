@@ -32,7 +32,7 @@ use std::sync::Arc;
 
 use chrono::DateTime;
 
-use apprafter_core::apps::AppListRow;
+use apprafter_core::apps::{AppListRow, NamedRegistration};
 use apprafter_core::cancel::CancellationToken;
 use apprafter_core::context::Context;
 use apprafter_core::error::CoreError;
@@ -46,8 +46,10 @@ use crate::access_pool::{AccessLease, AccessPool};
 
 /// Which native read a consumer asked for. The coalescing key's kind half: two
 /// consumers of the same target and kind share one read; different kinds of one
-/// target are different reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// target are different reads. A kind that carries callers' selectors
+/// ([`ReadKind::AppStatus`]) makes those selectors part of this half — two
+/// consumers share a run only when they asked for the same thing.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ReadKind {
     /// Core's `status` report for the target.
     Status,
@@ -61,6 +63,18 @@ pub enum ReadKind {
     /// the registry coalesces target×kind, so an option would coalesce
     /// incompatible queries unless it joined the read identity first (WI-1053).
     Apps,
+    /// Core's status read of ONE exact named registration (D.6, WI-1057): the
+    /// selected list row's `/metadata/name` and the optional workload pick, carried
+    /// in the kind itself as the structured data the dispatcher runs with — the
+    /// identity is the payload, never a mutable last-selected name and never a
+    /// lossy joined string. Different registrations (and different workload picks)
+    /// are different reads; only identical selectors coalesce.
+    AppStatus {
+        /// The exact registration name, addressed as the list row carried it.
+        registration: String,
+        /// The optional workload drill-in pick.
+        workload: Option<String>,
+    },
 }
 
 /// The one `app list` query this desktop reads (D.6, WI-1053): the CLI's own
@@ -92,6 +106,11 @@ pub enum ReadAnswer {
     /// An `app list` read's registration rows, in the order the cluster listed
     /// them — an empty list included, never a null standing in for it (WI-1053).
     Apps(Vec<AppListRow>),
+    /// An `app status` read's whole typed answer (WI-1057): Core's own
+    /// [`NamedRegistration`] — `Missing` is a reached answer (the exact get
+    /// answered, nothing there), never a transport failure and never a fabricated
+    /// empty status.
+    AppStatus(NamedRegistration),
 }
 
 /// The dispatch seam the read registry runs reads through: one target's read of one
@@ -228,6 +247,26 @@ impl Dispatcher for CoreReads {
                 apprafter_core::apps::read_with(lease.kube(), APPS_PROJECT, false, false, cancel)
                     .map(ReadAnswer::Apps)
                     .map_err(Arc::new)
+            }
+            ReadKind::AppStatus {
+                registration,
+                workload,
+            } => {
+                // The selectors rode in the kind (WI-1057): this run's identity is
+                // exactly them, so Core is asked for the registration the
+                // coalesced consumers agreed on — the same borrowed-kube order,
+                // the whole typed answer (`Missing` included).
+                let lease = self.shared_access(target.name(), cancel)?;
+                apprafter_core::apps::registration_status_with(
+                    lease.kube(),
+                    &registration,
+                    workload.as_deref(),
+                    APPS_PROJECT,
+                    false,
+                    cancel,
+                )
+                .map(ReadAnswer::AppStatus)
+                .map_err(Arc::new)
             }
         }
     }

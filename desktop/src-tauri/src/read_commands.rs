@@ -22,7 +22,7 @@
 
 use std::sync::Arc;
 
-use apprafter_core::apps::AppListRow;
+use apprafter_core::apps::{AppListRow, NamedRegistration};
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::error::CoreError;
 use apprafter_core::platform::PlatformReport;
@@ -179,14 +179,19 @@ fn live_read<T>(
 /// cluster answered (the envelope itself says so — `Reached`, the empty
 /// cases included, and `NotBootstrapped` is "the cluster answered", B78),
 /// and an app list's `Ok` does too — the scoped registration list came
-/// back, an empty list included (WI-1053). A failed or cancelled read
-/// answers through the other arms and never records.
+/// back, an empty list included (WI-1053). An app status proves contact
+/// only when the exact registration was FOUND: `Missing` may be a local
+/// validation (a blank name issues no read at all), so it claims nothing
+/// (WI-1057). A failed or cancelled read answers through the other arms
+/// and never records.
 fn read_proves_contact(answer: &ReadAnswer) -> bool {
     match answer {
         ReadAnswer::Status { report, .. } => matches!(report.reach, ClusterReach::Reached),
         ReadAnswer::Top(_) => true,
         ReadAnswer::Platform(_) => true,
         ReadAnswer::Apps(_) => true,
+        ReadAnswer::AppStatus(NamedRegistration::Found { .. }) => true,
+        ReadAnswer::AppStatus(NamedRegistration::Missing) => false,
     }
 }
 
@@ -253,6 +258,23 @@ fn apps_envelope(answer: ReadOutcome, at: u64) -> Result<LiveRead<Vec<AppListRow
     }
 }
 
+/// An `app status` read's envelope, or the shared failure's classification: the
+/// whole typed answer moves — `Missing` is a reached answer carried as the report,
+/// and a partial child answer stays inside the report — and a failed read answers
+/// its Core-classified reach with no report. A cancel is the command's error.
+fn app_status_envelope(
+    answer: ReadOutcome,
+    at: u64,
+) -> Result<LiveRead<NamedRegistration>, UiError> {
+    match answer {
+        Ok(ReadAnswer::AppStatus(status)) => {
+            LiveRead::from_app_status(Ok(status), at).map_err(|e| UiError::from(&e))
+        }
+        Ok(_) => Err(internal("the read answered another kind than it ran")),
+        Err(shared) => LiveRead::from_error_ref(&shared, at).map_err(|e| UiError::from(&e)),
+    }
+}
+
 /// One target's whole status read, owned by the page's `read_id`.
 pub(crate) fn cluster_status(
     shell: &Shell,
@@ -296,6 +318,31 @@ pub(crate) fn app_list(
     read_id: ReadId,
 ) -> Result<LiveRead<Vec<AppListRow>>, UiError> {
     live_read(shell, &target, ReadKind::Apps, read_id, apps_envelope)
+}
+
+/// One target's status read of one exact named registration (D.6, WI-1057),
+/// owned by the page's `read_id`: the registration and its optional workload
+/// pick ARE the read's identity — the same selectors coalesce onto one run,
+/// different registrations or picks never share one — cancelled with the
+/// page's own id, closed by a lock or a quit, the whole typed answer carried
+/// (`Missing` included), never a fabricated answer (§4.12).
+pub(crate) fn app_status(
+    shell: &Shell,
+    target: String,
+    registration: String,
+    workload: Option<String>,
+    read_id: ReadId,
+) -> Result<LiveRead<NamedRegistration>, UiError> {
+    live_read(
+        shell,
+        &target,
+        ReadKind::AppStatus {
+            registration,
+            workload,
+        },
+        read_id,
+        app_status_envelope,
+    )
 }
 
 /// Cancel one of the page's own reads by its id. An ended or unknown id is no

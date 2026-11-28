@@ -207,7 +207,8 @@ impl Run {
 
 fn worker(run: Arc<Run>) {
     let made = panic::catch_unwind(AssertUnwindSafe(|| {
-        run.dispatcher.read(&run.target, run.kind, &run.token)
+        run.dispatcher
+            .read(&run.target, run.kind.clone(), &run.token)
     }));
     let outcome = match made {
         Ok(Ok(answer)) => Outcome::Made(Ok(answer)),

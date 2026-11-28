@@ -242,7 +242,7 @@ impl Registry {
                 None => {
                     let run = Arc::new(Run::new(
                         key.target.clone(),
-                        key.kind,
+                        key.kind.clone(),
                         Arc::clone(&inner.dispatcher),
                     ));
                     inner.runs.insert(key.clone(), Arc::clone(&run));

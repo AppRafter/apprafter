@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
-// The D.5 commands' mock (WI-813): every one of the eleven answers from in-memory state, behind
-// index.ts's lock gate — never a default always-success. The three live reads answer the
+// The D.5 commands' mock (WI-813): every one of the twelve answers from in-memory state, behind
+// index.ts's lock gate — never a default always-success. The live reads answer the
 // generated Core fixtures (`d5-fixtures.ts`: prod-eu the measured/healthy cases, staging the
 // honest absences, an unknown target the store's own refusal), and a live read is genuinely
 // cancellable while in flight: `read_cancel` trips the page's own read id, as Rust's reservation
 // does, and a duplicate active id is refused without replacing the original. The D.6 app list
-// (WI-1053) rides the same live-read machinery, its rows the demo cluster's own honest table.
+// (WI-1053) and the D.6 app status (WI-1057) ride the same live-read machinery: the list's rows
+// the demo cluster's own honest table, the status read selector-aware — the registration and
+// the optional workload pick select the answer, the same selectors coalescing natively — with
+// a chooser, an unknown pick, an unsynced bundle, a zero-pod list and a missing registration
+// among its typed answers.
 // The node status read runs the existing operation lifecycle (`engine.startRead`), its finished
 // Outcome a generated node answer. The notifier and the inbox keep the mock's own small honest
 // state — pulses that have never been read say so (null reach, null times, unknown health), the
@@ -18,10 +22,16 @@ import { INBOX_CHANGED, PULSE_CHANGED } from '../generated/events';
 import { D5_FIXTURES } from '../generated/fixtures/d5-reports';
 import type { InboxId } from '../generated/InboxId';
 import type { InboxItem } from '../generated/InboxItem';
+import type { NamedRegistration } from '../generated/NamedRegistration';
 import type { NotifierInfo } from '../generated/NotifierInfo';
+import type { PodFact } from '../generated/PodFact';
+import type { SelectedWorkload } from '../generated/SelectedWorkload';
+import type { SiblingFacts } from '../generated/SiblingFacts';
 import type { JsonValue } from '../generated/serde_json/JsonValue';
 import type { TargetPulse } from '../generated/TargetPulse';
 import type { UiError } from '../generated/UiError';
+import type { WorkloadDetail } from '../generated/WorkloadDetail';
+import type { WorkloadRef } from '../generated/WorkloadRef';
 import {
   type NodeFixtureId,
   nodeOutcome,
@@ -93,11 +103,11 @@ export interface MockD5 {
    * D.6 app list rides the same shared machinery (WI-1053), traced as its own kind.
    */
   readonly trace: {
-    kind: 'status' | 'top' | 'platform' | 'apps' | 'read-cancel' | 'node-start';
+    kind: 'status' | 'top' | 'platform' | 'apps' | 'app-status' | 'read-cancel' | 'node-start';
     id: string;
   }[];
   /** Which read kinds wait for the harness instead of answering on their macrotask. */
-  readonly holdReads: ReadonlySet<'status' | 'top' | 'platform' | 'apps'>;
+  readonly holdReads: ReadonlySet<'status' | 'top' | 'platform' | 'apps' | 'app-status'>;
   /** The harness's per-target case override; genuine pack answers, routed, never rebuilt. */
   readonly cases: Map<string, Cases>;
   /** One target's notification preference; absent is enabled, as Rust's default-on. */
@@ -212,7 +222,7 @@ const liveRead = (
   store: MockStore,
   args: unknown,
   answer: (cases: Cases, target: string) => unknown,
-  kind: 'status' | 'top' | 'platform' | 'apps',
+  kind: 'status' | 'top' | 'platform' | 'apps' | 'app-status',
 ): Promise<unknown> => {
   // A read that cannot name its target is refused as its arguments are — exactly
   // what Tauri's own parser refuses, before any read exists.
@@ -338,11 +348,159 @@ const APP_ROWS: Record<string, AppListRow[]> = {
 /** The named target's registration rows, cloned so a caller cannot mutate the table. */
 const appRows = (target: string): AppListRow[] => structuredClone(APP_ROWS[target] ?? []);
 
+/**
+ * The demo cluster's per-registration facts (D.6, WI-1057): what one `app_status`
+ * read answers for a row the list rendered — the application label, the workloads
+ * the registration deploys (namespace resolved), and the sibling scope, exactly as
+ * Core's `registration_status_with` moves them. A target with no facts, or a
+ * registration the target does not hold, answers `missing` — a reached report, the
+ * exact get having answered and found nothing, never an error.
+ */
+interface DemoRegistration {
+  /** The logical application label, `null` for the legacy unlabelled registration. */
+  readonly application: string | null;
+  /** Every workload the registration deploys, namespaces resolved. */
+  readonly workloads: WorkloadRef[];
+  /** The application's other per-environment registrations, as the scope answered. */
+  readonly siblings: SiblingFacts;
+}
+
+const REGISTRATIONS: Record<string, Record<string, DemoRegistration>> = {
+  'prod-eu': {
+    // Two workloads: no pick is a CHOOSER, a known pick descends (WI-1056's plan).
+    'web-prod': {
+      application: 'web',
+      workloads: [
+        { namespace: 'web', name: 'web' },
+        { namespace: 'web', name: 'web-worker' },
+      ],
+      siblings: { siblings: 'listed', rows: [] },
+    },
+    // Three workloads, same rule; the pods show a crash-looping container.
+    'api-prod': {
+      application: 'api',
+      workloads: [
+        { namespace: 'api', name: 'api' },
+        { namespace: 'api', name: 'api-worker' },
+        { namespace: 'api', name: 'api-cron' },
+      ],
+      siblings: { siblings: 'listed', rows: [] },
+    },
+    // The legacy unlabelled registration, nothing synced: the drill-in answers
+    // `not_synced` and the siblings answer `unlabelled` — no scope asked.
+    'docs-prod': {
+      application: null,
+      workloads: [],
+      siblings: { siblings: 'unlabelled' },
+    },
+  },
+};
+
+/**
+ * The demo pods per workload name (WI-1057): what the drill-in's pod read listed,
+ * the kubelet's own words. A workload this table does not name answers the honest
+ * EMPTY list — the selector matched nothing, a fact, never a failure.
+ */
+const PODS: Record<string, PodFact[]> = {
+  web: [
+    { name: 'web-7d9f', phase: 'Running', ready: 1, containers: 1, restarts: 0, waiting: null },
+    { name: 'web-k2vm', phase: 'Running', ready: 1, containers: 1, restarts: 0, waiting: null },
+  ],
+  api: [
+    { name: 'api-5xq1', phase: 'Running', ready: 2, containers: 2, restarts: 0, waiting: null },
+    {
+      name: 'api-9zr4',
+      phase: 'Running',
+      ready: 0,
+      containers: 2,
+      restarts: 7,
+      waiting: 'CrashLoopBackOff',
+    },
+  ],
+};
+
+/** The drill-in's two child reads for one known workload ref (WI-1056's shape). */
+const workloadDetail = (ref: WorkloadRef): WorkloadDetail => ({
+  workload: structuredClone(ref),
+  cr: { cr: 'found', phase: 'Ready' },
+  pods: { kind: 'listed', pods: structuredClone(PODS[ref.name] ?? []) },
+});
+
+/**
+ * The read's whole typed answer for one selector triple (WI-1057): the pick is the
+ * asked workload name, else the bundle's unique workload; a chooser, an unknown
+ * pick and an unsynced bundle issue NO child read — Core's own plan, mirrored
+ * typed. Everything is cloned: a caller cannot mutate the demo tables.
+ */
+const registrationAnswer = (
+  target: string,
+  registration: string,
+  workload: string | null,
+): NamedRegistration => {
+  const demo = REGISTRATIONS[target]?.[registration];
+  const demoRow = APP_ROWS[target]?.find((candidate) => candidate.name === registration);
+  if (demo === undefined || demoRow === undefined) return { registration: 'missing' };
+  const names = demo.workloads.map((ref) => ref.name);
+  const solo = names.length === 1 ? names[0] : undefined;
+  const picked = workload ?? solo ?? null;
+  let selected: SelectedWorkload;
+  if (picked === null) {
+    selected =
+      names.length === 0
+        ? { selected: 'not_asked', why: { why: 'not_synced' } }
+        : { selected: 'not_asked', why: { why: 'choose_workload', available: names } };
+  } else {
+    const ref = demo.workloads.find((candidate) => candidate.name === picked);
+    selected =
+      ref === undefined
+        ? {
+            selected: 'not_asked',
+            why: { why: 'unknown_workload', asked: picked, available: names },
+          }
+        : { selected: 'read', detail: workloadDetail(ref) };
+  }
+  return {
+    registration: 'found',
+    status: {
+      row: structuredClone(demoRow),
+      application: demo.application,
+      workloads: structuredClone(demo.workloads),
+      siblings: structuredClone(demo.siblings),
+      selected,
+    },
+  };
+};
+
+/**
+ * The app status read's selectors as Rust reads them (WI-1057): a registration the
+ * command will run with is REQUIRED — a shape without one, or with a mistyped
+ * workload pick, is refused as its arguments, before any read exists (no trace
+ * entry, no pending id, nothing reserved — the native dispatch reserves the same
+ * shape). A name that is present but blank is a SHAPE the command runs: Core
+ * trims and answers the typed `missing`, so the mock does too. The pick present
+ * is a workload's name or null, never a number.
+ */
+const appStatusSelectors = (
+  args: unknown,
+): { registration: string; workload: string | null } | { invalid: string } => {
+  const { registration, workload } = (args ?? {}) as {
+    registration?: unknown;
+    workload?: unknown;
+  };
+  if (typeof registration !== 'string') {
+    return { invalid: 'invalid args "registration": a registration name is required' };
+  }
+  if (workload !== undefined && workload !== null && typeof workload !== 'string') {
+    return { invalid: 'invalid args "workload": a workload name or null is required' };
+  }
+  return { registration, workload: typeof workload === 'string' ? workload : null };
+};
+
 /** The mock's D.5 command handlers, over the ops engine and the target store. */
 export function d5Handlers(
   engine: MockOps,
   store: MockStore,
-  holdReads: readonly ('status' | 'top' | 'platform' | 'apps')[] = [],
+  holdReads: readonly ('status' | 'top' | 'platform' | 'apps' | 'app-status')[] = [],
 ): Record<string, Handler> {
   cancelAllReads();
   const d5: MockD5 = {
@@ -385,6 +543,26 @@ export function d5Handlers(
         }),
         'apps',
       ),
+    // The D.6 app status (WI-1057) rides the same held live-read machinery — the
+    // page's read id, the duplicate refusal, `read_cancel`, and the lock/quit
+    // cancellation — with the selectors the command runs by: a shape without the
+    // registration, or with a mistyped pick, refuses as its arguments (no trace,
+    // no pending id), and the answer is the registration's whole typed facts.
+    app_status: (args) => {
+      const selectors = appStatusSelectors(args);
+      if ('invalid' in selectors) return Promise.reject(selectors.invalid);
+      return liveRead(
+        d5,
+        store,
+        args,
+        (_cases, target) => ({
+          reach: { status: 'reached' },
+          report: registrationAnswer(target, selectors.registration, selectors.workload),
+          at: D5_FIXTURES.at,
+        }),
+        'app-status',
+      );
+    },
     read_cancel: (args) => {
       const { readId } = (args ?? {}) as { readId?: number };
       // An ended or unknown id is a no-op, as Rust's is; a malformed id owns

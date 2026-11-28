@@ -16,6 +16,7 @@ import type { LockOffPlan } from './generated/LockOffPlan';
 import type { LockOnPlan } from './generated/LockOnPlan';
 import type { LockSectionInfo } from './generated/LockSectionInfo';
 import type { LockState } from './generated/LockState';
+import type { NamedRegistration } from './generated/NamedRegistration';
 import type { NoticePermission } from './generated/NoticePermission';
 import type { NoticePermissionIntroduction } from './generated/NoticePermissionIntroduction';
 import type { NoticePermissionOutcome } from './generated/NoticePermissionOutcome';
@@ -96,6 +97,8 @@ export const API_COMMANDS = [
   'platform_show',
   // D.6 (WI-1053): the Applications tab's read-only list, the same live-read path.
   'app_list',
+  // D.6 (WI-1057): one exact registration's status, an optional workload pick beside it.
+  'app_status',
   'read_cancel',
   'op_start_node_status',
   'notifier_info',
@@ -352,6 +355,21 @@ export const platformShow = (target: string, readId: ReadId) =>
  */
 export const appList = (target: string, readId: ReadId) =>
   call<LiveRead<AppListRow[]>>('app_list', { target, readId });
+/**
+ * One target's status read of one exact named registration (D.6, WI-1057), owned by
+ * the page's `readId`: the registration's whole typed answer — `missing` is a reached
+ * answer (the exact get answered and found nothing, never an error), and a partial
+ * child read rides inside the report. `workload` is `null` when the screen asks for
+ * the registration alone. A failed read is an ANSWER — its Core-classified reach with
+ * no report; only a command refusal is a rejection: the lock, a quitting app, the
+ * startup fence, an unowned read id, or a cancel.
+ */
+export const appStatus = (
+  target: string,
+  registration: string,
+  workload: string | null,
+  readId: ReadId,
+) => call<LiveRead<NamedRegistration>>('app_status', { target, registration, workload, readId });
 /** Cancel one of the page's own reads by its id; an ended or unknown id is no error. */
 export const readCancel = (readId: ReadId) => call<void>('read_cancel', { readId });
 /** Start `node status` on one named target; follow the OpId through `opSubscribe`. */

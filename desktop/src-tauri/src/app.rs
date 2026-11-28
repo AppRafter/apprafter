@@ -1959,11 +1959,14 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         commands::op_plan_lock_finish,
         commands::op_plan_lock_off,
         // D.5 live reads (WI-813): the page's own reads and their cancels.
-        // WI-1053 adds the D.6 app list beside them, the same path.
+        // WI-1053 adds the D.6 app list beside them, the same path; WI-1057
+        // adds one exact registration's status (an optional workload pick),
+        // the selectors riding the arguments.
         commands::cluster_status,
         commands::cluster_top,
         commands::platform_show,
         commands::app_list,
+        commands::app_status,
         commands::read_cancel,
         // D.5 node, notifier and inbox (WI-813): the existing operation lifecycle
         // for the node read; the one exclusive service for the notifier's.
@@ -2110,12 +2113,34 @@ struct LiveReadArgs {
     _target: String,
 }
 
+/// `app_status`'s own wire shape (WI-1057): the registration is required — the
+/// reservation keeps the wrapper's invariant (only a shape the command will run
+/// owns an id), so a registration-less invoke reserves nothing and the command's
+/// own parser refuses it. The workload pick is optional on the wire, exactly as
+/// the command reads it.
+#[derive(Deserialize)]
+struct AppStatusArgs {
+    #[serde(rename = "readId")]
+    read_id: ReadId,
+    #[serde(rename = "target")]
+    _target: String,
+    registration: String,
+    #[serde(rename = "workload")]
+    _workload: Option<String>,
+}
+
 /// Capture before the lock gate, reserve after it, then demand that same stamp
 /// at the registry join. Even a whole lock/unlock between gate and reservation
 /// cannot admit the old request under a new stamp. The lock's refusal has priority
 /// over the captured fence verdict; malformed arguments never own an id.
 fn admit_command(cell: &ShellCell, command: &str, payload: &InvokeBody) -> Result<(), UiError> {
-    const LIVE_READS: [&str; 4] = ["cluster_status", "cluster_top", "platform_show", "app_list"];
+    const LIVE_READS: [&str; 5] = [
+        "cluster_status",
+        "cluster_top",
+        "platform_show",
+        "app_list",
+        "app_status",
+    ];
     if !LIVE_READS.contains(&command) {
         return guard(cell, command).map_err(|error| error.to_ui());
     }
@@ -2140,7 +2165,16 @@ fn admit_command(cell: &ShellCell, command: &str, payload: &InvokeBody) -> Resul
         }
     };
     let args = match payload {
-        InvokeBody::Json(value) => serde_json::from_value::<LiveReadArgs>(value.clone()),
+        InvokeBody::Json(value) => match command {
+            // The registration is part of the shape the command will run with
+            // (WI-1057): a parse without it reserves nothing.
+            "app_status" => serde_json::from_value::<AppStatusArgs>(value.clone())
+                .map(|args| LiveReadArgs {
+                    read_id: args.read_id,
+                    _target: args._target,
+                }),
+            _ => serde_json::from_value::<LiveReadArgs>(value.clone()),
+        },
         InvokeBody::Raw(_) => Err(serde::de::Error::custom(
             "a live read's arguments arrive as JSON",
         )),
