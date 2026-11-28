@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
-// The D.5 commands' mock (WI-813): every one of the ten answers from in-memory state, behind
+// The D.5 commands' mock (WI-813): every one of the eleven answers from in-memory state, behind
 // index.ts's lock gate — never a default always-success. The three live reads answer the
 // generated Core fixtures (`d5-fixtures.ts`: prod-eu the measured/healthy cases, staging the
 // honest absences, an unknown target the store's own refusal), and a live read is genuinely
 // cancellable while in flight: `read_cancel` trips the page's own read id, as Rust's reservation
-// does, and a duplicate active id is refused without replacing the original. The node status
-// read runs the existing operation lifecycle (`engine.startRead`), its finished Outcome a
-// generated node answer. The notifier and the inbox keep the mock's own small honest state —
-// pulses that have never been read say so (null reach, null times, unknown health), the inbox
-// starts with its two demo entries, and marks and toggles really persist for the session.
+// does, and a duplicate active id is refused without replacing the original. The D.6 app list
+// (WI-1053) rides the same live-read machinery, its rows the demo cluster's own honest table.
+// The node status read runs the existing operation lifecycle (`engine.startRead`), its finished
+// Outcome a generated node answer. The notifier and the inbox keep the mock's own small honest
+// state — pulses that have never been read say so (null reach, null times, unknown health), the
+// inbox starts with its two demo entries, and marks and toggles really persist for the session.
 import { emit } from '@tauri-apps/api/event';
+import type { AppListRow } from '../generated/AppListRow';
 import { CORE_ERROR_CODES } from '../generated/core-errors';
 import { DESKTOP_ERROR_CODES } from '../generated/errors';
 import { INBOX_CHANGED, PULSE_CHANGED } from '../generated/events';
@@ -87,14 +89,15 @@ export interface MockD5 {
   readonly pendingReads: Map<number, PendingRead>;
   /**
    * Every D.5 read, cancel and node ask this session saw, in order, with its own id — the
-   * held-IPC harness's trace (WI-816). A kind's entry lands when the command ARRIVES.
+   * held-IPC harness's trace (WI-816). A kind's entry lands when the command ARRIVES. The
+   * D.6 app list rides the same shared machinery (WI-1053), traced as its own kind.
    */
   readonly trace: {
-    kind: 'status' | 'top' | 'platform' | 'read-cancel' | 'node-start';
+    kind: 'status' | 'top' | 'platform' | 'apps' | 'read-cancel' | 'node-start';
     id: string;
   }[];
   /** Which read kinds wait for the harness instead of answering on their macrotask. */
-  readonly holdReads: ReadonlySet<'status' | 'top' | 'platform'>;
+  readonly holdReads: ReadonlySet<'status' | 'top' | 'platform' | 'apps'>;
   /** The harness's per-target case override; genuine pack answers, routed, never rebuilt. */
   readonly cases: Map<string, Cases>;
   /** One target's notification preference; absent is enabled, as Rust's default-on. */
@@ -208,8 +211,8 @@ const liveRead = (
   d5: MockD5,
   store: MockStore,
   args: unknown,
-  answer: (cases: Cases) => unknown,
-  kind: 'status' | 'top' | 'platform',
+  answer: (cases: Cases, target: string) => unknown,
+  kind: 'status' | 'top' | 'platform' | 'apps',
 ): Promise<unknown> => {
   // A read that cannot name its target is refused as its arguments are — exactly
   // what Tauri's own parser refuses, before any read exists.
@@ -235,7 +238,9 @@ const liveRead = (
         } else if (outcome.kind === 'refusal') {
           resolve(failedEnvelope({ ...cancelled(), code: null, message: outcome.reason }));
         } else {
-          resolve(cases === null ? failedEnvelope(storeRefused(store, target)) : answer(cases));
+          resolve(
+            cases === null ? failedEnvelope(storeRefused(store, target)) : answer(cases, target),
+          );
         }
       },
     };
@@ -282,11 +287,62 @@ const pulses = (store: MockStore, d5: MockD5): TargetPulse[] => {
   ];
 };
 
+/**
+ * The demo cluster's registration rows per target (D.6, WI-1053): the facts one
+ * `app_list` read answers, whole and in list order — the same typed projection
+ * Rust's real read moves. A target the demo cluster manages no registrations for
+ * answers `[]` — the healthy empty list, never a null standing in for it — and a
+ * target the store does not hold is the store's own refusal, as for every read.
+ * The rows show the three honest health shapes: an agreeing bundle, a fold with a
+ * degraded sibling masking a rollback pin, and a registration Argo CD has not
+ * synced yet (unmeasured `null` facts, the registration's own verdict absent).
+ */
+const APP_ROWS: Record<string, AppListRow[]> = {
+  'prod-eu': [
+    {
+      name: 'web-prod',
+      env: 'production',
+      destinationNamespace: 'web',
+      workloads: 2,
+      repo: 'git.example/acme/web',
+      sync: 'Synced',
+      health: {
+        source: 'bundle',
+        fold: { worst: 'Healthy', worstCount: 2, total: 2, pinned: 0 },
+      },
+    },
+    {
+      name: 'api-prod',
+      env: 'production',
+      destinationNamespace: 'api',
+      workloads: 3,
+      repo: 'ssh://git.example/acme/api',
+      sync: 'Synced',
+      health: {
+        source: 'bundle',
+        fold: { worst: 'Degraded', worstCount: 1, total: 3, pinned: 1 },
+      },
+    },
+    {
+      name: 'docs-prod',
+      env: null,
+      destinationNamespace: 'docs',
+      workloads: null,
+      repo: null,
+      sync: null,
+      health: { source: 'registration', status: null },
+    },
+  ],
+};
+
+/** The named target's registration rows, cloned so a caller cannot mutate the table. */
+const appRows = (target: string): AppListRow[] => structuredClone(APP_ROWS[target] ?? []);
+
 /** The mock's D.5 command handlers, over the ops engine and the target store. */
 export function d5Handlers(
   engine: MockOps,
   store: MockStore,
-  holdReads: readonly ('status' | 'top' | 'platform')[] = [],
+  holdReads: readonly ('status' | 'top' | 'platform' | 'apps')[] = [],
 ): Record<string, Handler> {
   cancelAllReads();
   const d5: MockD5 = {
@@ -311,6 +367,24 @@ export function d5Handlers(
     cluster_top: (args) => liveRead(d5, store, args, (cases) => topFixture(cases.top), 'top'),
     platform_show: (args) =>
       liveRead(d5, store, args, (cases) => platformFixture(cases.platform), 'platform'),
+    // The D.6 app list (WI-1053) rides the same shared machinery: the page's
+    // read id, the duplicate refusal, `read_cancel`, and the lock/quit
+    // cancellation are all the liveRead discipline the other three reads use.
+    // Its rows do not come from the generated per-kind fixture ids; the demo
+    // table above answers as the envelope's report, at the pack's receipt epoch,
+    // and an unknown target refuses as itself.
+    app_list: (args) =>
+      liveRead(
+        d5,
+        store,
+        args,
+        (_cases, target) => ({
+          reach: { status: 'reached' },
+          report: appRows(target),
+          at: D5_FIXTURES.at,
+        }),
+        'apps',
+      ),
     read_cancel: (args) => {
       const { readId } = (args ?? {}) as { readId?: number };
       // An ended or unknown id is a no-op, as Rust's is; a malformed id owns

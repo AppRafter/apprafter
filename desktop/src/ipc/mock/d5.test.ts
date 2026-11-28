@@ -117,6 +117,99 @@ describe('the live reads', () => {
   });
 });
 
+describe('the app list (D.6, WI-1053)', () => {
+  test('answers the demo registrations per target, and a managed-nothing target an empty list', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const rows = await api.appList('prod-eu', 21);
+    expect(rows.reach).toEqual({ status: 'reached' });
+    expect(rows.report).toHaveLength(3);
+    // An agreeing bundle: the fold says so, word for word the cluster's own.
+    expect(rows.report?.[0]).toEqual({
+      name: 'web-prod',
+      env: 'production',
+      destinationNamespace: 'web',
+      workloads: 2,
+      repo: 'git.example/acme/web',
+      sync: 'Synced',
+      health: {
+        source: 'bundle',
+        fold: { worst: 'Healthy', worstCount: 2, total: 2, pinned: 0 },
+      },
+    });
+    // A fold with a degraded sibling masking a rollback pin, and a registration
+    // Argo CD has not synced yet — unmeasured nulls, its own verdict absent.
+    expect(rows.report?.[1]?.health).toEqual({
+      source: 'bundle',
+      fold: { worst: 'Degraded', worstCount: 1, total: 3, pinned: 1 },
+    });
+    expect(rows.report?.[2]).toEqual({
+      name: 'docs-prod',
+      env: null,
+      destinationNamespace: 'docs',
+      workloads: null,
+      repo: null,
+      sync: null,
+      health: { source: 'registration', status: null },
+    });
+    // The fixtures' own receipt epoch, as every read answers it.
+    expect(rows.at).toBe(1_700_000_000_000);
+    // A target the demo cluster manages no registrations for: the healthy empty
+    // list is [], never null standing in for it.
+    expect(await api.appList('staging', 22)).toMatchObject({ report: [] });
+    // A second read is the table cloned, not the mock's own rows: mutating an
+    // answer cannot corrupt the next one.
+    const again = await api.appList('prod-eu', 23);
+    expect(again.report).toHaveLength(3);
+    expect(again.report).not.toBe(rows.report);
+  });
+
+  test('an unknown target answers the store refusal as a FAILED read, never a rejection', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const envelope = await api.appList('ghost', 24);
+    expect(envelope.report).toBeNull();
+    expect(envelope.reach).toMatchObject({
+      status: 'failed',
+      error: { code: 'apprafter::target::not_found', fields: { name: 'ghost' } },
+    });
+  });
+
+  test('read_cancel trips the page read while it is in flight, with Rust’s cancelled error', async () => {
+    installMockIpc({ opDelayMs: 0, holdReads: ['apps'] });
+    await api.unlock();
+    const pending = api.appList('prod-eu', 25);
+    await api.readCancel(25);
+    const error = await refused(() => pending);
+    expect(error.error.code).toBe('apprafter::op::cancelled');
+    expect(mockD5State().pendingReads.has(25)).toBe(false);
+  });
+
+  test('a duplicate active id is refused without replacing the original', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    // Same tick: the first read still owns id 26 when the second asks for it.
+    const first = api.appList('prod-eu', 26);
+    const second = refused(() => api.appList('staging', 26));
+    expect(await first).toMatchObject({ reach: { status: 'reached' }, report: expect.any(Array) });
+    const error = await second;
+    expect(error.error.code).toBe('apprafter::desktop::internal');
+    expect(error.error.message).toContain('read 26 is already running');
+    // The ended read freed its id: a fresh one owns it now.
+    expect(await api.appList('staging', 26)).toMatchObject({ report: [] });
+  });
+
+  test('the shell’s lock cancels the page’s reads, the app list included', async () => {
+    installMockIpc({ opDelayMs: 0, holdReads: ['apps'] });
+    await api.unlock();
+    const pending = api.appList('prod-eu', 27);
+    await api.lockNow();
+    const error = await refused(() => pending);
+    expect(error.error.code).toBe('apprafter::op::cancelled');
+    expect(mockD5State().pendingReads.size).toBe(0);
+  });
+});
+
 describe('the node status read', () => {
   test('runs the existing operation lifecycle to a generated finished Outcome', async () => {
     installMockIpc({ opDelayMs: 0 });

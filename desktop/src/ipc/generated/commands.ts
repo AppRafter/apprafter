@@ -5,6 +5,7 @@
 export const COMMANDS = [
   'activity',
   'app_info',
+  'app_list',
   'cluster_status',
   'cluster_top',
   'copy_recovery_key',

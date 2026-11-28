@@ -12,7 +12,7 @@
 //! [`Dispatcher`] (a scripted fixture reader); nothing here calls a live cluster in a
 //! test.
 //!
-//! B83 (WI-801): the three kinds share ONE
+//! B83 (WI-801): the read kinds share ONE
 //! [`ClusterAccess`](apprafter_core::cluster::ClusterAccess) per target and store
 //! generation, borrowed from the [`AccessPool`] this adapter holds. Core's own
 //! order is untouched — `status` runs
@@ -32,6 +32,7 @@ use std::sync::Arc;
 
 use chrono::DateTime;
 
+use apprafter_core::apps::AppListRow;
 use apprafter_core::cancel::CancellationToken;
 use apprafter_core::context::Context;
 use apprafter_core::error::CoreError;
@@ -54,7 +55,18 @@ pub enum ReadKind {
     Top,
     /// Core's `platform status` report for the target.
     Platform,
+    /// Core's `app list` registration rows for the target (D.6, WI-1053), under
+    /// the ONE fixed query of [`APPS_PROJECT`]: the CLI's default `apps`
+    /// AppProject, managed registrations only. Never a caller-selectable filter —
+    /// the registry coalesces target×kind, so an option would coalesce
+    /// incompatible queries unless it joined the read identity first (WI-1053).
+    Apps,
 }
+
+/// The one `app list` query this desktop reads (D.6, WI-1053): the CLI's own
+/// default (`apprafter app list` — project `apps`, managed registrations, no
+/// `--all-projects`), fixed at the kind so the coalescing key stays unambiguous.
+const APPS_PROJECT: &str = "apps";
 
 /// One read's typed answer: Core's own report, carried whole — the types the frozen
 /// IPC contracts project, never a desktop-side rebuild of them. The two large reports
@@ -77,6 +89,9 @@ pub enum ReadAnswer {
     Top(TopRead),
     /// A `platform status` read's report (`stack` honestly `None` before bootstrap).
     Platform(Box<PlatformReport>),
+    /// An `app list` read's registration rows, in the order the cluster listed
+    /// them — an empty list included, never a null standing in for it (WI-1053).
+    Apps(Vec<AppListRow>),
 }
 
 /// The dispatch seam the read registry runs reads through: one target's read of one
@@ -202,6 +217,16 @@ impl Dispatcher for CoreReads {
                 let lease = self.shared_access(target.name(), cancel)?;
                 apprafter_core::platform::read_with(lease.kube(), cancel)
                     .map(|report| ReadAnswer::Platform(Box::new(report)))
+                    .map_err(Arc::new)
+            }
+            ReadKind::Apps => {
+                let lease = self.shared_access(target.name(), cancel)?;
+                // The fixed D.6 query (WI-1053): [`APPS_PROJECT`]'s managed
+                // registrations over this read's shared access — the same
+                // borrowed-kube order as `top` and `platform`, no second read,
+                // nothing but this list.
+                apprafter_core::apps::read_with(lease.kube(), APPS_PROJECT, false, false, cancel)
+                    .map(ReadAnswer::Apps)
                     .map_err(Arc::new)
             }
         }

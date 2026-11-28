@@ -16,9 +16,11 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use apprafter_core::apps::{AppListRow, BundleHealth, Health as AppListHealth};
 use apprafter_core::cancel::CancellationToken;
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::error::CoreError;
+use apprafter_core::kube::KubeErrorKind;
 use apprafter_core::platform::PlatformReport;
 use apprafter_core::status::{Health, Section, StatusReport, StatusSummary, TargetHeader};
 use apprafter_core::top::TopRead;
@@ -35,7 +37,7 @@ use crate::read_requests::ReserveError;
 use crate::reads::{Dispatcher, ReadAnswer, ReadKind};
 use crate::settings::SettingsStore;
 
-use super::{cluster_status, platform_show, read_cancel};
+use super::{app_list, cluster_status, platform_show, read_cancel};
 
 #[cfg(test)]
 #[path = "read_commands_node_contact_tests.rs"]
@@ -53,6 +55,10 @@ struct Scripted {
     open: (Mutex<bool>, Condvar),
     /// The status read's dispatch sample (WI-807): what the answer carries.
     checked_at: u64,
+    /// The apps read's typed answer (WI-1053): the rows, or the one shared
+    /// error a failure case chose — the registry's own `Arc<CoreError>` shape,
+    /// whole and never cloned's payload.
+    apps: Mutex<Result<Vec<AppListRow>, Arc<CoreError>>>,
 }
 
 impl Scripted {
@@ -61,7 +67,13 @@ impl Scripted {
             reads: AtomicUsize::new(0),
             open: (Mutex::new(false), Condvar::new()),
             checked_at,
+            apps: Mutex::new(Ok(Vec::new())),
         }
+    }
+
+    /// The apps read answers `answer`.
+    fn set_apps(&self, answer: Result<Vec<AppListRow>, Arc<CoreError>>) {
+        *self.apps.lock().unwrap_or_else(PoisonError::into_inner) = answer;
     }
 
     /// The test lets the read answer.
@@ -110,6 +122,14 @@ impl Dispatcher for Scripted {
             ReadKind::Platform => Ok(ReadAnswer::Platform(Box::new(PlatformReport {
                 stack: None,
             }))),
+            ReadKind::Apps => {
+                let answer = self
+                    .apps
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                Ok(ReadAnswer::Apps(answer?))
+            }
         }
     }
 }
@@ -464,6 +484,171 @@ fn d5_command_the_lock_hook_cancels_a_queued_request_before_the_registry_sees_it
     // The ended ownership freed the id: unlocked again, a fresh capture owns it.
     rig.shell.unlock().expect("the fake owner unlocked");
     reserve_at_dispatch(&rig, id);
+}
+
+/// One typed registration row (WI-1053): the projection's own facts, whole —
+/// what the fixture's app list answers.
+fn app_row(name: &str) -> AppListRow {
+    AppListRow {
+        name: Some(name.to_string()),
+        env: Some("prod".into()),
+        destination_namespace: Some("web".into()),
+        workloads: Some(2),
+        repo: Some("host.example/repo".into()),
+        sync: Some("Synced".into()),
+        health: AppListHealth::Bundle {
+            fold: BundleHealth {
+                worst: "Healthy".into(),
+                worst_count: 2,
+                total: 2,
+                pinned: 0,
+            },
+        },
+    }
+}
+
+#[test]
+fn d6_command_app_list_moves_the_rows_whole_and_an_empty_list_is_an_empty_list() {
+    let rig = rig(1_000);
+    rig.scripted
+        .set_apps(Ok(vec![app_row("web"), app_row("api")]));
+    let id = ReadId(71);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || app_list(&shell, "prod".into(), id)
+    });
+    entered(&rig);
+    rig.scripted.release();
+    let Ok(envelope) = page.recv_timeout(LONG).expect("the read finished") else {
+        panic!("a healthy app list answered cancelled");
+    };
+    assert_eq!(envelope.reach, ClusterReach::Reached, "{envelope:?}");
+    assert_eq!(
+        envelope.report.as_ref().map(Vec::len),
+        Some(2),
+        "{envelope:?}"
+    );
+    assert_eq!(envelope.at, T0, "the receipt is the shell's clock");
+    // A healthy empty list is the read's own answer: `Some([])`, whose wire
+    // report is [] — never a null standing in for it.
+    rig.scripted.set_apps(Ok(Vec::new()));
+    let id = ReadId(72);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || app_list(&shell, "prod".into(), id)
+    });
+    entered(&rig);
+    rig.scripted.release();
+    let Ok(envelope) = page.recv_timeout(LONG).expect("the empty list finished") else {
+        panic!("an empty app list answered cancelled");
+    };
+    assert!(
+        envelope.report.as_ref().is_some_and(Vec::is_empty),
+        "{envelope:?}"
+    );
+    assert_eq!(
+        serde_json::to_value(&envelope).unwrap()["report"],
+        json!([]),
+        "the wire report is an empty array, not null"
+    );
+}
+
+#[test]
+fn d6_command_a_failed_app_list_read_is_classified_and_never_an_empty_table() {
+    let rig = rig(1_000);
+    // A 403: the cluster refused the list — the read's own Core classification
+    // with no report, never an empty table.
+    rig.scripted.set_apps(Err(Arc::new(CoreError::Kube {
+        kind: KubeErrorKind::Forbidden,
+        detail: "403".into(),
+    })));
+    let id = ReadId(73);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || app_list(&shell, "prod".into(), id)
+    });
+    entered(&rig);
+    rig.scripted.release();
+    let Ok(envelope) = page.recv_timeout(LONG).expect("the read finished") else {
+        panic!("a failed read answered cancelled");
+    };
+    assert!(envelope.report.is_none(), "{envelope:?}");
+    let ClusterReach::Failed { error } = envelope.reach else {
+        panic!("expected the failed reach, got {:?}", envelope.reach);
+    };
+    assert_eq!(
+        error.code.as_deref(),
+        Some("apprafter::cluster::kube_failed"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn d6_command_a_queued_cancel_ends_the_app_list_before_the_registry_sees_it() {
+    let rig = rig(1_000);
+    let id = ReadId(74);
+    reserve_at_dispatch(&rig, id);
+    // The page cancelled while the command was still queued.
+    rig.shell.page_reads.cancel(id);
+    let answer = within("the queued app list", {
+        let shell = Arc::clone(&rig.shell);
+        move || app_list(&shell, "prod".into(), id)
+    });
+    let Err(ui) = answer else {
+        panic!("a queued-cancelled app list answered {answer:?}");
+    };
+    assert_eq!(ui.code.as_deref(), Some(cancelled_code()), "{ui:?}");
+    assert_eq!(
+        rig.scripted.reads.load(SeqCst),
+        0,
+        "the cancelled app list never started"
+    );
+    // The ownership ended with the answer: the id is free again.
+    reserve_at_dispatch(&rig, id);
+}
+
+#[test]
+fn d6_command_read_cancel_trips_an_app_list_in_flight() {
+    let rig = rig(1_000);
+    let id = ReadId(75);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || app_list(&shell, "prod".into(), id)
+    });
+    entered(&rig);
+    // The page's own cancel, mid-read: the interest goes, the wait answers the
+    // trip — never a fabricated report.
+    read_cancel(&rig.shell, id).unwrap();
+    let Err(ui) = page.recv_timeout(LONG).expect("the read finished") else {
+        panic!("a cancelled app list answered with rows");
+    };
+    assert_eq!(ui.code.as_deref(), Some(cancelled_code()), "{ui:?}");
+    // The fixture's read unwinds now that the test has its answer.
+    rig.scripted.release();
+}
+
+#[test]
+fn d6_command_a_lock_mid_read_cancels_the_app_list_and_never_shows_an_answer() {
+    let rig = rig(1_000);
+    let id = ReadId(76);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || app_list(&shell, "prod".into(), id)
+    });
+    entered(&rig);
+    // The hook's files-lock act: the foreground class closes, the interest goes.
+    rig.shell.reads.close_foreground();
+    let Err(ui) = page.recv_timeout(LONG).expect("the read finished") else {
+        panic!("a closed world answered with rows");
+    };
+    assert_eq!(ui.code.as_deref(), Some(cancelled_code()), "{ui:?}");
+    // The fixture's read still unwinds now that the test has its answer.
+    rig.scripted.release();
 }
 
 /// The fixture's exclusive service key: sixteen ASCII lower-hex bytes, the

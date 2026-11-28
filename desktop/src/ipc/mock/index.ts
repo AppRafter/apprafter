@@ -97,9 +97,9 @@ export interface MockOptions {
   /**
    * The held-IPC harness (WI-816): which live read kinds wait for `window.__mockD5.settle`
    * instead of answering on their macrotask. Tests pass nothing; the D.5 driver's page asks
-   * for exactly the kinds its scenario must hold.
+   * for exactly the kinds its scenario must hold. The D.6 app list is holdable too (WI-1053).
    */
-  readonly holdReads?: readonly ('status' | 'top' | 'platform')[];
+  readonly holdReads?: readonly ('status' | 'top' | 'platform' | 'apps')[];
   /**
    * `hidden`: the demo window starts hidden — the native window's own pre-reveal state — so
    * `window_ready` replays hidden and the page's reads stay gated until an explicit show.
@@ -150,9 +150,9 @@ export function mockOptionsFromUrl(search: string): MockOptions {
     holds === null
       ? undefined
       : holds.split(',').map((kind) => {
-          if (kind !== 'status' && kind !== 'top' && kind !== 'platform') {
+          if (kind !== 'status' && kind !== 'top' && kind !== 'platform' && kind !== 'apps') {
             throw new Error(
-              `mock IPC: ?holdReads=${holds} is not a comma list of status,top,platform`,
+              `mock IPC: ?holdReads=${holds} is not a comma list of status,top,platform,apps`,
             );
           }
           return kind;

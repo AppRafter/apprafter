@@ -138,6 +138,8 @@
     "allow-cluster-status",
     "allow-cluster-top",
     "allow-platform-show",
+    // D.6: read managed applications for the named target in the unlocked main window.
+    "allow-app-list",
     // The page gives its own read up; an ended or unknown id is no error.
     "allow-read-cancel",
     // `node status` on one named target: the existing operation lifecycle

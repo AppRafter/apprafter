@@ -22,6 +22,7 @@
 
 use std::sync::Arc;
 
+use apprafter_core::apps::AppListRow;
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::error::CoreError;
 use apprafter_core::platform::PlatformReport;
@@ -176,14 +177,16 @@ fn live_read<T>(
 /// no-cluster, store-refused and tool-missing answers never fabricate
 /// contact. Top's three honest outcomes and Platform's two all mean the
 /// cluster answered (the envelope itself says so — `Reached`, the empty
-/// cases included, and `NotBootstrapped` is "the cluster answered", B78).
-/// A failed or cancelled read answers through the other arms and never
-/// records.
+/// cases included, and `NotBootstrapped` is "the cluster answered", B78),
+/// and an app list's `Ok` does too — the scoped registration list came
+/// back, an empty list included (WI-1053). A failed or cancelled read
+/// answers through the other arms and never records.
 fn read_proves_contact(answer: &ReadAnswer) -> bool {
     match answer {
         ReadAnswer::Status { report, .. } => matches!(report.reach, ClusterReach::Reached),
         ReadAnswer::Top(_) => true,
         ReadAnswer::Platform(_) => true,
+        ReadAnswer::Apps(_) => true,
     }
 }
 
@@ -236,6 +239,20 @@ fn platform_envelope(answer: ReadOutcome, at: u64) -> Result<LiveRead<PlatformRe
     }
 }
 
+/// An `app list` read's envelope, or the shared failure's classification: the rows
+/// move whole — an empty list stays `[]` on the wire, never a null standing in for
+/// it — and a failed read answers its Core-classified reach with no report, never
+/// an empty table. A cancel is the command's error.
+fn apps_envelope(answer: ReadOutcome, at: u64) -> Result<LiveRead<Vec<AppListRow>>, UiError> {
+    match answer {
+        Ok(ReadAnswer::Apps(rows)) => {
+            LiveRead::from_apps(Ok(rows), at).map_err(|e| UiError::from(&e))
+        }
+        Ok(_) => Err(internal("the read answered another kind than it ran")),
+        Err(shared) => LiveRead::from_error_ref(&shared, at).map_err(|e| UiError::from(&e)),
+    }
+}
+
 /// One target's whole status read, owned by the page's `read_id`.
 pub(crate) fn cluster_status(
     shell: &Shell,
@@ -267,6 +284,18 @@ pub(crate) fn platform_show(
         read_id,
         platform_envelope,
     )
+}
+
+/// One target's whole `app list` read (D.6, WI-1053), owned by the page's
+/// `read_id`: the fixed managed-`apps` registration rows, coalesced with every
+/// other consumer of the same target×kind, cancelled with the page's own id,
+/// closed by a lock or a quit — never a fabricated answer (§4.12).
+pub(crate) fn app_list(
+    shell: &Shell,
+    target: String,
+    read_id: ReadId,
+) -> Result<LiveRead<Vec<AppListRow>>, UiError> {
+    live_read(shell, &target, ReadKind::Apps, read_id, apps_envelope)
 }
 
 /// Cancel one of the page's own reads by its id. An ended or unknown id is no

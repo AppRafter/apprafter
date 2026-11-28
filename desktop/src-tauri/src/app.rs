@@ -1959,9 +1959,11 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         commands::op_plan_lock_finish,
         commands::op_plan_lock_off,
         // D.5 live reads (WI-813): the page's own reads and their cancels.
+        // WI-1053 adds the D.6 app list beside them, the same path.
         commands::cluster_status,
         commands::cluster_top,
         commands::platform_show,
+        commands::app_list,
         commands::read_cancel,
         // D.5 node, notifier and inbox (WI-813): the existing operation lifecycle
         // for the node read; the one exclusive service for the notifier's.
@@ -2113,7 +2115,7 @@ struct LiveReadArgs {
 /// cannot admit the old request under a new stamp. The lock's refusal has priority
 /// over the captured fence verdict; malformed arguments never own an id.
 fn admit_command(cell: &ShellCell, command: &str, payload: &InvokeBody) -> Result<(), UiError> {
-    const LIVE_READS: [&str; 3] = ["cluster_status", "cluster_top", "platform_show"];
+    const LIVE_READS: [&str; 4] = ["cluster_status", "cluster_top", "platform_show", "app_list"];
     if !LIVE_READS.contains(&command) {
         return guard(cell, command).map_err(|error| error.to_ui());
     }

@@ -55,6 +55,9 @@ pub const COMMANDS: &[&str] = &[
     "cluster_status",
     "cluster_top",
     "platform_show",
+    // D.6 (WI-1053): the Applications tab's read-only list, over the same
+    // live-read path — named target, page-owned id, reservation at dispatch.
+    "app_list",
     "read_cancel",
     "op_start_node_status",
     "notifier_info",

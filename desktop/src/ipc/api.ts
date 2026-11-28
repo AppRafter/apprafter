@@ -4,6 +4,7 @@
 // authentication refusal is also heard by onAuthRefusal, whichever command it came from.
 import { type Channel, type InvokeArgs, invoke } from '@tauri-apps/api/core';
 import type { AppInfo } from './generated/AppInfo';
+import type { AppListRow } from './generated/AppListRow';
 import type { CatalogueSourceArg } from './generated/CatalogueSourceArg';
 import type { COMMANDS } from './generated/commands';
 import type { DraftId } from './generated/DraftId';
@@ -93,6 +94,8 @@ export const API_COMMANDS = [
   'cluster_status',
   'cluster_top',
   'platform_show',
+  // D.6 (WI-1053): the Applications tab's read-only list, the same live-read path.
+  'app_list',
   'read_cancel',
   'op_start_node_status',
   'notifier_info',
@@ -340,6 +343,15 @@ export const clusterTop = (target: string, readId: ReadId) =>
 /** One target's platform stack read; `report.stack` is null before a stack is bootstrapped. */
 export const platformShow = (target: string, readId: ReadId) =>
   call<LiveRead<PlatformReport>>('platform_show', { target, readId });
+/**
+ * One target's whole `app list` read (D.6), owned by the page's `readId`: the fixed
+ * managed-`apps` registration rows, in the order the cluster listed them. A healthy
+ * empty list is `[]`; a failed read is an ANSWER — its Core-classified reach with no
+ * report, never an empty table. Only a command refusal is a rejection: the lock, a
+ * quitting app, the startup fence, an unowned read id, or a cancel.
+ */
+export const appList = (target: string, readId: ReadId) =>
+  call<LiveRead<AppListRow[]>>('app_list', { target, readId });
 /** Cancel one of the page's own reads by its id; an ended or unknown id is no error. */
 export const readCancel = (readId: ReadId) => call<void>('read_cancel', { readId });
 /** Start `node status` on one named target; follow the OpId through `opSubscribe`. */

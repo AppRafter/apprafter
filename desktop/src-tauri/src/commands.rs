@@ -19,6 +19,7 @@
 
 use std::sync::Arc;
 
+use apprafter_core::apps::AppListRow;
 use apprafter_core::platform::PlatformReport;
 use apprafter_core::session::WhoamiReport;
 use apprafter_core::ssh::{SshKeyCandidate, SshKeyInfo};
@@ -30,9 +31,9 @@ use apprafter_core::{SecretString, UiError};
 use apprafter_desktop_ipc::{
     AppInfo, CatalogueSourceArg, DraftId, InboxId, InboxItem, LiveRead, LockOffPlan, LockOnPlan,
     LockSectionInfo, LockState, NoticePermission, NoticePermissionIntroduction,
-    NoticePermissionOutcome, NotifierInfo, OpEvent,
-    OpId, OpSummary, PlanView, ReadId, Settings, Subscribed, SubscriptionId, TargetAddArgs, Theme,
-    TrayInfo, TrayNoticeChoice, TrayNoticeRegistration,
+    NoticePermissionOutcome, NotifierInfo, OpEvent, OpId, OpSummary, PlanView, ReadId, Settings,
+    Subscribed, SubscriptionId, TargetAddArgs, Theme, TrayInfo, TrayNoticeChoice,
+    TrayNoticeRegistration,
 };
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Runtime, State, Webview, WebviewWindow};
@@ -604,6 +605,23 @@ pub async fn platform_show(
 ) -> Result<LiveRead<PlatformReport>, UiError> {
     on_shell_ui(&shell, move |shell| {
         read_commands::platform_show(shell, target, read_id)
+    })
+    .await
+}
+
+/// One target's whole `app list` read (D.6, WI-1053), owned by the page's
+/// `readId`: the fixed managed-`apps` registration rows, whole and in cluster
+/// list order — an empty list is `[]`, never null; a failed read is its
+/// Core-classified reach with no report, never an empty table; a cancel is the
+/// cancelled error.
+#[tauri::command]
+pub async fn app_list(
+    shell: ShellState<'_>,
+    target: String,
+    read_id: ReadId,
+) -> Result<LiveRead<Vec<AppListRow>>, UiError> {
+    on_shell_ui(&shell, move |shell| {
+        read_commands::app_list(shell, target, read_id)
     })
     .await
 }

@@ -38,6 +38,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use apprafter_core::apps::AppListRow;
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::doctor::{
     Check, CheckFix, CheckGroup, CheckId, CheckStatus, DoctorReport, GroupId, RenewWhy,
@@ -209,9 +210,13 @@ fn preview_d5_bindings_manifest() {
     // correction v2 made them answered while locked (the allowlist grew 8 to 10); WI-953 added
     // the three readiness commands, answered while locked too (57 / 13); WI-993 added
     // the two foreground authorization commands, unlocked-only (59 / 13); WI-997 added
-    // the one introduction take, unlocked-only too (60 / 13).
-    assert_eq!(COMMANDS.len(), 60);
+    // the one introduction take (60 / 13). D.6 adds one unlocked-only app list.
+    assert_eq!(COMMANDS.len(), 61);
     assert_eq!(ALLOWED_WHILE_LOCKED.len(), 13);
+    assert!(COMMANDS.contains(&"app_list") && !ALLOWED_WHILE_LOCKED.contains(&"app_list"));
+    for name in ["AppListRow.ts", "AppListHealth.ts", "BundleHealth.ts", "Health.ts"] {
+        assert!(files2.contains(Path::new(name)), "{name} missing");
+    }
     assert!(
         files2.contains(Path::new("commands.ts")),
         "commands.ts missing"
@@ -767,7 +772,7 @@ fn export_tray_commands_selective() {
 
     // The source of truth agrees: the crate's own registry is exactly the
     // render's, and nothing else moved.
-    assert_eq!(COMMANDS.len(), 60, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 61, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -942,7 +947,7 @@ fn export_notice_readiness_selective() {
 
     // The source of truth agrees: the crate's own registry is exactly the
     // render's, and nothing else moved.
-    assert_eq!(COMMANDS.len(), 60, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 61, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -1051,6 +1056,8 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         // are explicit roots because that as-dependency is transitive only — it never
         // visits LineView itself, so LineView must be rooted to emit LineView.ts.
         LiveRead<StatusReport>, LiveRead<TopRead>, LiveRead<PlatformReport>, ReadId,
+        // D.6: the row exports its distinct AppListHealth and BundleHealth dependencies.
+        AppListRow,
         Outcome<NodeStatus>, NodeStatus, ClusterReach, Health, StatusReport, TopRead,
         PlatformReport, Line, LineView, NotifierState, NotifierInfo, TargetPulse, InboxId,
         InboxKind, GapReason, CheckGap, InboxItem, NavigationSection, WindowVisibility, Navigate,

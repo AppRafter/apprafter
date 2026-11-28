@@ -178,6 +178,7 @@ describe('each function sends its command with camelCase arguments', () => {
       'platform_show',
       { target: 'prod-eu', readId: 9 },
     ],
+    appList: [() => api.appList('prod-eu', 10), 'app_list', { target: 'prod-eu', readId: 10 }],
     readCancel: [() => api.readCancel(7), 'read_cancel', { readId: 7 }],
     opStartNodeStatus: [
       () => api.opStartNodeStatus('prod-eu'),

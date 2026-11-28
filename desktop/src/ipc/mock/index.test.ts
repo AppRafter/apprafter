@@ -91,6 +91,7 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
     cluster_status: () => api.clusterStatus('prod-eu', 301),
     cluster_top: () => api.clusterTop('prod-eu', 302),
     platform_show: () => api.platformShow('prod-eu', 303),
+    app_list: () => api.appList('prod-eu', 304),
     read_cancel: () => api.readCancel(7),
     op_start_node_status: () => api.opStartNodeStatus('prod-eu'),
     notifier_info: () => api.notifierInfo(),

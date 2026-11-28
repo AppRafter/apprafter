@@ -9,6 +9,7 @@
 //! [`NodeStatusOutcome`]. No reader runs here: these are pure projections of results the
 //! desktop already has.
 
+use apprafter_core::apps::AppListRow;
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::error::{CoreError, CoreResult};
 use apprafter_core::node::NodeStatus;
@@ -120,6 +121,18 @@ impl LiveRead<PlatformReport> {
             Some(_) => ClusterReach::Reached,
             None => ClusterReach::NotBootstrapped,
         })
+    }
+}
+
+impl LiveRead<Vec<AppListRow>> {
+    /// An `app list` read's envelope (D.6, WI-1053): `Ok` means the cluster answered
+    /// the one scoped registration list — `Reached`, an empty list included, whose
+    /// wire report is `[]`, never a null standing in for it — and every failure is
+    /// the one mapping's classified reach with no report. The rows move whole, in
+    /// the order the cluster listed them; nothing is filtered, sorted or rebuilt
+    /// here. A cancel stays the command's error, never a reach.
+    pub fn from_apps(result: CoreResult<Vec<AppListRow>>, at: u64) -> CoreResult<Self> {
+        projected(result, at, |_| ClusterReach::Reached)
     }
 }
 
@@ -377,6 +390,8 @@ mod tests {
                 .map(|envelope| format!("{envelope:?}")),
             LiveRead::<PlatformReport>::from_platform(Err(CoreError::Cancelled), 7)
                 .map(|envelope| format!("{envelope:?}")),
+            LiveRead::<Vec<AppListRow>>::from_apps(Err(CoreError::Cancelled), 7)
+                .map(|envelope| format!("{envelope:?}")),
         ];
         for result in results {
             match result {
@@ -384,6 +399,87 @@ mod tests {
                 Err(e) => assert!(matches!(e, CoreError::Cancelled), "{e:?}"),
             }
         }
+    }
+
+    /// One typed `app list` row, whole: the registration's own facts, nothing
+    /// else — what the projection moves and the wire carries.
+    fn app_row(name: &str) -> AppListRow {
+        AppListRow {
+            name: Some(name.to_string()),
+            env: Some("prod".into()),
+            destination_namespace: Some("web".into()),
+            workloads: Some(2),
+            repo: Some("host.example/repo".into()),
+            sync: Some("Synced".into()),
+            health: apprafter_core::apps::Health::Bundle {
+                fold: apprafter_core::apps::BundleHealth {
+                    worst: "Healthy".into(),
+                    worst_count: 2,
+                    total: 2,
+                    pinned: 0,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn an_app_list_read_moves_its_rows_whole_and_an_empty_list_is_an_empty_array() {
+        let at = 1_759_000_000_000;
+        // The cluster answered: Reached, the rows in the order the cluster listed
+        // them, the receipt time carried exactly.
+        let rows = vec![app_row("web"), app_row("api")];
+        let envelope = LiveRead::from_apps(Ok(rows.clone()), at).unwrap();
+        assert_eq!(envelope.reach, ClusterReach::Reached, "{envelope:?}");
+        assert_eq!(envelope.report.as_ref(), Some(&rows), "{envelope:?}");
+        assert_eq!(envelope.at, at);
+        // A healthy empty list is the read's answer: the wire report is [], never
+        // a null standing in for it and never a missing key.
+        let empty = LiveRead::<Vec<AppListRow>>::from_apps(Ok(Vec::new()), at).unwrap();
+        assert!(
+            empty.report.as_ref().is_some_and(Vec::is_empty),
+            "{empty:?}"
+        );
+        let v = serde_json::to_value(&empty).unwrap();
+        assert_eq!(v["report"], json!([]), "{v}");
+        assert_eq!(v["reach"], json!({"status": "reached"}), "{v}");
+    }
+
+    #[test]
+    fn a_failed_app_list_read_answers_a_classified_reach_with_no_report() {
+        let at = 1_759_000_000_000;
+        // A 403: the cluster answered the request with a refusal — the read's own
+        // Core classification, no report, never an empty table.
+        let envelope = LiveRead::from_apps(
+            Err(CoreError::Kube {
+                kind: KubeErrorKind::Forbidden,
+                detail: "403".into(),
+            }),
+            at,
+        )
+        .unwrap();
+        assert!(envelope.report.is_none(), "{envelope:?}");
+        assert_eq!(envelope.at, at);
+        let ClusterReach::Failed { error } = envelope.reach else {
+            panic!("expected the failed reach, got {:?}", envelope.reach);
+        };
+        assert_eq!(
+            error.code.as_deref(),
+            Some("apprafter::cluster::kube_failed")
+        );
+        // Unreachable keeps its own reach: the distinctions stay Core's own.
+        let unreachable = LiveRead::from_apps(
+            Err(CoreError::Kube {
+                kind: KubeErrorKind::Unreachable,
+                detail: "no answer within 12 s".into(),
+            }),
+            at,
+        )
+        .unwrap();
+        assert!(unreachable.report.is_none(), "{unreachable:?}");
+        assert!(matches!(
+            unreachable.reach,
+            ClusterReach::Unreachable { .. }
+        ));
     }
 
     #[test]
@@ -559,7 +655,13 @@ mod tests {
         let swap = SwapProvisionState::decl(&cfg);
         assert!(swap.contains("size: string | null"), "{swap}");
         assert!(!swap.contains("swapSize"), "{swap}");
-        for decl in [&read_id, &envelope, &outcome, &node_status, &swap] {
+        // The app list row's health verdict is the ROW's own AppListHealth (WI-1053):
+        // the ts rename keeps the registration health out of the target-level
+        // Health declaration's name — no binding collision.
+        let app_row = AppListRow::decl(&cfg);
+        assert!(app_row.contains("health: AppListHealth"), "{app_row}");
+        assert!(!app_row.contains("health: Health"), "{app_row}");
+        for decl in [&read_id, &envelope, &outcome, &node_status, &swap, &app_row] {
             assert!(!decl.contains("bigint"), "{decl}");
         }
     }

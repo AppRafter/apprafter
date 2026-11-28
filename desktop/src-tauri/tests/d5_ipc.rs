@@ -119,6 +119,81 @@ fn an_unsafe_read_id_owns_nothing_and_the_read_never_starts() {
     }
 }
 
+// The D.6 app list (WI-1053) through the same real path: the registered
+// command, the dispatch reservation, the named-target guard — the store's own
+// verdicts, never a fabricated list.
+
+/// The app list through the real ACL on an owned store that holds no target:
+/// the real adapter's named-target guard is Core's own `TargetNotFound`, and
+/// the command's answer is that verdict as the read's reach — `report` present
+/// and null (never an empty table standing in for it), the receipt instant a
+/// number, nothing fabricated.
+#[test]
+fn an_app_list_through_the_real_acl_answers_the_target_store_s_own_verdict() {
+    let rig = rig_live_reads(lock_off());
+    let reply = invoke(&rig, "app_list", json!({ "target": "ghost", "readId": 9 }));
+    let Ok(envelope) = reply else {
+        panic!("a failed read is an answer, not an error: {reply:?}");
+    };
+    assert_eq!(envelope["report"], Value::Null, "{envelope}");
+    assert_eq!(envelope["reach"]["status"], json!("failed"), "{envelope}");
+    assert_eq!(
+        envelope["reach"]["error"]["code"],
+        json!("apprafter::target::not_found"),
+        "{envelope}"
+    );
+    assert_eq!(envelope["reach"]["error"]["fields"]["name"], json!("ghost"));
+    assert!(envelope["at"].is_u64(), "{envelope}");
+    // The id ended with the answer: a fresh read may own it again.
+    let second = invoke(&rig, "app_list", json!({ "target": "ghost", "readId": 9 }));
+    assert!(second.is_ok(), "{second:?}");
+}
+
+/// The app list on a store the startup fence refused: the refusal is the
+/// WRAPPER's dispatch answer — the exact typed fence, before any command body
+/// exists, with nothing reserved and nothing run.
+#[test]
+fn a_fenced_registry_refuses_the_app_list_at_dispatch() {
+    let rig = rig(lock_off());
+    let reply = invoke(&rig, "app_list", json!({ "target": "prod", "readId": 9 }));
+    match reply {
+        Err(Value::Object(error)) => {
+            assert_eq!(
+                error["code"],
+                json!("apprafter::desktop::outside_sandbox"),
+                "{error:?}"
+            );
+        }
+        other => panic!("the fence did not refuse at dispatch: {other:?}"),
+    }
+}
+
+/// A ReadId beyond JavaScript's safe integers owns nothing of the app list:
+/// the reservation is refused at dispatch, and the command answers honestly as
+/// unowned — the read never starts.
+#[test]
+fn an_unsafe_read_id_owns_no_app_list_and_the_read_never_starts() {
+    let rig = rig_live_reads(lock_off());
+    let unsafe_id = (1u64 << 53) + 9;
+    let reply = invoke(
+        &rig,
+        "app_list",
+        json!({ "target": "prod", "readId": unsafe_id }),
+    );
+    match reply {
+        Err(Value::Object(error)) => {
+            assert_eq!(error["code"], json!(errors::INTERNAL), "{error:?}");
+            assert!(
+                error["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("not an owned read")),
+                "{error:?}"
+            );
+        }
+        other => panic!("an unsafe id answered an app list: {other:?}"),
+    }
+}
+
 // The foreground notification-authorization pair (WI-993) through the
 // real ACL on this Linux test OS: the honest `unsupported` state — the
 // macOS route's answer on a platform that has none — and the guarded ask

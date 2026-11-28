@@ -113,6 +113,7 @@ fn answer_of(kind: ReadKind) -> ReadAnswer {
         ReadKind::Platform => ReadAnswer::Platform(Box::new(
             fixture_report::platform(PlatformCase::Stack, fixed_now()).expect("a fixture report"),
         )),
+        ReadKind::Apps => ReadAnswer::Apps(Vec::new()),
     }
 }
 
