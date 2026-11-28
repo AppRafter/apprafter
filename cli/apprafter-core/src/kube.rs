@@ -11,7 +11,7 @@
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use cli_core::diagnose::{classify_kubectl, interpret_get_json_output, interpret_list_json_output};
@@ -22,7 +22,8 @@ use serde_json::Value;
 use crate::cancel::CancellationToken;
 use crate::context::Context;
 use crate::error::{CoreError, CoreResult};
-use crate::process::run_bounded;
+use crate::process::{run_bounded, run_streaming};
+use crate::report::Reporter;
 use crate::runtime::MaterialisedKubeconfig;
 use crate::tools::ToolId;
 
@@ -254,58 +255,9 @@ impl KubectlKube {
         cancel: &CancellationToken,
     ) -> CoreResult<Result<Finished, io::Error>> {
         cancel.check()?;
-        let mut cmd = self.ctx.tools().command(ToolId::Kubectl)?;
-        // The SAME Tools-resolved command is configured completely FIRST — the client's
-        // flags, this call's own argv, `KUBECONFIG`, stdin — with the resolver's environment
-        // and every field preserved; nothing is rebuilt for the marker.
-        cmd.args(self.client_args())
-            .args(args)
-            .env("KUBECONFIG", &self.kubeconfig)
-            .stdin(Stdio::null());
-        // ADR 0072: the shared no-cache marker is mandatory, and its decoration is the
-        // LAST argv mutation on this fully configured command: it validates the COMPLETE
-        // argv — refusing a duplicate `--cache-dir` in either spelling or a standalone
-        // `--` that the call's own fields may have introduced — and then appends exactly
-        // one explicit, nonempty, absolute `--cache-dir <marker path>` pair, which
-        // naturally trails Core's argv. The context's immutable snapshot and the shared
-        // preparation are judged BEFORE spawn — a refused location (a relative root left
-        // unanchored) or an unsafe entry at the path is a contextual error, never a
-        // fallback command.
-        let marker = match self.ctx.marker_location() {
-            Ok(location) => location,
-            Err(e) => {
-                return Err(Self::marker_error(format!(
-                    "kubectl no-cache marker location: {e}"
-                )))
-            }
-        };
-        let prepared = prepare_marker(marker)
-            .map_err(|e| Self::marker_error(format!("prepare kubectl (no-cache marker): {e}")))?;
-        prepared
-            .decorate(&mut cmd)
-            .map_err(|e| Self::marker_error(format!("decorate kubectl (no-cache marker): {e}")))?;
-        // The kubectl CHILD runs with umask 077 (WI-846's child-only correction): a
-        // `pre_exec` closure registered after the command is fully built and before
-        // `run_bounded` (which adds its own `setsid` hook; both run in the child at exec,
-        // in registration order). It restricts the child's umask-respecting DEFAULT
-        // creation to owner-private results, and nothing more — no guarantee for
-        // arbitrary writes or for creations that hardcode their own modes (kubectl's
-        // native chmod 0660 cache files), and no claim about any persistent cache. With
-        // ADR 0072's marker stamped above, kubectl should create no cache tree at all.
-        // The parent's umask is never read or changed; the seeded archive history of this
-        // correction is retained externally, unchanged.
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            // SAFETY: `umask(2)` is async-signal-safe and cannot fail; the closure touches
-            // nothing else of this process — no allocation, no locks, no environment.
-            unsafe {
-                cmd.pre_exec(|| {
-                    libc::umask(0o077);
-                    Ok(())
-                });
-            }
-        }
+        let mut cmd = self.configured_command(args)?;
+        self.no_cache_marker(&mut cmd)?;
+        child_umask(&mut cmd);
         let deadline = self.ctx.request_timeout() + KUBECTL_GRACE;
         let out = match run_bounded(cmd, deadline, cancel) {
             Ok(out) => out,
@@ -333,7 +285,144 @@ impl KubectlKube {
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         }))
     }
+
+    /// The SAME Tools-resolved command `run` configures completely FIRST — the client's flags,
+    /// this call's own argv, `KUBECONFIG` (never the ambient kubeconfig), stdin — with the
+    /// resolver's environment and every field preserved; the no-cache marker and the child
+    /// umask are then added, before spawn.
+    fn configured_command(&self, args: &[String]) -> CoreResult<Command> {
+        let mut cmd = self.ctx.tools().command(ToolId::Kubectl)?;
+        cmd.args(self.client_args())
+            .args(args)
+            .env("KUBECONFIG", &self.kubeconfig)
+            .stdin(Stdio::null());
+        Ok(cmd)
+    }
+
+    /// ADR 0072's mandatory no-cache marker, judged and stamped on the COMPLETELY configured
+    /// command: the context's immutable snapshot, the shared preparation, then the decoration
+    /// as the LAST argv mutation — it validates the complete argv, refusing a duplicate
+    /// `--cache-dir` in either spelling or a standalone `--` that the call's own fields may
+    /// have introduced, and appends exactly one explicit, nonempty, absolute `--cache-dir
+    /// <marker path>` pair, which naturally trails Core's argv. A refused location, a failed
+    /// preparation or decoration is a contextual error BEFORE spawn: there is no fallback
+    /// command, and nothing is classified as kubectl's own failure.
+    fn no_cache_marker(&self, cmd: &mut Command) -> CoreResult<()> {
+        let marker = self
+            .ctx
+            .marker_location()
+            .map_err(|e| Self::marker_error(format!("kubectl no-cache marker location: {e}")))?;
+        let prepared = prepare_marker(marker)
+            .map_err(|e| Self::marker_error(format!("prepare kubectl (no-cache marker): {e}")))?;
+        prepared
+            .decorate(cmd)
+            .map_err(|e| Self::marker_error(format!("decorate kubectl (no-cache marker): {e}")))?;
+        Ok(())
+    }
+
+    /// One kubectl run whose output is STREAMED as it arrives (WI-1064 round 2): the SAME
+    /// completely configured command as [`KubectlKube::run`] — the Tools-resolved kubectl,
+    /// `--kubeconfig <the materialised copy>` (never the ambient one), this call's own argv,
+    /// `KUBECONFIG`, stdin, the mandatory no-cache marker as the LAST argv mutation (ADR
+    /// 0072), the child-only umask — with the two differences a log follow demands: NO
+    /// `--request-timeout` (the CLI's own logs passes none: a follow is one long request,
+    /// and the caller's cancel alone ends it), and [`run_streaming`] instead of
+    /// `run_bounded` — no deadline, every chunk forwarded to `reporter` as it arrives,
+    /// both pipes reported before the outcome is returned.
+    ///
+    /// The outcome's three ends stay distinct: `Ok` with `cancelled` set is the cancel's end
+    /// (the tree killed, the child reaped); `Ok` with an exit is the child's OWN end, its
+    /// nonzero code carried as the value it is; `Err` is typed — a cancel that landed before
+    /// the spawn is `Cancelled`, a missing kubectl the resolver's `tool_not_found`, a refused
+    /// marker the contextual error above, and any other failure to start or watch the child
+    /// an I/O error.
+    pub fn stream(
+        &self,
+        args: &[String],
+        reporter: &dyn Reporter,
+        cancel: &CancellationToken,
+    ) -> CoreResult<StreamedRun> {
+        cancel.check()?;
+        // The client's flags MINUS the request timeout (see above): the materialised copy by
+        // `--kubeconfig`, and the same argv, `KUBECONFIG` and stdin as `run`.
+        let mut cmd = self.ctx.tools().command(ToolId::Kubectl)?;
+        cmd.arg(OsString::from("--kubeconfig"))
+            .arg(self.kubeconfig.clone().into_os_string())
+            .args(args)
+            .env("KUBECONFIG", &self.kubeconfig)
+            .stdin(Stdio::null());
+        self.no_cache_marker(&mut cmd)?;
+        child_umask(&mut cmd);
+        let out = match run_streaming(cmd, reporter, cancel) {
+            Ok(out) => out,
+            // Spawn ENOENT is tool_not_found for every tool (spec §3.1): ask the resolver
+            // again so the error is the typed one it gives — as `run` does. Any other
+            // failure to start the child (or to watch it, `try_wait`'s rare I/O error) is
+            // this read's own I/O error: nothing streamed, nothing classified as kubectl's
+            // own failure.
+            Err(e) => {
+                if e.kind() == io::ErrorKind::NotFound {
+                    self.ctx.tools().resolve(ToolId::Kubectl)?;
+                }
+                return Err(io_error(e));
+            }
+        };
+        Ok(StreamedRun {
+            exit: out.status.and_then(|s| s.code()),
+            cancelled: out.cancelled,
+            stdout_events: out.stdout_events,
+            stderr_events: out.stderr_events,
+            stdout_bytes: out.stdout_bytes,
+            stderr_bytes: out.stderr_bytes,
+        })
+    }
 }
+
+/// What a streamed kubectl run left (WI-1064 round 2), as the caller's outcome: the child's
+/// own exit code (`None` when a signal ended it — and again, with `cancelled`, when the
+/// cancel killed the tree), and what the reporter relayed per stream before the value was
+/// returned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct StreamedRun {
+    /// The child's exit code; `None` when a signal ended it, and `None` with `cancelled`
+    /// when the cancel did.
+    pub exit: Option<i32>,
+    /// Killed because the cancel tripped, not the child's own end.
+    pub cancelled: bool,
+    /// The relay's counts, per stream: the evidence everything the pipes delivered was
+    /// reported before this value was returned.
+    pub stdout_events: u64,
+    pub stderr_events: u64,
+    pub stdout_bytes: u64,
+    pub stderr_bytes: u64,
+}
+
+/// The kubectl CHILD runs with umask 077 (WI-846's child-only correction): a `pre_exec`
+/// closure registered after the command is fully built and before the runner (which adds its
+/// own `setsid` hook; both run in the child at exec, in registration order). It restricts the
+/// child's umask-respecting DEFAULT creation to owner-private results, and nothing more — no
+/// guarantee for arbitrary writes or for creations that hardcode their own modes (kubectl's
+/// native chmod 0660 cache files), and no claim about any persistent cache. The parent's
+/// umask is never read or changed; the seeded archive history of this correction is retained
+/// externally, unchanged.
+#[cfg(unix)]
+fn child_umask(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `umask(2)` is async-signal-safe and cannot fail; the closure touches nothing
+    // else of this process — no allocation, no locks, no environment.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::umask(0o077);
+            Ok(())
+        });
+    }
+}
+
+/// Not Unix: nothing to restrict — the tree's lifetime is the Job Object's there.
+#[cfg(not(unix))]
+fn child_umask(_cmd: &mut Command) {}
 
 impl Kube for KubectlKube {
     fn server_version(&self, cancel: &CancellationToken) -> CoreResult<KubeVersion> {

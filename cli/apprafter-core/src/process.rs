@@ -20,12 +20,19 @@
 //!
 //! A child that exits leaves its tree alone: only a timeout, a cancellation or (Windows) the end
 //! of the process running it kills it.
+//!
+//! WI-1064 adds the streaming shape beside it: the same tree ownership, with each pipe
+//! forwarded as [`Event::Output`] the moment it arrives — through a finite queue, so a fast
+//! child is throttled by the reporter instead of growing core, and the whole stream is never
+//! retained — and no deadline at all: a follow stream runs until the child exits or the cancel
+//! trips ([`run_streaming`]).
 
 use std::io::{self, Read};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::report::{Event, Reporter, Stream};
 use crate::CancellationToken;
 
 const POLL: Duration = Duration::from_millis(50);
@@ -96,6 +103,209 @@ pub fn run_bounded(
         stderr: take(&stderr),
         timed_out,
     })
+}
+
+// -------------------------------------------------------------------------------------------
+// Streaming children (WI-1064): the tree ownership of `run_bounded` with the pipes
+// forwarded as they arrive — the shape a log follow needs. No deadline: the cancel alone
+// ends a stream, a silent child with it.
+// -------------------------------------------------------------------------------------------
+
+/// How many chunks may sit unread between a drain and the reporter (WI-1064): a finite
+/// queue whose backpressure throttles the reader instead of retaining the whole stream
+/// in core. 64 × 8 KiB.
+const STREAM_QUEUE: usize = 64;
+
+/// What a streamed child left behind.
+#[derive(Debug)]
+pub struct StreamedOutput {
+    /// `None` when the child was killed (the cancel; there is no deadline to time out on).
+    pub status: Option<ExitStatus>,
+    /// Killed because `cancel` tripped, not the child's own end.
+    pub cancelled: bool,
+    /// [`Event::Output`] events reported for each stream before this value was returned.
+    /// Both pipes are drained to their end (one [`DRAIN_GRACE`] when something the child
+    /// started still holds one open) first: the exit status is never returned ahead of
+    /// either stream's last byte.
+    pub stdout_events: u64,
+    pub stderr_events: u64,
+    /// The bytes those events carried.
+    pub stdout_bytes: u64,
+    pub stderr_bytes: u64,
+}
+
+/// One packet between a pipe's drain and the reporter's loop: a chunk just read, or a
+/// pipe's end. The ends ride the same finite queue, so a chunk read before an end can
+/// never be reported after it.
+enum Packet {
+    Chunk(Stream, Vec<u8>),
+    Ended,
+}
+
+/// Per-stream totals, counted where the events are reported — and how many pipes have
+/// reported their end, which decides when the outcome may be returned.
+#[derive(Debug, Default)]
+struct Streamed {
+    stdout_events: u64,
+    stderr_events: u64,
+    stdout_bytes: u64,
+    stderr_bytes: u64,
+    ends: usize,
+}
+
+impl Streamed {
+    /// Report one packet, count it, and say whether it was a pipe's end.
+    fn relay(&mut self, packet: Packet, reporter: &dyn Reporter) -> bool {
+        match packet {
+            Packet::Chunk(stream, bytes) => {
+                let (events, total) = match stream {
+                    Stream::Stdout => (&mut self.stdout_events, &mut self.stdout_bytes),
+                    Stream::Stderr => (&mut self.stderr_events, &mut self.stderr_bytes),
+                };
+                *events += 1;
+                *total += u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                reporter.report(Event::Output { stream, bytes });
+                false
+            }
+            Packet::Ended => true,
+        }
+    }
+}
+
+/// Spawn `cmd` (stdin null, both outputs piped) in a process tree of its own (module
+/// docs) and forward what it writes as [`Event::Output`] the moment it arrives, stdout
+/// and stderr alike, through one queue of at most [`STREAM_QUEUE`] chunks (WI-1064): a
+/// child that floods its output is throttled by the reporter's loop — the whole stream
+/// is never retained, only counted.
+///
+/// There is no deadline (a follow stream must not be cut short): the call returns when
+/// the child exits and both pipes have ended, or when `cancel` trips — the whole tree is
+/// killed, the child reaped (`wait`ed), and one drain grace ([`DRAIN_GRACE`], as
+/// `run_bounded`'s) lets both pipes report their end, so both streams are reported
+/// before the outcome is returned even when something the child started still holds a
+/// pipe. A missing program is the spawn's `ErrorKind::NotFound`, as `run_bounded`'s.
+pub fn run_streaming(
+    mut cmd: Command,
+    reporter: &dyn Reporter,
+    cancel: &CancellationToken,
+) -> io::Result<StreamedOutput> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    tree::isolate(&mut cmd);
+    let mut child = cmd.spawn()?;
+    let tree = tree::Tree::adopt(&mut child)?;
+    let (packets, incoming) = mpsc::sync_channel::<Packet>(STREAM_QUEUE);
+    stream_drain(child.stdout.take(), Stream::Stdout, &packets);
+    stream_drain(child.stderr.take(), Stream::Stderr, &packets);
+    drop(packets);
+    let mut streamed = Streamed::default();
+    let (mut status, mut cancelled) = (None, false);
+    // Watch the child and relay what the pipes deliver until it is accounted for: its
+    // own end, or the cancel's tree kill. The queue is drained non-blocking first, so a
+    // flood of output never delays the watches; the watches check at [`POLL`]'s cadence,
+    // as `run_bounded`'s do.
+    loop {
+        loop {
+            match incoming.try_recv() {
+                Ok(packet) => {
+                    if streamed.relay(packet, reporter) {
+                        streamed.ends += 1;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                // Both drains are done — each queues its end before dropping its
+                // sender, so both ends were received above.
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    streamed.ends = 2;
+                    break;
+                }
+            }
+        }
+        if cancelled || status.is_some() {
+            break;
+        }
+        // The cancel first: a silent child must not wait out anything.
+        if cancel.is_cancelled() {
+            tree.kill(&mut child);
+            let _ = child.wait();
+            cancelled = true;
+            break;
+        }
+        if let Some(s) = child.try_wait()? {
+            tree.release();
+            status = Some(s);
+            break;
+        }
+        std::thread::sleep(POLL);
+    }
+    // One grace for both pipes (as `run_bounded`'s): report what they still deliver and
+    // wait for both ends, so the last byte read is reported before the outcome is
+    // returned — a status never outruns its streams.
+    let grace = Instant::now() + DRAIN_GRACE;
+    while streamed.ends < 2 {
+        match incoming.recv_timeout(grace.saturating_duration_since(Instant::now())) {
+            Ok(packet) => {
+                if streamed.relay(packet, reporter) {
+                    streamed.ends += 1;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => streamed.ends = 2,
+        }
+    }
+    // Whatever landed in the drains' blocked sends before the reader stopped.
+    while let Ok(packet) = incoming.try_recv() {
+        if streamed.relay(packet, reporter) {
+            streamed.ends += 1;
+        }
+    }
+    Ok(StreamedOutput {
+        status,
+        cancelled,
+        stdout_events: streamed.stdout_events,
+        stderr_events: streamed.stderr_events,
+        stdout_bytes: streamed.stdout_bytes,
+        stderr_bytes: streamed.stderr_bytes,
+    })
+}
+
+/// Read `pipe` chunk by chunk into the bounded queue on a thread of its own (module
+/// docs): the queue's backpressure, never a whole-stream buffer, is what bounds core.
+/// The pipe's end is queued on the same queue, after its last chunk. A missing pipe ends
+/// at once; a queue whose reader has gone (the call returned) fails the blocked send and
+/// ends the drain, leaving nothing behind.
+fn stream_drain(
+    pipe: Option<impl Read + Send + 'static>,
+    stream: Stream,
+    packets: &mpsc::SyncSender<Packet>,
+) {
+    let packets = packets.clone();
+    let Some(mut pipe) = pipe else {
+        let _ = packets.send(Packet::Ended);
+        return;
+    };
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    // A full queue blocks here until the reader's loop drains it; a
+                    // returned call fails it here. Either way nothing is retained.
+                    if packets
+                        .send(Packet::Chunk(stream, chunk[..n].to_vec()))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        let _ = packets.send(Packet::Ended);
+    });
 }
 
 type Buffer = Arc<Mutex<Vec<u8>>>;
@@ -603,6 +813,11 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 }
+
+/// The streaming round's real-child tests (WI-1064, round 1); they need `sh`, a fifo and
+/// pids (the plan's Gate for the Windows check).
+#[cfg(all(test, unix))]
+mod streaming_tests;
 
 /// Windows: the child's Job Object. The helper processes are this test binary started again
 /// (no shell needed, so the test runs under wine too); a helper does nothing unless a test

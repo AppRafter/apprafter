@@ -923,6 +923,49 @@ pub struct RegistrationStatus {
     pub selected: SelectedWorkload,
 }
 
+/// The exact named managed registration in the requested visibility, or `None` — the
+/// primary half of [`registration_with`] (WI-1056), shared with the logs read (WI-1064
+/// round 2): the caller's name is canonicalised (trimmed) and validated BEFORE the cluster
+/// is asked (a blank name is no registration, and neither is a name that cannot be a
+/// Kubernetes object name — [`is_dns_subdomain`]), the exact object in Argo CD's namespace
+/// is GET'd, and it becomes the answer only when the object the get answered IS the
+/// requested VISIBLE registration — its own `metadata.name`, the apprafter-managed label
+/// the visible rows are scoped by, and an AppProject inside the requested visibility (the
+/// SAME allow-list [`filter`] applies to the list). A legacy registration may lack the
+/// logical application label; managed and project it may not lack. On ANY no-match there
+/// is `None`: no facts, no follow-up, no unfiltered fallback that could dig out a lookalike.
+pub(crate) fn named_managed_registration(
+    kube: &dyn Kube,
+    name: &str,
+    project: &str,
+    all_projects: bool,
+    cancel: &CancellationToken,
+) -> CoreResult<Option<Value>> {
+    let name = name.trim();
+    if name.is_empty() || !is_dns_subdomain(name) {
+        return Ok(None);
+    }
+    let app = kube.get(
+        &KubeGet {
+            resource: "application.argoproj.io",
+            name: Some(name),
+            scope: KubeScope::Namespace(ARGOCD_NAMESPACE),
+        },
+        cancel,
+    )?;
+    let Some(app) = app else {
+        return Ok(None);
+    };
+    if string_at(&app, "/metadata/name").as_deref() != Some(name)
+        || string_at(&app, "/metadata/labels/apprafter.io~1managed-by").as_deref()
+            != Some(MANAGED_LABEL_VALUE)
+        || filter(std::slice::from_ref(&app), project, all_projects).is_empty()
+    {
+        return Ok(None);
+    }
+    Ok(Some(app))
+}
+
 /// The selected registration's read (WI-1056): the EXACT named registration object in
 /// Argo CD's namespace — the selected list row's `/metadata/name`, addressed as returned,
 /// never a suffix split off a hyphenated name, and never re-asked as an unfiltered list
@@ -955,35 +998,9 @@ pub fn registration_with(
     all_projects: bool,
     cancel: &CancellationToken,
 ) -> CoreResult<NamedRegistration> {
-    // Canonical, validated, BEFORE the get: padding off; a blank name is no registration,
-    // and a name that cannot be a Kubernetes object name is no registration either — the
-    // cluster is asked for neither.
-    let name = name.trim();
-    if name.is_empty() || !is_dns_subdomain(name) {
-        return Ok(NamedRegistration::Missing);
-    }
-    let app = kube.get(
-        &KubeGet {
-            resource: "application.argoproj.io",
-            name: Some(name),
-            scope: KubeScope::Namespace(ARGOCD_NAMESPACE),
-        },
-        cancel,
-    )?;
-    let Some(app) = app else {
+    let Some(app) = named_managed_registration(kube, name, project, all_projects, cancel)? else {
         return Ok(NamedRegistration::Missing);
     };
-    // The cluster answered SOMETHING; it is the requested registration only if the object
-    // says so: its own name, the managed scope, the visible project. A legacy registration
-    // may lack the logical application label — these three it may not lack. No match →
-    // no facts and no follow-up: no sibling list, no lookalike, no unfiltered fallback.
-    if string_at(&app, "/metadata/name").as_deref() != Some(name)
-        || string_at(&app, "/metadata/labels/apprafter.io~1managed-by").as_deref()
-            != Some(MANAGED_LABEL_VALUE)
-        || filter(std::slice::from_ref(&app), project, all_projects).is_empty()
-    {
-        return Ok(NamedRegistration::Missing);
-    }
     let application = string_at(&app, "/metadata/labels/apprafter.io~1application");
     let siblings = match &application {
         // The OTHER registrations of the same logical application, from the same managed,
@@ -1412,6 +1429,222 @@ pub fn resolve_logs_workload(
         workloads: inner,
     }
 }
+
+// -------------------------------------------------------------------------------------------
+// The logs read's launch (WI-1064, round 2): the stream an owned cluster access runs
+//
+// The pure decisions above resolve WHAT to read; this section adds the launch decision and
+// the typed outcome. NOTHING here spawns: [`logs_launch_plan`] maps one exact registration
+// to the shared resolution, the shared argv and the object-name checks — every refusal a
+// typed [`NoLogsRead`] — and the caller ([`crate::cluster::ClusterAccess::app_logs`]) adds
+// the only two IO steps, the exact GET over the `Kube` seam and the streamed kubectl child
+// over its owned kubeconfig copy. What did NOT move: the CLI's `app logs` command, its
+// banner and every error WORD stay `platform-cli`'s (the roll-up's rule B5); these are the
+// typed facts its behavior is already true of, and the facts a Desktop client words its own
+// way — nothing here prints, and no secret, stderr or raw cluster object rides along.
+// -------------------------------------------------------------------------------------------
+
+/// Why no `kubectl logs` child was launched (WI-1064 round 2): startup refuses before any
+/// child, so every arm here is an `Ok` answer the caller words its own way. Only a
+/// CANCELLATION (and a refused cluster read) is the operation's `Err` — never a made-up
+/// refusal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "why", rename_all = "snake_case")]
+pub enum NoLogsRead {
+    /// No registration by that exact name in Argo CD's namespace — or the object there is
+    /// not the requested VISIBLE managed registration (a different object by that name, an
+    /// unmanaged one, one outside the requested AppProject visibility): the three are never
+    /// distinguished, exactly as [`NamedRegistration::Missing`] does not distinguish them.
+    Missing,
+    /// The registration carries no `spec.destination.namespace` — the shared resolution's
+    /// ([`resolve_logs_workload`]) own arm.
+    NoDestinationNamespace,
+    /// `--workload` named something this registration does not deploy. The likeliest cause
+    /// is a typo; `available` is what corrects it, in Argo CD's own order.
+    UnknownWorkload {
+        /// The name the caller asked for.
+        asked: String,
+        /// What the registration deploys instead, in Argo CD's order.
+        available: Vec<String>,
+    },
+    /// A chosen workload names no namespace (the shared resolution's own arm).
+    Unplaceable(String),
+    /// A resolved identity failed the Kubernetes object-name checks — the destination
+    /// namespace cannot be a DNS label, or a name the argv would carry (a workload, a
+    /// `--pod`, a container) cannot be what its position demands. No argv is built past the
+    /// check: the child is never launched.
+    InvalidIdentity {
+        /// The workload, pod or container name that failed its check (`None` when it was
+        /// the namespace alone).
+        name: Option<String>,
+        /// The namespace that failed its check (`None` when it was a name alone).
+        namespace: Option<String>,
+    },
+}
+
+/// The counts one stream's relay produced (WI-1064 round 2): how many [`Event::Output`]
+/// events each stream produced and the bytes they carried, as the reporter relayed them
+/// before the outcome was returned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct LogsCounts {
+    pub stdout_events: u64,
+    pub stderr_events: u64,
+    pub stdout_bytes: u64,
+    pub stderr_bytes: u64,
+}
+
+/// How a launched `kubectl logs` child ended (WI-1064 round 2): the child's OWN end — a
+/// finite read, or a follow the cluster closed — is distinct from the caller's Stop, and
+/// its nonzero exit (or a signal) is distinct from success. Both carry what the reporter
+/// relayed per stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "end", rename_all = "snake_case")]
+pub enum LogsEnd {
+    /// The child ended on its own. `exit` is its exit code (`None`: a signal); `Some(0)`
+    /// is success, and any other code is the failure the caller words — the CLI's
+    /// `kubectl logs failed (exit …)` fact.
+    Exited {
+        /// The exit code; `None` when a signal ended the child.
+        exit: Option<i32>,
+        /// What the reporter relayed.
+        counts: LogsCounts,
+    },
+    /// The cancel tripped: the child's whole tree was killed, the child reaped, and what
+    /// the pipes had delivered up to the kill was relayed. A follow ends here and nothing
+    /// else does.
+    Stopped {
+        /// What the reporter relayed.
+        counts: LogsCounts,
+    },
+}
+
+/// The application-logs operation's outcome (WI-1064 round 2): a typed no-launch, or the
+/// stream that ran and how it ended. The facts a client's banner names — the destination
+/// namespace and the INNER workload names the resolution answered — are the cluster's own
+/// answers, resolved once; nothing else about the registration rides along.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "logs", rename_all = "snake_case")]
+pub enum AppLogs {
+    /// No child was launched, and [`NoLogsRead`] is why — every refusal startup can make.
+    Refused {
+        /// The typed why.
+        why: NoLogsRead,
+    },
+    /// `kubectl logs` ran and ended: `end` says whose end it was, and the resolution's
+    /// answers name what was streamed.
+    Ran {
+        /// The destination namespace the stream was pointed at (`-n`).
+        namespace: String,
+        /// The INNER workload names the resolution answered — the selector's values; a
+        /// `--pod` read names the workload too, though the pod overrides the selector.
+        workloads: Vec<String>,
+        /// How the child ended.
+        end: LogsEnd,
+    },
+}
+
+/// The launch a plan approved (WI-1064 round 2): the exact argv after the client's flags,
+/// and the facts a client's banner names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogsLaunch {
+    /// The destination namespace the stream is pointed at (`-n`).
+    pub namespace: String,
+    /// The INNER workload names the resolution answered (the selector's values).
+    pub workloads: Vec<String>,
+    /// The exact `kubectl logs` argv after the client's flags and before the no-cache
+    /// marker pair — [`build_kubectl_logs_target`] and [`build_kubectl_logs_args`]'s, one
+    /// rule for both clients.
+    pub args: Vec<String>,
+}
+
+/// Pure — the launch decision for one EXACT registration's logs read (WI-1064 round 2):
+/// the shared resolution ([`resolve_logs_workload`]), the shared target and argv
+/// ([`build_kubectl_logs_target`] / [`build_kubectl_logs_args`]) and the object-name
+/// checks, all BEFORE any child. `Ok` is the launch; `Err` is the typed [`NoLogsRead`].
+///
+/// The identities validated are the ones the argv CARRIES: a `--pod` overrides the
+/// selector, so with one the workload names are not argv and are not held to the checks —
+/// the CLI's logs streams the same way — while without one every workload name is a
+/// selector value and each is checked ([`is_dns_subdomain`], WI-1056's rule). The
+/// destination namespace is always checked ([`is_dns_label`]): an EMPTY one reaches the
+/// argv only on the raw-YAML arm (synced resources with no destination are the shared
+/// resolution's own [`NoLogsRead::Unplaceable`]), and unchecked it would make
+/// `kubectl -n ""` fall through to the kubeconfig's default namespace, streaming whatever
+/// shares the name there. A container must be a DNS label ([`is_dns_label`]).
+pub fn logs_launch_plan(
+    app: &Value,
+    workload: Option<&str>,
+    pod: Option<&str>,
+    follow: bool,
+    tail: i64,
+    container: Option<&str>,
+) -> Result<LogsLaunch, NoLogsRead> {
+    // The registration's own name is the raw-YAML fallback's selector value — the shared
+    // resolution's rule ([`resolve_logs_workload`]).
+    let argo_name = string_at(app, "/metadata/name").unwrap_or_default();
+    let (namespace, workloads) = match resolve_logs_workload(app, &argo_name, workload) {
+        LogsResolution::Stream {
+            namespace,
+            workloads,
+        } => (namespace, workloads),
+        LogsResolution::NoDestinationNamespace => return Err(NoLogsRead::NoDestinationNamespace),
+        LogsResolution::UnknownWorkload { asked, available } => {
+            return Err(NoLogsRead::UnknownWorkload { asked, available })
+        }
+        LogsResolution::Unplaceable(w) => return Err(NoLogsRead::Unplaceable(w)),
+    };
+    // The read's whole placement (`-n`) is checked before anything is selected.
+    if !is_dns_label(&namespace) {
+        return Err(NoLogsRead::InvalidIdentity {
+            name: None,
+            namespace: Some(namespace),
+        });
+    }
+    // The selector's values — or the `--pod` that overrides them — are checked where they
+    // are used.
+    match pod {
+        Some(pod) => {
+            if !is_dns_subdomain(pod) {
+                return Err(NoLogsRead::InvalidIdentity {
+                    name: Some(pod.to_string()),
+                    namespace: None,
+                });
+            }
+        }
+        None => {
+            if let Some(name) = workloads.iter().find(|n| !is_dns_subdomain(n)) {
+                return Err(NoLogsRead::InvalidIdentity {
+                    name: Some(name.clone()),
+                    namespace: None,
+                });
+            }
+        }
+    }
+    // A container names one container of the pods: a DNS label, as a namespace is.
+    if let Some(c) = container {
+        if !is_dns_label(c) {
+            return Err(NoLogsRead::InvalidIdentity {
+                name: Some(c.to_string()),
+                namespace: None,
+            });
+        }
+    }
+    let target = build_kubectl_logs_target(&workloads, pod);
+    let args = build_kubectl_logs_args(&target, &namespace, follow, tail, container);
+    Ok(LogsLaunch {
+        namespace,
+        workloads,
+        args,
+    })
+}
+
+#[cfg(test)]
+mod logs_tests;
 
 #[cfg(test)]
 mod tests;
