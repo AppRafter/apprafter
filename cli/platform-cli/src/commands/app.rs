@@ -30,6 +30,11 @@ use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::process::Command;
 
+#[cfg(test)]
+use apprafter_core::apps::plan_matched_selector;
+use apprafter_core::apps::{
+    any_matched_selector, deployed_workload_names, status_render_plan, StatusPlan,
+};
 use apprafter_core::rollup::{age_secs, live_problems, LedgerProblem};
 use cli_core::kubectl_cache::process_env;
 use cli_core::style;
@@ -1196,10 +1201,18 @@ pub fn status(name: &str, show_resources: bool, workload: Option<&str>) -> Resul
     // registrations here are the per-environment deployments of one
     // application. A workload that exists in `prod` but not in `dev` must
     // not abort the whole command — each section says what it holds, and
-    // only a selector that matched NOWHERE is an error.
-    let mut matched_any = false;
-    for (idx, app) in sorted.iter().enumerate() {
-        matched_any |= print_app_detail(name, app, show_resources, workload, kc.path());
+    // only a selector that matched NOWHERE is an error. The per-registration
+    // decision and the aggregate fold are the core's
+    // ([`apprafter_core::apps::status_render_plan`] /
+    // [`apprafter_core::apps::any_matched_selector`], WI-1055); this loop
+    // only renders the plans, and the words each arm draws stay this CLI's.
+    let plans: Vec<StatusPlan> = sorted
+        .iter()
+        .map(|app| status_render_plan(&app_open::apprafter_app_refs(app), workload))
+        .collect();
+    let matched_any = any_matched_selector(&plans);
+    for (idx, (app, plan)) in sorted.iter().zip(plans).enumerate() {
+        print_app_detail(name, app, plan, show_resources, kc.path());
         if idx != last {
             println!();
             println!("{}", "─".repeat(40));
@@ -1209,13 +1222,11 @@ pub fn status(name: &str, show_resources: bool, workload: Option<&str>) -> Resul
 
     if let Some(asked) = workload {
         if !matched_any {
-            let mut available: Vec<String> = sorted
-                .iter()
-                .flat_map(|a| crate::commands::app_open::apprafter_app_refs(a))
-                .map(|r| r.name)
-                .collect();
-            available.sort();
-            available.dedup();
+            // The candidate list is the core's projection too — deduplicated
+            // across the per-env deployments and sorted (`apps` and `sorted`
+            // hold the SAME registrations; only their order differs, and the
+            // helper sorts anyway).
+            let available = deployed_workload_names(&apps);
             return Err(CliError::Other(unknown_workload_message(
                 name, asked, &available,
             )));
@@ -1301,33 +1312,23 @@ pub(crate) fn env_deployment_index_lines(
 /// summary's `--workload` hint quotes a command that works, not the
 /// `<name>-<env>` Argo object name which the positional does not take.
 ///
-/// Returns whether this registration rendered a workload the caller
-/// asked for: `status` turns "no registration matched `--workload`" into
-/// an error, and cannot tell that from "one env has it and the other
-/// does not" without this.
+/// `plan` is the render decision over this registration's workload
+/// references, already made by the shared core
+/// ([`apprafter_core::apps::status_render_plan`], WI-1055) before any
+/// rendering: this function is only the WORDS the CLI draws for each
+/// arm. Whether the plan answers the caller's `--workload` is the
+/// core's ([`apprafter_core::apps::plan_matched_selector`]) — deriving
+/// "matched" from "rendered" is what once made an unknown namespace
+/// report `deploys no workload 'web'. It deploys: web.` and exit
+/// non-zero on a state `apprafter_app_refs` documents as real.
 fn print_app_detail(
     application: &str,
     app: &Value,
+    plan: StatusPlan,
     show_resources: bool,
-    workload: Option<&str>,
     kubeconfig_path: &Path,
-) -> bool {
+) {
     print_status(app);
-
-    // ADR 0062: one registration deploys 1..N workloads. Until 2.27 this
-    // took the FIRST and scoped all five downstream reads to it, so a
-    // sibling in CrashLoopBackOff printed as a clean healthy block.
-    // `apprafter_app_refs` is that list; `status_render_plan` is the
-    // decision over it, pure and table-tested.
-    let refs = crate::commands::app_open::apprafter_app_refs(app);
-    let plan = status_render_plan(&refs, workload);
-    // Answered by the PLAN, before any rendering: whether the selector
-    // named something here is a question about addressing, and whether
-    // the block can be drawn is a question about renderability. Deriving
-    // the first from the second made an unknown namespace report
-    // "deploys no workload 'web'. It deploys: web." and exit non-zero —
-    // on a state `apprafter_app_refs` documents as real.
-    let matched = plan_matched_selector(&plan);
 
     match plan {
         StatusPlan::Detail(r) => {
@@ -1370,7 +1371,6 @@ fn print_app_detail(
     if show_resources {
         print_argocd_resources(app);
     }
-    matched
 }
 
 /// Render ONE workload's detail block — the inner AppRafter CR phase,
@@ -1496,87 +1496,10 @@ fn print_workload_detail(inner_name: &str, dest_ns: &str, kubeconfig_path: &Path
     }
 }
 
-/// What `app status` renders for ONE registration, once the workloads it
-/// deploys are known (ADR 0062).
-///
-/// The decision is separated from the rendering because it is the whole
-/// of the bug: the pre-2.27 code took the first workload of however many
-/// and scoped five cluster reads to it, and no test could observe that
-/// choice because it was fused to the IO.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum StatusPlan {
-    /// Render the full per-workload block for this one — the single
-    /// workload of a single-workload bundle, or the one `--workload`
-    /// named.
-    Detail(CrRef),
-    /// Render one row per workload, with a pointer at `--workload`.
-    /// NEVER N full blocks: a bundle of six would bury the one that is
-    /// broken under five that are not.
-    Summary(Vec<CrRef>),
-    /// `--workload` named something this registration does not deploy.
-    /// Carries what it DOES deploy, because the likeliest cause is a
-    /// typo and the second is the addressing rule not being known yet.
-    UnknownWorkload {
-        asked: String,
-        available: Vec<String>,
-    },
-    /// The registration tracks no workload at all.
-    ///
-    /// Distinct from `Summary(vec![])` on purpose. `status.resources[]`
-    /// is empty until Argo CD's first sync, and an empty summary table
-    /// would tell an operator their registration deploys nothing when
-    /// the truth is that nothing is known yet. This carries the
-    /// pre-2.27 `(workload detail unavailable — app not synced yet)`
-    /// line, unchanged.
-    NoWorkloads,
-}
-
-/// Pure helper — did this plan ANSWER the caller's `--workload`?
-///
-/// Purely about addressing: did the name the caller typed name something
-/// this registration deploys. It says nothing about whether the block
-/// can then be drawn — `Detail` over a workload whose namespace is
-/// UNKNOWN is a match that renders nothing, and reading "no" out of that
-/// is what made `status` report `deploys no workload 'web'. It deploys:
-/// web.` and exit non-zero on a state
-/// `apprafter_app_refs_reports_an_unknown_namespace_as_none` documents
-/// as real.
-///
-/// `Summary` counts as matched because a summary is only ever reached
-/// with no selector at all, so there is no question outstanding.
-pub(crate) fn plan_matched_selector(plan: &StatusPlan) -> bool {
-    matches!(plan, StatusPlan::Detail(_) | StatusPlan::Summary(_))
-}
-
-/// Pure helper — decide what [`print_app_detail`] renders for one
-/// registration. No IO, no clock: the whole addressing rule is
-/// table-tested without a cluster.
-///
-/// INVARIANT: `--workload` is validated even at N=1. Accepting any name
-/// when there is only one workload would let a typo silently render a
-/// different application's block than the one the reader asked for —
-/// and at N=1 the registration name and the workload name are usually
-/// the same string, so the typo is easy to make and invisible to catch.
-pub(crate) fn status_render_plan(refs: &[CrRef], workload: Option<&str>) -> StatusPlan {
-    if refs.is_empty() {
-        // Before ANY other rule: with nothing synced there is neither a
-        // summary to render nor a set of names to correct `--workload`
-        // against, and "there is no workload `api`" would be a narrower
-        // and wronger claim than "nothing has synced yet".
-        return StatusPlan::NoWorkloads;
-    }
-    match workload {
-        Some(asked) => match refs.iter().find(|r| r.name == asked) {
-            Some(r) => StatusPlan::Detail(r.clone()),
-            None => StatusPlan::UnknownWorkload {
-                asked: asked.to_string(),
-                available: refs.iter().map(|r| r.name.clone()).collect(),
-            },
-        },
-        None if refs.len() == 1 => StatusPlan::Detail(refs[0].clone()),
-        None => StatusPlan::Summary(refs.to_vec()),
-    }
-}
+// `StatusPlan`, `status_render_plan` and `plan_matched_selector` are
+// `apprafter_core::apps`' since WI-1055 — the render-plan decision shared with Desktop,
+// imported at the top of this module; the table tests that pinned them here now pin the
+// shared logic through those imports (D.6: no second interpretation).
 
 /// What a verb does with a bundle of several workloads when the caller
 /// named none (ADR 0062 §Write surfaces).
@@ -13327,6 +13250,56 @@ mod status_render_plan_tests {
             &[cr_ref("api", "shop"), cr_ref("web", "shop")],
             None
         )));
+    }
+
+    #[test]
+    fn multi_env_where_only_one_registration_matches_is_not_an_error() {
+        // ADR 0062: `--workload web` against dev (deploys `api`) and prod (deploys
+        // `web`). dev's section prints its "(no workload 'web' here …)" line and is NOT
+        // fatal; prod's detail block answers the selector; only a selector that matched
+        // NOWHERE is an error. This is the exact pure composition `status` runs —
+        // per-registration plan from the shared core, aggregate fold from the shared
+        // core — driven offline, and it passes only if the CLI's fold is the shared one.
+        let dev = json!({
+            "apiVersion": "argoproj.io/v1alpha1",
+            "kind": "Application",
+            "metadata": { "name": "shop-dev", "namespace": "argocd" },
+            "spec": { "destination": { "namespace": "shop-dev" } },
+            "status": { "resources": [
+                { "group": "apprafter.io", "kind": "Application",
+                  "name": "api", "namespace": "shop-dev" }
+            ]}
+        });
+        let prod = json!({
+            "apiVersion": "argoproj.io/v1alpha1",
+            "kind": "Application",
+            "metadata": { "name": "shop-prod", "namespace": "argocd" },
+            "spec": { "destination": { "namespace": "shop-prod" } },
+            "status": { "resources": [
+                { "group": "apprafter.io", "kind": "Application",
+                  "name": "web", "namespace": "shop-prod" }
+            ]}
+        });
+        let plans: Vec<StatusPlan> = [&dev, &prod]
+            .iter()
+            .map(|app| status_render_plan(&apprafter_app_refs(app), Some("web")))
+            .collect();
+        assert!(
+            matches!(plans[0], StatusPlan::UnknownWorkload { .. }),
+            "{plans:?}"
+        );
+        assert!(matches!(plans[1], StatusPlan::Detail(_)), "{plans:?}");
+        assert!(
+            any_matched_selector(&plans),
+            "one matching env is not `matched nowhere` — the command must exit zero"
+        );
+
+        // The not-found candidate list is the shared projection too: both envs listed
+        // once each, sorted — this is what the aggregate error would name.
+        assert_eq!(
+            deployed_workload_names(&[dev, prod]),
+            vec!["api".to_string(), "web".to_string()]
+        );
     }
 
     #[test]

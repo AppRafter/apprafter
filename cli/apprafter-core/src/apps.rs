@@ -24,6 +24,16 @@
 //! node or anything else a `kubectl` process could reach beyond the one scoped
 //! registration list ([`read_with`]); the CLI's footer under its table says what the
 //! column does not see, and points at `app status` for pod health.
+//!
+//! WI-1055 adds the second surface the Applications screens share: `app status`'s
+//! registration addressing — the render-plan decision over one registration's workload
+//! references ([`status_render_plan`]), the aggregate selector verdict across an
+//! application's per-environment deployments ([`any_matched_selector`]), and the
+//! deduplicated workload-name list behind the `--workload` not-found message
+//! ([`deployed_workload_names`]). As with the list: the decision moves here, the words a
+//! client draws for each plan stay its own. A plan carries workload references and names
+//! only — never raw cluster JSON, never a repo URL, never a credential — so a Desktop
+//! rendering from it puts nothing secret-bearing on its IPC.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -31,7 +41,7 @@ use serde_json::Value;
 use crate::cancel::CancellationToken;
 use crate::error::CoreResult;
 use crate::kube::{Kube, KubeList, KubeScope};
-use crate::rollup::{is_apprafter_workload, ARGOCD_NAMESPACE};
+use crate::rollup::{apprafter_app_refs, is_apprafter_workload, CrRef, ARGOCD_NAMESPACE};
 
 /// The label `app list` filters to by default: a registration made through
 /// `apprafter app add`. Argo CD's `argocd` namespace also holds the platform's own root
@@ -400,6 +410,131 @@ pub fn read_with(
 ) -> CoreResult<Vec<AppListRow>> {
     let items = kube.list(registrations(all_managed), cancel)?;
     Ok(rows(&items, project, all_projects))
+}
+
+// -------------------------------------------------------------------------------------------
+// `app status` — registration addressing (WI-1055)
+//
+// What moved here from `platform-cli`'s `commands::app`, unchanged in meaning: the
+// render-plan decision over one registration's workload references, the aggregate
+// selector verdict across the application's per-environment deployments, and the
+// deduplicated candidate list behind the `--workload` not-found message. The workload
+// references themselves ([`CrRef`], [`apprafter_app_refs`]) are `crate::rollup`'s since
+// D.5-d1, one copy for `app open`, `app status`, the roll-up and Desktop; the namespace
+// fallback (entry namespace, else the registration's `spec.destination.namespace`, else
+// UNKNOWN) and the never-drop-an-unresolvable-ref rule live there with them.
+// -------------------------------------------------------------------------------------------
+
+/// What `app status` renders for ONE registration, once the workloads it
+/// deploys are known (ADR 0062).
+///
+/// The decision is separated from the rendering because it is the whole
+/// of the bug: the pre-2.27 code took the first workload of however many
+/// and scoped five cluster reads to it, and no test could observe that
+/// choice because it was fused to the IO. Each client words its own
+/// rendering per arm; nothing here prints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatusPlan {
+    /// Render the full per-workload block for this one — the single
+    /// workload of a single-workload bundle, or the one `--workload`
+    /// named.
+    Detail(CrRef),
+    /// Render one row per workload, with a pointer at `--workload`.
+    /// NEVER N full blocks: a bundle of six would bury the one that is
+    /// broken under five that are not.
+    Summary(Vec<CrRef>),
+    /// `--workload` named something this registration does not deploy.
+    /// Carries what it DOES deploy, because the likeliest cause is a
+    /// typo and the second is the addressing rule not being known yet.
+    UnknownWorkload {
+        /// The name the caller asked for.
+        asked: String,
+        /// What this registration deploys instead, in Argo CD's order.
+        available: Vec<String>,
+    },
+    /// The registration tracks no workload at all.
+    ///
+    /// Distinct from `Summary(vec![])` on purpose. `status.resources[]`
+    /// is empty until Argo CD's first sync, and an empty summary table
+    /// would tell an operator their registration deploys nothing when
+    /// the truth is that nothing is known yet. The CLI renders the
+    /// pre-2.27 `(workload detail unavailable — app not synced yet)`
+    /// line for it, unchanged.
+    NoWorkloads,
+}
+
+/// Pure helper — did this plan ANSWER the caller's `--workload`?
+///
+/// Purely about addressing: did the name the caller typed name something
+/// this registration deploys. It says nothing about whether the block
+/// can then be drawn — `Detail` over a workload whose namespace is
+/// UNKNOWN is a match that renders nothing, and reading "no" out of that
+/// is what made `app status` report `deploys no workload 'web'. It
+/// deploys: web.` and exit non-zero on a state `apprafter_app_refs`
+/// documents as real.
+///
+/// `Summary` counts as matched because a summary is only ever reached
+/// with no selector at all, so there is no question outstanding.
+pub fn plan_matched_selector(plan: &StatusPlan) -> bool {
+    matches!(plan, StatusPlan::Detail(_) | StatusPlan::Summary(_))
+}
+
+/// Pure helper — decide what a client renders for one registration. No
+/// IO, no clock: the whole addressing rule is table-tested without a
+/// cluster.
+///
+/// INVARIANT: `--workload` is validated even at N=1. Accepting any name
+/// when there is only one workload would let a typo silently render a
+/// different application's block than the one the reader asked for —
+/// and at N=1 the registration name and the workload name are usually
+/// the same string, so the typo is easy to make and invisible to catch.
+pub fn status_render_plan(refs: &[CrRef], workload: Option<&str>) -> StatusPlan {
+    if refs.is_empty() {
+        // Before ANY other rule: with nothing synced there is neither a
+        // summary to render nor a set of names to correct `--workload`
+        // against, and "there is no workload `api`" would be a narrower
+        // and wronger claim than "nothing has synced yet".
+        return StatusPlan::NoWorkloads;
+    }
+    match workload {
+        Some(asked) => match refs.iter().find(|r| r.name == asked) {
+            Some(r) => StatusPlan::Detail(r.clone()),
+            None => StatusPlan::UnknownWorkload {
+                asked: asked.to_string(),
+                available: refs.iter().map(|r| r.name.clone()).collect(),
+            },
+        },
+        None if refs.len() == 1 => StatusPlan::Detail(refs[0].clone()),
+        None => StatusPlan::Summary(refs.to_vec()),
+    }
+}
+
+/// Pure helper — the AGGREGATE selector verdict over ALL of one
+/// application's per-environment registrations, the fold `app status`
+/// exits on (ADR 0062): a workload that exists in `prod` but not in
+/// `dev` must not abort the whole command — each registration's section
+/// says what it holds, and only a selector that matched NOWHERE is an
+/// error, worded by the caller from [`deployed_workload_names`].
+pub fn any_matched_selector(plans: &[StatusPlan]) -> bool {
+    plans.iter().any(plan_matched_selector)
+}
+
+/// Pure helper — every workload name the application's registrations
+/// deploy, deduplicated and sorted: the candidate list the `--workload`
+/// not-found message names (ADR 0062 §Addressing — the courtesy lives
+/// on the error path). The same bundle name repeats across environments,
+/// so the dedup is what keeps the list one workload long, and the sort
+/// is what keeps the message stable from run to run regardless of the
+/// order the cluster listed the registrations in.
+pub fn deployed_workload_names(apps: &[Value]) -> Vec<String> {
+    let mut names: Vec<String> = apps
+        .iter()
+        .flat_map(|app| apprafter_app_refs(app))
+        .map(|r| r.name)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 #[cfg(test)]

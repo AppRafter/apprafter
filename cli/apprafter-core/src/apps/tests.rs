@@ -530,3 +530,198 @@ fn a_failed_read_is_the_reads_error_never_an_empty_list() {
         "the stderr is kubectl's own: {stderr}"
     );
 }
+
+// -------------------------------------------------------------------------------------------
+// WI-1055 — `app status` registration addressing. The decision table the CLI's
+// `status_render_plan_tests` pinned, now pinned at the shared surface itself: one
+// projection, one fold, and the namespace rules it leans on. Offline by construction —
+// `Value` fixtures only, no cluster, no kubectl.
+// -------------------------------------------------------------------------------------------
+
+/// A workload reference with a known namespace.
+fn ref_in(name: &str, namespace: &str) -> CrRef {
+    CrRef {
+        namespace: Some(namespace.to_string()),
+        name: name.to_string(),
+    }
+}
+
+/// A registration whose `status.resources[]` deploys the named AppRafter workloads, each
+/// optionally carrying its own namespace entry (`None` = no `namespace` key on the entry,
+/// which must fall back to the registration's `spec.destination.namespace`).
+fn registration_with(namespace: &str, workloads: &[(&str, Option<&str>)]) -> Value {
+    let resources: Vec<Value> = workloads
+        .iter()
+        .map(|(name, ns)| {
+            let mut entry = json!({
+                "group": "apprafter.io",
+                "kind": "Application",
+                "name": name,
+            });
+            if let Some(ns) = ns {
+                entry["namespace"] = json!(ns);
+            }
+            entry
+        })
+        .collect();
+    json!({
+        "apiVersion": "argoproj.io/v1alpha1",
+        "kind": "Application",
+        "metadata": { "name": "shop", "namespace": "argocd" },
+        "spec": { "destination": { "namespace": namespace } },
+        "status": { "resources": resources }
+    })
+}
+
+#[test]
+fn a_registration_with_no_synced_workload_is_no_workloads_even_with_a_selector() {
+    // Before the first sync `status.resources[]` is empty, and that is NOT "this
+    // registration deploys nothing" — it is "nothing is known yet". A selector must
+    // not narrow it into the narrower and wronger "there is no workload `api`".
+    assert_eq!(status_render_plan(&[], None), StatusPlan::NoWorkloads);
+    assert_eq!(
+        status_render_plan(&[], Some("api")),
+        StatusPlan::NoWorkloads
+    );
+}
+
+#[test]
+fn a_single_workload_renders_detail_without_a_selector() {
+    assert_eq!(
+        status_render_plan(&[ref_in("solo", "shop")], None),
+        StatusPlan::Detail(ref_in("solo", "shop"))
+    );
+}
+
+#[test]
+fn a_bundle_renders_one_summary_not_n_blocks() {
+    let bundle = [ref_in("api", "shop"), ref_in("web", "shop")];
+    assert_eq!(
+        status_render_plan(&bundle, None),
+        StatusPlan::Summary(bundle.to_vec())
+    );
+}
+
+#[test]
+fn a_selector_picks_the_named_workload() {
+    let bundle = [ref_in("api", "shop"), ref_in("web", "shop")];
+    assert_eq!(
+        status_render_plan(&bundle, Some("web")),
+        StatusPlan::Detail(ref_in("web", "shop"))
+    );
+}
+
+#[test]
+fn a_missing_selector_names_what_exists_instead() {
+    let plan = status_render_plan(&[ref_in("api", "shop")], Some("nope"));
+    assert_eq!(
+        plan,
+        StatusPlan::UnknownWorkload {
+            asked: "nope".to_string(),
+            available: vec!["api".to_string()],
+        }
+    );
+}
+
+#[test]
+fn a_selector_is_validated_even_at_one_workload() {
+    // Naming the one workload is fine; naming a different one is NOT silently
+    // accepted, or a typo would render another application's block — at N=1 the
+    // registration name and the workload name are usually the same string.
+    assert_eq!(
+        status_render_plan(&[ref_in("solo", "shop")], Some("solo")),
+        StatusPlan::Detail(ref_in("solo", "shop"))
+    );
+    assert!(matches!(
+        status_render_plan(&[ref_in("solo", "shop")], Some("other")),
+        StatusPlan::UnknownWorkload { .. }
+    ));
+}
+
+#[test]
+fn namespace_fallback_and_unknown_namespace_reach_the_plan() {
+    // An entry that names its own namespace keeps it; an entry without one falls back
+    // to the registration's `spec.destination.namespace`; with neither the namespace
+    // is UNKNOWN — the ref is still returned (dropping it would lose a workload).
+    let reg = registration_with("shop", &[("own", Some("own-ns")), ("fallback", None)]);
+    let refs = apprafter_app_refs(&reg);
+    assert_eq!(
+        refs,
+        vec![ref_in("own", "own-ns"), ref_in("fallback", "shop")],
+        "entry namespace wins, absent entry namespace falls back to the registration's"
+    );
+
+    // Fully unknown: no entry namespace and no destination namespace at all.
+    let mut unplaceable = registration_with("shop", &[("web", None)]);
+    unplaceable["spec"]["destination"]
+        .as_object_mut()
+        .expect("destination object")
+        .remove("namespace");
+    let unknown_ns = apprafter_app_refs(&unplaceable);
+    assert_eq!(
+        unknown_ns,
+        vec![CrRef {
+            namespace: None,
+            name: "web".to_string()
+        }],
+        "unknown is None, never defaulted to `default` or the empty string"
+    );
+
+    // Naming an UNKNOWN-namespace workload IS a match: the name was found, only the
+    // rendering is impossible. Deriving "matched" from "rendered" is what once made
+    // `app status` answer `deploys no workload 'web'. It deploys: web.` and exit
+    // non-zero on this state.
+    let plan = status_render_plan(&unknown_ns, Some("web"));
+    assert!(matches!(plan, StatusPlan::Detail(_)), "{plan:?}");
+    assert!(plan_matched_selector(&plan), "{plan:?}");
+}
+
+#[test]
+fn multi_env_where_only_one_registration_matches_is_not_an_error() {
+    // ADR 0062: `--workload web` against dev (deploys `api`) and prod (deploys `web`).
+    // dev's plan is per-registration `UnknownWorkload` — not fatal; prod's `Detail`
+    // answers the selector. ONE match suffices: the whole command exits zero, and only
+    // a selector that matched NOWHERE is the caller's error.
+    let dev = registration_with("shop-dev", &[("api", None)]);
+    let prod = registration_with("shop-prod", &[("web", None)]);
+    let plans = [&dev, &prod]
+        .iter()
+        .map(|app| status_render_plan(&apprafter_app_refs(app), Some("web")))
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(plans[0], StatusPlan::UnknownWorkload { .. }),
+        "{plans:?}"
+    );
+    assert!(matches!(plans[1], StatusPlan::Detail(_)), "{plans:?}");
+    assert!(any_matched_selector(&plans), "{plans:?}");
+
+    // The other two aggregate shapes: matched nowhere (the caller's error), and the
+    // vacuous no-registration case (an empty application cannot match either).
+    let nowhere = [
+        status_render_plan(&[ref_in("api", "shop")], Some("nope")),
+        status_render_plan(&[ref_in("web", "shop")], Some("nope")),
+    ];
+    assert!(!any_matched_selector(&nowhere));
+    assert!(!any_matched_selector(&[]));
+}
+
+#[test]
+fn deployed_workload_names_dedup_across_environments_and_sort() {
+    // The same bundle deployed to two environments names each workload twice; the
+    // candidate list behind the not-found message is each name ONCE, sorted — stable
+    // regardless of the order the registrations arrived in.
+    let dev = registration_with("shop-dev", &[("web", None), ("api", None)]);
+    let prod = registration_with("shop-prod", &[("web", None)]);
+    assert_eq!(
+        deployed_workload_names(&[dev.clone(), prod.clone()]),
+        vec!["api".to_string(), "web".to_string()]
+    );
+    // Order of the input is irrelevant to the output.
+    assert_eq!(
+        deployed_workload_names(&[prod, dev]),
+        vec!["api".to_string(), "web".to_string()]
+    );
+    // Unsynced registrations contribute nothing, and the empty application is empty —
+    // which the caller's message words as "not synced yet", never as an empty list.
+    assert!(deployed_workload_names(&[]).is_empty());
+}
