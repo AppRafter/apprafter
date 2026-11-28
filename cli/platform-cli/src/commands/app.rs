@@ -1532,6 +1532,14 @@ pub(crate) enum WorkloadDemand {
     /// they cannot filter; the other three verbs each ACT on their
     /// resolution, so for them the same generosity is a wrong write or a
     /// wrong forward.
+    ///
+    /// WI-1061: `logs` no longer constructs this arm in production — its
+    /// resolution moved to the shared core's read-every rule
+    /// (`apprafter_core::apps::resolve_logs_workload`) — but the arm stays:
+    /// the demand table is what keeps the read/write asymmetry between verbs
+    /// expressible, and this module's table tests still pin `ReadEvery`
+    /// against `WriteEvery` so the two cannot inherit each other's licence.
+    #[allow(dead_code)]
     ReadEvery,
     /// `app restart` — a write against every workload at once (ADR
     /// 0064).
@@ -3915,7 +3923,7 @@ pub fn logs(
     if let Some(banner) = multiplex_banner(name, &inner, pod.as_deref()) {
         eprintln!("{banner}");
     }
-    let target = build_kubectl_logs_target(&inner, pod.as_deref());
+    let target: KubectlLogsTarget = build_kubectl_logs_target(&inner, pod.as_deref());
     let args = build_kubectl_logs_args(&target, &workload_ns, follow, tail, container.as_deref());
 
     let status = logs_command(&args, kc.path())?
@@ -3998,39 +4006,30 @@ pub(crate) fn resolve_logs_workload(
     argo_name: &str,
     workload: Option<&str>,
 ) -> Result<(String, Vec<String>)> {
-    let workload_ns = app
-        .pointer("/spec/destination/namespace")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            CliError::Other(format!(
+    // The decision itself — the namespace-first refusal order, the read-every workload
+    // resolution, the raw-YAML fallback, the placement check — is the shared core's
+    // `apprafter_core::apps::resolve_logs_workload` (WI-1061), over the same
+    // `apprafter_app_refs`. This wrapper is only the CLI's WORDS for each typed arm,
+    // byte-identical to the pre-move messages.
+    match apprafter_core::apps::resolve_logs_workload(app, argo_name, workload) {
+        apprafter_core::apps::LogsResolution::Stream {
+            namespace,
+            workloads,
+        } => Ok((namespace, workloads)),
+        apprafter_core::apps::LogsResolution::NoDestinationNamespace => {
+            Err(CliError::Other(format!(
                 "Application '{argo_name}' does not carry `spec.destination.namespace` — no \
                  namespace to point kubectl logs at. The CR may have been created outside \
                  `apprafter app add`."
-            ))
-        })?;
-    let refs = crate::commands::app_open::apprafter_app_refs(app);
-    let inner = match workload_for(&refs, workload, WorkloadDemand::ReadEvery) {
-        WorkloadChoice::One(w) => vec![w.name],
-        WorkloadChoice::Every(ws) => ws.into_iter().map(|w| w.name).collect(),
-        // The raw-YAML fallback, unchanged: Argo CD tracks no AppRafter
-        // CR at all, so the Argo object's own name is the best selector
-        // value available.
-        WorkloadChoice::NoWorkloads => vec![argo_name.to_string()],
-        WorkloadChoice::Unknown { asked, available } => {
-            return Err(CliError::Other(unknown_workload_message(
-                argo_name, &asked, &available,
-            )));
+            )))
         }
-        WorkloadChoice::Unplaceable(w) => {
-            return Err(CliError::Other(unplaceable_workload_message(argo_name, &w)));
+        apprafter_core::apps::LogsResolution::UnknownWorkload { asked, available } => Err(
+            CliError::Other(unknown_workload_message(argo_name, &asked, &available)),
+        ),
+        apprafter_core::apps::LogsResolution::Unplaceable(w) => {
+            Err(CliError::Other(unplaceable_workload_message(argo_name, &w)))
         }
-        // `ReadEvery` never asks and never refuses — that is the whole
-        // of the `logs` decision.
-        WorkloadChoice::Ask(_) | WorkloadChoice::Refuse(_) => {
-            unreachable!("WorkloadDemand::ReadEvery resolves every workload; see `workload_for`")
-        }
-    };
-    Ok((workload_ns.to_string(), inner))
+    }
 }
 
 /// `apprafter app rollback <name> [--to <revision|sha256:digest>]`.
@@ -5921,105 +5920,24 @@ pub(crate) fn ls_remote_failure_message(
     format!("git ls-remote {repo_url} failed (exit {exit_code:?}): {stderr}")
 }
 
-/// Build `kubectl logs` arg vector. Pure fn — tests cover
-/// flag combinations exhaustively.
-pub(crate) fn build_kubectl_logs_args(
-    target: &KubectlLogsTarget,
-    namespace: &str,
-    follow: bool,
-    tail: i64,
-    container: Option<&str>,
-) -> Vec<String> {
-    let mut args = vec!["logs".to_string()];
-    match target {
-        KubectlLogsTarget::Pod(name) => args.push(name.clone()),
-        KubectlLogsTarget::Selector { selector, .. } => {
-            args.push("-l".into());
-            args.push(selector.clone());
-        }
-    }
-    args.push("-n".into());
-    args.push(namespace.to_string());
-    if follow {
-        args.push("-f".into());
-    }
-    if tail >= 0 {
-        args.push(format!("--tail={tail}"));
-    }
-    if let Some(c) = container {
-        args.push("-c".into());
-        args.push(c.to_string());
-    }
-    // In selector mode there's no single-container guarantee,
-    // so explicitly prefix lines with the pod name for the
-    // multi-pod case. The single-pod target stays prefix-free
-    // — lines already arrive in natural order there.
-    if let KubectlLogsTarget::Selector { workloads, .. } = target {
-        args.push("--prefix=true".into());
-        // On a large scale-out the stream from many pods could
-        // overwhelm the terminal; --max-log-requests=N caps
-        // kubectl's parallel streaming in selector mode. 10 is
-        // kubectl's documented default ceiling; we pass it
-        // explicitly for predictability.
-        //
-        // Since 2.27b the selector may span several WORKLOADS
-        // (ADR 0062), so the budget is per workload rather than
-        // per command: a three-workload bundle with four replicas
-        // each is twelve streams, and a shared ceiling of 10
-        // would fail `-f` with an error naming a flag this CLI
-        // does not expose. One workload still gets exactly 10.
-        args.push(format!("--max-log-requests={}", 10 * (*workloads).max(1)));
-    }
-    args
-}
+// `build_kubectl_logs_args` moved to the shared core (WI-1061) and is re-exported below
+// beside [`KubectlLogsTarget`], the type it branches on.
 
 /// What `kubectl logs` targets — a direct pod name or a label
 /// selector. The two forms emit incompatible CLI flags
 /// (positional pod name vs `-l` selector), so we model the
 /// branch up-front.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum KubectlLogsTarget {
-    Pod(String),
-    /// A label selector plus how many WORKLOADS it spans (ADR 0062).
-    ///
-    /// The count is carried rather than re-derived from the selector
-    /// string, because it decides `--max-log-requests` and parsing it
-    /// back out of `in (…)` would be a second source of truth for a fact
-    /// the caller already had.
-    Selector {
-        selector: String,
-        workloads: usize,
-    },
-}
-
-/// Resolve the `kubectl logs` target. Without `--pod` — a label
-/// selector via the AppRafter operator's `app.kubernetes.io/name:
-/// <inner workload name>` label (the same label `app status`
-/// selects workload pods by). `workloads` are the already-resolved
-/// INNER names, not the Argo CD parent.
 ///
-/// ADR 0062: one registration deploys 1..N workloads, and `app logs`
-/// multiplexes across all of them (see [`WorkloadDemand::ReadEvery`]).
-/// One name keeps the pre-2.27b equality selector byte-for-byte —
-/// today's entire fleet — and several use a set-based requirement,
-/// which `kubectl logs` parses with the same `labels.Parse` every other
-/// `-l` goes through.
-pub(crate) fn build_kubectl_logs_target(
-    workloads: &[String],
-    pod: Option<&str>,
-) -> KubectlLogsTarget {
-    if let Some(name) = pod {
-        return KubectlLogsTarget::Pod(name.to_string());
-    }
-    let selector = match workloads {
-        [one] => operator_workload_selector(one),
-        many => format!("app.kubernetes.io/name in ({})", many.join(",")),
-    };
-    KubectlLogsTarget::Selector {
-        selector,
-        workloads: workloads.len(),
-    }
-}
+/// The type, [`build_kubectl_logs_target`] and
+/// [`build_kubectl_logs_args`] are the CLI's log projection since
+/// 2.9, moved to the shared core (`apprafter_core::apps`,
+/// WI-1061) so Desktop resolves the same read from the same rule;
+/// they are re-exported here under their canonical names. The argv
+/// this command hands `kubectl` is byte-identical to pre-move —
+/// pinned by this module's own tests and the core's.
+pub(crate) use apprafter_core::apps::{
+    build_kubectl_logs_args, build_kubectl_logs_target, KubectlLogsTarget,
+};
 
 /// Pick the "previous" revision from `status.history`. History
 /// is ordered chronologically (oldest first, newest last) with

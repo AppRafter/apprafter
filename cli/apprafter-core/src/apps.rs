@@ -1213,5 +1213,205 @@ pub fn registration_status_with(
     Ok(NamedRegistration::Found { status })
 }
 
+// -------------------------------------------------------------------------------------------
+// The logs read's addressing and argv (WI-1061, round 1 — the pure decisions only)
+//
+// `app logs` streams `kubectl logs` over one registration's workloads. The functions below
+// are the CLI's log projection (`platform-cli`'s `commands::app::resolve_logs_workload`,
+// `build_kubectl_logs_target` and `build_kubectl_logs_args`), moved beside the other app
+// projections so the CLI and Desktop resolve the exact intended read from one rule and one
+// argv — never a second one. They stay PURE: no spawn, no Kube seam, no environment — a
+// caller resolves here and runs the argv itself. The mux banner and every error WORD stay
+// the client's (the roll-up's rule B5); this layer hands back the typed facts those words
+// must be true of, byte-for-byte compatible with what `app logs` streams today.
+
+/// What `kubectl logs` targets — a direct pod name or a label selector. The two forms
+/// emit incompatible flags (positional pod name vs `-l` selector), so the branch is
+/// modelled up-front, exactly as the CLI's `KubectlLogsTarget` does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KubectlLogsTarget {
+    /// `kubectl logs <pod>` — `--pod`, which overrides any selector at any bundle size.
+    Pod(String),
+    /// A label selector plus how many WORKLOADS it spans (ADR 0062).
+    ///
+    /// The count is carried rather than re-derived from the selector string, because it
+    /// decides `--max-log-requests` and parsing it back out of `in (…)` would be a second
+    /// source of truth for a fact the caller already had.
+    Selector { selector: String, workloads: usize },
+}
+
+/// Pure — resolve the `kubectl logs` target. Without `--pod`: a label selector over the
+/// already-resolved INNER workload names (never the Argo CD parent). One name keeps the
+/// pre-2.27b equality selector byte-for-byte — today's entire fleet — and several use a
+/// set-based requirement, which `kubectl logs` parses with the same `labels.Parse` every
+/// other `-l` goes through.
+pub fn build_kubectl_logs_target(workloads: &[String], pod: Option<&str>) -> KubectlLogsTarget {
+    if let Some(name) = pod {
+        return KubectlLogsTarget::Pod(name.to_string());
+    }
+    let selector = match workloads {
+        [one] => workload_pod_selector(one),
+        many => format!("app.kubernetes.io/name in ({})", many.join(",")),
+    };
+    KubectlLogsTarget::Selector {
+        selector,
+        workloads: workloads.len(),
+    }
+}
+
+/// Pure — the exact `kubectl logs` argv, in the CLI's order: the verb, the target, the
+/// namespace, then the stream shape (`-f`, `--tail=`, `-c`) and — in selector mode ONLY —
+/// `--prefix=true` (a multi-pod stream has no single-container guarantee, so lines are
+/// named) and `--max-log-requests` capped per WORKLOAD rather than per command (10 is
+/// kubectl's documented ceiling; a three-workload bundle with four replicas each is twelve
+/// streams, and a shared ceiling of 10 would fail `-f` with a flag the CLI does not
+/// expose). One workload still gets exactly 10.
+pub fn build_kubectl_logs_args(
+    target: &KubectlLogsTarget,
+    namespace: &str,
+    follow: bool,
+    tail: i64,
+    container: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec!["logs".to_string()];
+    match target {
+        KubectlLogsTarget::Pod(name) => args.push(name.clone()),
+        KubectlLogsTarget::Selector { selector, .. } => {
+            args.push("-l".into());
+            args.push(selector.clone());
+        }
+    }
+    args.push("-n".into());
+    args.push(namespace.to_string());
+    if follow {
+        args.push("-f".into());
+    }
+    if tail >= 0 {
+        args.push(format!("--tail={tail}"));
+    }
+    if let Some(c) = container {
+        args.push("-c".into());
+        args.push(c.to_string());
+    }
+    if let KubectlLogsTarget::Selector { workloads, .. } = target {
+        args.push("--prefix=true".into());
+        args.push(format!("--max-log-requests={}", 10 * (*workloads).max(1)));
+    }
+    args
+}
+
+/// The logs addressing decision over one registration — the CLI's
+/// `resolve_logs_workload`, typed instead of worded. A caller words each refusal itself
+/// (the CLI's `unknown_workload_message` and friends are its words; this is the fact
+/// they must be true of).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogsResolution {
+    /// Stream these 1..N INNER workload names in this namespace. The names are the
+    /// AppRafter app names from `status.resources[]` — `Application.cue`'s
+    /// `metadata.name`, which need not equal the Argo CD parent typed at `app add` —
+    /// and the namespace is the registration's `spec.destination.namespace`.
+    Stream {
+        namespace: String,
+        workloads: Vec<String>,
+    },
+    /// The registration carries no `spec.destination.namespace` — there is no namespace
+    /// to point `kubectl logs` at. A refusal for every client.
+    NoDestinationNamespace,
+    /// `--workload` named something this registration does not deploy. The likeliest
+    /// cause is a typo; `available` is what corrects it, in Argo CD's own order.
+    UnknownWorkload {
+        asked: String,
+        available: Vec<String>,
+    },
+    /// A chosen workload names no namespace. A refusal: a stream missing one workload
+    /// reads exactly like a workload that logged nothing.
+    Unplaceable(String),
+}
+
+/// Pure — resolve `(namespace, workload names)` for the logs read from the Argo CD
+/// Application, exactly as the CLI's `resolve_logs_workload` does. No IO, no clock.
+///
+/// INVARIANT: the pod selectors are the INNER AppRafter app names from
+/// `status.resources[]`. Only when Argo tracks no AppRafter CR (a raw-YAML app) does the
+/// resolution fall back to the RESOLVED Argo name — `<name>-<env>` for an env deploy,
+/// never the bare logical name.
+///
+/// The namespace comes from the registration's `spec.destination.namespace` rather than
+/// from the chosen workloads — a bundle is one namespace (ADR 0062 §Decision), and this
+/// is the read that has always refused when there is none rather than defaulting. The
+/// refusal order is the CLI's: the missing namespace is decided BEFORE any workload
+/// resolution. Note the check is string-typed only — an EMPTY destination namespace
+/// passes it (the argv then carries `-n ""`) while [`crate::rollup::apprafter_app_refs`]
+/// filters the empty string back out of the refs; that one state is the only way
+/// [`LogsResolution::Unplaceable`] is reachable here.
+///
+/// `--workload` is validated even at N=1 (a bundle's sole workload), and every workload
+/// of a multiplexed bundle must be placed — the first unnamed one is the refusal.
+pub fn resolve_logs_workload(
+    app: &Value,
+    argo_name: &str,
+    workload: Option<&str>,
+) -> LogsResolution {
+    let Some(workload_ns) = app
+        .pointer("/spec/destination/namespace")
+        .and_then(Value::as_str)
+    else {
+        return LogsResolution::NoDestinationNamespace;
+    };
+    let refs = apprafter_app_refs(app);
+
+    // One workload's name, PLACED. The ref's own namespace is checked even though the
+    // argv's `-n` comes from the destination: `kubectl -n ""` does not error — it falls
+    // through to the kubeconfig's default namespace — so a defaulted placement would
+    // stream, successfully and silently, whatever shares the name there.
+    let placed = |r: &CrRef| -> Result<String, String> {
+        if r.namespace.is_some() {
+            Ok(r.name.clone())
+        } else {
+            Err(r.name.clone())
+        }
+    };
+
+    // The read-every demand's arms, in the CLI's `workload_for` rule order: nothing
+    // synced first, then the explicit selector (validated at any bundle size), then the
+    // unique workload, then the whole bundle.
+    let inner = if refs.is_empty() {
+        // The raw-YAML fallback, unchanged: Argo CD tracks no AppRafter CR at all, so
+        // the Argo object's own name is the best selector value available.
+        vec![argo_name.to_string()]
+    } else if let Some(asked) = workload {
+        match refs.iter().find(|r| r.name == asked) {
+            Some(r) => match placed(r) {
+                Ok(name) => vec![name],
+                Err(w) => return LogsResolution::Unplaceable(w),
+            },
+            None => {
+                return LogsResolution::UnknownWorkload {
+                    asked: asked.to_string(),
+                    available: refs.iter().map(|r| r.name.clone()).collect(),
+                }
+            }
+        }
+    } else if refs.len() == 1 {
+        match placed(&refs[0]) {
+            Ok(name) => vec![name],
+            Err(w) => return LogsResolution::Unplaceable(w),
+        }
+    } else {
+        let mut names = Vec::with_capacity(refs.len());
+        for r in &refs {
+            match placed(r) {
+                Ok(name) => names.push(name),
+                Err(w) => return LogsResolution::Unplaceable(w),
+            }
+        }
+        names
+    };
+    LogsResolution::Stream {
+        namespace: workload_ns.to_string(),
+        workloads: inner,
+    }
+}
+
 #[cfg(test)]
 mod tests;

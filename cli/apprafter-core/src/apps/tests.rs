@@ -2459,3 +2459,299 @@ fn the_drill_in_types_carry_typescript_declarations() {
     }
     assert!(cr.contains("phase: string | null"), "{cr}");
 }
+
+// -------------------------------------------------------------------------------------------
+// The logs read's addressing and argv (WI-1061, round 1): directed cases only, argv
+// byte-exact — these are the values `app logs` hands `kubectl` today, and the shared rule
+// the Desktop will resolve from must reproduce them exactly. No spawn, no cluster: the
+// resolution is a pure projection of one Argo CD Application object.
+
+/// A registration for the logs resolution: `names` are the INNER workload names in
+/// `status.resources[]` (no per-ref namespace entries), `namespace` the destination
+/// namespace — `None` removes the field entirely, an empty string is the field PRESENT
+/// but empty (the one state [`LogsResolution::Unplaceable`] is reachable in, since
+/// [`apprafter_app_refs`] filters empty namespaces back out of the refs).
+fn logs_registration(names: &[&str], namespace: Option<&str>) -> Value {
+    let resources: Vec<Value> = names
+        .iter()
+        .map(|n| json!({ "group": "apprafter.io", "kind": "Application", "name": n }))
+        .collect();
+    let mut app = json!({
+        "metadata": { "name": "shop" },
+        "status": { "resources": resources }
+    });
+    if let Some(ns) = namespace {
+        app["spec"]["destination"]["namespace"] = json!(ns);
+    }
+    app
+}
+
+/// The resolution's happy arm, unwrapped: the namespace and the workload names a caller
+/// streams.
+fn streamed(app: &Value, argo_name: &str, workload: Option<&str>) -> (String, Vec<String>) {
+    match resolve_logs_workload(app, argo_name, workload) {
+        LogsResolution::Stream {
+            namespace,
+            workloads,
+        } => (namespace, workloads),
+        other => panic!("expected a Stream, got {other:?}"),
+    }
+}
+
+#[test]
+fn one_workload_selects_by_equality_and_streams_the_fleets_exact_argv() {
+    // N = 1 must be byte-identical to pre-2.27b, order included: the set form would be a
+    // gratuitous change to the command every existing user runs, and
+    // `--max-log-requests` must not move either.
+    let app = logs_registration(&["storefront"], Some("apps"));
+    let (namespace, workloads) = streamed(&app, "shop", None);
+    assert_eq!(namespace, "apps");
+    assert_eq!(workloads, vec!["storefront".to_string()]);
+    let args = build_kubectl_logs_args(
+        &build_kubectl_logs_target(&workloads, None),
+        &namespace,
+        true,
+        -1,
+        None,
+    );
+    assert_eq!(
+        args,
+        vec![
+            "logs",
+            "-l",
+            "app.kubernetes.io/name=storefront",
+            "-n",
+            "apps",
+            "-f",
+            "--prefix=true",
+            "--max-log-requests=10",
+        ]
+    );
+}
+
+#[test]
+fn a_bundle_multiplexes_every_workload_into_one_set_based_stream() {
+    // The logs decision (ADR 0062): a bundle is deployed together, so its workloads'
+    // lines interleave into one story. The set-based selector spans every workload, and
+    // the per-workload stream budget scales with it — three workloads get three times
+    // kubectl's ceiling, or `-f` on a replicated bundle fails with a flag the CLI does
+    // not expose.
+    let app = logs_registration(&["api", "web", "worker"], Some("shop"));
+    let (namespace, workloads) = streamed(&app, "shop", None);
+    assert_eq!(
+        namespace, "shop",
+        "the namespace is the destination's, not a ref's"
+    );
+    assert_eq!(workloads, vec!["api", "web", "worker"]);
+    let target = build_kubectl_logs_target(&workloads, None);
+    assert_eq!(
+        target,
+        KubectlLogsTarget::Selector {
+            selector: "app.kubernetes.io/name in (api,web,worker)".to_string(),
+            workloads: 3,
+        }
+    );
+    assert_eq!(
+        build_kubectl_logs_args(&target, &namespace, true, -1, None),
+        vec![
+            "logs",
+            "-l",
+            "app.kubernetes.io/name in (api,web,worker)",
+            "-n",
+            "shop",
+            "-f",
+            "--prefix=true",
+            "--max-log-requests=30",
+        ]
+    );
+}
+
+#[test]
+fn narrowing_a_bundle_to_one_workload_returns_to_the_equality_selector() {
+    // `--workload` resolves ONE inner name, so the selector drops back to the equality
+    // form and the stream budget drops back to one workload's — the narrowed read is
+    // byte-identical to a single-workload app's.
+    let app = logs_registration(&["api", "web", "worker"], Some("shop"));
+    let (_, workloads) = streamed(&app, "shop", Some("web"));
+    assert_eq!(workloads, vec!["web".to_string()]);
+    let target = build_kubectl_logs_target(&workloads, None);
+    assert_eq!(
+        target,
+        KubectlLogsTarget::Selector {
+            selector: "app.kubernetes.io/name=web".to_string(),
+            workloads: 1,
+        }
+    );
+    assert!(
+        build_kubectl_logs_args(&target, "shop", false, -1, None)
+            .contains(&"--max-log-requests=10".to_string()),
+        "the narrowed read is one workload's stream, budget included"
+    );
+}
+
+#[test]
+fn the_selector_uses_the_inner_workload_name_not_the_argo_parent() {
+    // The 2.4g walk bug: Argo CD app "cms" renders an AppRafter Application
+    // "landing-cms"; the workload pods carry the operator's
+    // `app.kubernetes.io/name=landing-cms` label, NOT the Argo parent name. Selecting
+    // by the parent finds no pods.
+    let app = json!({
+        "metadata": { "name": "cms" },
+        "spec": { "destination": { "namespace": "landing" } },
+        "status": { "resources": [
+            { "group": "apprafter.io", "kind": "Application", "name": "landing-cms" }
+        ] }
+    });
+    let (namespace, workloads) = streamed(&app, "cms", None);
+    assert_eq!(namespace, "landing");
+    assert_eq!(workloads, vec!["landing-cms".to_string()]);
+    assert_eq!(
+        build_kubectl_logs_target(&workloads, None),
+        KubectlLogsTarget::Selector {
+            selector: "app.kubernetes.io/name=landing-cms".to_string(),
+            workloads: 1,
+        }
+    );
+}
+
+#[test]
+fn a_raw_yaml_registration_falls_back_to_the_resolved_argo_name() {
+    // Argo tracks no AppRafter CR at all, so the Argo object's own name is the best
+    // selector value available — the RESOLVED `<name>-<env>` when one was passed, never
+    // the bare logical name, and never an error: a raw app's logs streamed before
+    // bundles existed and must stream still.
+    let app = logs_registration(&[], Some("shop-prod"));
+    let (namespace, workloads) = streamed(&app, "shop-prod", None);
+    assert_eq!(namespace, "shop-prod");
+    assert_eq!(workloads, vec!["shop-prod".to_string()]);
+    assert_eq!(
+        build_kubectl_logs_target(&workloads, None),
+        KubectlLogsTarget::Selector {
+            selector: "app.kubernetes.io/name=shop-prod".to_string(),
+            workloads: 1,
+        }
+    );
+}
+
+#[test]
+fn a_pod_overrides_the_selector_at_any_bundle_size() {
+    // `--pod` makes the target Pod regardless of how many workloads resolved — a
+    // direct pod read is one pod, whatever the bundle holds, and it emits none of the
+    // selector-mode-only flags: no `-l`, no `--prefix`, no `--max-log-requests`.
+    let trio = vec!["api".to_string(), "web".to_string(), "worker".to_string()];
+    let target = build_kubectl_logs_target(&trio, Some("api-7f9c-xyz"));
+    assert_eq!(target, KubectlLogsTarget::Pod("api-7f9c-xyz".to_string()));
+    assert_eq!(
+        build_kubectl_logs_args(&target, "shop", false, 100, Some("web")),
+        vec![
+            "logs",
+            "api-7f9c-xyz",
+            "-n",
+            "shop",
+            "--tail=100",
+            "-c",
+            "web",
+        ]
+    );
+}
+
+#[test]
+fn tail_zero_is_explicit_but_a_negative_tail_omits_the_flag() {
+    // `--tail=0` is a real request (from the beginning), while the CLI's no-tail shape
+    // is the NEGATIVE sentinel — kubectl's own default. Collapsing either into the
+    // other changes what the reader sees.
+    let target = build_kubectl_logs_target(&["web".to_string()], None);
+    let zero = build_kubectl_logs_args(&target, "apps", false, 0, Some("sidecar"));
+    assert_eq!(
+        zero,
+        vec![
+            "logs",
+            "-l",
+            "app.kubernetes.io/name=web",
+            "-n",
+            "apps",
+            "--tail=0",
+            "-c",
+            "sidecar",
+            "--prefix=true",
+            "--max-log-requests=10",
+        ]
+    );
+    let none = build_kubectl_logs_args(&target, "apps", false, -1, None);
+    assert!(
+        !none.iter().any(|a| a.starts_with("--tail=")),
+        "a negative tail is the sentinel for kubectl's own default: {none:?}"
+    );
+    assert!(!none.contains(&"-f".to_string()), "follow is off: {none:?}");
+    assert!(
+        !none.iter().any(|a| a == &"-c".to_string()),
+        "no container was named: {none:?}"
+    );
+    assert!(
+        none.contains(&"--prefix=true".to_string()),
+        "selector mode still names its lines: {none:?}"
+    );
+}
+
+#[test]
+fn a_missing_destination_namespace_refuses_before_resolving_workloads() {
+    // The refusal order is the CLI's: with no `spec.destination.namespace` there is
+    // nothing to point kubectl at, and that refusal wins even over a `--workload` that
+    // would not resolve — the caller hears the namespace problem first.
+    let app = logs_registration(&["api", "web"], None);
+    assert_eq!(
+        resolve_logs_workload(&app, "shop", Some("typo")),
+        LogsResolution::NoDestinationNamespace
+    );
+    assert_eq!(
+        resolve_logs_workload(&app, "shop", None),
+        LogsResolution::NoDestinationNamespace
+    );
+}
+
+#[test]
+fn an_unknown_workload_names_the_workloads_the_bundle_actually_deploys() {
+    // The likeliest cause is a typo, and the candidate list is what corrects it — the
+    // names are the bundle's INNER names, in Argo CD's own order.
+    let app = logs_registration(&["api", "web", "worker"], Some("shop"));
+    assert_eq!(
+        resolve_logs_workload(&app, "shop", Some("cms")),
+        LogsResolution::UnknownWorkload {
+            asked: "cms".to_string(),
+            available: vec!["api".to_string(), "web".to_string(), "worker".to_string()],
+        }
+    );
+    // Validated even at N = 1: accepting any name when there is only one workload
+    // would let a typo stream a different object than the reader asked for.
+    let solo = logs_registration(&["storefront"], Some("apps"));
+    assert_eq!(
+        resolve_logs_workload(&solo, "shop", Some("shop")),
+        LogsResolution::UnknownWorkload {
+            asked: "shop".to_string(),
+            available: vec!["storefront".to_string()],
+        }
+    );
+}
+
+#[test]
+fn a_workload_that_names_no_namespace_is_refused_not_defaulted() {
+    // `kubectl -n ""` does not error — it falls through to the kubeconfig's default
+    // namespace — so a defaulted placement would stream, silently, whatever shares the
+    // name there. The empty destination namespace is the one state a chosen ref can be
+    // unnamed in (`apprafter_app_refs` filters the empty string out of its fallback),
+    // and the FIRST unnamed workload of a bundle is the one named.
+    let solo = logs_registration(&["storefront"], Some(""));
+    assert_eq!(
+        resolve_logs_workload(&solo, "shop", None),
+        LogsResolution::Unplaceable("storefront".to_string())
+    );
+    let duo = logs_registration(&["api", "web"], Some(""));
+    assert_eq!(
+        resolve_logs_workload(&duo, "shop", Some("web")),
+        LogsResolution::Unplaceable("web".to_string())
+    );
+    assert_eq!(
+        resolve_logs_workload(&duo, "shop", None),
+        LogsResolution::Unplaceable("api".to_string())
+    );
+}
