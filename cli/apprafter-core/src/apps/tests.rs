@@ -549,7 +549,7 @@ fn ref_in(name: &str, namespace: &str) -> CrRef {
 /// A registration whose `status.resources[]` deploys the named AppRafter workloads, each
 /// optionally carrying its own namespace entry (`None` = no `namespace` key on the entry,
 /// which must fall back to the registration's `spec.destination.namespace`).
-fn registration_with(namespace: &str, workloads: &[(&str, Option<&str>)]) -> Value {
+fn registration_fixture(namespace: &str, workloads: &[(&str, Option<&str>)]) -> Value {
     let resources: Vec<Value> = workloads
         .iter()
         .map(|(name, ns)| {
@@ -643,7 +643,7 @@ fn namespace_fallback_and_unknown_namespace_reach_the_plan() {
     // An entry that names its own namespace keeps it; an entry without one falls back
     // to the registration's `spec.destination.namespace`; with neither the namespace
     // is UNKNOWN — the ref is still returned (dropping it would lose a workload).
-    let reg = registration_with("shop", &[("own", Some("own-ns")), ("fallback", None)]);
+    let reg = registration_fixture("shop", &[("own", Some("own-ns")), ("fallback", None)]);
     let refs = apprafter_app_refs(&reg);
     assert_eq!(
         refs,
@@ -652,7 +652,7 @@ fn namespace_fallback_and_unknown_namespace_reach_the_plan() {
     );
 
     // Fully unknown: no entry namespace and no destination namespace at all.
-    let mut unplaceable = registration_with("shop", &[("web", None)]);
+    let mut unplaceable = registration_fixture("shop", &[("web", None)]);
     unplaceable["spec"]["destination"]
         .as_object_mut()
         .expect("destination object")
@@ -682,8 +682,8 @@ fn multi_env_where_only_one_registration_matches_is_not_an_error() {
     // dev's plan is per-registration `UnknownWorkload` — not fatal; prod's `Detail`
     // answers the selector. ONE match suffices: the whole command exits zero, and only
     // a selector that matched NOWHERE is the caller's error.
-    let dev = registration_with("shop-dev", &[("api", None)]);
-    let prod = registration_with("shop-prod", &[("web", None)]);
+    let dev = registration_fixture("shop-dev", &[("api", None)]);
+    let prod = registration_fixture("shop-prod", &[("web", None)]);
     let plans = [&dev, &prod]
         .iter()
         .map(|app| status_render_plan(&apprafter_app_refs(app), Some("web")))
@@ -710,8 +710,8 @@ fn deployed_workload_names_dedup_across_environments_and_sort() {
     // The same bundle deployed to two environments names each workload twice; the
     // candidate list behind the not-found message is each name ONCE, sorted — stable
     // regardless of the order the registrations arrived in.
-    let dev = registration_with("shop-dev", &[("web", None), ("api", None)]);
-    let prod = registration_with("shop-prod", &[("web", None)]);
+    let dev = registration_fixture("shop-dev", &[("web", None), ("api", None)]);
+    let prod = registration_fixture("shop-prod", &[("web", None)]);
     assert_eq!(
         deployed_workload_names(&[dev.clone(), prod.clone()]),
         vec!["api".to_string(), "web".to_string()]
@@ -724,4 +724,1738 @@ fn deployed_workload_names_dedup_across_environments_and_sort() {
     // Unsynced registrations contribute nothing, and the empty application is empty —
     // which the caller's message words as "not synced yet", never as an empty list.
     assert!(deployed_workload_names(&[]).is_empty());
+}
+
+// -------------------------------------------------------------------------------------------
+// WI-1056 — the selected registration's drill-in. The fixtures the acceptance names:
+// multi-env hyphenated names, a legacy exact registration, a bad and a missing one,
+// multi-workload names with their namespace identity, and pods that answer zero, denied
+// and absent as three different facts. Cancellation propagates between and through the
+// reads. Offline by construction: [`FakeKube`] only — no kubectl, no environment, no
+// clock.
+// -------------------------------------------------------------------------------------------
+
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+/// A managed registration with every drill-in fact under the test's control: the argocd
+/// object name, the logical application label, the environment label, the destination
+/// namespace and the workload entries (each optionally carrying its own namespace entry).
+/// The sync/health fields ride along only so the row projection has its usual inputs.
+fn drill_in_registration(
+    name: &str,
+    application: Option<&str>,
+    env: Option<&str>,
+    namespace: &str,
+    workloads: &[(&str, Option<&str>)],
+) -> Value {
+    let mut labels = serde_json::Map::new();
+    labels.insert("apprafter.io/managed-by".into(), json!("apprafter"));
+    if let Some(a) = application {
+        labels.insert("apprafter.io/application".into(), json!(a));
+    }
+    if let Some(e) = env {
+        labels.insert("apprafter.io/environment".into(), json!(e));
+    }
+    let resources: Vec<Value> = workloads
+        .iter()
+        .map(|(n, ns)| {
+            let mut entry = json!({
+                "group": "apprafter.io",
+                "kind": "Application",
+                "name": n,
+            });
+            if let Some(ns) = ns {
+                entry["namespace"] = json!(ns);
+            }
+            entry
+        })
+        .collect();
+    json!({
+        "apiVersion": "argoproj.io/v1alpha1",
+        "kind": "Application",
+        "metadata": { "name": name, "namespace": "argocd", "labels": labels },
+        "spec": {
+            "project": "apps",
+            "source": { "repoURL": "https://github.com/acme/shop" },
+            "destination": { "namespace": namespace }
+        },
+        "status": {
+            "sync": { "status": "Synced" },
+            "health": { "status": "REGISTRATION-LEVEL" },
+            "resources": resources
+        }
+    })
+}
+
+/// The exact-object read [`registration_with`] makes: `get <resource> <name> -n argocd`.
+fn named_get(name: &'static str) -> KubeGet<'static> {
+    KubeGet {
+        resource: "application.argoproj.io",
+        name: Some(name),
+        scope: KubeScope::Namespace(ARGOCD_NAMESPACE),
+    }
+}
+
+/// The argv the exact-object read makes, for the calls assertions.
+fn named_get_argv(name: &str) -> Vec<String> {
+    [
+        "get",
+        "application.argoproj.io",
+        name,
+        "-n",
+        "argocd",
+        "-o",
+        "json",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+/// The pods list [`workload_pods_with`] makes for a workload in `namespace`.
+fn pods_list<'a>(selector: &'a str, namespace: &'a str) -> KubeList<'a> {
+    KubeList {
+        resource: "pods",
+        selector,
+        scope: KubeScope::Namespace(namespace),
+    }
+}
+
+#[test]
+fn the_exact_named_registration_is_read_by_its_returned_name() {
+    let selected = drill_in_registration(
+        "shop-prod",
+        Some("shop"),
+        Some("prod"),
+        "shop",
+        &[("web", None)],
+    );
+    let kube = FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&selected).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(serde_json::to_string(&json!({ "items": [selected] })).unwrap()),
+        );
+    let out = registration_with(&kube, "shop-prod", "apps", false, &CancellationToken::new())
+        .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    assert_eq!(status.row.name.as_deref(), Some("shop-prod"));
+    assert_eq!(status.application.as_deref(), Some("shop"));
+    assert_eq!(status.row.env.as_deref(), Some("prod"));
+    assert_eq!(
+        status.workloads,
+        vec![WorkloadRef {
+            namespace: Some("shop".into()),
+            name: "web".into()
+        }]
+    );
+    // The selected registration is not its own sibling: the scope answered, and no OTHER
+    // registration carries the label.
+    assert_eq!(status.siblings, SiblingFacts::Listed { rows: Vec::new() });
+    // Exactly the two reads, in order: the exact object, then the managed list. Nothing
+    // derived the address by splitting "shop-prod" apart, and no second kind was read.
+    assert_eq!(
+        kube.calls(),
+        vec![named_get_argv("shop-prod"), REGISTRATIONS_MANAGED.args()]
+    );
+    kube.assert_all_answered();
+}
+
+#[test]
+fn a_hyphenated_name_is_never_split_to_find_the_environment_or_the_siblings() {
+    // The selected name ends in "-prod" but its env label says "production", and the only
+    // other registration of the application shares NO name prefix with it. A suffix split
+    // would read the env as "prod" and match siblings by name prefix; neither happens:
+    // the environment is the label's, the siblings are matched by the LABEL.
+    let selected = drill_in_registration(
+        "team-a-shop-prod",
+        Some("shop"),
+        Some("production"),
+        "shop",
+        &[("web", None)],
+    );
+    let sibling = drill_in_registration(
+        "dev-cluster-shop",
+        Some("shop"),
+        Some("dev"),
+        "shop-dev",
+        &[("web", None)],
+    );
+    let kube = FakeKube::new()
+        .on_get(
+            &named_get("team-a-shop-prod"),
+            FakeReply::Out(serde_json::to_string(&selected).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(
+                serde_json::to_string(&json!({ "items": [selected, sibling] })).unwrap(),
+            ),
+        );
+    let out = registration_with(
+        &kube,
+        "team-a-shop-prod",
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    assert_eq!(status.row.env.as_deref(), Some("production"));
+    let SiblingFacts::Listed { rows } = &status.siblings else {
+        panic!("the sibling scope answered: {:?}", status.siblings)
+    };
+    let names: Vec<Option<String>> = rows.iter().map(|r| r.name.clone()).collect();
+    assert_eq!(names, [Some("dev-cluster-shop".into())]);
+    assert_eq!(rows[0].env.as_deref(), Some("dev"));
+    kube.assert_all_answered();
+}
+
+#[test]
+fn a_legacy_unlabelled_registration_is_addressed_exactly_with_no_sibling_read() {
+    // Pre-2.9: one Argo CD Application named exactly `<name>`, no application label. The
+    // env is `status.environment`'s (label → status → nothing, the shared rule), the
+    // siblings are EMPTY, and NO list call happens at all — exact only.
+    let mut legacy = drill_in_registration("shop", None, None, "shop", &[("web", None)]);
+    legacy["status"]["environment"] = json!("stage");
+    let kube = FakeKube::new().on_get(
+        &named_get("shop"),
+        FakeReply::Out(serde_json::to_string(&legacy).unwrap()),
+    );
+    let out = registration_with(&kube, "shop", "apps", false, &CancellationToken::new())
+        .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    assert_eq!(status.application, None);
+    assert_eq!(status.row.env.as_deref(), Some("stage"));
+    // No label → no ADDRESSABLE siblings: the typed no-scope answer, and no list call.
+    assert_eq!(status.siblings, SiblingFacts::Unlabelled);
+    assert_eq!(kube.calls(), vec![named_get_argv("shop")]);
+    kube.assert_all_answered();
+}
+
+#[test]
+fn a_missing_registration_is_typed_missing_and_no_sibling_is_selected_instead() {
+    // NotFound on the exact object is `Missing` — Ok, typed — and the read STOPS: no
+    // sibling list, no lookalike selection. A disappeared registration is reported as
+    // gone, never silently replaced by another environment's.
+    let kube = FakeKube::new().on_get(
+        &named_get("shop-prod"),
+        FakeReply::Fail {
+            exit: 1,
+            stderr: "Error from server (NotFound): applications.argoproj.io \"shop-prod\" \
+                     not found"
+                .to_string(),
+        },
+    );
+    let out = registration_with(&kube, "shop-prod", "apps", false, &CancellationToken::new())
+        .expect("missing is typed, not an error");
+    assert!(matches!(out, NamedRegistration::Missing), "{out:?}");
+    assert_eq!(kube.calls(), vec![named_get_argv("shop-prod")]);
+    kube.assert_all_answered();
+}
+
+#[test]
+fn an_answer_that_is_not_the_requested_object_reveals_no_facts_and_asks_for_nothing_else() {
+    // The exact-object GET is asked for `shop-prod`; the cluster answers with a perfectly
+    // formed MANAGED registration that names itself `shop-stage`. It is not what was
+    // asked for, so NONE of its facts come out and NOTHING follows: Missing, and the
+    // sibling list is never issued — a lookalike can never stand in for the selection,
+    // and no unfiltered fallback goes digging for one.
+    let lookalike = drill_in_registration(
+        "shop-stage",
+        Some("shop"),
+        Some("prod"),
+        "shop",
+        &[("web", None)],
+    );
+    let kube = FakeKube::new().on_get(
+        &named_get("shop-prod"),
+        FakeReply::Out(serde_json::to_string(&lookalike).unwrap()),
+    );
+    let out = registration_with(&kube, "shop-prod", "apps", false, &CancellationToken::new())
+        .expect("a no-match is typed, not an error");
+    assert!(matches!(out, NamedRegistration::Missing), "{out:?}");
+    assert_eq!(kube.calls(), vec![named_get_argv("shop-prod")]);
+    kube.assert_all_answered();
+}
+
+#[test]
+fn an_unmanaged_answer_is_no_visible_registration_and_no_follow_up_happens() {
+    // The object answers the requested name and sits in the visible project, but carries
+    // no `apprafter.io/managed-by` label: it is not one of the registrations the visible
+    // rows are scoped by, so no fact of it is revealed and no sibling list is issued.
+    // (The row the reader clicked came from the managed list; an unmanaged object by the
+    // same name is a lookalike, not the answer.)
+    let mut unmanaged = drill_in_registration(
+        "shop-prod",
+        Some("shop"),
+        Some("prod"),
+        "shop",
+        &[("web", None)],
+    );
+    unmanaged["metadata"]["labels"]
+        .as_object_mut()
+        .expect("labels object")
+        .remove("apprafter.io/managed-by");
+    let kube = FakeKube::new().on_get(
+        &named_get("shop-prod"),
+        FakeReply::Out(serde_json::to_string(&unmanaged).unwrap()),
+    );
+    let out = registration_with(&kube, "shop-prod", "apps", false, &CancellationToken::new())
+        .expect("a no-match is typed, not an error");
+    assert!(matches!(out, NamedRegistration::Missing), "{out:?}");
+    assert_eq!(kube.calls(), vec![named_get_argv("shop-prod")]);
+    kube.assert_all_answered();
+}
+
+#[test]
+fn a_registration_outside_the_visible_app_project_is_no_answer_until_the_scope_widens() {
+    // Same object, two visibilities: under project `apps` (and all_projects off) a
+    // registration of AppProject `web` is not a visible answer — Missing, no follow-up.
+    // Under --all-projects visibility the SAME object IS the answer, facts and all.
+    let mut stage = drill_in_registration(
+        "shop-stage",
+        Some("shop"),
+        Some("stage"),
+        "shop",
+        &[("web", None)],
+    );
+    stage["spec"]["project"] = json!("web");
+    let narrow = FakeKube::new().on_get(
+        &named_get("shop-stage"),
+        FakeReply::Out(serde_json::to_string(&stage).unwrap()),
+    );
+    let out = registration_with(
+        &narrow,
+        "shop-stage",
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("a no-match is typed, not an error");
+    assert!(matches!(out, NamedRegistration::Missing), "{out:?}");
+    assert_eq!(narrow.calls(), vec![named_get_argv("shop-stage")]);
+
+    let wide = FakeKube::new()
+        .on_get(
+            &named_get("shop-stage"),
+            FakeReply::Out(serde_json::to_string(&stage).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        );
+    let out = registration_with(&wide, "shop-stage", "apps", true, &CancellationToken::new())
+        .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("under the widened visibility it is the answer: {out:?}")
+    };
+    assert_eq!(status.row.name.as_deref(), Some("shop-stage"));
+    assert_eq!(status.siblings, SiblingFacts::Listed { rows: Vec::new() });
+    wide.assert_all_answered();
+}
+
+#[test]
+fn a_blank_name_is_refused_before_the_cluster_is_asked_and_padding_is_canonicalised_off() {
+    // Validated BEFORE the get: a blank name is no registration — Missing, and the fake
+    // is NEVER asked (a zero-call read). Padding around a real name is canonicalised off,
+    // so the get argv carries the trimmed name and the object it answers is compared to
+    // the trimmed request.
+    let kube = FakeKube::new();
+    for blank in ["", "   ", "\t\n"] {
+        let out = registration_with(&kube, blank, "apps", false, &CancellationToken::new())
+            .expect("typed, not an error");
+        assert!(
+            matches!(out, NamedRegistration::Missing),
+            "{blank:?}: {out:?}"
+        );
+    }
+    assert!(kube.calls().is_empty(), "{:?}", kube.calls());
+
+    let selected = drill_in_registration(
+        "shop-prod",
+        Some("shop"),
+        Some("prod"),
+        "shop",
+        &[("web", None)],
+    );
+    let padded = FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&selected).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        );
+    let out = registration_with(
+        &padded,
+        "  shop-prod\t",
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the canonical name is the answer")
+    };
+    assert_eq!(status.row.name.as_deref(), Some("shop-prod"));
+    assert_eq!(
+        padded.calls(),
+        vec![named_get_argv("shop-prod"), REGISTRATIONS_MANAGED.args()]
+    );
+    padded.assert_all_answered();
+}
+
+#[test]
+fn a_name_that_cannot_be_a_kubernetes_object_is_refused_before_the_get() {
+    // Beyond blank: an uppercase letter, an inner space, a leading or trailing hyphen, a
+    // double dot and an oversized segment are all non-DNS-subdomain identifiers. None of
+    // them reaches kubectl: Missing, zero calls — the same reveal-no-facts refusal, so a
+    // malformed identifier can never smuggle an argv past the read.
+    let kube = FakeKube::new();
+    let oversized = "a".repeat(64);
+    for bad in [
+        "Shop",
+        "shop prod",
+        "-shop",
+        "shop-",
+        "shop..prod",
+        oversized.as_str(),
+    ] {
+        let out = registration_with(&kube, bad, "apps", false, &CancellationToken::new())
+            .expect("typed, not an error");
+        assert!(matches!(out, NamedRegistration::Missing), "{bad}: {out:?}");
+    }
+    assert!(kube.calls().is_empty(), "{:?}", kube.calls());
+}
+
+#[test]
+fn a_refused_sibling_list_keeps_the_primary_and_classifies_the_siblings_unavailable() {
+    // The primary is valid; the sibling list is refused (403). The primary's facts stay
+    // (Ok, not an error), and the siblings are typed UNAVAILABLE with the classified
+    // kind — DISTINCT from a listed-but-empty scope, which says the scope was read and
+    // has nothing else to show.
+    let selected = drill_in_registration(
+        "shop-prod",
+        Some("shop"),
+        Some("prod"),
+        "shop",
+        &[("web", None)],
+    );
+    let kube = FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&selected).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Fail {
+                exit: 1,
+                stderr: "Error from server (Forbidden): applications.argoproj.io is \
+                         forbidden: User \"golden\" cannot list resource \"applications\""
+                    .to_string(),
+            },
+        );
+    let out = registration_with(&kube, "shop-prod", "apps", false, &CancellationToken::new())
+        .expect("the primary survives the sibling refusal");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the primary is kept: {out:?}")
+    };
+    assert_eq!(status.row.name.as_deref(), Some("shop-prod"));
+    assert_eq!(status.application.as_deref(), Some("shop"));
+    assert_eq!(
+        status.workloads,
+        vec![WorkloadRef {
+            namespace: Some("shop".into()),
+            name: "web".into()
+        }]
+    );
+    assert_eq!(
+        status.siblings,
+        SiblingFacts::Unavailable {
+            reason: KubeErrorKind::Forbidden
+        }
+    );
+    assert_ne!(
+        status.siblings,
+        SiblingFacts::Listed { rows: Vec::new() },
+        "unavailable is not the empty scope"
+    );
+    // Both reads ran: the exact object, then the sibling list.
+    assert_eq!(
+        kube.calls(),
+        vec![named_get_argv("shop-prod"), REGISTRATIONS_MANAGED.args()]
+    );
+    kube.assert_all_answered();
+}
+
+#[test]
+fn siblings_keep_the_managed_and_project_scope_of_the_visible_rows() {
+    // The sibling list is the SAME managed, project-scoped list the visible rows were
+    // rendered from: another application's registration, an unlabelled (legacy) one and a
+    // wrong-project one are all dropped; only the same application label stays, and the
+    // selected registration is not its own sibling.
+    let selected = drill_in_registration(
+        "shop-prod",
+        Some("shop"),
+        Some("prod"),
+        "shop",
+        &[("web", None)],
+    );
+    let in_env = drill_in_registration(
+        "shop-dev",
+        Some("shop"),
+        Some("dev"),
+        "shop-dev",
+        &[("web", None)],
+    );
+    let other_app = drill_in_registration(
+        "cms-prod",
+        Some("cms"),
+        Some("prod"),
+        "cms",
+        &[("web", None)],
+    );
+    let unlabelled = drill_in_registration("legacy-shop", None, Some("prod"), "shop", &[]);
+    let mut wrong_project =
+        drill_in_registration("shop-stage", Some("shop"), Some("stage"), "shop", &[]);
+    wrong_project["spec"]["project"] = json!("web");
+    let kube = FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&selected).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(
+                serde_json::to_string(&json!({ "items": [
+                selected, in_env, other_app, unlabelled, wrong_project,
+            ] }))
+                .unwrap(),
+            ),
+        );
+    let out = registration_with(&kube, "shop-prod", "apps", false, &CancellationToken::new())
+        .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    let SiblingFacts::Listed { rows } = &status.siblings else {
+        panic!("the sibling scope answered: {:?}", status.siblings)
+    };
+    let names: Vec<Option<String>> = rows.iter().map(|r| r.name.clone()).collect();
+    assert_eq!(names, [Some("shop-dev".into())]);
+    kube.assert_all_answered();
+}
+
+#[test]
+fn multi_workload_refs_keep_every_name_and_its_namespace_identity() {
+    // ADR 0062: a bundle of N workloads. Each ref keeps its OWN namespace identity: the
+    // entry's namespace when the entry names one, the registration's destination
+    // namespace when it does not.
+    let reg = drill_in_registration(
+        "shop-prod",
+        Some("shop"),
+        Some("prod"),
+        "shop",
+        &[("web", Some("team")), ("api", None)],
+    );
+    let kube = FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&reg).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        );
+    let out = registration_with(&kube, "shop-prod", "apps", false, &CancellationToken::new())
+        .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    assert_eq!(
+        status.workloads,
+        vec![
+            WorkloadRef {
+                namespace: Some("team".into()),
+                name: "web".into()
+            },
+            WorkloadRef {
+                namespace: Some("shop".into()),
+                name: "api".into()
+            },
+        ]
+    );
+    assert_eq!(
+        status.siblings,
+        SiblingFacts::Listed { rows: Vec::new() },
+        "the labelled primary lists its scope; nothing else carries the label"
+    );
+    kube.assert_all_answered();
+}
+
+#[test]
+fn no_repo_login_or_token_value_rides_the_status() {
+    // The row projection is the only repo fact the status carries, and it is the
+    // credential-free display form: the userinfo and the query (where a token hides) are
+    // gone before anything is serialised. The whole wire is asserted, not just the field.
+    let mut reg = drill_in_registration(
+        "shop-prod",
+        Some("shop"),
+        Some("prod"),
+        "shop",
+        &[("web", None)],
+    );
+    reg["spec"]["source"]["repoURL"] = json!("https://user:sekret@github.com/acme/shop?token=tok");
+    let kube = FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&reg).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        );
+    let out = registration_with(&kube, "shop-prod", "apps", false, &CancellationToken::new())
+        .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    assert_eq!(status.row.repo.as_deref(), Some("github.com/acme/shop"));
+    let wire = serde_json::to_string(&status).unwrap();
+    assert!(!wire.contains("sekret"), "{wire}");
+    assert!(!wire.contains("token"), "{wire}");
+    assert!(!wire.contains("user:"), "{wire}");
+    kube.assert_all_answered();
+}
+
+// --- the drill-in pod read -------------------------------------------------------------------
+
+/// A running pod with one ready container that has restarted twice.
+fn running_pod() -> Value {
+    json!({
+        "metadata": { "name": "web-7d9", "namespace": "team" },
+        "spec": { "containers": [{ "name": "web" }] },
+        "status": {
+            "phase": "Running",
+            "containerStatuses": [
+                { "name": "web", "ready": true, "restartCount": 2 }
+            ]
+        }
+    })
+}
+
+#[test]
+fn the_selected_workload_pods_are_read_in_their_own_namespace_by_the_operator_selector() {
+    let kube = FakeKube::new().on_list(
+        &pods_list("app.kubernetes.io/name=web", "team"),
+        FakeReply::Out(serde_json::to_string(&json!({ "items": [running_pod()] })).unwrap()),
+    );
+    let workloads = vec![
+        WorkloadRef {
+            namespace: Some("team".into()),
+            name: "web".into(),
+        },
+        WorkloadRef {
+            namespace: Some("shop".into()),
+            name: "api".into(),
+        },
+    ];
+    let out = workload_pods_with(&kube, &workloads, Some("web"), &CancellationToken::new())
+        .expect("the read");
+    let WorkloadPods::Answered {
+        facts: PodFacts::Listed { pods },
+    } = out
+    else {
+        panic!("the pods answered")
+    };
+    assert_eq!(
+        pods,
+        vec![PodFact {
+            name: Some("web-7d9".into()),
+            phase: Some("Running".into()),
+            ready: 1,
+            containers: Some(1),
+            restarts: 2,
+            waiting: None,
+        }]
+    );
+    // Exactly one read: the namespaced selector list, in the workload's OWN namespace
+    // (entry namespace "team", not the registration's destination namespace).
+    assert_eq!(
+        kube.calls(),
+        vec![pods_list("app.kubernetes.io/name=web", "team").args()]
+    );
+    kube.assert_all_answered();
+}
+
+#[test]
+fn the_unique_workload_of_a_single_workload_bundle_is_picked_by_default() {
+    let kube = FakeKube::new().on_list(
+        &pods_list("app.kubernetes.io/name=web", "team"),
+        FakeReply::Out(r#"{"items": []}"#.to_string()),
+    );
+    let workloads = vec![WorkloadRef {
+        namespace: Some("team".into()),
+        name: "web".into(),
+    }];
+    let out =
+        workload_pods_with(&kube, &workloads, None, &CancellationToken::new()).expect("the read");
+    let WorkloadPods::Answered {
+        facts: PodFacts::Listed { pods },
+    } = out
+    else {
+        panic!("the pods answered")
+    };
+    // ZERO pods is an answered empty fact — a fact, never an error and never a refusal.
+    assert!(pods.is_empty(), "{pods:?}");
+    kube.assert_all_answered();
+}
+
+#[test]
+fn a_denied_pod_read_is_a_typed_refusal_that_keeps_the_callers_facts() {
+    // A 403 is `Failed` with the classified kind — `Ok`, so the caller's registration
+    // facts stay on screen; it is never an empty list (that would read "no pods") and
+    // never this read's error.
+    let kube = FakeKube::new().on_list(
+        &pods_list("app.kubernetes.io/name=web", "team"),
+        FakeReply::Fail {
+            exit: 1,
+            stderr: "Error from server (Forbidden): pods is forbidden: User \"golden\" \
+                     cannot list resource \"pods\" in the namespace \"team\""
+                .to_string(),
+        },
+    );
+    let workloads = vec![WorkloadRef {
+        namespace: Some("team".into()),
+        name: "web".into(),
+    }];
+    let out = workload_pods_with(&kube, &workloads, None, &CancellationToken::new())
+        .expect("a refusal is a typed fact");
+    assert_eq!(
+        out,
+        WorkloadPods::Answered {
+            facts: PodFacts::Failed {
+                reason: KubeErrorKind::Forbidden
+            }
+        }
+    );
+    kube.assert_all_answered();
+}
+
+#[test]
+fn an_absent_namespace_is_object_not_found_its_own_fact() {
+    // The pods' namespace is not there: kubectl's NotFound on a LIST is a genuine
+    // failure (B1's selector rule — never an empty list), classified
+    // `object_not_found`. Distinct from zero pods AND from a refusal.
+    let kube = FakeKube::new().on_list(
+        &pods_list("app.kubernetes.io/name=web", "team"),
+        FakeReply::Fail {
+            exit: 1,
+            stderr: "Error from server (NotFound): namespaces \"team\" not found".to_string(),
+        },
+    );
+    let workloads = vec![WorkloadRef {
+        namespace: Some("team".into()),
+        name: "web".into(),
+    }];
+    let out = workload_pods_with(&kube, &workloads, None, &CancellationToken::new())
+        .expect("an absent namespace is a typed fact");
+    assert_eq!(
+        out,
+        WorkloadPods::Answered {
+            facts: PodFacts::Failed {
+                reason: KubeErrorKind::ObjectNotFound
+            }
+        }
+    );
+    kube.assert_all_answered();
+}
+
+#[test]
+fn a_bundle_without_a_pick_is_a_chooser_and_reads_nothing() {
+    // Two workloads, no pick: NOT one workload's pods chosen arbitrarily — the typed
+    // chooser answer, carrying what it could pick from, and NO call at all.
+    let kube = FakeKube::new();
+    let workloads = vec![
+        WorkloadRef {
+            namespace: Some("team".into()),
+            name: "web".into(),
+        },
+        WorkloadRef {
+            namespace: Some("shop".into()),
+            name: "api".into(),
+        },
+    ];
+    let out = workload_pods_with(&kube, &workloads, None, &CancellationToken::new())
+        .expect("the chooser is an answer");
+    assert_eq!(
+        out,
+        WorkloadPods::NotAsked {
+            why: NoPodRead::ChooseWorkload {
+                available: vec!["web".into(), "api".into()]
+            }
+        }
+    );
+    assert!(kube.calls().is_empty(), "{:?}", kube.calls());
+}
+
+#[test]
+fn an_unknown_pick_names_what_the_bundle_deploys_and_reads_nothing() {
+    let kube = FakeKube::new();
+    let workloads = vec![
+        WorkloadRef {
+            namespace: Some("team".into()),
+            name: "web".into(),
+        },
+        WorkloadRef {
+            namespace: Some("shop".into()),
+            name: "api".into(),
+        },
+    ];
+    let out = workload_pods_with(&kube, &workloads, Some("nope"), &CancellationToken::new())
+        .expect("the answer");
+    assert_eq!(
+        out,
+        WorkloadPods::NotAsked {
+            why: NoPodRead::UnknownWorkload {
+                asked: "nope".into(),
+                available: vec!["web".into(), "api".into()],
+            }
+        }
+    );
+    assert!(kube.calls().is_empty(), "{:?}", kube.calls());
+}
+
+#[test]
+fn an_unknown_namespace_is_never_fetched() {
+    // CrRef's documented None: no `-n` to read with, and a guessed namespace would read
+    // another application's pods. Typed no-read, no call.
+    let kube = FakeKube::new();
+    let workloads = vec![WorkloadRef {
+        namespace: None,
+        name: "web".into(),
+    }];
+    let out =
+        workload_pods_with(&kube, &workloads, None, &CancellationToken::new()).expect("the answer");
+    assert_eq!(
+        out,
+        WorkloadPods::NotAsked {
+            why: NoPodRead::NamespaceUnknown { name: "web".into() }
+        }
+    );
+    assert!(kube.calls().is_empty(), "{:?}", kube.calls());
+}
+
+#[test]
+fn an_unsynced_bundle_has_no_workload_to_read() {
+    // status.resources[] empty (or absent): nothing synced yet — the chooser's narrower
+    // and wronger cousin is avoided, the same way StatusPlan avoids it.
+    let kube = FakeKube::new();
+    let out =
+        workload_pods_with(&kube, &[], Some("web"), &CancellationToken::new()).expect("the answer");
+    assert_eq!(
+        out,
+        WorkloadPods::NotAsked {
+            why: NoPodRead::NotSynced
+        }
+    );
+    assert!(kube.calls().is_empty(), "{:?}", kube.calls());
+}
+
+#[test]
+fn pod_facts_are_the_objects_verbatim_without_an_invented_status_or_age() {
+    // The WI-1055 CLI fixture's shape, as a typed fact: phase Running, 0/1 ready,
+    // CrashLoopBackOff verbatim, the restart counter carried — no health word invented,
+    // no age computed (a fact has no clock).
+    let crashlooping = json!({
+        "metadata": { "name": "jobs-0", "namespace": "team" },
+        "status": {
+            "phase": "Running",
+            "containerStatuses": [
+                { "ready": false, "restartCount": 5,
+                  "state": { "waiting": { "reason": "CrashLoopBackOff" } } }
+            ]
+        }
+    });
+    assert_eq!(
+        pod_fact(&crashlooping),
+        PodFact {
+            name: Some("jobs-0".into()),
+            phase: Some("Running".into()),
+            ready: 0,
+            containers: Some(1),
+            restarts: 5,
+            waiting: Some("CrashLoopBackOff".into()),
+        }
+    );
+    // Not admitted yet: no container statuses — the denominator falls back to
+    // spec.containers, the numerator is 0, and NOTHING is invented for the phase.
+    let pending = json!({
+        "metadata": { "name": "web-new" },
+        "spec": { "containers": [{}, {}] },
+        "status": { "phase": "Pending" }
+    });
+    assert_eq!(
+        pod_fact(&pending),
+        PodFact {
+            name: Some("web-new".into()),
+            phase: Some("Pending".into()),
+            ready: 0,
+            containers: Some(2),
+            restarts: 0,
+            waiting: None,
+        }
+    );
+    // And the pinned 0/0 trap: containerStatuses PRESENT but EMPTY is not a denominator
+    // either — the spec.containers count is, exactly as the CLI's cell computes it, so
+    // this pod reads 0/2 and never 0/0.
+    let statuses_empty = json!({
+        "metadata": { "name": "empty-statuses" },
+        "spec": { "containers": [{}, {}] },
+        "status": { "phase": "Pending", "containerStatuses": [] }
+    });
+    assert_eq!(
+        pod_fact(&statuses_empty),
+        PodFact {
+            name: Some("empty-statuses".into()),
+            phase: Some("Pending".into()),
+            ready: 0,
+            containers: Some(2),
+            restarts: 0,
+            waiting: None,
+        }
+    );
+    // Neither statuses nor spec: the denominator is None — unknown, never a made-up 1;
+    // the phase is None — never an invented word.
+    let bare = json!({ "metadata": { "name": "shapeless" } });
+    assert_eq!(
+        pod_fact(&bare),
+        PodFact {
+            name: Some("shapeless".into()),
+            phase: None,
+            ready: 0,
+            containers: None,
+            restarts: 0,
+            waiting: None,
+        }
+    );
+    // The list projection keeps the cluster's order.
+    let pods = pod_facts(&[running_pod(), pending]);
+    assert_eq!(
+        pods.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+        [Some("web-7d9".into()), Some("web-new".into())]
+    );
+}
+
+// --- the composed status read: primary + siblings + selected workload -------------------------
+
+/// The workload's AppRafter `Application` CR (`application.apprafter.io`), carrying only
+/// the operator's `status.phase` — deliberately nothing else a projection could leak.
+fn inner_cr(phase: Option<&str>) -> Value {
+    let mut cr = json!({
+        "apiVersion": "apprafter.io/v1",
+        "kind": "Application",
+        "metadata": { "name": "web", "namespace": "team" },
+        "status": {}
+    });
+    if let Some(phase) = phase {
+        cr["status"]["phase"] = json!(phase);
+    }
+    cr
+}
+
+/// The exact inner-CR read of a drill-in.
+fn cr_get<'a>(name: &'a str, namespace: &'a str) -> KubeGet<'a> {
+    KubeGet {
+        resource: "application.apprafter.io",
+        name: Some(name),
+        scope: KubeScope::Namespace(namespace),
+    }
+}
+
+fn cr_get_argv(name: &str, namespace: &str) -> Vec<String> {
+    [
+        "get",
+        "application.apprafter.io",
+        name,
+        "-n",
+        namespace,
+        "-o",
+        "json",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+/// A valid single-workload primary (`web` in `team`), the whole drill-in's base.
+fn single_workload_primary() -> Value {
+    drill_in_registration(
+        "shop-prod",
+        Some("shop"),
+        Some("prod"),
+        "shop",
+        &[("web", Some("team"))],
+    )
+}
+
+#[test]
+fn the_composed_read_drills_into_the_selected_workload_cr_and_pods() {
+    let kube = FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&single_workload_primary()).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_get(
+            &cr_get("web", "team"),
+            FakeReply::Out(serde_json::to_string(&inner_cr(Some("Ready"))).unwrap()),
+        )
+        .on_list(
+            &pods_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(serde_json::to_string(&json!({ "items": [running_pod()] })).unwrap()),
+        );
+    let out = registration_status_with(
+        &kube,
+        "shop-prod",
+        Some("web"),
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    assert_eq!(status.row.name.as_deref(), Some("shop-prod"));
+    assert_eq!(status.siblings, SiblingFacts::Listed { rows: Vec::new() });
+    assert_eq!(
+        status.selected,
+        SelectedWorkload::Read {
+            detail: WorkloadDetail {
+                workload: WorkloadRef {
+                    namespace: Some("team".into()),
+                    name: "web".into(),
+                },
+                cr: CrFacts::Found {
+                    phase: Some("Ready".into())
+                },
+                pods: PodFacts::Listed {
+                    pods: vec![pod_fact(&running_pod())]
+                },
+            }
+        }
+    );
+    // All four reads, in order: the exact registration, the sibling scope, the exact inner
+    // CR, the pods — one Kube, one cancellation.
+    assert_eq!(
+        kube.calls(),
+        vec![
+            named_get_argv("shop-prod"),
+            REGISTRATIONS_MANAGED.args(),
+            cr_get_argv("web", "team"),
+            pods_list("app.kubernetes.io/name=web", "team").args(),
+        ]
+    );
+    kube.assert_all_answered();
+}
+
+#[test]
+fn the_unique_workload_is_picked_by_default_and_a_phase_absent_cr_is_found_with_none() {
+    // No pick: the bundle's unique workload is the subject. The CR answers WITHOUT a
+    // status.phase — found, phase absent, a fact and never an invented word.
+    let kube = FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&single_workload_primary()).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_get(
+            &cr_get("web", "team"),
+            FakeReply::Out(serde_json::to_string(&inner_cr(None)).unwrap()),
+        )
+        .on_list(
+            &pods_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        );
+    let out = registration_status_with(
+        &kube,
+        "shop-prod",
+        None,
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    assert_eq!(
+        status.selected,
+        SelectedWorkload::Read {
+            detail: WorkloadDetail {
+                workload: WorkloadRef {
+                    namespace: Some("team".into()),
+                    name: "web".into(),
+                },
+                cr: CrFacts::Found { phase: None },
+                pods: PodFacts::Listed { pods: Vec::new() },
+            }
+        }
+    );
+    kube.assert_all_answered();
+}
+
+#[test]
+fn a_missing_inner_cr_is_typed_missing_and_the_pods_still_answer() {
+    // The inner CR is not there (NotFound) — but the pods read is INDEPENDENT: it still
+    // runs and its facts ride with the typed missing CR. Neither failure eats the other.
+    let kube = FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&single_workload_primary()).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_get(
+            &cr_get("web", "team"),
+            FakeReply::Fail {
+                exit: 1,
+                stderr: "Error from server (NotFound): application.apprafter.io \"web\" \
+                         not found"
+                    .to_string(),
+            },
+        )
+        .on_list(
+            &pods_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(serde_json::to_string(&json!({ "items": [running_pod()] })).unwrap()),
+        );
+    let out = registration_status_with(
+        &kube,
+        "shop-prod",
+        None,
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    assert_eq!(
+        status.selected,
+        SelectedWorkload::Read {
+            detail: WorkloadDetail {
+                workload: WorkloadRef {
+                    namespace: Some("team".into()),
+                    name: "web".into(),
+                },
+                cr: CrFacts::Missing,
+                pods: PodFacts::Listed {
+                    pods: vec![pod_fact(&running_pod())]
+                },
+            }
+        }
+    );
+    kube.assert_all_answered();
+}
+
+#[test]
+fn partial_child_facts_survive_a_refused_child_read_either_way() {
+    // Refused CR + answered pods; then answered CR + refused pods. Both ways the OTHER
+    // child's facts ride along in one `Read` — never an all-or-nothing error.
+    let refused_cr = FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&single_workload_primary()).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_get(
+            &cr_get("web", "team"),
+            FakeReply::Fail {
+                exit: 1,
+                stderr: "Error from server (Forbidden): application.apprafter.io \"web\" is \
+                         forbidden: User \"golden\" cannot get resource \"applications\""
+                    .to_string(),
+            },
+        )
+        .on_list(
+            &pods_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(serde_json::to_string(&json!({ "items": [running_pod()] })).unwrap()),
+        );
+    let out = registration_status_with(
+        &refused_cr,
+        "shop-prod",
+        None,
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    assert_eq!(
+        status.selected,
+        SelectedWorkload::Read {
+            detail: WorkloadDetail {
+                workload: WorkloadRef {
+                    namespace: Some("team".into()),
+                    name: "web".into(),
+                },
+                cr: CrFacts::Failed {
+                    reason: KubeErrorKind::Forbidden
+                },
+                pods: PodFacts::Listed {
+                    pods: vec![pod_fact(&running_pod())]
+                },
+            }
+        }
+    );
+    refused_cr.assert_all_answered();
+
+    // The mirror: the CR answers with its phase, the pods read is refused.
+    let refused_pods = FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&single_workload_primary()).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_get(
+            &cr_get("web", "team"),
+            FakeReply::Out(serde_json::to_string(&inner_cr(Some("Ready"))).unwrap()),
+        )
+        .on_list(
+            &pods_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Fail {
+                exit: 1,
+                stderr: "Error from server (Forbidden): pods is forbidden: User \"golden\" \
+                         cannot list resource \"pods\" in the namespace \"team\""
+                    .to_string(),
+            },
+        );
+    let out = registration_status_with(
+        &refused_pods,
+        "shop-prod",
+        None,
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    assert_eq!(
+        status.selected,
+        SelectedWorkload::Read {
+            detail: WorkloadDetail {
+                workload: WorkloadRef {
+                    namespace: Some("team".into()),
+                    name: "web".into(),
+                },
+                cr: CrFacts::Found {
+                    phase: Some("Ready".into())
+                },
+                pods: PodFacts::Failed {
+                    reason: KubeErrorKind::Forbidden
+                },
+            }
+        }
+    );
+    refused_pods.assert_all_answered();
+}
+
+#[test]
+fn the_drill_in_wire_tags_both_child_outcomes_and_leaks_no_cluster_text() {
+    // A partial result, serialised: both child outcomes are tagged on one wire — the CR
+    // refused, the pods listed — and neither kubectl's stderr nor any repo credential
+    // rides along.
+    let mut selected = single_workload_primary();
+    selected["spec"]["source"]["repoURL"] =
+        json!("https://user:sekret@github.com/acme/shop?token=tok");
+    let kube = FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&selected).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_get(
+            &cr_get("web", "team"),
+            FakeReply::Fail {
+                exit: 1,
+                stderr: "Error from server (Forbidden): application.apprafter.io \"web\" is \
+                         forbidden"
+                    .to_string(),
+            },
+        )
+        .on_list(
+            &pods_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(serde_json::to_string(&json!({ "items": [running_pod()] })).unwrap()),
+        );
+    let out = registration_status_with(
+        &kube,
+        "shop-prod",
+        None,
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    let wire = serde_json::to_string(&status).unwrap();
+    assert!(
+        wire.contains("\"selected\":{\"selected\":\"read\""),
+        "{wire}"
+    );
+    assert!(
+        wire.contains("\"cr\":{\"cr\":\"failed\",\"reason\":\"forbidden\"}"),
+        "{wire}"
+    );
+    assert!(wire.contains("\"pods\":{\"kind\":\"listed\""), "{wire}");
+    assert!(!wire.contains("sekret"), "{wire}");
+    assert!(!wire.contains("token"), "{wire}");
+    assert!(!wire.contains("Error from server"), "{wire}");
+
+    // And the no-read shape serialises typed too: a bundle without a pick is a chooser —
+    // tagged not_asked/choose_workload, carrying what it could pick from.
+    let bundle = drill_in_registration(
+        "shop-prod",
+        Some("shop"),
+        Some("prod"),
+        "shop",
+        &[("web", Some("team")), ("api", Some("shop"))],
+    );
+    let chooser = FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&bundle).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        );
+    let out = registration_status_with(
+        &chooser,
+        "shop-prod",
+        None,
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    let wire = serde_json::to_string(&status).unwrap();
+    assert!(
+        wire.contains(
+            "\"selected\":{\"selected\":\"not_asked\",\"why\":{\"why\":\"choose_workload\""
+        ),
+        "{wire}"
+    );
+    chooser.assert_all_answered();
+}
+
+#[test]
+fn a_composed_chooser_or_unknown_namespace_triggers_no_child_read() {
+    // The two no-read arms the drill-in owes the bundle: a chooser (no pick, several
+    // workloads) and an unknown namespace. NEITHER may fire the inner CR get or the pods
+    // list — the calls stay at the primary's own two reads.
+    let bundle = drill_in_registration(
+        "shop-prod",
+        Some("shop"),
+        Some("prod"),
+        "shop",
+        &[("web", Some("team")), ("api", Some("shop"))],
+    );
+    let kube = FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&bundle).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        );
+    let out = registration_status_with(
+        &kube,
+        "shop-prod",
+        None,
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    assert_eq!(
+        status.selected,
+        SelectedWorkload::NotAsked {
+            why: NoPodRead::ChooseWorkload {
+                available: vec!["web".into(), "api".into()]
+            }
+        }
+    );
+    assert_eq!(
+        kube.calls(),
+        vec![named_get_argv("shop-prod"), REGISTRATIONS_MANAGED.args()]
+    );
+    kube.assert_all_answered();
+
+    // Unknown namespace: the resources entry and the destination namespace both silent —
+    // still exactly the primary's own two reads, no guessed `-n`.
+    let mut placeless = drill_in_registration(
+        "shop-prod",
+        Some("shop"),
+        Some("prod"),
+        "shop",
+        &[("web", None)],
+    );
+    placeless["spec"]["destination"]
+        .as_object_mut()
+        .expect("destination object")
+        .remove("namespace");
+    let kube = FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&placeless).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        );
+    let out = registration_status_with(
+        &kube,
+        "shop-prod",
+        None,
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    assert_eq!(
+        status.selected,
+        SelectedWorkload::NotAsked {
+            why: NoPodRead::NamespaceUnknown { name: "web".into() }
+        }
+    );
+    assert_eq!(
+        kube.calls(),
+        vec![named_get_argv("shop-prod"), REGISTRATIONS_MANAGED.args()]
+    );
+    kube.assert_all_answered();
+}
+
+#[test]
+fn an_invalid_inner_identity_is_never_used_as_an_address() {
+    // The primary's resources name the workload `Web` in namespace `Bad_Ns` — neither can
+    // be a Kubernetes object address (an uppercase letter; an underscore). No CR get and
+    // no pods list is built from them: the typed no-read carries the unusable identity.
+    let selected = drill_in_registration(
+        "shop-prod",
+        Some("shop"),
+        Some("prod"),
+        "shop",
+        &[("Web", Some("Bad_Ns"))],
+    );
+    let kube = FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&selected).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        );
+    let out = registration_status_with(
+        &kube,
+        "shop-prod",
+        None,
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    assert_eq!(
+        status.selected,
+        SelectedWorkload::NotAsked {
+            why: NoPodRead::InvalidIdentity {
+                name: "Web".into(),
+                namespace: Some("Bad_Ns".into()),
+            }
+        }
+    );
+    assert_eq!(
+        kube.calls(),
+        vec![named_get_argv("shop-prod"), REGISTRATIONS_MANAGED.args()]
+    );
+    kube.assert_all_answered();
+}
+
+// --- cancellation ----------------------------------------------------------------------------
+
+/// The exact-object read answers, and the cancel lands with the reply: the sibling list
+/// that follows must stop on the check the seam makes before every call.
+struct TripsOnGet {
+    inner: FakeKube,
+    cancel: CancellationToken,
+    tripped: AtomicBool,
+}
+
+impl Kube for TripsOnGet {
+    fn server_version(&self, cancel: &CancellationToken) -> CoreResult<crate::kube::KubeVersion> {
+        self.inner.server_version(cancel)
+    }
+
+    fn get(&self, q: &KubeGet<'_>, cancel: &CancellationToken) -> CoreResult<Option<Value>> {
+        let answer = self.inner.get(q, cancel);
+        if !self.tripped.swap(true, AtomicOrdering::SeqCst) {
+            self.cancel.cancel();
+        }
+        answer
+    }
+
+    fn list(&self, q: &KubeList<'_>, cancel: &CancellationToken) -> CoreResult<Vec<Value>> {
+        self.inner.list(q, cancel)
+    }
+
+    fn raw(&self, path: &str, cancel: &CancellationToken) -> CoreResult<Result<Value, String>> {
+        self.inner.raw(path, cancel)
+    }
+}
+
+/// The inner-CR get answers and the cancel lands with the reply: the pods read that
+/// follows must not run — a cancellation is never a partial success.
+struct TripsOnCrGet {
+    inner: FakeKube,
+    cancel: CancellationToken,
+    tripped: AtomicBool,
+}
+
+impl Kube for TripsOnCrGet {
+    fn server_version(&self, cancel: &CancellationToken) -> CoreResult<crate::kube::KubeVersion> {
+        self.inner.server_version(cancel)
+    }
+
+    fn get(&self, q: &KubeGet<'_>, cancel: &CancellationToken) -> CoreResult<Option<Value>> {
+        let answer = self.inner.get(q, cancel);
+        if q.resource == "application.apprafter.io"
+            && !self.tripped.swap(true, AtomicOrdering::SeqCst)
+        {
+            self.cancel.cancel();
+        }
+        answer
+    }
+
+    fn list(&self, q: &KubeList<'_>, cancel: &CancellationToken) -> CoreResult<Vec<Value>> {
+        self.inner.list(q, cancel)
+    }
+
+    fn raw(&self, path: &str, cancel: &CancellationToken) -> CoreResult<Result<Value, String>> {
+        self.inner.raw(path, cancel)
+    }
+}
+
+#[test]
+fn a_cancel_landing_with_the_inner_cr_answer_is_never_a_partial_success() {
+    // Every read answers in the fake, but the cancel trips with the inner CR's reply: the
+    // pods read that follows stops on the seam's pre-call check, and the WHOLE read is
+    // `Cancelled` — never a `Read` with one child missing, never a partial success.
+    let inner = FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&single_workload_primary()).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_get(
+            &cr_get("web", "team"),
+            FakeReply::Out(serde_json::to_string(&inner_cr(Some("Ready"))).unwrap()),
+        )
+        .on_list(
+            &pods_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(serde_json::to_string(&json!({ "items": [running_pod()] })).unwrap()),
+        );
+    let cancel = CancellationToken::new();
+    let kube = TripsOnCrGet {
+        inner,
+        cancel: cancel.clone(),
+        tripped: AtomicBool::new(false),
+    };
+    let out = registration_status_with(&kube, "shop-prod", None, "apps", false, &cancel);
+    assert!(
+        matches!(out, Err(CoreError::Cancelled)),
+        "the cancel aborts the whole drill-in: {out:?}"
+    );
+
+    // …and a pre-cancelled token stops the composed read before its first call.
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let kube = FakeKube::new();
+    let out = registration_status_with(&kube, "shop-prod", None, "apps", false, &cancel);
+    assert!(matches!(out, Err(CoreError::Cancelled)), "{out:?}");
+    assert!(kube.calls().is_empty(), "{:?}", kube.calls());
+}
+
+#[test]
+fn a_cancel_landing_with_the_registration_answer_stops_the_sibling_list() {
+    // BETWEEN reads: the get is answered, the token trips with the reply in flight, and
+    // the sibling list that follows returns `Cancelled` — never a half-typed status, and
+    // never the sibling list "successfully" skipped.
+    let selected = drill_in_registration(
+        "shop-prod",
+        Some("shop"),
+        Some("prod"),
+        "shop",
+        &[("web", None)],
+    );
+    let inner = FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&selected).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        );
+    let cancel = CancellationToken::new();
+    let kube = TripsOnGet {
+        inner,
+        cancel: cancel.clone(),
+        tripped: AtomicBool::new(false),
+    };
+    let out = registration_with(&kube, "shop-prod", "apps", false, &cancel);
+    assert!(
+        matches!(out, Err(CoreError::Cancelled)),
+        "the cancel stops the read: {out:?}"
+    );
+}
+
+#[test]
+fn a_cancelled_token_stops_before_the_first_read() {
+    // THROUGH reads: a token already tripped meets the seam's pre-call check — no call is
+    // made, no fact is typed.
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let kube = FakeKube::new();
+    let out = registration_with(&kube, "shop-prod", "apps", false, &cancel);
+    assert!(matches!(out, Err(CoreError::Cancelled)), "{out:?}");
+    assert!(kube.calls().is_empty(), "{:?}", kube.calls());
+
+    // …and the pod read has the same rule, on both of its paths: the no-read arms run
+    // no call at all, so a cancelled token surfaces only where a read would go out.
+    let out = workload_pods_with(
+        &kube,
+        &[WorkloadRef {
+            namespace: Some("team".into()),
+            name: "web".into(),
+        }],
+        None,
+        &cancel,
+    );
+    assert!(matches!(out, Err(CoreError::Cancelled)), "{out:?}");
+    assert!(kube.calls().is_empty(), "{:?}", kube.calls());
+}
+
+/// The `ts` feature compiles the drill-in types' TypeScript declarations (WI-1056; the
+/// desktop's exports consume them; here they only have to exist, name themselves and
+/// carry the wire shape — nothing is written or exported).
+#[cfg(feature = "ts")]
+#[test]
+fn the_drill_in_types_carry_typescript_declarations() {
+    use ts_rs::{Config, TS};
+    let cfg = Config::new().with_large_int("number");
+    assert_eq!(<RegistrationStatus as TS>::name(&cfg), "RegistrationStatus");
+    assert_eq!(<NamedRegistration as TS>::name(&cfg), "NamedRegistration");
+    assert_eq!(<SiblingFacts as TS>::name(&cfg), "SiblingFacts");
+    assert_eq!(<WorkloadRef as TS>::name(&cfg), "WorkloadRef");
+    assert_eq!(<PodFact as TS>::name(&cfg), "PodFact");
+    assert_eq!(<PodFacts as TS>::name(&cfg), "PodFacts");
+    assert_eq!(<WorkloadPods as TS>::name(&cfg), "WorkloadPods");
+    assert_eq!(<NoPodRead as TS>::name(&cfg), "NoPodRead");
+    assert_eq!(<CrFacts as TS>::name(&cfg), "CrFacts");
+    assert_eq!(<WorkloadDetail as TS>::name(&cfg), "WorkloadDetail");
+    assert_eq!(<SelectedWorkload as TS>::name(&cfg), "SelectedWorkload");
+    // The wire, not the Rust type: camelCase fields, nullable unknowns, and the tagged
+    // arms the desktop switches on.
+    let wl = WorkloadRef::inline(&cfg);
+    assert!(wl.contains("namespace: string | null"), "{wl}");
+    assert!(wl.contains("name: string"), "{wl}");
+    let pod = PodFact::inline(&cfg);
+    for field in [
+        "name: string | null",
+        "phase: string | null",
+        "ready: number",
+        "containers: number | null",
+        "restarts: number",
+        "waiting: string | null",
+    ] {
+        assert!(pod.contains(field), "{field} missing from {pod}");
+    }
+    let facts = PodFacts::inline(&cfg);
+    assert!(facts.contains("pods: Array<PodFact>"), "{facts}");
+    assert!(facts.contains("reason: KubeErrorKind"), "{facts}");
+    let sib = SiblingFacts::inline(&cfg);
+    for arm in ["listed", "unavailable", "unlabelled"] {
+        assert!(sib.contains(arm), "{arm} missing from {sib}");
+    }
+    assert!(sib.contains("rows: Array<AppListRow>"), "{sib}");
+    assert!(sib.contains("reason: KubeErrorKind"), "{sib}");
+    let asked = NoPodRead::inline(&cfg);
+    for arm in [
+        "not_synced",
+        "choose_workload",
+        "unknown_workload",
+        "namespace_unknown",
+        "invalid_identity",
+    ] {
+        assert!(asked.contains(arm), "{arm} missing from {asked}");
+    }
+    assert!(asked.contains("available: Array<string>"), "{asked}");
+    assert!(asked.contains("namespace: string | null"), "{asked}");
+    let cr = CrFacts::inline(&cfg);
+    for arm in ["found", "missing", "failed"] {
+        assert!(cr.contains(arm), "{arm} missing from {cr}");
+    }
+    assert!(cr.contains("phase: string | null"), "{cr}");
 }

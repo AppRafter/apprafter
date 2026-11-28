@@ -20,10 +20,13 @@
 //!
 //! Health is Argo CD's verdict on the `Application` CRs — the chart's
 //! `apprafter.io_Application` health script keys on `status.phase`, which the operator sets
-//! the moment it applies the Deployment — and never pod state. Nothing here reads pods, a
-//! node or anything else a `kubectl` process could reach beyond the one scoped
-//! registration list ([`read_with`]); the CLI's footer under its table says what the
-//! column does not see, and points at `app status` for pod health.
+//! the moment it applies the Deployment — and never pod state. The LIST read
+//! ([`read_with`]) still touches nothing but that one scoped registration list, and its
+//! verdict is still Argo CD's; the pod reads arrived with WI-1056's drill-in
+//! ([`registration_with`], [`workload_pods_with`]) and stay scoped to the EXACT selected
+//! registration and the one workload it drills into — what those pods are is the
+//! cluster's own typed answer, never something Argo's verdict implies, and never a raw
+//! object (a fact carries names, counts and the words the cluster wrote, nothing else).
 //!
 //! WI-1055 adds the second surface the Applications screens share: `app status`'s
 //! registration addressing — the render-plan decision over one registration's workload
@@ -39,8 +42,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::cancel::CancellationToken;
-use crate::error::CoreResult;
-use crate::kube::{Kube, KubeList, KubeScope};
+use crate::error::{CoreError, CoreResult};
+use crate::kube::{kube_error_kind, Kube, KubeErrorKind, KubeGet, KubeList, KubeScope};
 use crate::rollup::{apprafter_app_refs, is_apprafter_workload, CrRef, ARGOCD_NAMESPACE};
 
 /// The label `app list` filters to by default: a registration made through
@@ -64,6 +67,10 @@ pub const REGISTRATIONS_ALL: KubeList<'static> = KubeList {
     selector: "",
     scope: KubeScope::Namespace(ARGOCD_NAMESPACE),
 };
+
+/// The label value [`MANAGED_SELECTOR`] selects: the fact the visible rows are scoped by,
+/// which the exact-object read also demands of the primary before it reveals anything.
+const MANAGED_LABEL_VALUE: &str = "apprafter";
 
 /// Which registration list a read takes.
 fn registrations(all_managed: bool) -> &'static KubeList<'static> {
@@ -535,6 +542,675 @@ pub fn deployed_workload_names(apps: &[Value]) -> Vec<String> {
     names.sort();
     names.dedup();
     names
+}
+
+// -------------------------------------------------------------------------------------------
+// The selected registration's drill-in (WI-1056)
+//
+// Desktop's entry point is the selected list row's argocd `metadata.name`, and this is the
+// typed, cancellable read behind it: the EXACT registration object (never a suffix split
+// of a hyphenated name, never a sibling environment's, never an unfiltered fallback),
+// validated BEFORE anything is revealed — the object must answer the requested name
+// itself, carry the managed scope the visible rows are scoped by, and sit in the
+// requested AppProject visibility; only then does it count as the primary. Its real
+// logical application label decides whether per-environment siblings are read at all (a
+// legacy registration has none and is exact-only), and the selected workload's real pods
+// are read namespaced on drill-in. The pure decisions stay the WI-1055 projections:
+// [`status_render_plan`] decides which workload a drill-in reads (and when it must read
+// none), [`apprafter_app_refs`] resolves the namespaces; this section adds only the reads
+// and the typed facts they return — known facts only, never a raw cluster object, never a
+// repo URL with its userinfo or query, never a pod health inferred from Argo's verdict.
+// -------------------------------------------------------------------------------------------
+
+/// One workload the registration deploys, with the namespace its pods live in — the
+/// serialisable shape of [`CrRef`] (that type carries no serde; everything that crosses
+/// the IPC is defined in this file). The namespace is [`apprafter_app_refs`]'s resolution:
+/// the `status.resources[]` entry's own, else the registration's
+/// `spec.destination.namespace`, else `None` — UNKNOWN, which a caller must refuse to pass
+/// to `kubectl -n`, never "default" and never the empty string.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct WorkloadRef {
+    /// `None` is unknown: no entry namespace and no destination namespace. The drill-in
+    /// read answers it with [`NoPodRead::NamespaceUnknown`] instead of guessing a
+    /// namespace to read in.
+    pub namespace: Option<String>,
+    /// The AppRafter `Application` CR's name — the name the operator stamps
+    /// `app.kubernetes.io/name=<name>` on the workload's pods with.
+    pub name: String,
+}
+
+/// Every workload the registration deploys, namespaces resolved, in the order Argo CD
+/// records them — the projection of [`apprafter_app_refs`] into the serialisable shape.
+/// An entry whose namespace cannot be resolved is still here (dropping it would silently
+/// lose a workload); it just drills in to [`NoPodRead::NamespaceUnknown`].
+pub fn workload_refs(app: &Value) -> Vec<WorkloadRef> {
+    apprafter_app_refs(app)
+        .into_iter()
+        .map(|r| WorkloadRef {
+            namespace: r.namespace,
+            name: r.name,
+        })
+        .collect()
+}
+
+/// One pod's known facts — only what the pod object records, verbatim: the phase the
+/// kubelet wrote (or none, never an invented word), the container counts, the restart
+/// counter, the waiting reason the container state names. No age (a fact has no clock in
+/// it — the client that displays an age owns its `now`), no health verdict, nothing
+/// derived from Argo CD.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct PodFact {
+    /// `/metadata/name`.
+    pub name: Option<String>,
+    /// `/status/phase`, verbatim; `None` when the kubelet has written none yet.
+    pub phase: Option<String>,
+    /// How many container statuses report ready.
+    pub ready: u32,
+    /// The denominator that count is out of: the container statuses when the kubelet has
+    /// written ANY, else `spec.containers` — an EMPTY statuses array is not a denominator,
+    /// the same rule the CLI's cell applies, so a pod with `containerStatuses: []` reads
+    /// `0/<spec containers>`, never `0/0` — else `None`, unknown, never a made-up 1.
+    pub containers: Option<u32>,
+    /// The sum of the container statuses' `restartCount` (0 when none are written).
+    pub restarts: u64,
+    /// The first container status' `state.waiting.reason`, verbatim — `CrashLoopBackOff`,
+    /// `ContainerCreating`, … — the CLI's first-status rule, as a fact instead of a cell.
+    pub waiting: Option<String>,
+}
+
+/// A Kubernetes object name: an RFC 1123 subdomain — dot-separated segments of at most 63
+/// lowercase alphanumeric-or-hyphen characters, each starting and ending alphanumeric, 253
+/// characters in all. The rule BOTH ends of the drill-in are held to: the registration
+/// identifier before its GET, the workload's inner name and namespace before any argv is
+/// built from them — a name the apiserver could never have given an object is refused
+/// before the cluster is asked, never passed through to `kubectl`.
+fn is_dns_subdomain(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment.len() <= 63
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase() || b == b'-')
+                && segment.starts_with(|b: char| b.is_ascii_alphanumeric())
+                && segment.ends_with(|b: char| b.is_ascii_alphanumeric())
+        })
+}
+
+/// A namespace: RFC 1123 label — a DNS subdomain of a single segment.
+fn is_dns_label(name: &str) -> bool {
+    !name.contains('.') && is_dns_subdomain(name)
+}
+
+/// The pods a pod list answered, as typed facts in list order.
+pub fn pod_facts(items: &[Value]) -> Vec<PodFact> {
+    items.iter().map(pod_fact).collect()
+}
+
+/// One pod object, projected into its known facts.
+pub fn pod_fact(pod: &Value) -> PodFact {
+    let statuses = pod
+        .pointer("/status/containerStatuses")
+        .and_then(Value::as_array);
+    let ready = statuses
+        .map(|s| {
+            s.iter()
+                .filter(|c| c.get("ready").and_then(Value::as_bool) == Some(true))
+                .count()
+        })
+        .unwrap_or(0);
+    let restarts = statuses
+        .map(|s| {
+            s.iter()
+                .map(|c| c.get("restartCount").and_then(Value::as_i64).unwrap_or(0))
+                .sum::<i64>()
+        })
+        .unwrap_or(0)
+        .max(0);
+    let waiting = statuses.and_then(|s| {
+        s.iter().find_map(|c| {
+            c.pointer("/state/waiting/reason")
+                .and_then(Value::as_str)
+                .map(String::from)
+        })
+    });
+    PodFact {
+        name: string_at(pod, "/metadata/name"),
+        phase: string_at(pod, "/status/phase"),
+        ready: u32::try_from(ready).unwrap_or(u32::MAX),
+        containers: statuses
+            .and_then(|s| (!s.is_empty()).then_some(s.len()))
+            .or_else(|| {
+                pod.pointer("/spec/containers")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len())
+            })
+            .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+        restarts: u64::try_from(restarts).unwrap_or(u64::MAX),
+        waiting,
+    }
+}
+
+/// What the drill-in pod read answered (WI-1056). ZERO pods is a [`PodFacts::Listed`] with
+/// an empty list — a fact, never a failure; a read the cluster refused or could not answer
+/// is [`PodFacts::Failed`] carrying the classified kind, so a caller keeps the
+/// registration facts it already had and words the refusal its own way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PodFacts {
+    /// The namespace answered: the pods it listed, possibly zero.
+    Listed {
+        /// The pods, in cluster list order.
+        pods: Vec<PodFact>,
+    },
+    /// No answer. `reason` is the same classification every read gets from
+    /// [`kube_error_kind`] — `forbidden` (denied), `object_not_found` (the namespace is
+    /// not there), `unreachable`, … — and nothing more: the caller words the refusal, and
+    /// no stderr, URL or object rides along.
+    Failed {
+        /// The classified why.
+        reason: KubeErrorKind,
+    },
+}
+
+/// Why no pod read happened (WI-1056) — the typed answer to a drill-in that cannot read:
+/// every arm here is an ANSWER (the caller keeps its registration facts and words the
+/// why), never an empty pod list and never an error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "why", rename_all = "snake_case")]
+pub enum NoPodRead {
+    /// `status.resources[]` is empty — nothing has synced yet, so there is no workload to
+    /// read pods for. The same state [`StatusPlan::NoWorkloads`] answers.
+    NotSynced,
+    /// The bundle deploys several workloads and none was picked: the chooser's case. No
+    /// read is made for a bundle the reader has not narrowed.
+    ChooseWorkload {
+        /// What it could pick from, in Argo CD's order.
+        available: Vec<String>,
+    },
+    /// The picked name deploys nowhere in this registration — a typo's answer, carrying
+    /// what it DOES deploy.
+    UnknownWorkload {
+        /// The name the caller asked for.
+        asked: String,
+        /// What this registration deploys instead, in Argo CD's order.
+        available: Vec<String>,
+    },
+    /// The selected workload's namespace is UNKNOWN ([`CrRef`]'s documented `None`): there
+    /// is no `-n` to read with, and guessing one would read another application's pods.
+    NamespaceUnknown {
+        /// The workload that has no resolvable namespace.
+        name: String,
+    },
+    /// The selected workload's identity failed the object-name checks — the inner name or
+    /// its namespace cannot be a Kubernetes object address, so no argv is built from it
+    /// and no child read runs. Carries what the primary's resources answered, unused.
+    InvalidIdentity {
+        /// The workload name the cluster answered with.
+        name: String,
+        /// The resolved namespace, when one resolved at all.
+        namespace: Option<String>,
+    },
+}
+
+/// The outcome of the drill-in pod read: either a typed no-read, or the pods.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "read", rename_all = "snake_case")]
+pub enum WorkloadPods {
+    /// No pod read happened, and [`NoPodRead`] is why.
+    NotAsked {
+        /// The typed why.
+        why: NoPodRead,
+    },
+    /// The read went out and [`PodFacts`] is what came back — pods, zero pods, or the
+    /// classified refusal.
+    Answered {
+        /// What the cluster answered.
+        facts: PodFacts,
+    },
+}
+
+/// The named registration's read outcome (WI-1056). `Missing` covers EVERY no-match — the
+/// name was blank, the cluster has no such object, or the object it answered is not the
+/// requested VISIBLE registration (a different object by that name, an unmanaged one, one
+/// outside the requested AppProject visibility). All of them reveal no facts and issue no
+/// follow-up: a caller can never silently render another environment's registration, and
+/// never half of one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "registration", rename_all = "snake_case")]
+pub enum NamedRegistration {
+    /// The exact named registration answered, as [`RegistrationStatus`]. Boxed: beside
+    /// `Missing`'s nothing the status's several hundred bytes are clippy's
+    /// `large_enum_variant`; serde and ts-rs see through.
+    Found {
+        /// Its typed facts.
+        status: Box<RegistrationStatus>,
+    },
+    /// No registration by that exact name in Argo CD's namespace.
+    Missing,
+}
+
+/// The application's sibling registrations, as the scoped sibling list answered (WI-1056).
+/// A refusal and an empty scope are DIFFERENT facts: `Unavailable` keeps the primary's own
+/// facts and says the siblings could not be read; `Listed` with no rows says the scope WAS
+/// read and has nothing else to show; `Unlabelled` says the primary is a legacy
+/// registration with no logical application label, so no sibling scope exists and none was
+/// asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "siblings", rename_all = "snake_case")]
+pub enum SiblingFacts {
+    /// The scoped sibling list answered: the visible sibling rows, possibly none.
+    Listed {
+        /// The rows, in cluster list order.
+        rows: Vec<AppListRow>,
+    },
+    /// The sibling list was refused or could not answer — `reason` is the classification
+    /// every read gets ([`kube_error_kind`]). The primary's own facts are unaffected.
+    Unavailable {
+        /// The classified why.
+        reason: KubeErrorKind,
+    },
+    /// The primary carries no logical application label — a legacy registration, exact
+    /// only. There is nothing to match siblings by, and NO sibling list is issued.
+    Unlabelled,
+}
+
+/// The selected workload's own AppRafter `Application` CR (`application.apprafter.io`),
+/// read by its EXACT inner name in its resolved namespace (WI-1056).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "cr", rename_all = "snake_case")]
+pub enum CrFacts {
+    /// The CR is there. `phase` is the operator's `status.phase`, verbatim — `None` when
+    /// the CR has not been given one yet, a fact and never an invented word. No other
+    /// field of the CR rides along.
+    Found {
+        /// The CR's `status.phase`, verbatim.
+        phase: Option<String>,
+    },
+    /// No CR by that exact inner name in that namespace. The pods read still answers
+    /// independently ([`SelectedWorkload::Read`] carries both).
+    Missing,
+    /// The read was refused or could not answer — `reason` is the classification every
+    /// read gets ([`kube_error_kind`]). The pods read is unaffected.
+    Failed {
+        /// The classified why.
+        reason: KubeErrorKind,
+    },
+}
+
+/// The selected workload's two child reads: the exact inner CR and, INDEPENDENTLY, its
+/// pods. Either can fail without costing the other its facts; only a cancellation aborts
+/// the whole drill-in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct WorkloadDetail {
+    /// The workload these facts are about — the ref the primary's own resources named,
+    /// namespace resolved and validated.
+    pub workload: WorkloadRef,
+    /// The exact inner CR read.
+    pub cr: CrFacts,
+    /// The pods read.
+    pub pods: PodFacts,
+}
+
+/// Whether the drill-in descended into a workload, and what it read there (WI-1056). A
+/// chooser, an unknown identity and an unsynced bundle issue NO child read; a READ carries
+/// both child outcomes even when one of them failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "selected", rename_all = "snake_case")]
+pub enum SelectedWorkload {
+    /// No drill-in was asked for — [`registration_with`]'s answer: it reads the primary
+    /// and its siblings and nothing else.
+    NotRequested,
+    /// A workload was selected (by name, or the bundle's unique default) and both child
+    /// reads ran.
+    Read {
+        /// The child reads' subject and outcomes.
+        detail: WorkloadDetail,
+    },
+    /// No child read happened, and [`NoPodRead`] is why — including the validated-away
+    /// identities nothing may be read through.
+    NotAsked {
+        /// The typed why.
+        why: NoPodRead,
+    },
+}
+
+/// The exact selected registration's typed facts (WI-1056): what a drill-in screen
+/// renders for one list row's registration. The row is the SAME projection the list
+/// rendered ([`row`] — the credentials boundary included, [`display_repo_url`]'s); the
+/// workloads and pods are the cluster's own answers. Nothing raw rides along: no cluster
+/// object, no repo URL beyond the display fact, no Argo CD repository credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct RegistrationStatus {
+    /// The selected registration's list-row facts — the row the reader clicked,
+    /// projected once.
+    pub row: AppListRow,
+    /// The logical application label (`apprafter.io/application`) the operator or
+    /// `app add` stamped, exactly as the cluster carries it. `None` is a LEGACY
+    /// registration (`apprafter app add` before 2.9 registered a single Argo CD
+    /// Application named exactly `<name>` with no label): such a registration is
+    /// addressed exactly and has no addressable siblings.
+    pub application: Option<String>,
+    /// Every workload the registration deploys, namespaces resolved
+    /// ([`workload_refs`]).
+    pub workloads: Vec<WorkloadRef>,
+    /// The application's OTHER per-environment registrations, as the scoped sibling list
+    /// answered ([`SiblingFacts`]): listed rows (possibly none), an unavailable scope
+    /// (the primary's facts retained), or no addressable siblings at all (the legacy,
+    /// unlabelled primary — no sibling read issued). Listed rows keep the visible rows'
+    /// scope exactly: [`REGISTRATIONS_MANAGED`] + the project filter, matched by the
+    /// application label, the selected registration excluded, cluster list order.
+    pub siblings: SiblingFacts,
+    /// Whether the drill-in descended into a workload, and what it read there
+    /// ([`SelectedWorkload`]). [`registration_with`] — the primary-and-siblings read —
+    /// reports [`SelectedWorkload::NotRequested`] here: it was not asked to drill in.
+    pub selected: SelectedWorkload,
+}
+
+/// The selected registration's read (WI-1056): the EXACT named registration object in
+/// Argo CD's namespace — the selected list row's `/metadata/name`, addressed as returned,
+/// never a suffix split off a hyphenated name, and never re-asked as an unfiltered list
+/// when the exact object is not there.
+///
+/// The caller's name is canonicalised (trimmed) and validated BEFORE the cluster is asked:
+/// a blank name is no registration, and neither is a name that cannot be a Kubernetes
+/// object name ([`is_dns_subdomain`]) — neither issues any read at all. The answer becomes
+/// [`NamedRegistration::Found`] only when the object the get answered IS the requested
+/// VISIBLE registration — its own `metadata.name`, the apprafter-managed label the visible
+/// rows are scoped by, and an AppProject inside the requested visibility, the SAME
+/// allow-list [`filter`] applies to the list. A legacy registration may lack the logical
+/// application label; managed and project it may not lack. On ANY no-match the read
+/// reveals no facts and issues no follow-up: [`NamedRegistration::Missing`], no sibling
+/// list, no unfiltered fallback that could dig out a lookalike.
+///
+/// When the primary IS valid and carries a logical application label, ONE scoped sibling
+/// read follows ([`REGISTRATIONS_MANAGED`] + [`filter`], matched by the label, the
+/// selected registration excluded by name). A refused or unanswerable sibling list does
+/// NOT discard the primary: [`SiblingFacts::Unavailable`] carries the classified kind,
+/// distinct from a listed-but-empty scope. A CANCELLED sibling list is still the read's
+/// error — cancellation propagates, never into a made-up fact. No mutation, no third
+/// kind: two reads at most. This read does NOT descend into a workload — its answer's
+/// `selected` is [`SelectedWorkload::NotRequested`]; the composed drill-in is
+/// [`registration_status_with`].
+pub fn registration_with(
+    kube: &dyn Kube,
+    name: &str,
+    project: &str,
+    all_projects: bool,
+    cancel: &CancellationToken,
+) -> CoreResult<NamedRegistration> {
+    // Canonical, validated, BEFORE the get: padding off; a blank name is no registration,
+    // and a name that cannot be a Kubernetes object name is no registration either — the
+    // cluster is asked for neither.
+    let name = name.trim();
+    if name.is_empty() || !is_dns_subdomain(name) {
+        return Ok(NamedRegistration::Missing);
+    }
+    let app = kube.get(
+        &KubeGet {
+            resource: "application.argoproj.io",
+            name: Some(name),
+            scope: KubeScope::Namespace(ARGOCD_NAMESPACE),
+        },
+        cancel,
+    )?;
+    let Some(app) = app else {
+        return Ok(NamedRegistration::Missing);
+    };
+    // The cluster answered SOMETHING; it is the requested registration only if the object
+    // says so: its own name, the managed scope, the visible project. A legacy registration
+    // may lack the logical application label — these three it may not lack. No match →
+    // no facts and no follow-up: no sibling list, no lookalike, no unfiltered fallback.
+    if string_at(&app, "/metadata/name").as_deref() != Some(name)
+        || string_at(&app, "/metadata/labels/apprafter.io~1managed-by").as_deref()
+            != Some(MANAGED_LABEL_VALUE)
+        || filter(std::slice::from_ref(&app), project, all_projects).is_empty()
+    {
+        return Ok(NamedRegistration::Missing);
+    }
+    let application = string_at(&app, "/metadata/labels/apprafter.io~1application");
+    let siblings = match &application {
+        // The OTHER registrations of the same logical application, from the same managed,
+        // project-scoped list the rows the reader picked from were rendered from. The
+        // selected registration is already `row`; its exact name is its identity here,
+        // as it is everywhere in this read.
+        Some(label) => match kube.list(&REGISTRATIONS_MANAGED, cancel) {
+            Ok(items) => SiblingFacts::Listed {
+                rows: filter(&items, project, all_projects)
+                    .into_iter()
+                    .filter(|sibling| {
+                        string_at(sibling, "/metadata/labels/apprafter.io~1application").as_deref()
+                            == Some(label.as_str())
+                    })
+                    .filter(|sibling| string_at(sibling, "/metadata/name").as_deref() != Some(name))
+                    .map(row)
+                    .collect(),
+            },
+            // A cancelled list is the read's error, never an "unavailable" fact; any other
+            // refusal keeps the primary and classifies the siblings instead.
+            Err(e @ CoreError::Cancelled) => return Err(e),
+            Err(e) => SiblingFacts::Unavailable {
+                reason: kube_error_kind(&e).unwrap_or(KubeErrorKind::Other),
+            },
+        },
+        // No label → no addressable siblings, and NO second read: a legacy registration is
+        // exact-only.
+        None => SiblingFacts::Unlabelled,
+    };
+    Ok(NamedRegistration::Found {
+        status: Box::new(RegistrationStatus {
+            row: row(&app),
+            application,
+            workloads: workload_refs(&app),
+            siblings,
+            selected: SelectedWorkload::NotRequested,
+        }),
+    })
+}
+
+/// The label selector the operator stamps on a workload's pods and services — the CLI's
+/// `operator_workload_selector` rule, moved beside the read that needs it so both clients
+/// select pods by one rule.
+pub fn workload_pod_selector(workload: &str) -> String {
+    format!("app.kubernetes.io/name={workload}")
+}
+
+/// Which workload a drill-in descends into — the shared plan's Detail arm, VALIDATED. The
+/// inner name and its namespace are held to the object-name rules ([`is_dns_subdomain`],
+/// [`is_dns_label`]) before any argv is built from them, and every other arm is a typed
+/// no-read that issues NO child read at all.
+enum ChildRead {
+    Detail { name: String, namespace: String },
+    NotAsked(NoPodRead),
+}
+
+fn selected_child(workloads: &[WorkloadRef], picked: Option<&str>) -> ChildRead {
+    // The plan is the shared projection's, over the refs it knows: same addressing, same
+    // namespace fallback, one decision for both clients.
+    let refs: Vec<CrRef> = workloads
+        .iter()
+        .map(|w| CrRef {
+            namespace: w.namespace.clone(),
+            name: w.name.clone(),
+        })
+        .collect();
+    let selected = match status_render_plan(&refs, picked) {
+        StatusPlan::Detail(r) => r,
+        StatusPlan::NoWorkloads => return ChildRead::NotAsked(NoPodRead::NotSynced),
+        StatusPlan::Summary(refs) => {
+            return ChildRead::NotAsked(NoPodRead::ChooseWorkload {
+                available: refs.into_iter().map(|r| r.name).collect(),
+            })
+        }
+        StatusPlan::UnknownWorkload { asked, available } => {
+            return ChildRead::NotAsked(NoPodRead::UnknownWorkload { asked, available })
+        }
+    };
+    let Some(namespace) = selected.namespace else {
+        return ChildRead::NotAsked(NoPodRead::NamespaceUnknown {
+            name: selected.name,
+        });
+    };
+    // Validated BEFORE use: the identity the primary's resources answered may be anything
+    // the operator wrote — only an address that could name a Kubernetes object is read.
+    if !is_dns_subdomain(&selected.name) || !is_dns_label(&namespace) {
+        return ChildRead::NotAsked(NoPodRead::InvalidIdentity {
+            name: selected.name,
+            namespace: Some(namespace),
+        });
+    }
+    ChildRead::Detail {
+        name: selected.name,
+        namespace,
+    }
+}
+
+/// The selected workload's pods, in its OWN resolved namespace — the one read of
+/// [`workload_pods_with`] and the second read of [`registration_status_with`].
+fn pods_facts_with(
+    kube: &dyn Kube,
+    workload: &str,
+    namespace: &str,
+    cancel: &CancellationToken,
+) -> CoreResult<PodFacts> {
+    // One namespaced selector list, scoped to the workload's OWN resolved namespace.
+    let selector = workload_pod_selector(workload);
+    match kube.list(
+        &KubeList {
+            resource: "pods",
+            selector: &selector,
+            scope: KubeScope::Namespace(namespace),
+        },
+        cancel,
+    ) {
+        Ok(items) => Ok(PodFacts::Listed {
+            pods: pod_facts(&items),
+        }),
+        // A cancelled read is the read's error, never a `Failed` fact.
+        Err(e @ CoreError::Cancelled) => Err(e),
+        Err(e) => Ok(PodFacts::Failed {
+            reason: kube_error_kind(&e).unwrap_or(KubeErrorKind::Other),
+        }),
+    }
+}
+
+/// The selected workload's own AppRafter `Application` CR, by EXACT inner name in its
+/// resolved namespace — the first child read of [`registration_status_with`].
+fn cr_facts_with(
+    kube: &dyn Kube,
+    workload: &str,
+    namespace: &str,
+    cancel: &CancellationToken,
+) -> CoreResult<CrFacts> {
+    match kube.get(
+        &KubeGet {
+            resource: "application.apprafter.io",
+            name: Some(workload),
+            scope: KubeScope::Namespace(namespace),
+        },
+        cancel,
+    ) {
+        // The operator's `status.phase`, verbatim — None when the CR carries none. No
+        // other field rides along, and nothing is inferred from Argo's verdict.
+        Ok(Some(cr)) => Ok(CrFacts::Found {
+            phase: string_at(&cr, "/status/phase"),
+        }),
+        Ok(None) => Ok(CrFacts::Missing),
+        Err(e @ CoreError::Cancelled) => Err(e),
+        Err(e) => Ok(CrFacts::Failed {
+            reason: kube_error_kind(&e).unwrap_or(KubeErrorKind::Other),
+        }),
+    }
+}
+
+/// The drill-in pod read for the selected workload (WI-1056). WHICH workload the pods are
+/// read for is [`status_render_plan`]'s decision — the picked name when one was picked,
+/// else the unique workload of a single-workload bundle — so the Desktop cannot drift
+/// from the CLI's addressing. A bundle without a pick is a CHOOSER, not a read.
+///
+/// A drill-in that cannot read is typed and `Ok` ([`NoPodRead`]), so the caller keeps
+/// every registration fact it already had; what the pod read itself answered is
+/// [`PodFacts`], where zero pods, a refusal and an absent namespace stay three different
+/// facts. Only a CANCELLED read is this function's `Err` — cancellation propagates
+/// between and through reads, never into a made-up fact.
+pub fn workload_pods_with(
+    kube: &dyn Kube,
+    workloads: &[WorkloadRef],
+    picked: Option<&str>,
+    cancel: &CancellationToken,
+) -> CoreResult<WorkloadPods> {
+    match selected_child(workloads, picked) {
+        ChildRead::NotAsked(why) => Ok(WorkloadPods::NotAsked { why }),
+        ChildRead::Detail { name, namespace } => Ok(WorkloadPods::Answered {
+            facts: pods_facts_with(kube, &name, &namespace, cancel)?,
+        }),
+    }
+}
+
+/// The composed status read (WI-1056's final slice) — ONE callable read that assembles
+/// the primary, its per-environment siblings and the selected workload's own facts over
+/// the same Kube seam and the same cancellation token. The caller supplies only the
+/// exact registration name (the selected list row's `metadata.name`) and an optional
+/// workload pick; the namespaces and refs are always the cluster's own answers, never the
+/// UI's.
+///
+/// Which workload the child reads descend into is [`selected_child`]'s decision: the
+/// picked name, else the bundle's unique workload — and a CHOOSER or an unknown/
+/// unusable identity triggers NO child read at all. When a workload IS selected, two
+/// INDEPENDENT reads run: the exact inner `application.apprafter.io` CR
+/// ([`CrFacts`]) and its pods ([`PodFacts`]) — a failure of either keeps the other's
+/// facts (partial facts), and only a CANCELLATION aborts the whole read, never a partial
+/// success.
+pub fn registration_status_with(
+    kube: &dyn Kube,
+    name: &str,
+    workload: Option<&str>,
+    project: &str,
+    all_projects: bool,
+    cancel: &CancellationToken,
+) -> CoreResult<NamedRegistration> {
+    let NamedRegistration::Found { mut status } =
+        registration_with(kube, name, project, all_projects, cancel)?
+    else {
+        return Ok(NamedRegistration::Missing);
+    };
+    match selected_child(&status.workloads, workload) {
+        ChildRead::NotAsked(why) => status.selected = SelectedWorkload::NotAsked { why },
+        ChildRead::Detail {
+            name: inner,
+            namespace,
+        } => {
+            let cr = cr_facts_with(kube, &inner, &namespace, cancel)?;
+            let pods = pods_facts_with(kube, &inner, &namespace, cancel)?;
+            status.selected = SelectedWorkload::Read {
+                detail: WorkloadDetail {
+                    workload: WorkloadRef {
+                        namespace: Some(namespace),
+                        name: inner,
+                    },
+                    cr,
+                    pods,
+                },
+            };
+        }
+    }
+    Ok(NamedRegistration::Found { status })
 }
 
 #[cfg(test)]
