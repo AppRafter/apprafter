@@ -16,12 +16,12 @@ test('a planned section has its page title and copy, and names its slice', () =>
 });
 
 test('a command that runs on the CLI’s active target says to switch to the tab’s first', () => {
-  const { container } = render(<PlannedSection section="apps" target="prod-eu" />);
+  const { container } = render(<PlannedSection section="approvals" target="prod-eu" />);
   expect(container.querySelector('.page-sub')).toBeNull();
-  expect(screen.getByRole('heading', { name: 'Applications arrive in D.6.' })).toBeDefined();
+  expect(screen.getByRole('heading', { name: 'Approvals arrive in D.7.' })).toBeDefined();
   expect(container.querySelector('.state-text')?.textContent).toBe(
     'Until then the CLI does it, on its active target: run apprafter target use prod-eu first.',
   );
   expect(screen.getByText('apprafter target use prod-eu').tagName).toBe('CODE');
-  expect(container.querySelector('.state-meta')?.textContent).toBe('apprafter app list');
+  expect(container.querySelector('.state-meta')?.textContent).toBe('apprafter migration list');
 });

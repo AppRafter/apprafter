@@ -9,7 +9,7 @@ status = "planned"
 slice = "D.6"
 
 [leaf."app list"]
-status = "planned"
+action = "app.list"
 slice = "D.6"
 
 [leaf."app logs"]

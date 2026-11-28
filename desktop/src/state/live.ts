@@ -36,8 +36,9 @@ export interface LiveReadHost<T> {
   readonly onCancelError: (reason: unknown) => void;
 }
 
-/** The three live reads a screen can own; one hook instance per (target, kind), at tab level. */
-export type LiveKind = 'status' | 'top' | 'platform';
+/** The four live reads a screen can own; one hook instance per (target, kind), at tab level.
+ *  `apps` is D.6's registration list (WI-1053/1054), over the same read-cancel discipline. */
+export type LiveKind = 'status' | 'top' | 'platform' | 'apps';
 
 /**
  * One read under a query's signal: the signal is this wrapper's local state alone — never an

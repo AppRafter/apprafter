@@ -53,7 +53,7 @@ export const SECTIONS: readonly SectionInfo[] = [
     group: 'main',
     leaf: 'app list',
     slice: 'D.6',
-    planned: 'Applications arrive in D.6.',
+    screen: true,
   },
   {
     id: 'approvals',

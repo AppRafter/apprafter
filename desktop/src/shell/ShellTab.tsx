@@ -2,6 +2,7 @@
 // The tab owns its read view even on Target or a planned section. Activity stops effects
 // without dropping node selection, cached inspection or the resource owner.
 import { Activity, type ReactNode } from 'react';
+import { AppsScreenHost } from '../screens/apps/AppsScreenHost';
 import { PlannedSection } from '../screens/placeholders/PlannedSection';
 import type { ReadTabPreviewOwner } from '../screens/readTab/ReadTabPreview';
 import { ReadTabView } from '../screens/readTab/ReadTabView';
@@ -67,6 +68,19 @@ export function ShellTab({
                   name={tab.target}
                   onRenamed={(from, to) => act({ type: 'targetRenamed', from, to })}
                   onRemoved={(target) => act({ type: 'targetRemoved', target })}
+                />
+              ) : tab.section === 'apps' ? (
+                // D.6 (WI-1054): the real Applications read, the owner's own scope, id
+                // allocator and cancel path; keyed by the target, so a tab's mount never
+                // answers for another target.
+                <AppsScreenHost
+                  key={tab.target}
+                  owner={owner}
+                  live={tab.live ?? true}
+                  onLiveChange={(live) => act({ type: 'setLive', key: tab.key, live })}
+                  onOpenTarget={() => act({ type: 'navigate', key: tab.key, section: 'target' })}
+                  onSecurity={onSecurity}
+                  blocked={blocked}
                 />
               ) : readSection === null ? (
                 <PlannedSection section={tab.section} target={tab.target} />
