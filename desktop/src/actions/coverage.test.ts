@@ -168,12 +168,16 @@ test('D.5 stays open, and its six read leaves stay actions in it', () => {
   }
 });
 
-/** D.6's one shipped leaf so far (WI-1054): the Applications tab's list read. The slice stays
- *  OPEN — the other app leaves are still planned — so the closed-slice check cannot hold it;
- *  this holds the list leaf to its action until the whole of D.6 ships. */
-const D6_LEAVES = [['app list', 'app.list']] as const;
+/** D.6's shipped leaves (WI-1054, WI-1058): the Applications tab's list read and the
+ *  drill-in's per-registration status read, each covered only once its real UI mounts. The
+ *  slice stays OPEN — the other app leaves are still planned — so the closed-slice check
+ *  cannot hold these; this holds them to their actions until the whole of D.6 ships. */
+const D6_LEAVES = [
+  ['app list', 'app.list'],
+  ['app status', 'app.status'],
+] as const;
 
-test('D.6 stays open, and its list leaf stays an action in it', () => {
+test('D.6 stays open, and its shipped leaves stay actions in it', () => {
   expect(CLOSED_SLICES).not.toContain('D.6');
   for (const [leaf, id] of D6_LEAVES) {
     expect({

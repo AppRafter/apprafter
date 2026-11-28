@@ -33,9 +33,11 @@ export const ACTION_IDS = [
   'platform.status',
   'platform.autoscale.show',
   'platform.env.show',
-  // D.6: the Applications tab's read-only list (WI-1053/1054); the rest of the app slice
-  // stays planned until its screens exist.
+  // D.6: the Applications tab's read-only list (WI-1053/1054) and one registration's own
+  // status drill-in (WI-1057/1058); the rest of the app slice stays planned until its
+  // screens exist.
   'app.list',
+  'app.status',
 ] as const;
 
 export type ActionId = (typeof ACTION_IDS)[number];
@@ -77,6 +79,8 @@ export const ACTION_COMMANDS: { readonly [K in ActionId]: ApiCommand } = {
   'platform.env.show': 'platform_show',
   // The Applications tab's registration list read (D.6, WI-1054).
   'app.list': 'app_list',
+  // The Applications drill-in's per-registration status read (D.6, WI-1057/1058).
+  'app.status': 'app_status',
 };
 
 /**

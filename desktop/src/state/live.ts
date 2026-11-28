@@ -7,7 +7,9 @@
 // and the window's visibility are injected settings, and the data is the read's LiveRead,
 // carried exactly as the read answered it.
 //
-// ONE owner per (target, kind): the key is ['live', target, kind], and the future screen
+// ONE owner per (target, kind, identity): the key is ['live', target, kind] — plus the
+// identity's own parts where the kind names one (the app-status drill-in's registration and
+// workload pick) — and the future screen
 // integration mounts one hook instance per tab — never a second observer beside the Overview's
 // or Nodes' own Top. While the session is unlocked the last data stays cached per target/kind —
 // a tab's cache may outlive its close until the lock (overview §3.5) — and the existing lock
@@ -36,9 +38,11 @@ export interface LiveReadHost<T> {
   readonly onCancelError: (reason: unknown) => void;
 }
 
-/** The four live reads a screen can own; one hook instance per (target, kind), at tab level.
- *  `apps` is D.6's registration list (WI-1053/1054), over the same read-cancel discipline. */
-export type LiveKind = 'status' | 'top' | 'platform' | 'apps';
+/** The five live reads a screen can own; one hook instance per (target, kind [, identity]), at
+ *  tab level. `apps` is D.6's registration list (WI-1053/1054); `app-status` is D.6's one
+ *  registration's drill-in (WI-1057/1058) — its identity below names the registration and the
+ *  workload pick. All of them ride the same read-cancel discipline. */
+export type LiveKind = 'status' | 'top' | 'platform' | 'apps' | 'app-status';
 
 /**
  * One read under a query's signal: the signal is this wrapper's local state alone — never an
@@ -114,6 +118,15 @@ export interface D5LiveReadOptions<T> {
   /** The target this owner reads; its key is ['live', target, kind]. */
   readonly target: string;
   readonly kind: LiveKind;
+  /**
+   * The read's identity within its kind, as extra key parts after the kind — D.6's
+   * app-status read names its registration and its workload pick (null included) as two
+   * SEPARATE parts, so one registration's answer can never be shown for another's and the
+   * cancellation below stays exact. Absent for the per-kind singletons (status, top,
+   * platform, apps). The array must be referentially stable while its contents stand (the
+   * caller memoizes it): the key and the cancellation effect hang off its identity.
+   */
+  readonly identity?: readonly (string | null)[];
   /** The injected host: the future D5Api's read shapes, no signal on the wire. */
   readonly host: LiveReadHost<T>;
   readonly refresh: Refresh;
@@ -123,21 +136,24 @@ export interface D5LiveReadOptions<T> {
 }
 
 /**
- * One live read's query — ONE owner per (target, kind); the future tab-level integration mounts
- * one instance per tab. It polls only while its tab is shown, its live switch is on, its scope
- * lives and its window is visible per the saved pause, at the saved cadence; no retry, no
- * refetch on focus (live data refreshes on its own interval). The tab hiding (its TabContext or
- * its real <Activity>), an unmount, and its scope's end cancel exactly this key — the in-flight
- * read's readCancel runs once through the signal — and the last data stays cached while the
- * session is unlocked; a cancelled read's late answer cannot replace it. A window pause or a
- * live toggle only stops the polls to come: a read already waited on runs on. The scope's
- * `gone` is re-read by the enabled guard at every start, so an interval that outlives its
- * scope starts no work — but a hidden tab's effect is gone with its cleanup: the lock, not the
- * effect, is what drops a hidden tab's cache.
+ * One live read's query — ONE owner per (target, kind, identity); the future tab-level
+ * integration mounts one instance per tab (per exact registration + workload pick for the
+ * app-status drill-in). It polls only while its tab is shown, its live switch is on, its
+ * scope lives and its window is visible per the saved pause, at the saved cadence; no retry,
+ * no refetch on focus (live data refreshes on its own interval). The tab hiding (its
+ * TabContext or its real <Activity>), an unmount, its identity changing and its scope's end
+ * cancel exactly this key — the in-flight read's readCancel runs once through the signal —
+ * and the last data stays cached while the session is unlocked; a cancelled read's late
+ * answer cannot replace it. A window pause or a live toggle only stops the polls to come: a
+ * read already waited on runs on. The scope's `gone` is re-read by the enabled guard at
+ * every start, so an interval that outlives its scope starts no work — but a hidden tab's
+ * effect is gone with its cleanup: the lock, not the effect, is what drops a hidden tab's
+ * cache.
  */
 export function useD5LiveRead<T>({
   target,
   kind,
+  identity,
   host,
   refresh,
   live,
@@ -147,7 +163,10 @@ export function useD5LiveRead<T>({
   const active = useTabActive();
   const scope = useScope();
   const client = useQueryClient();
-  const queryKey = useMemo(() => ['live', target, kind] as const, [target, kind]);
+  const queryKey = useMemo(
+    () => ['live', target, kind, ...(identity ?? [])] as const,
+    [target, kind, identity],
+  );
 
   // While the tab is shown: its scope ending (the tab closed, the lock) cancels the owned read
   // at once. Unregistering on hide — the same cleanup is the hide's and the unmount's cancel of

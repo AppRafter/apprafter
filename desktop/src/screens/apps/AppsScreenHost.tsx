@@ -1,20 +1,28 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
-// The Applications section's host (WI-1054): the one component ShellTab mounts for the apps
-// section, joining the pure AppsScreen to the read foundation exactly as ReadTabView joins
-// the D.5 frame — the tab-level owner's OWN scope, the window's ONE app-unique ReadId
+// The Applications section's host (WI-1054, WI-1058): the one component ShellTab mounts for
+// the apps section, joining the pure screens to the read foundation exactly as ReadTabView
+// joins the D.5 frame — the tab-level owner's OWN scope, the window's ONE app-unique ReadId
 // allocator (`owner.nextReadId`) and the existing `read_cancel` path, the real `api.appList`
-// on the wire, and the saved settings and native visibility facts the D.5 view uses. No
-// second id pool, no hidden fetch, no second frame: one `useAppsListRead` per (target,
-// 'apps'), keyed ['live', target, 'apps'], whose hiding (the section change, the tab hide)
-// and whose scope's end cancel exactly that key through the foundation's own effect.
+// and `api.appStatus` on the wire, and the saved settings and native visibility facts the
+// D.5 view uses. No second id pool, no hidden fetch, no second frame.
 //
-// The header controls are the read screens' own: one Live/Paused switch (the session's
-// per-tab switch, through the Shell's dispatch), the paused word where the window holds the
-// loop, the state line in the frame's words, and a manual Refresh whose gate is the polling
-// gate plus the owner's lifetime, honestly disabled when any of it is closed. The access
-// panels' actions are the Shell's own handlers — retry is this read's guarded refresh —
-// and a blocked interaction or an ended owner leaves every command inert.
+// The section shows one page at a time, and each page owns exactly one read: the list's
+// `useAppsListRead` per (target, 'apps'), a drill-in's `useAppStatusRead` per (target,
+// 'app-status', registration, pick). The views are separate mounts, so opening a
+// registration unmounts the list's read and going back unmounts the drill-in's — each
+// hiding cancels its own in-flight read exactly (the foundation's identity key), and no
+// page polls for content nobody is looking at. The drill-in's identity carries the
+// registration and the workload pick (null included) as separate key parts, so one
+// registration's answer can never be shown for another's.
+//
+// The header controls are the read screens' own, one set per shown page: the session's
+// per-tab Live switch (through the Shell's dispatch), the paused word where the window
+// holds the loop, the state line in the frame's words, and a manual Refresh whose gate is
+// the polling gate plus the owner's lifetime, honestly disabled when any of it is closed.
+// The access panels' actions are the Shell's own handlers — retry is the shown page's own
+// guarded refresh — and a blocked interaction or an ended owner leaves every command inert.
 
+import type { UseQueryResult } from '@tanstack/react-query';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   type ReactNode,
@@ -28,13 +36,15 @@ import {
 import { Button } from '../../components/Button';
 import { StatusPill } from '../../components/StatusPill';
 import { Switch } from '../../components/Switch';
-import { appList as appListWire } from '../../ipc/api';
+import { appList as appListWire, appStatus as appStatusWire } from '../../ipc/api';
+import type { LiveRead } from '../../ipc/generated/LiveRead';
 import type { NotifierInfo } from '../../ipc/generated/NotifierInfo';
 import type { Refresh } from '../../ipc/generated/Refresh';
+import type { UiError } from '../../ipc/generated/UiError';
 import type { WindowVisibility } from '../../ipc/generated/WindowVisibility';
 import type { Scope } from '../../ipc/lifecycle';
 import { relativeAge } from '../../state/ages';
-import { useAppsListRead } from '../../state/apps';
+import { useAppStatusRead, useAppsListRead } from '../../state/apps';
 import { NOTIFIER_INFO_KEY } from '../../state/inbox';
 import { isLivePolling } from '../../state/live';
 import { useSettings } from '../../state/settings';
@@ -43,6 +53,7 @@ import { useWindowVisibility } from '../../state/windowVisibility';
 import type { AccessActions } from '../access/AccessState';
 import { useTargetFlows } from '../flows';
 import type { ReadTabPreviewOwner } from '../readTab/ReadTabPreview';
+import { AppStatusScreen } from './AppStatusScreen';
 import { AppsScreen } from './AppsScreen';
 
 /** What the gates answer while the OS has said nothing: closed, and never a claimed fact. */
@@ -69,6 +80,248 @@ function useScopeGone(scope: Scope): boolean {
     [scope],
   );
   return useSyncExternalStore(subscribe, () => scope.gone());
+}
+
+/** The drill-in's own navigation state: the registration, and the workload pick within it
+ *  (`null` is the registration alone). The pick is part of the read's identity. */
+interface OpenRegistration {
+  readonly registration: string;
+  readonly workload: string | null;
+}
+
+/** Facts every page of this section shares: the owner, the gates, the clocks, the Shell's
+ *  handlers and the section's guarded commands. Plain data — no behaviour of its own. */
+interface SectionFacts {
+  readonly owner: ReadTabPreviewOwner;
+  readonly target: string;
+  readonly live: boolean;
+  readonly onLiveChange: (live: boolean) => void;
+  readonly blocked: boolean;
+  readonly closed: boolean;
+  readonly visibility: WindowVisibility;
+  readonly refresh: Refresh;
+  readonly pauseHidden: boolean;
+  readonly now: number;
+  readonly lastContact: number | null;
+  /** A manual refresh for the page that renders it; the gate is re-checked, latest. */
+  readonly guardedRefresh: (refetch: () => Promise<unknown>) => void;
+  /** A command through the Shell's handlers; inert while blocked, hidden or ended. */
+  readonly runCommand: (action: () => void) => void;
+  readonly flows: ReturnType<typeof useTargetFlows>;
+  readonly onOpenTarget: () => void;
+  readonly onSecurity: () => void;
+}
+
+/** The read view the screens take, straight off the query's own state — the same mapping
+ *  the D.5 frame makes (an error outranks older data; nothing is reclassified). */
+function readView<T>(
+  query: UseQueryResult<LiveRead<T>>,
+  owner: ReadTabPreviewOwner,
+):
+  | { readonly status: 'pending' }
+  | { readonly status: 'error'; readonly error: UiError }
+  | { readonly status: 'ready'; readonly value: LiveRead<T> } {
+  if (query.isError) return { status: 'error', error: owner.errorOf(query.error) };
+  if (query.data !== undefined) return { status: 'ready', value: query.data };
+  return { status: 'pending' };
+}
+
+/**
+ * The shown page's header chrome, from its own query: the freshness fact (the frame's
+ * WI-963 line — this page's reached read's own `at`, retained across a later failure, per
+ * owner and target, never across either), the polling gate, the state line, the Live
+ * switch, the manual Refresh and the access panels' actions. One definition, both pages —
+ * each mounts it with its own query, so the controls always say what the shown page does.
+ */
+function useAppsReadChrome<T>(
+  query: UseQueryResult<LiveRead<T>>,
+  facts: SectionFacts,
+): {
+  readonly controls: ReactNode;
+  readonly actions: AccessActions;
+  readonly polling: boolean;
+  readonly fetching: boolean;
+  readonly lastReadAt: number | null;
+  readonly refreshOpen: boolean;
+} {
+  const active = useTabActive();
+  const scope = facts.owner.scope;
+  const reachedAt =
+    query.isError || query.data === undefined || query.data.reach.status !== 'reached'
+      ? null
+      : query.data.at;
+  const lastReachedRef = useRef<{ scope: Scope; target: string; at: number | null } | null>(null);
+  useEffect(() => {
+    if (reachedAt === null) return;
+    const previous = lastReachedRef.current;
+    const record =
+      previous !== null && previous.scope === scope && previous.target === facts.target
+        ? previous
+        : { scope, target: facts.target, at: null };
+    record.at = reachedAt;
+    lastReachedRef.current = record;
+  }, [reachedAt, scope, facts.target]);
+  const retained = lastReachedRef.current;
+  const lastReadAt =
+    reachedAt ??
+    (retained !== null && retained.scope === scope && retained.target === facts.target
+      ? retained.at
+      : null);
+
+  const liveSwitchId = useId();
+  // B81: the window's own pause, independent of the switch — with Live ON but the window
+  // hidden (or not yet reported), the loop is paused and the header says so beside the switch.
+  const windowHold = !isLivePolling({
+    tabActive: true,
+    live: true,
+    visibility: facts.visibility,
+    pauseHidden: facts.pauseHidden,
+  });
+  const polling =
+    !facts.closed &&
+    isLivePolling({
+      tabActive: active,
+      live: facts.live,
+      visibility: facts.visibility,
+      pauseHidden: facts.pauseHidden,
+    });
+  const fetching = query.isFetching;
+  const readState = (() => {
+    if (query.isPending && fetching) return 'Reading…';
+    if (lastReadAt === null) {
+      if (query.isPending && !polling && !facts.closed && !facts.blocked) {
+        return 'Not read yet — press Refresh';
+      }
+      return polling ? 'Polling' : 'Last read unavailable';
+    }
+    return polling
+      ? `Polling · last read ${relativeAge(lastReadAt, facts.now)}`
+      : `Last read ${relativeAge(lastReadAt, facts.now)}`;
+  })();
+  const refreshOpen = !facts.closed && !facts.blocked && !windowHold;
+  const controls = (
+    <div className="read-tab-preview-controls">
+      <Switch
+        id={liveSwitchId}
+        checked={facts.live}
+        onChange={facts.onLiveChange}
+        label={facts.live ? 'Live' : 'Paused'}
+      />
+      <label htmlFor={liveSwitchId}>{facts.live ? 'Live' : 'Paused'}</label>
+      {facts.live && windowHold && (
+        <StatusPill tone="warn" dot>
+          Paused
+        </StatusPill>
+      )}
+      <span className="read-tab-preview-polling">{readState}</span>
+      <Button onClick={() => facts.guardedRefresh(() => query.refetch())} disabled={!refreshOpen}>
+        Refresh
+      </Button>
+    </div>
+  );
+  // The access panels' actions, the Shell's own handlers; retry is this page's refresh.
+  const actions: AccessActions = {
+    retry: () => facts.guardedRefresh(() => query.refetch()),
+    doctor: () => facts.runCommand(() => facts.flows.doctor(facts.target)),
+    openTarget: () => facts.runCommand(facts.onOpenTarget),
+    toolchain: () => facts.runCommand(() => facts.flows.toolchain()),
+    security: () => facts.runCommand(facts.onSecurity),
+  };
+  return { controls, actions, polling, fetching, lastReadAt, refreshOpen };
+}
+
+/** The Applications list: its own read, keyed ['live', target, 'apps'], mounted only while
+ *  no registration is open — its hiding (the drill-in's open) cancels its in-flight read. */
+function AppsListView({
+  facts,
+  onOpenRegistration,
+}: {
+  facts: SectionFacts;
+  onOpenRegistration: (registration: string) => void;
+}): ReactNode {
+  const { owner } = facts;
+  const query = useAppsListRead({
+    target: owner.target,
+    appList: appListWire,
+    nextReadId: owner.nextReadId,
+    readCancel: owner.readApi.readCancel,
+    onCancelError: owner.onCancelError,
+    refresh: facts.refresh,
+    live: facts.live,
+    visibility: facts.visibility,
+    pauseHidden: facts.pauseHidden,
+  });
+  const chrome = useAppsReadChrome(query, facts);
+  return (
+    <AppsScreen
+      target={owner.target}
+      lastContact={facts.lastContact}
+      now={facts.now}
+      actions={chrome.actions}
+      read={readView(query, owner)}
+      fetching={chrome.fetching}
+      polling={chrome.polling}
+      lastReadAt={chrome.lastReadAt}
+      refreshOpen={chrome.refreshOpen}
+      onOpenRegistration={onOpenRegistration}
+      liveControl={chrome.controls}
+    />
+  );
+}
+
+/** The drill-in: its own read keyed ['live', target, 'app-status', registration, pick],
+ *  mounted only while this exact identity is open — going back (or the section's end)
+ *  unmounts it and cancels its in-flight read exactly. */
+function AppStatusView({
+  facts,
+  open,
+  onBack,
+  onChooseWorkload,
+}: {
+  facts: SectionFacts;
+  open: OpenRegistration;
+  onBack: () => void;
+  onChooseWorkload: (workload: string | null) => void;
+}): ReactNode {
+  const { owner } = facts;
+  const query = useAppStatusRead({
+    target: owner.target,
+    registration: open.registration,
+    workload: open.workload,
+    appStatus: appStatusWire,
+    nextReadId: owner.nextReadId,
+    readCancel: owner.readApi.readCancel,
+    onCancelError: owner.onCancelError,
+    refresh: facts.refresh,
+    live: facts.live,
+    visibility: facts.visibility,
+    pauseHidden: facts.pauseHidden,
+  });
+  const chrome = useAppsReadChrome(query, facts);
+  // An overlay, a hidden tab or an ended owner leaves the page's own commands inert too.
+  const inert = facts.blocked || facts.closed || owner.scope.gone();
+  return (
+    <AppStatusScreen
+      target={owner.target}
+      registration={open.registration}
+      workload={open.workload}
+      lastContact={facts.lastContact}
+      now={facts.now}
+      actions={chrome.actions}
+      read={readView(query, owner)}
+      fetching={chrome.fetching}
+      polling={chrome.polling}
+      lastReadAt={chrome.lastReadAt}
+      refreshOpen={chrome.refreshOpen}
+      onBack={() => {
+        if (!inert) onBack();
+      }}
+      onChooseWorkload={(name) => {
+        if (!inert) onChooseWorkload(name);
+      }}
+      liveControl={chrome.controls}
+    />
+  );
 }
 
 export function AppsScreenHost({
@@ -111,46 +364,12 @@ export function AppsScreenHost({
     return () => clearInterval(timer);
   }, []);
 
-  // The one apps read of this (target, kind): the owner's allocator and cancel path, the
-  // real wire. The foundation owns the gates and the cancellation.
-  const query = useAppsListRead({
-    target: owner.target,
-    appList: appListWire,
-    nextReadId: owner.nextReadId,
-    readCancel: owner.readApi.readCancel,
-    onCancelError: owner.onCancelError,
-    refresh,
-    live,
-    visibility: gate,
-    pauseHidden,
-  });
-
-  // The header's freshness fact (the frame's WI-963 line): this page's reached read's own
-  // `at`, retained across a later failure, per owner and target, never across either.
-  const reachedAt =
-    query.isError || query.data === undefined || query.data.reach.status !== 'reached'
-      ? null
-      : query.data.at;
-  const lastReachedRef = useRef<{ scope: Scope; target: string; at: number | null } | null>(null);
-  useEffect(() => {
-    if (reachedAt === null) return;
-    const previous = lastReachedRef.current;
-    const record =
-      previous !== null && previous.scope === scope && previous.target === owner.target
-        ? previous
-        : { scope, target: owner.target, at: null };
-    record.at = reachedAt;
-    lastReachedRef.current = record;
-  }, [reachedAt, scope, owner.target]);
-  const retained = lastReachedRef.current;
-  const lastReadAt =
-    reachedAt ??
-    (retained !== null && retained.scope === scope && retained.target === owner.target
-      ? retained.at
-      : null);
-
   // The manual refresh reads the latest committed facts, never its render's snapshot: the
   // owner stops at its unmount and at its scope's end, whoever still holds the handler.
+  // `refetch` bypasses the query's enabled, so the gate is checked here, latest, with the
+  // live switch forced on: a manual refresh works with the switch off, and still honours
+  // the tab, the window and the saved minimized pause. The page that renders the Refresh
+  // hands in its own refetch; the gates are the section's.
   const aliveRef = useRef(true);
   useEffect(() => {
     aliveRef.current = true;
@@ -159,31 +378,26 @@ export function AppsScreenHost({
     };
   }, []);
   useEffect(() => scope.onGone(() => (aliveRef.current = false)), [scope]);
-  const factsRef = useRef<{
+  const gateRef = useRef<{
     active: boolean;
     visibility: WindowVisibility;
     pauseHidden: boolean;
     blocked: boolean;
     closed: boolean;
-    refetch: () => Promise<unknown>;
   } | null>(null);
   useEffect(() => {
-    factsRef.current = {
+    gateRef.current = {
       active,
       visibility: gate,
       pauseHidden,
       blocked,
       closed: closed || scope.gone(),
-      refetch: () => query.refetch(),
     };
   });
-  const refreshNow = useCallback(() => {
-    const facts = factsRef.current;
+  const guardedRefresh = useCallback((refetch: () => Promise<unknown>): void => {
+    const facts = gateRef.current;
     if (facts === null) return;
     if (!aliveRef.current || facts.closed || facts.blocked) return;
-    // `refetch` bypasses the query's enabled, so the gate is checked here, latest, with the
-    // live switch forced on: a manual refresh works with the switch off, and still honours
-    // the tab, the window and the saved minimized pause.
     if (
       !isLivePolling({
         tabActive: facts.active,
@@ -194,7 +408,7 @@ export function AppsScreenHost({
     ) {
       return;
     }
-    void facts.refetch().catch(() => undefined);
+    void refetch().catch(() => undefined);
   }, []);
 
   // The commands' latest facts: an overlay (blocked) or a hidden tab leaves them inert, and
@@ -206,81 +420,51 @@ export function AppsScreenHost({
       commands.current = null;
     };
   });
-  const run = (action: () => void) => {
-    if (owner.scope.gone()) return;
-    if (commands.current?.owner !== owner || !commands.current.active) return;
-    action();
-  };
-
-  // The access panels' actions, the Shell's own handlers; retry is this read's refresh.
-  const actions: AccessActions = {
-    retry: refreshNow,
-    doctor: () => run(() => flows.doctor(owner.target)),
-    openTarget: () => run(onOpenTarget),
-    toolchain: () => run(() => flows.toolchain()),
-    security: () => run(onSecurity),
-  };
-
-  // The header controls, the read screens' own set (the frame's WI-963 shapes): the
-  // session's Live switch, the window's own paused word, the state line, and the manual
-  // Refresh, disabled honestly when any gate is closed.
-  const liveSwitchId = useId();
-  const polling =
-    !closed && isLivePolling({ tabActive: active, live, visibility: gate, pauseHidden });
-  // B81: the window's own pause, independent of the switch — with Live ON but the window
-  // hidden (or not yet reported), the loop is paused and the header says so beside the switch.
-  const windowHold = !isLivePolling({ tabActive: true, live: true, visibility: gate, pauseHidden });
-  const fetching = query.isFetching;
-  const readState = (() => {
-    if (query.isPending && fetching) return 'Reading…';
-    if (lastReadAt === null) {
-      if (query.isPending && !polling && !closed && !blocked) return 'Not read yet — press Refresh';
-      return polling ? 'Polling' : 'Last read unavailable';
-    }
-    return polling
-      ? `Polling · last read ${relativeAge(lastReadAt, now)}`
-      : `Last read ${relativeAge(lastReadAt, now)}`;
-  })();
-  const refreshOpen = !closed && !blocked && !windowHold;
-  const controls = (
-    <div className="read-tab-preview-controls">
-      <Switch
-        id={liveSwitchId}
-        checked={live}
-        onChange={onLiveChange}
-        label={live ? 'Live' : 'Paused'}
-      />
-      <label htmlFor={liveSwitchId}>{live ? 'Live' : 'Paused'}</label>
-      {live && windowHold && (
-        <StatusPill tone="warn" dot>
-          Paused
-        </StatusPill>
-      )}
-      <span className="read-tab-preview-polling">{readState}</span>
-      <Button onClick={refreshNow} disabled={!refreshOpen}>
-        Refresh
-      </Button>
-    </div>
+  const runCommand = useCallback(
+    (action: () => void): void => {
+      if (owner.scope.gone()) return;
+      if (commands.current?.owner !== owner || !commands.current.active) return;
+      action();
+    },
+    [owner],
   );
 
-  return (
-    <AppsScreen
-      target={owner.target}
-      lastContact={lastContact}
-      now={now}
-      actions={actions}
-      read={
-        query.isError
-          ? { status: 'error', error: owner.errorOf(query.error) }
-          : query.data !== undefined
-            ? { status: 'ready', value: query.data }
-            : { status: 'pending' }
-      }
-      fetching={fetching}
-      polling={polling}
-      lastReadAt={lastReadAt}
-      refreshOpen={refreshOpen}
-      liveControl={controls}
+  const facts: SectionFacts = {
+    owner,
+    target: owner.target,
+    live,
+    onLiveChange,
+    blocked,
+    closed,
+    visibility: gate,
+    refresh,
+    pauseHidden,
+    now,
+    lastContact,
+    guardedRefresh,
+    runCommand,
+    flows,
+    onOpenTarget,
+    onSecurity,
+  };
+
+  // The section's own navigation state: the list, or the one registration + pick open now.
+  // The host is keyed by the target (ShellTab), so a tab's mount never answers for another
+  // target, and a new mount starts at the list.
+  const [open, setOpen] = useState<OpenRegistration | null>(null);
+  return open === null ? (
+    <AppsListView
+      key={owner.target}
+      facts={facts}
+      onOpenRegistration={(registration) => setOpen({ registration, workload: null })}
+    />
+  ) : (
+    <AppStatusView
+      key={`${owner.target}/${open.registration}`}
+      facts={facts}
+      open={open}
+      onBack={() => setOpen(null)}
+      onChooseWorkload={(workload) => setOpen({ ...open, workload })}
     />
   );
 }

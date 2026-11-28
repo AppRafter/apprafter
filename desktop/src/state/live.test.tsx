@@ -523,3 +523,49 @@ test('the existing session lock drops the hidden live cache', async () => {
   expect(client.getQueryData<LiveRead<StatusReport>>(KEY)).toBeUndefined();
   expect(tab.scope.gone()).toBe(true);
 });
+
+// --- An identity-bearing kind (D.6 app-status, WI-1058): the identity rides the key, and an
+// identity change cancels exactly the old read.
+
+const ID_ALONE = ['web-prod', null] as const;
+const ID_WEB = ['web-prod', 'web'] as const;
+const KEY_ALONE = ['live', TARGET, 'app-status', 'web-prod', null] as const;
+const KEY_WEB = ['live', TARGET, 'app-status', 'web-prod', 'web'] as const;
+
+test('an app-status read keys its identity in, and an identity change cancels exactly the old read', async () => {
+  jest.useFakeTimers();
+  try {
+    const first = healthy();
+    const held = heldRead(statusFixture('status-upgrade-available'));
+    const spy = queuedHost(
+      [() => Promise.resolve(first), held.read, () => Promise.resolve(healthy())],
+      'no read was expected for an identity nobody asked for',
+    );
+    const mounted = mountLive(spy.host, { kind: 'app-status', identity: ID_ALONE });
+    await flush();
+    // The read's answer sits under its exact identity — never under the bare kind key.
+    expect(mounted.client.getQueryData<LiveRead<StatusReport>>(KEY_ALONE)).toEqual(first);
+    expect(mounted.client.getQueryData<LiveRead<StatusReport>>(KEY)).toBeUndefined();
+    await tick(15_000);
+    expect(spy.ids).toEqual([1, 2]);
+    // A changed pick (null → 'web') is a new owner: the old identity's in-flight read
+    // cancels once, and nothing else is touched.
+    mounted.rerender({ identity: ID_WEB });
+    await flush();
+    expect(spy.cancels).toEqual([2]);
+    expect(spy.cancelErrors).toEqual([]);
+    // The new identity reads as its own query; the old one's cached answer stays put, and
+    // the cancelled read's late answer cannot replace either.
+    expect(mounted.client.getQueryData<LiveRead<StatusReport>>(KEY_ALONE)).toEqual(first);
+    expect(mounted.client.getQueryData<LiveRead<StatusReport>>(KEY_WEB)).toEqual(healthy());
+    held.release();
+    await flush();
+    expect(spy.ids).toEqual([1, 2, 3]);
+    expect(mounted.client.getQueryData<LiveRead<StatusReport>>(KEY_ALONE)).toEqual(first);
+    expect(mounted.client.getQueryData<LiveRead<StatusReport>>(KEY_WEB)).toEqual(healthy());
+  } finally {
+    cleanup();
+    jest.runOnlyPendingTimers();
+    jest.useRealTimers();
+  }
+});

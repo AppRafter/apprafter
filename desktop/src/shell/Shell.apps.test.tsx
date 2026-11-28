@@ -10,7 +10,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { emit } from '@tauri-apps/api/event';
 import { clearMocks } from '@tauri-apps/api/mocks';
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { App } from '../App';
 import { WINDOW_VISIBILITY } from '../ipc/generated/events';
@@ -46,6 +46,15 @@ const appListTargets = (): string[] =>
   calls
     .filter((entry) => entry.cmd === 'app_list')
     .map((entry) => String(entry.args?.target ?? ''));
+/** Every app status ask's exact selector triple, in order — the identity the wire saw. */
+const appStatusSelectors = (): [string, string, unknown][] =>
+  calls
+    .filter((entry) => entry.cmd === 'app_status')
+    .map((entry) => [
+      String(entry.args?.target ?? ''),
+      String(entry.args?.registration ?? ''),
+      entry.args?.workload,
+    ]);
 
 async function setVisible(visible: boolean, minimized: boolean | null = null): Promise<void> {
   await act(async () => {
@@ -169,5 +178,148 @@ describe('the Applications route in the actual App (WI-1054)', () => {
     expect(cancelled).toBe(mockD5().trace.find((entry) => entry.kind === 'apps')?.id);
     await settleIpc();
     expect(mockD5().trace.filter((entry) => entry.kind === 'read-cancel').length).toBe(1);
+  });
+});
+
+describe('the Applications drill-in in the actual App (WI-1058)', () => {
+  test('a row opens exactly that registration; the workload pick and pods are its own identity', async () => {
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await user.click(screen.getByRole('button', { name: 'Applications' }));
+    await screen.findByRole('table', { name: 'Applications' });
+    // The row's registration name is the accessible control; opening it asks for that
+    // registration alone (no workload pick yet).
+    await user.click(screen.getByRole('button', { name: 'api-prod' }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'api-prod' })).toBeDefined();
+    await until('the status read rides the shown tab’s owner', () => count('app_status') === 1);
+    await settleIpc();
+    // Three workloads: the registration-alone read answers the typed chooser, and no pods
+    // are claimed.
+    expect(screen.getByRole('heading', { name: 'Choose a workload' })).toBeDefined();
+    expect(screen.queryByRole('table', { name: 'Pods' })).toBeNull();
+    // Choosing a workload is a new identity: the same registration, that exact pick.
+    await user.click(screen.getByRole('button', { name: 'Read api' }));
+    await until('the pick is on the wire', () => count('app_status') === 2);
+    await settleIpc();
+    // The CR phase and the pods, in the kubelet's own words — including the crash-looping
+    // pod's waiting reason, readiness out of its own denominator, and its restart count.
+    expect(screen.getByText('The inner Application CR’s phase: Ready.')).toBeDefined();
+    const pods = screen.getByRole('table', { name: 'Pods' });
+    expect(within(pods).getByRole('cell', { name: 'api-5xq1' })).toBeDefined();
+    expect(within(pods).getByRole('cell', { name: 'api-9zr4' })).toBeDefined();
+    expect(within(pods).getByText('2/2')).toBeDefined();
+    expect(within(pods).getByText('0/2')).toBeDefined();
+    expect(within(pods).getByText('CrashLoopBackOff')).toBeDefined();
+    expect(within(pods).getByText('7')).toBeDefined();
+    // The whole ask sequence: exactly the target, the registration, and each pick (null
+    // first — the registration alone).
+    expect(appStatusSelectors()).toEqual([
+      ['prod-eu', 'api-prod', null],
+      ['prod-eu', 'api-prod', 'api'],
+    ]);
+    // ONE allocator across list and drill-in: no read id ever repeats.
+    const ids = mockD5().trace.map((entry) => entry.id);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  test('back returns to the same list; another registration and pick never answer for the first', async () => {
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await user.click(screen.getByRole('button', { name: 'Applications' }));
+    await screen.findByRole('table', { name: 'Applications' });
+    await user.click(screen.getByRole('button', { name: 'web-prod' }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'web-prod' })).toBeDefined();
+    await settleIpc();
+    // The other registration's facts are nowhere: web-prod's page is its own.
+    expect(screen.queryByRole('cell', { name: 'api-5xq1' })).toBeNull();
+    expect(screen.getByRole('heading', { name: 'Choose a workload' })).toBeDefined();
+    // Back is the page's own visible control; the list returns with its rows.
+    await user.click(screen.getByRole('button', { name: 'Back to applications' }));
+    expect(await screen.findByRole('table', { name: 'Applications' })).toBeDefined();
+    expect(screen.getByRole('button', { name: 'api-prod' })).toBeDefined();
+    // A different registration opens its own identity — never the first one's answer.
+    await user.click(screen.getByRole('button', { name: 'api-prod' }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'api-prod' })).toBeDefined();
+    await settleIpc();
+    const facts = await screen.findByRole('table', { name: 'Registration facts of api-prod' });
+    // A fact unique to api-prod's own row: its repo, as the projection renders it.
+    expect(within(facts).getByRole('cell', { name: 'ssh://git.example/acme/api' })).toBeDefined();
+    expect(screen.queryByRole('table', { name: 'Pods' })).toBeNull();
+    // The same registration, a first pick: pods arrive. Then a second pick: a new identity
+    // whose honest empty never shows the first pick's pods.
+    await user.click(screen.getByRole('button', { name: 'Read api' }));
+    expect(await screen.findByRole('table', { name: 'Pods' })).toBeDefined();
+    expect(screen.getByRole('cell', { name: 'api-5xq1' })).toBeDefined();
+    await user.click(screen.getByRole('button', { name: 'Read api-worker' }));
+    await until('the second pick answers', () => count('app_status') >= 4);
+    await settleIpc();
+    expect(screen.getByRole('table', { name: 'Pods' })).toBeDefined();
+    expect(
+      screen.getByText(
+        'The read succeeded and listed no pods: the workload’s selector matched none.',
+      ),
+    ).toBeDefined();
+    expect(screen.queryByRole('cell', { name: 'api-5xq1' })).toBeNull();
+    // Every ask named its exact registration and pick, in the order the reader made them.
+    expect(appStatusSelectors()).toEqual([
+      ['prod-eu', 'web-prod', null],
+      ['prod-eu', 'api-prod', null],
+      ['prod-eu', 'api-prod', 'api'],
+      ['prod-eu', 'api-prod', 'api-worker'],
+    ]);
+  });
+
+  test('going back cancels the held drill-in read once, through the existing read_cancel', async () => {
+    installMockIpc({ opDelayMs: 0, holdReads: ['app-status'] });
+    interceptInvoke();
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await user.click(screen.getByRole('button', { name: 'Applications' }));
+    await screen.findByRole('table', { name: 'Applications' });
+    await user.click(screen.getByRole('button', { name: 'web-prod' }));
+    await until('the drill-in read is held', () => count('app_status') === 1);
+    await settleIpc();
+    expect(mockD5().trace.some((entry) => entry.kind === 'read-cancel')).toBe(false);
+    await user.click(screen.getByRole('button', { name: 'Back to applications' }));
+    await until('the held drill-in read cancels on the back', () =>
+      mockD5().trace.some((entry) => entry.kind === 'read-cancel'),
+    );
+    const appStatus = mockD5().trace.find((entry) => entry.kind === 'app-status')?.id;
+    expect(mockD5().trace.find((entry) => entry.kind === 'read-cancel')?.id).toBe(appStatus);
+    await settleIpc();
+    expect(mockD5().trace.filter((entry) => entry.kind === 'read-cancel').length).toBe(1);
+  });
+
+  test('a refused drill-in read is its own couldn’t-read panel; Retry re-asks the same identity', async () => {
+    installMockIpc({ opDelayMs: 0, holdReads: ['app-status'] });
+    interceptInvoke();
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await user.click(screen.getByRole('button', { name: 'Applications' }));
+    await screen.findByRole('table', { name: 'Applications' });
+    await user.click(screen.getByRole('button', { name: 'api-prod' }));
+    await until('the drill-in read is held', () => count('app_status') === 1);
+    const id = mockD5().trace.find((entry) => entry.kind === 'app-status')?.id;
+    expect(id).toBeDefined();
+    mockD5().pendingReads.get(Number(id))?.settle({
+      kind: 'refusal',
+      reason: 'synthetic status refusal',
+    });
+    expect(await screen.findByRole('heading', { name: 'Couldn’t read prod-eu' })).toBeDefined();
+    expect(screen.getByText('synthetic status refusal')).toBeDefined();
+    // Retry is this drill-in's own guarded refresh: the same identity, asked again.
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    await until('the retry asks again', () => count('app_status') >= 2);
+    await settleIpc();
+    expect(
+      appStatusSelectors().every(
+        ([target, registration]) => target === 'prod-eu' && registration === 'api-prod',
+      ),
+    ).toBe(true);
+    expect(appStatusSelectors().every(([, , workload]) => workload === null)).toBe(true);
   });
 });

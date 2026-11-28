@@ -258,6 +258,10 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > implement yet. The Notifications view and unread bell are connected to the native inbox,
 > including read/unread controls and filters. Target tabs now show Overview, Nodes and Platform
 > through the native read commands, with live/manual refresh and native window-visibility gates.
+> In **Applications**, select a registration to see its Argo CD sync and health, then choose a
+> workload to see its reported phase, pod readiness and restarts. These are separate observations:
+> a workload can report `Ready` while a pod is restarting. If the account cannot list pods,
+> the registration and any available workload status remain visible.
 > Each Target page also has a Notifications switch backed by its saved native preference;
 > native handler and mounted Shell tests cover saving and reading it back. Each target's pulse
 > is shown natively too: a status dot on the target's card and beside its tab, plus a badge

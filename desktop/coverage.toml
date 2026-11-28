@@ -37,7 +37,7 @@ status = "planned"
 slice = "D.6"
 
 [leaf."app status"]
-status = "planned"
+action = "app.status"
 slice = "D.6"
 
 [leaf."app unpin"]

@@ -1,0 +1,572 @@
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// The registration status page (WI-1058) against typed literals: the read gates the body
+// exactly as the list page's does — pending, rejected, the whole ClusterReach, a reached
+// `missing` — and the found answer's facts are worded with the list's projection, its
+// siblings in their three typed shapes, and the carried child read (or its typed why) in
+// its own place. Partial child facts stay partial (a refused CR read beside listed pods, a
+// refused pod read beside a read CR), a zero-pod list is its own honest zero, and the
+// workload picker is the host's wired ask — the buttons name the exact pick they would ask
+// with. No IPC anywhere: the screen takes its read as a prop.
+import { describe, expect, mock, test } from 'bun:test';
+import { render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import type { AppListRow } from '../../ipc/generated/AppListRow';
+import type { ClusterReach } from '../../ipc/generated/ClusterReach';
+import { H1_ACCESS_FIXTURES } from '../../ipc/generated/fixtures/h1-access';
+import type { LiveRead } from '../../ipc/generated/LiveRead';
+import type { NamedRegistration } from '../../ipc/generated/NamedRegistration';
+import type { RegistrationStatus } from '../../ipc/generated/RegistrationStatus';
+import type { UiError } from '../../ipc/generated/UiError';
+import type { WorkloadRef } from '../../ipc/generated/WorkloadRef';
+import type { AccessActions } from '../access/AccessState';
+import { AppStatusScreen, type AppStatusScreenProps } from './AppStatusScreen';
+
+const pack = H1_ACCESS_FIXTURES;
+const NOW = pack.at + 90_000;
+const CONTACT = pack.at - 90_000;
+
+const actions = (): AccessActions => ({
+  retry: mock(),
+  doctor: mock(),
+  openTarget: mock(),
+  toolchain: mock(),
+  security: mock(),
+});
+
+const ROW: AppListRow = {
+  name: 'web-prod',
+  env: 'production',
+  destinationNamespace: 'web',
+  workloads: 2,
+  repo: 'git.example/acme/web',
+  sync: 'Synced',
+  health: { source: 'bundle', fold: { worst: 'Healthy', worstCount: 2, total: 2, pinned: 0 } },
+};
+
+/** Two distinguishable workloads, one with a namespace, one without. */
+const WORKLOADS: WorkloadRef[] = [
+  { namespace: 'web', name: 'web' },
+  { namespace: null, name: 'web-worker' },
+];
+
+/** A found answer: the registration facts, the label, the bundle, and the carried child.
+ *  `application` is honoured as given — `null` is the legacy unlabelled case, `undefined`
+ *  falls back to the labelled default. */
+function found(
+  selected: RegistrationStatus['selected'],
+  overrides: Partial<{
+    row: AppListRow;
+    application: string | null;
+    workloads: WorkloadRef[];
+    siblings: RegistrationStatus['siblings'];
+  }> = {},
+): NamedRegistration {
+  return {
+    registration: 'found',
+    status: {
+      row: overrides.row ?? ROW,
+      application: 'application' in overrides ? (overrides.application as string | null) : 'web',
+      workloads: overrides.workloads ?? WORKLOADS,
+      siblings: overrides.siblings ?? { siblings: 'listed', rows: [] },
+      selected,
+    },
+  };
+}
+
+function readOf(
+  report: NamedRegistration | null,
+  reach: ClusterReach = pack.reaches.reached,
+): AppStatusScreenProps['read'] {
+  const value: LiveRead<NamedRegistration> = { reach, report, at: pack.at };
+  return { status: 'ready', value };
+}
+
+function renderStatus(
+  read: AppStatusScreenProps['read'],
+  props: Partial<AppStatusScreenProps> = {},
+) {
+  return render(
+    <AppStatusScreen
+      target="prod-eu"
+      registration="web-prod"
+      workload={null}
+      lastContact={CONTACT}
+      now={NOW}
+      actions={actions()}
+      read={read}
+      fetching={false}
+      polling={false}
+      lastReadAt={pack.at}
+      refreshOpen={false}
+      onBack={mock()}
+      onChooseWorkload={mock()}
+      {...props}
+    />,
+  );
+}
+
+describe('AppStatusScreen — the read gates the body (B78)', () => {
+  test('a pending read that is fetching is the reading panel, named for this registration', () => {
+    renderStatus({ status: 'pending' }, { fetching: true, polling: true });
+    expect(screen.getByRole('heading', { name: 'Reading web-prod…' })).toBeDefined();
+    expect(screen.queryByRole('table')).toBeNull();
+  });
+
+  test('truly idle and never read invites the Refresh by name, and claims no read', () => {
+    renderStatus({ status: 'pending' }, { refreshOpen: true });
+    expect(screen.getByRole('heading', { name: 'Not read yet' })).toBeDefined();
+  });
+
+  test('a rejected read is the couldn’t-read panel, never dressed up as a reach', () => {
+    const error: UiError = {
+      code: null,
+      message: 'synthetic refusal',
+      help: null,
+      causes: [],
+      fields: {},
+    };
+    renderStatus({ status: 'error', error });
+    expect(screen.getByRole('heading', { name: 'Couldn’t read prod-eu' })).toBeDefined();
+    expect(screen.getByText('synthetic refusal')).toBeDefined();
+  });
+
+  test('a non-reached cluster is its access panel: no facts, no table', () => {
+    renderStatus(readOf(null, pack.reaches.unreachable));
+    expect(screen.getByRole('heading', { name: 'Can’t reach prod-eu' })).toBeDefined();
+    expect(screen.queryByRole('table')).toBeNull();
+  });
+
+  test('a reached read with no report is an honest gap, never a no-match claim', () => {
+    renderStatus(readOf(null));
+    expect(
+      screen.getByRole('heading', { name: 'No registration status in this read' }),
+    ).toBeDefined();
+  });
+
+  test('the typed missing answer is its own panel: a reached no-match, no other registration', () => {
+    renderStatus(readOf({ registration: 'missing' }));
+    expect(screen.getByRole('heading', { name: 'Nothing answers for “web-prod”' })).toBeDefined();
+    expect(screen.queryByRole('table')).toBeNull();
+  });
+
+  test('Back is a real visible control and calls the host’s back', async () => {
+    const onBack = mock();
+    const user = userEvent.setup();
+    renderStatus(readOf({ registration: 'missing' }), { onBack });
+    await user.click(screen.getByRole('button', { name: 'Back to applications' }));
+    expect(onBack).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('AppStatusScreen — the found answer’s own facts', () => {
+  test('the registration row, the label, and the sibling scope in its own words', () => {
+    renderStatus(
+      readOf(
+        found(
+          { selected: 'not_asked', why: { why: 'not_synced' } },
+          {
+            application: null,
+            siblings: { siblings: 'unlabelled' },
+          },
+        ),
+      ),
+    );
+    const facts = screen.getByRole('table', { name: 'Registration facts of web-prod' });
+    expect(within(facts).getByText('production')).toBeDefined();
+    expect(within(facts).getByText('web')).toBeDefined();
+    expect(within(facts).getByText('Healthy')).toBeDefined();
+    expect(
+      within(facts).getByText('none — a legacy registration (no application label)'),
+    ).toBeDefined();
+    expect(
+      screen.getByText(
+        'This registration carries no application label, so it has no sibling scope: nothing else was asked, and nothing is implied.',
+      ),
+    ).toBeDefined();
+  });
+
+  test('the sibling scope’s listed rows are their own table; an empty list is a fact', () => {
+    renderStatus(
+      readOf({
+        registration: 'found',
+        status: {
+          row: ROW,
+          application: 'web',
+          workloads: WORKLOADS,
+          siblings: {
+            siblings: 'listed',
+            rows: [{ ...ROW, name: 'web-staging', env: 'staging' }],
+          },
+          selected: { selected: 'not_asked', why: { why: 'not_synced' } },
+        },
+      }),
+    );
+    const siblings = screen.getByRole('table', { name: 'Sibling registrations' });
+    expect(within(siblings).getByText('web-staging')).toBeDefined();
+    expect(within(siblings).getByText('staging')).toBeDefined();
+  });
+
+  test('a refused sibling scope is said beside the primary’s facts, never folded into them', () => {
+    renderStatus(
+      readOf({
+        registration: 'found',
+        status: {
+          row: ROW,
+          application: 'web',
+          workloads: WORKLOADS,
+          siblings: { siblings: 'unavailable', reason: 'forbidden' },
+          selected: { selected: 'not_asked', why: { why: 'not_synced' } },
+        },
+      }),
+    );
+    expect(
+      screen.getByText(
+        'The other registrations of this application could not be read — the account may not read it. The facts above stay as they were read.',
+      ),
+    ).toBeDefined();
+    expect(screen.getByRole('table', { name: 'Registration facts of web-prod' })).toBeDefined();
+  });
+
+  test('the workload picker names the exact picks; the ask goes to the host wired here', async () => {
+    const onChooseWorkload = mock();
+    const user = userEvent.setup();
+    renderStatus(
+      readOf(
+        found({
+          selected: 'not_asked',
+          why: { why: 'choose_workload', available: ['web', 'web-worker'] },
+        }),
+      ),
+      { onChooseWorkload },
+    );
+    await user.click(screen.getByRole('button', { name: 'Read web-worker' }));
+    expect(onChooseWorkload).toHaveBeenCalledWith('web-worker');
+    expect(screen.getByRole('heading', { name: 'Choose a workload' })).toBeDefined();
+    // The chooser's why is plain user copy, worded as the typed answer's own.
+    expect(
+      screen.getByText(
+        'This registration deploys 2 workloads. Choose a workload above to see its CR phase and its pods.',
+      ),
+    ).toBeDefined();
+  });
+
+  test('a workload with no resolvable namespace says so, and is still a pick', () => {
+    renderStatus(
+      readOf(found({ selected: 'not_asked', why: { why: 'choose_workload', available: ['web'] } })),
+    );
+    expect(screen.getByText('namespace unknown')).toBeDefined();
+  });
+
+  test('the carried workload read: the CR phase verbatim and the pods in the kubelet’s words', () => {
+    renderStatus(
+      readOf(
+        found(
+          {
+            selected: 'read',
+            detail: {
+              workload: { namespace: 'web', name: 'web' },
+              cr: { cr: 'found', phase: 'Ready' },
+              pods: {
+                kind: 'listed',
+                pods: [
+                  {
+                    name: 'web-7d9f',
+                    phase: 'Running',
+                    ready: 1,
+                    containers: 1,
+                    restarts: 0,
+                    waiting: null,
+                  },
+                  {
+                    name: 'web-k2vm',
+                    phase: null,
+                    ready: 0,
+                    containers: null,
+                    restarts: 4,
+                    waiting: 'CrashLoopBackOff',
+                  },
+                ],
+              },
+            },
+          },
+          { row: { ...ROW, name: 'web-prod' } },
+        ),
+      ),
+    );
+    expect(screen.getByText('The inner Application CR’s phase: Ready.')).toBeDefined();
+    const pods = screen.getByRole('table', { name: 'Pods' });
+    expect(within(pods).getByText('web-7d9f')).toBeDefined();
+    expect(within(pods).getByText('web-k2vm')).toBeDefined();
+    // Readiness out of the kubelet's own denominator; an absent denominator is `?`, never 1.
+    expect(within(pods).getByText('1/1')).toBeDefined();
+    expect(within(pods).getByText('0/?')).toBeDefined();
+    expect(within(pods).getByText('CrashLoopBackOff')).toBeDefined();
+    expect(within(pods).getByText('4')).toBeDefined();
+    // A phase the kubelet has not written is the unmeasured dash, never an invented word.
+    const rows = within(pods).getAllByRole('row');
+    expect(rows.length).toBe(3); // header + two pods
+  });
+
+  test('a zero-pod list is its own honest zero, never a failure', () => {
+    renderStatus(
+      readOf(
+        found({
+          selected: 'read',
+          detail: {
+            workload: { namespace: 'web', name: 'web-worker' },
+            cr: { cr: 'found', phase: 'Ready' },
+            pods: { kind: 'listed', pods: [] },
+          },
+        }),
+      ),
+    );
+    expect(
+      screen.getByText(
+        'The read succeeded and listed no pods: the workload’s selector matched none.',
+      ),
+    ).toBeDefined();
+  });
+
+  test('a refused pod read is said beside the CR’s facts — partial stays partial', () => {
+    renderStatus(
+      readOf(
+        found({
+          selected: 'read',
+          detail: {
+            workload: { namespace: 'web', name: 'web' },
+            cr: { cr: 'found', phase: 'Ready' },
+            pods: { kind: 'failed', reason: 'forbidden' },
+          },
+        }),
+      ),
+    );
+    expect(screen.getByText('The inner Application CR’s phase: Ready.')).toBeDefined();
+    expect(
+      screen.getByText(
+        'The pod read was refused — the account may not read it. The CR’s facts above stand.',
+      ),
+    ).toBeDefined();
+    expect(screen.queryByRole('table', { name: 'Pods' })).toBeNull();
+  });
+
+  test('a refused CR read is said beside the pods’ facts; a missing CR is its own fact', () => {
+    renderStatus(
+      readOf(
+        found({
+          selected: 'read',
+          detail: {
+            workload: { namespace: 'web', name: 'web' },
+            cr: { cr: 'failed', reason: 'unauthorized' },
+            pods: {
+              kind: 'listed',
+              pods: [
+                {
+                  name: 'web-7d9f',
+                  phase: 'Running',
+                  ready: 1,
+                  containers: 1,
+                  restarts: 0,
+                  waiting: null,
+                },
+              ],
+            },
+          },
+        }),
+      ),
+    );
+    expect(
+      screen.getByText(
+        'The CR read was refused — the credentials were refused. The pods’ own facts below, if any, are independent of it.',
+      ),
+    ).toBeDefined();
+    expect(screen.getByRole('table', { name: 'Pods' })).toBeDefined();
+  });
+
+  test('a missing inner CR says so and never invents a phase', () => {
+    renderStatus(
+      readOf(
+        found({
+          selected: 'read',
+          detail: {
+            workload: { namespace: 'web', name: 'web' },
+            cr: { cr: 'missing' },
+            pods: { kind: 'listed', pods: [] },
+          },
+        }),
+      ),
+    );
+    expect(
+      screen.getByText(
+        'The exact inner Application CR was not found where this workload resolves — it may be unsynced or removed. The pods’ own facts below, if any, are independent of it.',
+      ),
+    ).toBeDefined();
+  });
+
+  test('the bundle’s only reported workload read without an explicit pick says exactly that', () => {
+    renderStatus(
+      readOf(
+        found(
+          {
+            selected: 'read',
+            detail: {
+              workload: { namespace: 'web', name: 'web' },
+              cr: { cr: 'found', phase: 'Ready' },
+              pods: { kind: 'listed', pods: [] },
+            },
+          },
+          { workloads: [{ namespace: 'web', name: 'web' }] },
+        ),
+      ),
+    );
+    expect(
+      screen.getByRole('heading', {
+        name: 'Workload web — the bundle’s only reported workload, read without an explicit pick',
+      }),
+    ).toBeDefined();
+  });
+
+  test('the typed whys of a child read that did not run: unsynced, unknown pick, unknown namespace, wrong identity', () => {
+    const unsynced = render(
+      <AppStatusScreen
+        target="prod-eu"
+        registration="docs-prod"
+        workload={null}
+        lastContact={CONTACT}
+        now={NOW}
+        actions={actions()}
+        read={readOf(
+          found(
+            { selected: 'not_asked', why: { why: 'not_synced' } },
+            {
+              row: { ...ROW, name: 'docs-prod', workloads: null },
+              application: null,
+              workloads: [],
+            },
+          ),
+        )}
+        fetching={false}
+        polling={false}
+        lastReadAt={pack.at}
+        refreshOpen={false}
+        onBack={mock()}
+        onChooseWorkload={mock()}
+      />,
+    );
+    expect(unsynced.getByRole('heading', { name: 'No workload to read yet' })).toBeDefined();
+    // Zero reported refs are worded as a report, never as a sync verdict.
+    expect(
+      unsynced.getByText(
+        'No AppRafter workloads were reported for this registration, so there is nothing to pick: no CR was read and no pods were asked for.',
+      ),
+    ).toBeDefined();
+    unsynced.unmount();
+
+    const unknownPick = render(
+      <AppStatusScreen
+        target="prod-eu"
+        registration="web-prod"
+        workload="ghost"
+        lastContact={CONTACT}
+        now={NOW}
+        actions={actions()}
+        read={readOf(
+          found({
+            selected: 'not_asked',
+            why: { why: 'unknown_workload', asked: 'ghost', available: ['web', 'web-worker'] },
+          }),
+        )}
+        fetching={false}
+        polling={false}
+        lastReadAt={pack.at}
+        refreshOpen={false}
+        onBack={mock()}
+        onChooseWorkload={mock()}
+      />,
+    );
+    expect(
+      unknownPick.getByRole('heading', { name: 'The picked workload is not this registration’s' }),
+    ).toBeDefined();
+    unknownPick.unmount();
+
+    const noNamespace = render(
+      <AppStatusScreen
+        target="prod-eu"
+        registration="web-prod"
+        workload="web-worker"
+        lastContact={CONTACT}
+        now={NOW}
+        actions={actions()}
+        read={readOf(
+          found({
+            selected: 'not_asked',
+            why: { why: 'namespace_unknown', name: 'web-worker' },
+          }),
+        )}
+        fetching={false}
+        polling={false}
+        lastReadAt={pack.at}
+        refreshOpen={false}
+        onBack={mock()}
+        onChooseWorkload={mock()}
+      />,
+    );
+    expect(
+      noNamespace.getByRole('heading', {
+        name: 'Workload “web-worker” has no resolvable namespace',
+      }),
+    ).toBeDefined();
+    noNamespace.unmount();
+
+    const wrongIdentity = render(
+      <AppStatusScreen
+        target="prod-eu"
+        registration="web-prod"
+        workload="web"
+        lastContact={CONTACT}
+        now={NOW}
+        actions={actions()}
+        read={readOf(
+          found({
+            selected: 'not_asked',
+            why: { why: 'invalid_identity', name: 'someone-elses', namespace: 'other' },
+          }),
+        )}
+        fetching={false}
+        polling={false}
+        lastReadAt={pack.at}
+        refreshOpen={false}
+        onBack={mock()}
+        onChooseWorkload={mock()}
+      />,
+    );
+    expect(
+      wrongIdentity.getByRole('heading', { name: 'The cluster answered a different identity' }),
+    ).toBeDefined();
+    wrongIdentity.unmount();
+  });
+
+  test('the picked workload’s ask is done: its button says so and does not re-ask', async () => {
+    const onChooseWorkload = mock();
+    const user = userEvent.setup();
+    renderStatus(
+      readOf(
+        found({
+          selected: 'read',
+          detail: {
+            workload: { namespace: 'web', name: 'web' },
+            cr: { cr: 'found', phase: 'Ready' },
+            pods: { kind: 'listed', pods: [] },
+          },
+        }),
+      ),
+      { workload: 'web', onChooseWorkload },
+    );
+    const done = screen.getByRole('button', { name: 'Selected: web' });
+    expect((done as HTMLButtonElement).disabled).toBe(true);
+    await user.click(done);
+    expect(onChooseWorkload).not.toHaveBeenCalled();
+    // The other pick is still a real ask.
+    await user.click(screen.getByRole('button', { name: 'Read web-worker' }));
+    expect(onChooseWorkload).toHaveBeenCalledWith('web-worker');
+  });
+});

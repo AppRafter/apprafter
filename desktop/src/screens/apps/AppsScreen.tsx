@@ -17,10 +17,13 @@
 // The filters are this page's local, factual view of the rows it was given: a name
 // substring, the environments the rows themselves name, and the pins the shared bundle
 // fold carries. They make no call and hide nothing from the honest states above. There is
-// no action menu, no clickable row and no drill-down: per-application details are WI-1051,
-// and this page advertises none of it. No query, no effect, no transport, no clock of its
-// own; the optional `liveControl` is a header slot the host injects.
+// no action menu and no write anywhere; the rows' ONE control is the registration-name
+// button the host may wire (WI-1058) — a read-only jump to that registration's own status
+// page, nothing else. Without it (pure tests, unwired hosts) the cell is plain text.
+// No query, no effect, no transport, no clock of its own; the optional `liveControl` is a
+// header slot the host injects.
 import { type ReactNode, useId, useState } from 'react';
+import { Button } from '../../components/Button';
 import { ChipSelect } from '../../components/ChipSelect';
 import { type DataColumn, DataTable, type SortState } from '../../components/DataTable';
 import { SpinnerGapIcon } from '../../components/icons';
@@ -64,12 +67,20 @@ export interface AppsScreenProps {
   readonly lastReadAt: number | null;
   /** The manual Refresh can actually start a read now (gates open, owner alive, unblocked). */
   readonly refreshOpen: boolean;
+  /**
+   * The row's one affordance (WI-1058): the host's open of a registration's own status page.
+   * Wired, each named row's name cell is a real button carrying the registration's name;
+   * a nameless row navigates nowhere and stays its honest `?`. Absent, the cell is plain
+   * text — the page advertises no jump it cannot make.
+   */
+  readonly onOpenRegistration?: (registration: string) => void;
   /** A header action slot the host injects; absent, it invents no Live state. */
   readonly liveControl?: ReactNode;
 }
 
-/** The health cell's one tone, from the verdict's own words — never a re-derivation. */
-function healthTone(health: AppListHealth): Tone {
+/** The health cell's one tone, from the verdict's own words — never a re-derivation.
+ *  Exported for the drill-in (WI-1058), which words its facts with the same projection. */
+export function healthTone(health: AppListHealth): Tone {
   const words = health.source === 'bundle' ? health.fold.worst : health.status;
   if (words === 'Healthy') return 'ok';
   if (words === 'Degraded' || words === 'Missing') return 'err';
@@ -85,14 +96,16 @@ function bundleWords(fold: BundleHealth): string {
   return cell;
 }
 
-/** The typed verdict's words; a registration Argo CD has not health-checked is Unknown. */
-function healthWords(health: AppListHealth): string {
+/** The typed verdict's words; a registration Argo CD has not health-checked is Unknown.
+ *  Exported for the drill-in (WI-1058), which words its facts with the same projection. */
+export function healthWords(health: AppListHealth): string {
   if (health.source === 'bundle') return bundleWords(health.fold);
   return health.status ?? 'Unknown';
 }
 
-/** The unmeasured marker this repo already uses — never 0, which would read as broken. */
-const UNMEASURED = '—';
+/** The unmeasured marker this repo already uses — never 0, which would read as broken.
+ *  Exported for the drill-in (WI-1058). */
+export const UNMEASURED = '—';
 
 const UNMEASURED_NOTE =
   '— means not measured: Argo CD has not synced that registration once, so there is no workload count. It is not zero.';
@@ -101,8 +114,9 @@ const UNMEASURED_NOTE =
 const HEALTH_NOTE =
   "HEALTH is Argo CD's verdict on each registration's Application CRs — it does not see pod state.";
 
-/** The env a row names, as the CLI words it: `(base)` for a base-only deploy. */
-const envCell = (row: AppListRow): string => row.env ?? '(base)';
+/** The env a row names, as the CLI words it: `(base)` for a base-only deploy.
+ *  Exported for the drill-in (WI-1058), which words its facts with the same projection. */
+export const envCell = (row: AppListRow): string => row.env ?? '(base)';
 
 /**
  * The rows the local filters keep, and nothing else: a name substring (case-insensitive,
@@ -135,59 +149,83 @@ function envOptions(rows: readonly AppListRow[]): string[] {
   return seen;
 }
 
-const COLUMNS: readonly DataColumn<AppListRow>[] = [
-  {
-    id: 'name',
-    header: 'Registration',
-    sortValue: (row) => row.name,
-    cell: (row) => row.name ?? '?',
-  },
-  {
-    id: 'env',
-    header: 'Environment',
-    sortValue: (row) => row.env,
-    cell: (row) => envCell(row),
-  },
-  {
-    id: 'namespace',
-    header: 'Namespace',
-    sortValue: (row) => row.destinationNamespace,
-    cell: (row) => row.destinationNamespace ?? '?',
-  },
-  {
-    id: 'workloads',
-    header: 'Workloads',
-    align: 'end',
-    width: '96px',
-    sortValue: (row) => row.workloads,
-    cell: (row) => (row.workloads === null ? UNMEASURED : String(row.workloads)),
-  },
-  {
-    id: 'sync',
-    header: 'Sync',
-    sortValue: (row) => row.sync,
-    cell: (row) => row.sync ?? 'Unknown',
-  },
-  {
-    id: 'health',
-    header: 'Health',
-    // No sortValue: a rank over Argo's own words would be a verdict of our own.
-    cell: (row) => {
-      const words = healthWords(row.health);
-      return (
-        <StatusPill tone={healthTone(row.health)} dot size={20}>
-          {words}
-        </StatusPill>
-      );
+/**
+ * The columns; the name cell carries the row's one affordance where the host wired an open
+ * (WI-1058): a real button whose accessible name is the registration's own name. A null
+ * name is no navigation — it stays the honest `?`, and no button is rendered for it.
+ */
+function columnsFor(
+  onOpen: ((registration: string) => void) | undefined,
+): readonly DataColumn<AppListRow>[] {
+  return [
+    {
+      id: 'name',
+      header: 'Registration',
+      sortValue: (row) => row.name,
+      cell: (row) => {
+        const words = row.name ?? '?';
+        if (onOpen === undefined || row.name === null) return words;
+        const name = row.name;
+        return (
+          <Button variant="ghost" onClick={() => onOpen(name)}>
+            {words}
+          </Button>
+        );
+      },
     },
-  },
-];
+    {
+      id: 'env',
+      header: 'Environment',
+      sortValue: (row) => row.env,
+      cell: (row) => envCell(row),
+    },
+    {
+      id: 'namespace',
+      header: 'Namespace',
+      sortValue: (row) => row.destinationNamespace,
+      cell: (row) => row.destinationNamespace ?? '?',
+    },
+    {
+      id: 'workloads',
+      header: 'Workloads',
+      align: 'end',
+      width: '96px',
+      sortValue: (row) => row.workloads,
+      cell: (row) => (row.workloads === null ? UNMEASURED : String(row.workloads)),
+    },
+    {
+      id: 'sync',
+      header: 'Sync',
+      sortValue: (row) => row.sync,
+      cell: (row) => row.sync ?? 'Unknown',
+    },
+    {
+      id: 'health',
+      header: 'Health',
+      // No sortValue: a rank over Argo's own words would be a verdict of our own.
+      cell: (row) => {
+        const words = healthWords(row.health);
+        return (
+          <StatusPill tone={healthTone(row.health)} dot size={20}>
+            {words}
+          </StatusPill>
+        );
+      },
+    },
+  ];
+}
 
 /** The default sort names no sortable column: the rows stay in the order the cluster listed. */
 const CLUSTER_ORDER: SortState = { column: 'registration', direction: 'ascending' };
 
 /** The filters and the table: only a reached read with rows gets here. */
-function Table({ rows }: { rows: readonly AppListRow[] }) {
+function Table({
+  rows,
+  onOpen,
+}: {
+  rows: readonly AppListRow[];
+  onOpen: ((registration: string) => void) | undefined;
+}) {
   const [name, setName] = useState('');
   const [env, setEnv] = useState('all');
   const [pinnedOnly, setPinnedOnly] = useState(false);
@@ -232,7 +270,7 @@ function Table({ rows }: { rows: readonly AppListRow[] }) {
       </div>
       <DataTable<AppListRow>
         label="Applications"
-        columns={COLUMNS}
+        columns={columnsFor(onOpen)}
         rows={shown}
         rowKey={(row) =>
           `${row.name ?? '?'}/${row.destinationNamespace ?? '?'}/${row.env ?? ''}/${row.repo ?? ''}`
@@ -250,7 +288,13 @@ function Table({ rows }: { rows: readonly AppListRow[] }) {
 }
 
 /** The reached read's body: the honest empty, or the filters and the table. */
-function Rows({ rows }: { rows: AppListRow[] }) {
+function Rows({
+  rows,
+  onOpen,
+}: {
+  rows: AppListRow[];
+  onOpen: ((registration: string) => void) | undefined;
+}) {
   if (rows.length === 0) {
     // The healthy empty list — the read's own `[]`, never a filtered table and never a
     // stand-in for an access failure or an unmeasured count.
@@ -262,7 +306,7 @@ function Rows({ rows }: { rows: AppListRow[] }) {
       />
     );
   }
-  return <Table rows={rows} />;
+  return <Table rows={rows} onOpen={onOpen} />;
 }
 
 /** The page body, gated by the read exactly as the Overview's is by its status read. */
@@ -317,7 +361,7 @@ function Body(props: AppsScreenProps) {
       />
     );
   }
-  return <Rows rows={value.report} />;
+  return <Rows rows={value.report} onOpen={props.onOpenRegistration} />;
 }
 
 export function AppsScreen(props: AppsScreenProps): ReactNode {

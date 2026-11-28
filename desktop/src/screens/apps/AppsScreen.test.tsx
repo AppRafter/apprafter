@@ -224,6 +224,57 @@ describe('AppsScreen — the rows, in the CLI’s own cell words', () => {
     expect(screen.queryByRole('button', { name: 'Roll back' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Open' })).toBeNull();
   });
+
+  test('the wired open affordance (WI-1058): each named row is a real button carrying its name; a nameless row navigates nowhere', async () => {
+    const onOpen = mock();
+    const user = userEvent.setup();
+    render(
+      <AppsScreen
+        target="prod-eu"
+        lastContact={CONTACT}
+        now={NOW}
+        actions={actions()}
+        read={readOf(ROWS)}
+        fetching={false}
+        polling={false}
+        lastReadAt={pack.at}
+        refreshOpen={false}
+        onOpenRegistration={onOpen}
+      />,
+    );
+    await user.click(screen.getByRole('button', { name: 'web-prod' }));
+    expect(onOpen).toHaveBeenCalledWith('web-prod');
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    // Still no action menu: the name button is the row's only control, and a null name is
+    // the honest `?` — no navigation is advertised for it.
+    render(
+      <AppsScreen
+        target="prod-eu"
+        lastContact={CONTACT}
+        now={NOW}
+        actions={actions()}
+        read={readOf([
+          {
+            name: null,
+            env: null,
+            destinationNamespace: 'docs',
+            workloads: null,
+            repo: null,
+            sync: null,
+            health: { source: 'registration', status: null },
+          },
+        ])}
+        fetching={false}
+        polling={false}
+        lastReadAt={pack.at}
+        refreshOpen={false}
+        onOpenRegistration={onOpen}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: '?' })).toBeNull();
+    expect(screen.getByRole('cell', { name: '?' })).toBeDefined();
+    expect(screen.queryByRole('button', { name: 'Actions' })).toBeNull();
+  });
 });
 
 describe('AppsScreen — the local filters are facts over the answered rows', () => {
