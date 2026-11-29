@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
-// The Add-application wizard's Registration step (WI-1082): the logical application name
-// (the `apprafter.io/application` label), the destination namespace, the optional
-// per-environment deploy, the AppProject and the credential-coverage gate — the fields a
-// registration is made of, each explicit, none derived behind the operator's back. A
-// remote-only registration is not labelled validated locally and needs no local
-// manifest: nothing here checks a checkout, a cluster or a credential, and nothing
-// registers — Review only asks the owner for the review/execute path (WI-1075).
+// The Add-application wizard's Registration step (WI-1082, manifest-aware in WI-1088):
+// the logical application name (the `apprafter.io/application` label), the destination
+// namespace, the optional per-environment deploy, the AppProject and the
+// credential-coverage gate — the fields a registration is made of, each explicit, none
+// derived behind the operator's back. The one local read's manifest half may have
+// answered (WI-1088): a detected namespace shows as the field's observed origin, and
+// the workload's declared environments show as the deploy picker's real options —
+// both still operator-owned, a typed value never overwritten. Nothing here checks a
+// checkout, a cluster or a credential, and nothing registers — Review only asks the
+// owner for the review/execute path (WI-1075); nothing here says "validated": a
+// namespace read is a picker fact, not an app validation.
 import { ChoiceCardGroup } from '../../../components/ChoiceCardGroup';
 import { TextField } from '../../../components/TextField';
 import {
@@ -15,6 +19,7 @@ import {
   type CoverageGate,
   dnsNameMessage,
   dnsNameProblem,
+  type FieldDraft,
 } from './model';
 import type { AddAppDraft, DraftField } from './state';
 
@@ -33,9 +38,28 @@ const GATE_DETAIL: Record<CoverageGate, string> = {
   confirmed: 'Block a private repository until a GitValid credential covers it.',
 };
 
+/** Where a name-shaped field's value came from, when it did not come from the operator. */
+function nameHint(
+  field: FieldDraft,
+  problem: string | null,
+  observed: string,
+  fallback: string,
+): string {
+  if (problem !== null) return problem;
+  if (field.origin === 'observed') return observed;
+  if (field.origin === 'default') return `${fallback} (default).`;
+  return fallback;
+}
+
 export function RegistrationStep({ draft, onText, onProject, onGate }: RegistrationStepProps) {
   const nameProblem = dnsNameProblem(draft.logicalName.text.trim());
   const namespaceProblem = dnsNameProblem(draft.namespace.text.trim());
+  // The manifest half's picker facts, when the read answered with facts: the declared
+  // environments are the deploy picker's options — empty means base-only, said as such.
+  const manifestFacts =
+    draft.manifest.status === 'read' && draft.manifest.read.kind === 'facts'
+      ? draft.manifest.read.facts
+      : null;
   return (
     <>
       <TextField
@@ -43,11 +67,12 @@ export function RegistrationStep({ draft, onText, onProject, onGate }: Registrat
         value={draft.logicalName.text}
         placeholder="acme-app"
         aria-invalid={nameProblem !== null && draft.logicalName.text !== '' ? true : undefined}
-        hint={
-          draft.logicalName.origin === 'observed'
-            ? (dnsNameMessage(nameProblem) ?? 'From the checkout (git).')
-            : (dnsNameMessage(nameProblem) ?? 'The logical app every environment shares.')
-        }
+        hint={nameHint(
+          draft.logicalName,
+          dnsNameMessage(nameProblem),
+          'From the checkout (git).',
+          'The logical app every environment shares',
+        )}
         onChange={(value) => onText('logicalName', value)}
       />
       <TextField
@@ -55,7 +80,12 @@ export function RegistrationStep({ draft, onText, onProject, onGate }: Registrat
         value={draft.namespace.text}
         placeholder="apprafter"
         aria-invalid={namespaceProblem !== null && draft.namespace.text !== '' ? true : undefined}
-        hint={dnsNameMessage(namespaceProblem) ?? 'The namespace Argo CD creates and applies into.'}
+        hint={nameHint(
+          draft.namespace,
+          dnsNameMessage(namespaceProblem),
+          'From the manifest (cue).',
+          'The namespace Argo CD creates and applies into',
+        )}
         onChange={(value) => onText('namespace', value)}
       />
       <TextField
@@ -65,11 +95,42 @@ export function RegistrationStep({ draft, onText, onProject, onGate }: Registrat
         hint="Optional: a per-environment deploy; empty is the base deploy."
         onChange={(value) => onText('env', value)}
       />
+      {manifestFacts !== null && (
+        <fieldset className="choice-cards">
+          <legend className="eyebrow">Declared environments</legend>
+          {manifestFacts.environments.length === 0 ? (
+            <p className="field-hint" role="note">
+              The manifest declares no environments — a base-only deploy.
+            </p>
+          ) : (
+            <div className="choice-cards-grid" data-columns={3}>
+              {manifestFacts.environments.map((envName) => (
+                <label key={envName} className="choice-card">
+                  <input
+                    type="radio"
+                    className="sr-only"
+                    name="declared-environments"
+                    value={envName}
+                    checked={draft.env.text === envName}
+                    onChange={() => onText('env', envName)}
+                  />
+                  <span className="choice-card-label">{envName}</span>
+                </label>
+              ))}
+            </div>
+          )}
+          <p className="field-hint">From the manifest (cue); picking one fills the field.</p>
+        </fieldset>
+      )}
       <ChoiceCardGroup
         legend="AppProject"
         value={draft.project}
         options={PROJECT_CARDS.map((value) => ({ value, label: value }))}
-        hint="The AppProject the registration lands in."
+        hint={
+          draft.project === 'apps'
+            ? 'The AppProject the registration lands in; apps is the default.'
+            : 'The AppProject the registration lands in.'
+        }
         onChange={onProject}
       />
       <ChoiceCardGroup

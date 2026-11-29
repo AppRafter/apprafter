@@ -1,17 +1,24 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
-// The Add-application wizard's shared shapes (WI-1082): the exact editable arguments a
-// review request carries, the two choices a step offers (AppProject, coverage gate), the
-// checkout-facts port the owner plugs in, and the little validation a step does before it
-// lets Next on. This module runs nothing: no invoke, no opener, no filesystem — the shapes
-// are the component's own contract, deliberately NOT the IPC's (WI-1081 owns that client;
-// the route adapts it onto `SourceInspect`). Transport values are built only when Review
-// is pressed (`reviewArgsOf`); the wizard's draft keeps raw text, never these.
+// The Add-application wizard's shared shapes (WI-1082, wired to the real read in
+// WI-1088): the exact editable arguments a review request carries, the choices a step
+// offers (AppProject, coverage gate, the Git reachability probe), the owner's
+// source-inspection port — ONE folder's Git half beside its manifest half, each kept
+// apart, with the ask's own cancel — and the little validation a step does before it
+// lets Next on. This module runs nothing: no invoke, no opener, no filesystem — the
+// shapes are the component's own contract, deliberately NOT the IPC's (WI-1081 owns
+// that client; `adapter.ts` maps it onto `SourceInspect`). Transport values are built
+// only when Review is pressed (`reviewArgsOf`); the wizard's draft keeps raw text,
+// never these.
 //
-// The port's answer mirrors the core's checkout read (apps/source.rs) in meaning, not in
-// wire shape: `repo_url`/`name`/`revision`/`detached_head`/`relative_path` as the three
-// git children reported them, every absent fact `null` — never a guessed default — and a
-// read that could not happen at all (`no-git`, `unrunnable`) kept apart from an absent
-// origin, so a client never renders a tool failure as a fact about the checkout.
+// The port's Git answer mirrors the core's checkout read (apps/source.rs) in meaning,
+// not in wire shape; its manifest answer mirrors the core's selected-manifest read
+// (apps/manifest_source.rs). The two halves of one native read land whole and
+// together, but never fold into each other: a missing `cue` does not erase a Git
+// branch, and a missing Git does not erase the manifest's verdict. Every absent fact
+// is `null` — never a guessed default — and a read that could not happen at all is
+// kept apart from an absent fact, so a client never renders a tool failure as a fact
+// about the checkout or the manifest. None of this is app validation: a namespace
+// read is the pickers' preselect, never a 'manifest validated' claim.
 
 /** The AppProjects a registration may land in — the CLI wizard's three choices. */
 export const APP_PROJECTS = ['apps', 'platform', 'platform-providers'] as const;
@@ -26,10 +33,24 @@ export const SOURCE_KINDS = ['remote', 'local'] as const;
 export type SourceKind = (typeof SOURCE_KINDS)[number];
 
 /**
+ * The Git reachability choice the review carries (WI-1088): the CLI `app add`'s
+ * default probe — `git ls-remote` must answer before anything writes — against the
+ * explicit skip its `--no-ping` flag buys. The native review/execute adapter (the
+ * owner's, WI-1075) maps `skip` onto that flag; the choice reaches review as an
+ * editable argument, and the wizard itself never contacts a repository.
+ */
+export const GIT_PROBES = ['probe', 'skip'] as const;
+export type GitProbeChoice = (typeof GIT_PROBES)[number];
+
+/**
  * The exact editable arguments a review request carries — what the operator set on the
  * two steps, trimmed, and nothing else: no target (the route binds the target it opened
  * the wizard for), no derived Argo object name, no origin stamp. The review/execute path
- * (WI-1075) is the one that derives and writes.
+ * (WI-1075) is the one that derives and writes. The EXACT source selection rides too,
+ * so the owning route can validate it against the facts this wizard read: the mode,
+ * the selected checkout folder (`null` for the remote branch or no folder), the named
+ * remote the local read asked (`null` is the native `origin` default; always `null` on
+ * the remote branch), and the Git-check choice.
  */
 export interface AddAppReviewArgs {
   /** The repository Argo CD clones (`spec.source.repoURL`). */
@@ -48,6 +69,14 @@ export interface AddAppReviewArgs {
   readonly env: string | null;
   /** The coverage gate the operator chose for this registration. */
   readonly gate: CoverageGate;
+  /** Whether the native path runs the CLI's Git reachability probe before writing. */
+  readonly gitProbe: GitProbeChoice;
+  /** Where the source facts come from: a typed URL, or the local checkout. */
+  readonly sourceKind: SourceKind;
+  /** The exact selected checkout folder the facts were read for; `null` when remote. */
+  readonly localPath: string | null;
+  /** The named remote the local read asked; `null` is the `origin` default. */
+  readonly localRemote: string | null;
 }
 
 /** One checkout's observed git facts, as the port read them. Absent is `null`, never a guess. */
@@ -64,13 +93,13 @@ export interface CheckoutFacts {
   readonly relativePath: string | null;
 }
 
-/** Why no facts could be read at all — about the tool, never folded into absent facts. */
+/** Why no Git facts could be read at all — about the tool, never folded into absent facts. */
 export type CheckoutUnavailableWhy = 'no-git' | 'unrunnable';
 
 /**
- * The port's whole answer: the facts, or why the tool could not read. Cancellation is the
- * port's own affair — the wizard retires late answers by generation, so a port need not
- * cancel; a late answer simply lands nowhere.
+ * The Git half's whole answer: the facts, or why the tool could not read. A cancelled
+ * native read never becomes an answer here — it is the ask's rejection, and the
+ * generation rules drop it whole.
  */
 export type CheckoutRead =
   | { readonly kind: 'facts'; readonly facts: CheckoutFacts }
@@ -80,21 +109,83 @@ export type CheckoutRead =
       readonly detail?: string;
     };
 
+/** The manifest half's picker facts (WI-1079): the namespace preselect and the env options. */
+export interface ManifestFacts {
+  /**
+   * `metadata.namespace` of the workload, when the manifest declares one; `null`
+   * inherits the registration's destination namespace (ADR 0062).
+   */
+  readonly namespace: string | null;
+  /** `spec.environments` keys, sorted. EMPTY IS BASE-ONLY — a successful read, never a failure. */
+  readonly environments: readonly string[];
+}
+
+/** Why a present manifest cannot be read or evaluated — the wire's closed why, kebab-cased. */
+export type ManifestUnreadableWhy =
+  | 'link-out-of-selection'
+  | 'unreadable-input'
+  | 'empty-bundle'
+  | 'cue-unavailable'
+  | 'cue-failed'
+  | 'cue-timed-out';
+
+/** Why the manifest read could not run at all — a missing tool, an unusable selection. */
+export type ManifestUnavailableWhy = 'no-cue' | 'invalid-selection' | 'unreadable-folder';
+
 /**
- * The owner's source-inspection port (WI-1082): read ONE checkout directory's git facts.
- * The wizard calls it with the checkout path the operator entered, once per deliberate
- * read (leaving the field, choosing the local branch with a path already entered, Try
- * again) — never speculatively, never on a timer. The owner adapts the real client's read
- * (WI-1081) onto this; a test passes its own. No other filesystem or opener capability
- * crosses this boundary, in either direction.
+ * The manifest half's whole answer, kept apart from the Git half: the two picker facts,
+ * the three honest non-fact verdicts (`missing` — and ONLY it — may invite a scaffold;
+ * `no-workload` never does, the source is present; `unreadable` never does, nothing
+ * failed), or why the read could not run at all.
  */
-export type SourceInspect = (path: string) => Promise<CheckoutRead>;
+export type ManifestRead =
+  | { readonly kind: 'facts'; readonly facts: ManifestFacts }
+  | { readonly kind: 'missing' }
+  | { readonly kind: 'no-workload' }
+  | { readonly kind: 'unreadable'; readonly why: ManifestUnreadableWhy }
+  | { readonly kind: 'unavailable'; readonly why: ManifestUnavailableWhy };
+
+/**
+ * The whole typed answer of ONE inspection: the Git half beside the manifest half,
+ * never folded — each half stands on its own when the other could not answer.
+ */
+export interface SourceRead {
+  readonly git: CheckoutRead;
+  readonly manifest: ManifestRead;
+}
+
+/**
+ * One ask the wizard owns until its answer lands or the ask is retired. `cancel` is
+ * the port's own cancellation: the wizard calls it when the ask stops being current
+ * (a folder or remote edit, a source switch, a newer ask, the mount going away), and
+ * the port gives the native read's id up through the owner's `read_cancel`. A late
+ * answer of a cancelled ask is still dropped whole by the draft's generations.
+ */
+export interface SourceInspectAsk {
+  readonly answer: Promise<SourceRead>;
+  readonly cancel: () => void;
+}
+
+/**
+ * The owner's source-inspection port (WI-1082, made real in WI-1088): read ONE checkout
+ * directory — keyed by the exact folder and the named remote (`null` is the native
+ * `origin` default), once per deliberate read (leaving the field, choosing the local
+ * branch with a path already entered, Try again) — never speculatively, never on a
+ * timer. The owner adapts the real client's read (WI-1081) onto this; a test passes its
+ * own. No other filesystem or opener capability crosses this boundary, in either
+ * direction.
+ */
+export type SourceInspect = (path: string, remote: string | null) => SourceInspectAsk;
 
 /** What a wizard field remembers about its text: the value, and who last set it. */
 export interface FieldDraft {
   readonly text: string;
-  /** `untouched`: never written; `operator`: typed by hand; `observed`: from the checkout. */
-  readonly origin: 'untouched' | 'operator' | 'observed';
+  /**
+   * `untouched`: never written; `operator`: typed by hand; `observed`: from the
+   * checkout or the manifest; `default`: the CLI's standing default for a remote
+   * input, prefilled and editable — clearly a default, never an observed fact.
+   */
+  readonly origin: 'untouched' | 'operator' | 'observed' | 'default';
 }
 
 const DNS_LABEL = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
@@ -133,6 +224,22 @@ export const repoUrlProblem = (value: string): 'empty' | null => (value === '' ?
 export const revisionProblem = (value: string): 'empty' | null => (value === '' ? 'empty' : null);
 
 /**
+ * The CLI wizard's suggested logical name for a typed URL (the core's
+ * `derive_app_name`): the basename convention — `.git` cut, the last path segment
+ * kept, every other character a dash, trimmed and lowercased, `app` when nothing
+ * survives. `null` for a blank URL: no suggestion from nothing.
+ */
+export function suggestedNameOf(repoUrl: string): string | null {
+  const url = repoUrl.trim();
+  if (url === '') return null;
+  const stripped = url.endsWith('.git') ? url.slice(0, -'.git'.length) : url;
+  const lastSegment = stripped.split('/').pop() ?? '';
+  const cleaned = lastSegment.replace(/[^a-zA-Z0-9-]/g, '-');
+  const trimmed = cleaned.replace(/^-+|-+$/g, '');
+  return trimmed === '' ? 'app' : trimmed.toLowerCase();
+}
+
+/**
  * The review request the draft builds, or `null` while any required field is wrong. The
  * ONE place draft text becomes transport values: trimmed, a blank environment folded to
  * `null` (base deploy), the source path kept as typed (the core normalises `/` and
@@ -147,6 +254,10 @@ export function reviewArgsOf(draft: {
   readonly env: FieldDraft;
   readonly project: AppProject;
   readonly gate: CoverageGate;
+  readonly gitProbe: GitProbeChoice;
+  readonly sourceKind: SourceKind;
+  readonly localPath: string;
+  readonly localRemote: string;
 }): AddAppReviewArgs | null {
   const repoUrl = draft.repoUrl.text.trim();
   const revision = draft.revision.text.trim();
@@ -161,6 +272,8 @@ export function reviewArgsOf(draft: {
     return null;
   }
   const env = draft.env.text.trim();
+  const localPath = draft.localPath.trim();
+  const localRemote = draft.localRemote.trim();
   return {
     repoUrl,
     revision,
@@ -170,5 +283,12 @@ export function reviewArgsOf(draft: {
     env: env === '' ? null : env,
     project: draft.project,
     gate: draft.gate,
+    gitProbe: draft.gitProbe,
+    // The exact selection, as the route will validate it: the folder and the named
+    // remote belong to the local branch only; `null` is no selection / the origin
+    // default, never a guess.
+    sourceKind: draft.sourceKind,
+    localPath: draft.sourceKind === 'local' && localPath !== '' ? localPath : null,
+    localRemote: draft.sourceKind === 'local' && localRemote !== '' ? localRemote : null,
   };
 }

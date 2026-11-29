@@ -1,12 +1,21 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
-// The draft's rules, pure (WI-1082): provenance decides what a read may prefill, a
-// generation decides whether an answer lands at all, and the review's arguments are the
-// draft's only transport form, built at the press.
+// The draft's rules, pure (WI-1082, WI-1088): provenance decides what a read or a
+// default may prefill, a generation decides whether an answer lands at all, the two
+// read halves stay apart (a missing cue never erases a Git branch, a missing manifest
+// never erases Git facts), and the review's arguments are the draft's only transport
+// form, built at the press.
 import { describe, expect, test } from 'bun:test';
-import { type CheckoutFacts, dnsNameProblem, type FieldDraft, reviewArgsOf } from './model';
+import {
+  type CheckoutRead,
+  dnsNameProblem,
+  type FieldDraft,
+  type ManifestRead,
+  reviewArgsOf,
+} from './model';
 import { type AddAppAction, type AddAppDraft, initialAddAppDraft, wizardReducer } from './state';
 
 const blank: FieldDraft = { text: '', origin: 'untouched' };
+const defaultOf = (text: string): FieldDraft => ({ text, origin: 'default' });
 
 const FACTS_A = {
   repoUrl: 'https://git.example.com/acme/a.git',
@@ -24,30 +33,49 @@ const FACTS_B = {
   relativePath: 'svc/b',
 };
 
-const facts = (
+const GIT_OK: CheckoutRead = { kind: 'facts', facts: FACTS_A };
+const GIT_OK_B: CheckoutRead = { kind: 'facts', facts: FACTS_B };
+const GIT_NO_GIT: CheckoutRead = { kind: 'unavailable', why: 'no-git' };
+const MANIFEST_NS: ManifestRead = {
+  kind: 'facts',
+  facts: { namespace: 'team-x', environments: ['staging', 'prod'] },
+};
+
+const answered = (
   generation: number,
-  factsOf: CheckoutFacts = FACTS_A,
+  git: CheckoutRead = GIT_OK,
+  manifest: ManifestRead = MANIFEST_NS,
   path = '/repo/a',
-): AddAppAction => ({
-  type: 'inspectFacts',
+): AddAppAction => ({ type: 'inspectAnswer', path, generation, git, manifest });
+
+const started = (generation: number, path = '/repo/a'): AddAppAction => ({
+  type: 'inspectStart',
   path,
   generation,
-  facts: factsOf,
 });
 
 const run = (state: AddAppDraft, ...actions: AddAppAction[]): AddAppDraft =>
   actions.reduce(wizardReducer, state);
 
 describe('initial draft', () => {
-  test('explicit remote source, everything empty, generation 0', () => {
+  test('the remote branch with the CLI defaults standing, probe on, nothing read', () => {
     const draft = initialAddAppDraft();
     expect(draft.sourceKind).toBe('remote');
     expect(draft.step).toBe(0);
     expect(draft.project).toBe('apps');
     expect(draft.gate).toBe('present');
-    expect(draft.repoUrl).toEqual({ text: '', origin: 'untouched' });
-    expect(draft.inspection).toEqual({ status: 'idle' });
+    expect(draft.gitProbe).toBe('probe');
+    // The defaults are defaults — never observed facts, never secrets of the wizard.
+    expect(draft.revision).toEqual(defaultOf('main'));
+    expect(draft.sourcePath).toEqual(defaultOf(''));
+    expect(draft.namespace).toEqual(defaultOf('apprafter'));
+    expect(draft.repoUrl).toEqual(blank);
+    expect(draft.logicalName).toEqual(blank);
+    expect(draft.git).toEqual({ status: 'idle' });
+    expect(draft.manifest).toEqual({ status: 'idle' });
     expect(draft.generation).toBe(0);
+    expect(draft.localPath).toBe('');
+    expect(draft.localRemote).toBe('');
   });
 });
 
@@ -61,79 +89,126 @@ describe('provenance', () => {
     expect(after.logicalName).toEqual({ text: 'my-app', origin: 'operator' });
     const read = run(
       after,
-      { type: 'inspectStart', path: '/repo/a', generation: 1 },
-      facts(1, { ...FACTS_A, name: 'checkout-app' }),
+      started(1),
+      answered(1, { kind: 'facts', facts: { ...FACTS_A, name: 'checkout-app' } }),
     );
     expect(read.logicalName.text).toBe('my-app');
     expect(read.logicalName.origin).toBe('operator');
+    // The namespace the manifest declared never takes a typed field either.
+    const typed = run(after, { type: 'text', field: 'namespace', value: 'mine' }, started(1));
+    const ns = run(typed, answered(1, GIT_OK, MANIFEST_NS));
+    expect(ns.namespace).toEqual({ text: 'mine', origin: 'operator' });
   });
 
-  test('an accepted read prefills only the untouched fields, each marked observed', () => {
+  test('an accepted read prefills the untouched fields, each half into its own fields', () => {
     const after = run(
       initialAddAppDraft(),
-      { type: 'inspectStart', path: '/repo/a', generation: 1 },
-      facts(1),
+      { type: 'sourceKind', value: 'local', generation: 1 },
+      started(2),
     );
-    expect(after.repoUrl).toEqual({ text: FACTS_A.repoUrl, origin: 'observed' });
-    expect(after.revision).toEqual({ text: 'main', origin: 'observed' });
-    // The checkout's path in its repository is the source directory's observed fact.
-    expect(after.sourcePath).toEqual({ text: 'svc/a', origin: 'observed' });
-    expect(after.logicalName).toEqual({ text: 'a', origin: 'observed' });
-    // Never observed, never prefilled: the namespace and the environment.
-    expect(after.namespace).toEqual({ text: '', origin: 'untouched' });
-    expect(after.env).toEqual({ text: '', origin: 'untouched' });
-    expect(after.inspection.status).toBe('facts');
+    const done = run(after, answered(2));
+    expect(done.repoUrl).toEqual({ text: FACTS_A.repoUrl, origin: 'observed' });
+    expect(done.revision).toEqual({ text: FACTS_A.revision, origin: 'observed' });
+    expect(done.sourcePath).toEqual({ text: FACTS_A.relativePath, origin: 'observed' });
+    expect(done.logicalName).toEqual({ text: FACTS_A.name, origin: 'observed' });
+    // The manifest half's namespace lands only in the namespace field.
+    expect(done.namespace).toEqual({ text: 'team-x', origin: 'observed' });
+    // Never prefilled by anything: the environment.
+    expect(done.env).toEqual(blank);
+    expect(done.git.status).toBe('facts');
+    expect(done.manifest.status).toBe('read');
+  });
+
+  test('a missing cue never erases a Git branch; no git never erases a namespace', () => {
+    // Git answered, cue could not run: the branch stands.
+    const withGit = run(
+      initialAddAppDraft(),
+      { type: 'sourceKind', value: 'local', generation: 1 },
+      started(2),
+    );
+    const gitOnly = run(withGit, answered(2, GIT_OK, { kind: 'unavailable', why: 'no-cue' }));
+    expect(gitOnly.revision).toEqual({ text: FACTS_A.revision, origin: 'observed' });
+    expect(gitOnly.repoUrl).toEqual({ text: FACTS_A.repoUrl, origin: 'observed' });
+    expect(gitOnly.git.status).toBe('facts');
+    expect(gitOnly.manifest).toEqual({
+      status: 'read',
+      path: '/repo/a',
+      read: { kind: 'unavailable', why: 'no-cue' },
+    });
+    // Git could not run, the manifest answered: the namespace stands.
+    const nsOnly = run(withGit, answered(2, GIT_NO_GIT, MANIFEST_NS));
+    expect(nsOnly.namespace).toEqual({ text: 'team-x', origin: 'observed' });
+    expect(nsOnly.revision).toEqual(blank);
+    expect(nsOnly.git).toEqual({
+      status: 'unavailable',
+      path: '/repo/a',
+      why: 'no-git',
+      detail: null,
+    });
   });
 
   test('an absent fact stays absent', () => {
     const after = run(
       initialAddAppDraft(),
-      { type: 'inspectStart', path: '/repo/a', generation: 1 },
-      facts(1, { ...FACTS_A, repoUrl: null, name: null, revision: null, relativePath: null }),
+      { type: 'sourceKind', value: 'local', generation: 1 },
+      started(2),
+      answered(
+        2,
+        {
+          kind: 'facts',
+          facts: { ...FACTS_A, repoUrl: null, name: null, revision: null, relativePath: null },
+        },
+        { kind: 'facts', facts: { namespace: null, environments: [] } },
+      ),
     );
     expect(after.repoUrl.text).toBe('');
     expect(after.revision.text).toBe('');
     expect(after.sourcePath.text).toBe('');
     expect(after.logicalName.text).toBe('');
+    expect(after.namespace.text).toBe('');
   });
 
   test('a newer read corrects an observed field, never a manual one', () => {
     const first = run(
       initialAddAppDraft(),
-      { type: 'inspectStart', path: '/repo/a', generation: 1 },
-      facts(1),
+      { type: 'sourceKind', value: 'local', generation: 1 },
+      started(2),
+      answered(2, GIT_OK, MANIFEST_NS),
       { type: 'text', field: 'logicalName', value: 'my-app' },
-      { type: 'localPath', value: '/repo/b', generation: 2 },
-      { type: 'inspectStart', path: '/repo/b', generation: 3 },
-      facts(3, FACTS_B, '/repo/b'),
+      { type: 'localPath', value: '/repo/b', generation: 3 },
+      started(4, '/repo/b'),
+      answered(4, GIT_OK_B, MANIFEST_NS, '/repo/b'),
     );
     expect(first.repoUrl).toEqual({ text: FACTS_B.repoUrl, origin: 'observed' });
-    expect(first.revision).toEqual({ text: 'v2', origin: 'observed' });
-    expect(first.sourcePath).toEqual({ text: 'svc/b', origin: 'observed' });
+    expect(first.revision).toEqual({ text: FACTS_B.revision, origin: 'observed' });
+    expect(first.sourcePath).toEqual({ text: FACTS_B.relativePath, origin: 'observed' });
     expect(first.logicalName).toEqual({ text: 'my-app', origin: 'operator' });
+    expect(first.namespace).toEqual({ text: 'team-x', origin: 'observed' });
   });
 
   test('an answer with absent facts clears what the last checkout observed, never what was typed', () => {
-    // Checkout A answered fully; the operator typed the URL by hand on top of it.
     const afterA = run(
       initialAddAppDraft(),
-      { type: 'inspectStart', path: '/repo/a', generation: 1 },
-      facts(1),
+      { type: 'sourceKind', value: 'local', generation: 1 },
+      started(2),
+      answered(2, GIT_OK, MANIFEST_NS),
       { type: 'text', field: 'repoUrl', value: 'https://manual.example.com/mine.git' },
-      // Checkout B has no origin and a detached HEAD: the facts are absent.
-      { type: 'localPath', value: '/repo/b', generation: 2 },
-      { type: 'inspectStart', path: '/repo/b', generation: 3 },
-      facts(
-        3,
-        { ...FACTS_B, repoUrl: null, name: null, revision: null, relativePath: null },
+      { type: 'localPath', value: '/repo/b', generation: 3 },
+      started(4, '/repo/b'),
+      answered(
+        4,
+        {
+          kind: 'facts',
+          facts: { ...FACTS_B, repoUrl: null, name: null, revision: null, relativePath: null },
+        },
+        { kind: 'missing' },
         '/repo/b',
       ),
     );
-    // B's blanks are blanks — A's observed URL and revision never survive as defaults.
     expect(afterA.revision).toEqual(blank);
     expect(afterA.sourcePath).toEqual(blank);
     expect(afterA.logicalName).toEqual(blank);
-    // What the operator typed stands.
+    expect(afterA.namespace).toEqual(blank);
     expect(afterA.repoUrl).toEqual({
       text: 'https://manual.example.com/mine.git',
       origin: 'operator',
@@ -143,114 +218,166 @@ describe('provenance', () => {
   test('a folder edit clears observed fields the moment it happens, keeps typed ones', () => {
     const afterA = run(
       initialAddAppDraft(),
-      { type: 'inspectStart', path: '/repo/a', generation: 1 },
-      facts(1),
+      { type: 'sourceKind', value: 'local', generation: 1 },
+      started(2),
+      answered(2, GIT_OK, MANIFEST_NS),
       { type: 'text', field: 'revision', value: 'pinned' },
     );
-    const edited = run(afterA, { type: 'localPath', value: '/repo/b', generation: 2 });
+    const edited = run(afterA, { type: 'localPath', value: '/repo/b', generation: 3 });
     expect(edited.repoUrl).toEqual(blank);
     expect(edited.sourcePath).toEqual(blank);
+    expect(edited.namespace).toEqual(blank);
     expect(edited.revision).toEqual({ text: 'pinned', origin: 'operator' });
+    expect(edited.git).toEqual({ status: 'idle' });
+    expect(edited.manifest).toEqual({ status: 'idle' });
   });
 
-  test('a source-kind switch clears observed fields as well', () => {
+  test('a remote edit retires the read the same way — the read is keyed by folder and remote', () => {
     const afterA = run(
       initialAddAppDraft(),
-      { type: 'inspectStart', path: '/repo/a', generation: 1 },
-      facts(1),
+      { type: 'sourceKind', value: 'local', generation: 1 },
+      started(2),
+      answered(2, GIT_OK, MANIFEST_NS),
     );
-    const remote = run(afterA, { type: 'sourceKind', value: 'remote', generation: 2 });
-    expect(remote.repoUrl).toEqual(blank);
-    expect(remote.revision).toEqual(blank);
-    expect(remote.sourcePath).toEqual(blank);
+    const edited = run(afterA, { type: 'localRemote', value: 'upstream', generation: 3 });
+    expect(edited.localRemote).toBe('upstream');
+    expect(edited.repoUrl).toEqual(blank);
+    expect(edited.namespace).toEqual(blank);
+    expect(edited.git).toEqual({ status: 'idle' });
+    expect(edited.manifest).toEqual({ status: 'idle' });
   });
+});
 
-  test('an unavailable read clears observed fields too', () => {
-    const afterA = run(
-      initialAddAppDraft(),
-      { type: 'inspectStart', path: '/repo/a', generation: 1 },
-      facts(1),
-      { type: 'localPath', value: '/repo/b', generation: 2 },
-      { type: 'inspectStart', path: '/repo/b', generation: 3 },
-    );
-    const failed = run(afterA, {
-      type: 'inspectUnavailable',
-      path: '/repo/b',
-      generation: 3,
-      why: 'unrunnable',
-      detail: null,
+describe('the remote defaults and the source kind', () => {
+  test('switching to local puts the defaults away; operator fields stand', () => {
+    const typed = run(initialAddAppDraft(), {
+      type: 'text',
+      field: 'repoUrl',
+      value: 'https://git.example.com/acme/app.git',
     });
-    expect(failed.repoUrl).toEqual(blank);
-    expect(failed.revision).toEqual(blank);
-    expect(failed.inspection.status).toBe('unavailable');
+    expect(typed.logicalName).toEqual(defaultOf('app'));
+    const local = run(typed, { type: 'sourceKind', value: 'local', generation: 2 });
+    expect(local.sourceKind).toBe('local');
+    expect(local.revision).toEqual(blank);
+    expect(local.namespace).toEqual(blank);
+    expect(local.sourcePath).toEqual(blank);
+    expect(local.logicalName).toEqual(blank);
+    expect(local.repoUrl).toEqual({
+      text: 'https://git.example.com/acme/app.git',
+      origin: 'operator',
+    });
+  });
+
+  test('coming back to remote restores the defaults, still never over typed fields', () => {
+    const local = run(initialAddAppDraft(), { type: 'sourceKind', value: 'local', generation: 1 });
+    const remote = run(local, { type: 'sourceKind', value: 'remote', generation: 2 });
+    expect(remote.sourceKind).toBe('remote');
+    expect(remote.revision).toEqual(defaultOf('main'));
+    expect(remote.sourcePath).toEqual(defaultOf(''));
+    expect(remote.namespace).toEqual(defaultOf('apprafter'));
+    const typed = run(remote, { type: 'text', field: 'revision', value: 'v9' });
+    const back = run(typed, { type: 'sourceKind', value: 'local', generation: 3 });
+    expect(back.revision).toEqual({ text: 'v9', origin: 'operator' });
+  });
+
+  test('the typed URL suggests the logical name as a default; the operator’s word stands', () => {
+    let draft = run(initialAddAppDraft(), {
+      type: 'text',
+      field: 'repoUrl',
+      value: 'https://git.example.com/acme/Cool_App.git',
+    });
+    expect(draft.logicalName).toEqual(defaultOf('cool-app'));
+    // A URL with no usable basename falls back the CLI's way; clearing withdraws it.
+    draft = run(draft, { type: 'text', field: 'repoUrl', value: '///' });
+    expect(draft.logicalName).toEqual(defaultOf('app'));
+    draft = run(draft, { type: 'text', field: 'repoUrl', value: '' });
+    expect(draft.logicalName).toEqual(blank);
+    // The operator typed a name first: the URL never takes it back.
+    draft = run(draft, { type: 'text', field: 'logicalName', value: 'mine' });
+    draft = run(draft, { type: 'text', field: 'repoUrl', value: 'https://x/acme/other.git' });
+    expect(draft.logicalName).toEqual({ text: 'mine', origin: 'operator' });
+    // …and a typed name survives kind switches: only non-operator fields reset.
+    expect(run(draft, { type: 'sourceKind', value: 'local', generation: 1 }).logicalName).toEqual({
+      text: 'mine',
+      origin: 'operator',
+    });
+    // The suggestion is the remote branch's only: an untouched local branch invents no name.
+    const untouched = run(
+      initialAddAppDraft(),
+      { type: 'text', field: 'repoUrl', value: 'https://x/acme/other.git' },
+      { type: 'sourceKind', value: 'local', generation: 1 },
+    );
+    expect(untouched.logicalName).toEqual(blank);
   });
 });
 
 describe('retirement', () => {
   test('an answer of a past generation lands nowhere', () => {
-    const started = run(initialAddAppDraft(), {
-      type: 'inspectStart',
-      path: '/repo/a',
-      generation: 1,
-    });
-    expect(started.inspection).toEqual({ status: 'running', path: '/repo/a' });
-    // The operator edited the checkout path: the read of the old one is retired.
-    const edited = run(started, { type: 'localPath', value: '/repo/b', generation: 2 });
-    const late = run(edited, facts(1));
+    const running = run(
+      initialAddAppDraft(),
+      { type: 'sourceKind', value: 'local', generation: 1 },
+      started(2),
+    );
+    expect(running.git).toEqual({ status: 'running', path: '/repo/a' });
+    expect(running.manifest).toEqual({ status: 'running', path: '/repo/a' });
+    const edited = run(running, { type: 'localPath', value: '/repo/b', generation: 3 });
+    const late = run(edited, answered(2));
     expect(late).toEqual(edited);
   });
 
-  test('a switch of the source kind retires the in-flight read and puts the read away', () => {
-    const started = run(initialAddAppDraft(), {
-      type: 'inspectStart',
-      path: '/repo/a',
-      generation: 1,
-    });
-    const remote = run(started, { type: 'sourceKind', value: 'remote', generation: 2 });
-    expect(remote.inspection).toEqual({ status: 'idle' });
-    expect(run(remote, facts(1))).toEqual(remote);
-    // …and arriving back on local starts clean, not with the old read.
-    const back = run(remote, { type: 'sourceKind', value: 'local', generation: 3 });
-    expect(back.inspection).toEqual({ status: 'idle' });
+  test('a switch of the source kind retires the in-flight read and puts both halves away', () => {
+    const running = run(
+      initialAddAppDraft(),
+      { type: 'sourceKind', value: 'local', generation: 1 },
+      started(2),
+    );
+    const remote = run(running, { type: 'sourceKind', value: 'remote', generation: 3 });
+    expect(remote.git).toEqual({ status: 'idle' });
+    expect(remote.manifest).toEqual({ status: 'idle' });
+    expect(run(remote, answered(2))).toEqual(remote);
   });
 
-  test('an unavailable read lands only at its own generation', () => {
-    const started = run(initialAddAppDraft(), {
-      type: 'inspectStart',
-      path: '/repo/a',
-      generation: 7,
-    });
-    const failed = run(started, {
-      type: 'inspectUnavailable',
-      path: '/repo/a',
-      generation: 7,
-      why: 'no-git',
-      detail: null,
-    });
-    expect(failed.inspection).toEqual({
+  test('the whole read failing ends both halves and forgets what was observed', () => {
+    const failed = run(
+      initialAddAppDraft(),
+      { type: 'sourceKind', value: 'local', generation: 1 },
+      started(2),
+      answered(2, GIT_OK, MANIFEST_NS),
+      { type: 'localPath', value: '/repo/b', generation: 3 },
+      started(4, '/repo/b'),
+      { type: 'inspectFailed', path: '/repo/b', generation: 4 },
+    );
+    expect(failed.git).toEqual({
       status: 'unavailable',
-      path: '/repo/a',
-      why: 'no-git',
+      path: '/repo/b',
+      why: 'unrunnable',
       detail: null,
     });
-    const edited = run(failed, { type: 'localPath', value: '/repo/b', generation: 8 });
-    expect(edited.inspection).toEqual({ status: 'idle' });
+    expect(failed.manifest).toEqual({ status: 'idle' });
+    expect(failed.repoUrl).toEqual(blank);
+    expect(failed.revision).toEqual(blank);
+    // A failed whole read is not re-shown as a manifest answer either: only a live
+    // generation's own answer lands.
+    expect(run(failed, answered(4, GIT_OK_B, MANIFEST_NS, '/repo/b')).git.status).toBe('facts');
   });
 });
 
 describe('steps and choices never touch the fields', () => {
-  test('going, the project and the gate leave every field as it is', () => {
+  test('going, the project, the gate and the probe leave every field as it is', () => {
     const after = run(
       initialAddAppDraft(),
-      { type: 'inspectStart', path: '/repo/a', generation: 1 },
-      facts(1),
+      { type: 'sourceKind', value: 'local', generation: 1 },
+      started(2),
+      answered(2, GIT_OK, MANIFEST_NS),
       { type: 'go', step: 1 },
       { type: 'project', value: 'platform' },
       { type: 'gate', value: 'confirmed' },
+      { type: 'gitProbe', value: 'skip' },
     );
     expect(after.step).toBe(1);
     expect(after.project).toBe('platform');
     expect(after.gate).toBe('confirmed');
+    expect(after.gitProbe).toBe('skip');
     expect(after.repoUrl.text).toBe(FACTS_A.repoUrl);
   });
 });
@@ -285,7 +412,75 @@ describe('reviewArgsOf — the draft’s one transport form', () => {
     ).toBeNull();
   });
 
-  test('trimmed, a blank environment folded to null, the path as typed', () => {
+  test('the defaults reach the review unchanged: root path, main, apprafter, probe on, remote selection null', () => {
+    const args = reviewArgsOf(
+      draft({
+        repoUrl: { text: 'https://git.example.com/a.git', origin: 'operator' },
+        logicalName: { text: 'web', origin: 'operator' },
+      }),
+    );
+    expect(args).toEqual({
+      repoUrl: 'https://git.example.com/a.git',
+      revision: 'main',
+      sourcePath: '',
+      logicalName: 'web',
+      namespace: 'apprafter',
+      env: null,
+      project: 'apps',
+      gate: 'present',
+      gitProbe: 'probe',
+      sourceKind: 'remote',
+      localPath: null,
+      localRemote: null,
+    });
+  });
+
+  test('a local selection rides exactly: mode, trimmed folder, named remote', () => {
+    const args = reviewArgsOf(
+      draft({
+        sourceKind: 'local',
+        localPath: ' /repo/a ',
+        localRemote: ' upstream ',
+        repoUrl: { text: 'https://git.example.com/a.git', origin: 'observed' },
+        revision: { text: 'main', origin: 'observed' },
+        logicalName: { text: 'web', origin: 'observed' },
+        namespace: { text: 'apprafter', origin: 'operator' },
+      }),
+    );
+    expect(args).toMatchObject({
+      sourceKind: 'local',
+      localPath: '/repo/a',
+      localRemote: 'upstream',
+    });
+    // A local branch with no folder named carries no selection at all.
+    const unselected = reviewArgsOf(
+      draft({
+        sourceKind: 'local',
+        localPath: '   ',
+        repoUrl: { text: 'https://git.example.com/a.git', origin: 'operator' },
+        revision: { text: 'main', origin: 'default' },
+        logicalName: { text: 'web', origin: 'default' },
+        namespace: { text: 'apprafter', origin: 'default' },
+      }),
+    );
+    expect(unselected).toMatchObject({ sourceKind: 'local', localPath: null, localRemote: null });
+  });
+
+  test('the remote branch never carries a local selection, whatever stray text remains', () => {
+    const args = reviewArgsOf(
+      draft({
+        localPath: '/leftover',
+        localRemote: 'upstream',
+        repoUrl: { text: 'https://git.example.com/a.git', origin: 'operator' },
+        revision: { text: 'main', origin: 'default' },
+        logicalName: { text: 'web', origin: 'default' },
+        namespace: { text: 'apprafter', origin: 'default' },
+      }),
+    );
+    expect(args).toMatchObject({ sourceKind: 'remote', localPath: null, localRemote: null });
+  });
+
+  test('trimmed, a blank environment folded to null, the path as typed, the probe as chosen', () => {
     const args = reviewArgsOf(
       draft({
         repoUrl: { text: ' https://git.example.com/a.git ', origin: 'operator' },
@@ -296,6 +491,7 @@ describe('reviewArgsOf — the draft’s one transport form', () => {
         env: { text: '   ', origin: 'operator' },
         project: 'platform',
         gate: 'confirmed',
+        gitProbe: 'skip',
       }),
     );
     expect(args).toEqual({
@@ -307,6 +503,10 @@ describe('reviewArgsOf — the draft’s one transport form', () => {
       env: null,
       project: 'platform',
       gate: 'confirmed',
+      gitProbe: 'skip',
+      sourceKind: 'remote',
+      localPath: null,
+      localRemote: null,
     });
   });
 

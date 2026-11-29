@@ -1,23 +1,35 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
-// The Add-application wizard's Source step (WI-1082): where the registration's facts
-// come from. The remote branch is the primary path — an explicit repository URL, the
-// revision (branch, tag or SHA) and the in-repo source directory, all typed by hand. The
-// local branch adds a checkout directory on this machine: when its path is left, the
-// wizard asks the owner's inspection port (WI-1081's client, adapted) for the checkout's
-// git facts, and the untouched fields prefill from what actually came back — each such
-// value said to be from the checkout, a hand-typed value never overwritten.
+// The Add-application wizard's Source step (WI-1082, showing real facts in WI-1088):
+// where the registration's facts come from. The remote branch is the primary path — an
+// explicit repository URL, the revision and the in-repo source directory, prefilled
+// with the CLI wizard's standing defaults (main, the repository root, the apprafter
+// namespace, the URL's suggested name), each clearly said to be a default and never an
+// observed fact. The local branch adds a checkout directory on this machine: when its
+// path is left, the wizard asks the owner's inspection port — the real client (WI-1081)
+// adapted in `adapter.ts` — and the two halves answer TOGETHER but stand APART: the
+// Git facts beside the manifest's verdict, the detected namespace and declared
+// environments, no-workload, missing, unreadable and no tool each said for itself.
+// Untouched fields prefill from what actually came back, each such value said to be
+// from the checkout or the manifest; a hand-typed value is never overwritten.
 //
-// Nothing here reads anything itself: no opener, no filesystem, no directory picker, no
-// credential, no recent projects, no validation badge — the port is the one capability,
-// and it belongs to the owner. A read that found no facts (`no-git`, `unrunnable`) says
-// so and asks for hand entry; it never invites a scaffold — a missing workload or a
-// failed read is not a generation offer (the local generation action, when it exists, is
-// its own wired flow, not this step's fallback).
+// Nothing here reads anything itself: no opener, no filesystem, no directory picker,
+// no credential, no recent projects, no validation badge — the port is the one
+// capability, and it belongs to the owner. A read that found no Git facts (`no-git`,
+// `unrunnable`) says so and asks for hand entry. A genuinely `missing` manifest is the
+// ONE verdict that may invite a scaffold, and only through the owner's actual
+// `onGenerate` callback — with no callback supplied, no Generate is shown, and no
+// failed or unreadable read ever offers one. Nothing here says "validated": a
+// namespace read is a picker fact, not an app validation.
 import { Button } from '../../../components/Button';
 import { ChoiceCardGroup } from '../../../components/ChoiceCardGroup';
 import { TextField } from '../../../components/TextField';
 import {
   type CheckoutUnavailableWhy,
+  GIT_PROBES,
+  type GitProbeChoice,
+  type ManifestRead,
+  type ManifestUnavailableWhy,
+  type ManifestUnreadableWhy,
   repoUrlProblem,
   revisionProblem,
   SOURCE_KINDS,
@@ -32,10 +44,20 @@ export interface SourceStepProps {
   readonly onText: (field: DraftField, value: string) => void;
   /** The checkout directory's edit (the local branch's path). */
   readonly onLocalPath: (value: string) => void;
+  /** The named remote the local read asks about; empty is the native origin default. */
+  readonly onLocalRemote: (value: string) => void;
   /** The checkout field was left: the moment a read may ask the port. */
   readonly onLeaveLocalPath: () => void;
   /** Try again, after a read that could not run. */
   readonly onRetryInspect: () => void;
+  /** The Git reachability choice the review will carry. */
+  readonly onProbe: (probe: GitProbeChoice) => void;
+  /**
+   * The owner's actual native generator, when one exists: asked with the exact folder
+   * the live read answered for. Offered ONLY on a genuinely `missing` manifest
+   * verdict. Absent, the step shows no Generate at all.
+   */
+  readonly onGenerate?: ((path: string) => void) | undefined;
 }
 
 const KIND_CARDS: ReadonlyArray<{
@@ -55,14 +77,77 @@ const KIND_CARDS: ReadonlyArray<{
   },
 ];
 
-/** Why no facts could be read at all, in the wizard's words. */
+const PROBE_CARDS: ReadonlyArray<{
+  readonly value: GitProbeChoice;
+  readonly label: string;
+  readonly sub: string;
+}> = [
+  {
+    value: 'probe',
+    label: 'Check the remote',
+    sub: 'The CLI’s default: git ls-remote must answer before anything writes.',
+  },
+  {
+    value: 'skip',
+    label: 'Skip the check',
+    sub: 'Register without contacting the repository.',
+  },
+];
+
+const PROBE_DETAIL: Record<GitProbeChoice, string> = {
+  probe: 'The native registration runs the reachability probe first (the CLI’s default).',
+  skip: 'The native registration skips the probe; the first contact is the clone itself.',
+};
+
+/** Why no Git facts could be read at all, in the wizard's words. */
 function unavailableLine(why: CheckoutUnavailableWhy, detail: string | null): string {
   if (why === 'no-git')
     return 'git is not available on this machine, so the checkout was not read.';
   return `The checkout could not be read${detail === null ? '.' : `: ${detail}`}`;
 }
 
-/** A field's hint: what it wants, or — for an observed value — where it came from. */
+/** A manifest half's verdict, in the wizard's words — never a 'validated' claim. */
+function manifestLine(read: ManifestRead): string {
+  switch (read.kind) {
+    case 'facts': {
+      const namespace =
+        read.facts.namespace === null
+          ? 'no namespace declared (the destination namespace applies)'
+          : `namespace ${read.facts.namespace}`;
+      const environments =
+        read.facts.environments.length === 0
+          ? 'no environments declared (base only)'
+          : `environments: ${read.facts.environments.join(', ')}`;
+      return `The manifest was read: ${namespace}; ${environments}.`;
+    }
+    case 'missing':
+      return 'No manifest here: the folder holds no apprafter manifest to read.';
+    case 'no-workload':
+      return 'A manifest bundle is here, but it declares no AppRafter workload — nothing to prefill, and no scaffold over an existing package.';
+    case 'unreadable': {
+      const whys: Record<ManifestUnreadableWhy, string> = {
+        'link-out-of-selection': 'a manifest entry links outside the selected folder.',
+        'unreadable-input': 'a manifest input could not be read from disk.',
+        'empty-bundle': 'the manifest bundle holds no CUE to evaluate.',
+        'cue-unavailable': 'cue could not be run at all.',
+        'cue-failed': 'cue ran and refused the manifest.',
+        'cue-timed-out': 'the cue evaluation exceeded its bound and was stopped.',
+      };
+      return `The manifest could not be read: ${whys[read.why]}`;
+    }
+    case 'unavailable': {
+      const whys: Record<ManifestUnavailableWhy, string> = {
+        'no-cue': 'The manifest was not read: cue is not available on this machine.',
+        'invalid-selection':
+          'The manifest was not read: the selection is not a usable manifest folder.',
+        'unreadable-folder': 'The manifest was not read: the selected folder could not be read.',
+      };
+      return whys[read.why];
+    }
+  }
+}
+
+/** A field's hint: what it wants, where a value came from, or the default it stands on. */
 function hintOf(
   draft: AddAppDraft,
   field: 'repoUrl' | 'revision' | 'sourcePath',
@@ -70,6 +155,9 @@ function hintOf(
 ): string {
   if (draft[field].origin === 'observed') {
     return problem ?? 'From the checkout (git).';
+  }
+  if (draft[field].origin === 'default') {
+    return problem ?? DEFAULT_HINTS[field];
   }
   switch (field) {
     case 'repoUrl':
@@ -81,18 +169,29 @@ function hintOf(
   }
 }
 
+/** What a prefilled default says about itself: a default, never an observed fact. */
+const DEFAULT_HINTS: Record<'repoUrl' | 'revision' | 'sourcePath', string> = {
+  repoUrl: '',
+  revision: 'Default: the CLI’s main. A branch, tag or SHA.',
+  sourcePath: 'Default: the repository root.',
+};
+
 export function SourceStep({
   draft,
   onKind,
   onText,
   onLocalPath,
+  onLocalRemote,
   onLeaveLocalPath,
   onRetryInspect,
+  onProbe,
+  onGenerate,
 }: SourceStepProps) {
   const local = draft.sourceKind === 'local';
   const urlProblem = repoUrlProblem(draft.repoUrl.text.trim());
   const revisionIssue = revisionProblem(draft.revision.text.trim());
-  const read = draft.inspection;
+  const git = draft.git;
+  const manifest = draft.manifest;
   return (
     <>
       <ChoiceCardGroup
@@ -136,29 +235,62 @@ export function SourceStep({
             onChange={onLocalPath}
             onBlur={onLeaveLocalPath}
           />
-          {read.status === 'running' && (
+          <TextField
+            label="Git remote"
+            value={draft.localRemote}
+            placeholder="origin"
+            hint="Which of the checkout’s remotes the read asks; empty is origin. Read when you leave the field."
+            onChange={onLocalRemote}
+            onBlur={onLeaveLocalPath}
+          />
+          {git.status === 'running' && (
             <p className="wizard-notice" role="status">
-              {`Reading ${read.path}…`}
+              {`Reading ${git.path}…`}
             </p>
           )}
-          {read.status === 'facts' && (
+          {git.status === 'facts' && (
             <p className="wizard-notice" role="status">
-              {read.facts.detachedHead
-                ? `${read.path}: HEAD is detached, so no revision was observed; enter it by hand.`
-                : `${read.path}: the checkout's facts filled the fields they had.`}
+              {git.facts.detachedHead
+                ? `${git.path}: HEAD is detached, so no revision was observed; enter it by hand.`
+                : `${git.path}: the checkout’s Git facts filled the fields they had.`}
             </p>
           )}
-          {read.status === 'unavailable' && (
+          {git.status === 'unavailable' && (
             <p className="wizard-notice" role="note">
-              {unavailableLine(read.why, read.detail)} Enter the source fields by hand.
+              {unavailableLine(git.why, git.detail)} Enter the source fields by hand.
               <br />
               <Button size={26} variant="ghost" onClick={onRetryInspect}>
                 Try again
               </Button>
             </p>
           )}
+          {/* The manifest half, said for itself — beside the Git half, never folded. */}
+          {manifest.status === 'read' && (
+            <p className="wizard-notice" role="status">
+              {manifestLine(manifest.read)}
+              {manifest.read.kind === 'missing' && onGenerate !== undefined && (
+                <>
+                  <br />
+                  {/* The exact folder of the live read — never an unbound action. */}
+                  <Button size={26} variant="ghost" onClick={() => onGenerate(manifest.path)}>
+                    Generate the manifest
+                  </Button>
+                </>
+              )}
+            </p>
+          )}
         </>
       )}
+      <ChoiceCardGroup
+        legend="Git reachability check"
+        value={draft.gitProbe}
+        columns={2}
+        options={GIT_PROBES.map(
+          (value) => PROBE_CARDS.find((card) => card.value === value) ?? { value, label: value },
+        )}
+        hint={PROBE_DETAIL[draft.gitProbe]}
+        onChange={onProbe}
+      />
     </>
   );
 }
