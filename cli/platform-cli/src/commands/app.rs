@@ -5666,32 +5666,14 @@ fn delete_registration(
 // PURE HELPERS — testable without kube::Client / git binary / network.
 // =========================================================================
 
-/// Normalise a git URL to the HTTPS form Argo CD prefers:
-///
-/// - `git@host:org/repo.git` → `https://host/org/repo`
-/// - `ssh://git@host/org/repo.git` → `https://host/org/repo`
-/// - `https://host/org/repo.git` → `https://host/org/repo`
-/// - anything else returned verbatim (caller's responsibility)
-///
-/// Strips trailing `.git`. Keeps the URL human-readable since
-/// it surfaces in `apprafter app list` output.
-pub(crate) fn normalise_git_url(url: &str) -> String {
-    let url = url.trim();
-    let url = url.strip_suffix(".git").unwrap_or(url);
-    // SCP-style `git@host:org/repo` — convert to HTTPS.
-    if let Some(rest) = url.strip_prefix("git@") {
-        if let Some((host, path)) = rest.split_once(':') {
-            return format!("https://{host}/{path}");
-        }
-    }
-    // `ssh://git@host/path` → strip `git@` userinfo + flip
-    // scheme to https.
-    if let Some(rest) = url.strip_prefix("ssh://") {
-        let rest = rest.strip_prefix("git@").unwrap_or(rest);
-        return format!("https://{rest}");
-    }
-    url.to_string()
-}
+/// Normalise a git URL to the HTTPS form Argo CD prefers — since D.6
+/// (WI-1076) this is the core's shared fact
+/// ([`apprafter_core::apps::source::normalise_git_url`]), re-exported here
+/// under its canonical name: `app add`, the scaffold probe and the wizard
+/// keep calling it from this module, and Desktop normalises the same URL by
+/// the same rule. The rules themselves (`.git` strip, SCP-style and
+/// `ssh://` → `https://`, anything else verbatim) live in the core now.
+pub(crate) use apprafter_core::apps::source::normalise_git_url;
 
 /// The repo URL as `app list` shows it: the `https://` (or `http://`)
 /// scheme stripped for column width, everything else verbatim.
@@ -5772,30 +5754,13 @@ pub(crate) fn health_cell(health: &apprafter_core::apps::Health) -> String {
     }
 }
 
-/// Derive a sane Application name from a normalised repo URL.
-/// `https://github.com/foo/my-app` → `my-app`. Strips trailing
-/// `.git` defensively (in case the URL slipped through
-/// normalisation).
-pub(crate) fn derive_app_name(repo_url: &str) -> String {
-    let stripped = repo_url.strip_suffix(".git").unwrap_or(repo_url);
-    let last_segment = stripped.rsplit('/').next().unwrap_or("app");
-    let cleaned: String = last_segment
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim_matches('-');
-    if trimmed.is_empty() {
-        "app".to_string()
-    } else {
-        trimmed.to_ascii_lowercase()
-    }
-}
+/// Derive a sane Application name from a normalised repo URL — since D.6
+/// (WI-1076) this is the core's shared fact
+/// ([`apprafter_core::apps::source::derive_app_name`]), re-exported here
+/// under its canonical name: the wizard, `app add` and the index keep one
+/// name rule with Desktop. `https://github.com/foo/my-app` → `my-app`; the
+/// DNS-1123 lowering and the `"app"` fallback live in the core now.
+pub(crate) use apprafter_core::apps::source::derive_app_name;
 
 /// Validate a derived name matches Argo CD's DNS-1123 label
 /// constraint. Argo CD enforces this server-side; we catch it

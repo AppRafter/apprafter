@@ -248,6 +248,13 @@ pub fn detect_git_origin(remote: &str) -> Option<String> {
 /// operator doesn't have to spell out `landing/cms/apprafter`
 /// — pointing at the subdir that owns the manifests is
 /// enough.
+///
+/// The pure half — canonicalising both ends, rendering `/`
+/// separators, and the trailing-`apprafter` rule — is the
+/// core's ([`apprafter_core::apps::source::render_relative_path`],
+/// WI-1076) since this probe and the Desktop's checkout read must
+/// propose one path convention. Only the spawn (git on the
+/// operator's `PATH`, the CLI's own cwd) stays here.
 pub fn detect_path_relative_to_repo_root() -> Option<String> {
     let out = Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
@@ -262,58 +269,7 @@ pub fn detect_path_relative_to_repo_root() -> Option<String> {
     }
     let root = std::path::PathBuf::from(&root_raw);
     let cwd = std::env::current_dir().ok()?;
-    // Canonicalise both so symlinks (common on macOS where
-    // `/var` is a symlink to `/private/var`, plus arbitrary
-    // operator setups) don't trip the strip_prefix check.
-    let root = root.canonicalize().unwrap_or(root);
-    let cwd = cwd.canonicalize().unwrap_or(cwd);
-    let rel = cwd.strip_prefix(&root).ok()?;
-    let rendered = rel
-        .to_string_lossy()
-        .replace(std::path::MAIN_SEPARATOR, "/");
-    Some(strip_apprafter_tail(&rendered))
-}
-
-/// If the relative path ends in the convention directory
-/// segment `apprafter`, strip it. Walk-fix #8 post-B.1.79a:
-/// when the operator runs `apprafter app add` from inside
-/// `landing/cms/apprafter/` (the convention directory itself,
-/// not its parent), the natural cwd → path mapping would
-/// suggest `landing/cms/apprafter` — but the CMP plugin's
-/// discover prefers the **parent** because that's where
-/// `cue export ./...` finds the manifest under a recognisable
-/// `apprafter/Application.cue` shape. Stripping the trailing
-/// `apprafter` segment in the wizard's suggested default
-/// gives the operator the right path without needing to
-/// know the discovery internals.
-///
-/// Pure fn — operates on the rendered slash-separated string.
-/// Returns the input verbatim when there's no `apprafter`
-/// tail to strip, or `/` when the strip would leave an
-/// empty path (matches the documented "render whole repo"
-/// idiom).
-fn strip_apprafter_tail(rel: &str) -> String {
-    if rel.is_empty() {
-        return "/".to_string();
-    }
-    // Use rsplit_once so we strip only the LAST segment if
-    // it's `apprafter`. `landing/apprafter/x` (apprafter in
-    // the middle) is left alone — that's a weird layout an
-    // operator probably has a reason for.
-    if let Some((parent, tail)) = rel.rsplit_once('/') {
-        if tail == "apprafter" {
-            return if parent.is_empty() {
-                "/".to_string()
-            } else {
-                parent.to_string()
-            };
-        }
-    } else if rel == "apprafter" {
-        // cwd is `<repo-root>/apprafter` — the entire
-        // relative path IS `apprafter`. Strip to repo root.
-        return "/".to_string();
-    }
-    rel.to_string()
+    apprafter_core::apps::source::render_relative_path(&root, &cwd)
 }
 
 /// Probe `git symbolic-ref --short HEAD` non-fatally — returns
@@ -481,6 +437,10 @@ fn validate_dns_1123_for_namespace(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The trailing-`apprafter` rule is the core's shared convention since
+    // WI-1076; these pins stay here because this wizard's prompt defaults
+    // are the rule's CLI consumer.
+    use apprafter_core::apps::source::strip_apprafter_tail;
 
     #[test]
     fn env_preselect_uses_platform_default_only_when_declared() {

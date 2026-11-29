@@ -2269,3 +2269,12 @@ mod register_tests;
 
 #[cfg(test)]
 mod tests;
+
+// D.6 Add-source (WI-1076): the selected-checkout facts behind the Add
+// wizard's source/revision/path suggestions — the CLI's and Desktop's one
+// rule for them. Kept as its own hunk below the registration projection's
+// tests so it reviews and merges separately from them.
+pub mod source;
+
+#[cfg(test)]
+mod source_tests;
