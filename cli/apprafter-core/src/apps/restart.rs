@@ -43,6 +43,16 @@ use serde_json::{json, Value};
 /// [`crate::cluster::ClusterAccess::app_restart_prepare`].
 pub mod prepare;
 
+/// The confirmed execute (WI-1105): the accepted prepare's ready plan,
+/// carried out only on its original named target over the Restart
+/// transport ([`crate::kube::restart::KubeRestart`]), with the reviewed
+/// restart freshly re-verified before the first write, ONE RFC3339 UTC
+/// timestamp per confirmed run, the roll apply before the record apply per
+/// workload under the ONE dedicated manager, and a typed per-workload
+/// receipt for every outcome. The public door is
+/// [`crate::cluster::ClusterAccess::app_restart_execute`].
+pub mod execute;
+
 /// The annotation the restart writes, on both objects.
 ///
 /// One key for both because they record the same fact at two

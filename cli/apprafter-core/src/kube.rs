@@ -49,6 +49,14 @@ pub mod remove;
 
 pub use remove::{KubeDeleted, KubeFinalizersPatched};
 
+/// The Restart transport (WI-1105), beside [`KubeRemove`]: the ONE server-side apply
+/// roll and the ONE record apply a confirmed restart may send for one reviewed
+/// workload — the CLI's own measured SSA wire under the one dedicated field manager,
+/// typed verdicts, no retry, no general editor, no generic manifest submitter.
+pub mod restart;
+
+pub use restart::{KubeRestart, KubeRestartRecorded, KubeRestartRolled};
+
 /// How long past the request timeout kubectl may take to start, fail and exit.
 const KUBECTL_GRACE: Duration = Duration::from_secs(2);
 /// kubectl can print a whole HTML page through a misbehaving proxy; a detail is one short line.
@@ -248,6 +256,17 @@ pub trait Kube: Send + Sync {
     /// was not JSON: …`; "could not run kubectl: …". `Err` only for a cancel, our own
     /// deadline (`unreachable`) or a missing kubectl.
     fn raw(&self, path: &str, cancel: &CancellationToken) -> CoreResult<Result<Value, String>>;
+    /// The Restart write transport behind this seam (WI-1105), when the seam's
+    /// implementation carries one: `KubectlKube` answers `Some(self)`, every reads-only
+    /// seam keeps the default `None`. The confirmed restart execute doors itself through
+    /// this hook — the door lives beside its prepare (`crate::apps::restart::execute`),
+    /// outside the access's own module, where the concrete kubectl field is not in scope
+    /// and the one read accessor every access already exposes is the only way in; one
+    /// hook here keeps `cluster.rs` untouched and the writes behind the ONE narrow
+    /// [`KubeRestart`] seam rather than a generic submitter.
+    fn restart_transport(&self) -> Option<&dyn KubeRestart> {
+        None
+    }
 }
 
 /// [`Kube`] over `kubectl` (spec §3.1: the one implementation). Every call is a managed
@@ -488,6 +507,13 @@ fn child_umask(cmd: &mut Command) {
 fn child_umask(_cmd: &mut Command) {}
 
 impl Kube for KubectlKube {
+    /// The one override of the hook: the shipping seam carries the restart
+    /// writes, so every access opened over it answers `Some(self)`. A
+    /// reads-only [`Kube`] keeps the trait's default `None`.
+    fn restart_transport(&self) -> Option<&dyn KubeRestart> {
+        Some(self)
+    }
+
     fn server_version(&self, cancel: &CancellationToken) -> CoreResult<KubeVersion> {
         let started = Instant::now();
         let out = self.run(&raw_args("/version"), cancel)?.map_err(io_error)?;
