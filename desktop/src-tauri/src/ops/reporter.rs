@@ -180,6 +180,11 @@ impl Reporter for OpReporter {
             Event::Progress { done, total, unit } => OpEvent::Progress { done, total, unit },
             Event::Warning { message } => OpEvent::Warning { message },
             Event::Notice { message } => OpEvent::Notice { message },
+            // The forward's typed readiness fact (WI-1070): one typed event,
+            // exactly the core's OpenReady — the pending output goes first, as
+            // for every other event, so the page never sees the fact ahead of
+            // the lines that led to it.
+            Event::ForwardReady { ready } => OpEvent::Ready { forward: ready },
         };
         let mut streams = self.lock();
         for stream in [OutputStream::Stdout, OutputStream::Stderr] {
@@ -492,6 +497,39 @@ mod tests {
             vec![OpEvent::Warning {
                 message: "from a thread".into()
             }]
+        );
+    }
+
+    /// The forward's typed readiness fact (WI-1070) crosses one-to-one as the
+    /// typed `Ready` event — and the output that came before it goes first, so
+    /// the page never sees the fact ahead of the lines that led to it.
+    #[test]
+    fn a_forward_ready_crosses_typed_after_its_pending_output() {
+        let (r, _, seen) = reporter_at(0);
+        r.report(stdout(b"Forwarding from 127.0.0.1:8080 -> 80\n"));
+        r.report(Event::ForwardReady {
+            ready: apprafter_core::apps::OpenReady {
+                local_port: 8080,
+                namespace: "demo-prod".into(),
+                service: "web".into(),
+                workload: "web".into(),
+                container_port: 80,
+            },
+        });
+        assert_eq!(
+            take(&seen),
+            vec![
+                out("Forwarding from 127.0.0.1:8080 -> 80\n"),
+                OpEvent::Ready {
+                    forward: apprafter_core::apps::OpenReady {
+                        local_port: 8080,
+                        namespace: "demo-prod".into(),
+                        service: "web".into(),
+                        workload: "web".into(),
+                        container_port: 80,
+                    },
+                },
+            ]
         );
     }
 

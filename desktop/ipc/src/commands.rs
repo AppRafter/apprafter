@@ -70,6 +70,16 @@ pub const COMMANDS: &[&str] = &[
     // Never on the locked allowlist: a log stream belongs to the unlocked
     // window, like the node read beside it.
     "op_start_app_logs",
+    // D.6 (WI-1070): the application-open operation — a real `kubectl
+    // port-forward` over the same existing operation lifecycle, fence and
+    // cancel rules as the logs operation beside it, its typed readiness
+    // fact (`OpenReady`) crossing as an operation event. The named target,
+    // the exact registration and the port overrides ride the arguments;
+    // the optional unhealthy acknowledgment carries the facts a previous
+    // screen showed, which Core re-checks against its own fresh read.
+    // Never on the locked allowlist: a forward belongs to the unlocked
+    // window, and no URL crosses IPC in either direction.
+    "op_start_app_open",
     "notifier_info",
     "notifier_set_target",
     "inbox_list",

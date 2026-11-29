@@ -105,6 +105,16 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
         tail: -1,
         container: null,
       }),
+    op_start_app_open: () =>
+      api.opStartAppOpen({
+        target: 'prod-eu',
+        registration: 'web-prod',
+        workload: 'web',
+        containerPort: null,
+        localPort: null,
+        ack: null,
+        openBrowser: false,
+      }),
     notifier_info: () => api.notifierInfo(),
     notifier_set_target: () => api.notifierSetTarget('prod-eu', false),
     inbox_list: () => api.inboxList(),

@@ -8,6 +8,7 @@ import { settleIpc } from '../test/settle';
 import { IpcError } from './api';
 import { DESKTOP_ERROR_CODES } from './generated/errors';
 import type { OpEvent } from './generated/OpEvent';
+import type { OpenReady } from './generated/OpenReady';
 import type { OpSummary } from './generated/OpSummary';
 import type { Outcome } from './generated/Outcome';
 import type { Subscribed } from './generated/Subscribed';
@@ -112,6 +113,16 @@ const subscribed = (subscription: number, replay: OpEvent[] = []): Subscribed =>
   replay,
 });
 
+/** The one typed readiness fact a forward operation reports (WI-1070). */
+const READY_FACT: OpenReady = {
+  localPort: 8080,
+  namespace: 'demo-prod',
+  service: 'web',
+  workload: 'web',
+  containerPort: 80,
+};
+const ready = (): OpEvent => ({ kind: 'ready', forward: READY_FACT });
+
 describe('attach', () => {
   test('applies the snapshot, then the live events', async () => {
     answerNext(
@@ -177,6 +188,76 @@ describe('attach', () => {
     send(channelOf('op_subscribe', 1), 0, { kind: 'failed', error: failed });
     expect(view(7)?.end).toEqual({ state: 'cancelled', outcome: cancelled });
     expect(view(8)?.end).toEqual({ state: 'failed', error: failed });
+  });
+
+  // The forward's readiness fact (WI-1070): the view holds at most one, the
+  // terminal clears it, and an ended operation never gains a link — whatever
+  // the replay or the live stream ordered.
+  describe('the ready fact', () => {
+    test('a replayed ready fact lands whole on the view, and the latest wins', async () => {
+      answerNext('op_subscribe', subscribed(1, [ready()]));
+      attach(7);
+      await settle();
+      expect(view(7)?.ready).toEqual(READY_FACT);
+      // A second fact (which Rust never sends) replaces, never piles up.
+      const channel = channelOf('op_subscribe');
+      send(channel, 0, {
+        kind: 'ready',
+        forward: { ...READY_FACT, localPort: 8081 },
+      });
+      expect(view(7)?.ready).toEqual({ ...READY_FACT, localPort: 8081 });
+    });
+
+    test('a live ready fact lands, and the terminal clears it', async () => {
+      answerNext('op_subscribe', subscribed(1));
+      attach(7);
+      await settle();
+      const channel = channelOf('op_subscribe');
+      send(channel, 0, ready());
+      expect(view(7)?.ready).toEqual(READY_FACT);
+      // Quick ready-then-exit: the end is the authority, the link is gone.
+      send(channel, 1, {
+        kind: 'finished',
+        outcome: { status: 'completed', result: { open: 'forwarded' } },
+      });
+      expect(view(7)?.ready).toBeNull();
+      expect(view(7)?.end?.state).toBe('finished');
+      // A failure clears the same way.
+      send(channel, 2, ready());
+      expect(view(7)?.ready).toBeNull();
+      send(channel, 3, { kind: 'failed', error: uiError('apprafter::io::error') });
+      expect(view(7)?.end?.state).toBe('failed');
+    });
+
+    test('a ready after the end — stale replay order or late delivery — never gains a link', async () => {
+      // Stale replay order: the terminal first, a ready after it.
+      answerNext(
+        'op_subscribe',
+        subscribed(1, [{ kind: 'finished', outcome: { status: 'completed', result: 0 } }, ready()]),
+      );
+      attach(7);
+      await settle();
+      expect(view(7)?.ready).toBeNull();
+      expect(view(7)?.end?.state).toBe('finished');
+      // A late delivery for an operation Rust already ended is dropped too.
+      const channel = channelOf('op_subscribe');
+      send(channel, 0, ready());
+      expect(view(7)?.ready).toBeNull();
+    });
+
+    test('a lock clears the ready fact with the rest of the live state', async () => {
+      answerNext('op_subscribe', subscribed(1, [ready()]));
+      attach(7);
+      await settle();
+      expect(view(7)?.ready).toEqual(READY_FACT);
+      clearLive();
+      expect(view(7)?.ready).toBeNull();
+      // Rust's replay is the truth after an unlock: still running, still ready.
+      answerNext('op_subscribe', subscribed(2, [ready()]));
+      reattachAll();
+      await settle();
+      expect(view(7)?.ready).toEqual(READY_FACT);
+    });
   });
 
   test('OutputDropped becomes a visible line', async () => {

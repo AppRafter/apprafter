@@ -18,6 +18,7 @@ import * as api from './api';
 import { IpcError, uiErrorOf } from './api';
 import { DESKTOP_ERROR_CODES } from './generated/errors';
 import type { OpEvent } from './generated/OpEvent';
+import type { OpenReady } from './generated/OpenReady';
 import type { OpId } from './generated/OpId';
 import type { OpSummary } from './generated/OpSummary';
 import type { Outcome } from './generated/Outcome';
@@ -67,6 +68,19 @@ export interface OpView {
   readonly stage: Stage | null;
   readonly progress: Progress | null;
   /**
+   * The forward's readiness fact (WI-1070), typed and whole: the numeric
+   * loopback port the child actually bound and the resolution it hangs off —
+   * the page builds any address it wants from it, or none; no URL ever crosses
+   * IPC. At most one fact at a time: a second one replaces it, a terminal event
+   * clears it (quick-ready-then-exit leaves no link), and a `ready` that
+   * arrives after the operation's end — a stale replay order, a late delivery
+   * for an ended operation — never gains one. Lock and release clear it with
+   * the rest of the live state. The store always writes it (null when no fact
+   * stands); optional in the type so an operation view can be built without
+   * one — read it as `view.ready ?? null`.
+   */
+  readonly ready?: OpenReady | null;
+  /**
    * Output, warnings and notices in arrival order, after a `dropped` line when output went and a
    * `messages_dropped` line when messages did.
    */
@@ -109,7 +123,14 @@ let snapshot: ReadonlyMap<OpId, OpView> = new Map();
 /** Moves on each clearLive: an answer from before it belongs to a subscription Rust dropped. */
 let epoch = 0;
 
-const NOTHING_LIVE = { stage: null, progress: null, lines: [], end: null, live: false } as const;
+const NOTHING_LIVE = {
+  stage: null,
+  progress: null,
+  ready: null,
+  lines: [],
+  end: null,
+  live: false,
+} as const;
 const encoder = new TextEncoder();
 const utf8Bytes = (text: string) => encoder.encode(text).length;
 
@@ -540,6 +561,7 @@ function trim(entry: Entry, lines: OpLine[]) {
 function apply(entry: Entry, events: readonly OpEvent[]) {
   if (events.length === 0) return;
   let { stage, progress, end, summary } = entry.view;
+  let ready = entry.view.ready ?? null;
   const lines = [...entry.view.lines];
   for (const event of events) {
     switch (event.kind) {
@@ -561,18 +583,28 @@ function apply(entry: Entry, events: readonly OpEvent[]) {
         lines.push({ kind: event.kind, text: event.message });
         entry.messages += 1;
         break;
+      case 'ready':
+        // The forward's readiness fact (WI-1070): at most one at a time, and
+        // never for an operation that has already ended — a stale replay
+        // order or a late delivery must not give an ended operation a link.
+        if (end === null) ready = event.forward;
+        break;
       case 'finished':
         end = {
           state: event.outcome.status === 'completed' ? 'finished' : 'cancelled',
           outcome: event.outcome,
         };
+        // The terminal event is the authority: a quick ready-then-exit — in
+        // either order of the replay or the live stream — leaves no link.
+        ready = null;
         break;
       case 'failed':
         end = { state: 'failed', error: event.error };
+        ready = null;
         break;
     }
   }
   trim(entry, lines);
   if (summary !== null && end !== null) summary = { ...summary, state: end.state };
-  entry.view = { ...entry.view, stage, progress, lines, end, summary };
+  entry.view = { ...entry.view, stage, progress, ready, lines, end, summary };
 }

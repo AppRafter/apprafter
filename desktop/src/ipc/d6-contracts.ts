@@ -18,6 +18,7 @@ import type { LiveRead } from './generated/LiveRead';
 import type { NamedRegistration } from './generated/NamedRegistration';
 import type { OpId } from './generated/OpId';
 import type { ReadId } from './generated/ReadId';
+import type { UnhealthyAck } from './generated/UnhealthyAck';
 
 /**
  * The application-logs start's arguments (WI-1065), as Rust's command reads them:
@@ -35,7 +36,29 @@ export interface AppLogsArgs {
   container: string | null;
 }
 
-/** The D.6 methods, signatures only (WI-1053, WI-1057, WI-1065): `api.ts` implements this. */
+/**
+ * The application-open start's arguments (WI-1070), as Rust's command reads them:
+ * the exact named registration of one named target, the optional workload pick,
+ * the optional remote and local port overrides (Rust's own CLI defaults when
+ * `null`), and the optional unhealthy acknowledgment — the facts a screen showed,
+ * which Rust re-checks against its own fresh read before honouring. `openBrowser`
+ * is the browser-on-ready choice: omitted or `false` is forward only; an
+ * explicit `true` opens exactly `http://localhost:<the validated numeric port>`
+ * once, on the ready fact, natively in Rust — no URL is ever sent or received
+ * here, and a failed launch is one warning on the operation while the forward
+ * stays alive.
+ */
+export interface AppOpenArgs {
+  target: string;
+  registration: string;
+  workload: string | null;
+  containerPort: number | null;
+  localPort: number | null;
+  ack: UnhealthyAck | null;
+  openBrowser?: boolean;
+}
+
+/** The D.6 methods, signatures only (WI-1053, WI-1057, WI-1065, WI-1070): `api.ts` implements this. */
 export interface D6Api {
   /**
    * One target's whole `app list` read: the fixed managed-`apps` registration rows,
@@ -64,6 +87,21 @@ export interface D6Api {
    * kubectl error, and a successful empty stream is still `ran` with zero counts.
    */
   opStartAppLogs(args: AppLogsArgs): Promise<OpId>;
+  /**
+   * Open (forward) one exact named registration on one named target (WI-1070):
+   * the operation lifecycle — the answer is the OpId to follow (`opSubscribe`)
+   * and stop (`opCancel`; the stop kills the child's whole tree and ends the
+   * operation cancelled). The child's output arrives as per-stream Output
+   * events (text, never parsed); the ONE readiness fact arrives as the typed
+   * `ready` event carrying the generated `OpenReady` — the numeric loopback
+   * port actually bound and the resolution it hangs off — only while the
+   * operation runs, and the terminal event is the authority that clears it.
+   * The finished outcome carries the typed `AppOpen`: a conditional refusal
+   * (`unhealthy` among the whys, with the fresh facts to acknowledge and
+   * re-ask with) is a completed typed answer, an early or nonzero child exit
+   * fails the operation, and the stop is the cancelled end.
+   */
+  opStartAppOpen(args: AppOpenArgs): Promise<OpId>;
 }
 
 // --- Compile-only witnesses. Type facts, erased before any run: the project's own
@@ -73,8 +111,8 @@ export type Equal<X, Y> =
   (<T>() => T extends X ? 1 : 2) extends <T>() => T extends Y ? 1 : 2 ? true : false;
 export type Expect<T extends true> = T;
 
-export type D6ApiHasExactlyTheTwoReadsAndTheLogsStart = Expect<
-  Equal<keyof D6Api, 'appList' | 'appStatus' | 'opStartAppLogs'>
+export type D6ApiHasExactlyTheTwoReadsAndTheTwoStarts = Expect<
+  Equal<keyof D6Api, 'appList' | 'appStatus' | 'opStartAppLogs' | 'opStartAppOpen'>
 >;
 export type AppListTakesTargetAndReadId = Expect<
   Equal<Parameters<D6Api['appList']>, [target: string, readId: ReadId]>
@@ -96,6 +134,12 @@ export type AppLogsStartTakesItsArgsObject = Expect<
 >;
 export type AppLogsStartAnswersTheOperationId = Expect<
   Equal<ReturnType<D6Api['opStartAppLogs']>, Promise<OpId>>
+>;
+export type AppOpenStartTakesItsArgsObject = Expect<
+  Equal<Parameters<D6Api['opStartAppOpen']>, [args: AppOpenArgs]>
+>;
+export type AppOpenStartAnswersTheOperationId = Expect<
+  Equal<ReturnType<D6Api['opStartAppOpen']>, Promise<OpId>>
 >;
 export type GeneratedReadIdsAreBareNumbers = Expect<Equal<ReadId, number>>;
 export type GeneratedOpIdsAreBareNumbers = Expect<Equal<OpId, number>>;
@@ -130,4 +174,32 @@ export const probeAppLogsFollowIsABoolean = (api: D6Api): Promise<OpId> =>
     follow: 'yes',
     tail: 100,
     container: null,
+  });
+
+export const probeAppOpenStartNeedsItsWholeArgsObject = (api: D6Api): Promise<OpId> =>
+  // @ts-expect-error an open start without its arguments object is not the command
+  api.opStartAppOpen();
+
+export const probeAppOpenBrowserIsABoolean = (api: D6Api): Promise<OpId> =>
+  api.opStartAppOpen({
+    target: 'fixture-prod',
+    registration: 'web-prod',
+    workload: null,
+    containerPort: null,
+    localPort: null,
+    ack: null,
+    // @ts-expect-error openBrowser is a boolean, never a string
+    openBrowser: 'yes',
+  });
+
+export const probeAppOpenAckIsTheTypedPair = (api: D6Api): Promise<OpId> =>
+  api.opStartAppOpen({
+    target: 'fixture-prod',
+    registration: 'web-prod',
+    workload: null,
+    containerPort: null,
+    localPort: null,
+    // @ts-expect-error the acknowledgment is the typed sync/health pair, never a string
+    ack: 'continue anyway',
+    openBrowser: false,
   });

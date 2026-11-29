@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use apprafter_core::apps::{AppListRow, NamedRegistration};
+use apprafter_core::apps::{AppListRow, NamedRegistration, UnhealthyAck};
 use apprafter_core::platform::PlatformReport;
 use apprafter_core::session::WhoamiReport;
 use apprafter_core::ssh::{SshKeyCandidate, SshKeyInfo};
@@ -703,6 +703,69 @@ pub fn op_start_app_logs(
         follow,
         tail,
         container,
+    )
+}
+
+/// Open (forward) one exact named registration on one named target (D.6,
+/// WI-1070); the page follows the answer's OpId (`op_subscribe`) and stops it
+/// (`op_cancel` — the stop kills the child's whole tree and ends the operation
+/// cancelled). SYNCHRONOUS, the same one-step capture-and-registration as
+/// [`op_start_app_logs`]: the foreground admission ticket is captured here and
+/// rechecked by the executor, which then resolves the named target and runs
+/// Core's own `ClusterAccess::app_open` — the child's pipes relayed per stream
+/// through the operation's one reporter, its ONE readiness fact crossing typed
+/// (`OpEvent::Ready`, the numeric loopback port Core actually bound) only
+/// while this operation's ticket stands and its cancel has not tripped, and
+/// its typed end whole in the terminal event. `containerPort` and `localPort`
+/// are the page's overrides, `ack` the unhealthy facts a screen showed (Core
+/// re-checks them against its own fresh read).
+///
+/// `openBrowser` is the browser-on-ready choice (WI-1070): omitted or `false`
+/// is forward only — the typed ready fact crosses and nothing is ever
+/// opened; an explicit `true` has the ONE admitted ready fact open exactly
+/// `http://localhost:<its validated numeric port>` once, through the native
+/// opener plugin called from Rust (no webview URL argument — the capability's
+/// `opener` scope stays exactly as pinned — and no URL crosses IPC in either
+/// direction). A failed launch is one controlled warning; the forward stays
+/// alive and ready. A suppressed fact (a second callback, a lock, a stop)
+/// never opens anything.
+///
+/// Unlocked main window only: the gate refuses it locked, and the capability
+/// (`main.json5`) authorizes exactly the MAIN window.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn op_start_app_open<R: Runtime>(
+    app: AppHandle<R>,
+    shell: ShellState<'_>,
+    target: String,
+    registration: String,
+    workload: Option<String>,
+    container_port: Option<u16>,
+    local_port: Option<u16>,
+    ack: Option<UnhealthyAck>,
+    open_browser: Option<bool>,
+) -> Result<OpId, UiError> {
+    // The browser decision lives here, at the IPC boundary: only an explicit
+    // `true` builds a launcher, and the launcher is the native opener's own —
+    // never a URL the page handed over.
+    let launch: Option<std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>> =
+        if open_browser == Some(true) {
+            Some(std::sync::Arc::new(move |url: &str| {
+                use tauri_plugin_opener::OpenerExt;
+                app.opener().open_url(url, None::<&str>).is_ok()
+            }))
+        } else {
+            None
+        };
+    target_ops::start_app_open(
+        &shell,
+        target,
+        registration,
+        workload,
+        container_port,
+        local_port,
+        ack,
+        launch,
     )
 }
 

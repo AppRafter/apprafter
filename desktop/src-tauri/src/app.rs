@@ -1975,6 +1975,11 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         // operation lifecycle and the same foreground-ticket rules — one
         // synchronous wrapper, the executor's real Core read.
         commands::op_start_app_logs,
+        // D.6 (WI-1070): the application-open operation — the real managed
+        // port-forward over the same lifecycle, fence and cancel rules, its
+        // typed readiness fact crossing as an operation event only while the
+        // operation's own foreground admission stands.
+        commands::op_start_app_open,
         commands::notifier_info,
         commands::notifier_set_target,
         commands::inbox_list,

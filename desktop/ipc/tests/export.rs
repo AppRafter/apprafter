@@ -38,7 +38,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use apprafter_core::apps::{AppListRow, AppLogs, NamedRegistration};
+use apprafter_core::apps::{AppListRow, AppLogs, AppOpen, NamedRegistration, UnhealthyAck};
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::doctor::{
     Check, CheckFix, CheckGroup, CheckId, CheckStatus, DoctorReport, GroupId, RenewWhy,
@@ -212,14 +212,19 @@ fn preview_d5_bindings_manifest() {
     // the two foreground authorization commands, unlocked-only (59 / 13); WI-997 added
     // the one introduction take (60 / 13). D.6 adds two unlocked-only reads: the
     // app list (WI-1053) and the app status (WI-1057) — 62 / 13. The app-logs
-    // operation (WI-1065) adds one more unlocked-only command — 63 / 13.
-    assert_eq!(COMMANDS.len(), 63);
+    // operation (WI-1065) adds one more unlocked-only command — 63 / 13. The
+    // app-open operation (WI-1070) adds one more unlocked-only command — 64 / 13.
+    assert_eq!(COMMANDS.len(), 64);
     assert_eq!(ALLOWED_WHILE_LOCKED.len(), 13);
     assert!(COMMANDS.contains(&"app_list") && !ALLOWED_WHILE_LOCKED.contains(&"app_list"));
     assert!(COMMANDS.contains(&"app_status") && !ALLOWED_WHILE_LOCKED.contains(&"app_status"));
     assert!(
         COMMANDS.contains(&"op_start_app_logs")
             && !ALLOWED_WHILE_LOCKED.contains(&"op_start_app_logs")
+    );
+    assert!(
+        COMMANDS.contains(&"op_start_app_open")
+            && !ALLOWED_WHILE_LOCKED.contains(&"op_start_app_open")
     );
     for name in [
         "AppListRow.ts",
@@ -241,6 +246,16 @@ fn preview_d5_bindings_manifest() {
         "NoLogsRead.ts",
         "LogsEnd.ts",
         "LogsCounts.ts",
+        // WI-1070: the application-open outcome and its dependency closure, the
+        // readiness fact riding OpEvent's Ready arm, and the typed unhealthy
+        // acknowledgment the command's arguments carry.
+        "AppOpen.ts",
+        "NoOpenRead.ts",
+        "OpenResolution.ts",
+        "ForwardEnd.ts",
+        "ServiceInfo.ts",
+        "OpenReady.ts",
+        "UnhealthyAck.ts",
     ] {
         assert!(files2.contains(Path::new(name)), "{name} missing");
     }
@@ -703,6 +718,7 @@ fn export_tray_commands_selective() {
     const LATER_INTRODUCTION_COMMANDS: [&str; 1] = ["notice_permission_introduction_take"];
     const LATER_APP_STATUS_COMMANDS: [&str; 1] = ["app_status"];
     const LATER_APP_LOGS_COMMANDS: [&str; 1] = ["op_start_app_logs"];
+    const LATER_APP_OPEN_COMMANDS: [&str; 1] = ["op_start_app_open"];
     let _serial = writes();
     let tmp = tempfile::tempdir().unwrap();
     let files = render_into(tmp.path());
@@ -821,6 +837,14 @@ fn export_tray_commands_selective() {
             .collect()
     };
     let app_logs_to_do = committed_set == without_app_logs(&rendered_set);
+    let without_app_open = |names: &BTreeSet<String>| -> BTreeSet<String> {
+        names
+            .iter()
+            .filter(|name| !LATER_APP_OPEN_COMMANDS.contains(&name.as_str()))
+            .cloned()
+            .collect()
+    };
+    let app_open_to_do = committed_set == without_app_open(&rendered_set);
     let landed = committed_set == rendered_set;
     assert!(
         still_to_do
@@ -829,6 +853,7 @@ fn export_tray_commands_selective() {
             || introduction_to_do
             || app_status_to_do
             || app_logs_to_do
+            || app_open_to_do
             || landed,
         "the committed registry drifted: {committed_commands:?}"
     );
@@ -839,8 +864,9 @@ fn export_tray_commands_selective() {
     );
 
     // The source of truth agrees: the crate's own registry is exactly the
-    // render's, and nothing else moved.
-    assert_eq!(COMMANDS.len(), 63, "{COMMANDS:?}");
+    // render's, and nothing else moved. WI-1070's app-open operation made
+    // it sixty-four.
+    assert_eq!(COMMANDS.len(), 64, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -908,6 +934,7 @@ fn export_notice_readiness_selective() {
     const LATER_INTRODUCTION_COMMANDS: [&str; 1] = ["notice_permission_introduction_take"];
     const LATER_APP_STATUS_COMMANDS: [&str; 1] = ["app_status"];
     const LATER_APP_LOGS_COMMANDS: [&str; 1] = ["op_start_app_logs"];
+    const LATER_APP_OPEN_COMMANDS: [&str; 1] = ["op_start_app_open"];
     let _serial = writes();
     let tmp = tempfile::tempdir().unwrap();
     let files = render_into(tmp.path());
@@ -979,13 +1006,16 @@ fn export_notice_readiness_selective() {
     );
 
     // The intended registry diff, state for state: the committed registry
-    // is exactly the render's fifty-nine WITHOUT the three readiness names
+    // is exactly the render's registry WITHOUT the three readiness names
     // AND the two WI-993 authorization names (WI-951 landed, the later
-    // steps still to do), exactly the render's fifty-seven (readiness
-    // landed, the authorization pair still to do), or exactly the render's
-    // once everything landed; in every state the render is the committed
-    // registry plus exactly the missing additive names, once each, and the
-    // crate's own registry is exactly the render.
+    // steps still to do), exactly the render's (readiness landed, the
+    // authorization pair still to do), or exactly the render's once
+    // everything landed; the same equality recognizes each later additive
+    // round by name — the introduction take (WI-997), the app status read
+    // (WI-1057), the app-logs operation (WI-1065) and the app-open
+    // operation (WI-1070, sixty-four) — in every state the render is the
+    // committed registry plus exactly the missing additive names, once
+    // each, and the crate's own registry is exactly the render.
     let committed_set: BTreeSet<String> = committed_commands.iter().cloned().collect();
     let rendered_set: BTreeSet<String> = rendered_commands.iter().cloned().collect();
     assert_eq!(committed_commands.len(), committed_set.len());
@@ -1025,15 +1055,24 @@ fn export_notice_readiness_selective() {
             .collect()
     };
     let app_logs_to_do = committed_set == without_app_logs(&rendered_set);
+    let without_app_open = |names: &BTreeSet<String>| -> BTreeSet<String> {
+        names
+            .iter()
+            .filter(|name| !LATER_APP_OPEN_COMMANDS.contains(&name.as_str()))
+            .cloned()
+            .collect()
+    };
+    let app_open_to_do = committed_set == without_app_open(&rendered_set);
     let landed = committed_set == rendered_set;
     assert!(
-        still_to_do || authorization_to_do || introduction_to_do || app_status_to_do || app_logs_to_do || landed,
+        still_to_do || authorization_to_do || introduction_to_do || app_status_to_do || app_logs_to_do || app_open_to_do || landed,
         "the committed registry drifted: {committed_commands:?}"
     );
 
     // The source of truth agrees: the crate's own registry is exactly the
-    // render's, and nothing else moved.
-    assert_eq!(COMMANDS.len(), 63, "{COMMANDS:?}");
+    // render's, and nothing else moved. WI-1070's app-open operation made
+    // it sixty-four.
+    assert_eq!(COMMANDS.len(), 64, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -1148,8 +1187,13 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         // (RegistrationStatus, the workload/sibling/child facts) renders each into
         // its own file. WI-1065 roots the application-logs operation's outcome —
         // AppLogs pulls its own closure (NoLogsRead, LogsEnd, LogsCounts) each into
-        // its own file.
-        AppListRow, LiveRead<NamedRegistration>, NamedRegistration, AppLogs,
+        // its own file. WI-1070 roots the application-open operation's typed
+        // outcome beside it — AppOpen pulls its own closure (NoOpenRead,
+        // OpenResolution, ForwardEnd, ServiceInfo) each into its own file, the
+        // readiness fact OpenReady arrives through OpEvent's Ready arm's closure,
+        // and the typed unhealthy acknowledgment is rooted because the command's
+        // arguments carry it while no exported type references it.
+        AppListRow, LiveRead<NamedRegistration>, NamedRegistration, AppLogs, AppOpen, UnhealthyAck,
         Outcome<NodeStatus>, NodeStatus, ClusterReach, Health, StatusReport, TopRead,
         PlatformReport, Line, LineView, NotifierState, NotifierInfo, TargetPulse, InboxId,
         InboxKind, GapReason, CheckGap, InboxItem, NavigationSection, WindowVisibility, Navigate,

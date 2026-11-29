@@ -38,7 +38,7 @@
 //! only — never raw cluster JSON, never a repo URL, never a credential — so a Desktop
 //! rendering from it puts nothing secret-bearing on its IPC.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::cancel::CancellationToken;
@@ -1819,7 +1819,7 @@ pub fn resolve_container_port(override_port: Option<u16>, service: &ServiceInfo)
 /// reports is refused again with the fresh facts, so a plan can never proceed on what a
 /// screen showed a moment ago. An ack is never demanded for a registration the fresh read
 /// finds Healthy — the gate passes on Healthy alone.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct UnhealthyAck {

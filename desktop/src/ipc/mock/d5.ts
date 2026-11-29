@@ -118,7 +118,9 @@ export interface MockD5 {
       | 'app-status'
       | 'read-cancel'
       | 'node-start'
-      | 'app-logs-start';
+      | 'app-logs-start'
+      | 'app-open-start'
+      | 'app-open-browser';
     id: string;
   }[];
   /** Which read kinds wait for the harness instead of answering on their macrotask. */
@@ -586,6 +588,114 @@ const appLogsArgsOf = (
 };
 
 /**
+ * The app-open start's arguments (WI-1070), validated as the wire carries
+ * them: the target and registration are the command's identity, the workload
+ * pick and both port overrides are a name or `null`, the unhealthy
+ * acknowledgment is the typed sync/health pair or `null`, and the browser
+ * choice is a boolean or omitted. Nothing else is the command's shape.
+ */
+const appOpenArgsOf = (
+  args: unknown,
+):
+  | {
+      target: string;
+      registration: string;
+      workload: string | null;
+      containerPort: number | null;
+      localPort: number | null;
+      ack: { sync: string | null; health: string | null } | null;
+      openBrowser: boolean;
+    }
+  | { invalid: string } => {
+  const a = (args ?? {}) as {
+    target?: unknown;
+    registration?: unknown;
+    workload?: unknown;
+    containerPort?: unknown;
+    localPort?: unknown;
+    ack?: unknown;
+    openBrowser?: unknown;
+  };
+  if (typeof a.target !== 'string' || a.target.length === 0) {
+    return { invalid: 'invalid args "target": a named target is required' };
+  }
+  if (typeof a.registration !== 'string') {
+    return { invalid: 'invalid args "registration": a registration name is required' };
+  }
+  if (a.workload !== undefined && a.workload !== null && typeof a.workload !== 'string') {
+    return { invalid: 'invalid args "workload": a name or null is required' };
+  }
+  for (const [name, value] of [
+    ['containerPort', a.containerPort],
+    ['localPort', a.localPort],
+  ] as const) {
+    if (
+      value !== undefined &&
+      value !== null &&
+      (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 65535)
+    ) {
+      return { invalid: `invalid args "${name}": a port or null is required` };
+    }
+  }
+  let ack: { sync: string | null; health: string | null } | null = null;
+  if (a.ack !== undefined && a.ack !== null) {
+    const raw = a.ack as { sync?: unknown; health?: unknown };
+    const part = (value: unknown): value is string | null =>
+      value === null || typeof value === 'string';
+    if (typeof raw !== 'object' || !part(raw.sync) || !part(raw.health)) {
+      return { invalid: 'invalid args "ack": the typed sync/health pair or null is required' };
+    }
+    ack = { sync: raw.sync, health: raw.health };
+  }
+  if (a.openBrowser !== undefined && typeof a.openBrowser !== 'boolean') {
+    return { invalid: 'invalid args "openBrowser": a boolean is required' };
+  }
+  return {
+    target: a.target,
+    registration: a.registration,
+    workload: typeof a.workload === 'string' ? a.workload : null,
+    containerPort: typeof a.containerPort === 'number' ? a.containerPort : null,
+    localPort: typeof a.localPort === 'number' ? a.localPort : null,
+    ack,
+    openBrowser: a.openBrowser === true,
+  };
+};
+
+/**
+ * The demo forward's one honest output line and its typed readiness fact: the
+ * registration's own destination namespace, the picked workload's service and
+ * workload names, the pinned local port (the caller's override or the CLI
+ * default 8080) and the demo container port (the override or 80) — exactly the
+ * typed `OpenReady` fields, and never a URL.
+ */
+const appOpenForward = (
+  target: string,
+  registration: string,
+  picked: string,
+  containerPort: number | null,
+  localPort: number | null,
+): OpEvent[] => {
+  const namespace = APP_ROWS[target]?.find((row) => row.name === registration)
+    ?.destinationNamespace;
+  if (typeof namespace !== 'string') {
+    throw new Error(`no demo facts for ${target}/${registration}`);
+  }
+  return [
+    { kind: 'output', stream: 'stdout', text: `[${picked}] forwarding on loopback\n` },
+    {
+      kind: 'ready',
+      forward: {
+        localPort: localPort ?? 8080,
+        namespace,
+        service: picked,
+        workload: picked,
+        containerPort: containerPort ?? 80,
+      },
+    },
+  ];
+};
+
+/**
  * The demo stream's two lines — one per stream — named for the pod, the picked
  * workload, or the registration's first workload, exactly the selection the
  * command ran with, and the typed counts that match those bytes.
@@ -786,6 +896,87 @@ export function d5Handlers(
           ? { end: () => appLogsRan(target, registration, EMPTY_COUNTS) }
           : { events: stream.events, end: () => appLogsRan(target, registration, stream.counts) };
       const opId = engine.startRead(`App logs · ${registration}`, target, run);
+      return traced(opId);
+    },
+    // The D.6 app-open operation (WI-1070), over the EXISTING operation
+    // engine — the page follows the OpId (`opSubscribe`) and stops it
+    // (`opCancel`), a lock cancels it, and the held forward leaves no timer
+    // behind: its events land on the launch tick and it stays running, as
+    // Rust's forward does until a stop. The demo answers, never with noise
+    // and never with a browser or network: a target the store does not hold
+    // ANSWERS an OpId and fails with the store's own refusal; a registration
+    // the demo table does not hold is the completed typed `refused`/`missing`
+    // answer; the legacy unlabelled registration is the typed
+    // `refused`/`no_workloads`; a mistyped workload pick is the typed
+    // `refused`/`unknown_workload` with the available names, and a bundle
+    // with no pick is the typed `refused`/`choose_workload` — no
+    // first-workload guess; `localPort: 0`
+    // is the typed `refused`/`local_port_zero` (there is no honest
+    // localhost:0); the api registration (a crash-looping pod) is the typed
+    // `refused`/`unhealthy` with the FRESH sync/health facts — honoured into
+    // the real forward only when the caller sends that exact pair back as the
+    // ack, as Rust re-checks; and the healthy forward streams one line, the
+    // typed `ready` fact (the picked workload's own fields, the override-or-
+    // default ports) and STAYS RUNNING until the stop or a lock.
+    // `openBrowser` is recorded on the trace and opens nothing.
+    op_start_app_open: (args) => {
+      const parsed = appOpenArgsOf(args);
+      if ('invalid' in parsed) return Promise.reject(parsed.invalid);
+      const { target, registration, workload, containerPort, localPort, ack, openBrowser } = parsed;
+      const traced = (opId: number) => {
+        d5.trace.push({ kind: 'app-open-start', id: String(opId) });
+        if (openBrowser) d5.trace.push({ kind: 'app-open-browser', id: String(opId) });
+        return Promise.resolve(opId);
+      };
+      if (routedCasesOf(d5, store, target) === null) {
+        const opId = engine.startRead(`App open · ${registration}`, target, {
+          end: () => ({ error: storeRefused(store, target) }),
+        });
+        return traced(opId);
+      }
+      const demo = REGISTRATIONS[target]?.[registration];
+      const refused = (why: JsonValue) => {
+        const opId = engine.startRead(`App open · ${registration}`, target, {
+          end: () => ({ result: { open: 'refused', why } as unknown as JsonValue }),
+        });
+        return traced(opId);
+      };
+      if (demo === undefined) return refused({ why: 'missing' });
+      // The health gate comes BEFORE the workload decision (Core's refusal
+      // order): the api registration's pods crash-loop, so the fresh read is
+      // not Healthy and only the ack carrying exactly the shown pair
+      // proceeds — whatever the workload pick said.
+      if (registration === 'api-prod') {
+        const fresh = { sync: 'Synced', health: 'Degraded' };
+        if (ack?.sync !== fresh.sync || ack?.health !== fresh.health) {
+          return refused({ why: 'unhealthy', ...fresh });
+        }
+      }
+      if (demo.application === null || demo.workloads.length === 0) {
+        return refused({ why: 'no_workloads' });
+      }
+      const picked =
+        demo.workloads.find((ref) => ref.name === workload) ?? demo.workloads[0] ?? null;
+      if (workload !== null && (picked === null || picked.name !== workload)) {
+        return refused({
+          why: 'unknown_workload',
+          asked: workload,
+          available: demo.workloads.map((ref) => ref.name),
+        });
+      }
+      if (workload === null && demo.workloads.length > 1) {
+        return refused({
+          why: 'choose_workload',
+          available: demo.workloads.map((ref) => ref.name),
+        });
+      }
+      if (picked === null) return refused({ why: 'no_workloads' });
+      if (localPort === 0) return refused({ why: 'local_port_zero' });
+      const opId = engine.startRead(`App open · ${registration}`, target, {
+        events: appOpenForward(target, registration, picked.name, containerPort, localPort),
+        hold: true,
+        end: () => ({ result: { open: 'forwarded' } as unknown as JsonValue }),
+      });
       return traced(opId);
     },
     notifier_info: (): NotifierInfo => ({

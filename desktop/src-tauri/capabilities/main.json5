@@ -152,6 +152,12 @@
     // named target, the same existing operation lifecycle in the unlocked
     // MAIN window — this capability is the window's own ACL.
     "allow-op-start-app-logs",
+    // D.6 (WI-1070): one exact named registration's managed port-forward on
+    // one named target — the same existing operation lifecycle, the same
+    // unlocked MAIN window. The forward's typed readiness fact rides the
+    // operation's events; no URL and no opener permission is granted here
+    // (the scoped `opener:allow-open-url` above stays exactly as it is).
+    "allow-op-start-app-open",
     // The notifier's state and one pulse per target it knows about.
     "allow-notifier-info",
     // One target's notification preference; the page hears pulse-changed.

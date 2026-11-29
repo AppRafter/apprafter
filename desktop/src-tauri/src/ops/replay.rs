@@ -37,6 +37,11 @@ pub struct ReplayBuffer {
     output_bytes: usize,
     messages: VecDeque<Arrived>,
     progress: Option<Arrived>,
+    /// The forward's readiness fact (`Ready`), latest wins — at most one slot,
+    /// whatever arrived. Cleared the moment a terminal event arrives: an ended
+    /// operation's replay never carries a live-looking ready fact — its typed
+    /// terminal outcome (the forward's end arms) is the whole truth (WI-1070).
+    ready: Option<Arrived>,
     /// `Finished` or `Failed`: one, at the end of an operation.
     last: Vec<Arrived>,
     dropped_bytes: u64,
@@ -48,6 +53,8 @@ enum Kind {
     /// Its text's length in bytes.
     Output(usize),
     Progress,
+    /// The forward's readiness fact: one slot, latest wins, gone at the terminal.
+    Ready,
     Last,
     Message,
 }
@@ -58,6 +65,7 @@ impl Kind {
         match event {
             OpEvent::Output { text, .. } => Kind::Output(text.len()),
             OpEvent::Progress { .. } => Kind::Progress,
+            OpEvent::Ready { .. } => Kind::Ready,
             OpEvent::Finished { .. } | OpEvent::Failed { .. } => Kind::Last,
             OpEvent::Stage { .. }
             | OpEvent::Warning { .. }
@@ -83,6 +91,7 @@ impl ReplayBuffer {
             output_bytes: 0,
             messages: VecDeque::new(),
             progress: None,
+            ready: None,
             last: Vec::new(),
             dropped_bytes: 0,
             dropped_messages: 0,
@@ -113,7 +122,16 @@ impl ReplayBuffer {
                 }
             }
             Kind::Progress => self.progress = Some(arrived),
-            Kind::Last => self.last.push(arrived),
+            Kind::Ready => self.ready = Some(arrived),
+            Kind::Last => {
+                // The operation ended: the ready fact goes with the forward it
+                // belonged to. Whatever the end was — a clean exit, a stop, a
+                // failure — the terminal event itself carries the typed truth,
+                // and no replay of this operation ever shows a live-looking
+                // link again (WI-1070: quick-ready-then-exit leaves nothing).
+                self.ready = None;
+                self.last.push(arrived);
+            }
             Kind::Message => {
                 self.messages.push_back(arrived);
                 if self.messages.len() > self.message_cap {
@@ -125,10 +143,13 @@ impl ReplayBuffer {
     }
 
     /// What a page that attaches now replays: `OutputDropped` when output was dropped, then
-    /// a `Notice` when messages were, then the kept events in the order they arrived.
+    /// a `Notice` when messages were, then the kept events in the order they arrived. A
+    /// `Ready` fact replays only while the operation still runs — an ended operation's
+    /// terminal event is the last word on its forward (WI-1070).
     pub fn snapshot(&self) -> Vec<OpEvent> {
-        let mut snapshot =
-            Vec::with_capacity(2 + self.outputs.len() + self.messages.len() + self.last.len() + 1);
+        let mut snapshot = Vec::with_capacity(
+            2 + self.outputs.len() + self.messages.len() + self.last.len() + 2,
+        );
         if self.dropped_bytes > 0 {
             snapshot.push(OpEvent::OutputDropped {
                 bytes: self.dropped_bytes,
@@ -146,6 +167,7 @@ impl ReplayBuffer {
             queue(self.outputs.iter()),
             queue(self.messages.iter()),
             queue(self.progress.iter()),
+            queue(self.ready.iter()),
             queue(self.last.iter()),
         ];
         // Each queue is in arrival order: take the earliest head until all are empty.
@@ -413,6 +435,92 @@ mod tests {
         OpEvent::Notice {
             message: message.into(),
         }
+    }
+
+    /// A typed ready fact, as the forward operation emits it.
+    fn ready(port: u16) -> OpEvent {
+        OpEvent::Ready {
+            forward: apprafter_core::apps::OpenReady {
+                local_port: port,
+                namespace: "demo-prod".into(),
+                service: "web".into(),
+                workload: "web".into(),
+                container_port: 80,
+            },
+        }
+    }
+
+    fn finished(result: serde_json::Value) -> OpEvent {
+        OpEvent::Finished {
+            outcome: Outcome::Completed { result },
+        }
+    }
+
+    /// While the forward runs, its ready fact replays to a re-attaching page —
+    /// bounded (one slot), surviving message eviction, in its arrival place.
+    #[test]
+    fn a_ready_fact_replays_while_the_operation_runs_and_is_bounded_to_one() {
+        let mut buf = ReplayBuffer::new(1024);
+        buf.push(stage(1));
+        buf.push(out("x"));
+        buf.push(ready(8080));
+        buf.push(notice("n"));
+        assert_eq!(
+            buf.snapshot(),
+            vec![stage(1), out("x"), ready(8080), notice("n")],
+            "the ready fact replays in its arrival place"
+        );
+        // Latest wins, and the slot never grows: a second fact (which the core
+        // never sends) would replace, not pile up — the shape stays bounded.
+        buf.push(ready(8081));
+        let snapshot = buf.snapshot();
+        assert_eq!(
+            snapshot
+                .iter()
+                .filter(|e| matches!(e, OpEvent::Ready { .. }))
+                .count(),
+            1,
+            "one slot: {snapshot:?}"
+        );
+        // Message eviction passes over it: stages and notices drop first.
+        for i in 0..(MESSAGE_CAP + 5) {
+            buf.push(stage(i as u32));
+        }
+        let snapshot = buf.snapshot();
+        assert!(
+            snapshot.iter().any(|e| matches!(e, OpEvent::Ready { .. })),
+            "the ready fact survives message eviction"
+        );
+    }
+
+    /// The terminal clears it: a quick ready-then-exit leaves no ready fact in
+    /// any later replay — the typed terminal outcome is the whole truth, so no
+    /// re-attaching page ever sees a live-looking link for an ended forward.
+    #[test]
+    fn the_terminal_clears_the_ready_fact_from_the_replay() {
+        let mut buf = ReplayBuffer::new(1024);
+        buf.push(stage(1));
+        buf.push(ready(8080));
+        // The child readied and then exited at once: the end's typed facts say so.
+        buf.push(finished(
+            serde_json::json!({"open": "forwarded", "localPort": 8080,
+                "end": {"end": "exited", "exit": 0}}),
+        ));
+        let snapshot = buf.snapshot();
+        assert_eq!(
+            snapshot
+                .iter()
+                .filter(|e| matches!(e, OpEvent::Ready { .. }))
+                .count(),
+            0,
+            "no ready fact outlives the terminal: {snapshot:?}"
+        );
+        assert!(
+            matches!(snapshot.last(), Some(OpEvent::Finished { .. })),
+            "the terminal event is the last word: {snapshot:?}"
+        );
+        // Asking again changes nothing: the clearing is in the buffer.
+        assert_eq!(buf.snapshot(), snapshot);
     }
 
     fn warning(message: &str) -> OpEvent {

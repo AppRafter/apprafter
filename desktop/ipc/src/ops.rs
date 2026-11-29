@@ -76,6 +76,18 @@ pub enum OpEvent {
     Notice {
         message: String,
     },
+    /// A port-forward's ONE readiness fact, typed (WI-1070): core's
+    /// [`apprafter_core::apps::OpenReady`] whole — the numeric loopback port the
+    /// child actually bound and the namespace, Service, workload and remote port
+    /// the forward targets. Never a URL and never parsed from tool output: a page
+    /// builds any address it wants from these fields, or none. At most one per
+    /// open operation, only while the forward's child is alive; the operation's
+    /// terminal event (`Finished`/`Failed`) is the authority on whether the
+    /// forward still lives — a ready fact never outlives it (the replay drops it
+    /// once the operation ended).
+    Ready {
+        forward: apprafter_core::apps::OpenReady,
+    },
     /// The operation ended: completed, or cancelled with what it cleaned up.
     Finished {
         outcome: Outcome<serde_json::Value>,
@@ -222,6 +234,29 @@ mod tests {
                 message: "n".into()
             }),
             r#"{"kind":"notice","message":"n"}"#
+        );
+    }
+
+    /// The forward's ready fact crosses typed, camelCase, no URL: the numeric
+    /// loopback port actually bound and the resolution it hangs off.
+    #[test]
+    fn a_ready_fact_is_typed_and_never_a_url() {
+        let ready = OpEvent::Ready {
+            forward: apprafter_core::apps::OpenReady {
+                local_port: 8080,
+                namespace: "demo-prod".into(),
+                service: "web".into(),
+                workload: "web".into(),
+                container_port: 80,
+            },
+        };
+        assert_eq!(
+            wire(&ready),
+            r#"{"kind":"ready","forward":{"localPort":8080,"namespace":"demo-prod","service":"web","workload":"web","containerPort":80}}"#
+        );
+        assert!(
+            !wire(&ready).contains("http"),
+            "no URL rides the typed fact"
         );
     }
 

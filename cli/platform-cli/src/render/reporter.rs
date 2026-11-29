@@ -22,7 +22,10 @@ use apprafter_core::{Event, Reporter, Stream};
 pub(crate) struct CliReporter;
 
 impl CliReporter {
-    /// The stderr line for a notice or a warning; `None` for every other event.
+    /// The stderr line for a notice, a warning or a forward's typed ready fact;
+    /// `None` for every other event. The ready line is built from `OpenReady`'s
+    /// numeric fields alone — the port the child actually bound, the resolution it
+    /// hangs off — never a URL and never anything parsed from the child's output.
     #[allow(
         dead_code,
         reason = "first caller: D.3b's target arms and D.3c's doctor"
@@ -31,6 +34,10 @@ impl CliReporter {
         match event {
             Event::Notice { message } => Some(message.clone()),
             Event::Warning { message } => Some(format!("warning: {message}")),
+            Event::ForwardReady { ready } => Some(format!(
+                "Forwarding from 127.0.0.1:{} -> svc/{} ({}; container port {})",
+                ready.local_port, ready.service, ready.namespace, ready.container_port
+            )),
             _ => None,
         }
     }
@@ -89,5 +96,26 @@ mod tests {
             }),
             None
         );
+    }
+
+    /// The typed ready fact renders from the numeric fields alone: the bound
+    /// loopback port and the resolution, never a URL and never the child's words.
+    #[test]
+    fn a_forward_ready_renders_the_typed_facts_it_carries() {
+        let line = CliReporter::line(&Event::ForwardReady {
+            ready: apprafter_core::apps::OpenReady {
+                local_port: 8080,
+                namespace: "demo-prod".into(),
+                service: "web".into(),
+                workload: "web".into(),
+                container_port: 80,
+            },
+        })
+        .expect("a ready fact is a line");
+        assert!(line.contains("127.0.0.1:8080"), "{line}");
+        assert!(line.contains("svc/web"), "{line}");
+        assert!(line.contains("demo-prod"), "{line}");
+        assert!(line.contains("80"), "{line}");
+        assert!(!line.contains("http"), "no URL: {line}");
     }
 }

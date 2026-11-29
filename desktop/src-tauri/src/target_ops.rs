@@ -53,6 +53,12 @@ mod target_rename_tests;
 mod app_logs;
 pub use app_logs::start_app_logs;
 
+// D.6 (WI-1070): the application-open operation — the real managed
+// port-forward over the same lifecycle, its typed readiness fact gated by
+// this operation's own foreground admission.
+mod app_open;
+pub use app_open::start_app_open;
+
 /// A report as the page receives it. A derived `Serialize` with string keys cannot fail; if it
 /// ever did, the panic is the operation's `internal` error.
 fn to_json<T: Serialize>(value: &T) -> serde_json::Value {

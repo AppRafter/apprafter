@@ -3,7 +3,7 @@
 // Tauri maps onto the Rust parameters. Every rejection is an IpcError carrying a UiError; an
 // authentication refusal is also heard by onAuthRefusal, whichever command it came from.
 import { type Channel, type InvokeArgs, invoke } from '@tauri-apps/api/core';
-import type { AppLogsArgs } from './d6-contracts';
+import type { AppLogsArgs, AppOpenArgs } from './d6-contracts';
 import type { AppInfo } from './generated/AppInfo';
 import type { AppListRow } from './generated/AppListRow';
 import type { CatalogueSourceArg } from './generated/CatalogueSourceArg';
@@ -104,6 +104,9 @@ export const API_COMMANDS = [
   'op_start_node_status',
   // D.6 (WI-1065): one exact registration's streamed logs, the operation lifecycle.
   'op_start_app_logs',
+  // D.6 (WI-1070): one exact registration's managed port-forward, the same
+  // operation lifecycle, its typed ready fact and the browser-on-ready choice.
+  'op_start_app_open',
   'notifier_info',
   'notifier_set_target',
   'inbox_list',
@@ -386,6 +389,15 @@ export const opStartNodeStatus = (target: string) => call<OpId>('op_start_node_s
  * typed answer and a nonzero child exit a `failed` end.
  */
 export const opStartAppLogs = (args: AppLogsArgs) => call<OpId>('op_start_app_logs', { ...args });
+/**
+ * Open (forward) one exact named registration on one named target (D.6, WI-1070):
+ * the operation lifecycle — the answer is the OpId to follow with `opSubscribe`
+ * and stop with `opCancel` (the stop ends the operation cancelled). The ONE
+ * readiness fact arrives as the typed `ready` event (generated/OpenReady, the
+ * numeric loopback port actually bound); no URL crosses this call in either
+ * direction, and `openBrowser` only asks Rust to open it natively on that fact.
+ */
+export const opStartAppOpen = (args: AppOpenArgs) => call<OpId>('op_start_app_open', { ...args });
 /** The notifier's own state and one pulse per target it knows about. */
 export const notifierInfo = () => call<NotifierInfo>('notifier_info');
 /** Enable or disable one notifier target; the page hears `pulse-changed` on the real change. */

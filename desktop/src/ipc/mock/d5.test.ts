@@ -691,6 +691,200 @@ describe('the application logs operation', () => {
   });
 });
 
+// The D.6 app-open operation (WI-1070), over the existing operation lifecycle:
+// the healthy forward streams one line and the typed `ready` fact and STAYS
+// RUNNING until `op_cancel` or a lock ends it cancelled; the browser choice is
+// only traced, never opened; and every conditional refusal is the completed
+// typed answer — `missing`, `no_workloads`, `choose_workload`,
+// `unknown_workload`, `local_port_zero` and `unhealthy` (with the fresh facts
+// the caller acknowledges back to reach the real forward).
+describe('the application open operation', () => {
+  /** The typed finished outcome of operation `opId`, narrowed once. */
+  const finishedOf = async (opId: number) => {
+    const row = await untilEnded(opId);
+    expect(row.state).toBe('finished');
+    const { replay } = await api.opSubscribe(opId, new Channel<OpEvent>());
+    const finished = replay.find((event) => event.kind === 'finished');
+    if (finished?.kind !== 'finished')
+      throw new Error(`no finished event: ${JSON.stringify(replay)}`);
+    return { replay, outcome: finished.outcome };
+  };
+
+  const startOpen = (args: Partial<Parameters<typeof api.opStartAppOpen>[0]> = {}) =>
+    api.opStartAppOpen({
+      target: 'prod-eu',
+      registration: 'web-prod',
+      workload: 'web',
+      containerPort: null,
+      localPort: null,
+      ack: null,
+      openBrowser: false,
+      ...args,
+    });
+
+  test('the healthy forward streams one line and its typed ready fact and stays running', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const heard: OpEvent[] = [];
+    const opId = await startOpen({ openBrowser: true });
+    const subscribed = await api.opSubscribe(
+      opId,
+      new Channel<OpEvent>((event) => heard.push(event)),
+    );
+    const events = () => [...subscribed.replay, ...heard];
+    await until('the forward readies', () => events().some((event) => event.kind === 'ready'));
+    // The typed fact whole — and no URL anywhere in anything the mock sent.
+    const fact = events().find((event) => event.kind === 'ready');
+    if (fact?.kind !== 'ready') throw new Error('no ready event');
+    expect(fact.forward).toEqual({
+      localPort: 8080,
+      namespace: 'web',
+      service: 'web',
+      workload: 'web',
+      containerPort: 80,
+    });
+    expect(JSON.stringify(events())).not.toContain('http://');
+    // Held: no self-end exists; the browser choice rode the trace, opened nothing.
+    expect(events().some((event) => event.kind === 'finished')).toBe(false);
+    expect(mockD5State().trace).toContainEqual({
+      kind: 'app-open-browser',
+      id: String(opId),
+    });
+    await api.opCancel(opId);
+    await until('the forward ends cancelled', () =>
+      events().some((event) => event.kind === 'finished'),
+    );
+    expect(events().at(-1)).toMatchObject({ kind: 'finished', outcome: { status: 'cancelled' } });
+  });
+
+  test('a lock ends the held forward cancelled, the replay carrying the end', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const heard: OpEvent[] = [];
+    const opId = await startOpen();
+    const subscribed = await api.opSubscribe(
+      opId,
+      new Channel<OpEvent>((event) => heard.push(event)),
+    );
+    const events = () => [...subscribed.replay, ...heard];
+    await until('the forward readies', () => events().some((event) => event.kind === 'ready'));
+    await api.lockNow();
+    expect((await api.lockStatus()).locked).toBe(true);
+    await api.unlock();
+    expect((await api.opList()).find((s) => s.opId === opId)?.state).toBe('cancelled');
+    const late = await api.opSubscribe(opId, new Channel<OpEvent>());
+    expect(late.replay.at(-1)).toMatchObject({
+      kind: 'finished',
+      outcome: { status: 'cancelled', cleaned: [], left: [] },
+    });
+  });
+
+  test.each([
+    [
+      'a missing registration is the completed typed refusal',
+      { registration: 'ghost-app' },
+      { open: 'refused', why: { why: 'missing' } },
+    ],
+    [
+      'the unlabelled registration is the typed no_workloads refusal',
+      { registration: 'docs-prod' },
+      { open: 'refused', why: { why: 'no_workloads' } },
+    ],
+    [
+      'a bundle with no pick is the typed choose_workload refusal',
+      { workload: null },
+      { open: 'refused', why: { why: 'choose_workload', available: ['web', 'web-worker'] } },
+    ],
+    [
+      'a mistyped pick is the typed unknown_workload refusal',
+      { workload: 'webservice' },
+      {
+        open: 'refused',
+        why: { why: 'unknown_workload', asked: 'webservice', available: ['web', 'web-worker'] },
+      },
+    ],
+    [
+      'localPort 0 is the typed local_port_zero refusal',
+      { localPort: 0 },
+      { open: 'refused', why: { why: 'local_port_zero' } },
+    ],
+  ])('%s', async (_name, args, expected) => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const opId = await startOpen(args);
+    const { replay, outcome } = await finishedOf(opId);
+    expect(replay.some((event) => event.kind === 'ready')).toBe(false);
+    if (outcome.status !== 'completed')
+      throw new Error(`the open failed: ${JSON.stringify(outcome)}`);
+    expect(outcome.result).toEqual(expected);
+  });
+
+  test('the api registration refuses unhealthy with fresh facts, and the exact ack reaches the forward', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const refused = await startOpen({ registration: 'api-prod', workload: 'api' });
+    const first = await finishedOf(refused);
+    if (first.outcome.status !== 'completed')
+      throw new Error(`the open failed: ${JSON.stringify(first.outcome)}`);
+    expect(first.outcome.result).toEqual({
+      open: 'refused',
+      why: { why: 'unhealthy', sync: 'Synced', health: 'Degraded' },
+    });
+    expect(first.replay.some((event) => event.kind === 'ready')).toBe(false);
+    // The health gate precedes the workload decision: even an unknown pick
+    // answers the fresh unhealthy facts first.
+    const gated = await startOpen({ registration: 'api-prod', workload: 'ghost-api' });
+    const second = await finishedOf(gated);
+    if (second.outcome.status !== 'completed')
+      throw new Error(`the open failed: ${JSON.stringify(second.outcome)}`);
+    expect(second.outcome.result).toEqual({
+      open: 'refused',
+      why: { why: 'unhealthy', sync: 'Synced', health: 'Degraded' },
+    });
+    // The re-ask carries the facts the screen showed: the forward runs.
+    const opId = await startOpen({
+      registration: 'api-prod',
+      workload: 'api',
+      ack: { sync: 'Synced', health: 'Degraded' },
+    });
+    const heard: OpEvent[] = [];
+    const subscribed = await api.opSubscribe(
+      opId,
+      new Channel<OpEvent>((event) => heard.push(event)),
+    );
+    await until('the acked forward readies', () =>
+      [...subscribed.replay, ...heard].some((event) => event.kind === 'ready'),
+    );
+    await api.opCancel(opId);
+  });
+
+  test('a malformed start is refused as its arguments are, before any operation', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const before = (await api.opList()).length;
+    await expect(startOpen({ openBrowser: 'yes' as unknown as boolean })).rejects.toMatchObject({
+      error: { code: null, message: 'invalid args "openBrowser": a boolean is required' },
+    });
+    await expect(startOpen({ localPort: 80800 })).rejects.toMatchObject({
+      error: { code: null, message: 'invalid args "localPort": a port or null is required' },
+    });
+    expect((await api.opList()).length).toBe(before);
+  });
+
+  test('a target the store does not hold answers an OpId and fails with its own verdict', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const opId = await startOpen({ target: 'ghost' });
+    expect(Number.isSafeInteger(opId)).toBe(true);
+    const row = await untilEnded(opId);
+    expect(row.state).toBe('failed');
+    const { replay } = await api.opSubscribe(opId, new Channel<OpEvent>());
+    const failed = replay.find((event) => event.kind === 'failed');
+    if (failed?.kind !== 'failed') throw new Error('no failed event');
+    expect(failed.error.code).toBe('apprafter::target::not_found');
+  });
+});
+
 describe('the harness fixture routing (WI-816)', () => {
   test('a case override routes the node operation for an existing target', async () => {
     installMockIpc({ opDelayMs: 0 });

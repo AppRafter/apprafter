@@ -212,6 +212,28 @@ describe('each function sends its command with camelCase arguments', () => {
         container: null,
       },
     ],
+    opStartAppOpen: [
+      () =>
+        api.opStartAppOpen({
+          target: 'prod-eu',
+          registration: 'web-prod',
+          workload: 'web',
+          containerPort: null,
+          localPort: 8080,
+          ack: { sync: 'Synced', health: 'Degraded' },
+          openBrowser: true,
+        }),
+      'op_start_app_open',
+      {
+        target: 'prod-eu',
+        registration: 'web-prod',
+        workload: 'web',
+        containerPort: null,
+        localPort: 8080,
+        ack: { sync: 'Synced', health: 'Degraded' },
+        openBrowser: true,
+      },
+    ],
     notifierInfo: [() => api.notifierInfo(), 'notifier_info', {}],
     notifierSetTarget: [
       () => api.notifierSetTarget('prod-eu', false),
