@@ -43,6 +43,14 @@ use serde_json::Value;
 use super::{deployment_environment, register, workload_refs};
 use crate::op::{ChangeAction, Plan, PlanClass, PlannedChange};
 
+/// The read-only prepare (WI-1096): this review connected to a real
+/// [`crate::kube::Kube`] read on one named target — the exact visible read,
+/// the chosen scope resolved against the actual object, every member held
+/// whole (name/UID/resourceVersion/finalizers) in a private payload, and the
+/// CLI's data-consequence reads under cascade. Only reads; the public door
+/// is [`crate::cluster::ClusterAccess::app_remove_prepare`].
+pub mod prepare;
+
 /// The row kind for one reviewed registration — the same noun
 /// `apps::register`'s review uses, one name for the same object across both
 /// reviews.

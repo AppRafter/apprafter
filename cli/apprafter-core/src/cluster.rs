@@ -24,6 +24,7 @@ use crate::apps::register::execute::execute_registration;
 use crate::apps::register::prepare::prepare_registration;
 use crate::apps::register::probe;
 use crate::apps::register::RegistrationProposal;
+use crate::apps::remove::prepare::{prepare_removal, RemovePrepared, RemoveScopeChoice};
 use crate::apps::{
     logs_launch_plan, named_managed_registration, open_with, AppLogs, AppOpen, CoverageGate,
     ForwardEnd, LogsCounts, LogsEnd, NoLogsRead, NoOpenRead, OpenReady, RegistrationApplied,
@@ -216,6 +217,50 @@ impl ClusterAccess {
             plan,
             cancel,
             &probe::anonymous_advert_status,
+        )
+    }
+
+    /// The remove prepare read (WI-1096): the destructive removal plan for
+    /// THIS access's own target, prepared from the cluster's own answers and
+    /// nothing else — the exact visible managed registration the selected
+    /// row names at the apps visibility PINNED in Rust ([`APPS_PROJECT`];
+    /// no caller argument can widen or move the reviewed collection), the
+    /// caller's explicit scope (only that row, or the logical group derived
+    /// from its ACTUAL, selector-valid `apprafter.io/application` label —
+    /// never from a name, a hyphen split or a workload — listed by that
+    /// exact label and validated member by member for the SAME exact label,
+    /// the managed label and the pinned visibility: any mismatch refuses the
+    /// whole group, with no out-of-scope identity disclosed), every reviewed
+    /// member held whole (exact name, UID, resourceVersion, finalizers — the
+    /// label list's member of the selected row must agree with the exact
+    /// GET on all of them), keep-data's refusal to clear a nonstandard
+    /// finalizer, the review's visible rows proven to name exactly the held
+    /// set, and — cascade only — the CLI's data-consequence reads (the
+    /// manifest-declared kinds, plus the owned-ResourceClaim enumeration for
+    /// a measured multi-workload bundle, filtered to workloads of the
+    /// queried namespace by full owner identity). NOTHING is written: the
+    /// read seam has no write on this path, no child beyond the shared seam,
+    /// no CLI or GUI here. Keep-data starts no data enumeration. The ready
+    /// plan carries the shared WI-1094 review on its wire — the payload
+    /// ([`RemovePlanPayload`]) is `#[serde(skip)]` and holds the exact
+    /// target, scope and identities for the future executor's strict
+    /// preconditions, and never serialises. A cancellation, a denied or
+    /// unreachable read is the read's own classified error; every other
+    /// refusal ([`NoRemovePlan`]) is typed and yields no ready plan.
+    pub fn app_remove_prepare(
+        &self,
+        selected: &str,
+        scope: RemoveScopeChoice,
+        keep_data: bool,
+        cancel: &CancellationToken,
+    ) -> CoreResult<RemovePrepared> {
+        prepare_removal(
+            self.kube(),
+            &self.target,
+            selected,
+            scope,
+            keep_data,
+            cancel,
         )
     }
 

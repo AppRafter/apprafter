@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
-//! [`super::remove`]'s tests (WI-1094): the shared selection and the
-//! destructive review, table-tested without a cluster — every fact here is
-//! JSON the caller's own pre-flight read could have answered with. The
-//! module has no cluster seam at all: no test here can issue a write.
+//! [`super::remove`]'s tests: the shared selection and the destructive
+//! review (WI-1094), table-tested without a cluster — every fact there is
+//! JSON the caller's own pre-flight read could have answered with — and
+//! (WI-1096) the read-only prepare over [`FakeKube`], in the module below.
 
 use serde_json::{json, Value};
 
@@ -621,4 +621,1696 @@ fn a_no_target_serialises_its_miss_without_a_plan() {
         json!({ "scope": "logical_group", "application": "api" })
     );
     assert!(v.get("plan").is_none());
+}
+
+// -------------------------------------------------------------------------------------------
+// The read-only prepare (WI-1096): the shared review connected to a real
+// read seam, over [`FakeKube`]. Every read is pinned by its argv; the
+// payload is asserted field by field; the wire is asserted to carry the
+// review and nothing else.
+// -------------------------------------------------------------------------------------------
+
+mod prepare_wi1096 {
+    use serde_json::{json, Value};
+
+    use super::super::remove::prepare::{
+        prepare_removal, ClaimInventory, DataConsequence, MissingIdentity, NoRemovePlan,
+        RemovePrepared, RemoveScopeChoice, WorkloadInventory,
+    };
+    use super::super::remove::RemoveScope;
+    use crate::cancel::CancellationToken;
+    use crate::error::CoreError;
+    use crate::kube::{FakeKube, FakeReply, KubeGet, KubeList, KubeScope};
+    use crate::op::{ChangeAction, PlanClass};
+    use crate::target_ref::TargetRef;
+
+    /// A target that exists in a scratch store at resolution time — exactly
+    /// how a desktop tab binds its target. The name is deliberately distinct
+    /// from every fixture string below, so a wire that leaked the target
+    /// could be caught by substring.
+    fn target_ref(name: &str) -> TargetRef {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx =
+            crate::context::Context::for_desktop(dir.path().to_path_buf(), "http://127.0.0.1:1");
+        let t = cli_core::target::Target {
+            name: name.to_string(),
+            config: cli_core::target::TargetConfig {
+                provider: "hetzner-cloud".into(),
+                ..Default::default()
+            },
+            credentials: cli_core::target::TargetCredentials::default(),
+        };
+        cli_core::save_target(&ctx.store(), &t).unwrap();
+        TargetRef::named(&ctx, name).unwrap()
+    }
+
+    /// One visible managed registration the exact GET (or the collection
+    /// list) answers with: held identity complete (uid, resourceVersion,
+    /// the cascade finalizer), managed and labelled, project `acme`, one
+    /// destination namespace, and — for each workload — one
+    /// `status.resources[]` entry. `namespace` moves the bundle; extra
+    /// declared data kinds ride in `declared`.
+    fn held_registration(
+        name: &str,
+        application: &str,
+        env: Option<&str>,
+        project: &str,
+        workloads: &[(&str, &str)],
+        declared: &[(&str, &str)],
+    ) -> Value {
+        let mut labels = json!({
+            "apprafter.io/managed-by": "apprafter",
+            "apprafter.io/application": application,
+        });
+        if let Some(e) = env {
+            labels["apprafter.io/environment"] = json!(e);
+        }
+        let resources: Vec<Value> = workloads
+            .iter()
+            .map(|(w, ns)| {
+                json!({ "group": "apprafter.io", "kind": "Application",
+                        "version": "v1alpha1", "name": w, "namespace": ns })
+            })
+            .chain(declared.iter().map(|(kind, dname)| {
+                json!({ "group": "apprafter.io", "kind": kind,
+                        "version": "v1alpha1", "name": dname, "namespace": "shop" })
+            }))
+            .collect();
+        json!({
+            "metadata": {
+                "name": name,
+                "uid": format!("uid-{name}"),
+                "resourceVersion": format!("rv-{name}"),
+                "labels": labels,
+                "finalizers": ["resources-finalizer.argocd.argoproj.io/background"],
+            },
+            "spec": {
+                "project": project,
+                "destination": { "namespace": "shop" },
+                "source": { "repoURL": "https://github.com/acme/shop" },
+            },
+            "status": { "resources": resources },
+        })
+    }
+
+    /// A ResourceClaim the operator generated: ownerReferences name the
+    /// workload Application CRs that own it, with the FULL owner identity —
+    /// the `apprafter.io` apiVersion group, the kind, the name. `api_version`
+    /// is a parameter so a test can plant a lookalike owner of another
+    /// group.
+    fn claim(name: &str, api_version: &str, owners: &[&str]) -> Value {
+        json!({
+            "metadata": {
+                "name": name,
+                "namespace": "shop",
+                "ownerReferences": owners
+                    .iter()
+                    .map(|o| json!({ "apiVersion": api_version, "kind": "Application", "name": o }))
+                    .collect::<Vec<_>>(),
+            },
+        })
+    }
+
+    /// The EXACT visible read the prepare must make first: the selected
+    /// row's own name in Argo CD's namespace.
+    fn exact_get_argv(name: &str) -> Vec<String> {
+        KubeGet {
+            resource: "application.argoproj.io",
+            name: Some(name),
+            scope: KubeScope::Namespace(crate::rollup::ARGOCD_NAMESPACE),
+        }
+        .args()
+    }
+
+    /// The group read the prepare must make: ONE label-selector list built
+    /// from the EXACT validated logical label — the CLI's own group read
+    /// shape. Argv equality pins both the label (never a hyphen split of the
+    /// selected string) and the namespace.
+    fn label_list_argv(label: &str) -> Vec<String> {
+        KubeList {
+            resource: "application.argoproj.io",
+            selector: &format!("apprafter.io/application={label}"),
+            scope: KubeScope::Namespace(crate::rollup::ARGOCD_NAMESPACE),
+        }
+        .args()
+    }
+
+    /// The claim list of one bundle namespace.
+    fn claim_list_argv(namespace: &str) -> Vec<String> {
+        KubeList {
+            resource: "resourceclaim.apprafter.io",
+            selector: "",
+            scope: KubeScope::Namespace(namespace),
+        }
+        .args()
+    }
+
+    fn not_found(name: &str) -> FakeReply {
+        FakeReply::Fail {
+            exit: 1,
+            stderr: format!(
+                "Error from server (NotFound): applications.argoproj.io \"{name}\" not found"
+            ),
+        }
+    }
+
+    fn list_of(items: Vec<Value>) -> FakeReply {
+        FakeReply::Out(json!({ "items": items }).to_string())
+    }
+
+    fn ready(
+        outcome: RemovePrepared,
+    ) -> crate::op::Plan<super::super::remove::prepare::RemovePlanPayload> {
+        match outcome {
+            RemovePrepared::Ready { plan } => plan,
+            other => panic!("expected a ready plan, got {other:?}"),
+        }
+    }
+
+    fn refused(outcome: RemovePrepared) -> NoRemovePlan {
+        match outcome {
+            RemovePrepared::Refused { why } => why,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// The exact, single-registration cascade prepare over a fake that
+    /// answers only the exact GET — the argv order and count pinned.
+    fn exact_cluster(name: &str, app: Value) -> FakeKube {
+        FakeKube::new().on_get(
+            &KubeGet {
+                resource: "application.argoproj.io",
+                name: Some(name),
+                scope: KubeScope::Namespace(crate::rollup::ARGOCD_NAMESPACE),
+            },
+            FakeReply::Out(app.to_string()),
+        )
+    }
+
+    /// The exact happy path: ONE read (the exact visible GET), a destructive
+    /// plan whose rows are the WI-1094 review's plus the one cascade data
+    /// row, and a payload that binds the target, the scope and the whole
+    /// held identity. Only reads: the create seam saw nothing.
+    #[test]
+    fn an_exact_remove_prepares_from_the_actual_object_and_holds_its_identity() {
+        let app = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        let kube = exact_cluster("web-prod", app);
+        let outcome = prepare_removal(
+            &kube,
+            &target_ref("cluster-x"),
+            "web-prod",
+            RemoveScopeChoice::ThisRegistration,
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("the prepare read failed");
+        kube.assert_all_answered();
+        // ONE read: the exact visible GET. No collection list, no claim
+        // list — a single-workload cascade spends no enumeration, exactly
+        // where the CLI spends none.
+        assert_eq!(kube.calls(), [exact_get_argv("web-prod")]);
+        assert!(kube.creates().is_empty(), "a prepare wrote something");
+        let plan = ready(outcome);
+        assert_eq!(plan.class, PlanClass::Destructive);
+        assert_eq!(plan.title, "Remove Argo CD Application 'web-prod'");
+        // The rows: the registration, its cascade data row, the cleanup
+        // consequence last.
+        assert_eq!(plan.changes.len(), 3);
+        let kinds: Vec<&str> = plan.changes.iter().map(|c| c.kind.as_str()).collect();
+        assert_eq!(kinds, ["ArgoApplication", "DataAtRisk", "SyncedResources"]);
+        assert_eq!(plan.changes[0].object, "web-prod");
+        assert_eq!(plan.changes[0].action, ChangeAction::Delete);
+        let data = plan.changes[1].detail.as_deref().unwrap();
+        assert!(
+            data.contains("the operator-owned claims were not enumerated"),
+            "{data}"
+        );
+        assert_eq!(plan.changes[2].action, ChangeAction::Delete);
+        // The payload: exact target, scope, choice, and the whole identity.
+        assert_eq!(plan.payload.target.name(), "cluster-x");
+        assert_eq!(
+            plan.payload.scope,
+            RemoveScope::ExactRegistration {
+                registration: "web-prod".into()
+            }
+        );
+        assert!(!plan.payload.keep_data);
+        assert_eq!(plan.payload.registrations.len(), 1);
+        let reg = &plan.payload.registrations[0];
+        assert_eq!(reg.identity.name, "web-prod");
+        assert_eq!(reg.identity.uid, "uid-web-prod");
+        assert_eq!(reg.identity.resource_version, "rv-web-prod");
+        assert_eq!(
+            reg.identity.finalizers,
+            ["resources-finalizer.argocd.argoproj.io/background"]
+        );
+        assert_eq!(reg.env.as_deref(), Some("prod"));
+        let WorkloadInventory::Measured(refs) = &reg.workloads else {
+            panic!("a measured bundle read as unknown: {reg:?}")
+        };
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].name, "web");
+        assert_eq!(refs[0].namespace.as_deref(), Some("shop"));
+        match &reg.data {
+            DataConsequence::Cascade { declared, claims } => {
+                assert!(declared.is_empty());
+                assert!(claims.is_none(), "a single-workload bundle was enumerated");
+            }
+            other => panic!("a cascade read as {other:?}"),
+        }
+    }
+
+    /// The payload binds the access's own target — two prepares on two
+    /// targets hold two different targets, and neither leaks into a wire
+    /// (the fixture strings never contain a target name).
+    #[test]
+    fn the_payload_binds_the_exact_target_the_reads_ran_on() {
+        let app = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        for target in ["cluster-x", "cluster-y"] {
+            let kube = exact_cluster("web-prod", app.clone());
+            let plan = ready(
+                prepare_removal(
+                    &kube,
+                    &target_ref(target),
+                    "web-prod",
+                    RemoveScopeChoice::ThisRegistration,
+                    true,
+                    &CancellationToken::new(),
+                )
+                .expect("the prepare read failed"),
+            );
+            assert_eq!(plan.payload.target.name(), target);
+        }
+    }
+
+    /// keep-data: retention starts NO data enumeration — nothing a claim
+    /// list could return affects a consequence that says "retained" — and
+    /// the plan names no data at all.
+    #[test]
+    fn keep_data_starts_no_enumeration_and_names_no_data() {
+        let app = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop"), ("api", "shop"), ("worker", "stock")],
+            &[("SharedVolume", "media")],
+        );
+        let kube = exact_cluster("web-prod", app);
+        let plan = ready(
+            prepare_removal(
+                &kube,
+                &target_ref("cluster-x"),
+                "web-prod",
+                RemoveScopeChoice::ThisRegistration,
+                true,
+                &CancellationToken::new(),
+            )
+            .expect("the prepare read failed"),
+        );
+        kube.assert_all_answered();
+        assert_eq!(kube.calls(), [exact_get_argv("web-prod")]);
+        // No DataAtRisk row, and the cleanup consequence flipped to Keep.
+        let kinds: Vec<&str> = plan.changes.iter().map(|c| c.kind.as_str()).collect();
+        assert_eq!(kinds, ["ArgoApplication", "SyncedResources"]);
+        assert_eq!(plan.changes[1].action, ChangeAction::Keep);
+        for reg in &plan.payload.registrations {
+            assert_eq!(reg.data, DataConsequence::Retained);
+        }
+    }
+
+    /// A measured multi-workload cascade enumerates the bundle's OWN claims,
+    /// in the bundle's OWN resolved namespaces — one list per namespace,
+    /// nothing in a namespace the bundle does not touch, and a neighbour's
+    /// claim never adopted by an owner-less match.
+    #[test]
+    fn a_multi_workload_cascade_enumerates_claims_in_the_bundles_own_namespaces_only() {
+        let app = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop"), ("api", "stock")],
+            &[("SharedVolume", "media")],
+        );
+        let kube = exact_cluster("web-prod", app)
+            .on_list(
+                &KubeList {
+                    resource: "resourceclaim.apprafter.io",
+                    selector: "",
+                    scope: KubeScope::Namespace("shop"),
+                },
+                list_of(vec![
+                    claim("shop-db", "apprafter.io/v1alpha1", &["web"]),
+                    claim("neighbour-db", "apprafter.io/v1alpha1", &["other-bundle"]),
+                    // An Argo CD owner of the same kind and name is NOT this
+                    // bundle's workload: the apiVersion group must match.
+                    claim("argo-owned", "argoproj.io/v1alpha1", &["web"]),
+                    // `api` is the bundle's STOCK workload: its name owns
+                    // nothing in shop, where another bundle's api may live.
+                    claim("ghost-db", "apprafter.io/v1alpha1", &["api"]),
+                ]),
+            )
+            // The second bundle namespace answers with a claim owned by the
+            // SHOP workload's name: a name never crosses namespaces.
+            .on_list(
+                &KubeList {
+                    resource: "resourceclaim.apprafter.io",
+                    selector: "",
+                    scope: KubeScope::Namespace("stock"),
+                },
+                list_of(vec![claim("stock-web", "apprafter.io/v1alpha1", &["web"])]),
+            );
+        let plan = ready(
+            prepare_removal(
+                &kube,
+                &target_ref("cluster-x"),
+                "web-prod",
+                RemoveScopeChoice::ThisRegistration,
+                false,
+                &CancellationToken::new(),
+            )
+            .expect("the prepare read failed"),
+        );
+        kube.assert_all_answered();
+        // One list per resolved bundle namespace, and nothing else.
+        assert_eq!(
+            kube.calls(),
+            [
+                exact_get_argv("web-prod"),
+                claim_list_argv("shop"),
+                claim_list_argv("stock"),
+            ]
+        );
+        let reg = &plan.payload.registrations[0];
+        let DataConsequence::Cascade {
+            claims: Some(claims),
+            ..
+        } = &reg.data
+        else {
+            panic!("a multi-workload cascade was not enumerated: {reg:?}")
+        };
+        let ClaimInventory::Known(items) = claims else {
+            panic!("the enumeration read as unavailable: {claims:?}")
+        };
+        // The bundle's own claim only: not the neighbour's, not the
+        // argoproj-owned lookalike, not a same-named workload's claim from
+        // the other namespace of the bundle itself.
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].name, "shop-db");
+        assert_eq!(items[0].namespace.as_deref(), Some("shop"));
+        // The row names the declared kind and the owned claim, and none of
+        // the excluded ones.
+        let data = plan.changes[1].detail.as_deref().unwrap();
+        assert!(data.contains("SharedVolume media"), "{data}");
+        assert!(data.contains("ResourceClaim shop-db"), "{data}");
+        for excluded in ["neighbour-db", "argo-owned", "ghost-db", "stock-web"] {
+            assert!(!data.contains(excluded), "{excluded} in {data}");
+        }
+    }
+
+    /// An unavailable enumeration says "could not check" — never an empty
+    /// "nothing at risk" — and the KNOWN declared facts stay alongside it.
+    #[test]
+    fn an_unavailable_enumeration_says_could_not_check_and_keeps_the_known_facts() {
+        let app = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop"), ("api", "shop")],
+            &[("SharedVolume", "media")],
+        );
+        let kube = exact_cluster("web-prod", app).on_list(
+            &KubeList {
+                resource: "resourceclaim.apprafter.io",
+                selector: "",
+                scope: KubeScope::Namespace("shop"),
+            },
+            FakeReply::Fail {
+                exit: 1,
+                stderr: "Error from server (Forbidden): resourceclaim.apprafter.io is forbidden"
+                    .into(),
+            },
+        );
+        let plan = ready(
+            prepare_removal(
+                &kube,
+                &target_ref("cluster-x"),
+                "web-prod",
+                RemoveScopeChoice::ThisRegistration,
+                false,
+                &CancellationToken::new(),
+            )
+            .expect("the prepare read failed"),
+        );
+        kube.assert_all_answered();
+        let reg = &plan.payload.registrations[0];
+        let DataConsequence::Cascade {
+            declared,
+            claims: Some(claims),
+            ..
+        } = &reg.data
+        else {
+            panic!("a multi-workload cascade was not enumerated: {reg:?}")
+        };
+        // The declared fact survived the failed read.
+        assert_eq!(declared.len(), 1);
+        let ClaimInventory::Unavailable { probe } = claims else {
+            panic!("a failed enumeration read as known: {claims:?}")
+        };
+        assert_eq!(probe, "kubectl get resourceclaim.apprafter.io -n shop");
+        let data = plan.changes[1].detail.as_deref().unwrap();
+        assert!(data.contains("SharedVolume media"), "{data}");
+        assert!(data.contains("could NOT be read"), "{data}");
+        assert!(
+            data.contains("kubectl get resourceclaim.apprafter.io -n shop"),
+            "{data}"
+        );
+    }
+
+    /// A workload whose namespace cannot be resolved ends the enumeration
+    /// honestly: an enumeration that silently skipped one workload is
+    /// indistinguishable from a complete one, so none is claimed — the probe
+    /// names the namespace placeholder, and no namespace was read.
+    #[test]
+    fn an_unplaceable_workload_enumerates_nothing_and_says_so() {
+        let mut app = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop"), ("api", "shop")],
+            &[],
+        );
+        app["spec"]["destination"]["namespace"] = json!(null);
+        for r in app["status"]["resources"].as_array_mut().unwrap() {
+            r.as_object_mut().unwrap().remove("namespace");
+        }
+        let kube = exact_cluster("web-prod", app);
+        let plan = ready(
+            prepare_removal(
+                &kube,
+                &target_ref("cluster-x"),
+                "web-prod",
+                RemoveScopeChoice::ThisRegistration,
+                false,
+                &CancellationToken::new(),
+            )
+            .expect("the prepare read failed"),
+        );
+        kube.assert_all_answered();
+        assert_eq!(kube.calls(), [exact_get_argv("web-prod")]);
+        let reg = &plan.payload.registrations[0];
+        let DataConsequence::Cascade {
+            claims: Some(claims),
+            ..
+        } = &reg.data
+        else {
+            panic!("expected the honest unavailable: {reg:?}")
+        };
+        let ClaimInventory::Unavailable { probe } = claims else {
+            panic!("an unplaceable bundle read as known: {claims:?}")
+        };
+        assert_eq!(
+            probe,
+            "kubectl get resourceclaim.apprafter.io -n <namespace>"
+        );
+    }
+
+    /// Only a GENUINE `status.resources` array is a measurement: an
+    /// unmeasured bundle reads UNKNOWN, never a zero, and — with no measured
+    /// workload — spends no enumeration either.
+    #[test]
+    fn an_unmeasured_inventory_is_unknown_and_enumerates_nothing() {
+        let mut app = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        app.as_object_mut().unwrap().remove("status");
+        let kube = exact_cluster("web-prod", app);
+        let plan = ready(
+            prepare_removal(
+                &kube,
+                &target_ref("cluster-x"),
+                "web-prod",
+                RemoveScopeChoice::ThisRegistration,
+                false,
+                &CancellationToken::new(),
+            )
+            .expect("the prepare read failed"),
+        );
+        kube.assert_all_answered();
+        assert_eq!(kube.calls(), [exact_get_argv("web-prod")]);
+        let reg = &plan.payload.registrations[0];
+        assert_eq!(reg.workloads, WorkloadInventory::Unknown);
+        let detail = plan.changes[0].detail.as_deref().unwrap();
+        assert!(detail.contains("workloads unknown"), "{detail}");
+    }
+
+    /// A measured-empty inventory is a positive measurement, and its cascade
+    /// data row says exactly what was (not) found — never "nothing at risk"
+    /// by implication of an unmade enumeration.
+    #[test]
+    fn a_measured_empty_inventory_is_a_positive_measurement() {
+        let mut app = held_registration("web-prod", "web", Some("prod"), "apps", &[], &[]);
+        app["status"]["resources"] = json!([]);
+        let kube = exact_cluster("web-prod", app);
+        let plan = ready(
+            prepare_removal(
+                &kube,
+                &target_ref("cluster-x"),
+                "web-prod",
+                RemoveScopeChoice::ThisRegistration,
+                false,
+                &CancellationToken::new(),
+            )
+            .expect("the prepare read failed"),
+        );
+        let reg = &plan.payload.registrations[0];
+        let WorkloadInventory::Measured(refs) = &reg.workloads else {
+            panic!("a real empty look read as unknown: {reg:?}")
+        };
+        assert!(refs.is_empty());
+        let detail = plan.changes[0].detail.as_deref().unwrap();
+        assert!(detail.contains("tracks no workloads"), "{detail}");
+    }
+
+    /// A member missing its UID — or carrying an empty one — cannot sit in a
+    /// plan that claims to cover it: the prepare refuses whole. The same for
+    /// the resourceVersion, the precondition's freshness fact.
+    #[test]
+    fn a_registration_missing_uid_or_resource_version_prepares_nothing() {
+        let mut app = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        app["metadata"].as_object_mut().unwrap().remove("uid");
+        let kube = exact_cluster("web-prod", app);
+        let outcome = prepare_removal(
+            &kube,
+            &target_ref("cluster-x"),
+            "web-prod",
+            RemoveScopeChoice::ThisRegistration,
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("the prepare read failed");
+        assert_eq!(
+            refused(outcome),
+            NoRemovePlan::UnholdableIdentity {
+                name: Some("web-prod".into()),
+                missing: MissingIdentity::Uid,
+            }
+        );
+        assert!(kube.creates().is_empty());
+
+        let mut app = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        app["metadata"]["resourceVersion"] = json!("");
+        let kube = exact_cluster("web-prod", app);
+        let outcome = prepare_removal(
+            &kube,
+            &target_ref("cluster-x"),
+            "web-prod",
+            RemoveScopeChoice::ThisRegistration,
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("the prepare read failed");
+        assert_eq!(
+            refused(outcome),
+            NoRemovePlan::UnholdableIdentity {
+                name: Some("web-prod".into()),
+                missing: MissingIdentity::ResourceVersion,
+            }
+        );
+    }
+
+    /// `metadata.finalizers` ABSENT is legitimately empty — a
+    /// finalizer-stripped registration deletes without any cascade — and is
+    /// held as `[]`, never refused.
+    #[test]
+    fn an_absent_finalizers_field_is_legitimately_empty() {
+        let mut app = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        app["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("finalizers");
+        let kube = exact_cluster("web-prod", app);
+        let plan = ready(
+            prepare_removal(
+                &kube,
+                &target_ref("cluster-x"),
+                "web-prod",
+                RemoveScopeChoice::ThisRegistration,
+                false,
+                &CancellationToken::new(),
+            )
+            .expect("the prepare read failed"),
+        );
+        assert_eq!(
+            plan.payload.registrations[0].identity.finalizers,
+            [] as [String; 0]
+        );
+    }
+
+    /// A finalizers answer that is not holdable refuses without a plan: a
+    /// non-array (null among them) and an array with mixed element types are
+    /// malformed — the executor must compare the held finalizers against the
+    /// live object exactly, and a mixed bag is not a fact.
+    #[test]
+    fn a_malformed_finalizers_answer_prepares_nothing() {
+        // A string where the array belongs.
+        let mut app = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        app["metadata"]["finalizers"] = json!("resources-finalizer.argocd.argoproj.io/background");
+        let kube = exact_cluster("web-prod", app);
+        let outcome = prepare_removal(
+            &kube,
+            &target_ref("cluster-x"),
+            "web-prod",
+            RemoveScopeChoice::ThisRegistration,
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("the prepare read failed");
+        assert_eq!(
+            refused(outcome),
+            NoRemovePlan::UnholdableIdentity {
+                name: Some("web-prod".into()),
+                missing: MissingIdentity::Finalizers,
+            }
+        );
+
+        // A genuine array with a mixed element type: no fact, no plan.
+        let mut app = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        app["metadata"]["finalizers"] =
+            json!(["resources-finalizer.argocd.argoproj.io/background", true]);
+        let kube = exact_cluster("web-prod", app);
+        let outcome = prepare_removal(
+            &kube,
+            &target_ref("cluster-x"),
+            "web-prod",
+            RemoveScopeChoice::ThisRegistration,
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("the prepare read failed");
+        assert_eq!(
+            refused(outcome),
+            NoRemovePlan::UnholdableIdentity {
+                name: Some("web-prod".into()),
+                missing: MissingIdentity::Finalizers,
+            }
+        );
+    }
+
+    /// A member whose name is BLANK is as unusable as a missing one: the row
+    /// can never be addressed, so it refuses the whole group.
+    #[test]
+    fn a_blank_member_name_prepares_nothing() {
+        let prod = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        let kube = exact_cluster("web-prod", prod.clone()).on(
+            label_list_argv("web"),
+            list_of(vec![
+                // Managed, visible, labelled — but no usable name.
+                json!({
+                    "metadata": {
+                        "name": "",
+                        "uid": "uid-x",
+                        "resourceVersion": "rv-x",
+                        "labels": {
+                            "apprafter.io/managed-by": "apprafter",
+                            "apprafter.io/application": "web",
+                        },
+                    },
+                    "spec": { "project": "apps" },
+                }),
+                prod,
+            ]),
+        );
+        let outcome = prepare_removal(
+            &kube,
+            &target_ref("cluster-x"),
+            "web-prod",
+            RemoveScopeChoice::LogicalGroup,
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("the prepare read failed");
+        assert_eq!(
+            refused(outcome),
+            NoRemovePlan::UnholdableIdentity {
+                name: None,
+                missing: MissingIdentity::Name,
+            }
+        );
+    }
+
+    /// The label answer is a SET: the same registration answered twice makes
+    /// the set ambiguous, and a plan over it would double-count a member.
+    #[test]
+    fn a_duplicate_member_prepares_nothing() {
+        let prod = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        let dev = held_registration(
+            "web-dev",
+            "web",
+            Some("dev"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        let kube = exact_cluster("web-prod", prod.clone()).on(
+            label_list_argv("web"),
+            list_of(vec![dev.clone(), dev, prod.clone(), prod]),
+        );
+        let outcome = prepare_removal(
+            &kube,
+            &target_ref("cluster-x"),
+            "web-prod",
+            RemoveScopeChoice::LogicalGroup,
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("the prepare read failed");
+        assert_eq!(
+            refused(outcome),
+            NoRemovePlan::DuplicateMember {
+                name: "web-dev".into(),
+            }
+        );
+    }
+
+    /// One unholdable member refuses the WHOLE group: skipping it would
+    /// silently omit a member of the set the confirmation claims to cover.
+    #[test]
+    fn a_group_with_one_unholdable_member_prepares_nothing() {
+        let dev = {
+            let mut a = held_registration(
+                "web-dev",
+                "web",
+                Some("dev"),
+                "apps",
+                &[("web", "shop")],
+                &[],
+            );
+            a["metadata"]
+                .as_object_mut()
+                .unwrap()
+                .remove("resourceVersion");
+            a
+        };
+        let prod = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        let kube = exact_cluster("web-prod", prod.clone())
+            .on(label_list_argv("web"), list_of(vec![dev, prod]));
+        let outcome = prepare_removal(
+            &kube,
+            &target_ref("cluster-x"),
+            "web-prod",
+            RemoveScopeChoice::LogicalGroup,
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("the prepare read failed");
+        assert_eq!(
+            refused(outcome),
+            NoRemovePlan::UnholdableIdentity {
+                name: Some("web-dev".into()),
+                missing: MissingIdentity::ResourceVersion,
+            }
+        );
+    }
+
+    /// A nameless member of the collection's answer refuses the whole group
+    /// too — it is never deleted blind and never skipped into a "complete"
+    /// reviewed set.
+    #[test]
+    fn a_nameless_group_member_refuses_the_whole_group() {
+        let prod = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        let kube = exact_cluster("web-prod", prod.clone()).on(
+            label_list_argv("web"),
+            list_of(vec![
+                // A member of the label's answer that carries the managed
+                // label and the fixed visibility (so it passes the scope
+                // validation) but no NAME: it can never be addressed, and it
+                // is never skipped into a "complete" reviewed set.
+                json!({
+                    "metadata": { "labels": {
+                        "apprafter.io/managed-by": "apprafter",
+                        "apprafter.io/application": "web",
+                    } },
+                    "spec": { "project": "apps" },
+                }),
+                prod,
+            ]),
+        );
+        let outcome = prepare_removal(
+            &kube,
+            &target_ref("cluster-x"),
+            "web-prod",
+            RemoveScopeChoice::LogicalGroup,
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("the prepare read failed");
+        assert_eq!(
+            refused(outcome),
+            NoRemovePlan::UnholdableIdentity {
+                name: None,
+                missing: MissingIdentity::Name,
+            }
+        );
+    }
+
+    /// The group comes from the ACTUAL logical label: `web-prod`'s label is
+    /// `web`, so the group is `web` — never a `web-prod` group a hyphen split
+    /// would invent, and a same-prefix registration labelled `web-prod` is
+    /// never adopted.
+    #[test]
+    fn a_group_is_derived_from_the_label_never_a_hyphen_split() {
+        let prod = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        let dev = held_registration(
+            "web-dev",
+            "web",
+            Some("dev"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        // The decoy: a MANAGED registration whose label IS the selected
+        // string — reachable only by a hyphen split, never by the label. It
+        // answers the label selector a split WOULD have built
+        // (`apprafter.io/application=web-prod`); the prepare must never
+        // query it.
+        let decoy = held_registration(
+            "web-prod-tools",
+            "web-prod",
+            None,
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        let kube = exact_cluster("web-prod", prod.clone())
+            .on(label_list_argv("web"), list_of(vec![dev, prod]))
+            .on(label_list_argv("web-prod"), list_of(vec![decoy]));
+        let plan = ready(
+            prepare_removal(
+                &kube,
+                &target_ref("cluster-x"),
+                "web-prod",
+                RemoveScopeChoice::LogicalGroup,
+                false,
+                &CancellationToken::new(),
+            )
+            .expect("the prepare read failed"),
+        );
+        kube.assert_all_answered();
+        assert_eq!(
+            kube.calls(),
+            [exact_get_argv("web-prod"), label_list_argv("web")]
+        );
+        assert_eq!(
+            plan.payload.scope,
+            RemoveScope::LogicalGroup {
+                application: "web".into()
+            }
+        );
+        assert_eq!(plan.title, "Remove application 'web' (2 registrations)");
+        // The reviewed set: the label's two members, each held whole, in
+        // cluster list order — the decoy is nowhere.
+        let names: Vec<&str> = plan
+            .payload
+            .registrations
+            .iter()
+            .map(|r| r.identity.name.as_str())
+            .collect();
+        assert_eq!(names, ["web-dev", "web-prod"]);
+        assert_eq!(plan.payload.registrations[0].identity.uid, "uid-web-dev");
+        assert_eq!(plan.payload.registrations[1].identity.uid, "uid-web-prod");
+        // The cleanup consequence's object is the caller-selected string —
+        // the selected row's own name, per the WI-1094 contract — while the
+        // title names the derived group.
+        let objects: Vec<&str> = plan.changes.iter().map(|c| c.object.as_str()).collect();
+        assert_eq!(
+            objects,
+            ["web-dev", "web-dev", "web-prod", "web-prod", "web-prod"]
+        );
+    }
+
+    /// A label-less (pre-2.9) registration has no derivable group: the
+    /// explicit group choice refuses BEFORE any second read — the `web`
+    /// group a hyphen split or a same-prefix label would suggest is never
+    /// adopted.
+    #[test]
+    fn a_group_on_a_label_less_registration_is_refused_not_inferred() {
+        let mut prod = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        prod["metadata"]["labels"]
+            .as_object_mut()
+            .unwrap()
+            .remove("apprafter.io/application");
+        let kube = exact_cluster("web-prod", prod);
+        let outcome = prepare_removal(
+            &kube,
+            &target_ref("cluster-x"),
+            "web-prod",
+            RemoveScopeChoice::LogicalGroup,
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("the prepare read failed");
+        assert_eq!(
+            refused(outcome),
+            NoRemovePlan::UnaddressableGroup {
+                selected: "web-prod".into(),
+            }
+        );
+        // No collection list was issued: the group was refused on the label
+        // alone.
+        assert_eq!(kube.calls(), [exact_get_argv("web-prod")]);
+    }
+
+    /// A same-label member OUTSIDE the reviewed scope — here one in another
+    /// AppProject — refuses the WHOLE group: a whole-group remove can neither
+    /// silently drop it nor reach across the scope to delete it, and the
+    /// refusal discloses no identity of the out-of-scope object.
+    #[test]
+    fn a_cross_scope_group_refuses_whole_without_disclosing_the_member() {
+        let dev = held_registration(
+            "web-dev",
+            "web",
+            Some("dev"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        let prod = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "other",
+            &[("web", "shop")],
+            &[],
+        );
+        let kube = exact_cluster("web-dev", dev.clone())
+            .on(label_list_argv("web"), list_of(vec![dev.clone(), prod]));
+        let outcome = prepare_removal(
+            &kube,
+            &target_ref("cluster-x"),
+            "web-dev",
+            RemoveScopeChoice::LogicalGroup,
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("the prepare read failed");
+        // No plan exists on any path, and no identity of the out-of-scope
+        // member is disclosed: its name and its held facts appear nowhere in
+        // the serialised refusal.
+        let v = serde_json::to_value(&outcome).unwrap().to_string();
+        assert_eq!(
+            refused(outcome),
+            NoRemovePlan::CrossScopeGroup {
+                application: "web".into(),
+            }
+        );
+        assert!(!v.contains("web-prod"), "{v}");
+        assert!(!v.contains("uid-web-prod"), "{v}");
+    }
+
+    /// A same-label member that is UNMANAGED is exactly as out of scope: the
+    /// group refuses whole, disclosing nothing about it — and never includes
+    /// a system/unmanaged registration in a destructive plan.
+    #[test]
+    fn an_unmanaged_same_label_member_refuses_the_group_whole() {
+        let dev = held_registration(
+            "web-dev",
+            "web",
+            Some("dev"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        let mut foreign = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        foreign["metadata"]["labels"]
+            .as_object_mut()
+            .unwrap()
+            .remove("apprafter.io/managed-by");
+        let kube = exact_cluster("web-dev", dev.clone())
+            .on(label_list_argv("web"), list_of(vec![dev.clone(), foreign]));
+        let outcome = prepare_removal(
+            &kube,
+            &target_ref("cluster-x"),
+            "web-dev",
+            RemoveScopeChoice::LogicalGroup,
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("the prepare read failed");
+        let v = serde_json::to_value(&outcome).unwrap().to_string();
+        assert_eq!(
+            refused(outcome),
+            NoRemovePlan::CrossScopeGroup {
+                application: "web".into(),
+            }
+        );
+        assert!(!v.contains("web-prod"), "{v}");
+    }
+
+    /// The label list must agree with the exact GET on the selected member's
+    /// IDENTITY, not its name alone: the same name standing there under
+    /// another UID — or another resourceVersion — is a replaced or rewritten
+    /// object, and only a fresh review may cover it.
+    #[test]
+    fn a_changed_uid_or_resource_version_in_the_group_list_is_disagreement() {
+        let prod = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        // Same name, ANOTHER uid: the exact GET's object was replaced.
+        let mut replaced = prod.clone();
+        replaced["metadata"]["uid"] = json!("uid-replaced");
+        let kube = exact_cluster("web-prod", prod.clone())
+            .on(label_list_argv("web"), list_of(vec![replaced]));
+        let outcome = prepare_removal(
+            &kube,
+            &target_ref("cluster-x"),
+            "web-prod",
+            RemoveScopeChoice::LogicalGroup,
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("the prepare read failed");
+        assert_eq!(
+            refused(outcome),
+            NoRemovePlan::GroupDisagrees {
+                application: "web".into(),
+                selected: "web-prod".into(),
+            }
+        );
+
+        // Same name, same uid, ANOTHER resourceVersion: the object moved
+        // under the review.
+        let mut rewritten = prod;
+        rewritten["metadata"]["resourceVersion"] = json!("rv-9999");
+        let kube = exact_cluster(
+            "web-prod",
+            held_registration(
+                "web-prod",
+                "web",
+                Some("prod"),
+                "apps",
+                &[("web", "shop")],
+                &[],
+            ),
+        )
+        .on(label_list_argv("web"), list_of(vec![rewritten]));
+        let outcome = prepare_removal(
+            &kube,
+            &target_ref("cluster-x"),
+            "web-prod",
+            RemoveScopeChoice::LogicalGroup,
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("the prepare read failed");
+        assert_eq!(
+            refused(outcome),
+            NoRemovePlan::GroupDisagrees {
+                application: "web".into(),
+                selected: "web-prod".into(),
+            }
+        );
+    }
+
+    /// A collection answer that does not contain the row the exact read just
+    /// answered disagrees with it: a plan here would silently omit the
+    /// selected member, so nothing is prepared.
+    #[test]
+    fn a_disagreeing_collection_answer_refuses_rather_than_omits_the_selected_row() {
+        let prod = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        let kube = exact_cluster("web-prod", prod).on(label_list_argv("web"), list_of(vec![]));
+        let outcome = prepare_removal(
+            &kube,
+            &target_ref("cluster-x"),
+            "web-prod",
+            RemoveScopeChoice::LogicalGroup,
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("the prepare read failed");
+        assert_eq!(
+            refused(outcome),
+            NoRemovePlan::GroupDisagrees {
+                application: "web".into(),
+                selected: "web-prod".into(),
+            }
+        );
+    }
+
+    /// Unknown, foreign and lookalike names prepare nothing: absent, unmanaged
+    /// and differently-named answers are one `Missing`, and a blank selection
+    /// is refused before the cluster is asked at all.
+    #[test]
+    fn an_unknown_foreign_or_blank_selection_prepares_nothing() {
+        // Absent.
+        let kube = FakeKube::new().on_get(
+            &KubeGet {
+                resource: "application.argoproj.io",
+                name: Some("api"),
+                scope: KubeScope::Namespace(crate::rollup::ARGOCD_NAMESPACE),
+            },
+            not_found("api"),
+        );
+        let outcome = prepare_removal(
+            &kube,
+            &target_ref("cluster-x"),
+            "api",
+            RemoveScopeChoice::ThisRegistration,
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("the prepare read failed");
+        assert_eq!(
+            refused(outcome),
+            NoRemovePlan::Missing {
+                selected: "api".into(),
+            }
+        );
+
+        // Foreign: the object there carries no managed label — not a row of
+        // the visible collection, never reviewed.
+        let foreign = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        let mut foreign = foreign;
+        foreign["metadata"]["labels"]
+            .as_object_mut()
+            .unwrap()
+            .remove("apprafter.io/managed-by");
+        let kube = exact_cluster("web-prod", foreign);
+        let outcome = prepare_removal(
+            &kube,
+            &target_ref("cluster-x"),
+            "web-prod",
+            RemoveScopeChoice::ThisRegistration,
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("the prepare read failed");
+        assert_eq!(
+            refused(outcome),
+            NoRemovePlan::Missing {
+                selected: "web-prod".into(),
+            }
+        );
+
+        // Lookalike: the object under the exact name answers with ANOTHER
+        // object's identity — one `Missing`, no facts ride along.
+        let other = held_registration("shop-reg", "shop", None, "apps", &[("web", "shop")], &[]);
+        let kube = exact_cluster("web-prod", other);
+        let outcome = prepare_removal(
+            &kube,
+            &target_ref("cluster-x"),
+            "web-prod",
+            RemoveScopeChoice::ThisRegistration,
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("the prepare read failed");
+        assert_eq!(
+            refused(outcome),
+            NoRemovePlan::Missing {
+                selected: "web-prod".into(),
+            }
+        );
+
+        // Blank: refused before anything is asked.
+        let kube = FakeKube::new();
+        let outcome = prepare_removal(
+            &kube,
+            &target_ref("cluster-x"),
+            "   ",
+            RemoveScopeChoice::ThisRegistration,
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("the prepare read failed");
+        assert_eq!(
+            refused(outcome),
+            NoRemovePlan::InvalidName { name: "".into() }
+        );
+        assert!(kube.calls().is_empty());
+        kube.assert_all_answered();
+    }
+
+    /// A cancel that landed before the prepare is the typed error, and asks
+    /// nothing.
+    #[test]
+    fn a_cancel_before_the_prepare_asks_nothing() {
+        let app = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        let kube = exact_cluster("web-prod", app);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let outcome = prepare_removal(
+            &kube,
+            &target_ref("cluster-x"),
+            "web-prod",
+            RemoveScopeChoice::ThisRegistration,
+            false,
+            &cancel,
+        );
+        assert!(matches!(outcome, Err(CoreError::Cancelled)), "{outcome:?}");
+        assert!(kube.calls().is_empty());
+        assert!(kube.creates().is_empty());
+    }
+
+    /// The wire shows the review and never the payload: no uid,
+    /// resourceVersion, finalizer, ownerReference, raw status or repo URL
+    /// crosses, and no payload key exists — the held identities stay
+    /// Rust-side for the executor alone.
+    #[test]
+    fn the_wire_shows_the_review_and_never_the_payload() {
+        let app = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop"), ("api", "shop")],
+            &[("SharedVolume", "media")],
+        );
+        let kube = exact_cluster("web-prod", app).on_list(
+            &KubeList {
+                resource: "resourceclaim.apprafter.io",
+                selector: "",
+                scope: KubeScope::Namespace("shop"),
+            },
+            list_of(vec![claim("shop-db", "apprafter.io/v1alpha1", &["web"])]),
+        );
+        let outcome = prepare_removal(
+            &kube,
+            &target_ref("cluster-x"),
+            "web-prod",
+            RemoveScopeChoice::ThisRegistration,
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("the prepare read failed");
+        let v = serde_json::to_value(&outcome).unwrap();
+        let s = v.to_string();
+        assert_eq!(v["prepare"], "ready");
+        assert_eq!(v["plan"]["class"], "destructive");
+        // Nothing secret-bearing, raw or identity-bearing crosses.
+        for leaked in [
+            "uid-web-prod",
+            "rv-web-prod",
+            "resourceVersion",
+            "finalizers",
+            "resources-finalizer",
+            "ownerReferences",
+            "repoURL",
+            "github.com",
+            "\"resources\"",
+            "\"status\"",
+        ] {
+            assert!(!s.contains(leaked), "{leaked} crossed the wire: {s}");
+        }
+        assert!(v["plan"].get("payload").is_none());
+        // The displayed data row is the words, not the objects: the declared
+        // kind and the probe-less known facts only.
+        let data = v["plan"]["changes"][1]["detail"].as_str().unwrap();
+        assert!(data.contains("SharedVolume media"), "{data}");
+    }
+
+    /// A refusal serialises its miss — the typed why, nothing else.
+    #[test]
+    fn a_refusal_serialises_its_miss() {
+        let why = NoRemovePlan::Missing {
+            selected: "api".into(),
+        };
+        let v = serde_json::to_value(RemovePrepared::Refused { why }).unwrap();
+        assert_eq!(v["prepare"], "refused");
+        assert_eq!(v["why"], json!({ "why": "missing", "selected": "api" }));
+    }
+
+    /// The derived logical label is held to the selector-value rule BEFORE
+    /// the group is listed: a label the selector cannot carry refuses the
+    /// group without a second read — never a malformed or silently-
+    /// unmatching selector.
+    #[test]
+    fn an_unselectorable_label_is_refused_before_the_list() {
+        let mut app = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        // A comma is legal in a k8s ANNOTATION and fatal in a selector: the
+        // exact GET answers it, the group list must never be built from it.
+        app["metadata"]["labels"]["apprafter.io/application"] = json!("web,x");
+        let kube = exact_cluster("web-prod", app);
+        let outcome = prepare_removal(
+            &kube,
+            &target_ref("cluster-x"),
+            "web-prod",
+            RemoveScopeChoice::LogicalGroup,
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("the prepare read failed");
+        assert_eq!(
+            refused(outcome),
+            NoRemovePlan::UnaddressableGroup {
+                selected: "web-prod".into(),
+            }
+        );
+        // Only the exact GET ran: no selector was ever built.
+        assert_eq!(kube.calls(), [exact_get_argv("web-prod")]);
+    }
+
+    /// A member of the label answer that does not carry the derived label
+    /// EXACTLY (the selector's own semantics re-checked on each returned
+    /// object) is out of scope: the whole group refuses, disclosing no
+    /// identity of the mismatched object, and no plan exists — a mismatched
+    /// member can never sit in the private deletion set while the visible
+    /// rows stay clean.
+    #[test]
+    fn a_mismatched_label_member_refuses_the_whole_group_without_disclosure() {
+        let prod = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        // Managed, visible — but labelled into ANOTHER group. A fabricated
+        // or drifted selector answer can carry it; the prepare must not.
+        let stray = held_registration("web-old", "web-old", None, "apps", &[("web", "shop")], &[]);
+        let kube = exact_cluster("web-prod", prod.clone())
+            .on(label_list_argv("web"), list_of(vec![prod.clone(), stray]));
+        let outcome = prepare_removal(
+            &kube,
+            &target_ref("cluster-x"),
+            "web-prod",
+            RemoveScopeChoice::LogicalGroup,
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("the prepare read failed");
+        // No plan on any path, then no disclosure of the foreign identity.
+        let v = serde_json::to_value(&outcome).unwrap().to_string();
+        assert!(!v.contains("web-old"), "{v}");
+        assert!(!v.contains("uid-web-old"), "{v}");
+        assert_eq!(
+            refused(outcome),
+            NoRemovePlan::CrossScopeGroup {
+                application: "web".into(),
+            }
+        );
+    }
+
+    /// The degenerate shape: the member CARRYING THE SELECTED NAME arrives
+    /// in the list answer with NO logical label at all. The visible review's
+    /// own rule would drop it (label filter empty; the pre-2.9 fallback
+    /// keyed on name == label misses too) while the held set would keep it —
+    /// exactly the review/payload divergence the lattice refuses: the whole
+    /// group refuses, no plan, no held-fact disclosure.
+    #[test]
+    fn an_unlabelled_list_member_refuses_the_whole_group() {
+        let prod = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        let mut unlabelled = prod.clone();
+        unlabelled["metadata"]["labels"]
+            .as_object_mut()
+            .unwrap()
+            .remove("apprafter.io/application");
+        let kube = exact_cluster("web-prod", prod.clone())
+            .on(label_list_argv("web"), list_of(vec![prod, unlabelled]));
+        let outcome = prepare_removal(
+            &kube,
+            &target_ref("cluster-x"),
+            "web-prod",
+            RemoveScopeChoice::LogicalGroup,
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("the prepare read failed");
+        let v = serde_json::to_value(&outcome).unwrap().to_string();
+        assert_eq!(
+            refused(outcome),
+            NoRemovePlan::CrossScopeGroup {
+                application: "web".into(),
+            }
+        );
+        assert!(!v.contains("uid-web-prod"), "held facts leaked: {v}");
+    }
+
+    /// The visible rows and the held set can never disagree silently: the
+    /// plan's registration rows name EXACTLY the payload's held identities,
+    /// in order, with the cleanup consequence last.
+    #[test]
+    fn the_visible_rows_name_exactly_the_held_registrations() {
+        let prod = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        let dev = held_registration(
+            "web-dev",
+            "web",
+            Some("dev"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        let kube = exact_cluster("web-prod", prod.clone())
+            .on(label_list_argv("web"), list_of(vec![dev, prod]));
+        let plan = ready(
+            prepare_removal(
+                &kube,
+                &target_ref("cluster-x"),
+                "web-prod",
+                RemoveScopeChoice::LogicalGroup,
+                false,
+                &CancellationToken::new(),
+            )
+            .expect("the prepare read failed"),
+        );
+        let held: Vec<&str> = plan
+            .payload
+            .registrations
+            .iter()
+            .map(|r| r.identity.name.as_str())
+            .collect();
+        let visible: Vec<&str> = plan
+            .changes
+            .iter()
+            .filter(|c| c.kind == "ArgoApplication")
+            .map(|c| c.object.as_str())
+            .collect();
+        assert_eq!(visible, held);
+        assert_eq!(held, ["web-dev", "web-prod"]);
+        // The cleanup consequence stays last.
+        assert_eq!(plan.changes.last().unwrap().kind, "SyncedResources");
+    }
+
+    /// keep-data clears EVERY finalizer, so a reviewed registration carrying
+    /// a finalizer that is not Argo CD's cascade one refuses the keep-data
+    /// prepare — naming the member and the nonstandard finalizers, never
+    /// implying only an Argo finalizer changes. A plain remove deletes WITH
+    /// the finalizers in place and prepares fine.
+    #[test]
+    fn keep_data_refuses_to_clear_nonstandard_finalizers() {
+        let mut app = held_registration(
+            "web-prod",
+            "web",
+            Some("prod"),
+            "apps",
+            &[("web", "shop")],
+            &[],
+        );
+        app["metadata"]["finalizers"] = json!([
+            "resources-finalizer.argocd.argoproj.io/background",
+            "example.com/protect",
+            "resources-finalizer.argocd.argoproj.io/export-complete",
+        ]);
+        // keep-data: refused, naming the member and the foreign finalizer.
+        let kube = exact_cluster("web-prod", app.clone());
+        let outcome = prepare_removal(
+            &kube,
+            &target_ref("cluster-x"),
+            "web-prod",
+            RemoveScopeChoice::ThisRegistration,
+            true,
+            &CancellationToken::new(),
+        )
+        .expect("the prepare read failed");
+        // The refusal names the nonstandard finalizer (the operator's own
+        // object), so the next step is explicit.
+        let v = serde_json::to_value(&outcome).unwrap().to_string();
+        assert!(v.contains("example.com/protect"), "{v}");
+        assert_eq!(
+            refused(outcome),
+            NoRemovePlan::ForeignFinalizer {
+                registration: "web-prod".into(),
+                finalizers: vec![
+                    "example.com/protect".into(),
+                    "resources-finalizer.argocd.argoproj.io/export-complete".into(),
+                ],
+            }
+        );
+
+        // A plain remove strips nothing and prepares from the same facts.
+        let kube = exact_cluster("web-prod", app);
+        let plan = ready(
+            prepare_removal(
+                &kube,
+                &target_ref("cluster-x"),
+                "web-prod",
+                RemoveScopeChoice::ThisRegistration,
+                false,
+                &CancellationToken::new(),
+            )
+            .expect("the prepare read failed"),
+        );
+        assert_eq!(
+            plan.payload.registrations[0].identity.finalizers,
+            [
+                "resources-finalizer.argocd.argoproj.io/background",
+                "example.com/protect",
+                "resources-finalizer.argocd.argoproj.io/export-complete"
+            ]
+        );
+    }
 }
