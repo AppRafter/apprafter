@@ -262,6 +262,9 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > workload to see its reported phase, pod readiness and restarts. These are separate observations:
 > a workload can report `Ready` while a pod is restarting. If the account cannot list pods,
 > the registration and any available workload status remain visible.
+> Open **Logs** for a workload or a single pod to read recent output or follow new lines.
+> You can choose the container and how many previous lines to show. Stop, leaving the
+> selected workload, hiding its tab or locking the app ends the stream.
 > Each Target page also has a Notifications switch backed by its saved native preference;
 > native handler and mounted Shell tests cover saving and reading it back. Each target's pulse
 > is shown natively too: a status dot on the target's card and beside its tab, plus a badge

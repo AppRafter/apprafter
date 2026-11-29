@@ -40,6 +40,8 @@ import type { UiError } from '../../ipc/generated/UiError';
 import type { WorkloadDetail } from '../../ipc/generated/WorkloadDetail';
 import type { WorkloadRef } from '../../ipc/generated/WorkloadRef';
 import { type AccessActions, AccessState, ReadErrorState } from '../access/AccessState';
+import type { AppLogsPanelWiring } from './AppLogsPanel';
+import { AppLogsPanel } from './AppLogsPanel';
 import { envCell, healthTone, healthWords, UNMEASURED } from './AppsScreen';
 
 export interface AppStatusScreenProps {
@@ -79,6 +81,12 @@ export interface AppStatusScreenProps {
   readonly onChooseWorkload: (name: string) => void;
   /** A header action slot the host injects; absent, it invents no Live state. */
   readonly liveControl?: ReactNode;
+  /**
+   * The Logs section's wiring, the host owns (WI-1063); the section renders only where a
+   * registration was found — usable — and per-pod asks ride the pods the read listed.
+   * Absent (a screen rendered without it), no Logs section exists at all.
+   */
+  readonly logs?: AppLogsPanelWiring;
 }
 
 /** The CLI's classified why, as one honest phrase — no reclassification, no invention. */
@@ -120,6 +128,29 @@ const POD_COLUMNS: readonly DataColumn<PodFact>[] = [
 /** No column sorts (the pods stay in the cluster list order): the sort props are inert. */
 const NO_SORT: SortState = { column: 'name', direction: 'ascending' };
 const keepSort = (): void => undefined;
+
+/** The pods table's columns: the kubelet's own facts, plus the per-pod Logs ask (WI-1063)
+ *  when the section's wiring is there — each row's ask names that exact pod. */
+const podColumns = (
+  onPodAsk: ((pod: string) => void) | undefined,
+): readonly DataColumn<PodFact>[] =>
+  onPodAsk === undefined
+    ? POD_COLUMNS
+    : [
+        ...POD_COLUMNS,
+        {
+          id: 'logs',
+          header: 'Logs',
+          cell: (pod) =>
+            pod.name === null ? (
+              <span style={{ color: 'var(--fg-faint)', fontSize: 12 }}>?</span>
+            ) : (
+              <Button variant="ghost" onClick={() => onPodAsk(pod.name ?? '')}>
+                {`Logs ${pod.name}`}
+              </Button>
+            ),
+        },
+      ];
 
 interface FactRow {
   readonly fact: string;
@@ -327,8 +358,15 @@ function Cr({ cr }: { cr: CrFacts }): ReactNode {
   );
 }
 
-/** The pod read's own answers: a listed zero is a fact, a refusal is said, never invented. */
-function Pods({ pods }: { pods: PodFacts }): ReactNode {
+/** The pod read's own answers: a listed zero is a fact, a refusal is said, never invented.
+ *  With the Logs section wired, each pod row carries its own exact ask (WI-1063). */
+function Pods({
+  pods,
+  onPodAsk,
+}: {
+  pods: PodFacts;
+  onPodAsk: ((pod: string) => void) | undefined;
+}): ReactNode {
   if (pods.kind === 'failed') {
     return (
       <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
@@ -339,7 +377,7 @@ function Pods({ pods }: { pods: PodFacts }): ReactNode {
   return (
     <DataTable<PodFact>
       label="Pods"
-      columns={POD_COLUMNS}
+      columns={podColumns(onPodAsk)}
       rows={pods.pods}
       rowKey={(pod) => `${pod.name ?? '?'}/${pod.phase ?? ''}/${pod.waiting ?? ''}`}
       sort={NO_SORT}
@@ -355,10 +393,12 @@ function WorkloadRead({
   detail,
   picked,
   bundleSize,
+  onPodAsk,
 }: {
   detail: WorkloadDetail;
   picked: string | null;
   bundleSize: number;
+  onPodAsk: ((pod: string) => void) | undefined;
 }): ReactNode {
   const suffix =
     picked === null
@@ -376,7 +416,7 @@ function WorkloadRead({
         namespace {detail.workload.namespace ?? 'unknown'}
       </p>
       <Cr cr={detail.cr} />
-      <Pods pods={detail.pods} />
+      <Pods pods={detail.pods} onPodAsk={onPodAsk} />
     </section>
   );
 }
@@ -387,10 +427,12 @@ function Selected({
   selected,
   picked,
   bundleSize,
+  onPodAsk,
 }: {
   selected: RegistrationStatus['selected'];
   picked: string | null;
   bundleSize: number;
+  onPodAsk: ((pod: string) => void) | undefined;
 }): ReactNode {
   switch (selected.selected) {
     case 'not_requested':
@@ -399,7 +441,14 @@ function Selected({
     case 'not_asked':
       return <NoChildRead why={selected.why} />;
     case 'read':
-      return <WorkloadRead detail={selected.detail} picked={picked} bundleSize={bundleSize} />;
+      return (
+        <WorkloadRead
+          detail={selected.detail}
+          picked={picked}
+          bundleSize={bundleSize}
+          onPodAsk={onPodAsk}
+        />
+      );
     default: {
       const rest: never = selected;
       return rest;
@@ -408,17 +457,26 @@ function Selected({
 }
 
 /** The registration's whole typed answer: its facts, its siblings, its workloads, and the
- *  carried child read — each partial fact in its own place. */
+ *  carried child read — each partial fact in its own place. The Logs section renders here
+ *  alone: the registration was found, so `app logs` is usable (WI-1063). */
 function Found({
   answer,
   picked,
   onChooseWorkload,
+  logs,
 }: {
   answer: RegistrationStatus;
   picked: string | null;
   onChooseWorkload: (name: string) => void;
+  logs: AppLogsPanelWiring | undefined;
 }): ReactNode {
   const { row, application, workloads, siblings, selected } = answer;
+  const podNames =
+    selected.selected === 'read' && selected.detail.pods.kind === 'listed'
+      ? selected.detail.pods.pods
+          .map((pod) => pod.name)
+          .filter((name): name is string => name !== null)
+      : [];
   const facts: FactRow[] = [
     { fact: 'Registration', value: row.name ?? '?' },
     { fact: 'Environment', value: envCell(row) },
@@ -457,8 +515,19 @@ function Found({
       </section>
       <section style={{ display: 'grid', gap: 8 }}>
         <h2 style={{ margin: 0, fontSize: 16 }}>Workload read</h2>
-        <Selected selected={selected} picked={picked} bundleSize={workloads.length} />
+        <Selected
+          selected={selected}
+          picked={picked}
+          bundleSize={workloads.length}
+          onPodAsk={logs === undefined ? undefined : (pod) => logs.onAsk(false, pod)}
+        />
       </section>
+      {logs !== undefined && (
+        <section style={{ display: 'grid', gap: 8 }}>
+          <h2 style={{ margin: 0, fontSize: 16 }}>Logs</h2>
+          <AppLogsPanel {...logs} pods={podNames} workloadPick={picked} />
+        </section>
+      )}
     </div>
   );
 }
@@ -525,6 +594,7 @@ function Body(props: AppStatusScreenProps): ReactNode {
       answer={answer.status}
       picked={props.workload}
       onChooseWorkload={props.onChooseWorkload}
+      logs={props.logs}
     />
   );
 }

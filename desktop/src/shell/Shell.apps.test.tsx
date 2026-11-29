@@ -14,8 +14,9 @@ import { act, cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { App } from '../App';
 import { WINDOW_VISIBILITY } from '../ipc/generated/events';
+import type { JsonValue } from '../ipc/generated/serde_json/JsonValue';
 import type { WindowVisibility } from '../ipc/generated/WindowVisibility';
-import { installMockIpc } from '../ipc/mock';
+import { installMockIpc, mockOps } from '../ipc/mock';
 import { mockD5 } from '../ipc/mock/d5';
 import { resetOperations } from '../ipc/operations';
 import { resetAppReadIds } from '../state/shellTabs';
@@ -321,5 +322,261 @@ describe('the Applications drill-in in the actual App (WI-1058)', () => {
       ),
     ).toBe(true);
     expect(appStatusSelectors().every(([, , workload]) => workload === null)).toBe(true);
+  });
+});
+
+/** The drill-in path to a picked workload's pods, as the reader makes it. */
+async function openPods(
+  user: ReturnType<typeof userEvent.setup>,
+  registration: string,
+  pick: string,
+): Promise<HTMLElement> {
+  await user.click(screen.getByRole('button', { name: 'Applications' }));
+  await user.click(await screen.findByRole('button', { name: registration }));
+  expect(await screen.findByRole('heading', { level: 1, name: registration })).toBeDefined();
+  await user.click(await screen.findByRole('button', { name: `Read ${pick}` }));
+  return screen.findByRole('table', { name: 'Pods' });
+}
+
+describe('the application logs in the actual App (WI-1063)', () => {
+  test('a pod row’s Logs ask rides the exact identity; the streams are said apart and the finite read ends honestly', async () => {
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    const pods = await openPods(user, 'api-prod', 'api');
+    // The per-pod control is the row's own ask: exactly that pod, a finite read, no container.
+    await user.click(within(pods).getByRole('button', { name: 'Logs api-5xq1' }));
+    await until('the exact pod ask rides the wire', () => count('op_start_app_logs') === 1);
+    expect(calls.find((entry) => entry.cmd === 'op_start_app_logs')?.args).toEqual({
+      target: 'prod-eu',
+      registration: 'api-prod',
+      workload: 'api',
+      pod: 'api-5xq1',
+      follow: false,
+      tail: -1,
+      container: null,
+    });
+    // The output arrives before the end, each line with its own stream.
+    expect(await screen.findByText('[api-5xq1] serving requests')).toBeDefined();
+    expect(screen.getByText('[api-prod] one warning line')).toBeDefined();
+    const output = screen.getByRole('list', { name: 'Log output' });
+    expect(within(output).getByText('stdout')).toBeDefined();
+    expect(within(output).getByText('stderr')).toBeDefined();
+    // The finite read ends with the typed answer's own words.
+    expect(await screen.findByRole('heading', { name: 'The log read finished' })).toBeDefined();
+    expect(screen.getByText(/The log command exited 0\./)).toBeDefined();
+    await settleIpc();
+    expect(count('op_cancel')).toBe(0);
+    // A second ask supersedes the first: the new identity's lines only, and the old ask's
+    // operation is given up exactly once (it had ended, so it is discarded, not cancelled).
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Pod' }), 'api-9zr4');
+    await user.click(screen.getByRole('button', { name: 'Read logs' }));
+    await until('the second ask rides the wire', () => count('op_start_app_logs') === 2);
+    expect(calls.filter((entry) => entry.cmd === 'op_start_app_logs')[1]?.args).toEqual({
+      target: 'prod-eu',
+      registration: 'api-prod',
+      workload: 'api',
+      pod: 'api-9zr4',
+      follow: false,
+      tail: -1,
+      container: null,
+    });
+    expect(await screen.findByText('[api-9zr4] serving requests')).toBeDefined();
+    expect(screen.queryByText('[api-5xq1] serving requests')).toBeNull();
+    await settleIpc();
+    expect(count('op_cancel')).toBe(0);
+    expect(
+      calls
+        .filter((entry) => entry.cmd === 'op_discard')
+        .map((entry) => entry.args?.opId)
+        .map(String),
+    ).toEqual([String(mockD5().trace.find((entry) => entry.kind === 'app-logs-start')?.id)]);
+  });
+
+  test('tail 0 asks for zero on the wire and its empty end is said as its own fact', async () => {
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await openPods(user, 'api-prod', 'api');
+    await user.type(screen.getByLabelText('Tail'), '0');
+    await user.click(screen.getByRole('button', { name: 'Read logs' }));
+    await until('the zero-tail ask rides the wire', () => count('op_start_app_logs') === 1);
+    expect(calls.find((entry) => entry.cmd === 'op_start_app_logs')?.args?.tail).toBe(0);
+    await settleIpc();
+    expect(await screen.findByText(/finished with no output in this window/)).toBeDefined();
+    expect(screen.queryByText('[api] serving requests')).toBeNull();
+    await settleIpc();
+    expect(count('op_cancel')).toBe(0);
+  });
+
+  test('Follow keeps streaming until Stop, and Stop cancels the owned operation exactly once', async () => {
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await openPods(user, 'api-prod', 'api');
+    await user.click(screen.getByRole('button', { name: 'Follow' }));
+    await until('the follow ask rides the wire', () => count('op_start_app_logs') === 1);
+    expect(calls.find((entry) => entry.cmd === 'op_start_app_logs')?.args?.follow).toBe(true);
+    expect(await screen.findByText('[api] serving requests')).toBeDefined();
+    expect(
+      screen.getByText('Following — new lines appear as they are written. Press Stop to end it.'),
+    ).toBeDefined();
+    const id = Number(mockD5().trace.find((entry) => entry.kind === 'app-logs-start')?.id);
+    await user.click(screen.getByRole('button', { name: 'Stop' }));
+    await until('the stop rides the wire', () => count('op_cancel') === 1);
+    expect(calls.find((entry) => entry.cmd === 'op_cancel')?.args?.opId).toBe(id);
+    expect(await screen.findByRole('heading', { name: 'Stopped' })).toBeDefined();
+    expect(screen.getByText('The log stream ended when you pressed Stop.')).toBeDefined();
+    await settleIpc();
+    expect(count('op_cancel')).toBe(1);
+    expect(count('op_start_app_logs')).toBe(1);
+  });
+
+  test('a refused ask is the typed answer’s own words, with no stream invented', async () => {
+    // One registration the demo logs table does not hold, answered by the same engine.
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__: {
+          invoke: (cmd: string, args?: unknown, options?: unknown) => unknown;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    const invoke = internals.invoke;
+    internals.invoke = (cmd: string, args?: unknown, options?: unknown) => {
+      if (cmd === 'op_start_app_logs') {
+        const opId = mockOps().startRead('App logs · docs-prod', 'prod-eu', {
+          end: () => ({
+            result: { logs: 'refused', why: { why: 'missing' } } as unknown as JsonValue,
+          }),
+        });
+        return Promise.resolve(opId);
+      }
+      return invoke(cmd, args, options);
+    };
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await user.click(screen.getByRole('button', { name: 'Applications' }));
+    await user.click(await screen.findByRole('button', { name: 'docs-prod' }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'docs-prod' })).toBeDefined();
+    await user.click(screen.getByRole('button', { name: 'Read logs' }));
+    expect(await screen.findByRole('heading', { name: 'No log stream was started' })).toBeDefined();
+    expect(screen.getByText(/nothing answers for this registration/)).toBeDefined();
+    expect(screen.queryByRole('list', { name: 'Log output' })).toBeNull();
+    await settleIpc();
+    expect(count('op_cancel')).toBe(0);
+  });
+
+  test('a stream that fails says the failure it ended with', async () => {
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await openPods(user, 'api-prod', 'api');
+    await user.click(screen.getByRole('button', { name: 'Follow' }));
+    await until('the follow ask rides the wire', () => count('op_start_app_logs') === 1);
+    const id = Number(mockD5().trace.find((entry) => entry.kind === 'app-logs-start')?.id);
+    mockOps().settleRead(id, { kind: 'refusal', reason: 'synthetic kubectl failure' });
+    expect(await screen.findByRole('heading', { name: 'The log read failed' })).toBeDefined();
+    expect(screen.getByText(/synthetic kubectl failure/)).toBeDefined();
+    await settleIpc();
+    expect(count('op_cancel')).toBe(0);
+  });
+
+  test('back while a follow runs cancels it exactly once, and another workload never shows its lines', async () => {
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await openPods(user, 'api-prod', 'api');
+    await user.click(screen.getByRole('button', { name: 'Follow' }));
+    await until('the follow ask rides the wire', () => count('op_start_app_logs') === 1);
+    const id = Number(mockD5().trace.find((entry) => entry.kind === 'app-logs-start')?.id);
+    await user.click(screen.getByRole('button', { name: 'Back to applications' }));
+    await until('the back cancels the owned stream', () => count('op_cancel') === 1);
+    expect(calls.find((entry) => entry.cmd === 'op_cancel')?.args?.opId).toBe(id);
+    await settleIpc();
+    expect(count('op_cancel')).toBe(1);
+    // Another workload's own detail: its own ask, its own lines — the first run's are nowhere.
+    await user.click(await screen.findByRole('button', { name: 'api-prod' }));
+    await user.click(await screen.findByRole('button', { name: 'Read api-worker' }));
+    await screen.findByRole('table', { name: 'Pods' });
+    expect(await screen.findByRole('combobox', { name: 'Pod' })).toBeDefined();
+    expect(screen.getByRole('option', { name: 'All pods in api-worker' })).toBeDefined();
+    await user.click(screen.getByRole('button', { name: 'Read logs' }));
+    await until('the second workload’s ask rides the wire', () => count('op_start_app_logs') === 2);
+    expect(calls.filter((entry) => entry.cmd === 'op_start_app_logs')[1]?.args).toEqual({
+      target: 'prod-eu',
+      registration: 'api-prod',
+      workload: 'api-worker',
+      pod: null,
+      follow: false,
+      tail: -1,
+      container: null,
+    });
+    expect(await screen.findByText('[api-worker] serving requests')).toBeDefined();
+    expect(screen.queryByText('[api] serving requests')).toBeNull();
+    await settleIpc();
+    expect(count('op_cancel')).toBe(1);
+  });
+
+  test('a start that answers after the back is cancelled and discarded once, never shown', async () => {
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await openPods(user, 'api-prod', 'api');
+    // Hold the start's answer: the operation runs in the engine, the page knows no id yet.
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__: {
+          invoke: (cmd: string, args?: unknown, options?: unknown) => unknown;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    const invoke = internals.invoke;
+    // The answer is held until the test releases it; the mock's own op id is captured when the
+    // real handler answered, so the late id is the engine's own.
+    const gate: { id: number | null; release: (() => void) | null } = { id: null, release: null };
+    internals.invoke = (cmd: string, args?: unknown, options?: unknown) => {
+      if (cmd === 'op_start_app_logs') {
+        void Promise.resolve(invoke(cmd, args, options)).then((opId) => {
+          gate.id = Number(opId);
+        });
+        return new Promise<number>((resolve) => {
+          gate.release = () => resolve(gate.id ?? -1);
+        });
+      }
+      return invoke(cmd, args, options);
+    };
+    await user.click(screen.getByRole('button', { name: 'Follow' }));
+    await until('the held ask rides the wire', () => count('op_start_app_logs') === 1);
+    const id = Number(mockD5().trace.find((entry) => entry.kind === 'app-logs-start')?.id);
+    expect(screen.getByRole('heading', { name: 'Starting the log read…' })).toBeDefined();
+    // The leave comes first; the answer lands after it.
+    await user.click(screen.getByRole('button', { name: 'Back to applications' }));
+    await screen.findByRole('table', { name: 'Applications' });
+    gate.release?.();
+    await settleIpc();
+    expect(
+      calls.filter((entry) => entry.cmd === 'op_cancel').map((entry) => entry.args?.opId),
+    ).toEqual([id]);
+    expect(
+      calls.filter((entry) => entry.cmd === 'op_discard').map((entry) => entry.args?.opId),
+    ).toEqual([id]);
+    expect(screen.queryByRole('list', { name: 'Log output' })).toBeNull();
+  });
+
+  test('the lock ends a held follow exactly once, through the owned id', async () => {
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await openPods(user, 'api-prod', 'api');
+    await user.click(screen.getByRole('button', { name: 'Follow' }));
+    await until('the follow ask rides the wire', () => count('op_start_app_logs') === 1);
+    const id = Number(mockD5().trace.find((entry) => entry.kind === 'app-logs-start')?.id);
+    await user.click(screen.getByRole('button', { name: /^Lock/ }));
+    await screen.findByRole('heading', { name: 'AppRafter is locked' });
+    await until('the lock cancels the owned stream', () => count('op_cancel') >= 1);
+    await settleIpc();
+    const cancels = calls.filter((entry) => entry.cmd === 'op_cancel');
+    expect(cancels.map((entry) => entry.args?.opId)).toEqual([id]);
   });
 });

@@ -29,6 +29,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -36,7 +37,7 @@ import {
 import { Button } from '../../components/Button';
 import { StatusPill } from '../../components/StatusPill';
 import { Switch } from '../../components/Switch';
-import { appList as appListWire, appStatus as appStatusWire } from '../../ipc/api';
+import { appList as appListWire, appStatus as appStatusWire, opStartAppLogs } from '../../ipc/api';
 import type { LiveRead } from '../../ipc/generated/LiveRead';
 import type { NotifierInfo } from '../../ipc/generated/NotifierInfo';
 import type { Refresh } from '../../ipc/generated/Refresh';
@@ -44,6 +45,7 @@ import type { UiError } from '../../ipc/generated/UiError';
 import type { WindowVisibility } from '../../ipc/generated/WindowVisibility';
 import type { Scope } from '../../ipc/lifecycle';
 import { relativeAge } from '../../state/ages';
+import { type AppLogsCleanupFailure, createAppLogsPort, useAppLogs } from '../../state/appLogs';
 import { useAppStatusRead, useAppsListRead } from '../../state/apps';
 import { NOTIFIER_INFO_KEY } from '../../state/inbox';
 import { isLivePolling } from '../../state/live';
@@ -53,6 +55,7 @@ import { useWindowVisibility } from '../../state/windowVisibility';
 import type { AccessActions } from '../access/AccessState';
 import { useTargetFlows } from '../flows';
 import type { ReadTabPreviewOwner } from '../readTab/ReadTabPreview';
+import type { AppLogsPanelWiring } from './AppLogsPanel';
 import { AppStatusScreen } from './AppStatusScreen';
 import { AppsScreen } from './AppsScreen';
 
@@ -300,6 +303,39 @@ function AppStatusView({
   const chrome = useAppsReadChrome(query, facts);
   // An overlay, a hidden tab or an ended owner leaves the page's own commands inert too.
   const inert = facts.blocked || facts.closed || owner.scope.gone();
+  // The Logs section's port and lifetime (WI-1063): the real `op_start_app_logs`, the owner's
+  // rejection conversion, and the owner's sink for a refused cleanup call. The port binds the
+  // canonical operations store; the hook owns at most one run for this registration+pick.
+  const logsPort = useMemo(
+    () =>
+      createAppLogsPort({
+        start: opStartAppLogs,
+        errorOf: owner.errorOf,
+        onCleanupError: (failure: AppLogsCleanupFailure) => owner.onCancelError(failure.reason),
+      }),
+    [owner.errorOf, owner.onCancelError],
+  );
+  const logs = useAppLogs({
+    target: owner.target,
+    registration: open.registration,
+    workload: open.workload,
+    port: logsPort,
+  });
+  const logsWiring: AppLogsPanelWiring = {
+    state: logs.state,
+    lines: logs.view?.lines ?? [],
+    hasView: logs.view !== undefined,
+    form: logs.form,
+    onForm: logs.setForm,
+    askOpen: !inert && logs.tailOpen,
+    stopOpen: !inert && logs.stopOpen,
+    onAsk: (follow, pod) => {
+      if (!inert) logs.ask(follow, pod);
+    },
+    onStop: () => {
+      if (!inert) logs.stop();
+    },
+  };
   return (
     <AppStatusScreen
       target={owner.target}
@@ -320,6 +356,7 @@ function AppStatusView({
         if (!inert) onChooseWorkload(name);
       }}
       liveControl={chrome.controls}
+      logs={logsWiring}
     />
   );
 }

@@ -1,0 +1,101 @@
+$ biome check . && tsc --noEmit
+e2e/native/access-journey.mjs:108:7 lint/correctness/noUnusedVariables  FIXABLE  ━━━━━━━━━━━━━━━━━━━
+
+  ! This variable ROWS_SEL is unused.
+  
+    106 │ const BELL = 'button.icon-btn[aria-label^="Notifications"]'; // the title bar's bell (WI-793)
+    107 │ const PANEL = 'section.inbox-panel';
+  > 108 │ const ROWS_SEL = `${PANEL} div.inbox-row`;
+        │       ^^^^^^^^
+    109 │ const ENTER = '\uE007'; // W3C element send-keys: focuses the control, then presses Enter
+    110 │ const INBOX_TITLE = 'Notifications';
+  
+  i Unused variables are often the result of typos, incomplete refactors, or other sources of bugs.
+  
+  i Unsafe fix: If this is intentional, prepend ROWS_SEL with an underscore.
+  
+     106  106 │   const BELL = 'button.icon-btn[aria-label^="Notifications"]'; // the title bar's bell (WI-793)
+     107  107 │   const PANEL = 'section.inbox-panel';
+     108      │ - const·ROWS_SEL·=·`${PANEL}·div.inbox-row`;
+          108 │ + const·_ROWS_SEL·=·`${PANEL}·div.inbox-row`;
+     109  109 │   const ENTER = '\uE007'; // W3C element send-keys: focuses the control, then presses Enter
+     110  110 │   const INBOX_TITLE = 'Notifications';
+  
+
+e2e/native/access-journey.mjs:327:9 lint/correctness/noUnusedVariables  FIXABLE  ━━━━━━━━━━━━━━━━━━━
+
+  ! This variable r0Snap is unused.
+  
+    326 │   // R0 — the healthy baseline.
+  > 327 │   const r0Snap = await durableWait(
+        │         ^^^^^^
+    328 │     (snap) => {
+    329 │       const o = obsOf(snap);
+  
+  i Unused variables are often the result of typos, incomplete refactors, or other sources of bugs.
+  
+  i Unsafe fix: If this is intentional, prepend r0Snap with an underscore.
+  
+     325  325 │   
+     326  326 │     // R0 — the healthy baseline.
+     327      │ - ··const·r0Snap·=·await·durableWait(
+          327 │ + ··const·_r0Snap·=·await·durableWait(
+     328  328 │       (snap) => {
+     329  329 │         const o = obsOf(snap);
+  
+
+e2e/native/access-journey.mjs:492:9 lint/correctness/noUnusedVariables  FIXABLE  ━━━━━━━━━━━━━━━━━━━
+
+  ! This variable r3Snap is unused.
+  
+    490 │   fixture.setPlatformState('ok');
+    491 │   results.stages['r3-back-online'] = { flippedAt: flip3At, flipOrdinal: flip3Ord };
+  > 492 │   const r3Snap = await durableWait(
+        │         ^^^^^^
+    493 │     (snap) => snap.entries.length === 1 && snap.entries[0].kind === 'back_online',
+    494 │     RECOVER_BOUND,
+  
+  i Unused variables are often the result of typos, incomplete refactors, or other sources of bugs.
+  
+  i Unsafe fix: If this is intentional, prepend r3Snap with an underscore.
+  
+     490  490 │     fixture.setPlatformState('ok');
+     491  491 │     results.stages['r3-back-online'] = { flippedAt: flip3At, flipOrdinal: flip3Ord };
+     492      │ - ··const·r3Snap·=·await·durableWait(
+          492 │ + ··const·_r3Snap·=·await·durableWait(
+     493  493 │       (snap) => snap.entries.length === 1 && snap.entries[0].kind === 'back_online',
+     494  494 │       RECOVER_BOUND,
+  
+
+e2e/native/access-journey.mjs format ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Formatter would have printed the following content:
+  
+     240  240 │     const attr = (id, name) => app.query('GET', `/element/${id}/attribute/${name}`);
+     241  241 │     const probe = async () =>
+     242      │ - ····JSON.parse((await·app.query('POST',·'/execute/sync',·{·script:·INBOX_PROBE,·args:·[]·}))·??·'{}');
+          242 │ + ····JSON.parse(
+          243 │ + ······(await·app.query('POST',·'/execute/sync',·{·script:·INBOX_PROBE,·args:·[]·}))·??·'{}',
+          244 │ + ····);
+     243  245 │     const obsOf = (snap) => snap.observations.find((o) => o.target === TARGET) ?? null;
+     244  246 │     const ledgers = () => ({ platformReads: fixture.platformReads.slice(-8) });
+    ········· │ 
+     390  392 │     const healed = await waitFor(
+     391  393 │       async () => {
+     392      │ - ······const·okServe·=·fixture.platformReads.some(
+     393      │ - ········(r)·=>·r.ordinal·>·flip1Ord·&&·r.state·===·'ok',
+     394      │ - ······);
+          394 │ + ······const·okServe·=·fixture.platformReads.some((r)·=>·r.ordinal·>·flip1Ord·&&·r.state·===·'ok');
+     395  395 │         const snap = decodeStore(fixture.dataRoot);
+     396  396 │         const o = snap === null ? null : obsOf(snap);
+  
+
+Checked 393 files in 141ms. No fixes applied.
+Found 1 error.
+Found 3 warnings.
+check ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Some errors were emitted while running checks.
+  
+
+error: script "lint" exited with code 1

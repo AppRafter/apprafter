@@ -13,7 +13,7 @@ action = "app.list"
 slice = "D.6"
 
 [leaf."app logs"]
-status = "planned"
+action = "app.logs"
 slice = "D.6"
 
 [leaf."app open"]
