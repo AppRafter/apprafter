@@ -2343,3 +2343,17 @@ pub mod restart;
 // recorded sessions replay byte-for-byte. Kept as its own hunk below
 // `restart` so it reviews and merges separately from it.
 pub mod rollback;
+
+// D.6 Unpin (WI-1119): the READ-ONLY review of one workload's real image
+// pin, owner and tag — the exact visible registration at the fixed apps
+// visibility, the workload resolved among its own placed refs, the pin's
+// CR read with the SAME managed-fields GET the rollback pin uses, and the
+// ACCEPTED rollback ownership/field-set guards shared verbatim (already
+// unpinned vs unknown/denied; Git-owned, foreign, co-owned, unowned and
+// extra-field pins refused, never force-released by a pretend sparse
+// apply). The ready scope surfaces the actual pin, the tag (or explicitly
+// none) and the roll-forward warning; the plan and identities stay
+// private. No write path, no GUI wiring — the CLI's unpin apply is
+// untouched. Kept as its own hunk below `rollback` so it reviews and
+// merges separately from it.
+pub mod unpin;

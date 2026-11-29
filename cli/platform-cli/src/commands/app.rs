@@ -33,6 +33,7 @@ use std::process::Command;
 #[cfg(test)]
 use apprafter_core::apps::plan_matched_selector;
 use apprafter_core::apps::remove::{select_exact, RemoveSelection as RemovePlan};
+use apprafter_core::apps::unpin::{current_pin, image_tag, CurrentPin};
 use apprafter_core::apps::{
     any_matched_selector, deployed_workload_names, status_render_plan, StatusPlan,
 };
@@ -4810,15 +4811,17 @@ pub(crate) fn plan_unpin(argo_app: &Value, cr: &Value, scope: BundleScope) -> Re
     Ok(UnpinPlan {
         cr_name: cr_name.to_string(),
         cr_ns: cr_ns.to_string(),
-        pinned: cr
-            .pointer("/metadata/annotations/apprafter.io~1image-pin")
-            .and_then(Value::as_str)
-            .map(String::from),
-        tag: cr
-            .pointer("/status/image/tag")
-            .and_then(Value::as_str)
-            .unwrap_or("its tag")
-            .to_string(),
+        // The shared pin/tag extraction (`apprafter_core::apps::unpin`,
+        // WI-1119): the SAME two pointer reads this function typed inline,
+        // one copy for the CLI and the Desktop's unpin review. The mapping
+        // is this function's own wording rule, unchanged: a non-string pin
+        // annotation still reads as unpinned here, and a CR recording no
+        // tag still words the placeholder below.
+        pinned: match current_pin(cr) {
+            CurrentPin::Pinned(reference) => Some(reference),
+            CurrentPin::Absent | CurrentPin::Unreadable => None,
+        },
+        tag: image_tag(cr).unwrap_or_else(|| "its tag".to_string()),
         scope,
     })
 }

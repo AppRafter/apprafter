@@ -134,8 +134,9 @@ const WORKLOAD_KIND: &str = "Application";
 /// The one field manager a pre-existing pin may already belong to without
 /// blocking a re-pin: the CLI's own pin manager. Anything else that owns the
 /// pin annotation — an Argo-CD-shaped manager above all — is refused, never
-/// force-taken silently.
-const PIN_FIELD_MANAGER: &str = "apprafter-cli-pin";
+/// force-taken silently. Shared verbatim with the unpin review (WI-1119):
+/// the same manager whose fields the sparse unpin apply prunes.
+pub(crate) const PIN_FIELD_MANAGER: &str = "apprafter-cli-pin";
 
 /// The pin annotations the pin's SSA write carries — TWO keys, so an owner
 /// of either (the pin alone, or only the timestamp) is an owner of the
@@ -867,8 +868,9 @@ pub(crate) fn prepare_rollback(
 
 /// The rollback read transport behind the seam, or the typed internal error
 /// when this [`Kube`] carries none (a reads-only substitute): the real
-/// access and the test fake both answer `Some`.
-fn rollback_reads(kube: &dyn Kube) -> CoreResult<&dyn KubeRollback> {
+/// access and the test fake both answer `Some`. Shared with the unpin
+/// review (WI-1119), whose one CR read is the SAME managed-fields GET.
+pub(crate) fn rollback_reads(kube: &dyn Kube) -> CoreResult<&dyn KubeRollback> {
     kube.rollback_reads().ok_or_else(|| CoreError::Kube {
         kind: KubeErrorKind::Other,
         detail: "the rollback prepare found no rollback read transport on this seam".to_string(),
@@ -990,13 +992,17 @@ fn fallthrough_git_revision(app: &Value) -> CoreResult<String> {
 ///   read from (a non-object entry, a non-object `fieldsV1` /
 ///   `f:metadata` / `f:annotations`, or an entry with NO `fieldsV1` at
 ///   all): UNKNOWN, never ownerless.
-enum EntryOwnership {
+///
+/// Shared verbatim with the unpin review (WI-1119), which must judge a
+/// present pin's ownership by the SAME rule the pin plan does — never a
+/// second, inconsistent guard.
+pub(crate) enum EntryOwnership {
     Other,
     Owner(Option<String>),
     Malformed,
 }
 
-fn entry_ownership(entry: &Value) -> EntryOwnership {
+pub(crate) fn entry_ownership(entry: &Value) -> EntryOwnership {
     // An entry that is not an object — or names no fieldsV1 at all — says
     // nothing identifiable about who owns what.
     let Some(fields_v1) = entry.get("fieldsV1") else {
@@ -1034,8 +1040,9 @@ fn entry_ownership(entry: &Value) -> EntryOwnership {
 /// The Argo-CD-shaped manager predicate of the shared WI-1109 guard
 /// ([`pin_appears_git_managed`]), unchanged in meaning, applied by the
 /// native scan above to the owners of BOTH pin annotations — the guard
-/// itself addresses the pin key only, and stays untouched.
-fn is_argo_manager(manager: &str) -> bool {
+/// itself addresses the pin key only, and stays untouched. Shared verbatim
+/// with the unpin review (WI-1119).
+pub(crate) fn is_argo_manager(manager: &str) -> bool {
     manager.contains("argocd")
         || manager.contains("argo-cd")
         || manager.contains("application-controller")
@@ -1065,25 +1072,41 @@ fn is_argo_manager(manager: &str) -> bool {
 ///   and no longer lists. The check is narrowly about the field manager the
 ///   write actually uses; ordinary unrelated managers owning other fields
 ///   are the common case and never reach this scan.
-fn pin_manager_ownership(fields: &[Value]) -> PinManagerOwnership {
+///
+/// Shared verbatim with the unpin review (WI-1119): the unpin apply carries
+/// the same empty-annotations document under the same manager, so the SAME
+/// field-set facts decide what that apply would prune.
+pub(crate) fn pin_manager_ownership(fields: &[Value]) -> PinManagerOwnership {
     let mut facts = PinManagerOwnership::default();
     for entry in fields {
         if entry.get("manager").and_then(Value::as_str) != Some(PIN_FIELD_MANAGER) {
             continue;
         }
-        let Some(Value::Object(top)) = entry.get("fieldsV1") else {
-            continue;
-        };
-        for (key, value) in top {
-            match key.as_str() {
-                // The map's own self marker, on the document's named root.
-                "." => facts.owns_other_fields |= !is_empty_self_marker(value),
-                "f:metadata" => scan_metadata_marker(value, &mut facts),
-                _ => facts.owns_other_fields = true,
-            }
-        }
+        scan_manager_fields(entry, &mut facts);
     }
     facts
+}
+
+/// The per-entry half of [`pin_manager_ownership`], shared with the unpin
+/// review (WI-1119): ONE entry already known to name the pin manager is
+/// scanned into `facts` by the SAME key rules — the two pin annotation
+/// keys, the empty `.` self markers on the maps the sparse document names,
+/// anything else as `owns_other_fields`. Unpin hands it only the entries it
+/// has proven are the pin manager's MAIN-resource `Apply` entries (the
+/// surface and operation the release apply actually acts as); the rollback
+/// verdict above is unchanged.
+pub(crate) fn scan_manager_fields(entry: &Value, facts: &mut PinManagerOwnership) {
+    let Some(Value::Object(top)) = entry.get("fieldsV1") else {
+        return;
+    };
+    for (key, value) in top {
+        match key.as_str() {
+            // The map's own self marker, on the document's named root.
+            "." => facts.owns_other_fields |= !is_empty_self_marker(value),
+            "f:metadata" => scan_metadata_marker(value, &mut *facts),
+            _ => facts.owns_other_fields = true,
+        }
+    }
 }
 
 /// The `f:metadata` level of a pin-manager entry: only the self marker and
@@ -1444,8 +1467,9 @@ fn non_empty_at(object: &Value, pointer: &str) -> Option<String> {
 /// The held identity of one answered object, or nothing when it is not
 /// holdable: an apiserver answer always carries `metadata.uid` and
 /// `metadata.resourceVersion`, so an absent or blank one means the
-/// "object" is not one the payload can vouch for.
-fn object_identity(object: &Value) -> Option<ObjectIdentity> {
+/// "object" is not one the payload can vouch for. Shared with the unpin
+/// review (WI-1119).
+pub(crate) fn object_identity(object: &Value) -> Option<ObjectIdentity> {
     let uid = non_empty_at(object, "/metadata/uid")?;
     let resource_version = non_empty_at(object, "/metadata/resourceVersion")?;
     Some(ObjectIdentity {
@@ -1457,7 +1481,15 @@ fn object_identity(object: &Value) -> Option<ObjectIdentity> {
 /// Whether the answered object IS the object the read asked for: its
 /// apiVersion and kind name the requested kind, and its own
 /// `metadata.name`/`metadata.namespace` ARE the identity the GET addressed.
-fn answers_as(object: &Value, api_version: &str, kind: &str, name: &str, namespace: &str) -> bool {
+/// Shared with the unpin review (WI-1119), which holds the same two objects
+/// under the same rule.
+pub(crate) fn answers_as(
+    object: &Value,
+    api_version: &str,
+    kind: &str,
+    name: &str,
+    namespace: &str,
+) -> bool {
     object.get("apiVersion").and_then(Value::as_str) == Some(api_version)
         && object.get("kind").and_then(Value::as_str) == Some(kind)
         && string_at(object, "/metadata/name").as_deref() == Some(name)
