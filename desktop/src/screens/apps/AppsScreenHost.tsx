@@ -21,6 +21,9 @@
 // the polling gate plus the owner's lifetime, honestly disabled when any of it is closed.
 // The access panels' actions are the Shell's own handlers — retry is the shown page's own
 // guarded refresh — and a blocked interaction or an ended owner leaves every command inert.
+// The section's one write-shaped entry (WI-1086) is the list's Add application: the owner's
+// wizard mounted as a view overlay, whose review/confirm/readback (AddAppFlow) rides this
+// host's ids, cancel path and list query — no second manager anywhere.
 
 import type { UseQueryResult } from '@tanstack/react-query';
 import { useQueryClient } from '@tanstack/react-query';
@@ -38,8 +41,10 @@ import { Button } from '../../components/Button';
 import { StatusPill } from '../../components/StatusPill';
 import { Switch } from '../../components/Switch';
 import {
+  addSourceInspect as addSourceInspectWire,
   appList as appListWire,
   appStatus as appStatusWire,
+  opStartAppAddPrepare,
   opStartAppLogs,
   opStartAppOpen,
 } from '../../ipc/api';
@@ -49,6 +54,7 @@ import type { Refresh } from '../../ipc/generated/Refresh';
 import type { UiError } from '../../ipc/generated/UiError';
 import type { WindowVisibility } from '../../ipc/generated/WindowVisibility';
 import type { Scope } from '../../ipc/lifecycle';
+import { useOverlay } from '../../shell/ViewFrame';
 import { relativeAge } from '../../state/ages';
 import { type AppLogsCleanupFailure, createAppLogsPort, useAppLogs } from '../../state/appLogs';
 import { type AppOpenCleanupFailure, createAppOpenPort, useAppOpen } from '../../state/appOpen';
@@ -65,6 +71,8 @@ import type { AppLogsPanelWiring } from './AppLogsPanel';
 import type { AppOpenPanelWiring } from './AppOpenPanel';
 import { AppStatusScreen } from './AppStatusScreen';
 import { AppsScreen } from './AppsScreen';
+import { AddAppFlow } from './add/AddAppFlow';
+import { sourceInspectOf } from './add/adapter';
 
 /** What the gates answer while the OS has said nothing: closed, and never a claimed fact. */
 const NOT_KNOWN: WindowVisibility = { visible: false, minimized: null };
@@ -245,9 +253,11 @@ function useAppsReadChrome<T>(
 function AppsListView({
   facts,
   onOpenRegistration,
+  onAddApplication,
 }: {
   facts: SectionFacts;
   onOpenRegistration: (registration: string) => void;
+  onAddApplication: () => void;
 }): ReactNode {
   const { owner } = facts;
   const query = useAppsListRead({
@@ -274,6 +284,7 @@ function AppsListView({
       lastReadAt={chrome.lastReadAt}
       refreshOpen={chrome.refreshOpen}
       onOpenRegistration={onOpenRegistration}
+      onAddApplication={onAddApplication}
       liveControl={chrome.controls}
     />
   );
@@ -536,6 +547,42 @@ export function AppsScreenHost({
     onSecurity,
   };
 
+  // The Add-application mount (WI-1086): the list's one write-shaped entry, as a view
+  // overlay of this section — it hides with its tab, and its overlay scope is what holds
+  // a review plan and cancels its reads (the wizard's inspections and the flow's fresh
+  // review re-read ride the SAME owner ids and the existing read_cancel; the list
+  // readback is this section's own query reading again, never a resend). The inspect port
+  // is the real client (WI-1081) adapted onto the wizard's shape; the Generate mount is
+  // WI-1089's scaffold command surface and stays unwired here — the wizard then shows no
+  // Generate at all.
+  const showOverlay = useOverlay();
+  const inspect = useMemo(
+    () =>
+      sourceInspectOf({
+        addSourceInspect: addSourceInspectWire,
+        readCancel: owner.readApi.readCancel,
+        nextReadId: owner.nextReadId,
+        onCancelError: owner.onCancelError,
+      }),
+    [owner.readApi.readCancel, owner.nextReadId, owner.onCancelError],
+  );
+  const refreshList = useCallback(() => {
+    void client.invalidateQueries({ queryKey: ['live', owner.target, 'apps'] });
+  }, [client, owner.target]);
+  const openAdd = useCallback(() => {
+    runCommand(() =>
+      showOverlay((close) => (
+        <AddAppFlow
+          target={owner.target}
+          inspect={inspect}
+          prepare={opStartAppAddPrepare}
+          refreshList={refreshList}
+          onClose={close}
+        />
+      )),
+    );
+  }, [runCommand, showOverlay, owner.target, inspect, refreshList]);
+
   // The section's own navigation state: the list, or the one registration + pick open now.
   // The host is keyed by the target (ShellTab), so a tab's mount never answers for another
   // target, and a new mount starts at the list.
@@ -545,6 +592,7 @@ export function AppsScreenHost({
       key={owner.target}
       facts={facts}
       onOpenRegistration={(registration) => setOpen({ registration, workload: null })}
+      onAddApplication={openAdd}
     />
   ) : (
     <AppStatusView

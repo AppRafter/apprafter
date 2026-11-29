@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// The mounted Add-application route (WI-1086) over the integrated mock client: the remote
+// happy path drives the REAL wizard controls to review, confirms the held bounded plan
+// ONCE, and lands created — toast, read-only list readback, closed. A held id cannot
+// outlive its form's scope, and an unknown outcome is never a success: its verdict dialog
+// offers the read-only Check Applications, which closes the stale form, refreshes the
+// selected target's list, and leaves nothing to re-execute. The fresh local re-read's
+// gate (`localRefusalOf`) is tested pure, beside the flow that runs it.
+import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { Channel } from '@tauri-apps/api/core';
+import { clearMocks } from '@tauri-apps/api/mocks';
+import { cleanup, screen, waitFor } from '@testing-library/react';
+import type { UserEvent } from '@testing-library/user-event';
+import * as api from '../../../ipc/api';
+import { DESKTOP_ERROR_CODES } from '../../../ipc/generated/errors';
+import type { JsonValue } from '../../../ipc/generated/serde_json/JsonValue';
+import { resetHeldPlans } from '../../../ipc/heldPlans';
+import { resetLifecycle } from '../../../ipc/lifecycle';
+import { installMockIpc, mockOps } from '../../../ipc/mock';
+import { resetOperations } from '../../../ipc/operations';
+import { renderScreen } from '../../../test/screens';
+import { settleIpc } from '../../../test/settle';
+import { tabHost } from '../../../test/tab';
+import { AddAppFlow, localRefusalOf } from './AddAppFlow';
+import { sourceInspectOf } from './adapter';
+import type { AddAppReviewArgs, SourceRead } from './model';
+
+let nextReadId = 500;
+/** The owner's port as the host builds it: the real client, this test's ids. */
+const inspect = sourceInspectOf({
+  addSourceInspect: api.addSourceInspect,
+  readCancel: api.readCancel,
+  nextReadId: () => (nextReadId += 1),
+  onCancelError: (reason: unknown) => console.error('read_cancel failed:', reason),
+});
+
+beforeEach(async () => {
+  installMockIpc({ opDelayMs: 0 });
+  await api.unlock();
+});
+afterEach(async () => {
+  cleanup();
+  await settleIpc();
+  resetOperations();
+  resetHeldPlans();
+  resetLifecycle();
+  clearMocks();
+});
+
+const renderFlow = (
+  over: { readonly refreshList?: () => void; readonly onClose?: () => void } = {},
+) => {
+  const refreshList = over.refreshList ?? mock();
+  const onClose = over.onClose ?? mock();
+  const user = renderScreen(
+    <AddAppFlow target="prod-eu" inspect={inspect} refreshList={refreshList} onClose={onClose} />,
+  );
+  return { user, refreshList, onClose };
+};
+
+/** The remote form filled through the wizard's own controls, to its Review press. */
+const reviewRemote = async (
+  user: UserEvent,
+  name: string,
+  project: 'apps' | 'platform' = 'apps',
+) => {
+  await user.type(screen.getByLabelText('Repository URL'), 'https://git.example/acme/web');
+  await user.click(screen.getByRole('button', { name: 'Continue' }));
+  // The URL already suggested a name (the CLI's basename default): the operator's word
+  // replaces it, it does not append to it.
+  const nameField = screen.getByLabelText('Application name');
+  await user.clear(nameField);
+  await user.type(nameField, name);
+  if (project !== 'apps') {
+    await user.click(screen.getByRole('radio', { name: project }));
+  }
+  await user.click(screen.getByRole('button', { name: 'Review' }));
+};
+
+test('remote happy path: review confirms the held plan once — created, readback, closed', async () => {
+  const { user, refreshList, onClose } = renderFlow();
+  await reviewRemote(user, 'web');
+  const confirm = await waitFor(() => screen.getByRole('button', { name: 'Register application' }));
+  await user.click(confirm);
+  await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+  // The one success, said; the readback is the host's read-only list refresh; and the
+  // verdict dialog never showed, because nothing here was a verdict.
+  expect(screen.getByText(/Registered web\./)).toBeDefined();
+  expect(refreshList).toHaveBeenCalledTimes(1);
+  expect(screen.queryByText(/outcome is unknown/)).toBeNull();
+});
+
+test('a created registration outside apps names its AppProject and the list that will not show it', async () => {
+  const { user, refreshList, onClose } = renderFlow();
+  await reviewRemote(user, 'web', 'platform');
+  await user.click(
+    await waitFor(() => screen.getByRole('button', { name: 'Register application' })),
+  );
+  await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+  expect(screen.getByText(/Registered web in AppProject platform/)).toBeDefined();
+  expect(screen.getByText(/only AppProject 'apps'/)).toBeDefined();
+  expect(refreshList).toHaveBeenCalledTimes(1);
+});
+
+test('a fresh uncheckable manifest offers the acknowledged manual continuation', async () => {
+  const { user } = renderFlow();
+  // The local branch: the mock's /no-cue answers Git facts beside an uncheckable manifest.
+  await user.click(screen.getByRole('radio', { name: /Local checkout/ }));
+  await user.type(screen.getByLabelText('Checkout directory'), '/repo/no-cue');
+  await user.tab(); // leaving the field is the read
+  await waitFor(() => screen.getByText(/cue is not available on this machine/));
+  await user.click(screen.getByRole('button', { name: 'Continue' }));
+  // The manifest never answered, so the namespace was not observed: hand entry.
+  await user.type(screen.getByLabelText('Destination namespace'), 'apprafter');
+  await user.click(screen.getByRole('button', { name: 'Review' }));
+  // The fresh re-read says unchecked ONCE, for exactly this selection: acknowledge or go back.
+  await waitFor(() => screen.getByText('The manifest was not checked'));
+  expect(screen.getByText(/\/repo\/no-cue/)).toBeDefined();
+  expect(screen.getByText(/nothing claims the manifest was validated/)).toBeDefined();
+  await user.click(screen.getByRole('button', { name: 'Review without manifest facts' }));
+  // The prepare starts — no endless Review-again cycle, no validation claim anywhere.
+  await waitFor(() => screen.getByRole('button', { name: 'Register application' }));
+  expect(screen.queryByText('The manifest was not checked')).toBeNull();
+  expect(screen.getByText(/Register Argo CD Application 'landing'/)).toBeDefined();
+});
+
+test('a held id cannot outlive its form: the scope end discards it, execute is refused', async () => {
+  // The prepare answers ready holding a REAL plan in the same engine, exactly as the
+  // mock's own prepare does; the test keeps its id to try the execute afterwards. The
+  // flow mounts under a real scope, as the shell hosts it, and that scope's end is what
+  // must take the held plan with it.
+  const inner = mockOps().registerPlan(
+    {
+      class: 'bounded',
+      title: "Register Argo CD Application 'web'",
+      changes: [],
+      target: 'prod-eu',
+    },
+    { end: () => ({ result: { applied: 'created', name: 'web' } as unknown as JsonValue }) },
+  );
+  const prepare = mock(
+    (): Promise<number> =>
+      Promise.resolve(
+        mockOps().startRead('Add application · web', 'prod-eu', {
+          end: () => ({ result: { prepare: 'ready', plan: inner } as unknown as JsonValue }),
+        }),
+      ),
+  );
+  const host = tabHost('prod-eu');
+  const user = renderScreen(
+    <host.Tab>
+      <AddAppFlow
+        target="prod-eu"
+        inspect={inspect}
+        refreshList={mock()}
+        prepare={prepare}
+        onClose={mock()}
+      />
+    </host.Tab>,
+  );
+  await reviewRemote(user, 'web');
+  await waitFor(() => screen.getByRole('button', { name: 'Register application' }));
+  // The form (and its confirm) goes while the plan is only HELD — the tab closes, as the
+  // Shell closes one, and the scope's end discards the held plan.
+  host.close();
+  await settleIpc();
+  const refused = await api.opExecute(inner.opId, new Channel()).catch((e: unknown) => e);
+  expect((refused as api.IpcError).error.code).toBe(DESKTOP_ERROR_CODES.PLAN_NOT_FOUND);
+});
+
+test('an unknown outcome is never a success: verdict, Check Applications, nothing to re-execute', async () => {
+  const inner = mockOps().registerPlan(
+    {
+      class: 'bounded',
+      title: "Register Argo CD Application 'web'",
+      changes: [],
+      target: 'prod-eu',
+    },
+    { end: () => ({ result: { applied: 'unknown', name: 'web' } as unknown as JsonValue }) },
+  );
+  const prepare = mock(
+    (): Promise<number> =>
+      Promise.resolve(
+        mockOps().startRead('Add application · web', 'prod-eu', {
+          end: () => ({ result: { prepare: 'ready', plan: inner } as unknown as JsonValue }),
+        }),
+      ),
+  );
+  const refreshList = mock();
+  const onClose = mock();
+  const user = renderScreen(
+    <AddAppFlow
+      target="prod-eu"
+      inspect={inspect}
+      refreshList={refreshList}
+      prepare={prepare}
+      onClose={onClose}
+    />,
+  );
+  await reviewRemote(user, 'web');
+  await user.click(
+    await waitFor(() => screen.getByRole('button', { name: 'Register application' })),
+  );
+  // The completed run is NOT a success toast: the verdict says what is not known.
+  await waitFor(() => expect(screen.getByText(/outcome is unknown/)).toBeDefined());
+  expect(screen.queryByText(/Registered web/)).toBeNull();
+  expect(screen.queryByText(/done\./)).toBeNull();
+  // The read-only way on: the stale form closes, the selected target's list reads again
+  // — once, by the acknowledged ask, not by the verdict.
+  await user.click(screen.getByRole('button', { name: 'Check Applications' }));
+  expect(onClose).toHaveBeenCalledTimes(1);
+  expect(refreshList).toHaveBeenCalledTimes(1);
+  // No re-execute: the plan was spent by the one confirm, and nothing kept a second.
+  await settleIpc();
+  const refused = await api.opExecute(inner.opId, new Channel()).catch((e: unknown) => e);
+  expect((refused as api.IpcError).error.code).toBe(DESKTOP_ERROR_CODES.PLAN_NOT_FOUND);
+});
+
+// --- The fresh local re-read's gate, pure: what may and may not start a review. ---
+
+const args = (over: Partial<AddAppReviewArgs> = {}): AddAppReviewArgs => ({
+  repoUrl: 'https://git.example/acme/web',
+  revision: 'main',
+  sourcePath: '/',
+  logicalName: 'web',
+  project: 'apps',
+  namespace: 'web',
+  env: null,
+  gate: 'present',
+  gitProbe: 'probe',
+  sourceKind: 'local',
+  localPath: '/repo',
+  localRemote: null,
+  ...over,
+});
+
+const read = (manifest: SourceRead['manifest']): SourceRead => ({
+  git: {
+    kind: 'facts',
+    facts: { repoUrl: null, name: null, revision: null, detachedHead: false, relativePath: null },
+  },
+  manifest,
+});
+
+describe('localRefusalOf — hard refusals, and the acknowledged unchecked continuation', () => {
+  test('agreeing facts with no env go on; an env outside declared keys never passes', () => {
+    expect(
+      localRefusalOf(
+        args(),
+        read({ kind: 'facts', facts: { namespace: 'web', environments: ['prod'] } }),
+      ).kind,
+    ).toBe('ok');
+    // No namespace declared: the destination namespace applies. But an explicitly chosen
+    // environment must still be one of the DECLARED keys — empty declares base only.
+    const baseOnly = localRefusalOf(
+      args({ env: 'dev' }),
+      read({ kind: 'facts', facts: { namespace: null, environments: [] } }),
+    );
+    expect(baseOnly.kind).toBe('refusal');
+    expect(baseOnly.kind === 'refusal' && baseOnly.why).toContain('base only');
+  });
+
+  test('a namespace disagreement and an undeclared env are hard refusals', () => {
+    const disagree = localRefusalOf(
+      args({ namespace: 'other' }),
+      read({ kind: 'facts', facts: { namespace: 'web', environments: [] } }),
+    );
+    expect(disagree.kind === 'refusal' && disagree.why).toContain('declares namespace web');
+    const env = localRefusalOf(
+      args({ env: 'dev' }),
+      read({ kind: 'facts', facts: { namespace: 'web', environments: ['prod', 'staging'] } }),
+    );
+    expect(env.kind === 'refusal' && env.why).toContain('not among the manifest');
+  });
+
+  test('missing and no-workload refuse; unavailable and unreadable offer the acknowledged continuation', () => {
+    const missing = localRefusalOf(args(), read({ kind: 'missing' }));
+    expect(missing.kind === 'refusal' && missing.why).toContain('no manifest');
+    const noWorkload = localRefusalOf(args(), read({ kind: 'no-workload' }));
+    expect(noWorkload.kind === 'refusal' && noWorkload.why).toContain('no AppRafter workload');
+    const noCue = localRefusalOf(args(), read({ kind: 'unavailable', why: 'no-cue' }));
+    expect(noCue.kind).toBe('unchecked');
+    expect(noCue.kind === 'unchecked' && noCue.why).toContain('cue is not available');
+    const failed = localRefusalOf(args(), read({ kind: 'unreadable', why: 'cue-failed' }));
+    expect(failed.kind).toBe('unchecked');
+    expect(failed.kind === 'unchecked' && failed.why).toContain('cue ran and refused the manifest');
+  });
+});

@@ -106,6 +106,19 @@ test('reportUnlessLocked stays quiet for the lock refusal only', () => {
   spy.mockRestore();
 });
 
+test('a lost registration response stays uncertain when its screen is gone', async () => {
+  const id = h.newOperation([completed({ applied: 'unknown', name: 'shop-prod' })]);
+  await runPlan(id, undefined, { title: 'Register shop-prod', shown: () => false });
+  expect(endedAwaySnapshot()).toEqual([
+    expect.objectContaining({
+      opId: id,
+      failed: true,
+      text: expect.stringContaining('outcome is unknown'),
+    }),
+  ]);
+  expect(h.of('op_execute')).toHaveLength(1);
+});
+
 test('a plan whose screen went keeps its end for the app: not discarded, kept with its words', async () => {
   const id = h.newOperation([
     failed(uiError('apprafter::provider::sku_unavailable', 'cx22 is sold out')),

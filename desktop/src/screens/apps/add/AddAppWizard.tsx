@@ -48,6 +48,12 @@ export interface AddAppWizardProps {
   readonly onGenerate?: ((path: string) => void) | undefined;
   /** Asked on each Review press with exactly the editable arguments; never by anything else. */
   readonly onReview: (args: AddAppReviewArgs) => void;
+  /**
+   * The owner's work between the Review press and its answer (the fresh local re-read, the
+   * prepare read): the frame holds still while it runs — Back, Close and a second Review
+   * wait — without the frame knowing what the work is. Absent, the frame is never busy.
+   */
+  readonly busy?: boolean;
   readonly onClose: () => void;
 }
 
@@ -56,6 +62,7 @@ export function AddAppWizard({
   inspect,
   onGenerate,
   onReview,
+  busy = false,
   onClose,
 }: AddAppWizardProps) {
   const [draft, dispatch] = useReducer(wizardReducer, undefined, initialAddAppDraft);
@@ -213,6 +220,7 @@ export function AddAppWizard({
       onBack={() => dispatch({ type: 'go', step: 0 })}
       nextLabel={next.label}
       nextDisabled={next.disabled}
+      busy={busy}
       onNext={next.go}
       onClose={onClose}
     >

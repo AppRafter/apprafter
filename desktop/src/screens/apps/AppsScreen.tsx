@@ -16,12 +16,13 @@
 //
 // The filters are this page's local, factual view of the rows it was given: a name
 // substring, the environments the rows themselves name, and the pins the shared bundle
-// fold carries. They make no call and hide nothing from the honest states above. There is
-// no action menu and no write anywhere; the rows' ONE control is the registration-name
-// button the host may wire (WI-1058) — a read-only jump to that registration's own status
-// page, nothing else. Without it (pure tests, unwired hosts) the cell is plain text.
-// No query, no effect, no transport, no clock of its own; the optional `liveControl` is a
-// header slot the host injects.
+// fold carries. They make no call and hide nothing from the honest states above. The rows'
+// ONE control is the registration-name button the host may wire (WI-1058) — a read-only
+// jump to that registration's own status page, nothing else. Without it (pure tests,
+// unwired hosts) the cell is plain text. The one write-shaped control is the host-wired
+// "Add application" (WI-1086): it only OPENS the host's wizard — the page itself makes no
+// call, and without the prop it is advertised nowhere. No query, no effect, no transport,
+// no clock of its own; the optional `liveControl` is a header slot the host injects.
 import { type ReactNode, useId, useState } from 'react';
 import { Button } from '../../components/Button';
 import { ChipSelect } from '../../components/ChipSelect';
@@ -74,6 +75,13 @@ export interface AppsScreenProps {
    * text — the page advertises no jump it cannot make.
    */
   readonly onOpenRegistration?: (registration: string) => void;
+  /**
+   * The section's Add-application entry (WI-1086), the host's wizard mount: wired, the
+   * reached pages carry the one button that opens it — beside the read controls, and in
+   * the honest empty's actions. Absent, no add is advertised anywhere. The button itself
+   * writes nothing; the wizard's own review/confirm owns every write.
+   */
+  readonly onAddApplication?: () => void;
   /** A header action slot the host injects; absent, it invents no Live state. */
   readonly liveControl?: ReactNode;
 }
@@ -291,18 +299,24 @@ function Table({
 function Rows({
   rows,
   onOpen,
+  onAdd,
 }: {
   rows: AppListRow[];
   onOpen: ((registration: string) => void) | undefined;
+  onAdd: (() => void) | undefined;
 }) {
   if (rows.length === 0) {
     // The healthy empty list — the read's own `[]`, never a filtered table and never a
-    // stand-in for an access failure or an unmeasured count.
+    // stand-in for an access failure or an unmeasured count. The host-wired Add is the
+    // one way on from here; without it the empty advertises nothing.
     return (
       <StatePanel
         tone="neutral"
         title="No apprafter-managed Applications in AppProject 'apps'"
         text="The cluster was reached and answered an empty list — nothing failed and nothing is filtered out."
+        {...(onAdd !== undefined && {
+          actions: <Button onClick={onAdd}>Add application</Button>,
+        })}
       />
     );
   }
@@ -361,17 +375,29 @@ function Body(props: AppsScreenProps) {
       />
     );
   }
-  return <Rows rows={value.report} onOpen={props.onOpenRegistration} />;
+  return (
+    <Rows rows={value.report} onOpen={props.onOpenRegistration} onAdd={props.onAddApplication} />
+  );
 }
 
 export function AppsScreen(props: AppsScreenProps): ReactNode {
+  const { onAddApplication, liveControl } = props;
   return (
     <div className="page">
       <PageHeader
         title="Applications"
         size={22}
         sub="The registrations Argo CD runs in AppProject 'apps' — one row per registration, its bundle's size, its sync and Argo CD's own verdict."
-        actions={props.liveControl}
+        actions={
+          onAddApplication === undefined && liveControl === undefined ? undefined : (
+            <>
+              {onAddApplication !== undefined && (
+                <Button onClick={onAddApplication}>Add application</Button>
+              )}
+              {liveControl}
+            </>
+          )
+        }
       />
       <Body {...props} />
     </div>

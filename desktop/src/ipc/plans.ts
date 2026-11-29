@@ -94,7 +94,38 @@ export interface AwayLine {
 export function awayText(title: string, end: OpEnd): AwayLine {
   if (end.state === 'failed') return awayLine(title, end.error);
   if (end.outcome.status !== 'completed') return awayLine(title, CANCELLED);
-  return awayLine(title, null);
+  return awayLineOfResult(title, end.outcome.result) ?? awayLine(title, null);
+}
+
+/**
+ * A completed run whose typed result is its own verdict, worded for when its screen went
+ * (WI-1086): the application registration's answer (`RegistrationApplied`, carried as its
+ * `applied` field). The operation completed, but `already_exists`, `unknown` and `refused`
+ * are NOT successes — the generic "done." line would lie on the way back from a lock or a
+ * closed tab. Narrow on purpose: this one result shape, checked structurally so no screen
+ * module is imported here; every other completed result keeps the generic line, and
+ * `created` (with or without its advisory notice) is the success it is.
+ */
+export function awayLineOfResult(title: string, result: JsonValue): AwayLine | null {
+  if (typeof result !== 'object' || result === null) return null;
+  const record = result as Record<string, unknown>;
+  const name = typeof record.name === 'string' ? record.name : 'the registration';
+  if (record.applied === 'already_exists') {
+    return {
+      text: `${title}: a registration named ${name} already exists — nothing was created.`,
+      failed: true,
+    };
+  }
+  if (record.applied === 'unknown') {
+    return {
+      text: `${title}: the outcome is unknown — ${name} may or may not exist now. Nothing was retried; check the Applications list.`,
+      failed: true,
+    };
+  }
+  if (record.applied === 'refused') {
+    return { text: `${title}: the registration was refused — nothing was created.`, failed: true };
+  }
+  return null;
 }
 
 /**
