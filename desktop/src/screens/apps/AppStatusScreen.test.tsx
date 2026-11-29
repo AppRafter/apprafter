@@ -768,3 +768,194 @@ describe('AppStatusScreen — the Remove choices before the review (WI-1098)', (
     },
   );
 });
+
+describe('AppStatusScreen — the Restart choices before the review (WI-1107)', () => {
+  /** The registration's own name differs from every workload it deploys: a restart ask that
+   *  derived a workload from the name could only ever answer wrong, so the asks below must
+   *  carry the read's own workload names. */
+  const RESTART_WORKLOADS: WorkloadRef[] = [
+    { namespace: 'web', name: 'web' },
+    { namespace: 'web', name: 'web-worker' },
+  ];
+
+  /** A found answer with the given pick actually carried and read, over the given bundle. */
+  const withPick = (
+    pick: string,
+    workloads: WorkloadRef[] = RESTART_WORKLOADS,
+  ): NamedRegistration =>
+    found(
+      {
+        selected: 'read',
+        detail: {
+          workload: { namespace: 'web', name: pick },
+          cr: { cr: 'found', phase: 'Ready' },
+          pods: { kind: 'listed', pods: [] },
+        },
+      },
+      { workloads },
+    );
+
+  test('without a real callback wired there is no restart control anywhere', () => {
+    renderStatus(readOf(withPick('web-worker')));
+    expect(screen.queryByRole('heading', { name: 'Restart' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Restart/ })).toBeNull();
+  });
+
+  test('missing, unreachable, and no-report answers show no actionable restart even wired', () => {
+    const wired: AppStatusScreenProps['restart'] = { onReview: mock() };
+    const answers: AppStatusScreenProps['read'][] = [
+      readOf({ registration: 'missing' }),
+      readOf(null, pack.reaches.unreachable),
+      readOf(null),
+    ];
+    for (const read of answers) {
+      const view = render(
+        <AppStatusScreen
+          target="prod-eu"
+          registration="web-prod"
+          workload="web-worker"
+          lastContact={CONTACT}
+          now={NOW}
+          actions={actions()}
+          read={read}
+          fetching={false}
+          polling={false}
+          lastReadAt={pack.at}
+          refreshOpen={false}
+          onBack={mock()}
+          onChooseWorkload={mock()}
+          restart={wired}
+        />,
+      );
+      expect(view.queryByRole('heading', { name: 'Restart' })).toBeNull();
+      expect(view.queryByRole('button', { name: /^Restart/ })).toBeNull();
+      view.unmount();
+    }
+  });
+
+  test('the picked workload asks once, exactly itself — never a broader choice', async () => {
+    const onReview = mock();
+    const user = userEvent.setup();
+    renderStatus(readOf(withPick('web-worker')), {
+      workload: 'web-worker',
+      restart: { onReview },
+    });
+    await user.click(screen.getByRole('button', { name: 'Restart this workload…' }));
+    expect(onReview).toHaveBeenCalledTimes(1);
+    expect(onReview).toHaveBeenCalledWith({
+      registration: 'web-prod',
+      scope: { scope: 'one', workload: 'web-worker' },
+    });
+    // Exactly the identity above: no namespace, no uid, no replicas, no target, no wider scope.
+    expect(onReview).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        namespace: expect.anything(),
+        uid: expect.anything(),
+        replicas: expect.anything(),
+      }),
+    );
+    expect(onReview).not.toHaveBeenCalledWith({
+      registration: 'web-prod',
+      scope: { scope: 'every' },
+    });
+  });
+
+  test('the whole-registration ask is deliberate: its own explicit button, once', async () => {
+    const onReview = mock();
+    const user = userEvent.setup();
+    renderStatus(readOf(withPick('web')), { workload: 'web', restart: { onReview } });
+    expect(screen.getByRole('button', { name: 'Restart this workload…' })).toBeDefined();
+    await user.click(screen.getByRole('button', { name: 'Restart all workloads…' }));
+    expect(onReview).toHaveBeenCalledTimes(1);
+    expect(onReview).toHaveBeenCalledWith({
+      registration: 'web-prod',
+      scope: { scope: 'every' },
+    });
+  });
+
+  test('no pick yet: the whole bundle is the only ask, and it stays explicit', async () => {
+    const onReview = mock();
+    const user = userEvent.setup();
+    renderStatus(
+      readOf(
+        found(
+          { selected: 'not_asked', why: { why: 'not_synced' } },
+          {
+            workloads: RESTART_WORKLOADS,
+          },
+        ),
+      ),
+      { restart: { onReview } },
+    );
+    expect(screen.queryByRole('button', { name: 'Restart this workload…' })).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Restart all workloads…' }));
+    expect(onReview).toHaveBeenCalledTimes(1);
+    expect(onReview).toHaveBeenCalledWith({
+      registration: 'web-prod',
+      scope: { scope: 'every' },
+    });
+  });
+
+  test.each([
+    { name: 'the picked one', picked: 'web-worker' as const, pick: 'web-worker' },
+    { name: 'no pick', picked: null, pick: null },
+  ])(
+    'a single-workload bundle offers one unambiguous action ($name), no duplicate pair',
+    async ({ picked, pick }) => {
+      const onReview = mock();
+      const user = userEvent.setup();
+      renderStatus(
+        readOf(
+          picked === null
+            ? found(
+                { selected: 'not_asked', why: { why: 'not_synced' } },
+                {
+                  workloads: [{ namespace: 'web', name: 'web-worker' }],
+                },
+              )
+            : withPick(picked, [{ namespace: 'web', name: 'web-worker' }]),
+        ),
+        { workload: pick, restart: { onReview } },
+      );
+      const buttons = screen.getAllByRole('button', { name: /^Restart/ });
+      expect(buttons.length).toBe(1);
+      await user.click(buttons[0] as HTMLElement);
+      expect(onReview).toHaveBeenCalledTimes(1);
+      expect(onReview).toHaveBeenCalledWith(
+        picked === null
+          ? { registration: 'web-prod', scope: { scope: 'every' } }
+          : { registration: 'web-prod', scope: { scope: 'one', workload: picked } },
+      );
+    },
+  );
+
+  test('a stale pick is never defaulted to all: an unknown pick shows no restart control', () => {
+    renderStatus(
+      readOf(
+        found({
+          selected: 'not_asked',
+          why: { why: 'unknown_workload', asked: 'ghost', available: ['web', 'web-worker'] },
+        }),
+      ),
+      { workload: 'ghost', restart: { onReview: mock() } },
+    );
+    expect(screen.queryByRole('heading', { name: 'Restart' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Restart/ })).toBeNull();
+  });
+
+  test('no usable workloads reported — no restart control even with wiring', () => {
+    renderStatus(
+      readOf(
+        found(
+          { selected: 'not_asked', why: { why: 'not_synced' } },
+          {
+            workloads: [],
+          },
+        ),
+      ),
+      { restart: { onReview: mock() } },
+    );
+    expect(screen.queryByRole('heading', { name: 'Restart' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Restart/ })).toBeNull();
+  });
+});

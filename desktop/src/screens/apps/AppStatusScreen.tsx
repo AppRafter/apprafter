@@ -17,9 +17,10 @@
 // where none ran. Back and the workload picker are real controls the host wires: the picker
 // asks the wire again with that exact pick (a new identity), it claims nothing itself.
 // No query, no effect, no transport, no clock of its own; the optional `liveControl` is a
-// header slot the host injects, and the optional `logs`, `open` and `remove` wirings are the
-// host's sections — Remove (WI-1098) renders its choices-before-review only on this Found
-// body, from the read's own facts.
+// header slot the host injects, and the optional `logs`, `open`, `remove` and `restart`
+// wirings are the host's sections — Remove (WI-1098) renders its choices-before-review and
+// Restart (WI-1107) its explicit workload/bundle asks, only on this Found body, from the
+// read's own facts.
 import type { ReactNode } from 'react';
 import { Button } from '../../components/Button';
 import { type DataColumn, DataTable, type SortState } from '../../components/DataTable';
@@ -48,6 +49,7 @@ import type { AppOpenPanelWiring } from './AppOpenPanel';
 import { AppOpenPanel } from './AppOpenPanel';
 import { envCell, healthTone, healthWords, UNMEASURED } from './AppsScreen';
 import { AppRemoveSection, type AppRemoveWiring } from './remove/AppRemove';
+import { AppRestartSection, type AppRestartWiring } from './restart/AppRestart';
 
 export interface AppStatusScreenProps {
   /** The read target's name, for the access panels' titles. */
@@ -106,6 +108,14 @@ export interface AppStatusScreenProps {
    * at all: no dead action is advertised.
    */
   readonly remove?: AppRemoveWiring;
+  /**
+   * The Restart section's wiring, the host owns (WI-1107): the one real review callback the
+   * owning route supplies once the native restart port lands. The section renders only on
+   * the Found body, and only where the read's own facts report usable workloads and still
+   * carry the pick (a stale pick is never widened to the whole bundle). Absent (a screen
+   * rendered without it), no Restart section exists at all: no dead action is advertised.
+   */
+  readonly restart?: AppRestartWiring;
 }
 
 /** The CLI's classified why, as one honest phrase — no reclassification, no invention. */
@@ -485,6 +495,7 @@ function Found({
   logs,
   open,
   remove,
+  restart,
 }: {
   answer: RegistrationStatus;
   picked: string | null;
@@ -492,6 +503,7 @@ function Found({
   logs: AppLogsPanelWiring | undefined;
   open: AppOpenPanelWiring | undefined;
   remove: AppRemoveWiring | undefined;
+  restart: AppRestartWiring | undefined;
 }): ReactNode {
   const { row, application, workloads, siblings, selected } = answer;
   const podNames =
@@ -556,6 +568,17 @@ function Found({
           <h2 style={{ margin: 0, fontSize: 16 }}>Open</h2>
           <AppOpenPanel {...open} />
         </section>
+      )}
+      {/* Restart asks exactly what the read's own facts name (WI-1107): the row's real
+          metadata.name is the registration, the pick's own ask only while the read's bundle
+          still carries it, and the whole-bundle ask only as its own deliberate button. */}
+      {restart !== undefined && row.name !== null && (
+        <AppRestartSection
+          registration={row.name}
+          workloads={workloads}
+          picked={picked}
+          wiring={restart}
+        />
       )}
       {/* Remove is the last section and only where the read's own facts name a registration:
           the row's real metadata.name is the exact target, and the read's own application
@@ -638,6 +661,7 @@ function Body(props: AppStatusScreenProps): ReactNode {
       logs={props.logs}
       open={props.open}
       remove={props.remove}
+      restart={props.restart}
     />
   );
 }
@@ -665,8 +689,8 @@ function ActiveForward({ open }: { open: AppOpenPanelWiring }): ReactNode {
       }}
     >
       <p style={{ margin: 0, fontSize: 12 }}>
-        The registration’s status is unavailable. You can still stop the port-forward requested
-        from this page.
+        The registration’s status is unavailable. You can still stop the port-forward requested from
+        this page.
       </p>
       <Button onClick={open.onStop}>Stop the forward</Button>
     </aside>
