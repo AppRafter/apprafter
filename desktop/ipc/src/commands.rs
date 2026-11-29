@@ -97,6 +97,19 @@ pub const COMMANDS: &[&str] = &[
     // locked allowlist: a restart confirmation belongs to the unlocked
     // main window, like the reads beside it.
     "op_start_app_restart_prepare",
+    // D.6 (WI-1115): the Rollback confirmation's prepare — the explicitly
+    // selected target, the selected row's exact metadata.name and the two
+    // REQUIRED closed choices (what it covers: registration-vs-one workload;
+    // where to: previous-vs-explicit revision/digest) ride the arguments,
+    // and NOTHING else is accepted (no namespace, no manager, no manifest,
+    // no UID or resourceVersion, no pin reference, no resolved mode; unknown
+    // fields refused at the form and at each choice's variant, so omitted or
+    // foreign data cannot widen or steer a rollback). The typed answer holds
+    // the BOUNDED review the page confirms once by its own op_execute — one
+    // conditional patch or one pin apply, so it asks no destructive owner
+    // gesture. Never on the locked allowlist: a rollback confirmation
+    // belongs to the unlocked main window, like the reads beside it.
+    "op_start_app_rollback_prepare",
     // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the ONE shared
     // runtime detection of the chosen folder beside the shared registry's
     // closed choices (`add_scaffold_suggest`), and the local manifest

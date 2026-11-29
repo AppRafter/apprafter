@@ -93,6 +93,15 @@ pub use app_remove::start_app_remove_prepare;
 mod app_restart;
 pub use app_restart::start_app_restart_prepare;
 
+// D.6 (WI-1115): the Rollback confirmation's prepare/execute — the selected
+// row's reviewed BOUNDED Git-or-pin plan held over the exact selected
+// target's own access, dispatched by its OpId through the normal op_execute
+// (a bounded rollback asks no destructive owner gesture), running only the
+// accepted WI-1114 core door. The wire types live in desktop-ipc
+// (`app_rollback`).
+mod app_rollback;
+pub use app_rollback::start_app_rollback_prepare;
+
 /// A report as the page receives it. A derived `Serialize` with string keys cannot fail; if it
 /// ever did, the panic is the operation's `internal` error.
 fn to_json<T: Serialize>(value: &T) -> serde_json::Value {

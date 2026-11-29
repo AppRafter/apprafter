@@ -2002,6 +2002,13 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         // review the page confirms once by op_execute (a bounded restart
         // asks no destructive owner gesture).
         commands::op_start_app_restart_prepare,
+        // D.6 (WI-1115): the Rollback confirmation's prepare — the four
+        // user-facing choices riding the arguments (the two closed choices
+        // REQUIRED, unknown fields refused at the form and each variant),
+        // the core's typed refusals, and the typed answer holding the
+        // BOUNDED Git-or-pin review the page confirms once by op_execute
+        // (a bounded rollback asks no destructive owner gesture).
+        commands::op_start_app_rollback_prepare,
         // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the one
         // shared runtime detection beside the registry's closed choices, and
         // the local manifest preparation holding the reviewed Generate plan

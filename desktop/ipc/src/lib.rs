@@ -9,6 +9,7 @@ mod app_add;
 mod app_info;
 mod app_remove;
 mod app_restart;
+mod app_rollback;
 mod app_scaffold;
 mod auth;
 mod lock;
@@ -29,6 +30,9 @@ pub use app_add::{AppAddForm, AppAddFormRefusal, AppAddPrepared};
 pub use app_info::{AppInfo, Os, SecretsInfo, SessionEvents, STORE_CHANGED};
 pub use app_remove::{AppRemoveForm, AppRemovePrepared, AppRemoveScope};
 pub use app_restart::{AppRestartForm, AppRestartPrepared, AppRestartScope};
+pub use app_rollback::{
+    AppRollbackDestination, AppRollbackForm, AppRollbackPrepared, AppRollbackScope,
+};
 pub use app_scaffold::{
     ExtraWhy, HeldLocalScaffold, LocalScaffoldArgs, LocalScaffoldConfidence,
     LocalScaffoldDetection, LocalScaffoldPlanned, LocalScaffoldRefusal, LocalScaffoldRuntimeChoice,

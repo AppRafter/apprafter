@@ -29,12 +29,12 @@ use apprafter_core::tools::ToolchainReport;
 use apprafter_core::top::TopRead;
 use apprafter_core::{SecretString, UiError};
 use apprafter_desktop_ipc::{
-    AddSourceRead, AppAddForm, AppInfo, AppRemoveForm, AppRestartForm, CatalogueSourceArg, DraftId,
-    InboxId, InboxItem, LiveRead, LocalScaffoldArgs, LocalScaffoldPlanned,
-    LocalScaffoldSuggestions, LockOffPlan, LockOnPlan, LockSectionInfo, LockState,
-    NoticePermission, NoticePermissionIntroduction, NoticePermissionOutcome, NotifierInfo, OpEvent,
-    OpId, OpSummary, PlanView, ReadId, Settings, Subscribed, SubscriptionId, TargetAddArgs, Theme,
-    TrayInfo, TrayNoticeChoice, TrayNoticeRegistration,
+    AddSourceRead, AppAddForm, AppInfo, AppRemoveForm, AppRestartForm, AppRollbackForm,
+    CatalogueSourceArg, DraftId, InboxId, InboxItem, LiveRead, LocalScaffoldArgs,
+    LocalScaffoldPlanned, LocalScaffoldSuggestions, LockOffPlan, LockOnPlan, LockSectionInfo,
+    LockState, NoticePermission, NoticePermissionIntroduction, NoticePermissionOutcome,
+    NotifierInfo, OpEvent, OpId, OpSummary, PlanView, ReadId, Settings, Subscribed, SubscriptionId,
+    TargetAddArgs, Theme, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration,
 };
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Runtime, State, Webview, WebviewWindow};
@@ -869,6 +869,39 @@ pub fn op_start_app_restart_prepare(
     args: AppRestartForm,
 ) -> Result<OpId, UiError> {
     target_ops::start_app_restart_prepare(&shell, args)
+}
+
+/// Prepare the Rollback confirmation's bounded review on one exact named
+/// target (D.6, WI-1115); the page follows the answer's OpId (`op_subscribe`)
+/// and the typed `AppRollbackPrepared` it completes with — a held BOUNDED
+/// review (`Ready`) the page confirms ONCE by its own `op_execute` (no
+/// destructive owner gesture: a rollback is one conditional patch or one pin
+/// apply), or the core's typed refusal. The arguments are exactly the four
+/// user-facing choices ([`AppRollbackForm`]): the explicitly selected target,
+/// the selected row's exact `metadata.name`, and the two REQUIRED closed
+/// choices — what it covers (`scope`, its closed `{scope:"registration"}` /
+/// `{scope:"workload",workload}` shape) and where to (`destination`, its
+/// closed `{destination:{to:"previous"}}` /
+/// `{destination:{to:"explicit",value}}` shape). Nothing else is accepted — no namespace, no manager, no manifest,
+/// no UID, no resourceVersion, no pin reference, no resolved mode, and no
+/// finished plan crosses in; the destination is judged by the ONE shared
+/// classifier and the workload resolved by Core from the registration's own
+/// `status.resources[]`, and the whole validated payload stays in Rust under
+/// the held plan's one OpId. The executor runs only the accepted WI-1114
+/// core door over the access the prepare opened; its typed Git-or-pin
+/// receipt crosses whole — a lost reply is the truthful `Unknown`, never a
+/// claimed sync. SYNCHRONOUS, the same one-step capture-and-registration as
+/// [`op_start_app_add_prepare`]: the foreground admission ticket is captured
+/// here and rechecked by the executor on both sides of the plan's hold, so a
+/// lock or a cancel that lands mid-prepare holds nothing. Unlocked main
+/// window only: the gate refuses it locked, and the capability
+/// (`main.json5`) authorizes exactly the MAIN window.
+#[tauri::command]
+pub fn op_start_app_rollback_prepare(
+    shell: ShellState<'_>,
+    args: AppRollbackForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_app_rollback_prepare(&shell, args)
 }
 
 // D.6 (WI-1089): the Add wizard's LOCAL Generate surface. Both are ASYNC and
