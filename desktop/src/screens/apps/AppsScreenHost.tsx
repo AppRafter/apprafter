@@ -46,6 +46,7 @@ import {
   addSourceInspect as addSourceInspectWire,
   appList as appListWire,
   appStatus as appStatusWire,
+  appValidate as appValidateWire,
   opStartAppAddPrepare,
   opStartAppLogs,
   opStartAppOpen,
@@ -83,6 +84,7 @@ import type { AppRollbackAsk, AppRollbackWiring } from './rollback/AppRollback';
 import { AppRollbackFlow } from './rollback/AppRollbackFlow';
 import type { AppUnpinAsk, AppUnpinWiring } from './unpin/AppUnpin';
 import { AppUnpinFlow } from './unpin/AppUnpinFlow';
+import { ValidateManifestFlow } from './validate/ValidateManifestFlow';
 
 /** What the gates answer while the OS has said nothing: closed, and never a claimed fact. */
 const NOT_KNOWN: WindowVisibility = { visible: false, minimized: null };
@@ -264,10 +266,12 @@ function AppsListView({
   facts,
   onOpenRegistration,
   onAddApplication,
+  onValidateManifest,
 }: {
   facts: SectionFacts;
   onOpenRegistration: (registration: string) => void;
   onAddApplication: () => void;
+  onValidateManifest: () => void;
 }): ReactNode {
   const { owner } = facts;
   const query = useAppsListRead({
@@ -295,6 +299,7 @@ function AppsListView({
       refreshOpen={chrome.refreshOpen}
       onOpenRegistration={onOpenRegistration}
       onAddApplication={onAddApplication}
+      onValidateManifest={onValidateManifest}
       liveControl={chrome.controls}
     />
   );
@@ -650,6 +655,33 @@ export function AppsScreenHost({
     );
   }, [runCommand, showOverlay, owner.target, inspect, generate, refreshList]);
 
+  // The standalone Validate mount (WI-1132): the section's one route to the Validate
+  // panel, ABOVE the read's states — validating needs neither a workload pick nor a
+  // reached cluster. The panel rides the REAL `app_validate` door (WI-1131) over the SAME
+  // owner ids and the existing read_cancel as every other read here: no second manager,
+  // no writes, no cluster traffic — it answers about a folder, never a target. The
+  // missing-cue outcome's install route is the section's toolchain flow.
+  const validate = useMemo(
+    () => ({
+      appValidate: appValidateWire,
+      readCancel: owner.readApi.readCancel,
+      nextReadId: owner.nextReadId,
+      onCancelError: owner.onCancelError,
+    }),
+    [owner.readApi.readCancel, owner.nextReadId, owner.onCancelError],
+  );
+  const openValidate = useCallback(() => {
+    runCommand(() =>
+      showOverlay((close) => (
+        <ValidateManifestFlow
+          wires={validate}
+          onInstallHint={() => flows.toolchain()}
+          onClose={close}
+        />
+      )),
+    );
+  }, [runCommand, showOverlay, validate, flows]);
+
   // The section's own navigation state: the list, or the one registration + pick open now.
   // The host is keyed by the target (ShellTab), so a tab's mount never answers for another
   // target, and a new mount starts at the list. The Remove overlay's state lives above this
@@ -789,6 +821,7 @@ export function AppsScreenHost({
       facts={facts}
       onOpenRegistration={(registration) => setOpen({ registration, workload: null })}
       onAddApplication={openAdd}
+      onValidateManifest={openValidate}
     />
   ) : (
     <AppStatusView

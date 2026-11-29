@@ -45,6 +45,7 @@ export const ACTION_IDS = [
   'app.restart',
   'app.rollback',
   'app.unpin',
+  'app.validate',
 ] as const;
 
 export type ActionId = (typeof ACTION_IDS)[number];
@@ -105,6 +106,8 @@ export const ACTION_COMMANDS: { readonly [K in ActionId]: ApiCommand } = {
   'app.rollback': 'op_start_app_rollback_prepare',
   // Review the selected workload's pin before releasing it.
   'app.unpin': 'op_start_app_unpin_prepare',
+  // Validate manifest… from Targets or Applications checks a local folder or file.
+  'app.validate': 'app_validate',
 };
 
 /**

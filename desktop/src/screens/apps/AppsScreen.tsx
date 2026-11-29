@@ -82,6 +82,14 @@ export interface AppsScreenProps {
    * writes nothing; the wizard's own review/confirm owns every write.
    */
   readonly onAddApplication?: () => void;
+  /**
+   * The section's standalone Validate entry (WI-1132), the host's panel mount: wired, the
+   * header carries the one button that opens it — ABOVE the read's states, so a pending,
+   * failed or unreachable cluster read never hides it; validating itself needs neither a
+   * workload pick nor a reached cluster. Absent, no validate is advertised anywhere. The
+   * button writes nothing; the panel's own read answers about a folder, never a cluster.
+   */
+  readonly onValidateManifest?: () => void;
   /** A header action slot the host injects; absent, it invents no Live state. */
   readonly liveControl?: ReactNode;
 }
@@ -381,7 +389,7 @@ function Body(props: AppsScreenProps) {
 }
 
 export function AppsScreen(props: AppsScreenProps): ReactNode {
-  const { onAddApplication, liveControl } = props;
+  const { onAddApplication, onValidateManifest, liveControl } = props;
   return (
     <div className="page">
       <PageHeader
@@ -389,8 +397,13 @@ export function AppsScreen(props: AppsScreenProps): ReactNode {
         size={22}
         sub="The registrations Argo CD runs in AppProject 'apps' — one row per registration, its bundle's size, its sync and Argo CD's own verdict."
         actions={
-          onAddApplication === undefined && liveControl === undefined ? undefined : (
+          onAddApplication === undefined &&
+          onValidateManifest === undefined &&
+          liveControl === undefined ? undefined : (
             <>
+              {onValidateManifest !== undefined && (
+                <Button onClick={onValidateManifest}>Validate manifest…</Button>
+              )}
               {onAddApplication !== undefined && (
                 <Button onClick={onAddApplication}>Add application</Button>
               )}

@@ -31,6 +31,7 @@ import {
 import { WarningCircleIcon } from '../components/icons';
 import { NoticePermissionUnlockAsk } from '../components/NoticePermissionUnlockAsk';
 import { ToastViewport, useToast } from '../components/Toast';
+import { appValidate, readCancel } from '../ipc/api';
 import { onNavigate, onStoreChanged } from '../ipc/events';
 import type { LiveRead } from '../ipc/generated/LiveRead';
 import type { Refresh } from '../ipc/generated/Refresh';
@@ -38,9 +39,11 @@ import type { StatusReport } from '../ipc/generated/StatusReport';
 import { newScope, type ScopeHandle } from '../ipc/lifecycle';
 import { useListRefresh } from '../ipc/listRefresh';
 import { refreshList, useOperations } from '../ipc/operations';
+import { ValidateManifestFlow } from '../screens/apps/validate/ValidateManifestFlow';
 import { InboxView, ShellInboxBell } from '../screens/inbox/InboxView';
 import { SecurityPage } from '../screens/security/SecurityPage';
 import { TargetsPage } from '../screens/targets/TargetsPage';
+import { ToolchainPanel } from '../screens/toolchain/ToolchainPanel';
 import { useInboxActions, useShellInbox } from '../state/inbox';
 import { refreshMs } from '../state/live';
 import { lockOff, lockOffMessage, noAuthNotice, useLockActions } from '../state/lock';
@@ -51,7 +54,7 @@ import { ScopeContext, useScope } from '../state/scope';
 import { INITIAL_SESSION, type SessionAction, type TargetTab } from '../state/session';
 import { useSettings } from '../state/settings';
 import { acceptShownOverviewStatus } from '../state/shellPulse';
-import { createShellTabOwners, type ShellTabOwners } from '../state/shellTabs';
+import { createShellTabOwners, nextAppReadId, type ShellTabOwners } from '../state/shellTabs';
 import { shortcutFor } from '../state/shortcuts';
 import { AppOverlayContext, useAppOverlayHost } from './AppOverlays';
 import { ClusterMeta } from './ClusterMeta';
@@ -255,6 +258,33 @@ export function Shell() {
     closeSettings();
     showSecurity();
   }, [closeSettings, showSecurity]);
+  // The Targets view's standalone Validate route (WI-1132): the one validate panel this
+  // global view opens, over every view like the wizard and Doctor. Its port rides the
+  // REAL `app_validate` door (WI-1131) with the window's ONE app-unique ReadId allocator
+  // and the existing `read_cancel` — the same allocator the tab owners use, so no id ever
+  // repeats across reads — and answers about a folder only: no target, no cluster
+  // traffic, no write. The missing-cue outcome's install route is the toolchain panel.
+  const validateWires = useMemo(
+    () => ({
+      appValidate,
+      readCancel,
+      nextReadId: nextAppReadId,
+      onCancelError: report('read_cancel failed'),
+    }),
+    [],
+  );
+  const showValidate = useCallback(() => {
+    if (scope.gone()) return;
+    app.show((close) => (
+      <ValidateManifestFlow
+        wires={validateWires}
+        onInstallHint={() =>
+          app.show((toolchainClose) => <ToolchainPanel onClose={toolchainClose} />)
+        }
+        onClose={close}
+      />
+    ));
+  }, [app, scope, validateWires]);
   const lock = useCallback(() => {
     if (off !== null) {
       toast({ message: lockOffMessage(off), icon: WarningCircleIcon });
@@ -386,6 +416,7 @@ export function Shell() {
                   openTargets={openTargets}
                   pulses={pulses}
                   onSecurity={showSecurity}
+                  onValidateManifest={showValidate}
                   onOpen={(target) =>
                     dispatch({ type: 'openTarget', target, key: crypto.randomUUID() })
                   }

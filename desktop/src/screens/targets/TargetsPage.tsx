@@ -39,6 +39,13 @@ export interface TargetsPageProps {
   /** Shows the Security page: the line's link (WI-476). */
   readonly onSecurity: () => void;
   /**
+   * The standalone Validate manifest route (WI-1132): the header's one entry to the
+   * Validate panel, so a developer with no configured cluster can validate a local
+   * manifest — the panel needs no target, no workload pick, no reached cluster, and
+   * reads about a folder only. Absent, the page advertises no validate anywhere.
+   */
+  readonly onValidateManifest?: () => void;
+  /**
    * The notifier's pulse per target (WI-839), from the Shell's one query; absent while that
    * query has not answered in this session. Matched to each card by the target's name; no
    * pulse is ever asked for, subscribed or derived here.
@@ -51,6 +58,7 @@ export function TargetsPage({
   openTargets,
   onRemoved,
   onSecurity,
+  onValidateManifest,
   pulses,
 }: TargetsPageProps) {
   const list = useTargetList();
@@ -78,6 +86,9 @@ export function TargetsPage({
         title="Open a cluster"
         size={22}
         sub="Targets live in your local target store. Each opens in its own tab."
+        {...(onValidateManifest !== undefined && {
+          actions: <Button onClick={onValidateManifest}>Validate manifest…</Button>,
+        })}
       />
       <StoreLine onSecurity={onSecurity} />
       {failure !== null && <ErrorPanel error={failure.error} />}

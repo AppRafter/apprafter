@@ -20,6 +20,8 @@ patch of each phase.
   sync revision or image, including when the server’s reply was lost.
 - **Applications:** release one workload’s image pin after reviewing its pinned image and tag.
   Check the current pin and observed image even if the release request lost its reply.
+- **Applications:** validate a local CUE package or a single file without configuring a cluster.
+  Review the evaluated files, workload roster and original diagnostics from **Validate manifest…**.
 
 ## Phase 2 — Platform-services core closed 2026-06-10 (milestone M2, plan gate 2.1–2.12)
 

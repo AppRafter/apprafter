@@ -13,8 +13,10 @@ import { clearMocks } from '@tauri-apps/api/mocks';
 import { act, cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { App } from '../App';
+import { CORE_ERROR_CODES } from '../ipc/generated/core-errors';
 import { WINDOW_VISIBILITY } from '../ipc/generated/events';
 import type { JsonValue } from '../ipc/generated/serde_json/JsonValue';
+import type { UiError } from '../ipc/generated/UiError';
 import type { WindowVisibility } from '../ipc/generated/WindowVisibility';
 import { installMockIpc, mockOps } from '../ipc/mock';
 import { mockD5 } from '../ipc/mock/d5';
@@ -998,5 +1000,327 @@ describe('the application open in the actual App (WI-1068)', () => {
     expect(screen.queryByRole('button', { name: 'Stop' })).toBeNull();
     expect(count('op_cancel')).toBe(1);
     expect(count('op_start_app_open')).toBe(1);
+  });
+});
+
+/** The mounted Validate panel's dialog, opened from `name`'s entry button. */
+async function openValidate(user: ReturnType<typeof userEvent.setup>): Promise<HTMLElement> {
+  await user.click(screen.getByRole('button', { name: 'Validate manifest…' }));
+  const dialog = await screen.findByRole('dialog', { name: 'Validate manifest' });
+  // The no-selection gate: nothing reads until a path is typed and Validate is pressed.
+  expect(
+    (within(dialog).getByRole('button', { name: 'Validate' }) as HTMLButtonElement).disabled,
+  ).toBe(true);
+  return dialog;
+}
+
+/** Wraps app_validate so its REAL mock answer is delivered only when the test releases it. */
+function holdValidates(): { readonly release: () => void } {
+  const internals = (
+    window as unknown as {
+      __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown, options?: unknown) => unknown };
+    }
+  ).__TAURI_INTERNALS__;
+  const invoke = internals.invoke;
+  const held: Array<() => void> = [];
+  internals.invoke = (cmd: string, args?: unknown, options?: unknown) => {
+    if (cmd === 'app_validate') {
+      const real = invoke(cmd, args, options);
+      return new Promise((resolve, reject) => {
+        held.push(() => {
+          // The real end, whatever it was: an answer resolves, a cancelled read rejects.
+          void Promise.resolve(real).then(resolve, reject);
+        });
+      });
+    }
+    return invoke(cmd, args, options);
+  };
+  return { release: () => held.shift()?.() };
+}
+
+/** Wraps app_validate so the wire itself refuses with the typed missing-tool error. */
+function refuseValidates(error: UiError): void {
+  const internals = (
+    window as unknown as {
+      __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown, options?: unknown) => unknown };
+    }
+  ).__TAURI_INTERNALS__;
+  const invoke = internals.invoke;
+  internals.invoke = (cmd: string, args?: unknown, options?: unknown) => {
+    if (cmd === 'app_validate') return Promise.reject(error);
+    return invoke(cmd, args, options);
+  };
+}
+
+/**
+ * Holds app_validate before the mock sees it, and lets a read_cancel for that ask end it
+ * cancelled — exactly the end the real door answers when read_cancel trips a running read
+ * (proven at the wire in d5.test.ts). Deterministic where the bare mock is not: it settles
+ * a validate on its own macrotask, so a late hold would race the panel's Cancel.
+ */
+function holdValidateUntilCancelled(): void {
+  const internals = (
+    window as unknown as {
+      __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown, options?: unknown) => unknown };
+    }
+  ).__TAURI_INTERNALS__;
+  const invoke = internals.invoke;
+  let endAsk: ((reason: unknown) => void) | null = null;
+  internals.invoke = (cmd: string, args?: unknown, options?: unknown) => {
+    if (cmd === 'app_validate') {
+      // The ask never reaches the mock (it is held before it), so it is recorded here,
+      // exactly as the recorder would have.
+      calls.push({
+        cmd,
+        args: typeof args === 'object' && args !== null ? (args as Record<string, unknown>) : null,
+      });
+      return new Promise((_resolve, reject) => {
+        endAsk = reject;
+      });
+    }
+    if (cmd === 'read_cancel' && endAsk !== null) {
+      const result = invoke(cmd, args, options);
+      const end = endAsk;
+      endAsk = null;
+      end({
+        code: CORE_ERROR_CODES.OP_CANCELLED,
+        message: 'operation cancelled',
+        help: null,
+        causes: [],
+        fields: {},
+      });
+      return result;
+    }
+    return invoke(cmd, args, options);
+  };
+}
+
+/** The typed missing-tool end the real door answers when no cue is installed (WI-1131). */
+const NO_CUE_REFUSAL: UiError = {
+  code: CORE_ERROR_CODES.ENV_CUE_NOT_FOUND,
+  message: 'cue is not on PATH for this user.',
+  help: 'Install cue from https://cue-lang.org/docs/install/ or with your package manager.',
+  causes: [],
+  fields: {},
+};
+
+describe('the standalone Validate route in the actual App (WI-1132)', () => {
+  test('the Targets view validates a local manifest with no target and no cluster at all', async () => {
+    const user = await boot();
+    // No tab anywhere: the global view carries the route, and validating touches neither.
+    await user.click(screen.getByRole('button', { name: 'Validate manifest…' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Validate manifest' });
+    await user.type(
+      within(dialog).getByLabelText('Project, package folder, or .cue file'),
+      '/picked/landing',
+    );
+    const asked = calls.length;
+    await user.click(within(dialog).getByRole('button', { name: 'Validate' }));
+    await until('the validate read rides the wire', () => count('app_validate') === 1);
+    await settleIpc();
+    // The explicit selection is the whole ask — no target field, no cluster arg beside it.
+    const args = calls.find((entry) => entry.cmd === 'app_validate')?.args ?? {};
+    expect(args.path).toBe('/picked/landing');
+    expect(Number.isSafeInteger(args.readId)).toBe(true);
+    // The typed verdict, whole: the scope files in the answer's own words and the roster.
+    expect(await within(dialog).findByText('Valid — 1 workload')).toBeDefined();
+    expect(
+      within(dialog).getByText(
+        'Evaluated 2 files — the project’s apprafter package: apprafter.cue, environments.cue.',
+      ),
+    ).toBeDefined();
+    const roster = within(dialog).getByRole('table', { name: 'Workloads' });
+    expect(within(roster).getAllByRole('cell', { name: 'landing' })).toHaveLength(2);
+    expect(within(roster).getByRole('cell', { name: 'web' })).toBeDefined();
+    expect(within(roster).getByRole('cell', { name: 'prod' })).toBeDefined();
+    expect(within(roster).getByRole('cell', { name: 'dev, prod' })).toBeDefined();
+    // Nothing but the validate read was asked: no cluster traffic, no writes of any kind.
+    const during = calls.slice(asked).map((entry) => entry.cmd);
+    expect(during.every((cmd) => cmd === 'app_validate')).toBe(true);
+    expect(mockD5().trace.every((entry) => entry.kind === 'validate')).toBe(true);
+  });
+
+  test('the Applications route shows the tool’s exact findings, over the owner’s ids', async () => {
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await user.click(screen.getByRole('button', { name: 'Applications' }));
+    await screen.findByRole('table', { name: 'Applications' });
+    const before = mockD5().trace.length;
+    const dialog = await openValidate(user);
+    await user.type(
+      within(dialog).getByLabelText('Project, package folder, or .cue file'),
+      '/picked/broken',
+    );
+    await user.click(within(dialog).getByRole('button', { name: 'Validate' }));
+    await until('the validate read rides the section’s owner', () => count('app_validate') === 1);
+    await settleIpc();
+    expect(await within(dialog).findByText('Not valid — 1 finding')).toBeDefined();
+    expect(
+      within(dialog).getByText('Evaluated 1 file — the single selected file: landing.cue.'),
+    ).toBeDefined();
+    // The diagnostic verbatim, as the read answered it — selectable, nothing re-worded.
+    expect(
+      within(dialog).getByText('landing.cue:4:5: field replicas does not exist'),
+    ).toBeDefined();
+    // The window adds exactly ONE read — the validate ask — and ONE allocator spans the
+    // list read and the validate read: no id ever repeats.
+    const added = mockD5().trace.slice(before);
+    expect(added).toHaveLength(1);
+    expect(added[0]?.kind).toBe('validate');
+    const ids = mockD5().trace.map((entry) => entry.id);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  test('a path edit retires the held read once, and its late answer lands nowhere', async () => {
+    const user = await boot();
+    const hold = holdValidates();
+    const dialog = await openValidate(user);
+    await user.type(
+      within(dialog).getByLabelText('Project, package folder, or .cue file'),
+      '/picked/broken',
+    );
+    await user.click(within(dialog).getByRole('button', { name: 'Validate' }));
+    await until('the first ask rides the wire', () => count('app_validate') === 1);
+    const first = mockD5().trace.find((entry) => entry.kind === 'validate')?.id;
+    // The edit retires the read about the old selection through the existing read_cancel.
+    await user.type(within(dialog).getByLabelText('Project, package folder, or .cue file'), 'x');
+    await until('the edit cancels the retired ask', () => count('read_cancel') === 1);
+    expect(calls.find((entry) => entry.cmd === 'read_cancel')?.args?.readId).toBe(Number(first));
+    // The newer selection asks on its own id.
+    await user.click(within(dialog).getByRole('button', { name: 'Validate' }));
+    await until('the second ask rides the wire', () => count('app_validate') === 2);
+    // The first ask's late answer is dropped whole: no findings of the old selection.
+    hold.release();
+    await settleIpc();
+    expect(within(dialog).queryByText('Not valid — 1 finding')).toBeNull();
+    expect(within(dialog).queryByText(/field replicas does not exist/)).toBeNull();
+    expect(mockD5().trace.filter((entry) => entry.kind === 'read-cancel')).toHaveLength(1);
+    // The newer selection's own answer is the one that lands.
+    hold.release();
+    expect(await within(dialog).findByText('Valid — 1 workload')).toBeDefined();
+    expect(
+      within(dialog).getByText(
+        'Evaluated 2 files — the project’s apprafter package: apprafter.cue, environments.cue.',
+      ),
+    ).toBeDefined();
+    await settleIpc();
+  });
+
+  test('the panel’s own Cancel press gives the id up once and the cancelled end is its own words', async () => {
+    const user = await boot();
+    holdValidateUntilCancelled();
+    const dialog = await openValidate(user);
+    await user.type(
+      within(dialog).getByLabelText('Project, package folder, or .cue file'),
+      '/picked/landing',
+    );
+    await user.click(within(dialog).getByRole('button', { name: 'Validate' }));
+    await until('the ask rides the wire', () => count('app_validate') === 1);
+    const id = Number(calls.find((entry) => entry.cmd === 'app_validate')?.args?.readId);
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel validation' }));
+    await until('the cancel gives the owned id up', () => count('read_cancel') === 1);
+    expect(calls.find((entry) => entry.cmd === 'read_cancel')?.args?.readId).toBe(Number(id));
+    // The cancelled end, distinct from every verdict and from a refusal: stopped before a
+    // result, no validation verdict, and no project file touched.
+    expect(await within(dialog).findByText('Cancelled')).toBeDefined();
+    expect(
+      within(dialog).getByText(
+        'The validation of /picked/landing was stopped before it could answer: there is no validation verdict. Your project files were not changed.',
+      ),
+    ).toBeDefined();
+    await settleIpc();
+    expect(count('read_cancel')).toBe(1);
+    expect(count('app_validate')).toBe(1);
+  });
+
+  test('closing the panel retires the held read exactly once', async () => {
+    const user = await boot();
+    const hold = holdValidates();
+    const dialog = await openValidate(user);
+    await user.type(
+      within(dialog).getByLabelText('Project, package folder, or .cue file'),
+      '/picked/landing',
+    );
+    await user.click(within(dialog).getByRole('button', { name: 'Validate' }));
+    await until('the ask rides the wire', () => count('app_validate') === 1);
+    const id = mockD5().trace.find((entry) => entry.kind === 'validate')?.id;
+    // The footer Close (not the header's icon button, which shares the name).
+    const footerClose = within(dialog)
+      .getAllByRole('button', { name: 'Close' })
+      .find((button) => button.textContent === 'Close');
+    if (footerClose === undefined) throw new Error('the panel has no footer Close');
+    await user.click(footerClose);
+    await until('the close cancels the owned read', () => count('read_cancel') === 1);
+    expect(calls.find((entry) => entry.cmd === 'read_cancel')?.args?.readId).toBe(Number(id));
+    expect(screen.queryByRole('dialog', { name: 'Validate manifest' })).toBeNull();
+    hold.release();
+    await settleIpc();
+    expect(count('read_cancel')).toBe(1);
+  });
+
+  test('the typed cue_not_found refusal, from the Targets entry: the real install help verbatim and the toolchain route', async () => {
+    const user = await boot();
+    refuseValidates(NO_CUE_REFUSAL);
+    const dialog = await openValidate(user);
+    await user.type(
+      within(dialog).getByLabelText('Project, package folder, or .cue file'),
+      '/picked/landing',
+    );
+    const asked = calls.length;
+    await user.click(within(dialog).getByRole('button', { name: 'Validate' }));
+    // The missing tool is its own outcome, said in the wire's own words — never dressed
+    // up as a verdict of the manifest, never as a generic refusal.
+    expect(await within(dialog).findByText('cue is missing')).toBeDefined();
+    expect(within(dialog).getByText('cue is not on PATH for this user.')).toBeDefined();
+    expect(
+      within(dialog).getByText(
+        'Install cue from https://cue-lang.org/docs/install/ or with your package manager.',
+      ),
+    ).toBeDefined();
+    // The install route is wired here (the Shell's toolchain panel): it really opens.
+    await user.click(within(dialog).getByRole('button', { name: 'Show the toolchain' }));
+    expect(await screen.findByRole('dialog', { name: 'Toolchain' })).toBeDefined();
+    // A refusal ends nothing beside itself: no read id was ever reserved, and nothing
+    // write-shaped or cluster-riding was asked.
+    expect(
+      calls
+        .slice(asked)
+        .every(
+          (entry) =>
+            !entry.cmd.startsWith('op_') &&
+            entry.cmd !== 'cluster_status' &&
+            entry.cmd !== 'app_list' &&
+            entry.cmd !== 'app_status',
+        ),
+    ).toBe(true);
+    await settleIpc();
+  });
+
+  test('the same typed refusal from the Applications entry shows the same verbatim help', async () => {
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await user.click(screen.getByRole('button', { name: 'Applications' }));
+    await screen.findByRole('table', { name: 'Applications' });
+    refuseValidates(NO_CUE_REFUSAL);
+    const dialog = await openValidate(user);
+    await user.type(
+      within(dialog).getByLabelText('Project, package folder, or .cue file'),
+      '/picked/landing',
+    );
+    await user.click(within(dialog).getByRole('button', { name: 'Validate' }));
+    expect(await within(dialog).findByText('cue is missing')).toBeDefined();
+    expect(
+      within(dialog).getByText(
+        'Install cue from https://cue-lang.org/docs/install/ or with your package manager.',
+      ),
+    ).toBeDefined();
+    // The section wires the toolchain route too; nothing was started beyond the read —
+    // no registration prepare, no execute, no write of any kind.
+    expect(within(dialog).getByRole('button', { name: 'Show the toolchain' })).toBeDefined();
+    await settleIpc();
+    expect(count('op_start_app_add_prepare')).toBe(0);
+    expect(count('op_execute')).toBe(0);
   });
 });

@@ -299,6 +299,11 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > that workload; Desktop does not remove a pin owned by Git or another manager. If no pin is
 > present, there is nothing to release. After an uncertain response, **Check status** reads
 > the pin and observed image without sending another request to change them.
+> From **Targets** or **Applications**, choose **Validate manifest…** to check a local project
+> without a cluster. A folder checks the whole CUE package; choosing a `.cue` file checks only
+> that file. The result lists the files evaluated and the workloads found, or shows the CUE
+> diagnostics with their original line breaks. A valid package may contain no workloads.
+> If CUE is missing, Desktop shows installation guidance.
 > Each Target page also has a Notifications switch backed by its saved native preference;
 > native handler and mounted Shell tests cover saving and reading it back. Each target's pulse
 > is shown natively too: a status dot on the target's card and beside its tab, plus a badge
