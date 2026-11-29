@@ -102,6 +102,16 @@ pub use app_restart::start_app_restart_prepare;
 mod app_rollback;
 pub use app_rollback::start_app_rollback_prepare;
 
+// D.6 (WI-1123): the Unpin confirmation's prepare/execute — the selected
+// row's REQUIRED workload's reviewed BOUNDED release held over the exact
+// selected target's own access, dispatched by its OpId through the normal
+// op_execute (a bounded release asks no destructive owner gesture), running
+// only the accepted WI-1119/WI-1121 core doors; the measured no-op and the
+// typed refusals hold nothing runnable. The wire types live in desktop-ipc
+// (`app_unpin`).
+mod app_unpin;
+pub use app_unpin::start_app_unpin_prepare;
+
 /// A report as the page receives it. A derived `Serialize` with string keys cannot fail; if it
 /// ever did, the panic is the operation's `internal` error.
 fn to_json<T: Serialize>(value: &T) -> serde_json::Value {

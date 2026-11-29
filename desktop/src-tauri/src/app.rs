@@ -2009,6 +2009,15 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         // BOUNDED Git-or-pin review the page confirms once by op_execute
         // (a bounded rollback asks no destructive owner gesture).
         commands::op_start_app_rollback_prepare,
+        // D.6 (WI-1123): the Unpin confirmation's prepare — the three
+        // user-facing choices riding the arguments (the workload REQUIRED,
+        // unknown fields refused at the form, an omitted or null child
+        // refused, a blank child never a default selection), the measured
+        // already-unpinned no-op and the core's typed refusals holding
+        // nothing runnable, and the typed answer holding the BOUNDED
+        // release review the page confirms once by op_execute (a bounded
+        // release asks no destructive owner gesture).
+        commands::op_start_app_unpin_prepare,
         // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the one
         // shared runtime detection beside the registry's closed choices, and
         // the local manifest preparation holding the reviewed Generate plan

@@ -44,6 +44,8 @@ use apprafter_core::apps::restart::execute::RestartApplied;
 use apprafter_core::apps::restart::prepare::NoRestartPlan;
 use apprafter_core::apps::rollback::execute::RollbackExecuted;
 use apprafter_core::apps::rollback::prepare::NoRollbackPlan;
+use apprafter_core::apps::unpin::execute::UnpinExecuted;
+use apprafter_core::apps::unpin::NoUnpinPlan;
 use apprafter_core::apps::scaffold::{
     GitignoreDone, GitignorePlan, LocalScaffoldGenerated, LocalScaffoldOutcome,
     LocalScaffoldReview, NoLocalManifest,
@@ -88,9 +90,9 @@ use apprafter_desktop_ipc::{
     errors, AddSourceManifest, AddSourceRead, AppAddForm, AppAddFormRefusal, AppAddPrepared,
     AppInfo, AppRemoveForm, AppRemovePrepared, AppRemoveScope, AppRestartForm,
     AppRestartPrepared, AppRestartScope, AppRollbackDestination, AppRollbackForm,
-    AppRollbackPrepared, AppRollbackScope, AuthInfo, AuthMethod, AuthOutcome,
-    AutoLock, CancelledBy, CatalogueSourceArg, CheckGap, DraftId, ExtraWhy, GapReason, Gesture,
-    HeldLocalScaffold, InboxId, InboxItem, InboxKind, LiveRead, LocalScaffoldArgs,
+    AppRollbackPrepared, AppRollbackScope, AppUnpinForm, AppUnpinPrepared, AuthInfo, AuthMethod,
+    AuthOutcome, AutoLock, CancelledBy, CatalogueSourceArg, CheckGap, DraftId, ExtraWhy, GapReason,
+    Gesture, HeldLocalScaffold, InboxId, InboxItem, InboxKind, LiveRead, LocalScaffoldArgs,
     LocalScaffoldConfidence, LocalScaffoldDetection, LocalScaffoldPlanned, LocalScaffoldRefusal,
     LocalScaffoldRuntimeChoice, LocalScaffoldSuggestions, LockOffPlan, LockOnPlan, LockReason,
     LockSectionInfo, LockState, Navigate, NavigationSection, NoticePermission,
@@ -240,8 +242,10 @@ fn preview_d5_bindings_manifest() {
     // (WI-1099) adds one more unlocked-only command — 69 / 13. The Restart
     // confirmation's prepare (WI-1106) adds one more unlocked-only
     // command — 70 / 13. The Rollback confirmation's prepare (WI-1116)
-    // adds one more unlocked-only command — 71 / 13.
-    assert_eq!(COMMANDS.len(), 71);
+    // adds one more unlocked-only command — 71 / 13. The Unpin
+    // confirmation's prepare (WI-1123) adds one more unlocked-only
+    // command — 72 / 13.
+    assert_eq!(COMMANDS.len(), 72);
     assert_eq!(ALLOWED_WHILE_LOCKED.len(), 13);
     assert!(COMMANDS.contains(&"app_list") && !ALLOWED_WHILE_LOCKED.contains(&"app_list"));
     assert!(COMMANDS.contains(&"app_status") && !ALLOWED_WHILE_LOCKED.contains(&"app_status"));
@@ -278,6 +282,12 @@ fn preview_d5_bindings_manifest() {
     assert!(
         COMMANDS.contains(&"op_start_app_rollback_prepare")
             && !ALLOWED_WHILE_LOCKED.contains(&"op_start_app_rollback_prepare")
+    );
+    // The Unpin confirmation's prepare (WI-1123): unlocked-only, like
+    // every command beside it.
+    assert!(
+        COMMANDS.contains(&"op_start_app_unpin_prepare")
+            && !ALLOWED_WHILE_LOCKED.contains(&"op_start_app_unpin_prepare")
     );
     // The Add wizard's LOCAL Generate surface (WI-1089): both unlocked-only,
     // like every command beside them.
@@ -391,6 +401,17 @@ fn preview_d5_bindings_manifest() {
         "NoRollbackExecution.ts",
         "RevisionPatchFact.ts",
         "PinApplyFact.ts",
+        // WI-1123: the Unpin wire — the three-choice form (the workload
+        // REQUIRED, unknown fields refused at the form), the prepare answer
+        // and its dependency closure (the core prepare's typed refusals,
+        // with the object they name), and the confirmed execution's typed
+        // receipt with the ONE write's release fact.
+        "AppUnpinForm.ts",
+        "AppUnpinPrepared.ts",
+        "NoUnpinPlan.ts",
+        "UnpinExecuted.ts",
+        "UnpinReleaseFact.ts",
+        "NoUnpinExecution.ts",
         // WI-1089: the Add wizard's LOCAL Generate wire — the request, the
         // suggestions DTO and its closure, the held ready answer and its
         // typed refusals over the CORE's own review/refusal types, and the
@@ -1054,7 +1075,7 @@ fn export_tray_commands_selective() {
 
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only.
-    assert_eq!(COMMANDS.len(), 71, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 72, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -1295,7 +1316,7 @@ fn export_notice_readiness_selective() {
 
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only.
-    assert_eq!(COMMANDS.len(), 71, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 72, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -1757,10 +1778,116 @@ fn export_app_rollback_wire_selective() {
     }
 }
 
-/// The one ts-rs config for an explicit output root. `Config::new()`, never `from_env()`:
-/// a `TS_RS_*` variable in someone's shell must not change the committed output. Every u64
-/// here stays below 2^53 (ids, byte counts, epoch milliseconds), so `number` holds it
-/// exactly.
+/// The selective committed writer for the Unpin wire (WI-1123) — the same
+/// safe seam as the writers above, never the unfiltered suite: it renders
+/// the whole surface into an owned tempdir and writes ONLY the regenerated
+/// constant file (`commands.ts`) and the Unpin wire's own new type files
+/// over the committed tree, then verifies exactly those files against the
+/// render. commands.ts's whole intended diff is checked first: the committed
+/// COMMANDS are exactly the render's registry WITHOUT the Unpin prepare
+/// command (still to do) or exactly the render's (landed), and the locked
+/// allowlist does not move. Every written byte is a rendered byte; nothing
+/// is hand-authored, and no other working file is read for comparison or
+/// written.
+#[test]
+fn export_app_unpin_wire_selective() {
+    let _serial = writes();
+    let tmp = tempfile::tempdir().unwrap();
+    let files = render_into(tmp.path());
+
+    let dest = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("src/ipc/generated");
+    let commands_ts = Path::new("commands.ts");
+    let approved: &[&Path] = &[
+        commands_ts,
+        Path::new("AppUnpinForm.ts"),
+        Path::new("AppUnpinPrepared.ts"),
+        Path::new("NoUnpinPlan.ts"),
+        Path::new("UnpinExecuted.ts"),
+        Path::new("UnpinReleaseFact.ts"),
+        Path::new("NoUnpinExecution.ts"),
+    ];
+    // The render carries every approved output.
+    for output in approved {
+        assert!(files.contains(*output), "{}: missing from the render", output.display());
+    }
+
+    // commands.ts's whole intended diff is the one new command: the
+    // committed registry is exactly the render's WITHOUT it (still to do) or
+    // exactly the render's (landed). Nothing else about the registry or the
+    // locked allowlist may move.
+    let registry = |path: &Path| -> (Vec<String>, Vec<String>) {
+        let text = fs::read_to_string(path).unwrap();
+        (
+            constants_of(&text, "COMMANDS"),
+            constants_of(&text, "ALLOWED_WHILE_LOCKED"),
+        )
+    };
+    let (committed_commands, committed_locked) = registry(&dest.join(commands_ts));
+    let (rendered_commands, rendered_locked) = registry(&tmp.path().join(commands_ts));
+    let committed_locked_set: BTreeSet<String> = committed_locked.iter().cloned().collect();
+    let rendered_locked_set: BTreeSet<String> = rendered_locked.iter().cloned().collect();
+    assert_eq!(rendered_locked.len(), 13, "{rendered_locked:?}");
+    assert_eq!(
+        committed_locked_set, rendered_locked_set,
+        "the locked allowlist drifted"
+    );
+    let committed_set: BTreeSet<String> = committed_commands.iter().cloned().collect();
+    let rendered_set: BTreeSet<String> = rendered_commands.iter().cloned().collect();
+    assert_eq!(committed_commands.len(), committed_set.len());
+    assert_eq!(
+        rendered_commands.len(),
+        rendered_set.len(),
+        "a rendered command twice: {rendered_commands:?}"
+    );
+    assert!(
+        rendered_set.contains("op_start_app_unpin_prepare"),
+        "{rendered_set:?}"
+    );
+    let without_unpin = |names: &BTreeSet<String>| -> BTreeSet<String> {
+        names
+            .iter()
+            .filter(|name| *name != "op_start_app_unpin_prepare")
+            .cloned()
+            .collect()
+    };
+    let unpin_to_do = committed_set == without_unpin(&rendered_set);
+    let landed = committed_set == rendered_set;
+    assert!(
+        unpin_to_do || landed,
+        "the committed registry drifted: {committed_commands:?}"
+    );
+
+    // The approved outputs are written only when they differ from the
+    // committed bytes — a new type file may not exist yet, in which case it
+    // is simply written; an existing one is never rewritten when it already
+    // matches. Every other working file is left exactly as it is.
+    for output in approved {
+        let rendered = fs::read(tmp.path().join(output)).unwrap();
+        let committed = fs::read(dest.join(output)).unwrap_or_default();
+        if rendered != committed {
+            if let Some(parent) = dest.join(output).parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::copy(tmp.path().join(output), dest.join(output)).unwrap();
+        }
+    }
+
+    // Exactly the approved files are verified against the render, and
+    // nothing else is asserted about the tree.
+    for output in approved {
+        let rendered = fs::read(tmp.path().join(output)).unwrap();
+        let written = fs::read(dest.join(output)).unwrap();
+        assert_eq!(
+            rendered,
+            written,
+            "{}: committed bytes differ from the render",
+            output.display()
+        );
+    }
+}
 fn ts_config(dir: &Path) -> ts_rs::Config {
     ts_rs::Config::new()
         .with_out_dir(dir)
@@ -1858,6 +1985,14 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         // write's fact (the patch or the pin apply).
         AppRollbackForm, AppRollbackScope, AppRollbackDestination, AppRollbackPrepared,
         NoRollbackPlan, RollbackExecuted,
+        // WI-1123 roots the Unpin wire beside them: the three-choice form
+        // (the workload REQUIRED, unknown fields refused at the form), the
+        // prepare answer's dependency closure (the core prepare's typed
+        // refusals, with the object they name), and the confirmed
+        // execution's typed receipt with the ONE write's release fact
+        // (UnpinReleaseFact) and the stale-review refusal (NoUnpinExecution),
+        // each into its own file through the closure.
+        AppUnpinForm, AppUnpinPrepared, NoUnpinPlan, UnpinExecuted,
         // WI-1089 roots the Add wizard's LOCAL Generate wire beside them: the
         // request, the suggestions DTO (whose detection/confidence/choice
         // closure renders each into its own file), the held ready answer and

@@ -1654,6 +1654,168 @@ fn a_malformed_app_rollback_invocation_starts_nothing_and_the_parser_refuses_it(
     }
 }
 
+// The D.6 Unpin confirmation (WI-1123) through the same real path: the
+// registered command and the real ACL (the capability authorizes exactly the
+// MAIN window), the lock gate, the startup fence at the synchronous ticket
+// capture, and the exact argument shape as the typed validation boundary —
+// the REQUIRED workload (a placed sole choice included), unknown fields
+// refused at the form, an omitted or null child refused, a blank child never
+// a default selection. The existing operation lifecycle (op_subscribe /
+// op_cancel on the answer's OpId), never a second registry, never a
+// caller-supplied plan, and never a write outside op_execute — the measured
+// no-op and every refusal hold NOTHING runnable. The native prepare/execute
+// lifecycle over a REAL cluster transport is covered in
+// target_ops/app_unpin.rs's own tests.
+
+/// The full argument shape the command runs with: exactly the three
+/// user-facing choices, riding as `args`.
+fn unpin_args(target: &str) -> Value {
+    json!({
+        "args": {
+            "target": target,
+            "registration": "web-prod",
+            "workload": "web",
+        }
+    })
+}
+
+/// A main-window invocation through the real ACL starts the prepare the page
+/// follows: the answer is the OpId, and the subscription hears the operation's
+/// own terminal error — the named-target guard's store verdict (`ghost` holds
+/// no target), whole. No cluster was asked, no plan was held.
+#[test]
+fn the_app_unpin_prepare_starts_on_the_main_window_and_answers_the_store_s_verdict() {
+    let rig = rig_live_reads(lock_off());
+    let reply = invoke(&rig, "op_start_app_unpin_prepare", unpin_args("ghost"));
+    let Ok(op_id) = reply else {
+        panic!("the command refused a well-formed start: {reply:?}");
+    };
+    let id = op_id.as_u64().expect("the OpId is a bare number");
+    let events = follow_to_end(&rig, OpId(id));
+    assert!(
+        events.len() == 1,
+        "the operation said one thing, its error: {events:?}"
+    );
+    match events.first() {
+        Some(OpEvent::Failed { error }) => {
+            assert_eq!(
+                error.code.as_deref(),
+                Some("apprafter::target::not_found"),
+                "{error:?}"
+            );
+            assert_eq!(error.fields["name"], json!("ghost"), "{error:?}");
+        }
+        other => panic!("the operation ended otherwise than its own error: {other:?}"),
+    }
+    // The page may cancel the same opId; an ended one is no error.
+    assert_eq!(
+        invoke(&rig, "op_cancel", json!({ "opId": id })),
+        Ok(Value::Null)
+    );
+}
+
+/// A locked app refuses the application-unpin prepare before any body
+/// runs: the start is not on the locked allowlist, the gate answers the
+/// lock's own refusal, and no prepare runs and no plan is held behind a lock.
+#[test]
+fn a_locked_app_refuses_the_app_unpin_prepare_before_anything_runs() {
+    let rig = rig(Settings::default());
+    assert_eq!(
+        invoke(&rig, "lock_status", json!({})).unwrap()["locked"],
+        true
+    );
+    let reply = invoke(&rig, "op_start_app_unpin_prepare", unpin_args("prod"));
+    match reply {
+        Err(Value::Object(error)) => {
+            assert_eq!(error["code"], json!(errors::LOCKED), "{error:?}");
+        }
+        other => panic!("a locked app started an unpin prepare: {other:?}"),
+    }
+}
+
+/// A shape the command will never run is the command's own parser refusal —
+/// the typed form is the validation boundary — and it registers no
+/// operation. An omitted or null workload is NEVER a default selection, no
+/// namespace, manager, pin, annotation, identity or mode has a field to
+/// arrive in, and the whole form, whole, still starts one afterwards.
+#[test]
+fn a_malformed_app_unpin_invocation_starts_nothing_and_the_parser_refuses_it() {
+    let rig = rig_live_reads(lock_off());
+    let malformed = [
+        // No form object at all.
+        json!({}),
+        // A missing choice: target, registration and workload are all REQUIRED.
+        json!({ "args": { "registration": "web-prod", "workload": "web" } }),
+        json!({ "args": { "target": "prod", "workload": "web" } }),
+        // No workload: an omitted child is never a defaulted sole pick.
+        json!({ "args": { "target": "prod", "registration": "web-prod" } }),
+        // A null child is a refused argument, not an absent one.
+        json!({ "args": { "target": "prod", "registration": "web-prod", "workload": null } }),
+        // A workload that is not a string is not the command's shape.
+        json!({ "args": { "target": "prod", "registration": "web-prod", "workload": { "name": "web" } } }),
+        // No namespace, manager, old pin, annotations, identities or
+        // resolved mode from the page: every unknown FORM field is refused.
+        json!({ "args": { "target": "prod", "registration": "web-prod", "workload": "web", "namespace": "web-ns" } }),
+        json!({ "args": { "target": "prod", "registration": "web-prod", "workload": "web", "manager": "argocd" } }),
+        json!({ "args": { "target": "prod", "registration": "web-prod", "workload": "web", "pin": "repo@sha256:aaaa" } }),
+        json!({ "args": { "target": "prod", "registration": "web-prod", "workload": "web", "annotations": {} } }),
+        json!({ "args": { "target": "prod", "registration": "web-prod", "workload": "web", "uid": "u", "resourceVersion": "42" } }),
+    ];
+    for args in malformed {
+        match invoke(&rig, "op_start_app_unpin_prepare", args.clone()) {
+            Err(Value::String(error)) => {
+                assert!(
+                    error.contains("invalid args")
+                        && error.contains("command `op_start_app_unpin_prepare`"),
+                    "{args}: the command's own parser refuses: {error}"
+                );
+            }
+            other => panic!("{args}: a malformed shape started a prepare: {other:?}"),
+        }
+    }
+    assert_eq!(
+        invoke(&rig, "op_list", json!({})).unwrap(),
+        json!([]),
+        "no malformed shape registered anything"
+    );
+    // The whole form still starts one.
+    let reply = invoke(&rig, "op_start_app_unpin_prepare", unpin_args("ghost"));
+    assert!(
+        reply.is_ok(),
+        "a well-formed form is a well-formed start: {reply:?}"
+    );
+}
+
+/// The foreign-webview guard (the ACL's own, before the gate): the
+/// capability authorizes exactly the MAIN window, so another webview's
+/// invoke of the release prepare is refused with that capability's own
+/// answer — nothing started, nothing held.
+#[test]
+fn the_app_unpin_prepare_is_refused_from_a_foreign_webview_before_the_gate() {
+    let rig = rig(lock_off());
+    let foreign = WebviewWindowBuilder::new(&rig._app, "other", WebviewUrl::default())
+        .build()
+        .unwrap();
+    match invoke_on(&foreign, "op_start_app_unpin_prepare", unpin_args("prod")) {
+        Err(Value::String(error)) => {
+            assert!(
+                error.contains("not allowed on window") && error.contains("\"other\""),
+                "{error}"
+            );
+            assert!(
+                error.contains("allow-op-start-app-unpin-prepare"),
+                "the refusal is the operation's own capability: {error}"
+            );
+        }
+        other => panic!("the operation answered a foreign webview: {other:?}"),
+    }
+    assert_eq!(
+        invoke(&rig, "op_list", json!({})).unwrap(),
+        json!([]),
+        "the foreign window started nothing"
+    );
+}
+
 // The D.6 Add-wizard LOCAL Generate surface (WI-1089) through the same real
 // path: the registered commands and the real ACL (the capability authorizes
 // exactly the MAIN window), the lock gate, the dispatch's synchronous

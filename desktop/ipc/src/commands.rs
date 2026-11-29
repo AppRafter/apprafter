@@ -110,6 +110,21 @@ pub const COMMANDS: &[&str] = &[
     // gesture. Never on the locked allowlist: a rollback confirmation
     // belongs to the unlocked main window, like the reads beside it.
     "op_start_app_rollback_prepare",
+    // D.6 (WI-1123): the Unpin confirmation's prepare — the explicitly
+    // selected target, the selected row's exact metadata.name and the
+    // REQUIRED workload the row's drill-in named ride the arguments (a
+    // placed sole choice included), and NOTHING else is accepted (no
+    // namespace, no manager, no old pin, no annotations, no UID or
+    // resourceVersion, no resolved mode; unknown fields refused at the
+    // form, an omitted or null child refused, a blank child never a
+    // default selection). The typed answer holds the BOUNDED release
+    // review the page confirms once by its own op_execute — ONE guarded
+    // sparse apply, so it asks no destructive owner gesture — while the
+    // measured already-unpinned answer and every typed refusal complete
+    // the read holding NOTHING runnable. Never on the locked allowlist: a
+    // release confirmation belongs to the unlocked main window, like the
+    // reads beside it.
+    "op_start_app_unpin_prepare",
     // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the ONE shared
     // runtime detection of the chosen folder beside the shared registry's
     // closed choices (`add_scaffold_suggest`), and the local manifest

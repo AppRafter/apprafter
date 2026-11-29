@@ -2073,6 +2073,350 @@ describe('the application rollback prepare (D.6, WI-1116)', () => {
   });
 });
 
+describe('the application unpin prepare (D.6, WI-1123)', () => {
+  /** The full form, as the api sends it: `{ args: … }`, the exact three choices. */
+  const startUnpin = async (
+    overrides: Partial<Parameters<typeof api.opStartAppUnpinPrepare>[0]> = {},
+  ) =>
+    api.opStartAppUnpinPrepare({
+      target: 'prod-eu',
+      registration: 'api-prod',
+      workload: 'api',
+      ...overrides,
+    });
+
+  /** The typed finished outcome of operation `opId`, narrowed once. */
+  const finishedOf = async (opId: number) => {
+    const row = await untilEnded(opId);
+    expect(row.state).toBe('finished');
+    const { replay } = await api.opSubscribe(opId, new Channel<OpEvent>());
+    const finished = replay.find((event) => event.kind === 'finished');
+    if (finished?.kind !== 'finished')
+      throw new Error(`no finished event: ${JSON.stringify(replay)}`);
+    return finished.outcome;
+  };
+
+  /** The prepared answer of a started prepare, narrowed once. */
+  const preparedOf = async (
+    overrides: Partial<Parameters<typeof api.opStartAppUnpinPrepare>[0]> = {},
+  ) => {
+    const opId = await startUnpin(overrides);
+    const outcome = await finishedOf(opId);
+    if (outcome.status !== 'completed')
+      throw new Error(`the prepare failed: ${JSON.stringify(outcome)}`);
+    return outcome.result as {
+      prepare: string;
+      workload?: string;
+      namespace?: string;
+      why?: Record<string, unknown>;
+      plan?: {
+        opId: number;
+        class: string;
+        title: string;
+        target: string;
+        gesture: string;
+        changes: { kind: string; object: string; action: string; detail: string | null }[];
+      };
+    };
+  };
+
+  /** The held bounded plan off a ready answer. */
+  const readyPlan = async (
+    overrides: Partial<Parameters<typeof api.opStartAppUnpinPrepare>[0]> = {},
+  ) => {
+    const prepared = await preparedOf(overrides);
+    expect(prepared.prepare).toBe('ready');
+    return prepared.plan as {
+      opId: number;
+      class: string;
+      title: string;
+      target: string;
+      gesture: string;
+      changes: { kind: string; object: string; action: string; detail: string | null }[];
+    };
+  };
+
+  /** The WI-1120 readback of the demo workload's CR facts. */
+  const crFacts = async () => {
+    const envelope = await api.appStatus('prod-eu', 'api-prod', 'api', 901);
+    const { report } = envelope;
+    if (report?.registration !== 'found')
+      throw new Error(`expected the found registration: ${JSON.stringify(report)}`);
+    const selected = report.status.selected;
+    if (selected.selected !== 'read') {
+      throw new Error(`expected the workload read: ${JSON.stringify(selected)}`);
+    }
+    const cr = selected.detail.cr;
+    if (cr.cr !== 'found') throw new Error(`expected the found CR: ${JSON.stringify(cr)}`);
+    return cr;
+  };
+
+  test('a valid request holds a REAL bounded plan the engine runs ONCE with NO gesture, releasing the ONE demo pin — readback not_pinned beside the unchanged resolved image', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    // The demo's own pinned fact first: `api` holds its composed digest.
+    const before = await crFacts();
+    expect(before.pin).toEqual({
+      pin: 'pinned',
+      reference: 'ghcr.io/apprafter-demo/api@sha256:5f8a1c4e7b0d3f6a9c2e5b18d4f7a0c3e6b9d2f5',
+    });
+    const plan = await readyPlan();
+    expect(plan.class).toBe('bounded');
+    expect(plan.title).toBe("Un-pin workload 'api' of application 'api-prod'");
+    expect(plan.target).toBe('prod-eu');
+    expect(plan.gesture).toBe('none');
+    // The review: ONE row — the actual pin and the tag it resumes
+    // following, with the roll-forward warning named.
+    expect(plan.changes).toEqual([
+      {
+        kind: 'Application',
+        object: 'api',
+        action: 'update',
+        detail:
+          'namespace api — held at ghcr.io/apprafter-demo/api@sha256:5f8a1c4e7b0d3f6a9c2e5b18d4f7a0c3e6b9d2f5; releases the pin to follow ghcr.io/apprafter-demo/api:live again — may roll forward to whatever that now points at, within one reconcile',
+      },
+    ]);
+    // No gesture is asked: the plain execute runs it ONCE, answering the
+    // typed receipt — the release an ACCEPTED REQUEST, never a claim that
+    // the annotation disappeared or the images rolled forward.
+    const subscription = await api.opExecute(plan.opId, new Channel<OpEvent>());
+    expect(Number.isSafeInteger(subscription)).toBe(true);
+    const ran = await finishedOf(plan.opId);
+    if (ran.status !== 'completed') throw new Error(`the run failed: ${JSON.stringify(ran)}`);
+    expect(ran.result).toEqual({
+      unpin: 'released',
+      application: 'api-prod',
+      workload: 'api',
+      namespace: 'api',
+      release: { release: 'requested' },
+    });
+    // The readback: THIS workload's pin is the measured not-pinned, its
+    // resolved image UNCHANGED — the operator reconciles afterwards.
+    const after = await crFacts();
+    expect(after.pin).toEqual({ pin: 'not_pinned' });
+    expect(after.image).toEqual(before.image);
+    // One shot: the plan is spent; the second execute is plan_not_found —
+    // nothing further runs, nothing changes again.
+    await expect(api.opExecute(plan.opId, new Channel<OpEvent>())).rejects.toMatchObject({
+      error: { code: 'apprafter::desktop::plan_not_found' },
+    });
+    // The OTHER children were never touched: the measured-unpinned
+    // `api-worker` keeps its own fact.
+    const worker = await api.appStatus('prod-eu', 'api-prod', 'api-worker', 902);
+    const workerReport = foundReport(worker);
+    if (workerReport.status.selected.selected !== 'read') {
+      throw new Error(
+        `expected the workload read: ${JSON.stringify(workerReport.status.selected)}`,
+      );
+    }
+    expect(workerReport.status.selected.detail.cr).toEqual({
+      cr: 'found',
+      phase: 'Ready',
+      pin: { pin: 'not_pinned' },
+    });
+  });
+
+  test('a second prepared handle whose pin another confirmed run released answers the measured already_unpinned receipt, never a second release', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    // Two handles over the SAME pin: the first confirmed run releases it,
+    // the second's run re-resolves the fact at its own door and answers
+    // the honest no-op receipt — the generated UnpinExecuted, no `at`,
+    // never a second "requested".
+    const first = await readyPlan();
+    const second = await readyPlan();
+    await api.opExecute(first.opId, new Channel<OpEvent>());
+    const ran = await finishedOf(first.opId);
+    if (ran.status !== 'completed') throw new Error(`the run failed: ${JSON.stringify(ran)}`);
+    expect(ran.result).toEqual({
+      unpin: 'released',
+      application: 'api-prod',
+      workload: 'api',
+      namespace: 'api',
+      release: { release: 'requested' },
+    });
+    await api.opExecute(second.opId, new Channel<OpEvent>());
+    const settled = await finishedOf(second.opId);
+    if (settled.status !== 'completed')
+      throw new Error(`the run failed: ${JSON.stringify(settled)}`);
+    expect(settled.result).toEqual({
+      unpin: 'already_unpinned',
+      application: 'api-prod',
+      workload: 'api',
+      namespace: 'api',
+    });
+    const after = await crFacts();
+    expect(after.pin).toEqual({ pin: 'not_pinned' });
+    expect(after.image).toEqual({
+      tag: 'ghcr.io/apprafter-demo/api:live',
+      resolved: 'ghcr.io/apprafter-demo/api@sha256:5f8a1c4e7b0d3f6a9c2e5b18d4f7a0c3e6b9d2f5',
+    });
+  });
+
+  test('the demo measured-unpinned workload answers already_unpinned — no handle, nothing runnable', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    // `api-worker` records the MEASURED not-pinned fact: the CR was read,
+    // there is nothing to release, and NO plan exists — the answer holds
+    // no plan to confirm, so no op id is ever runnable.
+    const answer = await preparedOf({ workload: 'api-worker' });
+    expect(answer).toEqual({
+      prepare: 'already_unpinned',
+      workload: 'api-worker',
+      namespace: 'api',
+    });
+    expect(answer.plan).toBeUndefined();
+    const plan = await api.opList();
+    expect(plan.every((row) => row.state !== 'running')).toBe(true);
+  });
+
+  test('unmeasured data is not proof of a no-pin: a workload with no recorded fact is the typed unresolvable refusal', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    // `web` records NO pin fact at all: the pin state is UNMEASURED —
+    // fail closed, holding nothing, never an already_unpinned claim.
+    const answer = await preparedOf({ registration: 'web-prod', workload: 'web' });
+    expect(answer).toEqual({
+      prepare: 'refused',
+      why: { why: 'unresolvable_pin_ownership', workload: 'web' },
+    });
+    expect(answer.plan).toBeUndefined();
+    const plan = await api.opList();
+    expect(plan.every((row) => row.state !== 'running')).toBe(true);
+  });
+
+  test('typed refusals hold nothing: a missing registration, an unknown workload, a blank child as typed', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const missing = await preparedOf({ registration: 'ghost-app' });
+    expect(missing).toEqual({
+      prepare: 'refused',
+      why: { why: 'missing', selected: 'ghost-app' },
+    });
+    const unknown = await preparedOf({ workload: 'ghost' });
+    expect(unknown).toEqual({
+      prepare: 'refused',
+      why: {
+        why: 'unknown_workload',
+        asked: 'ghost',
+        available: ['api', 'api-worker', 'api-cron'],
+      },
+    });
+    // A blank child answers as typed — the core's own refusal, never a
+    // defaulted sole pick.
+    const blank = await preparedOf({ workload: '   ' });
+    expect(blank).toEqual({
+      prepare: 'refused',
+      why: {
+        why: 'unknown_workload',
+        asked: '   ',
+        available: ['api', 'api-worker', 'api-cron'],
+      },
+    });
+    const plan = await api.opList();
+    expect(plan.every((row) => row.state !== 'running')).toBe(true);
+  });
+
+  test('discard leaves nothing runnable — the bounded confirm cannot write behind it', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    // Dismissed: the confirm cannot run behind a dismiss.
+    const dismissed = await readyPlan();
+    await api.opDiscard(dismissed.opId);
+    await expect(api.opExecute(dismissed.opId, new Channel<OpEvent>())).rejects.toMatchObject({
+      error: { code: 'apprafter::desktop::plan_not_found' },
+    });
+    // The demo pin is exactly where it was: nothing released behind the
+    // discard.
+    expect((await crFacts()).pin).toEqual({
+      pin: 'pinned',
+      reference: 'ghcr.io/apprafter-demo/api@sha256:5f8a1c4e7b0d3f6a9c2e5b18d4f7a0c3e6b9d2f5',
+    });
+    const plan = await api.opList();
+    expect(plan.every((row) => row.state !== 'running')).toBe(true);
+  });
+
+  test('a target the store does not hold answers an OpId and fails with its own verdict', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const opId = await startUnpin({ target: 'ghost' });
+    const row = await untilEnded(opId);
+    expect(row.state).toBe('failed');
+    const { replay } = await api.opSubscribe(opId, new Channel<OpEvent>());
+    const failed = replay.find((event) => event.kind === 'failed');
+    if (failed?.kind !== 'failed') throw new Error('no failed event');
+    expect(failed.error.code).toBe('apprafter::target::not_found');
+  });
+
+  test('a mistyped form is refused as its arguments and starts nothing', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const before = (await api.opList()).length;
+    const malformed = [
+      // No form object at all.
+      {},
+      // Every choice is REQUIRED — the workload is never defaulted.
+      { args: { target: 'prod-eu', registration: 'api-prod' } },
+      { args: { target: 'prod-eu', workload: 'api' } },
+      // A null child is a refused argument, not an absent one.
+      { args: { target: 'prod-eu', registration: 'api-prod', workload: null } },
+      // A workload that is not a string is not the command's shape.
+      { args: { target: 'prod-eu', registration: 'api-prod', workload: { name: 'api' } } },
+      // No namespace, manager, pin, annotations, identities or modes from
+      // the page: every unknown FORM field is refused.
+      { args: { target: 'prod-eu', registration: 'api-prod', workload: 'api', namespace: 'api' } },
+      { args: { target: 'prod-eu', registration: 'api-prod', workload: 'api', pin: 'repo@x' } },
+      {
+        args: {
+          target: 'prod-eu',
+          registration: 'api-prod',
+          workload: 'api',
+          uid: 'u',
+          resourceVersion: '42',
+        },
+      },
+    ] as unknown as Parameters<typeof api.opStartAppUnpinPrepare>[0][];
+    for (const form of malformed) {
+      await expect(api.opStartAppUnpinPrepare(form)).rejects.toMatchObject({
+        error: { code: null },
+      });
+    }
+    expect((await api.opList()).length).toBe(before);
+  });
+
+  test('a fresh install re-seeds the demo facts: a released pin is pinned again, whatever ran before', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    // Release the demo pin in THIS install.
+    const plan = await readyPlan();
+    await api.opExecute(plan.opId, new Channel<OpEvent>());
+    const ran = await finishedOf(plan.opId);
+    if (ran.status !== 'completed') throw new Error(`the run failed: ${JSON.stringify(ran)}`);
+    expect((await crFacts()).pin).toEqual({ pin: 'not_pinned' });
+    // A fresh install re-seeds from the immutable table: pinned again,
+    // ordering-independent — no test can pollute another's demo.
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    expect((await crFacts()).pin).toEqual({
+      pin: 'pinned',
+      reference: 'ghcr.io/apprafter-demo/api@sha256:5f8a1c4e7b0d3f6a9c2e5b18d4f7a0c3e6b9d2f5',
+    });
+    // And the neighbour child never moved: measured-unpinned throughout.
+    const worker = await api.appStatus('prod-eu', 'api-prod', 'api-worker', 903);
+    const workerReport = foundReport(worker);
+    if (workerReport.status.selected.selected !== 'read') {
+      throw new Error(
+        `expected the workload read: ${JSON.stringify(workerReport.status.selected)}`,
+      );
+    }
+    expect(workerReport.status.selected.detail.cr).toEqual({
+      cr: 'found',
+      phase: 'Ready',
+      pin: { pin: 'not_pinned' },
+    });
+  });
+});
+
 describe('the local scaffold surface (D.6, WI-1089)', () => {
   /** The wizard's choices over the demo checkout. */
   const form = {

@@ -30,7 +30,7 @@ use apprafter_core::top::TopRead;
 use apprafter_core::{SecretString, UiError};
 use apprafter_desktop_ipc::{
     AddSourceRead, AppAddForm, AppInfo, AppRemoveForm, AppRestartForm, AppRollbackForm,
-    CatalogueSourceArg, DraftId, InboxId, InboxItem, LiveRead, LocalScaffoldArgs,
+    AppUnpinForm, CatalogueSourceArg, DraftId, InboxId, InboxItem, LiveRead, LocalScaffoldArgs,
     LocalScaffoldPlanned, LocalScaffoldSuggestions, LockOffPlan, LockOnPlan, LockSectionInfo,
     LockState, NoticePermission, NoticePermissionIntroduction, NoticePermissionOutcome,
     NotifierInfo, OpEvent, OpId, OpSummary, PlanView, ReadId, Settings, Subscribed, SubscriptionId,
@@ -902,6 +902,39 @@ pub fn op_start_app_rollback_prepare(
     args: AppRollbackForm,
 ) -> Result<OpId, UiError> {
     target_ops::start_app_rollback_prepare(&shell, args)
+}
+
+/// Prepare the Unpin confirmation's bounded release review on one exact
+/// named target (D.6, WI-1123); the page follows the answer's OpId
+/// (`op_subscribe`) and the typed `AppUnpinPrepared` it completes with — a
+/// held BOUNDED review (`ready`) the page confirms ONCE by its own
+/// `op_execute` (no destructive owner gesture: a release is ONE
+/// identity-guarded sparse apply), the measured `already_unpinned` no-op, or
+/// the core's typed refusal — and only a `ready` answer holds anything
+/// runnable. The arguments are exactly the three user-facing choices
+/// ([`AppUnpinForm`]): the explicitly selected target, the selected row's
+/// exact `metadata.name`, and the REQUIRED workload the row's drill-in named
+/// (a placed sole choice included). Nothing else is accepted — no namespace,
+/// no manager, no old pin, no annotations, no UID or resourceVersion, and no
+/// resolved mode crosses in; an omitted or null workload is a refused
+/// argument, a blank one is the core prepare's own typed refusal, and the
+/// whole validated payload stays in Rust under the held plan's one OpId.
+/// The executor runs only the accepted WI-1121 core door over the access the
+/// prepare opened; its typed receipt crosses whole — the release REQUESTED
+/// (a lost reply the truthful `unknown`, never claimed pruned or
+/// reconciled), the fresh read's measured no-pin, or the stale-review
+/// refusal. SYNCHRONOUS, the same one-step capture-and-registration as
+/// [`op_start_app_rollback_prepare`]: the foreground admission ticket is
+/// captured here and rechecked by the executor on both sides of the plan's
+/// hold, so a lock or a cancel that lands mid-prepare holds nothing.
+/// Unlocked main window only: the gate refuses it locked, and the
+/// capability (`main.json5`) authorizes exactly the MAIN window.
+#[tauri::command]
+pub fn op_start_app_unpin_prepare(
+    shell: ShellState<'_>,
+    args: AppUnpinForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_app_unpin_prepare(&shell, args)
 }
 
 // D.6 (WI-1089): the Add wizard's LOCAL Generate surface. Both are ASYNC and

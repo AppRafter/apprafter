@@ -321,6 +321,22 @@ describe('each function sends its command with camelCase arguments', () => {
         },
       },
     ],
+    opStartAppUnpinPrepare: [
+      () =>
+        api.opStartAppUnpinPrepare({
+          target: 'prod-eu',
+          registration: 'api-prod',
+          workload: 'api',
+        }),
+      'op_start_app_unpin_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          registration: 'api-prod',
+          workload: 'api',
+        },
+      },
+    ],
     addScaffoldSuggest: [
       () => api.addScaffoldSuggest('/picked/landing', 307),
       'add_scaffold_suggest',

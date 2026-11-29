@@ -11,6 +11,7 @@ import type { AppListRow } from './generated/AppListRow';
 import type { AppRemoveForm } from './generated/AppRemoveForm';
 import type { AppRestartForm } from './generated/AppRestartForm';
 import type { AppRollbackForm } from './generated/AppRollbackForm';
+import type { AppUnpinForm } from './generated/AppUnpinForm';
 import type { CatalogueSourceArg } from './generated/CatalogueSourceArg';
 import type { COMMANDS } from './generated/commands';
 import type { DraftId } from './generated/DraftId';
@@ -143,6 +144,15 @@ export const API_COMMANDS = [
   // by opExecute — one conditional patch or one pin apply, so no
   // destructive gesture is asked.
   'op_start_app_rollback_prepare',
+  // D.6 (WI-1123): the Unpin confirmation's prepare — the three
+  // user-facing choices ride as `args` (the workload REQUIRED, never
+  // defaulted; an omitted or null child is a refused argument and a blank
+  // one the core's typed refusal), the answer's OpId is followed to the
+  // typed AppUnpinPrepared, and a ready answer's held BOUNDED plan runs
+  // once by opExecute — ONE guarded sparse apply, so no destructive
+  // gesture is asked; the measured no-op and every refusal hold nothing
+  // runnable.
+  'op_start_app_unpin_prepare',
   // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the one shared
   // runtime detection of the chosen folder beside the registry's closed
   // choices, and the local manifest preparation holding the reviewed
@@ -531,6 +541,30 @@ export const opStartAppRestartPrepare = (args: AppRestartForm) =>
  */
 export const opStartAppRollbackPrepare = (args: AppRollbackForm) =>
   call<OpId>('op_start_app_rollback_prepare', { args });
+/**
+ * Prepare the Unpin confirmation's reviewed release on one exact named
+ * target (D.6, WI-1123): the operation lifecycle — the answer is the OpId
+ * to follow with `opSubscribe`; its finished outcome carries the typed
+ * `AppUnpinPrepared` (generated/AppUnpinPrepared): `ready` holds the
+ * BOUNDED release review the page confirms ONCE by `opExecute` on
+ * `plan.opId` — ONE identity-guarded sparse apply, so its `gesture` is
+ * `none` and no owner password is asked; `already_unpinned` is the
+ * measured no-op — the checked workload and namespace, nothing runnable,
+ * no handle —; and `refused` is the core's typed why. The arguments are
+ * exactly the three user-facing choices (generated/AppUnpinForm): the
+ * explicitly selected target, the selected row's exact `metadata.name`,
+ * and the REQUIRED workload the row's drill-in named (a placed sole
+ * choice included) — an omitted or null child is a refused argument, and
+ * a blank one is the core's typed refusal, never a defaulted sole pick.
+ * No namespace, no manager, no old pin, no annotations, no UID, no
+ * resourceVersion and no resolved mode exists on this wire; the whole
+ * validated payload stays under the held plan's one OpId. A receipt names
+ * the write's fact — the release REQUESTED, a lost reply honestly
+ * `unknown` — and never a claim that the annotation disappeared or the
+ * images rolled forward.
+ */
+export const opStartAppUnpinPrepare = (args: AppUnpinForm) =>
+  call<OpId>('op_start_app_unpin_prepare', { args });
 /**
  * The Add wizard's ONE shared runtime detection of the chosen folder beside
  * the shared registry's closed choices (D.6, WI-1089): what the folder's own

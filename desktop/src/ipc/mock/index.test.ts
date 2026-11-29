@@ -149,6 +149,12 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
         scope: { scope: 'registration' },
         destination: { to: 'previous' },
       }),
+    op_start_app_unpin_prepare: () =>
+      api.opStartAppUnpinPrepare({
+        target: 'prod-eu',
+        registration: 'api-prod',
+        workload: 'api',
+      }),
     add_scaffold_suggest: () => api.addScaffoldSuggest('/picked/landing', 307),
     add_scaffold_prepare: () =>
       api.addScaffoldPrepare(

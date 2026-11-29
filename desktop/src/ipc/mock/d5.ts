@@ -47,6 +47,7 @@ import type { UiError } from '../generated/UiError';
 import type { WorkloadDetail } from '../generated/WorkloadDetail';
 import type { WorkloadRef } from '../generated/WorkloadRef';
 import { appRollbackAnswer, appRollbackArgsOf, ROLLBACKS } from './app-rollback';
+import { appUnpinAnswer, appUnpinArgsOf, type PinFact } from './app-unpin';
 import {
   type NodeFixtureId,
   nodeOutcome,
@@ -135,7 +136,8 @@ export interface MockD5 {
       | 'app-add-start'
       | 'app-remove-start'
       | 'app-restart-start'
-      | 'app-rollback-start';
+      | 'app-rollback-start'
+      | 'app-unpin-start';
     id: string;
   }[];
   /** Which read kinds wait for the harness instead of answering on their macrotask. */
@@ -150,6 +152,14 @@ export interface MockD5 {
   readonly inbox: InboxItem[];
   /** The next inbox id, for a demo append. */
   nextInboxId: number;
+  /**
+   * This install's live pin facts (WI-1123), keyed by exact
+   * target + namespace + workload and seeded fresh from the immutable
+   * `CR_FACTS` table at every install: the Unpin wire's releases move
+   * exactly one entry here, and the WI-1120 status readback reads the same
+   * map, so the two surfaces always agree.
+   */
+  readonly pins: Map<string, ImagePin>;
 }
 
 /** One held-or-running read: its cancel trip, and the harness's settle. */
@@ -466,7 +476,10 @@ const PODS: Record<string, PodFact[]> = {
  * The drill-in's per-workload CR facts beyond the phase (WI-1120): the image-pin
  * annotation and the observed image facts, only where the demo records them. A workload
  * this table does not name answers exactly the old CR shape — absent facts unavailable,
- * never "not pinned".
+ * never "not pinned". IMMUTABLE SEED DATA: it is never mutated — the Unpin wire's
+ * releases (WI-1123) live in each install's own `pins` state, seeded from this table by
+ * exact target + namespace + workload, so a fresh install starts pinned again and the
+ * unpin and the WI-1120 readback always read the same live facts.
  */
 const CR_FACTS: Partial<Record<string, { pin?: ImagePin; image?: ImageStatus }>> = {
   api: {
@@ -479,14 +492,60 @@ const CR_FACTS: Partial<Record<string, { pin?: ImagePin; image?: ImageStatus }>>
       resolved: 'ghcr.io/apprafter-demo/api@sha256:5f8a1c4e7b0d3f6a9c2e5b18d4f7a0c3e6b9d2f5',
     },
   },
+  // The measured-unpinned case (WI-1123): the CR fact the demo records so a
+  // no-pin answer is MEASURED — `already_unpinned`, no handle — while a
+  // workload with NO recorded fact stays unmeasured (never proof of a no-pin).
+  'api-worker': {
+    pin: { pin: 'not_pinned' },
+  },
 };
 
-/** The drill-in's two child reads for one known workload ref (WI-1056's shape). */
-const workloadDetail = (ref: WorkloadRef): WorkloadDetail => ({
-  workload: structuredClone(ref),
-  cr: { cr: 'found', phase: 'Ready', ...(CR_FACTS[ref.name] ?? {}) },
-  pods: { kind: 'listed', pods: structuredClone(PODS[ref.name] ?? []) },
-});
+/**
+ * One install's live pin state's exact address: target + namespace + workload,
+ * so a release moves exactly one demo workload's fact and every other target
+ * and child is untouched.
+ */
+const pinKey = (target: string, namespace: string, workload: string): string =>
+  `${target}\u0000${namespace}\u0000${workload}`;
+
+/** Each install's live pin state, seeded fresh from the immutable table. */
+const seedPins = (): Map<string, ImagePin> => {
+  const pins = new Map<string, ImagePin>();
+  for (const [target, registrations] of Object.entries(REGISTRATIONS)) {
+    for (const registration of Object.values(registrations)) {
+      for (const ref of registration.workloads) {
+        if (ref.namespace === null) continue;
+        const facts = CR_FACTS[ref.name];
+        if (facts?.pin !== undefined) {
+          pins.set(pinKey(target, ref.namespace, ref.name), structuredClone(facts.pin));
+        }
+      }
+    }
+  }
+  return pins;
+};
+
+/** The drill-in's two child reads for one known workload ref (WI-1056's shape). The
+ * CR's pin fact is THIS install's live one (WI-1123), never the immutable seed. */
+const workloadDetail = (
+  target: string,
+  ref: WorkloadRef,
+  pins: Map<string, ImagePin>,
+): WorkloadDetail => {
+  const facts = CR_FACTS[ref.name] ?? {};
+  const pin =
+    ref.namespace === null ? undefined : pins.get(pinKey(target, ref.namespace, ref.name));
+  return {
+    workload: structuredClone(ref),
+    cr: {
+      cr: 'found',
+      phase: 'Ready',
+      ...(pin !== undefined && { pin }),
+      ...(facts.image !== undefined && { image: facts.image }),
+    },
+    pods: { kind: 'listed', pods: structuredClone(PODS[ref.name] ?? []) },
+  };
+};
 
 /**
  * The read's whole typed answer for one selector triple (WI-1057): the pick is the
@@ -498,6 +557,7 @@ const registrationAnswer = (
   target: string,
   registration: string,
   workload: string | null,
+  pins: Map<string, ImagePin>,
 ): NamedRegistration => {
   const demo = REGISTRATIONS[target]?.[registration];
   const demoRow = APP_ROWS[target]?.find((candidate) => candidate.name === registration);
@@ -519,7 +579,7 @@ const registrationAnswer = (
             selected: 'not_asked',
             why: { why: 'unknown_workload', asked: picked, available: names },
           }
-        : { selected: 'read', detail: workloadDetail(ref) };
+        : { selected: 'read', detail: workloadDetail(target, ref, pins) };
   }
   return {
     registration: 'found',
@@ -1296,6 +1356,7 @@ export function d5Handlers(
     toggles: new Map(),
     inbox: demoInbox(),
     nextInboxId: 3,
+    pins: seedPins(),
   };
   current = d5;
 
@@ -1342,7 +1403,7 @@ export function d5Handlers(
         args,
         (_cases, target) => ({
           reach: { status: 'reached' },
-          report: registrationAnswer(target, selectors.registration, selectors.workload),
+          report: registrationAnswer(target, selectors.registration, selectors.workload, d5.pins),
           at: D5_FIXTURES.at,
         }),
         'app-status',
@@ -1920,6 +1981,86 @@ export function d5Handlers(
       const opId = engine.startRead(`Roll back application · ${form.registration}`, form.target, {
         end: () => {
           if (answer.prepare === 'refused') {
+            return { result: answer as unknown as JsonValue };
+          }
+          const plan = engine.registerPlan(answer.review, {
+            end: () => answer.run() as unknown as { result: JsonValue },
+          });
+          return { result: { prepare: 'ready', plan } as unknown as JsonValue };
+        },
+      });
+      return traced(opId);
+    },
+    // The Unpin confirmation's prepare (WI-1123), behind the same gate —
+    // the demo answers from THIS INSTALL'S live pin facts (app-unpin.ts),
+    // never with a cluster: a target the store does not hold ANSWERS an
+    // OpId and fails with the store's own refusal; an unknown workload is
+    // the completed typed `refused`/`unknown_workload`; a workload with no
+    // recorded pin fact is UNMEASURED — the typed
+    // `refused`/`unresolvable_pin_ownership`, never proof of a no-pin; the
+    // measured not-pinned `api-worker` is the completed
+    // `already_unpinned` no-op — NO plan, no handle, nothing runnable.
+    // The pinned `api` reviews the REAL release, held as a REAL BOUNDED
+    // plan in this same engine — class `bounded`, so `op_execute` asks NO
+    // destructive gesture and its run re-resolves the fact at its own
+    // door: a handle held beside another confirmed release answers the
+    // honest `already_unpinned` receipt, never a second release, and the
+    // ONE release moves exactly THIS target + namespace + workload's fact
+    // (the WI-1120 readback then answers `not_pinned` beside the UNCHANGED
+    // resolved image — the operator reconciles afterwards, and the demo
+    // says so by never moving it). The receipt is the generated
+    // UnpinExecuted — the release an ACCEPTED REQUEST, never a claim that
+    // the annotation disappeared or the images rolled forward. A discard,
+    // a cancel, a lock or a second dispatch makes a held plan
+    // plan_not_found: nothing runs, exactly as the engine does. A fresh
+    // install re-seeds the facts from the immutable table, so every test
+    // starts pinned again whatever its order. All three choices are
+    // REQUIRED as Rust's serde requires them, so a mistyped form is
+    // refused as its arguments and starts nothing.
+    op_start_app_unpin_prepare: (args) => {
+      const parsed = appUnpinArgsOf(args);
+      if ('invalid' in parsed) return Promise.reject(parsed.invalid);
+      const form = parsed.args;
+      const traced = (opId: number) => {
+        d5.trace.push({ kind: 'app-unpin-start', id: String(opId) });
+        return Promise.resolve(opId);
+      };
+      if (routedCasesOf(d5, store, form.target) === null) {
+        const opId = engine.startRead(`Un-pin workload · ${form.workload}`, form.target, {
+          end: () => ({ error: storeRefused(store, form.target) }),
+        });
+        return traced(opId);
+      }
+      const demo = REGISTRATIONS[form.target]?.[form.registration];
+      const pinOf = (target: string, namespace: string, workload: string): PinFact => {
+        const fact = d5.pins.get(pinKey(target, namespace, workload));
+        if (fact === undefined || fact.pin === 'malformed') return { measured: 'unmeasured' };
+        if (fact.pin === 'not_pinned') return { measured: 'not_pinned' };
+        return {
+          measured: 'pinned',
+          pin: {
+            reference: fact.reference,
+            tag: CR_FACTS[workload]?.image?.tag ?? null,
+          },
+        };
+      };
+      const answer =
+        demo === undefined
+          ? {
+              prepare: 'refused' as const,
+              why: { why: 'missing', selected: form.registration },
+            }
+          : appUnpinAnswer(
+              form,
+              demo.workloads,
+              (target, namespace, workload) => pinOf(target, namespace, workload),
+              (target, namespace, workload) => {
+                d5.pins.set(pinKey(target, namespace, workload), { pin: 'not_pinned' });
+              },
+            );
+      const opId = engine.startRead(`Un-pin workload · ${form.workload}`, form.target, {
+        end: () => {
+          if (answer.prepare !== 'ready') {
             return { result: answer as unknown as JsonValue };
           }
           const plan = engine.registerPlan(answer.review, {

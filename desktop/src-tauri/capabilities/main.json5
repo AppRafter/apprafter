@@ -192,6 +192,15 @@
     // manager, manifest, identity, pin reference or resolved-mode permission
     // is granted here, only this one app command.
     "allow-op-start-app-rollback-prepare",
+    // D.6 (WI-1123): the Unpin confirmation's prepare on one exact named
+    // target — the same existing operation lifecycle in the unlocked MAIN
+    // window. The typed answer holds the BOUNDED release review the page
+    // confirms once by `op_execute`; a release is ONE guarded sparse apply,
+    // so it asks no destructive owner gesture, while the measured no-op and
+    // every typed refusal hold nothing runnable. No namespace, manager, pin
+    // value, annotation, identity or resolved-mode permission is granted
+    // here, only this one app command.
+    "allow-op-start-app-unpin-prepare",
     // D.6 (WI-1089): the Add wizard's LOCAL Generate surface in the unlocked
     // MAIN window — the one shared runtime detection of the chosen folder
     // beside the registry's closed choices, and the local manifest

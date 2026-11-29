@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
 // WI-664 holds the D.5 contracts to the generated wire facts they sit on: the four frozen event
-// names, and the active command surface (71 registered, 13 allowed while locked since
-// WI-1116's Rollback prepare joined WI-1110's Restart prepare, which
+// names, and the active command surface (72 registered, 13 allowed while locked since
+// WI-1123's Unpin prepare joined WI-1116's Rollback prepare, which
+// joined WI-1110's Restart prepare, which
 // joined WI-1099's Remove prepare, which
 // joined WI-1089's local Generate surface, which
 // joined WI-1085's registration prepare,
@@ -54,10 +55,10 @@ test('the four frozen D5 event names are exactly the generated frozen ones', () 
   ]);
 });
 
-// WI-1116's Rollback prepare joined the surface: 71 registered, 13 allowed
+// WI-1123's Unpin prepare joined the surface: 72 registered, 13 allowed
 // while locked.
-test('the generated surface is 71 commands with 13 locked, and holds exactly the ten D5 commands — none answered while locked', () => {
-  expect(COMMANDS).toHaveLength(71);
+test('the generated surface is 72 commands with 13 locked, and holds exactly the ten D5 commands — none answered while locked', () => {
+  expect(COMMANDS).toHaveLength(72);
   expect(ALLOWED_WHILE_LOCKED).toHaveLength(13);
   for (const command of D5_COMMANDS) {
     expect(COMMANDS, command).toContain(command);
@@ -122,6 +123,16 @@ test('the generated surface is 71 commands with 13 locked, and holds exactly the
   expect(COMMANDS, 'op_start_app_rollback_prepare').toContain('op_start_app_rollback_prepare');
   expect(ALLOWED_WHILE_LOCKED, 'op_start_app_rollback_prepare').not.toContain(
     'op_start_app_rollback_prepare',
+  );
+  // The Unpin confirmation's prepare (WI-1123, the same operation
+  // lifecycle): the three user-facing choices ride as `args` (the
+  // workload REQUIRED, never defaulted), the typed answer holds the
+  // BOUNDED release review the page confirms once — no destructive
+  // gesture — while the measured no-op and every refusal hold nothing
+  // runnable; registered beside the reads, never answered while locked.
+  expect(COMMANDS, 'op_start_app_unpin_prepare').toContain('op_start_app_unpin_prepare');
+  expect(ALLOWED_WHILE_LOCKED, 'op_start_app_unpin_prepare').not.toContain(
+    'op_start_app_unpin_prepare',
   );
 });
 
