@@ -234,6 +234,38 @@ pub enum KubePinApplied {
     Unknown,
 }
 
+/// What one release server-side apply answered (WI-1121) — the same rule
+/// as [`KubePinApplied`], for the SAME sparse apply shape with the pin
+/// body's annotations left EMPTY: the release apply prunes exactly what the
+/// pin manager's MAIN `Apply` entry owned. `Released` is the apiserver's
+/// acceptance of the release — the ownership change REQUESTED; whether the
+/// annotation is gone and whether the workload rolls forward is the
+/// operator's reconcile to show afterwards, and no arm claims either.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "pin", rename_all = "snake_case")]
+pub enum KubePinReleased {
+    /// kubectl exited 0: the apiserver accepted the guarded release apply
+    /// under the pin manager, the document's metadata preconditions binding
+    /// the acceptance to the reviewed identity where the server honors
+    /// them. The release is REQUESTED — never claimed as the annotation
+    /// being gone or the workload having moved.
+    Released,
+    /// The apiserver's definitive 409 — the document's identity guards
+    /// refused: the CR under that name does not carry the reviewed uid and
+    /// resourceVersion. NOTHING was applied; never retried, never re-sent
+    /// name-only.
+    Conflict,
+    /// The apiserver refused BEFORE any commit: the classified kind alone —
+    /// no server text. Nothing was applied.
+    Refused {
+        /// The classified kind.
+        kind: KubeErrorKind,
+    },
+    /// Dispatched, no definitive verdict: whether the release landed is NOT
+    /// known. Truthfully ambiguous, never retried.
+    Unknown,
+}
+
 /// The Rollback write seam (WI-1114): the ONLY two writes a confirmed
 /// rollback executor may ask — the one conditional `targetRevision` patch
 /// and the one pin server-side apply [`KubectlKube`] owns, inverted behind a
@@ -323,6 +355,46 @@ impl KubeRollbackWrite for KubectlKube {
     }
 }
 
+/// The confirmed unpin's write seam (WI-1121): the ONE write a confirmed
+/// unpin executor may ask — the one release server-side apply
+/// [`KubectlKube`] owns, inverted behind a trait so the orchestration can
+/// be tested over a recording substitute without growing a second
+/// transport. The only shipping implementation is [`KubectlKube`]; nothing
+/// here widens what may be asked (arbitrary resources, managers, bodies, a
+/// pin placement, a create or a retry stay impossible). It extends
+/// [`Kube`] because the confirmed execute also READS: the reviewed release
+/// is freshly re-verified through the same seam before the write, and the
+/// identity the write carries is the JUST-RE-VERIFIED answer's own.
+pub trait KubeUnpinWrite: Kube {
+    /// Send the ONE release server-side apply to the named workload CR —
+    /// [`KubectlKube::apply_workload_unpin`]'s contract, unchanged. The
+    /// sparse pin body's EMPTY annotations arrive through the shared
+    /// builder plus the identity guards, under the ONE pin manager; the
+    /// caller holds uid/resourceVersion from the reads it JUST re-verified,
+    /// and answers for the sparse-apply ownership proof before it calls.
+    fn apply_workload_unpin(
+        &self,
+        name: &str,
+        namespace: &str,
+        uid: &str,
+        resource_version: &str,
+        cancel: &CancellationToken,
+    ) -> CoreResult<KubePinReleased>;
+}
+
+impl KubeUnpinWrite for KubectlKube {
+    fn apply_workload_unpin(
+        &self,
+        name: &str,
+        namespace: &str,
+        uid: &str,
+        resource_version: &str,
+        cancel: &CancellationToken,
+    ) -> CoreResult<KubePinReleased> {
+        KubectlKube::apply_workload_unpin(self, name, namespace, uid, resource_version, cancel)
+    }
+}
+
 impl KubectlKube {
     /// The conditional `targetRevision` patch (WI-1114): ONE merge patch of
     /// the shared WI-1109 builder's body — `spec.source.targetRevision` and
@@ -398,6 +470,41 @@ impl KubectlKube {
         match self.run_write(&bytes, pin_apply_args, cancel)? {
             Some(out) => Ok(applied_of(&out)),
             None => Ok(KubePinApplied::Unknown),
+        }
+    }
+
+    /// The release apply (WI-1121): ONE server-side apply of the shared
+    /// builder's sparse body with the pin left OFF
+    /// ([`pin_manifest(name, namespace, None)`](crate::apps::rollback::
+    /// pin_manifest)) — EMPTY annotations and NOTHING else — to the named
+    /// workload's `apprafter.io/Application` CR under the ONE pin manager
+    /// ([`APPRAFTER_CLI_PIN_FIELD_MANAGER`]), with the SAME identity guards
+    /// carried in the document (SSA reads them as preconditions and strips
+    /// them before ownership is computed, so the manager ends owning
+    /// nothing: exactly what it owned of the pin is pruned). No timestamp,
+    /// no reference, no second field: a body that carried one would make
+    /// this manager an owner of it too. The name, uid, resourceVersion and
+    /// namespace are held to the same door rules the pin apply holds them
+    /// to BEFORE anything is built or spawned. `Ok` is the apiserver's
+    /// verdict or the honest [`KubePinReleased::Unknown`]; a guard conflict
+    /// is the definitive [`KubePinReleased::Conflict`] — never a fallback,
+    /// never a create, never a retry.
+    pub fn apply_workload_unpin(
+        &self,
+        name: &str,
+        namespace: &str,
+        uid: &str,
+        resource_version: &str,
+        cancel: &CancellationToken,
+    ) -> CoreResult<KubePinReleased> {
+        cancel.check()?;
+        let (name, uid, resource_version) = reviewed_identity(name, uid, resource_version)?;
+        let namespace = reviewed_namespace(namespace)?;
+        let body = guarded_document(pin_manifest(name, namespace, None), uid, resource_version);
+        let bytes = body_bytes(&body)?;
+        match self.run_write(&bytes, pin_apply_args, cancel)? {
+            Some(out) => Ok(released_of(&out)),
+            None => Ok(KubePinReleased::Unknown),
         }
     }
 
@@ -740,6 +847,17 @@ fn applied_of(out: &Finished) -> KubePinApplied {
         WriteVerdict::Conflict => KubePinApplied::Conflict,
         WriteVerdict::Refused { kind } => KubePinApplied::Refused { kind },
         WriteVerdict::Unknown => KubePinApplied::Unknown,
+    }
+}
+
+/// What a finished release apply answered (WI-1121), one classification for
+/// both implementations.
+fn released_of(out: &Finished) -> KubePinReleased {
+    match verdict_of(out) {
+        WriteVerdict::Accepted => KubePinReleased::Released,
+        WriteVerdict::Conflict => KubePinReleased::Conflict,
+        WriteVerdict::Refused { kind } => KubePinReleased::Refused { kind },
+        WriteVerdict::Unknown => KubePinReleased::Unknown,
     }
 }
 
@@ -1350,5 +1468,193 @@ mod tests {
             matches!(result, Ok(KubeRevisionPatched::Unknown)),
             "{result:?}"
         );
+    }
+
+    // ---- the release apply (WI-1121) ----
+
+    /// The release apply hands the pinned child the SAME measured SSA argv
+    /// the pin apply uses (the ONE `apprafter-cli-pin` manager) and its
+    /// body is the shared builder's sparse `pin_manifest(name, ns, None)` —
+    /// EMPTY annotations, NOTHING else — plus the identity guards as the
+    /// only metadata additions. No spec, no labels, no timestamp, no second
+    /// field: nothing the apply could prune beyond what the pin manager
+    /// owned, and nothing it could write a default over. The tempfile is
+    /// gone when the call returns.
+    #[cfg(unix)]
+    #[test]
+    fn the_release_apply_sends_the_exact_ssa_argv_and_the_sparse_empty_body() {
+        let r = rig(Duration::from_secs(1));
+        fake_kubectl(&r.bin, DUMP_ARGV_AND_COPY_BODY);
+        let kube = r.kube();
+        match kube.apply_workload_unpin(WORKLOAD, NAMESPACE, UID, RV, &CancellationToken::new()) {
+            Ok(KubePinReleased::Released) => {}
+            other => panic!("expected Released, got {other:?}"),
+        }
+        let lines: Vec<String> = std::fs::read_to_string(r.bin.join("argv"))
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        let (before, marker) = lines.split_at(lines.len() - 2);
+        assert_eq!(marker, ["--cache-dir", r.marker().as_str()]);
+        assert_eq!(
+            before,
+            [
+                "--kubeconfig",
+                r.kubeconfig().as_str(),
+                "--request-timeout=1s",
+                "apply",
+                "--server-side",
+                format!("--field-manager={APPRAFTER_CLI_PIN_FIELD_MANAGER}").as_str(),
+                "--force-conflicts",
+                "-f",
+                before[8].as_str(), // the body file's path is the only dynamic part
+            ]
+        );
+        assert!(
+            !std::path::Path::new(&before[8]).exists(),
+            "the tempfile leaked"
+        );
+        let body: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(r.bin.join("body")).unwrap()).unwrap();
+        let mut want = pin_manifest(WORKLOAD, NAMESPACE, None);
+        want["metadata"]["uid"] = json!(UID);
+        want["metadata"]["resourceVersion"] = json!(RV);
+        assert_eq!(
+            body, want,
+            "the release body is the sparse builder + guards"
+        );
+        // The sparse proof, key by key: the two identity guards IN the
+        // document, the annotations container present and EMPTY, and no
+        // spec/labels/timestamp/unrelated field the apply could prune or
+        // default. The CR's other annotations and its observed
+        // `status.image` are untouched by construction — the document
+        // names nothing of them.
+        assert_eq!(body["apiVersion"], "apprafter.io/v1alpha1");
+        assert_eq!(body["kind"], "Application");
+        assert_eq!(body["metadata"]["name"], WORKLOAD);
+        assert_eq!(body["metadata"]["namespace"], NAMESPACE);
+        assert_eq!(body["metadata"]["annotations"], json!({}));
+        assert_eq!(body["metadata"]["uid"], json!(UID));
+        assert_eq!(body["metadata"]["resourceVersion"], json!(RV));
+        let mut metadata_keys: Vec<_> = body["metadata"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        metadata_keys.sort_unstable();
+        assert_eq!(
+            metadata_keys,
+            ["annotations", "name", "namespace", "resourceVersion", "uid"]
+        );
+        let mut top_keys: Vec<_> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        top_keys.sort_unstable();
+        assert_eq!(top_keys, ["apiVersion", "kind", "metadata"]);
+    }
+
+    /// The release apply's verdicts are the ONE shared classifier's: exit 0
+    /// is the REQUESTED acceptance; the Status reasons kubectl ITSELF names
+    /// are definitive (a Conflict is the identity guards refusing a late
+    /// replacement); everything else is Unknown — the write MAY have
+    /// landed, nothing retries.
+    #[test]
+    fn the_release_verdicts_the_server_can_prove_and_the_ones_it_cannot() {
+        for (success, stderr, want) in [
+            (true, "", KubePinReleased::Released),
+            (
+                false,
+                "Error from server (Conflict): Operation cannot be fulfilled",
+                KubePinReleased::Conflict,
+            ),
+            (
+                false,
+                "error: You must be logged in to the server (Unauthorized)",
+                KubePinReleased::Refused {
+                    kind: KubeErrorKind::Unauthorized,
+                },
+            ),
+            (
+                false,
+                "Error from server (Forbidden): applications.apprafter.io is forbidden",
+                KubePinReleased::Refused {
+                    kind: KubeErrorKind::Forbidden,
+                },
+            ),
+            (
+                false,
+                "Error from server (NotFound): the server could not find the requested resource",
+                KubePinReleased::Refused {
+                    kind: KubeErrorKind::KindNotServed,
+                },
+            ),
+            (
+                false,
+                "Unable to connect to the server: dial tcp 127.0.0.1:6443: connect: connection \
+                 refused",
+                KubePinReleased::Unknown,
+            ),
+            (false, "", KubePinReleased::Unknown),
+            (
+                false,
+                "something about conflict inside a 5xx nobody can classify",
+                KubePinReleased::Unknown,
+            ),
+        ] {
+            let out = finished(success, stderr);
+            assert_eq!(released_of(&out), want, "{stderr}");
+        }
+    }
+
+    /// The release door refuses unsafe shapes BEFORE anything is built or
+    /// spawned — the same door rules the pin apply holds them to — and a
+    /// cancel that already landed is the typed error with nothing run.
+    #[cfg(unix)]
+    #[test]
+    fn the_release_door_refuses_unsafe_shapes_before_anything_spawns() {
+        let r = rig(Duration::from_secs(1));
+        fake_kubectl(&r.bin, DUMP_ARGV_AND_COPY_BODY);
+        let kube = r.kube();
+        for (name, namespace, uid, rv) in [
+            ("API", NAMESPACE, UID, RV),         // not an object name
+            ("", NAMESPACE, UID, RV),            // blank name
+            (WORKLOAD, "SHOP", UID, RV),         // not an object namespace
+            (WORKLOAD, "", UID, RV),             // blank namespace
+            (WORKLOAD, NAMESPACE, "", RV),       // blank uid
+            (WORKLOAD, NAMESPACE, "u i d", RV),  // whitespace in the uid
+            (WORKLOAD, NAMESPACE, UID, ""),      // blank resourceVersion
+            (WORKLOAD, NAMESPACE, UID, "30 10"), // whitespace in the rv
+        ] {
+            match kube.apply_workload_unpin(name, namespace, uid, rv, &CancellationToken::new()) {
+                Err(CoreError::Kube {
+                    kind: KubeErrorKind::Other,
+                    detail,
+                }) => {
+                    assert!(
+                        detail.starts_with("rollback refused before dispatch: "),
+                        "{detail}"
+                    );
+                }
+                other => panic!(
+                    "({name}, {namespace}, {uid}, {rv}): expected a door refusal, got {other:?}"
+                ),
+            }
+            assert!(
+                !r.bin.join("argv").exists(),
+                "a refused release shape spawned a child"
+            );
+        }
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        match kube.apply_workload_unpin(WORKLOAD, NAMESPACE, UID, RV, &cancel) {
+            Err(CoreError::Cancelled) => {}
+            other => panic!("expected Cancelled, got {other:?}"),
+        }
+        assert!(!r.bin.join("argv").exists());
     }
 }

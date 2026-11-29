@@ -106,11 +106,19 @@
 //! other refusal is typed and yields no ready plan. No write path exists on
 //! this slice, and no clock.
 
+/// The confirmed execute (WI-1121): the JOIN of the accepted prepare (this
+/// module) and the Unpin write transport
+/// ([`crate::kube::rollback::KubeUnpinWrite`]) — the ONE release
+/// server-side apply a confirmed plan may send, after the reviewed release
+/// freshly re-verified through the SAME prepare. The public door is
+/// [`crate::cluster::ClusterAccess::app_unpin_execute`].
+pub mod execute;
+
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::apps::rollback::pin_appears_git_managed;
 use crate::apps::restart::prepare::ObjectIdentity;
+use crate::apps::rollback::pin_appears_git_managed;
 use crate::apps::rollback::prepare::{
     answers_as, entry_ownership, is_argo_manager, object_identity, rollback_reads,
     scan_manager_fields, EntryOwnership, PinManagerOwnership, RollbackObject, PIN_FIELD_MANAGER,
@@ -444,8 +452,18 @@ pub struct UnpinPlanPayload {
     /// touched.
     pub workload_cr: ObjectIdentity,
     /// The pin annotation's value at prepare — what the executor compares
-    /// before releasing: a pin that moved after the review refuses.
+    /// before releasing: a pin that moved after the review refuses. The
+    /// PRIVATE value, verbatim — never the redacted wire text the scope
+    /// carried.
     pub pin: String,
+    /// The tag the workload resumes following at prepare, as the CR's
+    /// `status.image.tag` recorded it; `None` is the CR recording none —
+    /// explicitly unavailable. What the executor compares so a tag that
+    /// moved after the review (or one that appeared where none was reviewed)
+    /// refuses: the roll-forward destination is part of what the
+    /// confirmation was about. The PRIVATE value, verbatim — never the
+    /// redacted wire text the scope carried.
+    pub tag: Option<String>,
     /// The pin manager's measured ownership at prepare (the shared
     /// rollback facts) — the fact the executor's sparse-SSA guard reads.
     pub pin_manager: PinManagerOwnership,
@@ -501,6 +519,86 @@ pub(crate) fn prepare_unpin(
     workload: Option<&str>,
     cancel: &CancellationToken,
 ) -> CoreResult<UnpinPrepared> {
+    prepare_unpin_reviewed(kube, target, selected, workload, cancel).map(UnpinReview::into_public)
+}
+
+/// The review's PRIVATE result — the public [`UnpinPrepared`]'s inner
+/// twin, held crate-internal: every arm the wire sees, plus the exact
+/// identities the wire must never see. The confirmed execute compares
+/// them, so a same-name replacement that the fresh read answers with a
+/// genuine no-pin is still a changed world, never a no-op reported for a
+/// stranger's object. No `Serialize` (and no `Deserialize`) exists on
+/// this type — the identities cannot cross IPC by construction.
+pub(crate) enum UnpinReview {
+    /// The ready review, exactly as the wire sees it.
+    Ready {
+        /// The typed facts a Desktop words its confirmation from.
+        scope: UnpinScope,
+        /// The bounded plan with [`UnpinPlanPayload`] bound. Boxed: beside
+        /// the other arms' nothing, the plan is clippy's
+        /// `large_enum_variant`.
+        plan: Box<Plan<UnpinPlanPayload>>,
+    },
+    /// The workload's CR was read and carries NO pin annotation — carrying
+    /// the exact identities the fresh reads answered, so the executor can
+    /// tell the reviewed objects' genuine no-pin from a replacement's.
+    AlreadyUnpinned {
+        /// The workload whose CR was read.
+        workload: String,
+        /// The namespace it was read in.
+        namespace: String,
+        /// The registration's own held identity at this fresh read.
+        registration: ObjectIdentity,
+        /// The workload CR's held identity at this fresh read.
+        workload_cr: ObjectIdentity,
+    },
+    /// Refused before any plan existed ([`NoUnpinPlan`]).
+    Refused {
+        /// The typed why.
+        why: NoUnpinPlan,
+    },
+}
+
+impl UnpinReview {
+    /// The wire shape: the private identities dropped, the arms the caller
+    /// sees byte-for-byte unchanged.
+    fn into_public(self) -> UnpinPrepared {
+        match self {
+            UnpinReview::Ready { scope, plan } => UnpinPrepared::Ready { scope, plan },
+            UnpinReview::AlreadyUnpinned {
+                workload,
+                namespace,
+                ..
+            } => UnpinPrepared::AlreadyUnpinned {
+                workload,
+                namespace,
+            },
+            UnpinReview::Refused { why } => UnpinPrepared::Refused { why },
+        }
+    }
+}
+
+/// The review itself ([`UnpinReview`]): the exact visible read at the
+/// pinned apps visibility, the strict workload resolution over the
+/// registration's own placed refs, the ONE managed-fields CR read, and the
+/// accepted rollback ownership guards over what it answered. The caller
+/// supplies the selected registration's exact name and the explicit
+/// workload pick; the target is the caller's own resolved [`TargetRef`] —
+/// for the real door that is always the target its [`ClusterAccess`] was
+/// opened with, never a second arbitrary one. The [`Kube`] seam stays
+/// crate-internal: this function is the test seam
+/// ([`crate::kube::FakeKube`]) and the confirmed execute's
+/// re-verification, the public door is
+/// [`ClusterAccess::app_unpin_prepare`]. A refused, cancelled or failed
+/// read propagates as the read's own error; every other refusal is typed
+/// ([`NoUnpinPlan`]). NO write exists on this path, and no clock.
+pub(crate) fn prepare_unpin_reviewed(
+    kube: &dyn Kube,
+    target: &TargetRef,
+    selected: &str,
+    workload: Option<&str>,
+    cancel: &CancellationToken,
+) -> CoreResult<UnpinReview> {
     // (0) A cancel that landed before the prepare is the typed error, before
     // anything is asked (B84's shape at this read's door).
     cancel.check()?;
@@ -572,7 +670,13 @@ pub(crate) fn prepare_unpin(
     // The answer must BE this workload's apprafter.io Application under the
     // SAME placed identity, and holdable, or the whole review refuses
     // before anything is judged against it.
-    if !answers_as(&cr, WORKLOAD_CR_API_VERSION, "Application", &name, &namespace) {
+    if !answers_as(
+        &cr,
+        WORKLOAD_CR_API_VERSION,
+        "Application",
+        &name,
+        &namespace,
+    ) {
         return Ok(refused(NoUnpinPlan::UnholdableIdentity {
             object: RollbackObject::Application,
         }));
@@ -589,9 +693,16 @@ pub(crate) fn prepare_unpin(
     // must never be prepared into a release, never reported as gone.
     let pin = match current_pin(&cr) {
         CurrentPin::Absent => {
-            return Ok(UnpinPrepared::AlreadyUnpinned {
+            // The measured absence — carried to the executor WITH the exact
+            // identities this fresh read answered, so a same-name
+            // replacement at either level can never report the no-op for a
+            // stranger's object. The public wire shape is derived from
+            // these, never the reverse.
+            return Ok(UnpinReview::AlreadyUnpinned {
                 workload: name.clone(),
                 namespace: namespace.clone(),
+                registration,
+                workload_cr: cr_identity,
             });
         }
         CurrentPin::Unreadable => {
@@ -799,7 +910,7 @@ pub(crate) fn prepare_unpin(
              reconcile"
         ),
     };
-    Ok(UnpinPrepared::Ready {
+    Ok(UnpinReview::Ready {
         scope: UnpinScope {
             application: selected.to_string(),
             workload: name.clone(),
@@ -825,6 +936,7 @@ pub(crate) fn prepare_unpin(
                 namespace: namespace.clone(),
                 workload_cr: cr_identity,
                 pin,
+                tag,
                 pin_manager,
             },
         }),
@@ -841,10 +953,7 @@ pub(crate) fn prepare_unpin(
 /// namespace would point the pin read (and a later write) at whatever
 /// shares the name in the kubeconfig's default.
 enum WorkloadResolution {
-    One {
-        name: String,
-        namespace: String,
-    },
+    One { name: String, namespace: String },
     Refused(NoUnpinPlan),
 }
 
@@ -1015,8 +1124,8 @@ pub fn image_tag(cr: &Value) -> Option<String> {
         .map(String::from)
 }
 
-fn refused(why: NoUnpinPlan) -> UnpinPrepared {
-    UnpinPrepared::Refused { why }
+fn refused(why: NoUnpinPlan) -> UnpinReview {
+    UnpinReview::Refused { why }
 }
 
 #[cfg(test)]

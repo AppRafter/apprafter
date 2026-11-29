@@ -66,8 +66,8 @@ pub use restart::{KubeRestart, KubeRestartRecorded, KubeRestartRolled};
 pub mod rollback;
 
 pub use rollback::{
-    workload_cr_managed_fields_args, KubePinApplied, KubeRevisionPatched, KubeRollback,
-    KubeRollbackWrite,
+    workload_cr_managed_fields_args, KubePinApplied, KubePinReleased, KubeRevisionPatched,
+    KubeRollback, KubeRollbackWrite, KubeUnpinWrite,
 };
 
 /// How long past the request timeout kubectl may take to start, fail and exit.
@@ -303,6 +303,18 @@ pub trait Kube: Send + Sync {
     /// writes behind the ONE narrow [`KubeRollbackWrite`] seam rather than a
     /// general editor.
     fn rollback_writes(&self) -> Option<&dyn KubeRollbackWrite> {
+        None
+    }
+
+    /// The confirmed unpin's write transport behind this seam (WI-1121),
+    /// when the implementation carries one: `KubectlKube` answers
+    /// `Some(self)`, every reads-only seam keeps the default `None`. The
+    /// only write this hook opens is [`KubeUnpinWrite`]'s ONE — the release
+    /// server-side apply a confirmed unpin execute may send, bound to the
+    /// identity the execute just re-verified. One hook here keeps
+    /// `cluster.rs` untouched and the write behind the ONE narrow
+    /// [`KubeUnpinWrite`] seam rather than a general editor.
+    fn unpin_writes(&self) -> Option<&dyn KubeUnpinWrite> {
         None
     }
 }
@@ -545,11 +557,11 @@ fn child_umask(cmd: &mut Command) {
 fn child_umask(_cmd: &mut Command) {}
 
 impl Kube for KubectlKube {
-    /// The overrides of the two transport hooks: the shipping seam carries
-    /// the restart writes (WI-1105), the rollback pin read (WI-1112) and the
-    /// confirmed rollback writes (WI-1114), so every access opened over it
-    /// answers `Some(self)` for all three. A reads-only [`Kube`] keeps the
-    /// traits' default `None`.
+    /// The overrides of the transport hooks: the shipping seam carries the
+    /// restart writes (WI-1105), the rollback pin read (WI-1112), the
+    /// confirmed rollback writes (WI-1114) and the confirmed unpin write
+    /// (WI-1121), so every access opened over it answers `Some(self)` for
+    /// all four. A reads-only [`Kube`] keeps the traits' default `None`.
     fn restart_transport(&self) -> Option<&dyn KubeRestart> {
         Some(self)
     }
@@ -559,6 +571,10 @@ impl Kube for KubectlKube {
     }
 
     fn rollback_writes(&self) -> Option<&dyn KubeRollbackWrite> {
+        Some(self)
+    }
+
+    fn unpin_writes(&self) -> Option<&dyn KubeUnpinWrite> {
         Some(self)
     }
 
