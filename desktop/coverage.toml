@@ -5,7 +5,7 @@
 # src/actions/coverage.test.ts fails on a missing or stale leaf.
 
 [leaf."app add"]
-status = "planned"
+action = "app.add"
 slice = "D.6"
 
 [leaf."app list"]

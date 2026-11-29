@@ -168,9 +168,8 @@ test('D.5 stays open, and its six read leaves stay actions in it', () => {
   }
 });
 
-/** D.6's shipped leaves (WI-1054, WI-1058, WI-1063, WI-1068): the Applications tab's list
- *  read, the drill-in's per-registration status read, the detail's own log streams, and
- *  the detail's own managed forward, each covered only once its real UI mounts. The slice
+/** D.6's shipped leaves: list and per-registration status, logs, a managed forward, and
+ *  registration (including the missing-manifest path). Each requires its mounted UI. The slice
  *  stays OPEN — the other app leaves are still planned — so the closed-slice check cannot
  *  hold these; this holds them to their actions until the whole of D.6 ships. */
 const D6_LEAVES = [
@@ -178,6 +177,7 @@ const D6_LEAVES = [
   ['app status', 'app.status'],
   ['app logs', 'app.logs'],
   ['app open', 'app.open'],
+  ['app add', 'app.add'],
 ] as const;
 
 test('D.6 stays open, and its shipped leaves stay actions in it', () => {

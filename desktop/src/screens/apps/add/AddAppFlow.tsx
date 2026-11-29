@@ -29,13 +29,13 @@
 // PlanConfirm/startPlan away path words the same results honestly for a screen that went
 // entirely (ipc/plans.ts `awayLineOfResult`).
 //
-// The local Generate mount (`generate`) is the real native generator's entry
+// The local Generate mount (`generate`) is the real native generator's command surface
 // (WI-1089/WI-1091): the wizard asks it with the exact selected folder and a ONE-USE
-// reinspection callback bound to that selection — a confirmed write (a partial result
-// included) may call it once to ask the form's existing port for a fresh read of the
-// same folder and remote. Absent, the wizard shows no Generate at all — never a
-// stand-in.
-import { type ReactNode, useEffect, useRef, useState } from 'react';
+// reinspection callback bound to that selection, and the flow mounts the real Generate
+// modal (GenerateManifest) on the press — a confirmed write (a partial result included)
+// may call it once to ask the form's existing port for a fresh read of the same folder
+// and remote. Absent, the wizard shows no Generate at all — never a stand-in.
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '../../../components/Button';
 import { ErrorPanel } from '../../../components/ErrorPanel';
 import { Modal } from '../../../components/Modal';
@@ -56,16 +56,17 @@ import { useRead } from '../../../state/read';
 import { useScope } from '../../../state/scope';
 import { useShownFailure } from '../../../state/shownFailure';
 import { AddAppWizard } from './AddAppWizard';
+import { GenerateManifest } from './GenerateManifest';
 import type {
   AddAppReviewArgs,
   AppProject,
-  GenerateEntry,
   ManifestUnavailableWhy,
   ManifestUnreadableWhy,
   SourceInspect,
   SourceInspectAsk,
   SourceRead,
 } from './model';
+import type { ScaffoldWires } from './scaffold';
 import {
   appliedFailureLine,
   appliedOf,
@@ -93,14 +94,16 @@ export interface AddAppFlowProps {
    */
   readonly prepare?: ((form: AppAddForm) => Promise<OpId>) | undefined;
   /**
-   * The local Generate mount: the real native generator's entry (WI-1089/WI-1091 plug it
-   * in), asked with the wizard's exact selected folder and the ONE-USE reinspection
-   * callback bound to that selection — a confirmed write (a partial result included)
-   * asks the form's existing port for one fresh read of the same folder and remote;
-   * a dismissal with no write calls nothing. Absent, the wizard offers no Generate —
-   * the frame invents no fallback.
+   * The local Generate mount's real command surface (WI-1091): `add_scaffold_suggest`
+   * beside `add_scaffold_prepare` over the owner's ReadIds and the existing `read_cancel`,
+   * as `ScaffoldWires` holds it. The flow builds the wizard's `GenerateEntry` from it —
+   * asked with the wizard's exact selected folder and the ONE-USE reinspection callback
+   * bound to that selection — and mounts the real Generate modal on the press: a
+   * cancellation with no write calls nothing; a confirmed write (a partial result
+   * included) asks the form's existing port for one fresh read of the same folder and
+   * remote. Absent, the wizard shows no Generate at all — never a stand-in.
    */
-  readonly generate?: GenerateEntry | undefined;
+  readonly generate?: ScaffoldWires | undefined;
   readonly onClose: () => void;
 }
 
@@ -271,6 +274,25 @@ export function AddAppFlow({
     skipGitCheck: args.gitProbe === 'skip',
   });
 
+  // The Generate press the wizard raises (WI-1091): the exact selected folder beside the
+  // wizard's ONE-USE reinspection callback bound to that selection, held in this state
+  // while the real Generate modal stands over the wizard. The frame invents no entry when
+  // the host wired none — the wizard then shows no Generate at all.
+  const [generateAsk, setGenerateAsk] = useState<{
+    readonly folder: string;
+    readonly reinspect: () => void;
+  } | null>(null);
+  const onGenerate = useMemo(
+    () =>
+      generate === undefined
+        ? undefined
+        : (folder: string, reinspect: () => void): void => {
+            if (scope.gone() || !alive.current) return;
+            setGenerateAsk({ folder, reinspect });
+          },
+    [generate, scope],
+  );
+
   /**
    * A ready answer nobody can confirm any more — its run superseded, its screen gone
    * before the answer was taken, this mount unmounted under it — is given up in Rust at
@@ -414,11 +436,21 @@ export function AddAppFlow({
       <AddAppWizard
         target={target}
         inspect={inspect}
-        onGenerate={generate}
+        onGenerate={onGenerate}
         busy={busy}
         onReview={onReview}
         onClose={onClose}
       />
+      {generate !== undefined && generateAsk !== null && (
+        <GenerateManifest
+          folder={generateAsk.folder}
+          reinspect={generateAsk.reinspect}
+          wires={generate}
+          auth={info.auth}
+          onFailed={showFailure}
+          onClose={() => setGenerateAsk(null)}
+        />
+      )}
       {plan !== null && (
         <PlanConfirm
           view={plan}

@@ -41,6 +41,8 @@ import { Button } from '../../components/Button';
 import { StatusPill } from '../../components/StatusPill';
 import { Switch } from '../../components/Switch';
 import {
+  addScaffoldPrepare as addScaffoldPrepareWire,
+  addScaffoldSuggest as addScaffoldSuggestWire,
   addSourceInspect as addSourceInspectWire,
   appList as appListWire,
   appStatus as appStatusWire,
@@ -553,8 +555,9 @@ export function AppsScreenHost({
   // review re-read ride the SAME owner ids and the existing read_cancel; the list
   // readback is this section's own query reading again, never a resend). The inspect port
   // is the real client (WI-1081) adapted onto the wizard's shape; the Generate mount is
-  // WI-1089's scaffold command surface and stays unwired here — the wizard then shows no
-  // Generate at all.
+  // the real scaffold command surface (WI-1089/WI-1091): `add_scaffold_suggest` beside
+  // `add_scaffold_prepare` over the same owner ids and cancel path — the flow's Generate
+  // modal rides it, and no second manager exists anywhere.
   const showOverlay = useOverlay();
   const inspect = useMemo(
     () =>
@@ -564,6 +567,16 @@ export function AppsScreenHost({
         nextReadId: owner.nextReadId,
         onCancelError: owner.onCancelError,
       }),
+    [owner.readApi.readCancel, owner.nextReadId, owner.onCancelError],
+  );
+  const generate = useMemo(
+    () => ({
+      addScaffoldSuggest: addScaffoldSuggestWire,
+      addScaffoldPrepare: addScaffoldPrepareWire,
+      readCancel: owner.readApi.readCancel,
+      nextReadId: owner.nextReadId,
+      onCancelError: owner.onCancelError,
+    }),
     [owner.readApi.readCancel, owner.nextReadId, owner.onCancelError],
   );
   const refreshList = useCallback(() => {
@@ -576,12 +589,13 @@ export function AppsScreenHost({
           target={owner.target}
           inspect={inspect}
           prepare={opStartAppAddPrepare}
+          generate={generate}
           refreshList={refreshList}
           onClose={close}
         />
       )),
     );
-  }, [runCommand, showOverlay, owner.target, inspect, refreshList]);
+  }, [runCommand, showOverlay, owner.target, inspect, generate, refreshList]);
 
   // The section's own navigation state: the list, or the one registration + pick open now.
   // The host is keyed by the target (ShellTab), so a tab's mount never answers for another

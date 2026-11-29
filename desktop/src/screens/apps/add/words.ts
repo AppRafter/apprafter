@@ -1,17 +1,24 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
 // The Add-application mount's typed verdicts, in words (WI-1086): every prepared/execute
 // answer the wire can carry — the form gate's refusals, the registration prepare's typed
-// ends (generated/AppAddPrepared), and the confirmed execute's `RegistrationApplied` —
-// gets its own honest sentence, and nothing is ever dressed up as a success that is not
-// one. `created` is the ONE success; `already_exists` (the apiserver's verdict), `unknown`
-// (no definitive verdict — nothing retries) and `refused` (the typed pre-commit why) say
-// so. The advisory present-mode notice rides the created toast without ever becoming a
-// coverage claim: it says only that no matching credential was found.
+// ends (generated/AppAddPrepared), the confirmed execute's `RegistrationApplied`, and the
+// LOCAL Generate's answers (WI-1091: the scaffold prepare's refusals, the planned
+// `.gitignore` effect, and the run's typed `LocalScaffoldGenerated`) — gets its own honest
+// sentence, and nothing is ever dressed up as a success that is not one. `created` is the
+// ONE registration success; `done` is the ONE generate success (the verified write), and
+// `written_but_unverified` and every refusal say so. The advisory present-mode notice rides
+// the created toast without ever becoming a coverage claim: it says only that no matching
+// credential was found.
 //
 // Pure words: no IPC, no React, no state. The flow (AddAppFlow.tsx) decides where a
 // sentence shows; this module decides what it says.
 import type { AppAddFormRefusal } from '../../../ipc/generated/AppAddFormRefusal';
 import type { AppAddPrepared } from '../../../ipc/generated/AppAddPrepared';
+import type { GitignoreDone } from '../../../ipc/generated/GitignoreDone';
+import type { GitignorePlan } from '../../../ipc/generated/GitignorePlan';
+import type { LocalScaffoldGenerated } from '../../../ipc/generated/LocalScaffoldGenerated';
+import type { LocalScaffoldRefusal } from '../../../ipc/generated/LocalScaffoldRefusal';
+import type { NoLocalManifest } from '../../../ipc/generated/NoLocalManifest';
 import type { NoRegistration } from '../../../ipc/generated/NoRegistration';
 import type { ProbeUnavailable } from '../../../ipc/generated/ProbeUnavailable';
 import type { RegistrationApplied } from '../../../ipc/generated/RegistrationApplied';
@@ -197,5 +204,203 @@ export function appliedFailureLine(
       return `The outcome is unknown: the create was dispatched, but whether ${applied.name} now exists is not known. Nothing was retried — check the Applications list.`;
     case 'refused':
       return noRegistrationLine(applied.why);
+  }
+}
+
+// --- The LOCAL Generate's verdicts (WI-1091): the scaffold prepare's typed refusals, the
+// --- planned and actual `.gitignore` effects, and the run's `LocalScaffoldGenerated`,
+// --- decoded VALIDATED like `appliedOf` — a result this mount cannot read is never
+// --- guessed into an arm, least of all into a success.
+
+/** Why Core refused to plan a local manifest, in one sentence: nothing was touched. */
+export function noLocalManifestLine(why: NoLocalManifest): string {
+  switch (why.why) {
+    case 'project_missing':
+      return `The folder ${why.path} is not a readable project folder — nothing was planned, nothing was touched.`;
+    case 'project_changed':
+      return `The folder ${why.path} changed while the plan was made — nothing was written.`;
+    case 'manifest_exists':
+      return `A manifest already exists at ${why.path} — nothing was written over it.`;
+    case 'vendored_module':
+      return `A vendored apprafter module (${why.path}) holds this project's CUE — the manifest was not generated over it.`;
+    case 'escape':
+      return `The destination escapes the selected folder through a symlink (${why.path}) — nothing was written.`;
+    case 'manifest_parent_blocked':
+      return `The manifest's parent (${why.path}) could not be created — nothing was written.`;
+    case 'invalid_name':
+      return `The name "${why.name}" is not a name Kubernetes could have: lowercase letters, digits and dashes.`;
+    case 'invalid_namespace':
+      return `The namespace "${why.namespace}" is not a name Kubernetes could have: lowercase letters, digits and dashes.`;
+    case 'unknown_need':
+      return `"${why.value}" is not a need the closed set knows (${why.supported.join(', ')}).`;
+    case 'render':
+      return `The manifest could not be rendered: ${why.detail}. Nothing was written.`;
+  }
+}
+
+/** Why no local plan exists at all, in one sentence: every arm a typed, truthful end. */
+export function scaffoldRefusalLine(refusal: LocalScaffoldRefusal): string {
+  if ('slug' in refusal) {
+    return `Runtime "${refusal.slug}" is not one the shared registry knows (${refusal.supported.join(', ')}). The choices come from the registry's own list; nothing was planned.`;
+  }
+  return noLocalManifestLine(refusal);
+}
+
+/** The reviewed `.gitignore` PREVIEW, in one clause (what actually happens is re-checked). */
+export function gitignorePlannedLine(plan: GitignorePlan): string {
+  switch (plan.gitignore) {
+    case 'append':
+      return '.gitignore is here: the review plans to append the one apprafter local line to it.';
+    case 'keep':
+      return '.gitignore already ignores the folder: nothing changes in it.';
+    case 'absent':
+      return 'There is no .gitignore here: none is created.';
+    case 'skipped_symlink':
+      return '.gitignore is a symlink: it is left alone.';
+    case 'unreadable':
+      return `.gitignore could not be inspected (${plan.detail}); what write time does is re-checked on the disk as it is then.`;
+  }
+}
+
+/** What generate ACTUALLY did to `.gitignore`, in one sentence. */
+export function gitignoreDoneLine(done: GitignoreDone): string {
+  switch (done.gitignore) {
+    case 'appended':
+      return '.gitignore was appended: it now carries the apprafter local line.';
+    case 'keep':
+      return '.gitignore already ignored the folder: it is unchanged.';
+    case 'absent':
+      return 'There is no .gitignore: none was created.';
+    case 'skipped_symlink':
+      return '.gitignore is a symlink: it was left alone.';
+    case 'failed':
+      return `.gitignore was not touched: ${done.detail}.`;
+    case 'state_changed':
+      return `.gitignore changed since the review (planned: ${done.planned}; found: ${done.current}), so the reviewed append was not made.`;
+  }
+}
+
+const isText = (value: unknown): value is string => typeof value === 'string';
+
+/** A wire's `GitignoreDone`-shaped value, validated arm by arm; null is unreadable. */
+export function gitignoreDoneOf(value: unknown): GitignoreDone | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const record = value as Record<string, unknown>;
+  switch (record.gitignore) {
+    case 'appended':
+    case 'keep':
+    case 'absent':
+    case 'skipped_symlink':
+      return { gitignore: record.gitignore };
+    case 'failed':
+      return isText(record.detail) ? { gitignore: 'failed', detail: record.detail } : null;
+    case 'state_changed':
+      return isText(record.planned) && isText(record.current)
+        ? { gitignore: 'state_changed', planned: record.planned, current: record.current }
+        : null;
+    default:
+      return null;
+  }
+}
+
+/** A wire's `NoLocalManifest`-shaped value, validated arm by arm; null is unreadable. */
+export function noLocalManifestOf(value: unknown): NoLocalManifest | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const record = value as Record<string, unknown>;
+  switch (record.why) {
+    case 'project_missing':
+    case 'project_changed':
+    case 'manifest_exists':
+    case 'vendored_module':
+    case 'escape':
+    case 'manifest_parent_blocked':
+      return isText(record.path)
+        ? ({ why: record.why, path: record.path } as NoLocalManifest)
+        : null;
+    case 'invalid_name':
+      return isText(record.name) ? { why: 'invalid_name', name: record.name } : null;
+    case 'invalid_namespace':
+      return isText(record.namespace)
+        ? { why: 'invalid_namespace', namespace: record.namespace }
+        : null;
+    case 'unknown_need':
+      return isText(record.value) &&
+        Array.isArray(record.supported) &&
+        record.supported.every(isText)
+        ? { why: 'unknown_need', value: record.value, supported: record.supported }
+        : null;
+    case 'render':
+      return isText(record.detail) ? { why: 'render', detail: record.detail } : null;
+    default:
+      return null;
+  }
+}
+
+/**
+ * The confirmed generate run's typed answer, decoded from the operation's result —
+ * VALIDATED, not cast: every arm's required fields must be present and well-shaped, or the
+ * result is null. A `done` without its verified content, a partial without the path that
+ * now exists, a refusal without its typed why — none is ever reshaped into a success.
+ */
+export function generatedOf(result: JsonValue): LocalScaffoldGenerated | null {
+  if (typeof result !== 'object' || result === null) return null;
+  const record = result as Record<string, unknown>;
+  switch (record.generate) {
+    case 'done': {
+      if (typeof record.outcome !== 'object' || record.outcome === null) return null;
+      const outcome = record.outcome as Record<string, unknown>;
+      if (!isText(outcome.manifestPath) || !isText(outcome.manifestContent)) return null;
+      const gitignore = gitignoreDoneOf(outcome.gitignore);
+      if (gitignore === null) return null;
+      return {
+        generate: 'done',
+        outcome: {
+          manifestPath: outcome.manifestPath,
+          manifestContent: outcome.manifestContent,
+          gitignore,
+        },
+      };
+    }
+    case 'written_but_unverified': {
+      if (!isText(record.path) || !isText(record.detail)) return null;
+      const gitignore = gitignoreDoneOf(record.gitignore);
+      if (gitignore === null) return null;
+      return {
+        generate: 'written_but_unverified',
+        path: record.path,
+        detail: record.detail,
+        gitignore,
+      };
+    }
+    case 'refused': {
+      const why = noLocalManifestOf(record.why);
+      return why === null ? null : { generate: 'refused', why };
+    }
+    default:
+      return null;
+  }
+}
+
+/** The result panel's heading for each decoded arm: `done` is the ONE success. */
+export function generatedHeadline(generated: LocalScaffoldGenerated): string {
+  switch (generated.generate) {
+    case 'done':
+      return 'The manifest is written and verified';
+    case 'written_but_unverified':
+      return 'The manifest was written, but it could not be verified';
+    case 'refused':
+      return 'Nothing was written';
+  }
+}
+
+/** The decoded arm's own sentence, beside the file names: what the operator is told. */
+export function generatedLine(generated: LocalScaffoldGenerated): string {
+  switch (generated.generate) {
+    case 'done':
+      return `The exact reviewed bytes are on disk at ${generated.outcome.manifestPath}. ${gitignoreDoneLine(generated.outcome.gitignore)} Nothing was registered, committed or pushed.`;
+    case 'written_but_unverified':
+      return `${generated.path} now exists, but its bytes could not be reread: ${generated.detail}. ${gitignoreDoneLine(generated.gitignore)} Check the file before registering; nothing was registered, committed or pushed.`;
+    case 'refused':
+      return `${noLocalManifestLine(generated.why)} Nothing was registered, committed or pushed.`;
   }
 }

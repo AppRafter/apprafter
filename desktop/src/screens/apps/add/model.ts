@@ -254,6 +254,22 @@ export function suggestedNameOf(repoUrl: string): string | null {
 }
 
 /**
+ * The local Generate form's suggested application name (WI-1091): the selected folder's
+ * basename through the same convention as `suggestedNameOf` — every other character a
+ * dash, trimmed and lowercased, `app` when nothing survives. `null` for a path with no
+ * basename (a root, or a bare separator run): no suggestion from nothing.
+ */
+export function suggestedFolderNameOf(folder: string): string | null {
+  const base =
+    folder
+      .trim()
+      .replace(/[/\\]+$/, '')
+      .split(/[/\\]/)
+      .pop() ?? '';
+  return suggestedNameOf(base);
+}
+
+/**
  * The review request the draft builds, or `null` while any required field is wrong. The
  * ONE place draft text becomes transport values: trimmed, a blank environment folded to
  * `null` (base deploy), the source path kept as typed (the core normalises `/` and

@@ -270,6 +270,14 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > workload’s Service starts listening locally. If the registration is unhealthy or its health is unknown,
 > review its current sync and health before continuing. Stop, switching workloads, leaving the
 > detail, hiding the target tab or locking Desktop closes the forward.
+> Choose **Add application** to register a Git repository on the target shown in the
+> confirmation. For a local checkout, Desktop reads the branch, source directory,
+> manifest namespace and declared environments. If the manifest is missing, **Generate**
+> previews the file and any `.gitignore` change. Cancelling before generation writes
+> nothing; cancelling after generation leaves those files on disk without staging,
+> committing or pushing them. Only **Register application** creates the Argo CD
+> registration. If the server response is lost, **Check Applications** reads the list
+> without repeating the write.
 > Each Target page also has a Notifications switch backed by its saved native preference;
 > native handler and mounted Shell tests cover saving and reading it back. Each target's pulse
 > is shown natively too: a status dot on the target's card and beside its tab, plus a badge

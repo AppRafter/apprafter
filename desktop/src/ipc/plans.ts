@@ -99,12 +99,14 @@ export function awayText(title: string, end: OpEnd): AwayLine {
 
 /**
  * A completed run whose typed result is its own verdict, worded for when its screen went
- * (WI-1086): the application registration's answer (`RegistrationApplied`, carried as its
- * `applied` field). The operation completed, but `already_exists`, `unknown` and `refused`
- * are NOT successes — the generic "done." line would lie on the way back from a lock or a
- * closed tab. Narrow on purpose: this one result shape, checked structurally so no screen
- * module is imported here; every other completed result keeps the generic line, and
- * `created` (with or without its advisory notice) is the success it is.
+ * (WI-1086, WI-1091): the application registration's answer (`RegistrationApplied`,
+ * carried as its `applied` field), and the LOCAL generate's answer (`LocalScaffoldGenerated`,
+ * carried as its `generate` field). The operation completed, but `already_exists`, `unknown`,
+ * `refused`, a truthful partial write and a refused generation are NOT successes — the
+ * generic "done." line would lie on the way back from a lock or a closed tab. Narrow on
+ * purpose: these two result shapes, checked structurally so no screen module is imported
+ * here; every other completed result keeps the generic line, and `created` (with or
+ * without its advisory notice) and a verified `done` are the successes they are.
  */
 export function awayLineOfResult(title: string, result: JsonValue): AwayLine | null {
   if (typeof result !== 'object' || result === null) return null;
@@ -124,6 +126,23 @@ export function awayLineOfResult(title: string, result: JsonValue): AwayLine | n
   }
   if (record.applied === 'refused') {
     return { text: `${title}: the registration was refused — nothing was created.`, failed: true };
+  }
+  // The generate run's truthful partial (WI-1091): the file exists, the bytes could not
+  // be verified — said, never swallowed, never a success line; the gitignore was not
+  // attempted behind it. The verified path is the outcome's own `manifestPath`; the
+  // partial's is the arm's own `path`.
+  if (record.generate === 'written_but_unverified') {
+    const path = typeof record.path === 'string' ? record.path : 'the manifest';
+    return {
+      text: `${title}: the manifest was written at ${path}, but it could not be verified — check the file before registering.`,
+      failed: true,
+    };
+  }
+  if (record.generate === 'refused') {
+    return {
+      text: `${title}: the generation was refused — nothing was written.`,
+      failed: true,
+    };
   }
   return null;
 }
