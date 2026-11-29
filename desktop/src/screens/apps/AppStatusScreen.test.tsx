@@ -12,6 +12,7 @@ import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { AppListRow } from '../../ipc/generated/AppListRow';
 import type { ClusterReach } from '../../ipc/generated/ClusterReach';
+import type { CrFacts } from '../../ipc/generated/CrFacts';
 import { H1_ACCESS_FIXTURES } from '../../ipc/generated/fixtures/h1-access';
 import type { LiveRead } from '../../ipc/generated/LiveRead';
 import type { NamedRegistration } from '../../ipc/generated/NamedRegistration';
@@ -1460,5 +1461,258 @@ describe('AppStatusScreen — the Rollback choices before the review (WI-1113)',
     ).toBeDefined();
     expect(within(dialog).getByRole('button', { name: 'Review rollback' })).toBeDefined();
     expect(within(dialog).queryByRole('button', { name: 'Roll back' })).toBeNull();
+  });
+});
+
+describe('AppStatusScreen — the Unpin entry point (WI-1122)', () => {
+  /** The registration's own name differs from every workload it deploys: an unpin ask that
+   *  derived a workload from the registration's name could only ever answer wrong, so the
+   *  asks below must carry the read's own workload names. */
+  const UNPIN_WORKLOADS: WorkloadRef[] = [
+    { namespace: 'web', name: 'web' },
+    { namespace: 'web', name: 'web-worker' },
+  ];
+
+  /** A found answer with the given pick actually carried and read, over the given bundle,
+   *  with the given CR facts on the carried read (the pre-WI-1120 shape by default). */
+  const withPick = (
+    pick: string,
+    cr: CrFacts = { cr: 'found', phase: 'Ready' },
+    workloads: WorkloadRef[] = UNPIN_WORKLOADS,
+  ): NamedRegistration =>
+    found(
+      {
+        selected: 'read',
+        detail: {
+          workload: { namespace: 'web', name: pick },
+          cr,
+          pods: { kind: 'listed', pods: [] },
+        },
+      },
+      { workloads },
+    );
+
+  test('without a real prepare callback wired there is no unpin control anywhere', () => {
+    renderStatus(readOf(withPick('web-worker')));
+    expect(screen.queryByRole('heading', { name: 'Unpin' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Review the pin…' })).toBeNull();
+  });
+
+  test('missing, unreachable, and no-report answers show no unpin even wired', () => {
+    const wired: AppStatusScreenProps['unpin'] = { onPrepare: mock() };
+    const answers: AppStatusScreenProps['read'][] = [
+      readOf({ registration: 'missing' }),
+      readOf(null, pack.reaches.unreachable),
+      readOf(null),
+    ];
+    for (const read of answers) {
+      const view = render(
+        <AppStatusScreen
+          target="prod-eu"
+          registration="web-prod"
+          workload="web-worker"
+          lastContact={CONTACT}
+          now={NOW}
+          actions={actions()}
+          read={read}
+          fetching={false}
+          polling={false}
+          lastReadAt={pack.at}
+          refreshOpen={false}
+          onBack={mock()}
+          onChooseWorkload={mock()}
+          unpin={wired}
+        />,
+      );
+      expect(view.queryByRole('heading', { name: 'Unpin' })).toBeNull();
+      expect(view.queryByRole('button', { name: 'Review the pin…' })).toBeNull();
+      view.unmount();
+    }
+  });
+
+  test('the picked workload asks once, exactly itself, with the pin said from the read’s own facts', async () => {
+    const onPrepare = mock();
+    const user = userEvent.setup();
+    renderStatus(
+      readOf(
+        withPick('web-worker', {
+          cr: 'found',
+          phase: 'Ready',
+          pin: { pin: 'pinned', reference: 'ghcr.io/acme/web@sha256:abc' },
+        }),
+      ),
+      { workload: 'web-worker', unpin: { onPrepare } },
+    );
+    expect(
+      screen.getByText(
+        'Workload web-worker is pinned to ghcr.io/acme/web@sha256:abc — its image-pin annotation, as this page read it.',
+      ),
+    ).toBeDefined();
+    await user.click(screen.getByRole('button', { name: 'Review the pin…' }));
+    expect(onPrepare).toHaveBeenCalledTimes(1);
+    expect(onPrepare).toHaveBeenCalledWith({ registration: 'web-prod', workload: 'web-worker' });
+    // Exactly the identity above: no namespace, no annotation, no old pin value, no manager.
+    expect(onPrepare).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        namespace: expect.anything(),
+        annotation: expect.anything(),
+        manager: expect.anything(),
+      }),
+    );
+    expect(onPrepare).not.toHaveBeenCalledWith({ registration: 'web-prod', workload: 'web' });
+  });
+
+  test('an unpicked sole placed workload is offered explicitly by name', async () => {
+    const onPrepare = mock();
+    const user = userEvent.setup();
+    renderStatus(
+      readOf(
+        found(
+          { selected: 'not_asked', why: { why: 'not_synced' } },
+          { workloads: [{ namespace: 'web', name: 'web' }] },
+        ),
+      ),
+      { unpin: { onPrepare } },
+    );
+    // No pin was measured on this page: the copy may not claim one exists.
+    expect(screen.queryByText(/is pinned to/)).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Review the pin…' }));
+    expect(onPrepare).toHaveBeenCalledTimes(1);
+    expect(onPrepare).toHaveBeenCalledWith({ registration: 'web-prod', workload: 'web' });
+  });
+
+  test('an unpicked bundle asks the reader to pick: no ask of its own, and reading prepares nothing', async () => {
+    const onPrepare = mock();
+    const onChooseWorkload = mock();
+    const user = userEvent.setup();
+    renderStatus(
+      readOf(
+        found({
+          selected: 'not_asked',
+          why: { why: 'choose_workload', available: ['web', 'web-worker'] },
+        }),
+      ),
+      { onChooseWorkload, unpin: { onPrepare } },
+    );
+    expect(screen.getByText(/choose a workload above/)).toBeDefined();
+    expect(screen.queryByRole('button', { name: 'Review the pin…' })).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Read web-worker' }));
+    expect(onChooseWorkload).toHaveBeenCalledWith('web-worker');
+    expect(onPrepare).not.toHaveBeenCalled();
+  });
+
+  test('an unpicked sole workload with no resolvable namespace is not offered as the unambiguous one', () => {
+    renderStatus(
+      readOf(
+        found(
+          { selected: 'not_asked', why: { why: 'namespace_unknown', name: 'web' } },
+          { workloads: [{ namespace: null, name: 'web' }] },
+        ),
+      ),
+      { unpin: { onPrepare: mock() } },
+    );
+    expect(screen.queryByRole('button', { name: 'Review the pin…' })).toBeNull();
+    expect(screen.getByText(/choose a workload above/)).toBeDefined();
+  });
+
+  test('a stale pick is never defaulted to a neighbour: an unknown pick shows no unpin control', () => {
+    renderStatus(
+      readOf(
+        found({
+          selected: 'not_asked',
+          why: { why: 'unknown_workload', asked: 'ghost', available: ['web', 'web-worker'] },
+        }),
+      ),
+      { workload: 'ghost', unpin: { onPrepare: mock() } },
+    );
+    expect(screen.queryByRole('heading', { name: 'Unpin' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Review the pin…' })).toBeNull();
+  });
+
+  test('a pick whose name the bundle reports twice is never asked by bare name', () => {
+    renderStatus(
+      readOf(
+        found(
+          { selected: 'not_asked', why: { why: 'not_synced' } },
+          {
+            workloads: [
+              { namespace: 'red', name: 'web' },
+              { namespace: 'blue', name: 'web' },
+            ],
+          },
+        ),
+      ),
+      { workload: 'web', unpin: { onPrepare: mock() } },
+    );
+    expect(screen.queryByRole('heading', { name: 'Unpin' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Review the pin…' })).toBeNull();
+  });
+
+  test('a measured no-pin says so and offers no ask at all', () => {
+    const onPrepare = mock();
+    renderStatus(
+      readOf(withPick('web', { cr: 'found', phase: 'Ready', pin: { pin: 'not_pinned' } })),
+      {
+        workload: 'web',
+        unpin: { onPrepare },
+      },
+    );
+    expect(
+      screen.getByText(
+        'The workload CR was read whole and carries no image-pin annotation: web is not pinned. There is nothing to release.',
+      ),
+    ).toBeDefined();
+    expect(screen.queryByRole('button', { name: 'Review the pin…' })).toBeNull();
+    expect(onPrepare).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    {
+      name: 'a malformed annotation',
+      cr: { cr: 'found', phase: 'Ready', pin: { pin: 'malformed' } } as CrFacts,
+    },
+    {
+      name: 'a carried read without pin facts',
+      cr: { cr: 'found', phase: 'Ready' } as CrFacts,
+    },
+    {
+      name: 'a refused CR read',
+      cr: { cr: 'failed', reason: 'forbidden' } as CrFacts,
+    },
+    {
+      name: 'an inner CR that answered missing',
+      cr: { cr: 'missing' } as CrFacts,
+    },
+  ])(
+    '$name is unavailable, never absence: the check stays askable without implying a pin',
+    async ({ cr }) => {
+      const onPrepare = mock();
+      const user = userEvent.setup();
+      renderStatus(readOf(withPick('web-worker', cr)), {
+        workload: 'web-worker',
+        unpin: { onPrepare },
+      });
+      expect(screen.queryByText(/is pinned to/)).toBeNull();
+      expect(screen.queryByText(/is not pinned/)).toBeNull();
+      await user.click(screen.getByRole('button', { name: 'Review the pin…' }));
+      expect(onPrepare).toHaveBeenCalledTimes(1);
+      expect(onPrepare).toHaveBeenCalledWith({ registration: 'web-prod', workload: 'web-worker' });
+    },
+  );
+
+  test('no reported workloads — no unpin section even with wiring', () => {
+    renderStatus(
+      readOf(found({ selected: 'not_asked', why: { why: 'not_synced' } }, { workloads: [] })),
+      { unpin: { onPrepare: mock() } },
+    );
+    expect(screen.queryByRole('heading', { name: 'Unpin' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Review the pin…' })).toBeNull();
+  });
+
+  test('the copy says what releasing does: tag following resumes and this one workload may roll forward', () => {
+    renderStatus(readOf(withPick('web')), { workload: 'web', unpin: { onPrepare: mock() } });
+    expect(screen.getByText(/resumes tag following after reconciliation/)).toBeDefined();
+    expect(screen.getByText(/may roll this one workload forward/)).toBeDefined();
+    expect(screen.getByText(/read-only review/)).toBeDefined();
   });
 });

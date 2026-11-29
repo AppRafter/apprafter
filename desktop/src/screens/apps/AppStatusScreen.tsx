@@ -20,10 +20,11 @@
 // where none ran. Back and the workload picker are real controls the host wires: the picker
 // asks the wire again with that exact pick (a new identity), it claims nothing itself.
 // No query, no effect, no transport, no clock of its own; the optional `liveControl` is a
-// header slot the host injects, and the optional `logs`, `open`, `remove`, `restart` and
-// `rollback` wirings are the host's sections — Remove (WI-1098) renders its
-// choices-before-review, Restart (WI-1107) its explicit workload/bundle asks, and Rollback
-// (WI-1113) its revision-or-digest ask, only on this Found body, from the read's own facts.
+// header slot the host injects, and the optional `logs`, `open`, `remove`, `restart`,
+// `rollback` and `unpin` wirings are the host's sections — Remove (WI-1098) renders its
+// choices-before-review, Restart (WI-1107) its explicit workload/bundle asks, Rollback
+// (WI-1113) its revision-or-digest ask, and Unpin (WI-1122) its one-workload pin-review
+// ask, only on this Found body, from the read's own facts.
 import type { ReactNode } from 'react';
 import { Button } from '../../components/Button';
 import { type DataColumn, DataTable, type SortState } from '../../components/DataTable';
@@ -54,6 +55,7 @@ import { envCell, healthTone, healthWords, UNMEASURED } from './AppsScreen';
 import { AppRemoveSection, type AppRemoveWiring } from './remove/AppRemove';
 import { AppRestartSection, type AppRestartWiring } from './restart/AppRestart';
 import { AppRollbackSection, type AppRollbackWiring } from './rollback/AppRollback';
+import { AppUnpinSection, type AppUnpinWiring } from './unpin/AppUnpin';
 
 export interface AppStatusScreenProps {
   /** The read target's name, for the access panels' titles. */
@@ -129,6 +131,16 @@ export interface AppStatusScreenProps {
    * at all: no dead action is advertised.
    */
   readonly rollback?: AppRollbackWiring;
+  /**
+   * The Unpin section's wiring, the host owns (WI-1122): the one real prepare callback the
+   * owning route supplies once the native unpin prepare port lands. The section renders
+   * only on the Found body, and offers exactly one workload's ask — the page's pick while
+   * the read's bundle still carries that name exactly once, else a sole placed workload by
+   * name; a stale or duplicated pick hides it entirely (never a neighbour, never all). A
+   * measured no-pin offers no ask at all. Absent (a screen rendered without it), no Unpin
+   * section exists at all: no dead action is advertised.
+   */
+  readonly unpin?: AppUnpinWiring;
 }
 
 /** The CLI's classified why, as one honest phrase — no reclassification, no invention. */
@@ -552,6 +564,7 @@ function Found({
   remove,
   restart,
   rollback,
+  unpin,
 }: {
   answer: RegistrationStatus;
   picked: string | null;
@@ -561,6 +574,7 @@ function Found({
   remove: AppRemoveWiring | undefined;
   restart: AppRestartWiring | undefined;
   rollback: AppRollbackWiring | undefined;
+  unpin: AppUnpinWiring | undefined;
 }): ReactNode {
   const { row, application, workloads, siblings, selected } = answer;
   const podNames =
@@ -660,6 +674,20 @@ function Found({
           wiring={rollback}
         />
       )}
+      {/* Unpin asks for exactly one workload's read-only pin review (WI-1122): the row's
+          real metadata.name is the registration, the subject is the page's own pick only
+          while the read's bundle still carries that name exactly once — a stale or
+          duplicated pick hides the section rather than widening — else a sole placed
+          workload, offered by name. A measured no-pin offers no ask at all. */}
+      {unpin !== undefined && row.name !== null && (
+        <AppUnpinSection
+          registration={row.name}
+          workloads={workloads}
+          picked={picked}
+          selected={selected}
+          wiring={unpin}
+        />
+      )}
       {/* Remove is the last section and only where the read's own facts name a registration:
           the row's real metadata.name is the exact target, and the read's own application
           label — never a hyphen split, never the workload pick — is the only group offered
@@ -743,6 +771,7 @@ function Body(props: AppStatusScreenProps): ReactNode {
       remove={props.remove}
       restart={props.restart}
       rollback={props.rollback}
+      unpin={props.unpin}
     />
   );
 }
