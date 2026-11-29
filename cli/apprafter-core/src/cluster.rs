@@ -24,7 +24,10 @@ use crate::apps::register::execute::execute_registration;
 use crate::apps::register::prepare::prepare_registration;
 use crate::apps::register::probe;
 use crate::apps::register::RegistrationProposal;
-use crate::apps::remove::prepare::{prepare_removal, RemovePrepared, RemoveScopeChoice};
+use crate::apps::remove::execute::{execute_removal, RemoveApplied};
+use crate::apps::remove::prepare::{
+    prepare_removal, RemovePlanPayload, RemovePrepared, RemoveScopeChoice,
+};
 use crate::apps::{
     logs_launch_plan, named_managed_registration, open_with, AppLogs, AppOpen, CoverageGate,
     ForwardEnd, LogsCounts, LogsEnd, NoLogsRead, NoOpenRead, OpenReady, RegistrationApplied,
@@ -262,6 +265,40 @@ impl ClusterAccess {
             keep_data,
             cancel,
         )
+    }
+
+    /// The remove execute (WI-1097): consume the ready plan
+    /// [`Self::app_remove_prepare`] produced — after the caller confirmed it —
+    /// and carry the reviewed removal out on THIS access's own target. The
+    /// plan's private payload binds the target, the originally selected name,
+    /// the scope, the keep-data choice and every member's held identity, and
+    /// this door supplies its own target, so a plan can only ever execute on
+    /// the access it was prepared for (a plan carried from another connection
+    /// is the typed [`RemoveApplied::Refused`] before any read). Before the
+    /// first write the reviewed set is freshly RE-VERIFIED by re-running the
+    /// prepare over the payload's selected name: a refused, replaced, changed,
+    /// added or missing member is the typed refusal — never a widened or
+    /// substituted target; a reordered-but-identical set is still the reviewed
+    /// set. The writes then run in the held (displayed) order over the
+    /// identity-conditional transport only: keep-data clears the exact
+    /// reviewed non-empty finalizers and chains the conditional delete onto
+    /// the server's own receipt; a plain remove (or an empty reviewed array)
+    /// sends the one conditional delete on the reviewed identity. A stop — a
+    /// refused or uncertain request, an unreadable receipt, the cancel — ends
+    /// the run: no retry, no name-only fallback. The typed
+    /// [`RemoveApplied`] receipts tell an accepted request from a confirmed
+    /// disappearance from a not-attempted member, and a finalizer change
+    /// acknowledged from not-done from uncertain — a confirmed retention patch
+    /// beside a denied delete stays visible as the partial change it is. No
+    /// raw cluster object, URL or server stderr ever rides on an outcome. A
+    /// cancellation before any write is `Err(Cancelled)` and provably wrote
+    /// nothing.
+    pub fn app_remove_execute(
+        &self,
+        plan: Plan<RemovePlanPayload>,
+        cancel: &CancellationToken,
+    ) -> CoreResult<RemoveApplied> {
+        execute_removal(&self.kube, &self.target, plan, cancel)
     }
 
     /// The cluster API over this access's copy.

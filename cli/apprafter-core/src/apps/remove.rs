@@ -51,6 +51,14 @@ use crate::op::{ChangeAction, Plan, PlanClass, PlannedChange};
 /// is [`crate::cluster::ClusterAccess::app_remove_prepare`].
 pub mod prepare;
 
+/// The confirmed execute (WI-1097): the accepted prepare's ready plan, carried
+/// out only on its original named target over the identity-conditional
+/// transport ([`crate::kube::remove::KubeRemove`]), with the reviewed set
+/// freshly re-verified before the first write and a typed per-registration
+/// receipt for every outcome. The public door is
+/// [`crate::cluster::ClusterAccess::app_remove_execute`].
+pub mod execute;
+
 /// The row kind for one reviewed registration — the same noun
 /// `apps::register`'s review uses, one name for the same object across both
 /// reviews.

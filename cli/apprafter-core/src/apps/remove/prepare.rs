@@ -369,15 +369,23 @@ pub struct RegistrationIdentity {
 
 /// The private payload a READY remove plan carries — Rust-side only.
 /// `Plan`'s `payload` is `#[serde(skip)]`, so none of this crosses IPC: the
-/// wire shows the review rows and nothing else. Binding the exact target,
-/// the resolved scope, the keep-data choice and every member's held identity
-/// means the future executor can only execute the removal these reads
-/// answered — never a re-derived target, never a lookalike set, and (with
-/// `Plan`'s missing `Deserialize`) never a plan the wire produced.
+/// wire shows the review rows and nothing else. Binding the exact target, the
+/// originally selected name, the resolved scope, the keep-data choice and
+/// every member's held identity means the future executor can only execute
+/// the removal these reads answered — never a re-derived target, never a
+/// lookalike set, and (with `Plan`'s missing `Deserialize`) never a plan the
+/// wire produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemovePlanPayload {
     /// The exact selected target the reads ran against.
     pub target: TargetRef,
+    /// The originally selected row name, exactly as the caller gave it to the
+    /// prepare (after its trim). PRIVATE to Rust like the rest of the payload:
+    /// the executor (WI-1097) re-verifies freshness against THIS name — never
+    /// against a name guessed from the held rows, which the cluster may list in
+    /// any order, and never against a display row. The single source of the one
+    /// identity a re-review must answer as the same object.
+    pub selected: String,
     /// The scope, resolved against the actual objects.
     pub scope: RemoveScope,
     /// Retain (strip the cascade finalizer) vs cascade, exactly as chosen.
@@ -730,6 +738,7 @@ pub(crate) fn prepare_removal(
             changes: rows,
             payload: RemovePlanPayload {
                 target: target.clone(),
+                selected: selected.to_string(),
                 scope,
                 keep_data,
                 registrations,

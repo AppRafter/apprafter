@@ -3,6 +3,8 @@
 //! create-only write — and deliberately NOT a general Kubernetes editor: two entry
 //! points, ONE fixed endpoint, no caller-supplied URL, resource, patch or body, no
 //! retry, and typed verdicts that never quote the child's stderr or an object body.
+//! Both writes are inverted behind the crate-internal [`KubeRemove`] seam (WI-1097),
+//! the one narrow dependency the confirmed remove executor drives.
 //!
 //! The only object this seam can touch is the reviewed AppProject registration
 //! Application in Argo CD's own namespace ([`ARGOCD_NAMESPACE`]), named by a validated
@@ -56,7 +58,7 @@ use std::path::Path;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{child_umask, io_error, Finished, KubeErrorKind, KubectlKube, KUBECTL_GRACE};
+use super::{child_umask, io_error, Finished, Kube, KubeErrorKind, KubectlKube, KUBECTL_GRACE};
 use crate::cancel::CancellationToken;
 use crate::error::{CoreError, CoreResult};
 use crate::process::run_bounded;
@@ -155,6 +157,60 @@ pub enum KubeFinalizersPatched {
     Unknown,
 }
 
+/// The Remove write seam (WI-1097): the ONLY two writes the confirmed remove
+/// executor may ask — the same two identity-conditional requests
+/// [`KubectlKube`] owns, inverted behind a trait so the orchestration can be
+/// tested over a recording substitute without growing a second transport. The
+/// only shipping implementation is [`KubectlKube`]; nothing here widens what
+/// may be asked (arbitrary resources, bodies or retries stay impossible). It
+/// extends [`Kube`] because the confirmed execute also READS: the reviewed
+/// set is freshly re-verified through the same seam before the first write.
+pub trait KubeRemove: Kube {
+    /// The conditional delete — [`KubectlKube::delete_application`]'s contract,
+    /// unchanged.
+    fn delete_application(
+        &self,
+        name: &str,
+        uid: &str,
+        resource_version: &str,
+        cancel: &CancellationToken,
+    ) -> CoreResult<KubeDeleted>;
+
+    /// The conditional keep-data finalizer removal —
+    /// [`KubectlKube::remove_finalizers`]' contract, unchanged.
+    fn remove_finalizers(
+        &self,
+        name: &str,
+        uid: &str,
+        resource_version: &str,
+        finalizers: &[String],
+        cancel: &CancellationToken,
+    ) -> CoreResult<KubeFinalizersPatched>;
+}
+
+impl KubeRemove for KubectlKube {
+    fn delete_application(
+        &self,
+        name: &str,
+        uid: &str,
+        resource_version: &str,
+        cancel: &CancellationToken,
+    ) -> CoreResult<KubeDeleted> {
+        KubectlKube::delete_application(self, name, uid, resource_version, cancel)
+    }
+
+    fn remove_finalizers(
+        &self,
+        name: &str,
+        uid: &str,
+        resource_version: &str,
+        finalizers: &[String],
+        cancel: &CancellationToken,
+    ) -> CoreResult<KubeFinalizersPatched> {
+        KubectlKube::remove_finalizers(self, name, uid, resource_version, finalizers, cancel)
+    }
+}
+
 impl KubectlKube {
     /// The conditional delete of ONE reviewed registration Application (WI-1095): ONE
     /// request — `delete --raw <the fixed Argo Application endpoint in Argo CD's
@@ -173,7 +229,10 @@ impl KubectlKube {
         cancel.check()?;
         let (name, uid, resource_version) = reviewed_identity(name, uid, resource_version)?;
         let url = applications_url(name);
-        let bytes = body_bytes(&delete_options(uid, resource_version), "the DeleteOptions body")?;
+        let bytes = body_bytes(
+            &delete_options(uid, resource_version),
+            "the DeleteOptions body",
+        )?;
         match self.run_conditional(&bytes, |body| delete_args(&url, body), cancel)? {
             Some(out) => Ok(deleted_of(&out)),
             None => Ok(KubeDeleted::Unknown),
@@ -357,9 +416,8 @@ fn refused_at_the_door(detail: &str) -> CoreError {
 /// body is. A serialisation failure is impossible for the bodies this module builds —
 /// and is still a typed `Err` fired before any tempfile or child, never a panic.
 fn body_bytes(body: &Value, what: &str) -> CoreResult<Vec<u8>> {
-    serde_json::to_vec_pretty(body).map_err(|e| {
-        refused_at_the_door(&format!("serialise {what}: {e}"))
-    })
+    serde_json::to_vec_pretty(body)
+        .map_err(|e| refused_at_the_door(&format!("serialise {what}: {e}")))
 }
 
 /// The v1 `DeleteOptions` body the conditional delete sends: BOTH preconditions, the

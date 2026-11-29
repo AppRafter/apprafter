@@ -1492,7 +1492,7 @@ mod prepare_wi1096 {
             &[],
         );
         let kube = exact_cluster("web-prod", prod.clone())
-            .on(label_list_argv("web"), list_of(vec![dev, prod]));
+            .on(label_list_argv("web"), list_of(vec![dev, prod.clone()]));
         let outcome = prepare_removal(
             &kube,
             &target_ref("cluster-x"),
@@ -1595,7 +1595,7 @@ mod prepare_wi1096 {
             &[],
         );
         let kube = exact_cluster("web-prod", prod.clone())
-            .on(label_list_argv("web"), list_of(vec![dev, prod]))
+            .on(label_list_argv("web"), list_of(vec![dev, prod.clone()]))
             .on(label_list_argv("web-prod"), list_of(vec![decoy]));
         let plan = ready(
             prepare_removal(
@@ -2215,7 +2215,7 @@ mod prepare_wi1096 {
             &[],
         );
         let kube = exact_cluster("web-prod", prod.clone())
-            .on(label_list_argv("web"), list_of(vec![dev, prod]));
+            .on(label_list_argv("web"), list_of(vec![dev, prod.clone()]));
         let plan = ready(
             prepare_removal(
                 &kube,
@@ -2312,5 +2312,1136 @@ mod prepare_wi1096 {
                 "resources-finalizer.argocd.argoproj.io/export-complete"
             ]
         );
+    }
+}
+
+// -------------------------------------------------------------------------------------------
+// The confirmed execute (WI-1097): the accepted prepare's ready plan over a
+// recording substitute of the [`KubeRemove`] seam — the fresh re-verification
+// before any write, the held (displayed) order, the patch receipt's own fresh
+// identity, and the stop that names what was attempted and what was not.
+// -------------------------------------------------------------------------------------------
+
+mod execute_wi1097 {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use serde_json::{json, Value};
+
+    use super::super::remove::execute::{
+        execute_removal, DeleteFact, FinalizersFact, NoRemoveExecution, RemovalReceipt,
+        RemoveApplied,
+    };
+    use super::super::remove::prepare::{
+        prepare_removal, RemovePlanPayload, RemovePrepared, RemoveScopeChoice,
+    };
+    use crate::cancel::CancellationToken;
+    use crate::error::{CoreError, CoreResult};
+    use crate::kube::remove::{KubeDeleted, KubeFinalizersPatched, KubeRemove};
+    use crate::kube::{FakeKube, FakeReply, Kube, KubeErrorKind, KubeGet, KubeList, KubeScope};
+    use crate::op::Plan;
+    use crate::target_ref::TargetRef;
+
+    /// A target that exists in a scratch store at resolution time — exactly
+    /// how a desktop tab binds its target. Two distinct names let a case
+    /// carry a plan across accesses.
+    fn target_ref(name: &str) -> TargetRef {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx =
+            crate::context::Context::for_desktop(dir.path().to_path_buf(), "http://127.0.0.1:1");
+        let t = cli_core::target::Target {
+            name: name.to_string(),
+            config: cli_core::target::TargetConfig {
+                provider: "hetzner-cloud".into(),
+                ..Default::default()
+            },
+            credentials: cli_core::target::TargetCredentials::default(),
+        };
+        cli_core::save_target(&ctx.store(), &t).unwrap();
+        TargetRef::named(&ctx, name).unwrap()
+    }
+
+    /// One visible managed registration: held identity complete (uid,
+    /// resourceVersion, the cascade finalizer), managed and labelled, project
+    /// `apps`, one destination namespace, one workload per entry.
+    fn registration(name: &str, application: &str, env: Option<&str>, workloads: &[&str]) -> Value {
+        let mut labels = json!({
+            "apprafter.io/managed-by": "apprafter",
+            "apprafter.io/application": application,
+        });
+        if let Some(e) = env {
+            labels["apprafter.io/environment"] = json!(e);
+        }
+        let resources: Vec<Value> = workloads
+            .iter()
+            .map(|w| {
+                json!({ "group": "apprafter.io", "kind": "Application",
+                        "version": "v1alpha1", "name": w, "namespace": "shop" })
+            })
+            .collect();
+        json!({
+            "metadata": {
+                "name": name,
+                "uid": format!("uid-{name}"),
+                "resourceVersion": format!("rv-{name}"),
+                "labels": labels,
+                "finalizers": ["resources-finalizer.argocd.argoproj.io/background"],
+            },
+            "spec": {
+                "project": "apps",
+                "destination": { "namespace": "shop" },
+                "source": { "repoURL": "https://github.com/acme/shop" },
+            },
+            "status": { "resources": resources },
+        })
+    }
+
+    /// The same registration, finalizer-free — the reviewed EMPTY array the
+    /// keep-data path must delete on directly, without a patch.
+    fn unfinalized(mut app: Value) -> Value {
+        app["metadata"]["finalizers"] = json!([]);
+        app
+    }
+
+    fn label_list_argv(label: &str) -> Vec<String> {
+        KubeList {
+            resource: "application.argoproj.io",
+            selector: &format!("apprafter.io/application={label}"),
+            scope: KubeScope::Namespace(crate::rollup::ARGOCD_NAMESPACE),
+        }
+        .args()
+    }
+
+    fn list_of(items: Vec<Value>) -> FakeReply {
+        FakeReply::Out(json!({ "items": items }).to_string())
+    }
+
+    /// One recorded conditional delete: the FULL identity the executor asked
+    /// for — a case asserts the receipt's fresh resourceVersion against it,
+    /// never a reused reviewed one.
+    #[derive(Debug, Clone)]
+    struct DeleteCall {
+        name: String,
+        uid: String,
+        resource_version: String,
+    }
+
+    /// One recorded conditional finalizer patch: the exact reviewed array the
+    /// executor asked to clear.
+    #[derive(Debug, Clone)]
+    struct PatchCall {
+        name: String,
+        uid: String,
+        resource_version: String,
+        finalizers: Vec<String>,
+    }
+
+    /// The recording substitute of the [`KubeRemove`] seam — the ONE narrow
+    /// DI seam this slice keeps, never a parallel manager: the READS go to a
+    /// real [`FakeKube`], so a re-verification answers exactly the argv the
+    /// prepare builds; every WRITE is recorded with its full requested
+    /// identity before the queued verdict answers, and an unscripted write
+    /// PANICS — an unexpected write must fail the case loudly, never silently.
+    /// The journal keeps one ordered trace of every read and write, so a case
+    /// proves the fresh reads ran before the first write. A plan is prepared
+    /// on one rig and executed on another: two instances ARE the world moving
+    /// between the review and the confirm.
+    struct RemoveRig {
+        reads: FakeKube,
+        journal: Mutex<Vec<String>>,
+        deletes: Mutex<Vec<DeleteCall>>,
+        patches: Mutex<Vec<PatchCall>>,
+        delete_verdicts: Mutex<VecDeque<CoreResult<KubeDeleted>>>,
+        patch_verdicts: Mutex<VecDeque<CoreResult<KubeFinalizersPatched>>>,
+        /// The token to cancel during this registration's delete — the
+        /// deterministic mid-run cancel (no timing, no polling, GOTCHA-332).
+        trip_cancel_on: Mutex<Option<(String, CancellationToken)>>,
+    }
+
+    impl RemoveRig {
+        fn new(reads: FakeKube) -> Self {
+            Self {
+                reads,
+                journal: Mutex::new(Vec::new()),
+                deletes: Mutex::new(Vec::new()),
+                patches: Mutex::new(Vec::new()),
+                delete_verdicts: Mutex::new(VecDeque::new()),
+                patch_verdicts: Mutex::new(VecDeque::new()),
+                trip_cancel_on: Mutex::new(None),
+            }
+        }
+
+        fn queue_delete(&self, verdict: CoreResult<KubeDeleted>) {
+            self.delete_verdicts.lock().unwrap().push_back(verdict);
+        }
+
+        fn queue_patch(&self, verdict: CoreResult<KubeFinalizersPatched>) {
+            self.patch_verdicts.lock().unwrap().push_back(verdict);
+        }
+
+        fn note(&self, entry: String) {
+            self.journal.lock().unwrap().push(entry);
+        }
+
+        fn trace(&self) -> Vec<String> {
+            self.journal.lock().unwrap().clone()
+        }
+
+        fn delete_calls(&self) -> Vec<DeleteCall> {
+            self.deletes.lock().unwrap().clone()
+        }
+
+        fn patch_calls(&self) -> Vec<PatchCall> {
+            self.patches.lock().unwrap().clone()
+        }
+
+        /// The confirmed plan, prepared FOR REAL over this rig's own reads —
+        /// never hand-built, so the payload is exactly what a caller holds.
+        fn prepared(
+            &self,
+            target: &TargetRef,
+            selected: &str,
+            choice: RemoveScopeChoice,
+            keep_data: bool,
+        ) -> Plan<RemovePlanPayload> {
+            match prepare_removal(
+                self,
+                target,
+                selected,
+                choice,
+                keep_data,
+                &CancellationToken::new(),
+            )
+            .expect("the prepare read failed")
+            {
+                RemovePrepared::Ready { plan } => plan,
+                other => panic!("expected a ready plan, got {other:?}"),
+            }
+        }
+
+        fn executed(
+            &self,
+            target: &TargetRef,
+            plan: Plan<RemovePlanPayload>,
+            cancel: &CancellationToken,
+        ) -> CoreResult<RemoveApplied> {
+            execute_removal(self, target, plan, cancel)
+        }
+    }
+
+    impl Kube for RemoveRig {
+        fn server_version(
+            &self,
+            cancel: &CancellationToken,
+        ) -> CoreResult<crate::kube::KubeVersion> {
+            let v = self.reads.server_version(cancel);
+            self.note("read".into());
+            v
+        }
+
+        fn get(&self, q: &KubeGet<'_>, cancel: &CancellationToken) -> CoreResult<Option<Value>> {
+            let v = self.reads.get(q, cancel);
+            self.note("read".into());
+            v
+        }
+
+        fn list(&self, q: &KubeList<'_>, cancel: &CancellationToken) -> CoreResult<Vec<Value>> {
+            let v = self.reads.list(q, cancel);
+            self.note("read".into());
+            v
+        }
+
+        fn raw(&self, path: &str, cancel: &CancellationToken) -> CoreResult<Result<Value, String>> {
+            let v = self.reads.raw(path, cancel);
+            self.note("read".into());
+            v
+        }
+    }
+
+    impl KubeRemove for RemoveRig {
+        fn delete_application(
+            &self,
+            name: &str,
+            uid: &str,
+            resource_version: &str,
+            _cancel: &CancellationToken,
+        ) -> CoreResult<KubeDeleted> {
+            self.deletes.lock().unwrap().push(DeleteCall {
+                name: name.to_string(),
+                uid: uid.to_string(),
+                resource_version: resource_version.to_string(),
+            });
+            self.note(format!("delete {name} {uid} {resource_version}"));
+            if let Some((trip, token)) = self.trip_cancel_on.lock().unwrap().clone() {
+                if trip == name {
+                    token.cancel();
+                }
+            }
+            self.delete_verdicts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("a delete was dispatched with no scripted verdict")
+        }
+
+        fn remove_finalizers(
+            &self,
+            name: &str,
+            uid: &str,
+            resource_version: &str,
+            finalizers: &[String],
+            _cancel: &CancellationToken,
+        ) -> CoreResult<KubeFinalizersPatched> {
+            self.patches.lock().unwrap().push(PatchCall {
+                name: name.to_string(),
+                uid: uid.to_string(),
+                resource_version: resource_version.to_string(),
+                finalizers: finalizers.to_vec(),
+            });
+            self.note(format!("patch {name}"));
+            self.patch_verdicts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("a patch was dispatched with no scripted verdict")
+        }
+    }
+
+    fn applied(outcome: CoreResult<RemoveApplied>) -> RemoveApplied {
+        outcome.expect("the execute failed")
+    }
+
+    fn refused(outcome: RemoveApplied) -> NoRemoveExecution {
+        match outcome {
+            RemoveApplied::Refused { why } => why,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    fn receipts(outcome: &RemoveApplied) -> Vec<RemovalReceipt> {
+        match outcome {
+            RemoveApplied::Applied { receipts } | RemoveApplied::Stopped { receipts, .. } => {
+                receipts.clone()
+            }
+            other => panic!("expected receipts, got {other:?}"),
+        }
+    }
+
+    /// The exact scope's one-read world: the GET of the named registration.
+    fn exact_world(app: Value) -> RemoveRig {
+        let name = app
+            .pointer("/metadata/name")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_string();
+        RemoveRig::new(FakeKube::new().on_get(
+            &KubeGet {
+                resource: "application.argoproj.io",
+                name: Some(&name),
+                scope: KubeScope::Namespace(crate::rollup::ARGOCD_NAMESPACE),
+            },
+            FakeReply::Out(app.to_string()),
+        ))
+    }
+
+    /// The group world: the exact GET of the selected row plus ONE label
+    /// list — both pinned by argv — with `members` as the list answer.
+    fn group_world(members: Vec<Value>, selected: &Value) -> RemoveRig {
+        let name = selected
+            .pointer("/metadata/name")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_string();
+        let label = selected
+            .pointer("/metadata/labels/apprafter.io~1application")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_string();
+        RemoveRig::new(
+            FakeKube::new()
+                .on_get(
+                    &KubeGet {
+                        resource: "application.argoproj.io",
+                        name: Some(&name),
+                        scope: KubeScope::Namespace(crate::rollup::ARGOCD_NAMESPACE),
+                    },
+                    FakeReply::Out(selected.to_string()),
+                )
+                .on(label_list_argv(&label), list_of(members)),
+        )
+    }
+
+    /// The freshly-moved world the executed plan is re-verified against.
+    fn reanswer_exact(app: &Value) -> RemoveRig {
+        exact_world(app.clone())
+    }
+
+    /// The namespace-wide ResourceClaim list the prepare spends on a MEASURED
+    /// multi-workload cascade bundle.
+    fn claim_list_argv(namespace: &str) -> Vec<String> {
+        KubeList {
+            resource: "resourceclaim.apprafter.io",
+            selector: "",
+            scope: KubeScope::Namespace(namespace),
+        }
+        .args()
+    }
+
+    /// One bundle-owned ResourceClaim the enumeration answers: owned, by FULL
+    /// identity, by the named workload Applications.
+    fn claim(name: &str, owners: &[&str]) -> Value {
+        json!({
+            "metadata": {
+                "name": name,
+                "namespace": "shop",
+                "ownerReferences": owners
+                    .iter()
+                    .map(|o| json!({
+                        "apiVersion": "apprafter.io/v1alpha1",
+                        "kind": "Application",
+                        "name": o,
+                    }))
+                    .collect::<Vec<_>>(),
+            },
+        })
+    }
+
+    /// The exact scope's world WITH the owned-claim enumeration a measured
+    /// multi-workload cascade spends — `claims` as the list answer, in the
+    /// order a case wants this world to list them.
+    fn claimed_world(app: Value, claims: Vec<Value>) -> RemoveRig {
+        let name = app
+            .pointer("/metadata/name")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_string();
+        RemoveRig::new(
+            FakeKube::new()
+                .on_get(
+                    &KubeGet {
+                        resource: "application.argoproj.io",
+                        name: Some(&name),
+                        scope: KubeScope::Namespace(crate::rollup::ARGOCD_NAMESPACE),
+                    },
+                    FakeReply::Out(app.to_string()),
+                )
+                .on(claim_list_argv("shop"), list_of(claims)),
+        )
+    }
+
+    fn receipt(
+        registration: &str,
+        finalizers: Option<FinalizersFact>,
+        delete: DeleteFact,
+    ) -> RemovalReceipt {
+        RemovalReceipt {
+            registration: registration.to_string(),
+            finalizers,
+            delete,
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Refusals before any write.
+    // ---------------------------------------------------------------------------------------
+
+    /// A plan prepared on one access and handed to another is refused before
+    /// any read: one access never writes on another target's cluster, and a
+    /// refused execute asks nothing.
+    #[test]
+    fn a_plan_from_another_target_is_refused_before_any_read_or_write() {
+        let app = registration("web-prod", "web", Some("prod"), &["web"]);
+        let home_rig = exact_world(app.clone());
+        let home = target_ref("cluster-x");
+        let plan = home_rig.prepared(
+            &home,
+            "web-prod",
+            RemoveScopeChoice::ThisRegistration,
+            false,
+        );
+        let elsewhere = target_ref("cluster-y");
+        let rig = exact_world(app);
+        let outcome = rig
+            .executed(&elsewhere, plan, &CancellationToken::new())
+            .expect("a refusal is never an error");
+        assert_eq!(
+            refused(outcome),
+            NoRemoveExecution::WrongTarget {
+                expected: "cluster-y".into(),
+                carried: "cluster-x".into(),
+            }
+        );
+        assert!(
+            rig.trace().is_empty(),
+            "a wrong-target execute read: {:?}",
+            rig.trace()
+        );
+        assert!(rig.delete_calls().is_empty());
+        assert!(rig.patch_calls().is_empty());
+        rig.reads.assert_all_answered();
+    }
+
+    /// A cancel that landed before the execute is the typed error, and
+    /// nothing was read and nothing was written (B84's shape at this door).
+    #[test]
+    fn a_precancelled_execute_reads_and_writes_nothing() {
+        let app = registration("web-prod", "web", Some("prod"), &["web"]);
+        let home_rig = exact_world(app.clone());
+        let target = target_ref("cluster-x");
+        let plan = home_rig.prepared(
+            &target,
+            "web-prod",
+            RemoveScopeChoice::ThisRegistration,
+            false,
+        );
+        let rig = exact_world(app);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let got = rig.executed(&target, plan, &cancel);
+        assert!(matches!(got, Err(CoreError::Cancelled)), "{got:?}");
+        assert!(rig.trace().is_empty(), "{:?}", rig.trace());
+        assert!(rig.delete_calls().is_empty());
+        assert!(rig.patch_calls().is_empty());
+        rig.reads.assert_all_answered();
+    }
+
+    /// A changed resourceVersion is a replaced member: the fresh prepare
+    /// answers a DIFFERENT object under the same name, the execute refuses
+    /// naming that member, and no write ever ran — a stale identity is never
+    /// executed; the caller prepares anew.
+    #[test]
+    fn a_replaced_member_refuses_before_any_write() {
+        let app = registration("web-prod", "web", Some("prod"), &["web"]);
+        let home_rig = exact_world(app.clone());
+        let target = target_ref("cluster-x");
+        let plan = home_rig.prepared(
+            &target,
+            "web-prod",
+            RemoveScopeChoice::ThisRegistration,
+            false,
+        );
+        // The world moved: same name, ANOTHER resourceVersion.
+        let mut replaced = app.clone();
+        replaced["metadata"]["resourceVersion"] = json!("rv-web-prod-9999");
+        let rig = reanswer_exact(&replaced);
+        let outcome = applied(rig.executed(&target, plan, &CancellationToken::new()));
+        assert_eq!(
+            refused(outcome),
+            NoRemoveExecution::NoLongerAsReviewed {
+                registration: "web-prod".into(),
+            }
+        );
+        assert_eq!(
+            rig.trace(),
+            ["read"],
+            "the re-verification's exact GET only: {:?}",
+            rig.trace()
+        );
+        assert!(rig.delete_calls().is_empty());
+        assert!(rig.patch_calls().is_empty());
+        rig.reads.assert_all_answered();
+    }
+
+    /// Changed finalizers or changed displayed workloads are changed members
+    /// too: the review displayed those facts, and the fresh answers must
+    /// match them exactly — or nothing is executed against the stale review.
+    #[test]
+    fn a_member_with_changed_finalizers_or_workloads_refuses_before_any_write() {
+        let target = target_ref("cluster-x");
+
+        // The reviewed finalizers moved: a patch would clear a DIFFERENT array
+        // than the one the confirmation was about.
+        let app = registration("web-prod", "web", Some("prod"), &["web"]);
+        let home_rig = exact_world(app.clone());
+        let plan = home_rig.prepared(
+            &target,
+            "web-prod",
+            RemoveScopeChoice::ThisRegistration,
+            false,
+        );
+        let mut refinalized = app;
+        refinalized["metadata"]["finalizers"] = json!(["resources-finalizer.argocd.argoproj.io"]);
+        let rig = reanswer_exact(&refinalized);
+        let outcome = applied(rig.executed(&target, plan, &CancellationToken::new()));
+        assert_eq!(
+            refused(outcome),
+            NoRemoveExecution::NoLongerAsReviewed {
+                registration: "web-prod".into(),
+            }
+        );
+        assert!(rig.patch_calls().is_empty());
+        assert!(rig.delete_calls().is_empty());
+
+        // The displayed workload inventory moved: the data risk the user
+        // confirmed is no longer the cluster's answer.
+        let app = registration("web-prod", "web", Some("prod"), &["web"]);
+        let home_rig = exact_world(app.clone());
+        let plan = home_rig.prepared(
+            &target,
+            "web-prod",
+            RemoveScopeChoice::ThisRegistration,
+            false,
+        );
+        let mut regrown = app;
+        regrown["status"]["resources"][0]["name"] = json!("web2");
+        let rig = reanswer_exact(&regrown);
+        let outcome = applied(rig.executed(&target, plan, &CancellationToken::new()));
+        assert_eq!(
+            refused(outcome),
+            NoRemoveExecution::NoLongerAsReviewed {
+                registration: "web-prod".into(),
+            }
+        );
+        assert!(rig.patch_calls().is_empty());
+        assert!(rig.delete_calls().is_empty());
+        rig.reads.assert_all_answered();
+    }
+
+    /// A registration ADDED to the reviewed group is never adopted: the held
+    /// plan covers its members alone, an added member makes the set stale,
+    /// and the execute refuses having written nothing.
+    #[test]
+    fn an_added_group_member_refuses_the_execute() {
+        let prod = registration("web-prod", "web", Some("prod"), &["web"]);
+        let dev = registration("web-dev", "web", Some("dev"), &["web"]);
+        let stage = registration("web-stage", "web", Some("stage"), &["web"]);
+        let home_rig = group_world(vec![dev.clone(), prod.clone()], &prod);
+        let target = target_ref("cluster-x");
+        let plan = home_rig.prepared(&target, "web-prod", RemoveScopeChoice::LogicalGroup, false);
+        // The world moved: a THIRD in-scope member appeared under the label.
+        let rig = group_world(vec![dev, prod.clone(), stage], &prod);
+        let outcome = applied(rig.executed(&target, plan, &CancellationToken::new()));
+        assert_eq!(
+            refused(outcome),
+            NoRemoveExecution::NoLongerAsReviewed {
+                registration: "web-prod".into(),
+            }
+        );
+        assert_eq!(
+            rig.trace(),
+            ["read", "read"],
+            "re-verification reads only: {:?}",
+            rig.trace()
+        );
+        assert!(rig.delete_calls().is_empty());
+        assert!(rig.patch_calls().is_empty());
+        rig.reads.assert_all_answered();
+    }
+
+    /// The owned-claim enumeration is a SEPARATE namespace-wide list whose
+    /// order the cluster may vary between the review and the confirm: a
+    /// REORDER-ONLY answer (the same claims, same owners, another sequence)
+    /// is still the reviewed set — the execute proceeds, the displayed data
+    /// risk unchanged, the one conditional delete on the reviewed identity.
+    #[test]
+    fn a_reorder_only_claim_answer_stays_the_reviewed_set() {
+        // A measured multi-workload bundle under cascade: the enumeration IS
+        // spent at both prepare and re-verification.
+        let app = registration("web-prod", "web", Some("prod"), &["web", "api"]);
+        let home_rig = claimed_world(
+            app.clone(),
+            vec![claim("claim-a", &["web"]), claim("claim-b", &["api"])],
+        );
+        let target = target_ref("cluster-x");
+        let plan = home_rig.prepared(
+            &target,
+            "web-prod",
+            RemoveScopeChoice::ThisRegistration,
+            false,
+        );
+        // The world moved: the SAME two claims, listed in another order.
+        let rig = claimed_world(
+            app,
+            vec![claim("claim-b", &["api"]), claim("claim-a", &["web"])],
+        );
+        rig.queue_delete(Ok(KubeDeleted::Deleted));
+        let outcome = applied(rig.executed(&target, plan, &CancellationToken::new()));
+        assert_eq!(
+            receipts(&outcome),
+            [receipt("web-prod", None, DeleteFact::Requested)]
+        );
+        // The re-verification's two reads (GET + claim list), then the one
+        // conditional delete — no patch, nothing unconditional.
+        assert_eq!(
+            rig.trace(),
+            ["read", "read", "delete web-prod uid-web-prod rv-web-prod"]
+        );
+        assert!(rig.patch_calls().is_empty());
+        assert_eq!(rig.delete_calls().len(), 1);
+        rig.reads.assert_all_answered();
+    }
+
+    /// A NEWLY-ADDED claim is a materially different blast radius, not an
+    /// ordering artifact: the displayed data risk changed, the execute
+    /// refuses naming the member, and nothing was written.
+    #[test]
+    fn a_newly_added_claim_refuses_the_execute() {
+        let app = registration("web-prod", "web", Some("prod"), &["web", "api"]);
+        let home_rig = claimed_world(app.clone(), vec![claim("claim-a", &["web"])]);
+        let target = target_ref("cluster-x");
+        let plan = home_rig.prepared(
+            &target,
+            "web-prod",
+            RemoveScopeChoice::ThisRegistration,
+            false,
+        );
+        // The world moved: a SECOND owned claim appeared in the answer.
+        let rig = claimed_world(
+            app,
+            vec![claim("claim-a", &["web"]), claim("claim-b", &["api"])],
+        );
+        let outcome = applied(rig.executed(&target, plan, &CancellationToken::new()));
+        assert_eq!(
+            refused(outcome),
+            NoRemoveExecution::NoLongerAsReviewed {
+                registration: "web-prod".into(),
+            }
+        );
+        assert_eq!(rig.trace(), ["read", "read"], "{:?}", rig.trace());
+        assert!(rig.delete_calls().is_empty());
+        assert!(rig.patch_calls().is_empty());
+        rig.reads.assert_all_answered();
+    }
+
+    /// The measured/unknown distinction never collapses: a review that saw a
+    /// KNOWN enumeration beside a fresh answer that could NOT enumerate is a
+    /// materially different displayed row — refused, zero writes.
+    #[test]
+    fn a_known_claim_answer_beside_an_unavailable_one_refuses() {
+        let app = registration("web-prod", "web", Some("prod"), &["web", "api"]);
+        let home_rig = claimed_world(app.clone(), vec![claim("claim-a", &["web"])]);
+        let target = target_ref("cluster-x");
+        let plan = home_rig.prepared(
+            &target,
+            "web-prod",
+            RemoveScopeChoice::ThisRegistration,
+            false,
+        );
+        // The fresh list could not be read: "could not check" is not "known".
+        let name = "web-prod";
+        let rig = RemoveRig::new(
+            FakeKube::new()
+                .on_get(
+                    &KubeGet {
+                        resource: "application.argoproj.io",
+                        name: Some(name),
+                        scope: KubeScope::Namespace(crate::rollup::ARGOCD_NAMESPACE),
+                    },
+                    FakeReply::Out(app.to_string()),
+                )
+                .on(
+                    claim_list_argv("shop"),
+                    FakeReply::Fail {
+                        exit: 1,
+                        stderr:
+                            "Error from server (Forbidden): resourceclaim.apprafter.io is forbidden"
+                                .into(),
+                    },
+                ),
+        );
+        let outcome = applied(rig.executed(&target, plan, &CancellationToken::new()));
+        assert_eq!(
+            refused(outcome),
+            NoRemoveExecution::NoLongerAsReviewed {
+                registration: "web-prod".into(),
+            }
+        );
+        assert!(rig.delete_calls().is_empty());
+        assert!(rig.patch_calls().is_empty());
+        rig.reads.assert_all_answered();
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // The applied set: held members, held order, conditional deletes only.
+    // ---------------------------------------------------------------------------------------
+
+    /// A reordered but otherwise identical group IS still the reviewed set:
+    /// the fresh list may answer [prod, dev] where the review held [dev,
+    /// prod], the execute proceeds over the HELD members — in the HELD
+    /// (displayed) order — and each member's removal is the ONE conditional
+    /// delete on its reviewed identity, no patch, nothing unconditional. The
+    /// receipts tell the two definitive ends apart: an accepted request, and
+    /// a confirmed disappearance.
+    #[test]
+    fn a_reordered_identical_group_executes_in_the_held_order_with_conditional_deletes_only() {
+        let prod = registration("web-prod", "web", Some("prod"), &["web"]);
+        let dev = registration("web-dev", "web", Some("dev"), &["web"]);
+        let home_rig = group_world(vec![dev.clone(), prod.clone()], &prod);
+        let target = target_ref("cluster-x");
+        let plan = home_rig.prepared(&target, "web-prod", RemoveScopeChoice::LogicalGroup, false);
+        // The world lists the same members in another order — nothing else.
+        let rig = group_world(vec![prod.clone(), dev.clone()], &prod);
+        rig.queue_delete(Ok(KubeDeleted::Deleted));
+        rig.queue_delete(Ok(KubeDeleted::AlreadyGone));
+        let outcome = applied(rig.executed(&target, plan, &CancellationToken::new()));
+        assert_eq!(
+            rig.trace(),
+            [
+                "read",
+                "read", // the re-verification: exact GET, label list
+                "delete web-dev uid-web-dev rv-web-dev",
+                "delete web-prod uid-web-prod rv-web-prod",
+            ],
+            "held order, never the fresh list order: {:?}",
+            rig.trace()
+        );
+        assert!(rig.patch_calls().is_empty(), "a plain remove patched");
+        assert_eq!(
+            receipts(&outcome),
+            [
+                receipt("web-dev", None, DeleteFact::Requested),
+                receipt("web-prod", None, DeleteFact::AlreadyGone),
+            ]
+        );
+        rig.reads.assert_all_answered();
+    }
+
+    /// keep-data clears the EXACT reviewed finalizers and chains the delete
+    /// onto the patch receipt's OWN fresh resourceVersion — never the
+    /// reviewed one again, never an unconditional delete.
+    #[test]
+    fn keep_data_chains_the_delete_onto_the_patch_receipts_fresh_identity() {
+        let prod = registration("web-prod", "web", Some("prod"), &["web"]);
+        let home_rig = exact_world(prod.clone());
+        let target = target_ref("cluster-x");
+        let plan = home_rig.prepared(
+            &target,
+            "web-prod",
+            RemoveScopeChoice::ThisRegistration,
+            true,
+        );
+        let rig = exact_world(prod);
+        rig.queue_patch(Ok(KubeFinalizersPatched::Patched {
+            uid: "uid-web-prod".into(),
+            resource_version: "rv-web-prod-next".into(),
+        }));
+        rig.queue_delete(Ok(KubeDeleted::Deleted));
+        let outcome = applied(rig.executed(&target, plan, &CancellationToken::new()));
+        // The patch carried the EXACT reviewed finalizers…
+        let patches = rig.patch_calls();
+        assert_eq!(patches.len(), 1, "{patches:?}");
+        assert_eq!(patches[0].name, "web-prod");
+        assert_eq!(patches[0].uid, "uid-web-prod");
+        assert_eq!(patches[0].resource_version, "rv-web-prod");
+        assert_eq!(
+            patches[0].finalizers,
+            ["resources-finalizer.argocd.argoproj.io/background"]
+        );
+        // …and the delete carried the RECEIPT's fresh resourceVersion.
+        let deletes = rig.delete_calls();
+        assert_eq!(deletes.len(), 1, "{deletes:?}");
+        assert_eq!(deletes[0].name, "web-prod");
+        assert_eq!(deletes[0].uid, "uid-web-prod");
+        assert_eq!(deletes[0].resource_version, "rv-web-prod-next");
+        assert_eq!(
+            receipts(&outcome),
+            [receipt(
+                "web-prod",
+                Some(FinalizersFact::Acknowledged),
+                DeleteFact::Requested,
+            )]
+        );
+        rig.reads.assert_all_answered();
+    }
+
+    /// A reviewed EMPTY finalizer array starts no patch: the reviewed
+    /// identity IS the delete's precondition, used directly.
+    #[test]
+    fn keep_data_with_no_finalizers_deletes_directly_on_the_reviewed_identity() {
+        let prod = unfinalized(registration("web-prod", "web", Some("prod"), &["web"]));
+        let home_rig = exact_world(prod.clone());
+        let target = target_ref("cluster-x");
+        let plan = home_rig.prepared(
+            &target,
+            "web-prod",
+            RemoveScopeChoice::ThisRegistration,
+            true,
+        );
+        let rig = exact_world(prod);
+        rig.queue_delete(Ok(KubeDeleted::Deleted));
+        let outcome = applied(rig.executed(&target, plan, &CancellationToken::new()));
+        assert!(rig.patch_calls().is_empty(), "an empty array was patched");
+        let deletes = rig.delete_calls();
+        assert_eq!(deletes.len(), 1, "{deletes:?}");
+        assert_eq!(deletes[0].resource_version, "rv-web-prod");
+        assert_eq!(
+            receipts(&outcome),
+            [receipt("web-prod", None, DeleteFact::Requested)]
+        );
+        rig.reads.assert_all_answered();
+    }
+
+    /// The patch's definitive 404 IS the confirmed disappearance: no second
+    /// request is spent proving what the server already proved.
+    #[test]
+    fn an_already_gone_patch_is_the_confirmed_disappearance_without_a_delete() {
+        let prod = registration("web-prod", "web", Some("prod"), &["web"]);
+        let home_rig = exact_world(prod.clone());
+        let target = target_ref("cluster-x");
+        let plan = home_rig.prepared(
+            &target,
+            "web-prod",
+            RemoveScopeChoice::ThisRegistration,
+            true,
+        );
+        let rig = exact_world(prod);
+        rig.queue_patch(Ok(KubeFinalizersPatched::AlreadyGone));
+        let outcome = applied(rig.executed(&target, plan, &CancellationToken::new()));
+        assert!(rig.delete_calls().is_empty(), "a second delete was sent");
+        assert_eq!(
+            receipts(&outcome),
+            [receipt(
+                "web-prod",
+                Some(FinalizersFact::AlreadyGone),
+                DeleteFact::AlreadyGone,
+            )]
+        );
+        rig.reads.assert_all_answered();
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // The stop: accurate names, no resend, no chained delete, the partial change.
+    // ---------------------------------------------------------------------------------------
+
+    /// The second member's definitive conflict stops the run: the first
+    /// member's acceptance and the stopping member's verdict are accurately
+    /// named in order, and the untouched remainder is named as never
+    /// attempted — with exactly two deletes dispatched, never a third.
+    #[test]
+    fn a_second_member_failure_names_the_first_and_the_untouched_remainder() {
+        let prod = registration("web-prod", "web", Some("prod"), &["web"]);
+        let dev = registration("web-dev", "web", Some("dev"), &["web"]);
+        let stage = registration("web-stage", "web", Some("stage"), &["web"]);
+        let home_rig = group_world(vec![dev.clone(), stage.clone(), prod.clone()], &prod);
+        let target = target_ref("cluster-x");
+        let plan = home_rig.prepared(&target, "web-prod", RemoveScopeChoice::LogicalGroup, false);
+        let rig = group_world(vec![dev, stage, prod.clone()], &prod);
+        rig.queue_delete(Ok(KubeDeleted::Deleted));
+        rig.queue_delete(Ok(KubeDeleted::Conflict));
+        let outcome = applied(rig.executed(&target, plan, &CancellationToken::new()));
+        match outcome {
+            RemoveApplied::Stopped {
+                receipts,
+                not_attempted,
+            } => {
+                assert_eq!(
+                    receipts,
+                    [
+                        receipt("web-dev", None, DeleteFact::Requested),
+                        receipt("web-stage", None, DeleteFact::Conflict),
+                    ]
+                );
+                assert_eq!(not_attempted, ["web-prod"]);
+            }
+            other => panic!("expected a stop, got {other:?}"),
+        }
+        assert_eq!(rig.delete_calls().len(), 2, "a third delete was sent");
+        assert!(rig.patch_calls().is_empty());
+        rig.reads.assert_all_answered();
+    }
+
+    /// A lost delete response is never resent: one dispatched request, an
+    /// honest Unknown, and the rest of the set never attempted.
+    #[test]
+    fn a_lost_delete_response_is_unknown_and_never_resent() {
+        let prod = registration("web-prod", "web", Some("prod"), &["web"]);
+        let dev = registration("web-dev", "web", Some("dev"), &["web"]);
+        let home_rig = group_world(vec![dev.clone(), prod.clone()], &prod);
+        let target = target_ref("cluster-x");
+        let plan = home_rig.prepared(&target, "web-prod", RemoveScopeChoice::LogicalGroup, false);
+        let rig = group_world(vec![dev, prod.clone()], &prod);
+        rig.queue_delete(Ok(KubeDeleted::Unknown));
+        let outcome = applied(rig.executed(&target, plan, &CancellationToken::new()));
+        match outcome {
+            RemoveApplied::Stopped {
+                receipts,
+                not_attempted,
+            } => {
+                assert_eq!(receipts, [receipt("web-dev", None, DeleteFact::Unknown)]);
+                assert_eq!(not_attempted, ["web-prod"]);
+            }
+            other => panic!("expected a stop, got {other:?}"),
+        }
+        assert_eq!(rig.delete_calls().len(), 1, "the delete was resent");
+        rig.reads.assert_all_answered();
+    }
+
+    /// An unreadable patch receipt is never resent and chains NO delete: the
+    /// patch may have landed, so no honest precondition exists, the change is
+    /// uncertain, and the run stops. The definitive nothing-changed conflict
+    /// stays its own distinct fact beside it.
+    #[test]
+    fn an_unreadable_patch_receipt_is_not_resent_and_chains_no_delete() {
+        let target = target_ref("cluster-x");
+
+        // IdentityUnknown: exit 0 without a provable receipt.
+        let prod = registration("web-prod", "web", Some("prod"), &["web"]);
+        let home_rig = exact_world(prod.clone());
+        let plan = home_rig.prepared(
+            &target,
+            "web-prod",
+            RemoveScopeChoice::ThisRegistration,
+            true,
+        );
+        let rig = exact_world(prod);
+        rig.queue_patch(Ok(KubeFinalizersPatched::IdentityUnknown));
+        let outcome = applied(rig.executed(&target, plan, &CancellationToken::new()));
+        assert_eq!(rig.patch_calls().len(), 1, "the patch was resent");
+        assert!(rig.delete_calls().is_empty(), "a delete was chained anyway");
+        assert_eq!(
+            receipts(&outcome),
+            [receipt(
+                "web-prod",
+                Some(FinalizersFact::Uncertain),
+                DeleteFact::NotAttempted,
+            )]
+        );
+        rig.reads.assert_all_answered();
+
+        // The definitive conflict is NOT uncertain: nothing changed, said so.
+        let prod = registration("web-prod", "web", Some("prod"), &["web"]);
+        let home_rig = exact_world(prod.clone());
+        let plan = home_rig.prepared(
+            &target,
+            "web-prod",
+            RemoveScopeChoice::ThisRegistration,
+            true,
+        );
+        let rig = exact_world(prod);
+        rig.queue_patch(Ok(KubeFinalizersPatched::Conflict));
+        let outcome = applied(rig.executed(&target, plan, &CancellationToken::new()));
+        assert_eq!(
+            receipts(&outcome),
+            [receipt(
+                "web-prod",
+                Some(FinalizersFact::NotDone),
+                DeleteFact::NotAttempted,
+            )]
+        );
+        assert!(rig.delete_calls().is_empty());
+        rig.reads.assert_all_answered();
+    }
+
+    /// A confirmed retention patch beside a denied delete is the PARTIAL
+    /// change it is: the acknowledgment stays on the receipt next to the
+    /// refusal — never collapsed into "nothing happened".
+    #[test]
+    fn a_confirmed_patch_plus_a_denied_delete_stays_a_partial_change() {
+        let prod = registration("web-prod", "web", Some("prod"), &["web"]);
+        let home_rig = exact_world(prod.clone());
+        let target = target_ref("cluster-x");
+        let plan = home_rig.prepared(
+            &target,
+            "web-prod",
+            RemoveScopeChoice::ThisRegistration,
+            true,
+        );
+        let rig = exact_world(prod);
+        rig.queue_patch(Ok(KubeFinalizersPatched::Patched {
+            uid: "uid-web-prod".into(),
+            resource_version: "rv-web-prod-next".into(),
+        }));
+        rig.queue_delete(Ok(KubeDeleted::Refused {
+            kind: KubeErrorKind::Forbidden,
+        }));
+        let outcome = applied(rig.executed(&target, plan, &CancellationToken::new()));
+        match outcome {
+            RemoveApplied::Stopped { receipts, .. } => {
+                assert_eq!(
+                    receipts,
+                    [receipt(
+                        "web-prod",
+                        Some(FinalizersFact::Acknowledged),
+                        DeleteFact::Refused {
+                            kind: KubeErrorKind::Forbidden,
+                        },
+                    )]
+                );
+            }
+            other => panic!("expected a stop, got {other:?}"),
+        }
+        assert_eq!(rig.patch_calls().len(), 1);
+        assert_eq!(rig.delete_calls().len(), 1);
+        rig.reads.assert_all_answered();
+    }
+
+    /// A cancel that lands mid-run stops the set: the completed member's
+    /// receipt stands, the rest are named as never attempted, and no further
+    /// write is dispatched.
+    #[test]
+    fn a_mid_run_cancel_preserves_the_receipts_and_names_the_rest() {
+        let prod = registration("web-prod", "web", Some("prod"), &["web"]);
+        let dev = registration("web-dev", "web", Some("dev"), &["web"]);
+        let stage = registration("web-stage", "web", Some("stage"), &["web"]);
+        let home_rig = group_world(vec![dev.clone(), stage.clone(), prod.clone()], &prod);
+        let target = target_ref("cluster-x");
+        let plan = home_rig.prepared(&target, "web-prod", RemoveScopeChoice::LogicalGroup, false);
+        let rig = group_world(vec![dev, stage, prod.clone()], &prod);
+        let cancel = CancellationToken::new();
+        *rig.trip_cancel_on.lock().unwrap() = Some(("web-dev".into(), cancel.clone()));
+        rig.queue_delete(Ok(KubeDeleted::Deleted));
+        let outcome = applied(rig.executed(&target, plan, &cancel));
+        match outcome {
+            RemoveApplied::Stopped {
+                receipts,
+                not_attempted,
+            } => {
+                assert_eq!(receipts, [receipt("web-dev", None, DeleteFact::Requested)]);
+                assert_eq!(not_attempted, ["web-stage", "web-prod"]);
+            }
+            other => panic!("expected a stop, got {other:?}"),
+        }
+        assert_eq!(rig.delete_calls().len(), 1, "a write ran after the cancel");
+        rig.reads.assert_all_answered();
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // The wire: receipts carry names and classified facts only.
+    // ---------------------------------------------------------------------------------------
+
+    /// The receipts serialise names, classified facts and counts — no held
+    /// identity (uid, resourceVersion, the finalizer STRING), no URL, and no
+    /// claim about PVCs anywhere in the shape.
+    #[test]
+    fn a_receipt_serialises_names_and_facts_only() {
+        let outcome = RemoveApplied::Stopped {
+            receipts: vec![
+                receipt(
+                    "web-dev",
+                    Some(FinalizersFact::Acknowledged),
+                    DeleteFact::Requested,
+                ),
+                receipt(
+                    "web-prod",
+                    None,
+                    DeleteFact::Refused {
+                        kind: KubeErrorKind::Forbidden,
+                    },
+                ),
+            ],
+            not_attempted: vec!["web-stage".into()],
+        };
+        let s = serde_json::to_string(&outcome).unwrap();
+        for leaked in [
+            "uid-web",
+            "rv-web",
+            "resourceVersion",
+            "resources-finalizer",
+            "background",
+            "https://",
+            "github.com",
+            "pvc",
+            "PersistentVolumeClaim",
+        ] {
+            assert!(!s.contains(leaked), "{leaked} crossed the wire: {s}");
+        }
+        let v: Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["removed"], "stopped");
+        assert_eq!(v["receipts"][0]["registration"], "web-dev");
+        assert_eq!(v["receipts"][0]["finalizers"]["change"], "acknowledged");
+        assert_eq!(v["receipts"][0]["delete"]["outcome"], "requested");
+        assert_eq!(v["receipts"][1]["delete"]["outcome"], "refused");
+        assert_eq!(v["receipts"][1]["delete"]["kind"], "forbidden");
+        assert_eq!(v["notAttempted"][0], "web-stage");
     }
 }
