@@ -148,6 +148,10 @@
     // `node status` on one named target: the existing operation lifecycle
     // (op_subscribe / op_cancel), one admission ticket per read.
     "allow-op-start-node-status",
+    // D.6 (WI-1065): one exact named registration's streamed logs on one
+    // named target, the same existing operation lifecycle in the unlocked
+    // MAIN window — this capability is the window's own ACL.
+    "allow-op-start-app-logs",
     // The notifier's state and one pulse per target it knows about.
     "allow-notifier-info",
     // One target's notification preference; the page hears pulse-changed.

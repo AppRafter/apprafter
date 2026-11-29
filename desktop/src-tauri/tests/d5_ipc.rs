@@ -9,8 +9,8 @@
 #[allow(dead_code)]
 mod common;
 
-use apprafter_desktop_ipc::{errors, Settings};
-use common::{invoke, invoke_on, lock_off, rig, rig_live_reads};
+use apprafter_desktop_ipc::{errors, OpId, OpEvent, Settings};
+use common::{follow_to_end, invoke, invoke_on, lock_off, rig, rig_live_reads};
 use serde_json::{json, Value};
 use tauri::{WebviewUrl, WebviewWindowBuilder};
 
@@ -373,6 +373,179 @@ fn a_malformed_app_status_reserves_nothing_and_its_id_stays_free() {
         panic!("the id stayed free for a valid request: {valid:?}");
     };
     assert_eq!(envelope["reach"]["error"]["code"], json!("apprafter::target::not_found"));
+}
+
+// The D.6 application-logs operation (WI-1065) through the same real path: the
+// registered command and the real ACL (the capability authorizes exactly the MAIN
+// window), the lock gate, the startup fence at the synchronous ticket capture, the
+// named-target guard's store verdict as the operation's terminal error — the
+// existing operation lifecycle (op_subscribe / op_cancel on the answer's OpId),
+// never a second registry and never a fabricated answer.
+
+/// The full argument shape the command runs with.
+fn logs_args(target: &str, registration: &str) -> Value {
+    json!({
+        "target": target,
+        "registration": registration,
+        "workload": null,
+        "pod": null,
+        "follow": false,
+        "tail": 100,
+        "container": null,
+    })
+}
+
+/// A main-window invocation through the real ACL starts the operation the page
+/// follows: the answer is the OpId, the subscription hears the operation's own
+/// terminal error — the named-target guard's store verdict (`ghost` holds no
+/// target), whole — and nothing is fabricated into a read or a report.
+#[test]
+fn the_app_logs_operation_starts_on_the_main_window_and_answers_the_store_s_verdict() {
+    let rig = rig_live_reads(lock_off());
+    let reply = invoke(&rig, "op_start_app_logs", logs_args("ghost", "web-prod"));
+    let Ok(op_id) = reply else {
+        panic!("the command refused a well-formed start: {reply:?}");
+    };
+    let id = op_id.as_u64().expect("the OpId is a bare number");
+    let events = follow_to_end(&rig, OpId(id));
+    assert!(
+        events.len() == 1,
+        "the operation said one thing, its error: {events:?}"
+    );
+    match events.first() {
+        Some(OpEvent::Failed { error }) => {
+            assert_eq!(
+                error.code.as_deref(),
+                Some("apprafter::target::not_found"),
+                "{error:?}"
+            );
+            assert_eq!(error.fields["name"], json!("ghost"), "{error:?}");
+        }
+        other => panic!("the operation ended otherwise than its own error: {other:?}"),
+    }
+    // The page may cancel the same opId; an ended one is no error — the
+    // operation's ownership was the answer's id, and it is spent.
+    assert_eq!(
+        invoke(&rig, "op_cancel", json!({ "opId": id })),
+        Ok(Value::Null)
+    );
+}
+
+/// A locked app refuses the application-logs operation before any body runs: the
+/// start is not on the locked allowlist, the gate answers the lock's own refusal,
+/// and no operation is registered into a closed world.
+#[test]
+fn a_locked_app_refuses_the_app_logs_operation_before_anything_runs() {
+    let rig = rig(Settings::default());
+    assert_eq!(
+        invoke(&rig, "lock_status", json!({})).unwrap()["locked"],
+        true
+    );
+    let reply = invoke(&rig, "op_start_app_logs", logs_args("prod", "web-prod"));
+    match reply {
+        Err(Value::Object(error)) => {
+            assert_eq!(error["code"], json!(errors::LOCKED), "{error:?}");
+        }
+        other => panic!("a locked app started a log stream: {other:?}"),
+    }
+    // The gate refused before the body: the same refusal every locked command
+    // answers (op_list among them — the ipc_mock enumeration pins the list).
+}
+
+/// A foreign webview's invoke is refused by the ACL itself — the capability
+/// authorizes exactly the MAIN window — before the gate, before the body, with
+/// no operation and nothing started.
+#[test]
+fn the_app_logs_operation_is_refused_from_a_foreign_webview_before_the_gate() {
+    let rig = rig(lock_off());
+    let foreign = WebviewWindowBuilder::new(&rig._app, "other", WebviewUrl::default())
+        .build()
+        .unwrap();
+    match invoke_on(&foreign, "op_start_app_logs", logs_args("prod", "web-prod")) {
+        Err(Value::String(error)) => {
+            assert!(
+                error.contains("not allowed on window") && error.contains("\"other\""),
+                "{error}"
+            );
+            assert!(
+                error.contains("allow-op-start-app-logs"),
+                "the refusal is the operation's own capability: {error}"
+            );
+        }
+        other => panic!("the operation answered a foreign webview: {other:?}"),
+    }
+    assert_eq!(
+        invoke(&rig, "op_list", json!({})).unwrap(),
+        json!([]),
+        "the foreign window started nothing"
+    );
+}
+
+/// A store the startup fence refused answers the fence's exact typed refusal at
+/// the synchronous ticket capture — before any operation exists, before the
+/// executor, nothing registered.
+#[test]
+fn a_fenced_registry_refuses_the_app_logs_operation_at_the_ticket_capture() {
+    let rig = rig(lock_off());
+    let reply = invoke(&rig, "op_start_app_logs", logs_args("prod", "web-prod"));
+    match reply {
+        Err(Value::Object(error)) => {
+            assert_eq!(
+                error["code"],
+                json!("apprafter::desktop::outside_sandbox"),
+                "{error:?}"
+            );
+        }
+        other => panic!("the fence did not refuse at dispatch: {other:?}"),
+    }
+    assert_eq!(
+        invoke(&rig, "op_list", json!({})).unwrap(),
+        json!([]),
+        "no operation exists behind a refused ticket"
+    );
+}
+
+/// A shape the command will never run is the command's own parser refusal —
+/// the typed arguments are the validation boundary — and it registers no
+/// operation: the same invocation, whole, still starts one afterwards.
+#[test]
+fn a_malformed_app_logs_invocation_starts_nothing_and_the_parser_refuses_it() {
+    let rig = rig_live_reads(lock_off());
+    let malformed = [
+        // The tail is a number or the shape is not the command's.
+        json!({
+            "target": "prod", "registration": "web-prod",
+            "follow": false, "tail": "100",
+        }),
+        // Follow is a boolean or the shape is not the command's.
+        json!({
+            "target": "prod", "registration": "web-prod",
+            "follow": "yes", "tail": 100,
+        }),
+        // No target, no read.
+        json!({ "registration": "web-prod", "follow": false, "tail": 100 }),
+    ];
+    for args in malformed {
+        match invoke(&rig, "op_start_app_logs", args.clone()) {
+            Err(Value::String(error)) => {
+                assert!(
+                    error.contains("invalid args")
+                        && error.contains("command `op_start_app_logs`"),
+                    "{args}: the command's own parser refuses: {error}"
+                );
+            }
+            other => panic!("{args}: a malformed shape started an operation: {other:?}"),
+        }
+    }
+    assert_eq!(
+        invoke(&rig, "op_list", json!({})).unwrap(),
+        json!([]),
+        "no malformed shape registered anything"
+    );
+    // The whole time, nothing was spent: a well-formed invocation starts its
+    // operation (the ghost target's own verdict, as everywhere).
+    let reply = invoke(&rig, "op_start_app_logs", logs_args("ghost", "web-prod"));
+    assert!(reply.is_ok(), "{reply:?}");
 }
 
 // The foreground notification-authorization pair (WI-993) through the

@@ -157,7 +157,7 @@ fn every_refusal_is_typed_with_the_identity_that_failed() {
     let app = registration(Some(""), &["web"]);
     assert_eq!(
         logs_launch_plan(&app, None, None, false, -1, None),
-        Err(NoLogsRead::Unplaceable("web".into()))
+        Err(NoLogsRead::Unplaceable { name: "web".into() })
     );
     // An EMPTY destination namespace on a raw-YAML registration DOES pass the shared
     // resolution (the fallback names no placement) — and is caught by the namespace
@@ -242,6 +242,19 @@ fn the_outcome_serialises_under_its_tags() {
     .unwrap();
     assert_eq!(refused["logs"], "refused");
     assert_eq!(refused["why"]["why"], "missing");
+    let why = logs_launch_plan(
+        &registration(Some(""), &["web"]),
+        None,
+        None,
+        false,
+        -1,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(
+        serde_json::to_value(AppLogs::Refused { why }).unwrap(),
+        json!({"logs":"refused","why":{"why":"unplaceable","name":"web"}})
+    );
     let stopped = serde_json::to_value(AppLogs::Ran {
         namespace: "ns".into(),
         workloads: vec!["web".into()],

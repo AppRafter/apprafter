@@ -3,6 +3,7 @@
 // Tauri maps onto the Rust parameters. Every rejection is an IpcError carrying a UiError; an
 // authentication refusal is also heard by onAuthRefusal, whichever command it came from.
 import { type Channel, type InvokeArgs, invoke } from '@tauri-apps/api/core';
+import type { AppLogsArgs } from './d6-contracts';
 import type { AppInfo } from './generated/AppInfo';
 import type { AppListRow } from './generated/AppListRow';
 import type { CatalogueSourceArg } from './generated/CatalogueSourceArg';
@@ -101,6 +102,8 @@ export const API_COMMANDS = [
   'app_status',
   'read_cancel',
   'op_start_node_status',
+  // D.6 (WI-1065): one exact registration's streamed logs, the operation lifecycle.
+  'op_start_app_logs',
   'notifier_info',
   'notifier_set_target',
   'inbox_list',
@@ -374,6 +377,15 @@ export const appStatus = (
 export const readCancel = (readId: ReadId) => call<void>('read_cancel', { readId });
 /** Start `node status` on one named target; follow the OpId through `opSubscribe`. */
 export const opStartNodeStatus = (target: string) => call<OpId>('op_start_node_status', { target });
+/**
+ * Stream one exact named registration's logs on one named target (D.6, WI-1065):
+ * the operation lifecycle — the answer is the OpId to follow with `opSubscribe`
+ * and stop with `opCancel` (the stop ends the operation cancelled). The bytes
+ * arrive as per-stream Output events on the subscription; the finished outcome
+ * carries the typed `AppLogs` (generated/AppLogs), a refused start a completed
+ * typed answer and a nonzero child exit a `failed` end.
+ */
+export const opStartAppLogs = (args: AppLogsArgs) => call<OpId>('op_start_app_logs', { ...args });
 /** The notifier's own state and one pulse per target it knows about. */
 export const notifierInfo = () => call<NotifierInfo>('notifier_info');
 /** Enable or disable one notifier target; the page hears `pulse-changed` on the real change. */

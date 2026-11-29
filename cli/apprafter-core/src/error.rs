@@ -949,10 +949,25 @@ fn project_cli(e: &cli_core::CliError, put: &mut impl FnMut(&str, serde_json::Va
         // D.5 B2, B71: kubectl's own failure, passed through — its class (a 401 and a 403
         // apart, B70) and its first line, at most 300 characters: what the screens quote, never
         // the whole stderr.
-        C::Kubectl { stderr, exit, .. } => {
+        C::Kubectl {
+            verb, stderr, exit, ..
+        } => {
             let kind: KubeErrorKind = cli_core::diagnose::classify_kubectl(stderr).into();
             put("kind", json!(kind.as_str()));
-            put("detail", json!(crate::kube::kubectl_detail(stderr, *exit)));
+            // Logs stream stderr to the subscriber. An empty retained sample does not mean
+            // kubectl produced no message; the terminal error carries the exit instead.
+            let detail = if verb == "logs" {
+                put("exit", json!(exit));
+                match exit {
+                    Some(code) if stderr.is_empty() => {
+                        format!("kubectl logs exited with code {code}")
+                    }
+                    _ => crate::kube::kubectl_detail(stderr, *exit),
+                }
+            } else {
+                crate::kube::kubectl_detail(stderr, *exit)
+            };
+            put("detail", json!(detail));
         }
         C::CueNotFound => put("tool", json!("cue")),
         C::InvalidTargetConfig { path, target, .. } => {

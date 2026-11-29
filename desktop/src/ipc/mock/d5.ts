@@ -11,7 +11,13 @@
 // a chooser, an unknown pick, an unsynced bundle, a zero-pod list and a missing registration
 // among its typed answers.
 // The node status read runs the existing operation lifecycle (`engine.startRead`), its finished
-// Outcome a generated node answer. The notifier and the inbox keep the mock's own small honest
+// Outcome a generated node answer. The D.6 app-logs operation (WI-1065) runs the same existing
+// lifecycle: a finite read streams one line per stream and ends completed with its typed
+// `AppLogs` (`--tail=0` honestly streams nothing and still `ran`s — never the refusal's shape),
+// a follow streams and STAYS RUNNING until the page's `op_cancel` or a lock ends it cancelled
+// (the run is held; a follow never ends but by a stop), an unknown registration is a completed
+// typed `refused`/`missing` answer, and a target the store does not hold answers its OpId and
+// fails with the store's own refusal. The notifier and the inbox keep the mock's own small honest
 // state — pulses that have never been read say so (null reach, null times, unknown health), the
 // inbox starts with its two demo entries, and marks and toggles really persist for the session.
 import { emit } from '@tauri-apps/api/event';
@@ -24,6 +30,7 @@ import type { InboxId } from '../generated/InboxId';
 import type { InboxItem } from '../generated/InboxItem';
 import type { NamedRegistration } from '../generated/NamedRegistration';
 import type { NotifierInfo } from '../generated/NotifierInfo';
+import type { OpEvent } from '../generated/OpEvent';
 import type { PodFact } from '../generated/PodFact';
 import type { SelectedWorkload } from '../generated/SelectedWorkload';
 import type { SiblingFacts } from '../generated/SiblingFacts';
@@ -42,7 +49,7 @@ import {
   type TopFixtureId,
   topFixture,
 } from './d5-fixtures';
-import type { Handler, MockOps } from './ops';
+import type { Handler, MockOps, MockRun } from './ops';
 import type { MockStore } from './targets';
 
 /** The named target's generated cases: one id per read family. */
@@ -103,7 +110,15 @@ export interface MockD5 {
    * D.6 app list rides the same shared machinery (WI-1053), traced as its own kind.
    */
   readonly trace: {
-    kind: 'status' | 'top' | 'platform' | 'apps' | 'app-status' | 'read-cancel' | 'node-start';
+    kind:
+      | 'status'
+      | 'top'
+      | 'platform'
+      | 'apps'
+      | 'app-status'
+      | 'read-cancel'
+      | 'node-start'
+      | 'app-logs-start';
     id: string;
   }[];
   /** Which read kinds wait for the harness instead of answering on their macrotask. */
@@ -496,6 +511,131 @@ const appStatusSelectors = (
   return { registration, workload: typeof workload === 'string' ? workload : null };
 };
 
+/**
+ * The application-logs operation (WI-1065), over the EXISTING operation engine: the
+ * demo cluster's facts composed as the typed wire answers Rust's operation moves, the
+ * run through `engine.startRead` — the page follows the OpId (`opSubscribe`) and stops
+ * it (`opCancel`), a lock cancels it. The arguments are the validation boundary, as
+ * Rust's parser is: a target or registration that is missing or not a name, a follow
+ * that is not a boolean, or a tail that is not a number is refused as its arguments,
+ * before any operation exists. What a well-formed start then answers:
+ *
+ * - a target the store does not hold ANSWERS an OpId, and that operation fails with
+ *   the store's own refusal on its lifecycle (as `op_start_node_status` does);
+ * - a registration the demo table does not hold is the completed typed no-launch
+ *   answer — `logs: refused`, `why: missing` — no events, no invented child;
+ * - a finite read streams one line per stream, then ends completed with the typed
+ *   `ran`/`exited 0` and the per-stream counts; `--tail=0` honestly streams nothing
+ *   and is still `ran` with zero counts — never the refusal's shape;
+ * - a follow streams its lines and STAYS RUNNING until the page's `op_cancel` or a
+ *   lock ends it cancelled — the run is held (a follow never ends but by a stop),
+ *   exactly the terminal Rust's operation reaches.
+ */
+const appLogsArgsOf = (
+  args: unknown,
+):
+  | {
+      target: string;
+      registration: string;
+      workload: string | null;
+      pod: string | null;
+      follow: boolean;
+      tail: number;
+      container: string | null;
+    }
+  | { invalid: string } => {
+  const a = (args ?? {}) as {
+    target?: unknown;
+    registration?: unknown;
+    workload?: unknown;
+    pod?: unknown;
+    follow?: unknown;
+    tail?: unknown;
+    container?: unknown;
+  };
+  if (typeof a.target !== 'string' || a.target.length === 0) {
+    return { invalid: 'invalid args "target": a named target is required' };
+  }
+  if (typeof a.registration !== 'string') {
+    return { invalid: 'invalid args "registration": a registration name is required' };
+  }
+  for (const [name, value] of [
+    ['workload', a.workload],
+    ['pod', a.pod],
+    ['container', a.container],
+  ] as const) {
+    if (value !== undefined && value !== null && typeof value !== 'string') {
+      return { invalid: `invalid args "${name}": a name or null is required` };
+    }
+  }
+  if (typeof a.follow !== 'boolean') {
+    return { invalid: 'invalid args "follow": a boolean is required' };
+  }
+  if (typeof a.tail !== 'number' || !Number.isFinite(a.tail)) {
+    return { invalid: 'invalid args "tail": a number is required' };
+  }
+  return {
+    target: a.target,
+    registration: a.registration,
+    workload: typeof a.workload === 'string' ? a.workload : null,
+    pod: typeof a.pod === 'string' ? a.pod : null,
+    follow: a.follow,
+    tail: a.tail,
+    container: typeof a.container === 'string' ? a.container : null,
+  };
+};
+
+/**
+ * The demo stream's two lines — one per stream — named for the pod, the picked
+ * workload, or the registration's first workload, exactly the selection the
+ * command ran with, and the typed counts that match those bytes.
+ */
+const appLogsStream = (registration: string, selected: string) => {
+  const stdout = `[${selected}] serving requests\n`;
+  const stderr = `[${registration}] one warning line\n`;
+  const events: OpEvent[] = [
+    { kind: 'output', stream: 'stdout', text: stdout },
+    { kind: 'output', stream: 'stderr', text: stderr },
+  ];
+  const counts = {
+    stdoutEvents: 1,
+    stderrEvents: 1,
+    stdoutBytes: stdout.length,
+    stderrBytes: stderr.length,
+  };
+  return { events, counts };
+};
+
+/** The honest zero counts of a `--tail=0` read: nothing streamed, still `ran`. */
+const EMPTY_COUNTS = { stdoutEvents: 0, stderrEvents: 0, stdoutBytes: 0, stderrBytes: 0 };
+
+/**
+ * The typed `ran`/`exited 0` answer a finite demo read finishes with — a
+ * `--tail=0` read included: an empty stream is `ran` with zero counts, never
+ * the refusal's shape.
+ */
+const appLogsRan = (
+  target: string,
+  registration: string,
+  counts: ReturnType<typeof appLogsStream>['counts'],
+): { result: JsonValue } => {
+  const workloads = REGISTRATIONS[target]?.[registration]?.workloads.map((ref) => ref.name) ?? [];
+  const namespace = APP_ROWS[target]?.find(
+    (row) => row.name === registration,
+  )?.destinationNamespace;
+  if (namespace === undefined || namespace === null || workloads.length === 0) {
+    throw new Error(`no demo facts for ${target}/${registration}`);
+  }
+  return {
+    result: {
+      logs: 'ran',
+      namespace,
+      workloads,
+      end: { end: 'exited', exit: 0, counts },
+    } as unknown as JsonValue,
+  };
+};
+
 /** The mock's D.5 command handlers, over the ops engine and the target store. */
 export function d5Handlers(
   engine: MockOps,
@@ -598,6 +738,55 @@ export function d5Handlers(
       });
       d5.trace.push({ kind: 'node-start', id: String(opId) });
       return Promise.resolve(opId);
+    },
+    // The D.6 app-logs operation (WI-1065), over the EXISTING operation engine —
+    // the page follows the OpId (`opSubscribe`) and stops it (`opCancel`), a lock
+    // cancels it, and a held follow leaves no timer behind: the run streams its
+    // events on the launch tick and then simply stays running. The demo answers:
+    // a target the store does not hold ANSWERS an OpId and fails with the store's
+    // own refusal; a registration the demo table does not hold is the completed
+    // typed `refused`/`missing` answer, no events, no invented child; a finite
+    // read (the default `tail: -1`, like the CLI's own omitted flag) streams one
+    // line per stream and ends completed `ran`/`exited 0` with the counts;
+    // `--tail=0` honestly streams nothing and is still `ran` with zero counts —
+    // never the refusal's shape; a follow streams and STAYS RUNNING until the
+    // page's stop or a lock ends it cancelled, exactly the terminal Rust reaches.
+    op_start_app_logs: (args) => {
+      const parsed = appLogsArgsOf(args);
+      if ('invalid' in parsed) return Promise.reject(parsed.invalid);
+      const { target, registration, workload, pod, follow, tail } = parsed;
+      const traced = (opId: number) => {
+        d5.trace.push({ kind: 'app-logs-start', id: String(opId) });
+        return Promise.resolve(opId);
+      };
+      if (routedCasesOf(d5, store, target) === null) {
+        const opId = engine.startRead(`App logs · ${registration}`, target, {
+          end: () => ({ error: storeRefused(store, target) }),
+        });
+        return traced(opId);
+      }
+      const demo = REGISTRATIONS[target]?.[registration];
+      if (demo === undefined) {
+        const opId = engine.startRead(`App logs · ${registration}`, target, {
+          end: () => ({
+            result: { logs: 'refused', why: { why: 'missing' } } as unknown as JsonValue,
+          }),
+        });
+        return traced(opId);
+      }
+      const selected = pod ?? workload ?? demo.workloads[0]?.name ?? registration;
+      const stream = appLogsStream(registration, selected);
+      const run: MockRun = follow
+        ? {
+            events: stream.events,
+            end: () => appLogsRan(target, registration, stream.counts),
+            hold: true,
+          }
+        : tail === 0
+          ? { end: () => appLogsRan(target, registration, EMPTY_COUNTS) }
+          : { events: stream.events, end: () => appLogsRan(target, registration, stream.counts) };
+      const opId = engine.startRead(`App logs · ${registration}`, target, run);
+      return traced(opId);
     },
     notifier_info: (): NotifierInfo => ({
       state: { status: 'running' },

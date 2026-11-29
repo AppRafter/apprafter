@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
 // WI-664 holds the D.5 contracts to the generated wire facts they sit on: the four frozen event
-// names, and the active command surface (62 registered, 13 allowed while locked since
-// WI-1057's D.6 app status joined WI-1053's app list) that holds the ten D.5 commands since
-// WI-813. Everything else here is
+// names, and the active command surface (63 registered, 13 allowed while locked since
+// WI-1065's D.6 app-logs operation joined WI-1057's app status and WI-1053's app list) that
+// holds the ten D.5 commands since WI-813. Everything else here is
 // compile-only: exported `Expect<Equal>> witnesses and never-invoked probes that only the
 // project's own `tsc --noEmit` (in `bun run lint`) checks — Bun's transpile-only test run proves
 // none of it, and no probe is ever invoked.
@@ -49,20 +49,23 @@ test('the four frozen D5 event names are exactly the generated frozen ones', () 
   ]);
 });
 
-test('the generated surface is 62 commands with 13 locked, and holds exactly the ten D5 commands — none answered while locked', () => {
-  expect(COMMANDS).toHaveLength(62);
+test('the generated surface is 63 commands with 13 locked, and holds exactly the ten D5 commands — none answered while locked', () => {
+  expect(COMMANDS).toHaveLength(63);
   expect(ALLOWED_WHILE_LOCKED).toHaveLength(13);
   for (const command of D5_COMMANDS) {
     expect(COMMANDS, command).toContain(command);
     expect(ALLOWED_WHILE_LOCKED, command).not.toContain(command);
   }
-  // The D.6 additions: the read-only app list (WI-1053) and one exact
-  // registration's status (WI-1057) ride the same live-read path — registered
-  // beside the D.5 reads, never answered while locked.
+  // The D.6 additions: the read-only app list (WI-1053), one exact
+  // registration's status (WI-1057) and the registration's streamed-logs
+  // operation (WI-1065, the operation lifecycle) — registered beside the D.5
+  // reads, never answered while locked.
   expect(COMMANDS, 'app_list').toContain('app_list');
   expect(ALLOWED_WHILE_LOCKED, 'app_list').not.toContain('app_list');
   expect(COMMANDS, 'app_status').toContain('app_status');
   expect(ALLOWED_WHILE_LOCKED, 'app_status').not.toContain('app_status');
+  expect(COMMANDS, 'op_start_app_logs').toContain('op_start_app_logs');
+  expect(ALLOWED_WHILE_LOCKED, 'op_start_app_logs').not.toContain('op_start_app_logs');
 });
 
 // --- Compile-only witnesses. Type facts, erased before any run: the project's own

@@ -670,6 +670,42 @@ pub fn op_start_node_status(shell: ShellState<'_>, target: String) -> Result<OpI
     target_ops::start_node_status(&shell, target)
 }
 
+/// Stream one exact named registration's logs on one named target (D.6,
+/// WI-1065); the page follows the answer's OpId (`op_subscribe`) and stops it
+/// (`op_cancel` — the stop ends the operation cancelled). SYNCHRONOUS, the same
+/// one-step capture-and-registration as [`op_start_node_status`]: the foreground
+/// admission ticket is captured here and rechecked by the executor, which then
+/// resolves the named target and runs Core's own `ClusterAccess::app_logs` —
+/// the streamed child's bytes relayed per stream through the operation's one
+/// reporter, its typed end whole in the finished outcome (a refused start is a
+/// typed answer, a nonzero exit stays that value and is warned once, and Core's
+/// kubeconfig copy dies with the operation). Unlocked main window only: the gate
+/// refuses it locked, and the capability (`main.json5`) authorizes exactly the
+/// MAIN window.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn op_start_app_logs(
+    shell: ShellState<'_>,
+    target: String,
+    registration: String,
+    workload: Option<String>,
+    pod: Option<String>,
+    follow: bool,
+    tail: i64,
+    container: Option<String>,
+) -> Result<OpId, UiError> {
+    target_ops::start_app_logs(
+        &shell,
+        target,
+        registration,
+        workload,
+        pod,
+        follow,
+        tail,
+        container,
+    )
+}
+
 /// The notifier's own state and one pulse per target it knows about.
 #[tauri::command]
 pub async fn notifier_info(shell: ShellState<'_>) -> Result<NotifierInfo, UiError> {

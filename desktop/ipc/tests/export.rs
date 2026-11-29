@@ -38,7 +38,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use apprafter_core::apps::{AppListRow, NamedRegistration};
+use apprafter_core::apps::{AppListRow, AppLogs, NamedRegistration};
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::doctor::{
     Check, CheckFix, CheckGroup, CheckId, CheckStatus, DoctorReport, GroupId, RenewWhy,
@@ -211,11 +211,16 @@ fn preview_d5_bindings_manifest() {
     // the three readiness commands, answered while locked too (57 / 13); WI-993 added
     // the two foreground authorization commands, unlocked-only (59 / 13); WI-997 added
     // the one introduction take (60 / 13). D.6 adds two unlocked-only reads: the
-    // app list (WI-1053) and the app status (WI-1057) — 62 / 13.
-    assert_eq!(COMMANDS.len(), 62);
+    // app list (WI-1053) and the app status (WI-1057) — 62 / 13. The app-logs
+    // operation (WI-1065) adds one more unlocked-only command — 63 / 13.
+    assert_eq!(COMMANDS.len(), 63);
     assert_eq!(ALLOWED_WHILE_LOCKED.len(), 13);
     assert!(COMMANDS.contains(&"app_list") && !ALLOWED_WHILE_LOCKED.contains(&"app_list"));
     assert!(COMMANDS.contains(&"app_status") && !ALLOWED_WHILE_LOCKED.contains(&"app_status"));
+    assert!(
+        COMMANDS.contains(&"op_start_app_logs")
+            && !ALLOWED_WHILE_LOCKED.contains(&"op_start_app_logs")
+    );
     for name in [
         "AppListRow.ts",
         "AppListHealth.ts",
@@ -231,6 +236,11 @@ fn preview_d5_bindings_manifest() {
         "NoPodRead.ts",
         "SiblingFacts.ts",
         "SelectedWorkload.ts",
+        // WI-1065: the application-logs outcome and its dependency closure.
+        "AppLogs.ts",
+        "NoLogsRead.ts",
+        "LogsEnd.ts",
+        "LogsCounts.ts",
     ] {
         assert!(files2.contains(Path::new(name)), "{name} missing");
     }
@@ -390,6 +400,23 @@ fn preview_d5_bindings_manifest() {
     );
     let op_id = fs::read_to_string(kept_root.join("OpId.ts")).unwrap();
     assert!(op_id.contains("export type OpId = number;"), "{op_id}");
+    // The application-logs outcome (WI-1065): the wire tags and the fields the UI
+    // reads — the two outcome arms, the no-launch why, the child's own end against
+    // the stop, and the per-stream counts as plain numbers (never a bigint).
+    let app_logs = fs::read_to_string(kept_root.join("AppLogs.ts")).unwrap();
+    assert!(app_logs.contains("export type AppLogs ="), "{app_logs}");
+    assert!(app_logs.contains(r#""logs": "refused""#), "{app_logs}");
+    assert!(app_logs.contains(r#""logs": "ran""#), "{app_logs}");
+    assert!(app_logs.contains("end: LogsEnd,"), "{app_logs}");
+    let no_logs = fs::read_to_string(kept_root.join("NoLogsRead.ts")).unwrap();
+    assert!(no_logs.contains(r#"{ "why": "missing" }"#), "{no_logs}");
+    let logs_end = fs::read_to_string(kept_root.join("LogsEnd.ts")).unwrap();
+    assert!(logs_end.contains(r#""end": "exited""#), "{logs_end}");
+    assert!(logs_end.contains(r#""end": "stopped""#), "{logs_end}");
+    assert!(logs_end.contains("exit: number | null,"), "{logs_end}");
+    let logs_counts = fs::read_to_string(kept_root.join("LogsCounts.ts")).unwrap();
+    assert!(logs_counts.contains("stdoutEvents: number,"), "{logs_counts}");
+    assert!(logs_counts.contains("stderrEvents: number,"), "{logs_counts}");
     // The generic envelope: nullable report, epoch-millisecond `at` — `check` already
     // refuses a bigint in every file.
     let live_read = fs::read_to_string(kept_root.join("LiveRead.ts")).unwrap();
@@ -675,6 +702,7 @@ fn export_tray_commands_selective() {
         ["notice_permission_read", "notice_permission_request"];
     const LATER_INTRODUCTION_COMMANDS: [&str; 1] = ["notice_permission_introduction_take"];
     const LATER_APP_STATUS_COMMANDS: [&str; 1] = ["app_status"];
+    const LATER_APP_LOGS_COMMANDS: [&str; 1] = ["op_start_app_logs"];
     let _serial = writes();
     let tmp = tempfile::tempdir().unwrap();
     let files = render_into(tmp.path());
@@ -785,6 +813,14 @@ fn export_tray_commands_selective() {
             .collect()
     };
     let app_status_to_do = committed_set == without_app_status(&rendered_set);
+    let without_app_logs = |names: &BTreeSet<String>| -> BTreeSet<String> {
+        names
+            .iter()
+            .filter(|name| !LATER_APP_LOGS_COMMANDS.contains(&name.as_str()))
+            .cloned()
+            .collect()
+    };
+    let app_logs_to_do = committed_set == without_app_logs(&rendered_set);
     let landed = committed_set == rendered_set;
     assert!(
         still_to_do
@@ -792,6 +828,7 @@ fn export_tray_commands_selective() {
             || authorization_to_do
             || introduction_to_do
             || app_status_to_do
+            || app_logs_to_do
             || landed,
         "the committed registry drifted: {committed_commands:?}"
     );
@@ -803,7 +840,7 @@ fn export_tray_commands_selective() {
 
     // The source of truth agrees: the crate's own registry is exactly the
     // render's, and nothing else moved.
-    assert_eq!(COMMANDS.len(), 62, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 63, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -870,6 +907,7 @@ fn export_notice_readiness_selective() {
         ["notice_permission_read", "notice_permission_request"];
     const LATER_INTRODUCTION_COMMANDS: [&str; 1] = ["notice_permission_introduction_take"];
     const LATER_APP_STATUS_COMMANDS: [&str; 1] = ["app_status"];
+    const LATER_APP_LOGS_COMMANDS: [&str; 1] = ["op_start_app_logs"];
     let _serial = writes();
     let tmp = tempfile::tempdir().unwrap();
     let files = render_into(tmp.path());
@@ -979,15 +1017,23 @@ fn export_notice_readiness_selective() {
             .collect()
     };
     let app_status_to_do = committed_set == without_app_status(&rendered_set);
+    let without_app_logs = |names: &BTreeSet<String>| -> BTreeSet<String> {
+        names
+            .iter()
+            .filter(|name| !LATER_APP_LOGS_COMMANDS.contains(&name.as_str()))
+            .cloned()
+            .collect()
+    };
+    let app_logs_to_do = committed_set == without_app_logs(&rendered_set);
     let landed = committed_set == rendered_set;
     assert!(
-        still_to_do || authorization_to_do || introduction_to_do || app_status_to_do || landed,
+        still_to_do || authorization_to_do || introduction_to_do || app_status_to_do || app_logs_to_do || landed,
         "the committed registry drifted: {committed_commands:?}"
     );
 
     // The source of truth agrees: the crate's own registry is exactly the
     // render's, and nothing else moved.
-    assert_eq!(COMMANDS.len(), 62, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 63, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -1100,8 +1146,10 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         // WI-1057 roots the named registration's whole typed answer beside it — the
         // envelope's concrete read and the answer type, whose dependency closure
         // (RegistrationStatus, the workload/sibling/child facts) renders each into
+        // its own file. WI-1065 roots the application-logs operation's outcome —
+        // AppLogs pulls its own closure (NoLogsRead, LogsEnd, LogsCounts) each into
         // its own file.
-        AppListRow, LiveRead<NamedRegistration>, NamedRegistration,
+        AppListRow, LiveRead<NamedRegistration>, NamedRegistration, AppLogs,
         Outcome<NodeStatus>, NodeStatus, ClusterReach, Health, StatusReport, TopRead,
         PlatformReport, Line, LineView, NotifierState, NotifierInfo, TargetPulse, InboxId,
         InboxKind, GapReason, CheckGap, InboxItem, NavigationSection, WindowVisibility, Navigate,

@@ -1971,6 +1971,10 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         // D.5 node, notifier and inbox (WI-813): the existing operation lifecycle
         // for the node read; the one exclusive service for the notifier's.
         commands::op_start_node_status,
+        // D.6 (WI-1065): the application-logs operation, the same existing
+        // operation lifecycle and the same foreground-ticket rules — one
+        // synchronous wrapper, the executor's real Core read.
+        commands::op_start_app_logs,
         commands::notifier_info,
         commands::notifier_set_target,
         commands::inbox_list,

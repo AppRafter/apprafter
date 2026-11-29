@@ -8,7 +8,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Channel } from '@tauri-apps/api/core';
 import { clearMocks } from '@tauri-apps/api/mocks';
-import { settleIpc } from '../../test/settle';
+import { settleIpc, until } from '../../test/settle';
 import * as api from '../api';
 import { IpcError } from '../api';
 import { D5_FIXTURES } from '../generated/fixtures/d5-reports';
@@ -452,6 +452,240 @@ describe('the node status read', () => {
     const { replay } = await api.opSubscribe(opId, new Channel<OpEvent>());
     const failed = replay.find((event) => event.kind === 'failed');
     expect(failed?.kind).toBe('failed');
+    if (failed?.kind !== 'failed') throw new Error('no failed event');
+    expect(failed.error.code).toBe('apprafter::target::not_found');
+  });
+});
+
+// The D.6 app-logs operation (WI-1065), over the existing operation lifecycle: a
+// finite read (the default `tail: -1`) streams one line per stream and ends
+// completed with its typed `AppLogs`; `--tail=0` honestly streams nothing and is
+// still `ran` with zero counts — never the refusal's shape; a follow streams and
+// STAYS RUNNING until the page's `op_cancel` or a lock ends it cancelled, with no
+// timer of its own after its events; an unknown registration is the completed
+// typed `refused`/`missing` answer; a target the store does not hold answers its
+// OpId and fails with the store's own refusal.
+describe('the application logs operation', () => {
+  /** The typed finished outcome of operation `opId`, narrowed once. */
+  const finishedOf = async (opId: number) => {
+    const row = await untilEnded(opId);
+    expect(row.state).toBe('finished');
+    const { replay } = await api.opSubscribe(opId, new Channel<OpEvent>());
+    const finished = replay.find((event) => event.kind === 'finished');
+    if (finished?.kind !== 'finished')
+      throw new Error(`no finished event: ${JSON.stringify(replay)}`);
+    return { replay, outcome: finished.outcome };
+  };
+
+  test('the finite default (tail -1) streams both streams and ends completed with its typed facts', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const opId = await api.opStartAppLogs({
+      target: 'prod-eu',
+      registration: 'web-prod',
+      workload: null,
+      pod: null,
+      follow: false,
+      tail: -1,
+      container: null,
+    });
+    const { replay, outcome } = await finishedOf(opId);
+    // The streamed lines crossed as per-stream Output events, before the end.
+    const streams = replay
+      .filter((event) => event.kind === 'output')
+      .map((event) => (event.kind === 'output' ? event.stream : ''));
+    expect(streams).toEqual(['stdout', 'stderr']);
+    if (outcome.status !== 'completed')
+      throw new Error(`the read failed: ${JSON.stringify(outcome)}`);
+    expect(outcome.result).toEqual({
+      logs: 'ran',
+      namespace: 'web',
+      workloads: ['web', 'web-worker'],
+      end: {
+        end: 'exited',
+        exit: 0,
+        counts: { stdoutEvents: 1, stderrEvents: 1, stdoutBytes: 23, stderrBytes: 28 },
+      },
+    });
+  });
+
+  test('the streamed line names the selection: pod, then workload, then the first workload', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const hear = async (pick: { workload: string | null; pod: string | null }) => {
+      const opId = await api.opStartAppLogs({
+        target: 'prod-eu',
+        registration: 'web-prod',
+        workload: pick.workload,
+        pod: pick.pod,
+        follow: false,
+        tail: -1,
+        container: null,
+      });
+      const { replay } = await finishedOf(opId);
+      const first = replay.find((event) => event.kind === 'output');
+      if (first?.kind !== 'output') throw new Error('no output event');
+      return first.text;
+    };
+    expect(await hear({ workload: 'web-worker', pod: null })).toBe(
+      '[web-worker] serving requests\n',
+    );
+    expect(await hear({ workload: null, pod: 'web-k2vm' })).toBe('[web-k2vm] serving requests\n');
+    expect(await hear({ workload: null, pod: null })).toBe('[web] serving requests\n');
+  });
+
+  test('tail 0 finishes empty: ran with zero counts, never the refusal shape', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const opId = await api.opStartAppLogs({
+      target: 'prod-eu',
+      registration: 'web-prod',
+      workload: null,
+      pod: null,
+      follow: false,
+      tail: 0,
+      container: null,
+    });
+    const { replay, outcome } = await finishedOf(opId);
+    expect(replay.some((event) => event.kind === 'output')).toBe(false);
+    if (outcome.status !== 'completed')
+      throw new Error(`the read failed: ${JSON.stringify(outcome)}`);
+    expect(outcome.result).toEqual({
+      logs: 'ran',
+      namespace: 'web',
+      workloads: ['web', 'web-worker'],
+      end: {
+        end: 'exited',
+        exit: 0,
+        counts: { stdoutEvents: 0, stderrEvents: 0, stdoutBytes: 0, stderrBytes: 0 },
+      },
+    });
+  });
+
+  test('a follow sends its event and stays running until op_cancel, with no timer of its own', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const heard: OpEvent[] = [];
+    const opId = await api.opStartAppLogs({
+      target: 'prod-eu',
+      registration: 'web-prod',
+      workload: null,
+      pod: null,
+      follow: true,
+      tail: -1,
+      container: null,
+    });
+    const subscribed = await api.opSubscribe(
+      opId,
+      new Channel<OpEvent>((event) => heard.push(event)),
+    );
+    // The launch tick may land before or after the subscription: the streamed
+    // events are read wherever they are — the replay and the live channel alike.
+    const events = () => [...subscribed.replay, ...heard];
+    await until('the follow streams', () => events().some((event) => event.kind === 'output'));
+    expect(events().some((event) => event.kind === 'finished')).toBe(false);
+    expect((await api.opList()).find((s) => s.opId === opId)?.state).toBe('running');
+    await api.opCancel(opId);
+    await until('the follow ends cancelled', () =>
+      events().some((event) => event.kind === 'finished'),
+    );
+    expect(events().map((event) => event.kind)).toEqual(['output', 'output', 'finished']);
+    expect((await api.opList()).find((s) => s.opId === opId)?.state).toBe('cancelled');
+  });
+
+  test("a lock stops the held follow the way Rust's hook cancels every read", async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const heard: OpEvent[] = [];
+    const opId = await api.opStartAppLogs({
+      target: 'prod-eu',
+      registration: 'web-prod',
+      workload: null,
+      pod: null,
+      follow: true,
+      tail: -1,
+      container: null,
+    });
+    const subscribed = await api.opSubscribe(
+      opId,
+      new Channel<OpEvent>((event) => heard.push(event)),
+    );
+    // The launch tick may land before the subscription: the streamed events are
+    // read wherever they are — the replay and the live channel alike.
+    await until('the follow streams', () =>
+      [...subscribed.replay, ...heard].some((event) => event.kind === 'output'),
+    );
+    await api.lockNow();
+    // The lock cancels the held read synchronously and drops the subscribers —
+    // `op_list` and `op_subscribe` themselves refuse while locked, so the page
+    // sees the end only after the unlock: the replay carries the cancelled end.
+    expect((await api.lockStatus()).locked).toBe(true);
+    await api.unlock();
+    expect((await api.opList()).find((s) => s.opId === opId)?.state).toBe('cancelled');
+    const late = await api.opSubscribe(opId, new Channel<OpEvent>());
+    expect(late.replay.at(-1)).toMatchObject({
+      kind: 'finished',
+      outcome: { status: 'cancelled', cleaned: [], left: [] },
+    });
+    expect((await api.opList()).find((s) => s.opId === opId)?.state).toBe('cancelled');
+  });
+
+  test('an unknown registration is the completed typed refusal, no events and no child', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const opId = await api.opStartAppLogs({
+      target: 'prod-eu',
+      registration: 'ghost-app',
+      workload: null,
+      pod: null,
+      follow: false,
+      tail: -1,
+      container: null,
+    });
+    const { replay, outcome } = await finishedOf(opId);
+    expect(replay.every((event) => event.kind !== 'output')).toBe(true);
+    if (outcome.status !== 'completed')
+      throw new Error(`the read failed: ${JSON.stringify(outcome)}`);
+    expect(outcome.result).toEqual({ logs: 'refused', why: { why: 'missing' } });
+  });
+
+  test('a malformed start is refused as its arguments are, before any operation', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const before = (await api.opList()).length;
+    await expect(
+      api.opStartAppLogs({
+        target: 'prod-eu',
+        registration: 'web-prod',
+        workload: null,
+        pod: null,
+        follow: 'yes' as unknown as boolean,
+        tail: -1,
+        container: null,
+      }),
+    ).rejects.toMatchObject({
+      error: { code: null, message: 'invalid args "follow": a boolean is required' },
+    });
+    expect((await api.opList()).length).toBe(before);
+  });
+
+  test('a target the store does not hold answers an OpId and fails with its own verdict', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const opId = await api.opStartAppLogs({
+      target: 'ghost',
+      registration: 'web-prod',
+      workload: null,
+      pod: null,
+      follow: false,
+      tail: -1,
+      container: null,
+    });
+    expect(Number.isSafeInteger(opId)).toBe(true);
+    const row = await untilEnded(opId);
+    expect(row.state).toBe('failed');
+    const { replay } = await api.opSubscribe(opId, new Channel<OpEvent>());
+    const failed = replay.find((event) => event.kind === 'failed');
     if (failed?.kind !== 'failed') throw new Error('no failed event');
     expect(failed.error.code).toBe('apprafter::target::not_found');
   });

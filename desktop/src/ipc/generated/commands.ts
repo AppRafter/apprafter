@@ -36,6 +36,7 @@ export const COMMANDS = [
   'op_plan_target_renew',
   'op_plan_target_use',
   'op_recovery_key_saved',
+  'op_start_app_logs',
   'op_start_doctor',
   'op_start_machine_catalogue',
   'op_start_node_status',

@@ -49,6 +49,10 @@ use crate::ops::{Executor, PlanParts};
 #[path = "target_rename_tests.rs"]
 mod target_rename_tests;
 
+// D.6 (WI-1065): the application-logs operation, its body and its tests.
+mod app_logs;
+pub use app_logs::start_app_logs;
+
 /// A report as the page receives it. A derived `Serialize` with string keys cannot fail; if it
 /// ever did, the panic is the operation's `internal` error.
 fn to_json<T: Serialize>(value: &T) -> serde_json::Value {

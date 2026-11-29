@@ -24,6 +24,14 @@ export type MockResult = { readonly result: JsonValue } | { readonly error: UiEr
 export interface MockRun {
   readonly events?: readonly OpEvent[];
   readonly end: () => MockResult;
+  /**
+   * A follow (`op_start_app_logs`, WI-1065): the events stream, then the operation
+   * STAYS RUNNING — only the page's `op_cancel`, a lock, or the harness's own
+   * cancel settles it. `end` is never called by itself, as Rust's follow never
+   * ends but by a stop; a finite run (the default) ends after its events, as it
+   * always has.
+   */
+  readonly hold?: boolean;
 }
 
 export interface MockOpsOptions {
@@ -212,6 +220,8 @@ export function createMockOps(options: MockOpsOptions): MockOps {
     setTimeout(() => {
       if (op.ended) return;
       for (const event of run.events ?? []) emit(op, event);
+      // A held follow has streamed and stays running: no self-end exists to ask.
+      if (run.hold === true) return;
       const end = run.end();
       if ('result' in end) {
         const outcome = { status: 'completed', result: end.result } as const;
@@ -244,6 +254,8 @@ export function createMockOps(options: MockOpsOptions): MockOps {
       );
     } else {
       for (const event of op.run.events ?? []) emit(op, event);
+      // A held follow stays held past its own events, exactly as launch leaves it.
+      if (op.run.hold === true) return;
       const end = op.run.end();
       if ('result' in end) {
         const completed = { status: 'completed', result: end.result } as const;

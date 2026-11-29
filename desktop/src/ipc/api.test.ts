@@ -190,6 +190,28 @@ describe('each function sends its command with camelCase arguments', () => {
       'op_start_node_status',
       { target: 'prod-eu' },
     ],
+    opStartAppLogs: [
+      () =>
+        api.opStartAppLogs({
+          target: 'prod-eu',
+          registration: 'web-prod',
+          workload: 'web',
+          pod: null,
+          follow: true,
+          tail: 100,
+          container: null,
+        }),
+      'op_start_app_logs',
+      {
+        target: 'prod-eu',
+        registration: 'web-prod',
+        workload: 'web',
+        pod: null,
+        follow: true,
+        tail: 100,
+        container: null,
+      },
+    ],
     notifierInfo: [() => api.notifierInfo(), 'notifier_info', {}],
     notifierSetTarget: [
       () => api.notifierSetTarget('prod-eu', false),

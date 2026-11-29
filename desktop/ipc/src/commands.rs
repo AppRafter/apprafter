@@ -64,6 +64,12 @@ pub const COMMANDS: &[&str] = &[
     "app_status",
     "read_cancel",
     "op_start_node_status",
+    // D.6 (WI-1065): the application-logs operation over the existing
+    // operation lifecycle (op_subscribe/op_cancel on the answer's OpId) —
+    // the named target and the exact registration ride the arguments.
+    // Never on the locked allowlist: a log stream belongs to the unlocked
+    // window, like the node read beside it.
+    "op_start_app_logs",
     "notifier_info",
     "notifier_set_target",
     "inbox_list",

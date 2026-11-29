@@ -1469,7 +1469,10 @@ pub enum NoLogsRead {
         available: Vec<String>,
     },
     /// A chosen workload names no namespace (the shared resolution's own arm).
-    Unplaceable(String),
+    Unplaceable {
+        /// The workload for which no namespace was reported.
+        name: String,
+    },
     /// A resolved identity failed the Kubernetes object-name checks — the destination
     /// namespace cannot be a DNS label, or a name the argv would carry (a workload, a
     /// `--pod`, a container) cannot be what its position demands. No argv is built past the
@@ -1596,7 +1599,7 @@ pub fn logs_launch_plan(
         LogsResolution::UnknownWorkload { asked, available } => {
             return Err(NoLogsRead::UnknownWorkload { asked, available })
         }
-        LogsResolution::Unplaceable(w) => return Err(NoLogsRead::Unplaceable(w)),
+        LogsResolution::Unplaceable(name) => return Err(NoLogsRead::Unplaceable { name }),
     };
     // The read's whole placement (`-n`) is checked before anything is selected.
     if !is_dns_label(&namespace) {
