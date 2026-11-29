@@ -167,7 +167,9 @@ static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
 
 /// The read's owned scratch directory, removed whole when it drops —
 /// success, failure or cancel. The only place this read writes.
-struct ScratchWorkspace {
+/// `pub(super)` so the Validate door (WI-1128) reuses the SAME owned,
+/// self-removing scratch rather than growing a second cleanup path.
+pub(super) struct ScratchWorkspace {
     root: PathBuf,
 }
 
@@ -175,7 +177,7 @@ impl ScratchWorkspace {
     /// The workspace root `cue` runs in (a non-dot name: CUE's `./...`
     /// skips dot directories, the rule `apprafter app validate` works
     /// around with the same nested directory).
-    fn workspace(&self) -> PathBuf {
+    pub(super) fn workspace(&self) -> PathBuf {
         self.root.join("workspace")
     }
 }
@@ -188,7 +190,10 @@ impl Drop for ScratchWorkspace {
 
 /// Which directory of the selection holds the manifest package, and what
 /// the discovery found instead when nothing usable is there.
-enum Selection {
+/// `pub(super)`: the Validate door (WI-1128) applies the SAME canonical
+/// folder scope — `apprafter/` bundle, else the folder's own top-level
+/// `*.cue` — rather than a second discovery rule.
+pub(super) enum Selection {
     /// The bundle directory: `<selected>/apprafter` when it is a real
     /// directory (or a link to one inside the selection), else the
     /// selection itself when it holds top-level `*.cue`.
@@ -207,7 +212,7 @@ enum Selection {
 /// a `<selected>/apprafter` link is followed only while it stays inside
 /// the selection. A plain file (or a link to one) named `apprafter` is not
 /// a bundle — exactly the CLI's `PathKind::File`, which also falls through.
-fn select_bundle_dir(selected: &Path, selection_root: &Path) -> Selection {
+pub(super) fn select_bundle_dir(selected: &Path, selection_root: &Path) -> Selection {
     let entry = selected.join("apprafter");
     match fs::symlink_metadata(&entry) {
         // A real directory is the bundle, as for the CLI.
@@ -242,20 +247,27 @@ fn select_bundle_dir(selected: &Path, selection_root: &Path) -> Selection {
 
 /// Copy the bundle's top-level `*.cue` files into the scratch workspace,
 /// refusing a link that resolves outside the selection instead of
-/// following it. The CLI's copy follows links on an explicitly passed
-/// path; this is the Desktop's divergence, and the reason the copy is
-/// this module's own loop over the ONE shared enumeration
-/// ([`workspace::list_cue_files`]) — the schema and module injection it
-/// feeds is still [`workspace::inject_workspace`]'s single copy.
-fn copy_manifest_inputs(
+/// following it, and return the copied FILE NAMES in enumeration order.
+/// The CLI's copy follows links on an explicitly passed path; this is the
+/// Desktop's divergence, and the reason the copy is this module's own
+/// loop over the ONE shared enumeration ([`workspace::list_cue_files`]) —
+/// the schema and module injection it feeds is still
+/// [`workspace::inject_workspace`]'s single copy.
+/// `pub(super)`: the Validate door reuses the same link-contained copy,
+/// and reports the returned names as its scope facts — ONE listing stages
+/// the sources AND names them, so the visible scope can never drift from
+/// what was actually evaluated by enumerating the live folder twice. The
+/// Add read ignores the names.
+pub(super) fn copy_manifest_inputs(
     bundle: &Path,
     selection_root: &Path,
     workspace_dir: &Path,
-) -> Result<(), UnreadableWhy> {
+) -> Result<Vec<String>, UnreadableWhy> {
     let files = workspace::list_cue_files(bundle);
     if files.is_empty() {
         return Err(UnreadableWhy::EmptyBundle);
     }
+    let mut staged = Vec::with_capacity(files.len());
     for file in files {
         let Some(name) = file.file_name() else {
             return Err(UnreadableWhy::UnreadableInput);
@@ -274,16 +286,21 @@ fn copy_manifest_inputs(
             fs::copy(&file, workspace_dir.join(name))
                 .map_err(|_| UnreadableWhy::UnreadableInput)?;
         }
+        staged.push(name.to_string_lossy().into_owned());
     }
-    Ok(())
+    Ok(staged)
 }
 
 /// The read's scratch directory under the client's runtime dir:
-/// `<run>/manifest-read-<pid>-<n>/workspace/`. The run dir is the client's
+/// `<run>/<prefix>-<pid>-<n>/workspace/`. The run dir is the client's
 /// private directory; when this read creates it, its mode is tightened so
 /// it stays that way (a no-op on an existing 0700 dir; on Windows the
 /// protected DACL the client created the run dir with is inherited).
-fn open_scratch(ctx: &Context) -> CoreResult<ScratchWorkspace> {
+/// `prefix` separates the clients sharing this owned scratch — the Add
+/// wizard's read (`manifest-read`) and the Validate door
+/// (`manifest-validate`, WI-1128) — so a leftover check in either one's
+/// tests sees only its own scratch.
+pub(super) fn open_scratch(ctx: &Context, prefix: &str) -> CoreResult<ScratchWorkspace> {
     let run = ctx.runtime_dir();
     fs::create_dir_all(run).map_err(io_error)?;
     #[cfg(unix)]
@@ -292,7 +309,7 @@ fn open_scratch(ctx: &Context) -> CoreResult<ScratchWorkspace> {
         let _ = fs::set_permissions(run, fs::Permissions::from_mode(0o700));
     }
     let n = NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed);
-    let root = run.join(format!("manifest-read-{}-{n}", std::process::id()));
+    let root = run.join(format!("{prefix}-{}-{n}", std::process::id()));
     fs::create_dir(&root).map_err(io_error)?;
     fs::create_dir(root.join("workspace")).map_err(io_error)?;
     Ok(ScratchWorkspace { root })
@@ -307,7 +324,7 @@ fn open_scratch(ctx: &Context) -> CoreResult<ScratchWorkspace> {
 /// ([`workspace::StopReason::TimedOut`]), and a spawn failure keeps the
 /// recipe's best-effort arms, exactly as the CLI's plain child runs
 /// behave.
-fn cue_runner<'a>(
+pub(super) fn cue_runner<'a>(
     cancel: &'a CancellationToken,
     budget: Duration,
 ) -> impl Fn(
@@ -369,7 +386,8 @@ fn facts_of(mut apps: Vec<ApplicationManifest>) -> ManifestFacts {
     }
 }
 
-fn io_error(e: std::io::Error) -> CoreError {
+/// `pub(super)` so the Validate door maps its IO errors the same way.
+pub(super) fn io_error(e: std::io::Error) -> CoreError {
     CoreError::from(cli_core::CliError::Io(e))
 }
 
@@ -438,10 +456,12 @@ pub(crate) fn read_selected_manifest_with_budget(
     cancel.check()?;
 
     // Stage 2 — owned scratch, self-removing on every exit path.
-    let scratch = open_scratch(ctx)?;
+    let scratch = open_scratch(ctx, "manifest-read")?;
     let workspace_dir = scratch.workspace().to_path_buf();
 
-    // Stage 3 — the manifest inputs, link-contained.
+    // Stage 3 — the manifest inputs, link-contained. The copied names
+    // come back with the staging; the Add read has no use for them (the
+    // Validate door reports them as its scope facts) and drops them.
     if let Err(why) = copy_manifest_inputs(&bundle, &selection_root, &workspace_dir) {
         return Ok(SelectedManifestRead::Unreadable { why });
     }

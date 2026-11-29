@@ -47,6 +47,7 @@
 //! `cli_core::app_workspace::bundle` since WI-1127).
 
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::process::Command;
 
 use cli_core::app_workspace as workspace;
@@ -280,6 +281,13 @@ pub(crate) fn parse_application_injected(
 /// the captured stderr (split into non-empty lines). A missing
 /// `cue` binary surfaces the install hint.
 ///
+/// The argv and the diagnostic mapping live in
+/// `cli_core::app_workspace::vet_concrete_with` since WI-1128 — the
+/// Desktop's local validate door runs the SAME children and answers with
+/// the SAME diagnostics over the same runner seam. This wrapper stays so
+/// this command's own callers (and the `docs_api` oracle) keep one local
+/// name for "vet it"; the behaviour is unchanged, byte for byte.
+///
 /// `-c` (concrete) is load-bearing: without it `cue vet` reports
 /// only the unhelpful "some instances are incomplete; use the -c
 /// flag…" on an unresolved `claim.*` selector. `-c` surfaces the
@@ -288,35 +296,12 @@ pub(crate) fn parse_application_injected(
 /// ./Application.cue:5:67` — which is exactly the render-time
 /// error the cue-cmp would hit.
 fn run_cue_vet(root: &Path) -> std::result::Result<(), Vec<String>> {
-    let out = match Command::new(cue_bin())
-        .current_dir(root)
-        .args(["vet", "-c", "./..."])
-        .output()
-    {
-        Ok(out) => out,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(vec![CliError::CueNotFound.to_string()]);
+    match workspace::vet_concrete_with(Path::new(&cue_bin()), root, &workspace::blocking_run) {
+        Ok(result) => result,
+        Err(workspace::StopReason::Cancelled | workspace::StopReason::TimedOut) => {
+            unreachable!("blocking_run never reports a stopped child")
         }
-        Err(e) => return Err(vec![format!("running cue: {e}")]),
-    };
-    if out.status.success() {
-        return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let msgs: Vec<String> = stderr
-        .lines()
-        .map(|l| l.trim_end())
-        .filter(|l| !l.is_empty())
-        .map(String::from)
-        .collect();
-    Err(if msgs.is_empty() {
-        vec![format!(
-            "cue vet failed (exit {})",
-            out.status.code().unwrap_or(-1)
-        )]
-    } else {
-        msgs
-    })
 }
 
 /// `cue` binary path — honours `CUE_BIN` (as cli-core's
@@ -339,57 +324,24 @@ fn cue_bin() -> String {
 
 /// Export the WHOLE package as one JSON document.
 ///
-/// `.`, not `./...`, mirroring `entrypoint.sh:644` — `./...` matches
-/// every package instance BELOW cwd as well, which would emit two
-/// concatenated JSON documents for a package holding a helper
-/// sub-package and leave this parse failing on trailing input. The temp
-/// workspace is flat today (`lay_out_workspace` copies only top-level
-/// `.cue` files), so the two are equivalent here; `.` is the request
-/// that stays correct if that ever changes.
+/// The argv and the diagnostic mapping live in
+/// `cli_core::app_workspace::export_package_json_with` since WI-1128 (the
+/// Desktop's local validate door shares them); this wrapper keeps one
+/// local name for "export it", behaviour unchanged, byte for byte.
 ///
 /// The document's own key order is deliberately NOT carried out of here.
 /// It used to be — read off the raw text, since `serde_json` sorts into
 /// a `BTreeMap` — on the belief that it was the sequence the sidecar
 /// reads. It is not a sequence anything can rely on: see the sort rule
 /// `bundle_rows` applies in `cli_core::app_workspace::bundle`.
-///
-/// A failure is an ERROR, never a silent skip. `cue vet -c ./...` has
-/// already passed by the time this runs, so an export that then fails is
-/// a genuine anomaly — and swallowing it would turn the four checks into
-/// a guard that quietly stops guarding, which is the failure mode the
-/// whole subphase is about.
 fn cue_export_package(root: &Path) -> std::result::Result<serde_json::Value, Vec<String>> {
-    let out = match Command::new(cue_bin())
-        .current_dir(root)
-        .args(["export", ".", "--out", "json"])
-        .output()
+    match workspace::export_package_json_with(Path::new(&cue_bin()), root, &workspace::blocking_run)
     {
-        Ok(out) => out,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(vec![CliError::CueNotFound.to_string()]);
+        Ok(result) => result,
+        Err(workspace::StopReason::Cancelled | workspace::StopReason::TimedOut) => {
+            unreachable!("blocking_run never reports a stopped child")
         }
-        Err(e) => return Err(vec![format!("running cue export: {e}")]),
-    };
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let mut msgs: Vec<String> = stderr
-            .lines()
-            .map(|l| l.trim_end())
-            .filter(|l| !l.is_empty())
-            .map(String::from)
-            .collect();
-        if msgs.is_empty() {
-            msgs.push(format!(
-                "cue export failed (exit {})",
-                out.status.code().unwrap_or(-1)
-            ));
-        }
-        return Err(msgs);
     }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    let doc: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|e| vec![format!("could not read the exported package as JSON: {e}")])?;
-    Ok(doc)
 }
 
 /// The success output: `✓ valid` plus the bundle's roster.

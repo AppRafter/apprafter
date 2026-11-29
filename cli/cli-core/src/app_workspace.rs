@@ -250,6 +250,129 @@ pub fn export_json_with(
     Ok(Ok(value))
 }
 
+// ── the validate argv + diagnostic mapping (WI-1128) ─────────
+//
+// `apprafter app validate`'s two cue children — `cue vet -c ./...` and
+// `cue export . --out json` — used to live as private fns of the CLI's
+// command module. The Desktop's local validate door
+// (`apprafter_core::apps::validate`, WI-1128) must run the SAME argv and
+// answer with the SAME diagnostics — a finding that reads one way on the
+// laptop and another on the Desktop is the second-implementation bug the
+// roll-up exists to stop — so both moved here over the ONE [`CueRun`]
+// seam, exactly as the workspace recipe itself did (WI-1079). The CLI's
+// command now delegates; its discovery, its formatting and its exit
+// behaviour are unchanged, and its byte-for-byte test oracle pins that.
+
+/// Run `cue vet -c ./...` in `workdir` through a caller's runner — the
+/// CLI's exact argv and diagnostic mapping, byte for byte.
+///
+/// `-c` (concrete) is load-bearing, as the CLI documents: without it
+/// `cue vet` reports only the unhelpful "some instances are incomplete;
+/// use the -c flag…" on an unresolved `claim.*` selector. `-c` surfaces
+/// the precise diagnostic the render would hit.
+///
+/// `Ok(Ok(()))` is a clean vet. `Ok(Err(diagnostics))` is the vet's OWN
+/// verdict: each element is one finding (the captured stderr split into
+/// non-empty lines, trailing whitespace trimmed), a missing binary reads
+/// as [`CliError::CueNotFound`]'s message so the caller surfaces the
+/// install hint, and an empty stderr falls back to the exit-code line.
+/// `Err(stopped)` is the client's own stop — never a verdict about the
+/// manifest.
+pub fn vet_concrete_with(
+    bin: &Path,
+    workdir: &Path,
+    run: &CueRun<'_>,
+) -> std::result::Result<std::result::Result<(), Vec<String>>, StopReason> {
+    let args = [arg("vet"), arg("-c"), arg("./...")];
+    let output = match run(bin, &args, workdir) {
+        Ok(out) => out,
+        Err(CueRunError::Spawn(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Err(vec![CliError::CueNotFound.to_string()]));
+        }
+        Err(CueRunError::Spawn(err)) => return Ok(Err(vec![format!("running cue: {err}")])),
+        Err(CueRunError::Stopped(stopped)) => return Err(stopped),
+    };
+    if output.status.success() {
+        return Ok(Ok(()));
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let msgs: Vec<String> = stderr
+        .lines()
+        .map(|l| l.trim_end())
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect();
+    Ok(Err(if msgs.is_empty() {
+        vec![format!(
+            "cue vet failed (exit {})",
+            output.status.code().unwrap_or(-1)
+        )]
+    } else {
+        msgs
+    }))
+}
+
+/// Export the WHOLE package as ONE JSON document (`cue export . --out
+/// json`) through a caller's runner — the CLI's exact argv and diagnostic
+/// mapping, byte for byte.
+///
+/// `.`, not `./...`, mirroring `entrypoint.sh:644` — `./...` matches every
+/// package instance BELOW cwd as well, which would emit two concatenated
+/// JSON documents for a package holding a helper sub-package and leave
+/// this parse failing on trailing input. The scratch workspace is flat
+/// today, so the two are equivalent; `.` is the request that stays correct
+/// if that ever changes.
+///
+/// The error arms mirror [`vet_concrete_with`]: the captured stderr split
+/// into non-empty lines, [`CliError::CueNotFound`]'s message for a missing
+/// binary, an exit-code fallback when the stderr is empty, and
+/// `could not read the exported package as JSON` when the stdout does not
+/// parse. An export failure is an ERROR, never a silent skip: the caller
+/// runs this only after a clean vet, so a failure here is a genuine
+/// anomaly, and swallowing it would turn the caller's downstream checks
+/// into a guard that quietly stops guarding.
+pub fn export_package_json_with(
+    bin: &Path,
+    workdir: &Path,
+    run: &CueRun<'_>,
+) -> std::result::Result<std::result::Result<Value, Vec<String>>, StopReason> {
+    let args = [arg("export"), arg("."), arg("--out"), arg("json")];
+    let output = match run(bin, &args, workdir) {
+        Ok(out) => out,
+        Err(CueRunError::Spawn(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Err(vec![CliError::CueNotFound.to_string()]));
+        }
+        Err(CueRunError::Spawn(err)) => return Ok(Err(vec![format!("running cue export: {err}")])),
+        Err(CueRunError::Stopped(stopped)) => return Err(stopped),
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let mut msgs: Vec<String> = stderr
+            .lines()
+            .map(|l| l.trim_end())
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect();
+        if msgs.is_empty() {
+            msgs.push(format!(
+                "cue export failed (exit {})",
+                output.status.code().unwrap_or(-1)
+            ));
+        }
+        return Ok(Err(msgs));
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let doc: Value = match serde_json::from_str(&raw) {
+        Ok(doc) => doc,
+        Err(e) => {
+            return Ok(Err(vec![format!(
+                "could not read the exported package as JSON: {e}"
+            )]))
+        }
+    };
+    Ok(Ok(doc))
+}
+
 /// Enumerate top-level `*.cue` files directly under `dir`
 /// (non-recursive), sorted for determinism. Returns an empty
 /// vec when the directory can't be read.

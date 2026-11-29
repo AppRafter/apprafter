@@ -2406,6 +2406,13 @@ pub enum ForwardEnd {
 pub mod manifest_source;
 pub mod register;
 
+// D.6 Validate (WI-1128): the selected-source LOCAL validation door —
+// folder vs explicit single `.cue` scope, the CLI's vet/export argv and
+// diagnostics over the shared recipe, the shared four consistency checks
+// and roster, typed valid(scope, roster) vs invalid(findings). Kept as its
+// own hunk beside `manifest_source` so it reviews and merges separately.
+pub mod validate;
+
 /// The registration's second slice (WI-1077): the prepare-only check — the collision
 /// GET and the confirmed-mode credential coverage — beside the proposal it checks, and
 /// the shared coverage predicates the CLI's `repo creds` policy moved here for. The
