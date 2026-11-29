@@ -303,6 +303,24 @@ describe('each function sends its command with camelCase arguments', () => {
         },
       },
     ],
+    opStartAppRollbackPrepare: [
+      () =>
+        api.opStartAppRollbackPrepare({
+          target: 'prod-eu',
+          registration: 'web-prod',
+          scope: { scope: 'registration' },
+          destination: { to: 'explicit', value: 'v1.2.2' },
+        }),
+      'op_start_app_rollback_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          registration: 'web-prod',
+          scope: { scope: 'registration' },
+          destination: { to: 'explicit', value: 'v1.2.2' },
+        },
+      },
+    ],
     addScaffoldSuggest: [
       () => api.addScaffoldSuggest('/picked/landing', 307),
       'add_scaffold_suggest',

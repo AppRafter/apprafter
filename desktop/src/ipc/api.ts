@@ -10,6 +10,7 @@ import type { AppInfo } from './generated/AppInfo';
 import type { AppListRow } from './generated/AppListRow';
 import type { AppRemoveForm } from './generated/AppRemoveForm';
 import type { AppRestartForm } from './generated/AppRestartForm';
+import type { AppRollbackForm } from './generated/AppRollbackForm';
 import type { CatalogueSourceArg } from './generated/CatalogueSourceArg';
 import type { COMMANDS } from './generated/commands';
 import type { DraftId } from './generated/DraftId';
@@ -135,6 +136,13 @@ export const API_COMMANDS = [
   // opExecute — a restart replaces pods and loses nothing, so no
   // destructive gesture is asked.
   'op_start_app_restart_prepare',
+  // D.6 (WI-1116): the Rollback confirmation's prepare — the four
+  // user-facing choices ride as `args` (both closed choices REQUIRED,
+  // never defaulted), the answer's OpId is followed to the typed
+  // AppRollbackPrepared, and a ready answer's held BOUNDED plan runs once
+  // by opExecute — one conditional patch or one pin apply, so no
+  // destructive gesture is asked.
+  'op_start_app_rollback_prepare',
   // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the one shared
   // runtime detection of the chosen folder beside the registry's closed
   // choices, and the local manifest preparation holding the reviewed
@@ -499,6 +507,30 @@ export const opStartAppRemovePrepare = (args: AppRemoveForm) =>
  */
 export const opStartAppRestartPrepare = (args: AppRestartForm) =>
   call<OpId>('op_start_app_restart_prepare', { args });
+/**
+ * Prepare the Rollback confirmation's reviewed rollback on one exact named
+ * target (D.6, WI-1116): the operation lifecycle — the answer is the OpId
+ * to follow with `opSubscribe`; its finished outcome carries the typed
+ * `AppRollbackPrepared` (generated/AppRollbackPrepared): `ready` holds the
+ * BOUNDED review the page confirms ONCE by `opExecute` on `plan.opId` —
+ * one conditional patch or one pin apply, so its `gesture` is `none` and
+ * no owner password is asked — and `refused` is the core's typed why. The
+ * arguments are exactly the four user-facing choices
+ * (generated/AppRollbackForm): the explicitly selected target, the
+ * selected row's exact `metadata.name`, and the two REQUIRED closed
+ * choices — WHAT it covers (generated/AppRollbackScope:
+ * `registration`, or exactly one `workload`) and TO WHERE
+ * (generated/AppRollbackDestination, whose inner tag is exactly `to`:
+ * `previous`, or `explicit` with its `value`) — an omitted or malformed
+ * choice is a refused argument, never a silent whole-registration roll or
+ * a silent "previous". No namespace, no manager, no manifest, no UID, no
+ * resourceVersion, no pin reference and no resolved mode exists on this
+ * wire; the whole validated payload stays under the held plan's one OpId.
+ * A receipt names the write's fact — the patch REQUESTED, the pin PLACED —
+ * and never a completed sync or a moved workload.
+ */
+export const opStartAppRollbackPrepare = (args: AppRollbackForm) =>
+  call<OpId>('op_start_app_rollback_prepare', { args });
 /**
  * The Add wizard's ONE shared runtime detection of the chosen folder beside
  * the shared registry's closed choices (D.6, WI-1089): what the folder's own

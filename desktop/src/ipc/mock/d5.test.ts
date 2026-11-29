@@ -1710,6 +1710,369 @@ describe('the application restart prepare (D.6, WI-1110)', () => {
   });
 });
 
+describe('the application rollback prepare (D.6, WI-1116)', () => {
+  /** The full form, as the api sends it: `{ args: … }`, the exact four choices. */
+  const startRollback = async (
+    overrides: Partial<Parameters<typeof api.opStartAppRollbackPrepare>[0]> = {},
+  ) =>
+    api.opStartAppRollbackPrepare({
+      target: 'prod-eu',
+      registration: 'web-prod',
+      scope: { scope: 'registration' },
+      destination: { to: 'previous' },
+      ...overrides,
+    });
+
+  /** The typed finished outcome of operation `opId`, narrowed once. */
+  const finishedOf = async (opId: number) => {
+    const row = await untilEnded(opId);
+    expect(row.state).toBe('finished');
+    const { replay } = await api.opSubscribe(opId, new Channel<OpEvent>());
+    const finished = replay.find((event) => event.kind === 'finished');
+    if (finished?.kind !== 'finished')
+      throw new Error(`no finished event: ${JSON.stringify(replay)}`);
+    return finished.outcome;
+  };
+
+  /** The prepared answer of a started prepare, narrowed once. */
+  const preparedOf = async (
+    overrides: Partial<Parameters<typeof api.opStartAppRollbackPrepare>[0]> = {},
+  ) => {
+    const opId = await startRollback(overrides);
+    const outcome = await finishedOf(opId);
+    if (outcome.status !== 'completed')
+      throw new Error(`the prepare failed: ${JSON.stringify(outcome)}`);
+    return outcome.result as {
+      prepare: string;
+      why?: Record<string, unknown>;
+      plan?: {
+        opId: number;
+        class: string;
+        title: string;
+        target: string;
+        gesture: string;
+        changes: { kind: string; object: string; action: string; detail: string | null }[];
+      };
+    };
+  };
+
+  /** The held bounded plan off a ready answer. */
+  const readyPlan = async (
+    overrides: Partial<Parameters<typeof api.opStartAppRollbackPrepare>[0]> = {},
+  ) => {
+    const prepared = await preparedOf(overrides);
+    expect(prepared.prepare).toBe('ready');
+    return prepared.plan as {
+      opId: number;
+      class: string;
+      title: string;
+      target: string;
+      gesture: string;
+      changes: { kind: string; object: string; action: string; detail: string | null }[];
+    };
+  };
+
+  test('a valid GIT request holds a REAL bounded plan the engine runs ONCE with NO gesture, answering the typed requested patch', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const plan = await readyPlan({ destination: { to: 'explicit', value: 'v1.2.2' } });
+    expect(plan.class).toBe('bounded');
+    expect(plan.title).toBe("Roll back application 'web-prod' to revision 'v1.2.2'");
+    expect(plan.target).toBe('prod-eu');
+    expect(plan.gesture).toBe('none');
+    // The review: the registration's current → desired revision first, then
+    // every workload KNOWN to move with it — the demo's own rows.
+    expect(plan.changes.map((row) => row.kind)).toEqual([
+      'ArgoApplication',
+      'Application',
+      'Application',
+    ]);
+    expect(plan.changes[0]?.object).toBe('web-prod');
+    expect(plan.changes[0]?.detail).toContain('Git revision v1.2.3 → v1.2.2');
+    expect(plan.changes.map((row) => row.object).slice(1)).toEqual(['web', 'web-worker']);
+    // No gesture is asked: the plain execute runs it ONCE, answering the
+    // typed receipt — the patch an ACCEPTED REQUEST, never a claim that
+    // anything synced or any workload moved.
+    const subscription = await api.opExecute(plan.opId, new Channel<OpEvent>());
+    expect(Number.isSafeInteger(subscription)).toBe(true);
+    const ran = await finishedOf(plan.opId);
+    if (ran.status !== 'completed') throw new Error(`the run failed: ${JSON.stringify(ran)}`);
+    expect(ran.result).toEqual({
+      rollback: 'git_revision',
+      application: 'web-prod',
+      from: 'v1.2.3',
+      to: 'v1.2.2',
+      at: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
+      patch: { patch: 'requested' },
+    });
+    // One shot: the plan is spent; the second execute is plan_not_found.
+    await expect(api.opExecute(plan.opId, new Channel<OpEvent>())).rejects.toMatchObject({
+      error: { code: 'apprafter::desktop::plan_not_found' },
+    });
+  });
+
+  test("the registration's own previous answers a previous choice: the retained digest pins the workload", async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    // A registration-scoped previous: the demo history's own previous
+    // revision, no caller value anywhere.
+    const git = await readyPlan();
+    expect(git.title).toBe("Roll back application 'web-prod' to revision 'v1.2.2'");
+    // A workload-scoped previous: the retained digest WINS — a pin plan,
+    // never a widened Git rollback.
+    const pin = await readyPlan({ scope: { scope: 'workload', workload: 'web' } });
+    expect(pin.title).toBe("Roll back workload 'web' of application 'web-prod' to a pinned digest");
+    expect(pin.changes).toEqual([
+      {
+        kind: 'Application',
+        object: 'web',
+        action: 'update',
+        detail:
+          'namespace web — registry.example/web:1.4.0 → pinned registry.example/web@sha256:aaaa1111 — stops following its tag until Unpin',
+      },
+    ]);
+    const subscription = await api.opExecute(pin.opId, new Channel<OpEvent>());
+    expect(Number.isSafeInteger(subscription)).toBe(true);
+    const ran = await finishedOf(pin.opId);
+    if (ran.status !== 'completed') throw new Error(`the run failed: ${JSON.stringify(ran)}`);
+    expect(ran.result).toEqual({
+      rollback: 'image_pin',
+      application: 'web-prod',
+      workload: 'web',
+      namespace: 'web',
+      current: 'registry.example/web:1.4.0',
+      reference: 'registry.example/web@sha256:aaaa1111',
+      at: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
+      pin: { pin: 'pinned' },
+    });
+  });
+
+  test('a workload choice NEVER silently widens: no retained digest and an explicit revision are the typed widened refusals', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    // api-worker retains no digest: a bare previous falls through to the
+    // previous GIT revision — refused, never a silent whole-bundle roll.
+    const bare = await preparedOf({
+      registration: 'api-prod',
+      scope: { scope: 'workload', workload: 'api-worker' },
+    });
+    expect(bare).toEqual({
+      prepare: 'refused',
+      why: {
+        why: 'widened_workload',
+        cause: { fell_to: 'bare_fall_through' },
+        asked: 'api-worker',
+        revision: 'v1.9.9',
+        application: 'api-prod',
+        workloads: 3,
+      },
+    });
+    // An explicit value that is not a digest resolves a GIT rollback —
+    // the named workload would silently get the whole bundle: refused.
+    const explicit = await preparedOf({
+      scope: { scope: 'workload', workload: 'web' },
+      destination: { to: 'explicit', value: 'v1.2.2' },
+    });
+    expect(explicit).toEqual({
+      prepare: 'refused',
+      why: {
+        why: 'widened_workload',
+        cause: { fell_to: 'explicit_revision', to: 'v1.2.2' },
+        asked: 'web',
+        revision: 'v1.2.2',
+        application: 'web-prod',
+        workloads: 2,
+      },
+    });
+    const plan = await api.opList();
+    expect(plan.every((row) => row.state !== 'running')).toBe(true);
+  });
+
+  test('typed refusals hold nothing: missing, nothing synced, no-op revision and digest, an unknown workload', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const missing = await preparedOf({ registration: 'ghost-app' });
+    expect(missing).toEqual({
+      prepare: 'refused',
+      why: { why: 'missing', selected: 'ghost-app' },
+    });
+    const unsynced = await preparedOf({ registration: 'docs-prod' });
+    expect(unsynced).toEqual({
+      prepare: 'refused',
+      why: { why: 'not_synced', selected: 'docs-prod', workload: null },
+    });
+    const noOpRevision = await preparedOf({ destination: { to: 'explicit', value: 'v1.2.3' } });
+    expect(noOpRevision).toEqual({
+      prepare: 'refused',
+      why: {
+        why: 'no_op_revision',
+        application: 'web-prod',
+        current: 'v1.2.3',
+        target: 'v1.2.3',
+      },
+    });
+    const noOpPin = await preparedOf({
+      registration: 'api-prod',
+      scope: { scope: 'workload', workload: 'api-cron' },
+      destination: { to: 'explicit', value: 'sha256:dddd4444' },
+    });
+    expect(noOpPin).toEqual({
+      prepare: 'refused',
+      why: {
+        why: 'no_op_pin',
+        workload: 'api-cron',
+        current: 'registry.example/api-cron@sha256:dddd4444',
+      },
+    });
+    const unknown = await preparedOf({ scope: { scope: 'workload', workload: 'ghost' } });
+    expect(unknown).toEqual({
+      prepare: 'refused',
+      why: { why: 'unknown_workload', asked: 'ghost', available: ['web', 'web-worker'] },
+    });
+    // An explicitly blank value stays the typed refusal — never re-read as
+    // "previous".
+    const blank = await preparedOf({ destination: { to: 'explicit', value: '   ' } });
+    expect(blank).toEqual({ prepare: 'refused', why: { why: 'unusable_revision', to: '' } });
+    const plan = await api.opList();
+    expect(plan.every((row) => row.state !== 'running')).toBe(true);
+  });
+
+  test('discard and cancel leave nothing runnable — the bounded confirm cannot write behind either', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    // Dismissed: the confirm cannot run behind a dismiss.
+    const dismissed = await readyPlan();
+    await api.opDiscard(dismissed.opId);
+    await expect(api.opExecute(dismissed.opId, new Channel<OpEvent>())).rejects.toMatchObject({
+      error: { code: 'apprafter::desktop::plan_not_found' },
+    });
+    // Cancelled: the owner said no.
+    const cancelled = await readyPlan({
+      destination: { to: 'explicit', value: 'v1.2.2' },
+    });
+    await api.opCancel(cancelled.opId);
+    await expect(api.opExecute(cancelled.opId, new Channel<OpEvent>())).rejects.toMatchObject({
+      error: { code: 'apprafter::desktop::plan_not_found' },
+    });
+    const plan = await api.opList();
+    expect(plan.every((row) => row.state !== 'running')).toBe(true);
+  });
+
+  test('a target the store does not hold answers an OpId and fails with its own verdict', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const opId = await startRollback({ target: 'ghost' });
+    const row = await untilEnded(opId);
+    expect(row.state).toBe('failed');
+    const { replay } = await api.opSubscribe(opId, new Channel<OpEvent>());
+    const failed = replay.find((event) => event.kind === 'failed');
+    if (failed?.kind !== 'failed') throw new Error('no failed event');
+    expect(failed.error.code).toBe('apprafter::target::not_found');
+  });
+
+  test('a mistyped form is refused as its arguments and starts nothing — closed modes, the old tag included', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const before = (await api.opList()).length;
+    const malformed = [
+      // No form object at all.
+      {},
+      // Both closed choices are REQUIRED — neither is ever defaulted.
+      { args: { target: 'prod-eu', registration: 'web-prod', destination: { to: 'previous' } } },
+      { args: { target: 'prod-eu', registration: 'web-prod', scope: { scope: 'registration' } } },
+      // The scope tag is the closed pair — the restart wire's `every` is
+      // not a rollback mode.
+      {
+        args: {
+          target: 'prod-eu',
+          registration: 'web-prod',
+          scope: { scope: 'every' },
+          destination: { to: 'previous' },
+        },
+      },
+      // `registration` is EMPTY: a workload riding it is refused.
+      {
+        args: {
+          target: 'prod-eu',
+          registration: 'web-prod',
+          scope: { scope: 'registration', workload: 'web' },
+          destination: { to: 'previous' },
+        },
+      },
+      // `workload` requires exactly its workload.
+      {
+        args: {
+          target: 'prod-eu',
+          registration: 'web-prod',
+          scope: { scope: 'workload' },
+          destination: { to: 'previous' },
+        },
+      },
+      // The destination's INNER tag is exactly `to`: the property's own
+      // name inside is the old alias and an unknown tag — refused like
+      // any foreign data.
+      {
+        args: {
+          target: 'prod-eu',
+          registration: 'web-prod',
+          scope: { scope: 'registration' },
+          destination: { destination: 'previous' },
+        },
+      },
+      // `to` is the closed pair — no other word exists.
+      {
+        args: {
+          target: 'prod-eu',
+          registration: 'web-prod',
+          scope: { scope: 'registration' },
+          destination: { to: 'before' },
+        },
+      },
+      // `explicit` requires exactly its value.
+      {
+        args: {
+          target: 'prod-eu',
+          registration: 'web-prod',
+          scope: { scope: 'registration' },
+          destination: { to: 'explicit' },
+        },
+      },
+      // Unknown fields are refused, on the form and inside each choice.
+      {
+        args: {
+          target: 'prod-eu',
+          registration: 'web-prod',
+          scope: { scope: 'registration' },
+          destination: { to: 'previous', value: 'v1' },
+        },
+      },
+      {
+        args: {
+          target: 'prod-eu',
+          registration: 'web-prod',
+          scope: { scope: 'workload', workload: 'web', namespace: 'web' },
+          destination: { to: 'previous' },
+        },
+      },
+      {
+        args: {
+          target: 'prod-eu',
+          registration: 'web-prod',
+          workloads: ['web'],
+          scope: { scope: 'registration' },
+          destination: { to: 'previous' },
+        },
+      },
+    ] as unknown as Parameters<typeof api.opStartAppRollbackPrepare>[0][];
+    for (const form of malformed) {
+      await expect(api.opStartAppRollbackPrepare(form)).rejects.toMatchObject({
+        error: { code: null },
+      });
+    }
+    expect((await api.opList()).length).toBe(before);
+  });
+});
+
 describe('the local scaffold surface (D.6, WI-1089)', () => {
   /** The wizard's choices over the demo checkout. */
   const form = {

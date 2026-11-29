@@ -46,6 +46,7 @@ import type { TargetPulse } from '../generated/TargetPulse';
 import type { UiError } from '../generated/UiError';
 import type { WorkloadDetail } from '../generated/WorkloadDetail';
 import type { WorkloadRef } from '../generated/WorkloadRef';
+import { appRollbackAnswer, appRollbackArgsOf, ROLLBACKS } from './app-rollback';
 import {
   type NodeFixtureId,
   nodeOutcome,
@@ -133,7 +134,8 @@ export interface MockD5 {
       | 'app-open-browser'
       | 'app-add-start'
       | 'app-remove-start'
-      | 'app-restart-start';
+      | 'app-restart-start'
+      | 'app-rollback-start';
     id: string;
   }[];
   /** Which read kinds wait for the harness instead of answering on their macrotask. */
@@ -1861,6 +1863,67 @@ export function d5Handlers(
                 })),
               } as unknown as JsonValue,
             }),
+          });
+          return { result: { prepare: 'ready', plan } as unknown as JsonValue };
+        },
+      });
+      return traced(opId);
+    },
+    // The Rollback confirmation's prepare (WI-1116), behind the same gate —
+    // the demo answers from its own deterministic histories (app-rollback.ts),
+    // never with a cluster: a target the store does not hold ANSWERS an OpId
+    // and fails with the store's own refusal; a registration the demo table
+    // does not hold is the completed typed `refused`/`missing`; nothing
+    // synced (docs-prod) is the typed `refused`/`not_synced`. Both closed
+    // choices are REQUIRED as Rust's serde requires them — the destination's
+    // INNER tag exactly `to`, the old `destination`-tagged alias an unknown
+    // tag — so a mistyped form is refused as its arguments and starts
+    // nothing. A well-formed form resolves against the demo's own facts: a
+    // workload choice without a retained digest NEVER silently widens onto
+    // the registration (the typed `widened_workload` refusal), and a ready
+    // answer HOLDS a REAL BOUNDED review as a plan in this same engine —
+    // class `bounded`, so `op_execute` asks NO destructive gesture and runs
+    // it ONCE. The run answers the typed receipt — the patch an ACCEPTED
+    // REQUEST, the pin PLACED — never a claim that anything synced or moved
+    // (a discard, a cancel, a lock or a second dispatch makes it
+    // plan_not_found: nothing runs, so nothing was written, exactly as the
+    // engine does).
+    op_start_app_rollback_prepare: (args) => {
+      const parsed = appRollbackArgsOf(args);
+      if ('invalid' in parsed) return Promise.reject(parsed.invalid);
+      const form = parsed.args;
+      const traced = (opId: number) => {
+        d5.trace.push({ kind: 'app-rollback-start', id: String(opId) });
+        return Promise.resolve(opId);
+      };
+      if (routedCasesOf(d5, store, form.target) === null) {
+        const opId = engine.startRead(`Roll back application · ${form.registration}`, form.target, {
+          end: () => ({ error: storeRefused(store, form.target) }),
+        });
+        return traced(opId);
+      }
+      const demo = REGISTRATIONS[form.target]?.[form.registration];
+      const history = ROLLBACKS[form.target]?.[form.registration];
+      const answer =
+        demo === undefined
+          ? { prepare: 'refused' as const, why: { why: 'missing', selected: form.registration } }
+          : history === undefined
+            ? {
+                prepare: 'refused' as const,
+                why: {
+                  why: 'not_synced',
+                  selected: form.registration,
+                  workload: form.scope.scope === 'workload' ? form.scope.workload : null,
+                },
+              }
+            : appRollbackAnswer(form, history, demo.workloads);
+      const opId = engine.startRead(`Roll back application · ${form.registration}`, form.target, {
+        end: () => {
+          if (answer.prepare === 'refused') {
+            return { result: answer as unknown as JsonValue };
+          }
+          const plan = engine.registerPlan(answer.review, {
+            end: () => answer.run() as unknown as { result: JsonValue },
           });
           return { result: { prepare: 'ready', plan } as unknown as JsonValue };
         },

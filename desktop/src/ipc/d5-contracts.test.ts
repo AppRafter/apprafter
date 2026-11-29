@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
 // WI-664 holds the D.5 contracts to the generated wire facts they sit on: the four frozen event
-// names, and the active command surface (70 registered, 13 allowed while locked since
-// WI-1110's Restart prepare joined WI-1099's Remove prepare, which
+// names, and the active command surface (71 registered, 13 allowed while locked since
+// WI-1116's Rollback prepare joined WI-1110's Restart prepare, which
+// joined WI-1099's Remove prepare, which
 // joined WI-1089's local Generate surface, which
 // joined WI-1085's registration prepare,
 // WI-1081's Add-source inspection and WI-1070's D.6 app-open operation,
@@ -53,10 +54,10 @@ test('the four frozen D5 event names are exactly the generated frozen ones', () 
   ]);
 });
 
-// WI-1110's Restart prepare joined the surface: 70 registered, 13 allowed
+// WI-1116's Rollback prepare joined the surface: 71 registered, 13 allowed
 // while locked.
-test('the generated surface is 70 commands with 13 locked, and holds exactly the ten D5 commands — none answered while locked', () => {
-  expect(COMMANDS).toHaveLength(70);
+test('the generated surface is 71 commands with 13 locked, and holds exactly the ten D5 commands — none answered while locked', () => {
+  expect(COMMANDS).toHaveLength(71);
   expect(ALLOWED_WHILE_LOCKED).toHaveLength(13);
   for (const command of D5_COMMANDS) {
     expect(COMMANDS, command).toContain(command);
@@ -112,6 +113,15 @@ test('the generated surface is 70 commands with 13 locked, and holds exactly the
   expect(COMMANDS, 'op_start_app_restart_prepare').toContain('op_start_app_restart_prepare');
   expect(ALLOWED_WHILE_LOCKED, 'op_start_app_restart_prepare').not.toContain(
     'op_start_app_restart_prepare',
+  );
+  // The Rollback confirmation's prepare (WI-1116, the same operation
+  // lifecycle): the four user-facing choices ride as `args` (both closed
+  // choices REQUIRED, never defaulted), the typed answer holds the BOUNDED
+  // review the page confirms once — no destructive gesture — registered
+  // beside the reads, never answered while locked.
+  expect(COMMANDS, 'op_start_app_rollback_prepare').toContain('op_start_app_rollback_prepare');
+  expect(ALLOWED_WHILE_LOCKED, 'op_start_app_rollback_prepare').not.toContain(
+    'op_start_app_rollback_prepare',
   );
 });
 

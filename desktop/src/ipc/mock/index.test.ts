@@ -142,6 +142,13 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
         registration: 'web-prod',
         scope: { scope: 'every' },
       }),
+    op_start_app_rollback_prepare: () =>
+      api.opStartAppRollbackPrepare({
+        target: 'prod-eu',
+        registration: 'web-prod',
+        scope: { scope: 'registration' },
+        destination: { to: 'previous' },
+      }),
     add_scaffold_suggest: () => api.addScaffoldSuggest('/picked/landing', 307),
     add_scaffold_prepare: () =>
       api.addScaffoldPrepare(
