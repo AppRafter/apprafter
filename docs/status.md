@@ -304,6 +304,11 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > that file. The result lists the files evaluated and the workloads found, or shows the CUE
 > diagnostics with their original line breaks. A valid package may contain no workloads.
 > If CUE is missing, Desktop shows installation guidance.
+> **Scaffold project…** creates a starter `apprafter/Application.cue` without registering an
+> application. Choose a runtime if detection finds none or more than one. To replace an
+> existing manifest, select **Replace** and review its path and size, the new contents, the
+> `.gitignore` change and any legacy `apprafter/cue.mod` paths to remove. If cleanup stops
+> after the manifest is written, the result identifies what was removed and what remains.
 > Each Target page also has a Notifications switch backed by its saved native preference;
 > native handler and mounted Shell tests cover saving and reading it back. Each target's pulse
 > is shown natively too: a status dot on the target's card and beside its tab, plus a badge

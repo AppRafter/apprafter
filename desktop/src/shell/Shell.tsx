@@ -31,7 +31,7 @@ import {
 import { WarningCircleIcon } from '../components/icons';
 import { NoticePermissionUnlockAsk } from '../components/NoticePermissionUnlockAsk';
 import { ToastViewport, useToast } from '../components/Toast';
-import { appValidate, readCancel } from '../ipc/api';
+import { addScaffoldSuggest, appValidate, readCancel, scaffoldPrepare } from '../ipc/api';
 import { onNavigate, onStoreChanged } from '../ipc/events';
 import type { LiveRead } from '../ipc/generated/LiveRead';
 import type { Refresh } from '../ipc/generated/Refresh';
@@ -39,6 +39,8 @@ import type { StatusReport } from '../ipc/generated/StatusReport';
 import { newScope, type ScopeHandle } from '../ipc/lifecycle';
 import { useListRefresh } from '../ipc/listRefresh';
 import { refreshList, useOperations } from '../ipc/operations';
+import type { ScaffoldWires } from '../screens/apps/scaffold/port';
+import { ScaffoldFlow } from '../screens/apps/scaffold/ScaffoldFlow';
 import { ValidateManifestFlow } from '../screens/apps/validate/ValidateManifestFlow';
 import { InboxView, ShellInboxBell } from '../screens/inbox/InboxView';
 import { SecurityPage } from '../screens/security/SecurityPage';
@@ -285,6 +287,28 @@ export function Shell() {
       />
     ));
   }, [app, scope, validateWires]);
+  // The Targets view's standalone Scaffold route (WI-1135): the one scaffold panel this
+  // global view opens, over every view beside the Validate door — reachable with no
+  // clusters and no Applications, because scaffolding answers about a folder, never a
+  // target. Its port rides the REAL doors (the shared `add_scaffold_suggest` detection
+  // beside the STANDALONE `scaffold_prepare`, WI-1089/WI-1134) with the window's ONE
+  // app-unique ReadId allocator and the existing `read_cancel`; the prepare's held plan
+  // runs once through the existing manager on this overlay's scope. No target traffic, no
+  // registration — the panel's own review and confirm own every write.
+  const scaffoldWires = useMemo<ScaffoldWires>(
+    () => ({
+      addScaffoldSuggest,
+      scaffoldPrepare,
+      readCancel,
+      nextReadId: nextAppReadId,
+      onCancelError: report('read_cancel failed'),
+    }),
+    [],
+  );
+  const showScaffold = useCallback(() => {
+    if (scope.gone()) return;
+    app.show((close) => <ScaffoldFlow wires={scaffoldWires} auth={info.auth} onClose={close} />);
+  }, [app, scope, scaffoldWires, info.auth]);
   const lock = useCallback(() => {
     if (off !== null) {
       toast({ message: lockOffMessage(off), icon: WarningCircleIcon });
@@ -417,6 +441,7 @@ export function Shell() {
                   pulses={pulses}
                   onSecurity={showSecurity}
                   onValidateManifest={showValidate}
+                  onScaffoldProject={showScaffold}
                   onOpen={(target) =>
                     dispatch({ type: 'openTarget', target, key: crypto.randomUUID() })
                   }

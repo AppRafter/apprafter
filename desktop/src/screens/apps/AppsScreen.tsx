@@ -90,6 +90,14 @@ export interface AppsScreenProps {
    * button writes nothing; the panel's own read answers about a folder, never a cluster.
    */
   readonly onValidateManifest?: () => void;
+  /**
+   * The section's standalone Scaffold entry (WI-1135), the host's panel mount: wired, the
+   * header carries the one button that opens it — ABOVE the read's states, beside the
+   * Validate door; scaffolding answers about a folder, never a cluster, and its one write
+   * waits behind the panel's own review and confirm. Absent, no scaffold is advertised
+   * anywhere. It is NOT the Add registration: the wizard's entry stays its own.
+   */
+  readonly onScaffoldProject?: () => void;
   /** A header action slot the host injects; absent, it invents no Live state. */
   readonly liveControl?: ReactNode;
 }
@@ -389,7 +397,7 @@ function Body(props: AppsScreenProps) {
 }
 
 export function AppsScreen(props: AppsScreenProps): ReactNode {
-  const { onAddApplication, onValidateManifest, liveControl } = props;
+  const { onAddApplication, onValidateManifest, onScaffoldProject, liveControl } = props;
   return (
     <div className="page">
       <PageHeader
@@ -399,8 +407,12 @@ export function AppsScreen(props: AppsScreenProps): ReactNode {
         actions={
           onAddApplication === undefined &&
           onValidateManifest === undefined &&
+          onScaffoldProject === undefined &&
           liveControl === undefined ? undefined : (
             <>
+              {onScaffoldProject !== undefined && (
+                <Button onClick={onScaffoldProject}>Scaffold project…</Button>
+              )}
               {onValidateManifest !== undefined && (
                 <Button onClick={onValidateManifest}>Validate manifest…</Button>
               )}

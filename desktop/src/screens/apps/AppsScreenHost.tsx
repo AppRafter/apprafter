@@ -50,6 +50,7 @@ import {
   opStartAppAddPrepare,
   opStartAppLogs,
   opStartAppOpen,
+  scaffoldPrepare as scaffoldPrepareWire,
 } from '../../ipc/api';
 import type { LiveRead } from '../../ipc/generated/LiveRead';
 import type { NotifierInfo } from '../../ipc/generated/NotifierInfo';
@@ -64,6 +65,7 @@ import { type AppOpenCleanupFailure, createAppOpenPort, useAppOpen } from '../..
 import { useAppStatusRead, useAppsListRead } from '../../state/apps';
 import { NOTIFIER_INFO_KEY } from '../../state/inbox';
 import { isLivePolling } from '../../state/live';
+import { usePlatform } from '../../state/platform';
 import { useSettings } from '../../state/settings';
 import { useTabActive } from '../../state/tab';
 import { useWindowVisibility } from '../../state/windowVisibility';
@@ -82,6 +84,7 @@ import type { AppRestartAsk, AppRestartWiring } from './restart/AppRestart';
 import { AppRestartFlow } from './restart/AppRestartFlow';
 import type { AppRollbackAsk, AppRollbackWiring } from './rollback/AppRollback';
 import { AppRollbackFlow } from './rollback/AppRollbackFlow';
+import { ScaffoldFlow } from './scaffold/ScaffoldFlow';
 import type { AppUnpinAsk, AppUnpinWiring } from './unpin/AppUnpin';
 import { AppUnpinFlow } from './unpin/AppUnpinFlow';
 import { ValidateManifestFlow } from './validate/ValidateManifestFlow';
@@ -267,11 +270,13 @@ function AppsListView({
   onOpenRegistration,
   onAddApplication,
   onValidateManifest,
+  onScaffoldProject,
 }: {
   facts: SectionFacts;
   onOpenRegistration: (registration: string) => void;
   onAddApplication: () => void;
   onValidateManifest: () => void;
+  onScaffoldProject: () => void;
 }): ReactNode {
   const { owner } = facts;
   const query = useAppsListRead({
@@ -300,6 +305,7 @@ function AppsListView({
       onOpenRegistration={onOpenRegistration}
       onAddApplication={onAddApplication}
       onValidateManifest={onValidateManifest}
+      onScaffoldProject={onScaffoldProject}
       liveControl={chrome.controls}
     />
   );
@@ -682,6 +688,30 @@ export function AppsScreenHost({
     );
   }, [runCommand, showOverlay, validate, flows]);
 
+  // The standalone Scaffold mount (WI-1135): the section's one route to the Scaffold
+  // panel, ABOVE the read's states beside the Validate door — scaffolding answers about a
+  // folder, never a target, and its one write waits behind the panel's own review and
+  // confirm. The panel rides the REAL doors (the shared `add_scaffold_suggest` detection
+  // beside the STANDALONE `scaffold_prepare`, WI-1089/WI-1134) over the SAME owner ids
+  // and the existing read_cancel as every other read here: no second manager, no
+  // registration, no cluster traffic.
+  const info = usePlatform();
+  const scaffold = useMemo(
+    () => ({
+      addScaffoldSuggest: addScaffoldSuggestWire,
+      scaffoldPrepare: scaffoldPrepareWire,
+      readCancel: owner.readApi.readCancel,
+      nextReadId: owner.nextReadId,
+      onCancelError: owner.onCancelError,
+    }),
+    [owner.readApi.readCancel, owner.nextReadId, owner.onCancelError],
+  );
+  const openScaffold = useCallback(() => {
+    runCommand(() =>
+      showOverlay((close) => <ScaffoldFlow wires={scaffold} auth={info.auth} onClose={close} />),
+    );
+  }, [runCommand, showOverlay, scaffold, info.auth]);
+
   // The section's own navigation state: the list, or the one registration + pick open now.
   // The host is keyed by the target (ShellTab), so a tab's mount never answers for another
   // target, and a new mount starts at the list. The Remove overlay's state lives above this
@@ -822,6 +852,7 @@ export function AppsScreenHost({
       onOpenRegistration={(registration) => setOpen({ registration, workload: null })}
       onAddApplication={openAdd}
       onValidateManifest={openValidate}
+      onScaffoldProject={openScaffold}
     />
   ) : (
     <AppStatusView

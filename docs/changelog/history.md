@@ -22,6 +22,9 @@ patch of each phase.
   Check the current pin and observed image even if the release request lost its reply.
 - **Applications:** validate a local CUE package or a single file without configuring a cluster.
   Review the evaluated files, workload roster and original diagnostics from **Validate manifest…**.
+- **Applications:** generate a starter from **Scaffold project…** without registering an
+  application. Creating a new file and replacing an existing one require distinct reviews;
+  the result reports the manifest write, legacy module cleanup and `.gitignore` change.
 
 ## Phase 2 — Platform-services core closed 2026-06-10 (milestone M2, plan gate 2.1–2.12)
 

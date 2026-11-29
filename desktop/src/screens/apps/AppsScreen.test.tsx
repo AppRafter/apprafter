@@ -181,6 +181,43 @@ describe('AppsScreen — the read gates the body (B78)', () => {
   });
 });
 
+describe('AppsScreen — the header entries are the host’s, advertised only when wired', () => {
+  const renderEntries = (
+    entries: { onScaffoldProject?: () => void; onValidateManifest?: () => void } = {},
+  ) =>
+    render(
+      <AppsScreen
+        target="prod-eu"
+        lastContact={CONTACT}
+        now={NOW}
+        actions={actions()}
+        read={readOf(ROWS)}
+        fetching={false}
+        polling={false}
+        lastReadAt={pack.at}
+        refreshOpen={false}
+        {...entries}
+      />,
+    );
+
+  test('the scaffold entry (WI-1135) is one button that only opens the host’s mount', async () => {
+    const user = userEvent.setup();
+    const onScaffoldProject = mock();
+    const onValidateManifest = mock();
+    renderEntries({ onScaffoldProject, onValidateManifest });
+    await user.click(screen.getByRole('button', { name: 'Scaffold project…' }));
+    expect(onScaffoldProject).toHaveBeenCalledTimes(1);
+    // The button itself writes nothing and starts nothing: the host's mount owns every ask.
+    expect(onValidateManifest).not.toHaveBeenCalled();
+  });
+
+  test('unwired, no scaffold is advertised anywhere — never a stand-in for the host’s mount', () => {
+    renderEntries();
+    expect(screen.queryByRole('button', { name: 'Scaffold project…' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Validate manifest…' })).toBeNull();
+  });
+});
+
 describe('AppsScreen — the rows, in the CLI’s own cell words', () => {
   test('name, env (base), namespace, workloads (— not 0), sync Unknown, and the health shapes', () => {
     renderApps(readOf(ROWS));

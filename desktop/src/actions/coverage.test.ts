@@ -168,11 +168,7 @@ test('D.5 stays open, and its six read leaves stay actions in it', () => {
   }
 });
 
-/** D.6's shipped leaves: list and per-registration status, logs, a managed forward, and
- *  registration (including the missing-manifest path), removal, restart, rollback, unpin
- *  and local manifest validation. Each
- *  requires its mounted UI. The slice stays OPEN, so the closed-slice check cannot
- *  hold these; this holds them to their actions until the whole of D.6 ships. */
+/** Every Application CLI leaf has a mounted action. Closing D.6 additionally needs its kind walk. */
 const D6_LEAVES = [
   ['app list', 'app.list'],
   ['app status', 'app.status'],
@@ -184,10 +180,14 @@ const D6_LEAVES = [
   ['app rollback', 'app.rollback'],
   ['app unpin', 'app.unpin'],
   ['app validate', 'app.validate'],
+  ['app scaffold', 'app.scaffold'],
 ] as const;
 
-test('D.6 stays open, and its shipped leaves stay actions in it', () => {
+test('all Application leaves have actions while the D.6 kind walk is open', () => {
   expect(CLOSED_SLICES).not.toContain('D.6');
+  expect(leaves.filter((leaf) => leaf.startsWith('app ')).sort()).toEqual(
+    D6_LEAVES.map(([leaf]) => leaf).sort(),
+  );
   for (const [leaf, id] of D6_LEAVES) {
     expect({
       leaf,

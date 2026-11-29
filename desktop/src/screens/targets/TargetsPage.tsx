@@ -46,6 +46,15 @@ export interface TargetsPageProps {
    */
   readonly onValidateManifest?: () => void;
   /**
+   * The standalone Scaffold route (WI-1135): the header's one entry to the Scaffold
+   * panel, beside the Validate door — so a developer with no configured cluster and no
+   * Applications can generate (or explicitly replace) a starter manifest from a plain
+   * local folder. The panel needs no target, no reached cluster and no registration; it
+   * reads and writes about a folder only, under its own review and confirm. Absent, the
+   * page advertises no scaffold anywhere.
+   */
+  readonly onScaffoldProject?: () => void;
+  /**
    * The notifier's pulse per target (WI-839), from the Shell's one query; absent while that
    * query has not answered in this session. Matched to each card by the target's name; no
    * pulse is ever asked for, subscribed or derived here.
@@ -59,6 +68,7 @@ export function TargetsPage({
   onRemoved,
   onSecurity,
   onValidateManifest,
+  onScaffoldProject,
   pulses,
 }: TargetsPageProps) {
   const list = useTargetList();
@@ -86,9 +96,20 @@ export function TargetsPage({
         title="Open a cluster"
         size={22}
         sub="Targets live in your local target store. Each opens in its own tab."
-        {...(onValidateManifest !== undefined && {
-          actions: <Button onClick={onValidateManifest}>Validate manifest…</Button>,
-        })}
+        {...(onValidateManifest !== undefined || onScaffoldProject !== undefined
+          ? {
+              actions: (
+                <>
+                  {onScaffoldProject !== undefined && (
+                    <Button onClick={onScaffoldProject}>Scaffold project…</Button>
+                  )}
+                  {onValidateManifest !== undefined && (
+                    <Button onClick={onValidateManifest}>Validate manifest…</Button>
+                  )}
+                </>
+              ),
+            }
+          : {})}
       />
       <StoreLine onSecurity={onSecurity} />
       {failure !== null && <ErrorPanel error={failure.error} />}

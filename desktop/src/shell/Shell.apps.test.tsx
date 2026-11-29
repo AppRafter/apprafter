@@ -8,12 +8,15 @@
 // the same target, and another target's Applications answers its own honest empty — never
 // the first target's rows. Browserproof only, as Shell.reads.test.tsx is.
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { Channel } from '@tauri-apps/api/core';
 import { emit } from '@tauri-apps/api/event';
 import { clearMocks } from '@tauri-apps/api/mocks';
 import { act, cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { App } from '../App';
+import * as api from '../ipc/api';
 import { CORE_ERROR_CODES } from '../ipc/generated/core-errors';
+import { DESKTOP_ERROR_CODES } from '../ipc/generated/errors';
 import { WINDOW_VISIBILITY } from '../ipc/generated/events';
 import type { JsonValue } from '../ipc/generated/serde_json/JsonValue';
 import type { UiError } from '../ipc/generated/UiError';
@@ -1322,5 +1325,527 @@ describe('the standalone Validate route in the actual App (WI-1132)', () => {
     await settleIpc();
     expect(count('op_start_app_add_prepare')).toBe(0);
     expect(count('op_execute')).toBe(0);
+  });
+});
+
+/** The mounted Scaffold panel's dialog, opened from the Targets view's entry button. */
+async function openScaffold(user: ReturnType<typeof userEvent.setup>): Promise<HTMLElement> {
+  await user.click(screen.getByRole('button', { name: 'Scaffold project…' }));
+  return screen.findByRole('dialog', { name: 'Scaffold a project' });
+}
+
+/** Types the folder and presses the ONE lookup; the choices answer is awaited. */
+async function detect(
+  user: ReturnType<typeof userEvent.setup>,
+  dialog: HTMLElement,
+  folder: string,
+): Promise<void> {
+  // Nothing reads while the path is typed: the lookup is the explicit press.
+  await user.type(within(dialog).getByLabelText('Project folder'), folder);
+  expect(count('add_scaffold_suggest')).toBe(0);
+  await user.click(within(dialog).getByRole('button', { name: 'Detect runtimes' }));
+  await until('the detection rode the wire', () => count('add_scaffold_suggest') === 1);
+  await within(dialog).findByText('Detected via bun.lock — strong match');
+}
+
+describe('the standalone Scaffold route in the actual App (WI-1135)', () => {
+  test('the lookup only reads; the review prepares; the confirm runs once and the receipt outlives its dialog', async () => {
+    const user = await boot();
+    expect(count('add_scaffold_suggest')).toBe(0);
+    const dialog = await openScaffold(user);
+    const asked = calls.length;
+    await detect(user, dialog, '/picked/demo');
+    // The lookup alone rode the wire: nothing was prepared, nothing was executed, and no
+    // target anywhere was touched.
+    expect(calls.slice(asked).every((entry) => entry.cmd === 'add_scaffold_suggest')).toBe(true);
+    expect(count('scaffold_prepare')).toBe(0);
+    expect(count('op_execute')).toBe(0);
+    expect(count('app_list')).toBe(0);
+    expect(count('op_start_app_add_prepare')).toBe(0);
+    // The strong detection is the preselect, the marker named; the folder suggested the name.
+    expect((within(dialog).getByRole('radio', { name: 'Bun' }) as HTMLInputElement).checked).toBe(
+      true,
+    );
+    expect((within(dialog).getByLabelText('Application name') as HTMLInputElement).value).toBe(
+      'demo',
+    );
+    // Create is the default intent — never a replace by default.
+    expect(
+      (
+        within(dialog).getByRole('radio', {
+          name: 'Create a new manifest',
+        }) as HTMLInputElement
+      ).checked,
+    ).toBe(true);
+    // The one deliberate review press prepares the held plan.
+    await user.click(within(dialog).getByRole('button', { name: 'Review the manifest' }));
+    await until('the standalone prepare rode the wire', () => count('scaffold_prepare') === 1);
+    const askedPrepare = calls.find((entry) => entry.cmd === 'scaffold_prepare')?.args ?? {};
+    expect(askedPrepare.args).toEqual({
+      folder: '/picked/demo',
+      intent: 'create',
+      runtimeSlug: 'bun',
+      name: 'demo',
+      namespace: 'apprafter',
+      needs: [],
+    });
+    expect(Number.isSafeInteger(askedPrepare.readId)).toBe(true);
+    // The review shows the EXACT bytes before anything is written.
+    const confirmDialog = await screen.findByRole('dialog', {
+      name: /Generate the standalone manifest of /,
+    });
+    expect(within(confirmDialog).getByText(/package apprafter/)).toBeDefined();
+    expect(within(confirmDialog).getByText(/Writes/)).toBeDefined();
+    // The one confirm press executes ONCE; the receipt survives the dialog's own close.
+    await user.click(within(confirmDialog).getByRole('button', { name: 'Generate manifest' }));
+    await until('the execute rode the wire', () => count('op_execute') === 1);
+    await settleIpc();
+    expect(count('op_execute')).toBe(1);
+    expect(await within(dialog).findByText('The manifest is written and verified')).toBeDefined();
+    expect(screen.queryByRole('button', { name: 'Generate manifest' })).toBeNull();
+    expect(
+      within(dialog).getByText(/Created \/picked\/demo\/apprafter\/Application\.cue/),
+    ).toBeDefined();
+    expect(within(dialog).getByText(/There is no \.gitignore: none was created\./)).toBeDefined();
+    expect(
+      within(dialog).getByText(/[Nn]othing was registered, committed or pushed\./),
+    ).toBeDefined();
+    // One execution, then the replay cleanup: ONE op_execute of the held id, and its ONE
+    // op_discard after the shown end — never a second dispatch, never an earlier discard.
+    const executed = Number(calls.find((entry) => entry.cmd === 'op_execute')?.args?.opId);
+    expect(Number.isSafeInteger(executed)).toBe(true);
+    expect(
+      calls.filter((entry) => entry.cmd === 'op_execute' && entry.args?.opId === executed),
+    ).toHaveLength(1);
+    const executeAt = calls.findIndex(
+      (entry) => entry.cmd === 'op_execute' && entry.args?.opId === executed,
+    );
+    const cleanups = calls
+      .map((entry, index) => ({ entry, index }))
+      .filter(({ entry }) => entry.cmd === 'op_discard' && entry.args?.opId === executed)
+      .map(({ index }) => index);
+    expect(cleanups).toHaveLength(1);
+    expect(cleanups[0]).toBeGreaterThan(executeAt);
+    // ONE allocator across the reads this window made: no id ever repeats.
+    const ids = mockD5().trace.map((entry) => entry.id);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  test('an existing manifest refuses the default create; only the explicit replace reviews it, then replaces', async () => {
+    const user = await boot();
+    const dialog = await openScaffold(user);
+    await detect(user, dialog, '/picked/exists');
+    await user.click(within(dialog).getByRole('button', { name: 'Review the manifest' }));
+    await until('the refused create rode the wire', () => count('scaffold_prepare') === 1);
+    expect(calls.find((entry) => entry.cmd === 'scaffold_prepare')?.args).toMatchObject({
+      args: { intent: 'create' },
+    });
+    // The typed refusal, nothing held, nothing executed: the standing file is named.
+    expect(
+      await within(dialog).findByText(
+        'A manifest already exists at /picked/exists/apprafter/Application.cue — nothing was written over it.',
+      ),
+    ).toBeDefined();
+    expect(count('op_discard')).toBe(0);
+    expect(count('op_execute')).toBe(0);
+    // The one explicit way on: the replace intent, still review-gated.
+    await user.click(within(dialog).getByRole('button', { name: 'Review a replace instead' }));
+    expect(
+      (
+        within(dialog).getByRole('radio', {
+          name: 'Replace an existing manifest',
+        }) as HTMLInputElement
+      ).checked,
+    ).toBe(true);
+    await user.click(within(dialog).getByRole('button', { name: 'Review the manifest' }));
+    await until('the replace prepare rode the wire', () => count('scaffold_prepare') === 2);
+    expect(calls.filter((entry) => entry.cmd === 'scaffold_prepare')[1]?.args).toMatchObject({
+      args: { intent: 'replace', folder: '/picked/exists' },
+    });
+    const confirmDialog = await screen.findByRole('dialog', {
+      name: /Generate the standalone manifest of /,
+    });
+    // The review names the standing file and its MEASURED size beside the exact bytes.
+    expect(within(confirmDialog).getByText(/Replaces the standing manifest/)).toBeDefined();
+    expect(within(confirmDialog).getByText(/10 bytes as measured/)).toBeDefined();
+    expect(within(confirmDialog).getByText(/package apprafter/)).toBeDefined();
+    await user.click(within(confirmDialog).getByRole('button', { name: 'Replace manifest' }));
+    await until('the replace execute rode the wire', () => count('op_execute') === 1);
+    await settleIpc();
+    expect(count('op_execute')).toBe(1);
+    expect(await within(dialog).findByText('The manifest is written and verified')).toBeDefined();
+    expect(
+      within(dialog).getByText(/Replaced \/picked\/exists\/apprafter\/Application\.cue/),
+    ).toBeDefined();
+    // The held-plan lifecycle, exact: ONE execute of the held id; a discard of it only
+    // AFTER the execute — the run's shown-end replay cleanup (startPlan's `ended` handler,
+    // ipc/plans.ts: "forget an ended operation whose result was shown") — never before it.
+    const executed = Number(calls.find((entry) => entry.cmd === 'op_execute')?.args?.opId);
+    expect(Number.isSafeInteger(executed)).toBe(true);
+    const executeAt = calls.findIndex(
+      (entry) => entry.cmd === 'op_execute' && entry.args?.opId === executed,
+    );
+    const cleanups = calls
+      .map((entry, index) => ({ entry, index }))
+      .filter(({ entry }) => entry.cmd === 'op_discard' && entry.args?.opId === executed)
+      .map(({ index }) => index);
+    expect(cleanups).toHaveLength(1);
+    expect(cleanups[0]).toBeGreaterThan(executeAt);
+  });
+
+  test('a held plan its confirm cancels is discarded exactly once; the next review prepares a fresh one', async () => {
+    const user = await boot();
+    const dialog = await openScaffold(user);
+    await detect(user, dialog, '/picked/demo');
+    await user.click(within(dialog).getByRole('button', { name: 'Review the manifest' }));
+    await until('the first plan is held', () => count('scaffold_prepare') === 1);
+    const confirmDialog = await screen.findByRole('dialog', {
+      name: /Generate the standalone manifest of /,
+    });
+    await user.click(within(confirmDialog).getByRole('button', { name: 'Cancel' }));
+    await until('the discard rode the wire', () => count('op_discard') === 1);
+    await settleIpc();
+    expect(count('op_discard')).toBe(1);
+    expect(count('op_execute')).toBe(0);
+    // The PRE-RUN discard is what prevents execution: the held id was deleted in Rust with
+    // it, so a dispatch of that exact id is plan_not_found — it can never run now. (The
+    // refused probe itself is no execution: the plan was already gone.)
+    const discarded = Number(calls.find((entry) => entry.cmd === 'op_discard')?.args?.opId);
+    expect(Number.isSafeInteger(discarded)).toBe(true);
+    const refused = await api
+      .opExecute(discarded, new Channel())
+      .catch((reason: unknown) => reason);
+    expect((refused as api.IpcError).error.code).toBe(DESKTOP_ERROR_CODES.PLAN_NOT_FOUND);
+    // The fresh confirm's own execute, counted from here — past the refused probe.
+    const afterProbe = calls.length;
+    // The choices stand and review again — a FRESH plan.
+    expect(within(dialog).getByRole('button', { name: 'Review the manifest' })).toBeDefined();
+    await user.click(within(dialog).getByRole('button', { name: 'Review the manifest' }));
+    await until('the second prepare rode the wire', () => count('scaffold_prepare') === 2);
+    const fresh = await screen.findByRole('dialog', {
+      name: /Generate the standalone manifest of /,
+    });
+    expect(within(fresh).getByText(/package apprafter/)).toBeDefined();
+    await user.click(within(fresh).getByRole('button', { name: 'Generate manifest' }));
+    await until('the fresh execute rode the wire', () =>
+      calls.slice(afterProbe).some((entry) => entry.cmd === 'op_execute'),
+    );
+    await settleIpc();
+    // Exactly ONE execution past the probe, of the FRESH plan's id — never the discarded
+    // one — and its only cleanup is the post-run replay discard after the shown end.
+    const executed = Number(
+      calls.slice(afterProbe).find((entry) => entry.cmd === 'op_execute')?.args?.opId,
+    );
+    expect(Number.isSafeInteger(executed)).toBe(true);
+    expect(executed).not.toBe(discarded);
+    expect(
+      calls
+        .slice(afterProbe)
+        .filter((entry) => entry.cmd === 'op_execute' && entry.args?.opId === executed),
+    ).toHaveLength(1);
+    const executeAt =
+      afterProbe + calls.slice(afterProbe).findIndex((entry) => entry.cmd === 'op_execute');
+    const cleanups = calls
+      .map((entry, index) => ({ entry, index }))
+      .filter(({ entry }) => entry.cmd === 'op_discard' && entry.args?.opId === executed)
+      .map(({ index }) => index);
+    expect(cleanups).toHaveLength(1);
+    expect(cleanups[0]).toBeGreaterThan(executeAt);
+    expect(await within(dialog).findByText('The manifest is written and verified')).toBeDefined();
+  });
+
+  test('the reviewed vendored module is named path by path, and the receipt lists exactly what was removed', async () => {
+    const user = await boot();
+    const dialog = await openScaffold(user);
+    await detect(user, dialog, '/picked/legacy');
+    await user.click(within(dialog).getByRole('button', { name: 'Review the manifest' }));
+    await until('the prepare rode the wire', () => count('scaffold_prepare') === 1);
+    const confirmDialog = await screen.findByRole('dialog', {
+      name: /Generate the standalone manifest of /,
+    });
+    expect(within(confirmDialog).getByText(/Removes the stale vendored module/)).toBeDefined();
+    // The count is said in the review's own words (the plan's change row says it too).
+    expect(within(confirmDialog).getAllByText(/2 reviewed paths/).length).toBeGreaterThan(0);
+    expect(within(confirmDialog).getByText(/apprafter\/cue\.mod\/pkg\.cue/)).toBeDefined();
+    await user.click(within(confirmDialog).getByRole('button', { name: 'Generate manifest' }));
+    await until('the execute rode the wire', () => count('op_execute') === 1);
+    await settleIpc();
+    expect(await within(dialog).findByText('The manifest is written and verified')).toBeDefined();
+    // The cleanup receipt, exact: children first, the .gitignore absent fact beside it.
+    expect(
+      within(dialog).getByText(
+        /The stale vendored module was removed — 2 paths, children first: apprafter\/cue\.mod\/pkg\.cue, apprafter\/cue\.mod\./,
+      ),
+    ).toBeDefined();
+  });
+
+  test('a persisted manifest that cannot be verified is the truthful partial: the effects that never ran are named', async () => {
+    const user = await boot();
+    const dialog = await openScaffold(user);
+    await detect(user, dialog, '/picked/demo-unverified');
+    await user.click(within(dialog).getByRole('button', { name: 'Review the manifest' }));
+    await until('the prepare rode the wire', () => count('scaffold_prepare') === 1);
+    const confirmDialog = await screen.findByRole('dialog', {
+      name: /Generate the standalone manifest of /,
+    });
+    await user.click(within(confirmDialog).getByRole('button', { name: 'Generate manifest' }));
+    await until('the execute rode the wire', () => count('op_execute') === 1);
+    await settleIpc();
+    expect(
+      await within(dialog).findByText('The manifest was written, but it could not be verified'),
+    ).toBeDefined();
+    expect(within(dialog).getByText(/now exists, but its bytes could not be reread/)).toBeDefined();
+    expect(within(dialog).getByText(/The legacy cleanup was not attempted/)).toBeDefined();
+    expect(within(dialog).getByText(/\.gitignore was not touched/)).toBeDefined();
+    // The partial is never the success headline, and nothing was ever registered.
+    expect(screen.queryByText('The manifest is written and verified')).toBeNull();
+    expect(
+      within(dialog).getByText(/[Nn]othing was registered, committed or pushed\./),
+    ).toBeDefined();
+  });
+
+  test('a stale run refusal is its own honest end: nothing is claimed, nothing retried', async () => {
+    const user = await boot();
+    // The panel's prepare is answered by a REAL held plan whose run ends in the typed
+    // stale refusal — the exact shape the engine hands back when a re-checked fact moved.
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__: {
+          invoke: (cmd: string, args?: unknown, options?: unknown) => unknown;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    const invoke = internals.invoke;
+    const destination = '/picked/exists/apprafter/Application.cue';
+    const review = {
+      project: '/picked/exists',
+      apprafterDir: '/picked/exists/apprafter',
+      destination,
+      content: 'package apprafter\n',
+      replaces: { path: destination, sizeBytes: 10 },
+      runtimeSlug: 'bun',
+      runtimeDisplay: 'Bun',
+      port: 3000,
+      name: 'demo',
+      namespace: 'apprafter',
+      needs: [],
+      gitignore: { gitignore: 'absent' },
+    };
+    internals.invoke = (cmd: string, args?: unknown, options?: unknown) => {
+      if (cmd === 'scaffold_prepare') {
+        const view = mockOps().registerPlan(
+          {
+            class: 'bounded',
+            title: 'Generate the standalone manifest of demo',
+            target: null,
+            changes: [
+              {
+                kind: 'LocalManifest',
+                object: destination,
+                action: 'replace',
+                detail: 'Bun · port 3000',
+              },
+            ],
+          },
+          {
+            end: () => ({
+              result: {
+                generate: 'refused',
+                why: {
+                  why: 'replacement_changed',
+                  path: destination,
+                  detail: 'the bytes are no longer the reviewed ones',
+                },
+              } as unknown as JsonValue,
+            }),
+          },
+        );
+        return Promise.resolve({ standalone: 'ready', plan: { view, review } });
+      }
+      return invoke(cmd, args, options);
+    };
+    const dialog = await openScaffold(user);
+    await detect(user, dialog, '/picked/exists');
+    // The explicit replace intent, then the review of the synthesized plan.
+    await user.click(within(dialog).getByRole('radio', { name: 'Replace an existing manifest' }));
+    await user.click(within(dialog).getByRole('button', { name: 'Review the manifest' }));
+    const confirmDialog = await screen.findByRole('dialog', {
+      name: /Generate the standalone manifest of /,
+    });
+    expect(within(confirmDialog).getByText(/Replaces the standing manifest/)).toBeDefined();
+    await user.click(within(confirmDialog).getByRole('button', { name: 'Replace manifest' }));
+    await until('the execute rode the wire', () => count('op_execute') === 1);
+    await settleIpc();
+    expect(count('op_execute')).toBe(1);
+    // The stale refusal: the headline never says written, the file stands as found.
+    expect(await within(dialog).findByText('Nothing was written')).toBeDefined();
+    expect(within(dialog).getByText(/no longer matches the reviewed bytes/)).toBeDefined();
+    expect(within(dialog).getByText(/the file stands exactly as it was found/)).toBeDefined();
+    expect(screen.queryByText('The manifest is written and verified')).toBeNull();
+    // A spent plan is never retried: the receipt stands, no second execute anywhere.
+    await settleIpc();
+    expect(count('op_execute')).toBe(1);
+  });
+
+  test('the reviewed .gitignore append is the exact effect, and the receipt says what actually happened', async () => {
+    const user = await boot();
+    const dialog = await openScaffold(user);
+    await detect(user, dialog, '/picked/demo-gitignore');
+    await user.click(within(dialog).getByRole('button', { name: 'Review the manifest' }));
+    await until('the prepare rode the wire', () => count('scaffold_prepare') === 1);
+    const confirmDialog = await screen.findByRole('dialog', {
+      name: /Generate the standalone manifest of /,
+    });
+    expect(
+      within(confirmDialog).getByText(
+        /\.gitignore is here: the review plans to append the one apprafter local entry/,
+      ),
+    ).toBeDefined();
+    // The exact entry, spelled in this door's preview (the CLI's own review never shows it).
+    expect(within(confirmDialog).getByText(/\.apprafter\/local\//)).toBeDefined();
+    expect(
+      within(confirmDialog).getByText(
+        /a newline separator goes in first when the file does not end with one/,
+      ),
+    ).toBeDefined();
+    await user.click(within(confirmDialog).getByRole('button', { name: 'Generate manifest' }));
+    await until('the execute rode the wire', () => count('op_execute') === 1);
+    await settleIpc();
+    expect(await within(dialog).findByText('The manifest is written and verified')).toBeDefined();
+    expect(
+      within(dialog).getByText(/\.gitignore was appended: it now carries the apprafter local line/),
+    ).toBeDefined();
+  });
+
+  test('an ambiguous detection preselects nothing: both strong markers stay visible and Review waits for the explicit pick', async () => {
+    const user = await boot();
+    // A folder whose markers genuinely disagree: bun.lock AND Cargo.toml, both strong —
+    // the shape the CLI explicitly asks about. The detection is answered by the SAME wire
+    // shape, only with the two strong hits.
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__: {
+          invoke: (cmd: string, args?: unknown, options?: unknown) => unknown;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    const invoke = internals.invoke;
+    internals.invoke = (cmd: string, args?: unknown, options?: unknown) => {
+      if (cmd === 'add_scaffold_suggest') {
+        return Promise.resolve({
+          detected: [
+            { runtime: 'bun', confidence: 'high', marker: 'bun.lock' },
+            { runtime: 'rust', confidence: 'high', marker: 'Cargo.toml' },
+          ],
+          runtimes: [
+            { runtime: 'bun', display: 'Bun' },
+            { runtime: 'rust', display: 'Rust' },
+          ],
+          needs: ['pg', 'redis', 'disk'],
+        });
+      }
+      return invoke(cmd, args, options);
+    };
+    const dialog = await openScaffold(user);
+    await user.type(within(dialog).getByLabelText('Project folder'), '/picked/mixed');
+    await user.click(within(dialog).getByRole('button', { name: 'Detect runtimes' }));
+    // Both strong candidates are shown with their own markers; NEITHER is preselected.
+    expect(await within(dialog).findByText('Detected via bun.lock — strong match')).toBeDefined();
+    expect(within(dialog).getByText('Detected via Cargo.toml — strong match')).toBeDefined();
+    expect((within(dialog).getByRole('radio', { name: 'Bun' }) as HTMLInputElement).checked).toBe(
+      false,
+    );
+    expect((within(dialog).getByRole('radio', { name: 'Rust' }) as HTMLInputElement).checked).toBe(
+      false,
+    );
+    // Review waits for the explicit pick: the control is off until a runtime is chosen,
+    // and a press on it starts nothing.
+    const review = within(dialog).getByRole('button', {
+      name: 'Review the manifest',
+    }) as HTMLButtonElement;
+    expect(review.disabled).toBe(true);
+    await user.click(review);
+    expect(count('scaffold_prepare')).toBe(0);
+    // The explicit pick is the one that enables the review — and the one that rides.
+    await user.click(within(dialog).getByRole('radio', { name: 'Rust' }));
+    expect((review as HTMLButtonElement).disabled).toBe(false);
+    await user.click(review);
+    await until('the explicit pick’s prepare rode the wire', () => count('scaffold_prepare') === 1);
+    expect(calls.find((entry) => entry.cmd === 'scaffold_prepare')?.args).toMatchObject({
+      args: { folder: '/picked/mixed', runtimeSlug: 'rust', intent: 'create' },
+    });
+    // Leave nothing held: the confirm's own cancel gives the fresh plan up at once.
+    const confirmDialog = await screen.findByRole('dialog', {
+      name: /Generate the standalone manifest of /,
+    });
+    await user.click(within(confirmDialog).getByRole('button', { name: 'Cancel' }));
+    await until('the held plan is discarded', () => count('op_discard') === 1);
+    await settleIpc();
+    expect(count('op_execute')).toBe(0);
+  });
+
+  test('a folder that detects nothing preselects nothing: blank is an explicit pick, never a default', async () => {
+    const user = await boot();
+    const dialog = await openScaffold(user);
+    await user.type(within(dialog).getByLabelText('Project folder'), '/picked/no-lock');
+    await user.click(within(dialog).getByRole('button', { name: 'Detect runtimes' }));
+    await until('the detection rode the wire', () => count('add_scaffold_suggest') === 1);
+    // The honest fallback, shown with its own words — and never chosen for the operator.
+    expect(await within(dialog).findByText('no marker matched')).toBeDefined();
+    expect((within(dialog).getByRole('radio', { name: 'blank' }) as HTMLInputElement).checked).toBe(
+      false,
+    );
+    expect(
+      (
+        within(dialog).getByRole('button', {
+          name: 'Review the manifest',
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+    // The blank pick is the operator's own explicit choice.
+    await user.click(within(dialog).getByRole('radio', { name: 'blank' }));
+    expect(
+      (
+        within(dialog).getByRole('button', {
+          name: 'Review the manifest',
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(false);
+    await settleIpc();
+    expect(count('scaffold_prepare')).toBe(0);
+  });
+
+  test('the Applications route’s own entry mounts the same panel over the tab owner’s ids', async () => {
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await user.click(screen.getByRole('button', { name: 'Applications' }));
+    await screen.findByRole('table', { name: 'Applications' });
+    const before = mockD5().trace.length;
+    // The section header's one scaffold entry — beside Validate, above the read's states.
+    await user.click(screen.getByRole('button', { name: 'Scaffold project…' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Scaffold a project' });
+    await detect(user, dialog, '/picked/demo');
+    await user.click(within(dialog).getByRole('button', { name: 'Review the manifest' }));
+    await until('the prepare rode the section owner', () => count('scaffold_prepare') === 1);
+    expect(calls.find((entry) => entry.cmd === 'scaffold_prepare')?.args).toMatchObject({
+      args: { folder: '/picked/demo', intent: 'create', runtimeSlug: 'bun' },
+    });
+    const confirmDialog = await screen.findByRole('dialog', {
+      name: /Generate the standalone manifest of /,
+    });
+    await user.click(within(confirmDialog).getByRole('button', { name: 'Generate manifest' }));
+    await until('the execute rode the wire', () =>
+      calls.slice(before).some((entry) => entry.cmd === 'op_execute'),
+    );
+    await settleIpc();
+    expect(await within(dialog).findByText('The manifest is written and verified')).toBeDefined();
+    // The list read and both scaffold asks rode ONE owner allocator: no id ever repeats.
+    const ids = mockD5()
+      .trace.slice(before)
+      .map((entry) => entry.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(count('op_start_app_add_prepare')).toBe(0);
+    expect(count('app_list')).toBe(1);
   });
 });
