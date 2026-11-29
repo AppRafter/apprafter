@@ -30,6 +30,11 @@
 //! no credentials, no cluster reads, no subprocess. Naming (`argo_application_name`)
 //! and the source-path convention (`normalise_argocd_source_path`) live beside it so a
 //! second client derives the SAME registration the CLI would have.
+//!
+//! Beside it (WI-1077): [`coverage`] — the CLI's credential-coverage policy as the one
+//! shared copy of the prefix + GitValid rules — and [`prepare`], the prepare-only
+//! check (the collision GET, the confirmed-mode credential list) that turns a proposal
+//! into the bounded plan with the payload bound, before any client confirms it.
 
 use serde_json::{json, Value};
 
@@ -37,6 +42,15 @@ use std::fmt;
 
 use crate::op::{ChangeAction, Plan, PlanClass, PlannedChange};
 use crate::rollup::ARGOCD_NAMESPACE;
+
+/// The credential-coverage policy (WI-1077): the CLI's prefix + GitValid rules, moved
+/// here as the ONE copy both the CLI and the desktop's prepare read.
+pub mod coverage;
+
+/// The prepare-only check (WI-1077): the collision GET and the confirmed-mode
+/// credential list over the [`crate::kube::Kube`] seam, and the ready plan with the
+/// payload bound.
+pub mod prepare;
 
 /// Argo CD's cascade-deletion finalizer (background variant). EXACT string per the
 /// Argo CD docs — note `resources-finalizer` (NOT `resources-finalization`); a typo

@@ -20,9 +20,12 @@ use cli_state::{State, StatePaths};
 use miette::Diagnostic;
 use serde::Serialize;
 
+use crate::apps::register::prepare::prepare_registration;
+use crate::apps::register::RegistrationProposal;
 use crate::apps::{
-    logs_launch_plan, named_managed_registration, open_with, AppLogs, AppOpen, ForwardEnd,
-    LogsCounts, LogsEnd, NoLogsRead, NoOpenRead, OpenReady, UnhealthyAck,
+    logs_launch_plan, named_managed_registration, open_with, AppLogs, AppOpen, CoverageGate,
+    ForwardEnd, LogsCounts, LogsEnd, NoLogsRead, NoOpenRead, OpenReady, RegistrationPrepared,
+    UnhealthyAck,
 };
 use crate::cancel::CancellationToken;
 use crate::context::Context;
@@ -76,11 +79,15 @@ impl NoClusterWhy {
 
 /// A target's cluster, opened ([`ClusterAccess::open`]): `kubectl` over a copy of the target's
 /// kubeconfig that only this account can read, in the runtime dir. Clones share the copy (B83:
-/// the desktop's overlapping reads of one target); the last one dropped removes it.
+/// the desktop's overlapping reads of one target); the last one dropped removes it. The access
+/// remembers WHICH target it was opened for: every read it doors — the registration prepare
+/// included — takes its target from here, never from a second argument a caller could
+/// point anywhere else.
 #[derive(Debug, Clone)]
 pub struct ClusterAccess {
     kube: KubectlKube,
     file: Arc<MaterialisedKubeconfig>,
+    target: TargetRef,
 }
 
 impl ClusterAccess {
@@ -141,7 +148,34 @@ impl ClusterAccess {
         Ok(ClusterAccess {
             kube,
             file: Arc::new(file),
+            target: target.clone(),
         })
+    }
+
+    /// The target this access was opened for — the one identity every read of this
+    /// access is bound to.
+    pub fn target(&self) -> &TargetRef {
+        &self.target
+    }
+
+    /// The registration prepare read (WI-1077): the desktop twin of `app add`'s
+    /// pre-flight, over THIS access's kube seam and for THIS access's own target —
+    /// the exact collision GET of the derived Argo CD Application name in `argocd`,
+    /// then (confirmed gate, `https` repo only) the SourceCredential coverage list in
+    /// `apprafter-system`, judged by the CLI's own shared predicates. NOTHING is
+    /// written: no mutation, no child beyond the shared seam; the ready plan's payload
+    /// binds this target, the caller's validated proposal and their gate, and never
+    /// serialises. A cancellation, a denied or unreachable read is the read's own
+    /// classified error; every other refusal ([`crate::apps::NoRegistration`]) is typed
+    /// and yields
+    /// no ready plan.
+    pub fn app_register_prepare(
+        &self,
+        proposal: RegistrationProposal,
+        gate: CoverageGate,
+        cancel: &CancellationToken,
+    ) -> CoreResult<RegistrationPrepared> {
+        prepare_registration(self.kube(), &self.target, proposal, gate, cancel)
     }
 
     /// The cluster API over this access's copy.

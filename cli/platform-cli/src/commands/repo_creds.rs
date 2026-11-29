@@ -418,13 +418,9 @@ fn normalize_git_prefix(url_prefix: &str) -> String {
 
 /// Add the scheme back for a repoURL prefix comparison against Argo CD
 /// Applications (`"github.com/myorg/"` → `"https://github.com/myorg"`).
+/// Delegates to the core's one copy of the rule (WI-1077).
 fn normalize_repo_url(prefix: &str) -> String {
-    let with_scheme = if prefix.contains("://") {
-        prefix.to_string()
-    } else {
-        format!("https://{prefix}")
-    };
-    with_scheme.trim_end_matches('/').to_string()
+    apprafter_core::apps::register::coverage::normalize_repo_url(prefix)
 }
 
 /// Infer the registry-host prefix for the launch-default single PAT.
@@ -485,15 +481,7 @@ fn esc(key: &str) -> String {
 }
 
 fn repo_prefixes_of(cred: &Value) -> Vec<String> {
-    cred.pointer("/spec/git/repoPrefixes")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+    apprafter_core::apps::register::coverage::repo_prefixes_of(cred)
 }
 
 fn hosts_of(cred: &Value) -> Vec<String> {
@@ -856,40 +844,20 @@ fn fetch_source_credentials(kubeconfig_path: &Path) -> Result<Vec<Value>> {
 
 /// Does any SourceCredential's declared repo prefix cover `repo_url`?
 /// Used by `app add`'s coverage hint (pure — tested without a cluster).
+///
+/// The policy itself lives in the core's registration module
+/// (`apprafter_core::apps::register::coverage`, WI-1077) — one copy for the CLI and the
+/// desktop's prepare read; this is the CLI's thin door onto it.
 pub(crate) fn any_credential_covers(creds: &[Value], repo_url: &str) -> bool {
-    creds
-        .iter()
-        .any(|cred| credential_prefix_covers(cred, repo_url))
+    apprafter_core::apps::register::coverage::any_credential_covers(creds, repo_url)
 }
 
-/// Does any SourceCredential cover `repo_url` **and** report
-/// `GitValid=True` in its status? The confirmed coverage gate
-/// (1.79c S5) requires a validated credential, not merely a declared
-/// prefix. Pure — tested without a cluster.
+/// Does any SourceCredential cover `repo_url` **and** report `GitValid=True` in its
+/// status? The confirmed coverage gate (1.79c S5) requires a validated credential, not
+/// merely a declared prefix. Pure — tested without a cluster. Delegates to the core's
+/// one copy of the rule (see [`any_credential_covers`]).
 pub(crate) fn valid_credential_covers(creds: &[Value], repo_url: &str) -> bool {
-    creds
-        .iter()
-        .any(|cred| credential_prefix_covers(cred, repo_url) && git_valid_is_true(cred))
-}
-
-/// Shared prefix-coverage predicate for one credential.
-fn credential_prefix_covers(cred: &Value, repo_url: &str) -> bool {
-    repo_prefixes_of(cred)
-        .iter()
-        .any(|p| repo_url.starts_with(&normalize_repo_url(p)))
-}
-
-/// Is the credential's `status.conditions[type=GitValid].status` == "True"?
-fn git_valid_is_true(cred: &Value) -> bool {
-    cred.pointer("/status/conditions")
-        .and_then(Value::as_array)
-        .map(|conds| {
-            conds.iter().any(|c| {
-                c.get("type").and_then(Value::as_str) == Some("GitValid")
-                    && c.get("status").and_then(Value::as_str) == Some("True")
-            })
-        })
-        .unwrap_or(false)
+    apprafter_core::apps::register::coverage::valid_credential_covers(creds, repo_url)
 }
 
 fn find_dependent_applications(url_prefix: &str, kubeconfig_path: &Path) -> Result<Vec<String>> {

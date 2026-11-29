@@ -642,8 +642,11 @@ fn is_dns_subdomain(name: &str) -> bool {
         })
 }
 
-/// A namespace: RFC 1123 label — a DNS subdomain of a single segment.
-fn is_dns_label(name: &str) -> bool {
+/// A namespace: RFC 1123 label — a DNS subdomain of a single segment. The same shape
+/// the CLI's `validate_dns_1123` demands of an `app add` name (lowercase `[a-z0-9-]`,
+/// no leading or trailing `-`), held to by WI-1077's registration prepare for the
+/// logical name and the env before anything is derived or queried.
+pub(crate) fn is_dns_label(name: &str) -> bool {
     !name.contains('.') && is_dns_subdomain(name)
 }
 
@@ -2258,11 +2261,22 @@ pub enum ForwardEnd {
 
 pub mod register;
 
+/// The registration's second slice (WI-1077): the prepare-only check — the collision
+/// GET and the confirmed-mode credential coverage — beside the proposal it checks, and
+/// the shared coverage predicates the CLI's `repo creds` policy moved here for. The
+/// Kube seam itself stays crate-internal: the public door is
+/// [`crate::cluster::ClusterAccess::app_register_prepare`].
+pub use register::coverage::CoverageGate;
+pub use register::prepare::{NoRegistration, RegistrationPlanPayload, RegistrationPrepared};
+
 #[cfg(test)]
 mod logs_tests;
 
 #[cfg(test)]
 mod open_tests;
+
+#[cfg(test)]
+mod register_prepare_tests;
 
 #[cfg(test)]
 mod register_tests;
