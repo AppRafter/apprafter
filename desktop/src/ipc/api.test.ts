@@ -269,6 +269,35 @@ describe('each function sends its command with camelCase arguments', () => {
         },
       },
     ],
+    addScaffoldSuggest: [
+      () => api.addScaffoldSuggest('/picked/landing', 307),
+      'add_scaffold_suggest',
+      { folder: '/picked/landing', readId: 307 },
+    ],
+    addScaffoldPrepare: [
+      () =>
+        api.addScaffoldPrepare(
+          {
+            folder: '/picked/landing',
+            runtimeSlug: 'bun',
+            name: 'demo',
+            namespace: 'demo-ns',
+            needs: ['pg'],
+          },
+          308,
+        ),
+      'add_scaffold_prepare',
+      {
+        args: {
+          folder: '/picked/landing',
+          runtimeSlug: 'bun',
+          name: 'demo',
+          namespace: 'demo-ns',
+          needs: ['pg'],
+        },
+        readId: 308,
+      },
+    ],
     notifierInfo: [() => api.notifierInfo(), 'notifier_info', {}],
     notifierSetTarget: [
       () => api.notifierSetTarget('prod-eu', false),

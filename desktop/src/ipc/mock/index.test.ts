@@ -129,6 +129,18 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
         gate: 'present',
         skipGitCheck: false,
       }),
+    add_scaffold_suggest: () => api.addScaffoldSuggest('/picked/landing', 307),
+    add_scaffold_prepare: () =>
+      api.addScaffoldPrepare(
+        {
+          folder: '/picked/landing',
+          runtimeSlug: 'bun',
+          name: 'demo',
+          namespace: 'demo-ns',
+          needs: ['pg'],
+        },
+        308,
+      ),
     notifier_info: () => api.notifierInfo(),
     notifier_set_target: () => api.notifierSetTarget('prod-eu', false),
     inbox_list: () => api.inboxList(),

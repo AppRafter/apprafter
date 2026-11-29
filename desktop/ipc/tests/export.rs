@@ -41,6 +41,10 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use apprafter_core::apps::{
     AppListRow, AppLogs, AppOpen, NamedRegistration, RegistrationApplied, UnhealthyAck,
 };
+use apprafter_core::apps::scaffold::{
+    GitignoreDone, GitignorePlan, LocalScaffoldGenerated, LocalScaffoldOutcome, LocalScaffoldReview,
+    NoLocalManifest,
+};
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::doctor::{
     Check, CheckFix, CheckGroup, CheckId, CheckStatus, DoctorReport, GroupId, RenewWhy,
@@ -77,15 +81,18 @@ use apprafter_core::{
 use apprafter_desktop_ipc::{
     errors, AddSourceManifest, AddSourceRead, AppAddForm, AppAddFormRefusal, AppAddPrepared,
     AppInfo, AuthInfo, AuthMethod, AuthOutcome, AutoLock, CancelledBy, CatalogueSourceArg,
-    CheckGap, DraftId, GapReason, Gesture, InboxId, InboxItem, InboxKind, LiveRead, LockOffPlan,
-    LockOnPlan, LockReason, LockSectionInfo, LockState, Navigate, NavigationSection,
-    NoticePermission, NoticePermissionIntroduction, NoticePermissionOutcome, NotifierInfo,
-    NotifierState, OpEvent, OpId, OpState, OpSummary, Os, OutputStream, PlanView, Quitting, ReadId,
-    Refresh, SecretsInfo, SessionEvents, Settings, Subscribed, SubscriptionId, TargetAddArgs,
-    TargetPulse, Theme, TokenVerified, TrayCapability, TrayCloseNotice, TrayInfo, TrayNoticeChoice,
-    TrayNoticeRegistration, UiError, UnavailableReason, WindowVisibility, ALLOWED_WHILE_LOCKED,
-    COMMANDS, INBOX_CHANGED, LOCK_CHANGED, NAVIGATE, PULSE_CHANGED, QUITTING, STORE_CHANGED,
-    TRAY_CHANGED, WINDOW_VISIBILITY,
+    CheckGap, DraftId, ExtraWhy, GapReason, Gesture, HeldLocalScaffold, InboxId, InboxItem,
+    InboxKind, LiveRead, LocalScaffoldArgs, LocalScaffoldConfidence, LocalScaffoldDetection,
+    LocalScaffoldPlanned, LocalScaffoldRefusal, LocalScaffoldRuntimeChoice,
+    LocalScaffoldSuggestions, LockOffPlan, LockOnPlan, LockReason, LockSectionInfo, LockState,
+    Navigate, NavigationSection, NoticePermission, NoticePermissionIntroduction,
+    NoticePermissionOutcome, NotifierInfo, NotifierState, OpEvent, OpId, OpState, OpSummary, Os,
+    OutputStream, PlanView, Quitting, ReadId, Refresh, SecretsInfo, SessionEvents, Settings,
+    Subscribed, SubscriptionId, TargetAddArgs, TargetPulse, Theme, TokenVerified, TrayCapability,
+    TrayCloseNotice, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration, UiError,
+    UnavailableReason, WindowVisibility, ALLOWED_WHILE_LOCKED, COMMANDS, INBOX_CHANGED,
+    LOCK_CHANGED, NAVIGATE, PULSE_CHANGED, QUITTING, STORE_CHANGED, TRAY_CHANGED,
+    WINDOW_VISIBILITY,
 };
 use cli_core::Tier;
 use ts_rs::TS;
@@ -219,8 +226,10 @@ fn preview_d5_bindings_manifest() {
     // app-open operation (WI-1070) adds one more unlocked-only command — 64 / 13.
     // The Add wizard's one local source inspection (WI-1081) adds one more
     // unlocked-only command — 65 / 13. The Add wizard's registration
-    // prepare (WI-1085) adds one more unlocked-only command — 66 / 13.
-    assert_eq!(COMMANDS.len(), 66);
+    // prepare (WI-1085) adds one more unlocked-only command — 66 / 13. The
+    // Add wizard's LOCAL Generate surface (WI-1089) adds two more
+    // unlocked-only commands — 68 / 13.
+    assert_eq!(COMMANDS.len(), 68);
     assert_eq!(ALLOWED_WHILE_LOCKED.len(), 13);
     assert!(COMMANDS.contains(&"app_list") && !ALLOWED_WHILE_LOCKED.contains(&"app_list"));
     assert!(COMMANDS.contains(&"app_status") && !ALLOWED_WHILE_LOCKED.contains(&"app_status"));
@@ -239,6 +248,16 @@ fn preview_d5_bindings_manifest() {
     assert!(
         COMMANDS.contains(&"op_start_app_add_prepare")
             && !ALLOWED_WHILE_LOCKED.contains(&"op_start_app_add_prepare")
+    );
+    // The Add wizard's LOCAL Generate surface (WI-1089): both unlocked-only,
+    // like every command beside them.
+    assert!(
+        COMMANDS.contains(&"add_scaffold_suggest")
+            && !ALLOWED_WHILE_LOCKED.contains(&"add_scaffold_suggest")
+    );
+    assert!(
+        COMMANDS.contains(&"add_scaffold_prepare")
+            && !ALLOWED_WHILE_LOCKED.contains(&"add_scaffold_prepare")
     );
     for name in [
         "AppListRow.ts",
@@ -293,6 +312,24 @@ fn preview_d5_bindings_manifest() {
         "ProbeUnavailable.ts",
         "RegistrationApplied.ts",
         "RegistrationNotice.ts",
+        // WI-1089: the Add wizard's LOCAL Generate wire — the request, the
+        // suggestions DTO and its closure, the held ready answer and its
+        // typed refusals over the CORE's own review/refusal types, and the
+        // execute outcome with its gitignore effects.
+        "LocalScaffoldArgs.ts",
+        "LocalScaffoldSuggestions.ts",
+        "LocalScaffoldDetection.ts",
+        "LocalScaffoldConfidence.ts",
+        "LocalScaffoldRuntimeChoice.ts",
+        "LocalScaffoldPlanned.ts",
+        "HeldLocalScaffold.ts",
+        "LocalScaffoldRefusal.ts",
+        "LocalScaffoldReview.ts",
+        "NoLocalManifest.ts",
+        "GitignorePlan.ts",
+        "LocalScaffoldGenerated.ts",
+        "LocalScaffoldOutcome.ts",
+        "GitignoreDone.ts",
     ] {
         assert!(files2.contains(Path::new(name)), "{name} missing");
     }
@@ -763,6 +800,7 @@ fn export_tray_commands_selective() {
     const LATER_APP_LOGS_COMMANDS: [&str; 1] = ["op_start_app_logs"];
     const LATER_APP_OPEN_COMMANDS: [&str; 1] = ["op_start_app_open"];
     const LATER_APP_ADD_COMMANDS: [&str; 1] = ["op_start_app_add_prepare"];
+    const LATER_APP_SCAFFOLD_COMMANDS: [&str; 2] = ["add_scaffold_suggest", "add_scaffold_prepare"];
     let _serial = writes();
     let tmp = tempfile::tempdir().unwrap();
     let files = render_into(tmp.path());
@@ -897,6 +935,14 @@ fn export_tray_commands_selective() {
             .collect()
     };
     let app_add_to_do = committed_set == without_app_add(&rendered_set);
+    let without_app_scaffold = |names: &BTreeSet<String>| -> BTreeSet<String> {
+        names
+            .iter()
+            .filter(|name| !LATER_APP_SCAFFOLD_COMMANDS.contains(&name.as_str()))
+            .cloned()
+            .collect()
+    };
+    let app_scaffold_to_do = committed_set == without_app_scaffold(&rendered_set);
     let landed = committed_set == rendered_set;
     assert!(
         still_to_do
@@ -907,6 +953,7 @@ fn export_tray_commands_selective() {
             || app_logs_to_do
             || app_open_to_do
             || app_add_to_do
+            || app_scaffold_to_do
             || landed,
         "the committed registry drifted: {committed_commands:?}"
     );
@@ -917,9 +964,9 @@ fn export_tray_commands_selective() {
     );
 
     // The source of truth agrees: the crate's own registry is exactly the
-    // render's, and nothing else moved. WI-1085's registration prepare
-    // made it sixty-six.
-    assert_eq!(COMMANDS.len(), 66, "{COMMANDS:?}");
+    // render's, and nothing else moved. WI-1089's LOCAL Generate surface
+    // made it sixty-eight.
+    assert_eq!(COMMANDS.len(), 68, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -989,6 +1036,7 @@ fn export_notice_readiness_selective() {
     const LATER_APP_LOGS_COMMANDS: [&str; 1] = ["op_start_app_logs"];
     const LATER_APP_OPEN_COMMANDS: [&str; 1] = ["op_start_app_open"];
     const LATER_APP_ADD_COMMANDS: [&str; 1] = ["op_start_app_add_prepare"];
+    const LATER_APP_SCAFFOLD_COMMANDS: [&str; 2] = ["add_scaffold_suggest", "add_scaffold_prepare"];
     let _serial = writes();
     let tmp = tempfile::tempdir().unwrap();
     let files = render_into(tmp.path());
@@ -1125,6 +1173,14 @@ fn export_notice_readiness_selective() {
             .collect()
     };
     let app_add_to_do = committed_set == without_app_add(&rendered_set);
+    let without_app_scaffold = |names: &BTreeSet<String>| -> BTreeSet<String> {
+        names
+            .iter()
+            .filter(|name| !LATER_APP_SCAFFOLD_COMMANDS.contains(&name.as_str()))
+            .cloned()
+            .collect()
+    };
+    let app_scaffold_to_do = committed_set == without_app_scaffold(&rendered_set);
     let landed = committed_set == rendered_set;
     assert!(
         still_to_do
@@ -1134,14 +1190,15 @@ fn export_notice_readiness_selective() {
             || app_logs_to_do
             || app_open_to_do
             || app_add_to_do
+            || app_scaffold_to_do
             || landed,
         "the committed registry drifted: {committed_commands:?}"
     );
 
     // The source of truth agrees: the crate's own registry is exactly the
-    // render's, and nothing else moved. WI-1085's registration prepare
-    // made it sixty-six.
-    assert_eq!(COMMANDS.len(), 66, "{COMMANDS:?}");
+    // render's, and nothing else moved. WI-1089's LOCAL Generate surface
+    // made it sixty-eight.
+    assert_eq!(COMMANDS.len(), 68, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -1274,6 +1331,16 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         // carries RegistrationNotice) each into their own file.
         AddSourceRead, AddSourceManifest,
         AppAddForm, AppAddFormRefusal, AppAddPrepared, RegistrationApplied,
+        // WI-1089 roots the Add wizard's LOCAL Generate wire beside them: the
+        // request, the suggestions DTO (whose detection/confidence/choice
+        // closure renders each into its own file), the held ready answer and
+        // the typed refusals, and the execute outcome — the review, the core
+        // refusal and the gitignore effects are the CORE's own types, rooted
+        // so each keeps its file.
+        LocalScaffoldArgs, LocalScaffoldSuggestions, LocalScaffoldPlanned, LocalScaffoldRefusal,
+        HeldLocalScaffold, ExtraWhy, LocalScaffoldDetection, LocalScaffoldConfidence,
+        LocalScaffoldRuntimeChoice, LocalScaffoldGenerated, LocalScaffoldReview, NoLocalManifest,
+        GitignorePlan, GitignoreDone, LocalScaffoldOutcome,
         Outcome<NodeStatus>, NodeStatus, ClusterReach, Health, StatusReport, TopRead,
         PlatformReport, Line, LineView, NotifierState, NotifierInfo, TargetPulse, InboxId,
         InboxKind, GapReason, CheckGap, InboxItem, NavigationSection, WindowVisibility, Navigate,

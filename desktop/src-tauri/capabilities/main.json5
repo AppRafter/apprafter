@@ -169,6 +169,16 @@
     // confirms once by `op_execute`; no manifest, plan or kubeconfig
     // permission is granted here, only this one app command.
     "allow-op-start-app-add-prepare",
+    // D.6 (WI-1089): the Add wizard's LOCAL Generate surface in the unlocked
+    // MAIN window — the one shared runtime detection of the chosen folder
+    // beside the registry's closed choices, and the local manifest
+    // preparation holding the reviewed Generate plan (its opId confirmed
+    // once by `allow-op-execute` above). Both answer about a folder, never
+    // a cluster, and are separate from the registration prepare above: no
+    // filesystem, manifest, plan or kubeconfig permission is granted here,
+    // only these two app commands.
+    "allow-add-scaffold-suggest",
+    "allow-add-scaffold-prepare",
     // The notifier's state and one pulse per target it knows about.
     "allow-notifier-info",
     // One target's notification preference; the page hears pulse-changed.

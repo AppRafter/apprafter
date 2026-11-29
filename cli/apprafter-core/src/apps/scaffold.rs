@@ -129,6 +129,7 @@ pub struct LocalScaffoldChoices {
 /// caller words its own way; a cancellation is the read's `Err`.
 /// Paths are display forms of the exact local destinations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "why", rename_all = "snake_case")]
 pub enum NoLocalManifest {
     /// The selected folder does not exist or is not a directory —
@@ -213,6 +214,7 @@ pub enum NoLocalManifest {
 /// at write time; a file that changed between plan and generate is
 /// reported as it ended up, not as it was previewed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "gitignore", rename_all = "snake_case")]
 pub enum GitignorePlan {
     /// `.gitignore` exists as a regular file and does not list the
@@ -251,6 +253,7 @@ pub enum GitignorePlan {
 /// inspection ([`GitignoreDone::Failed`]) is never reported as an
 /// absent file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "gitignore", rename_all = "snake_case")]
 pub enum GitignoreDone {
     /// The reviewed append happened: ONLY the required suffix (a
@@ -292,6 +295,7 @@ pub enum GitignoreDone {
 /// only the caller's own selected folder and the content their repo
 /// is about to gain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct LocalScaffoldReview {
     /// The explicit folder the writes are scoped to (display form).
@@ -427,6 +431,7 @@ pub enum LocalScaffoldPrepared {
 /// have changed underneath (see [`LocalScaffoldGenerated::
 /// WrittenButUnverified`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct LocalScaffoldOutcome {
     /// The exact destination written (display form).
@@ -445,6 +450,7 @@ pub struct LocalScaffoldOutcome {
 /// refusal when a re-checked fact no longer holds — the project was
 /// left as the refusal found it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(
     tag = "generate",
     rename_all = "snake_case",

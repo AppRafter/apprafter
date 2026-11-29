@@ -15,6 +15,9 @@ import { DESKTOP_ERROR_CODES } from './generated/errors';
 import type { InboxId } from './generated/InboxId';
 import type { InboxItem } from './generated/InboxItem';
 import type { LiveRead } from './generated/LiveRead';
+import type { LocalScaffoldArgs } from './generated/LocalScaffoldArgs';
+import type { LocalScaffoldPlanned } from './generated/LocalScaffoldPlanned';
+import type { LocalScaffoldSuggestions } from './generated/LocalScaffoldSuggestions';
 import type { LockOffPlan } from './generated/LockOffPlan';
 import type { LockOnPlan } from './generated/LockOnPlan';
 import type { LockSectionInfo } from './generated/LockSectionInfo';
@@ -117,6 +120,14 @@ export const API_COMMANDS = [
   // user-editable form rides as `args`, the answer's OpId is followed to the
   // typed AppAddPrepared, and a ready answer's held plan runs once by opExecute.
   'op_start_app_add_prepare',
+  // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the one shared
+  // runtime detection of the chosen folder beside the registry's closed
+  // choices, and the local manifest preparation holding the reviewed
+  // Generate plan the page confirms once by opExecute. Both carry the
+  // page's own readId (the owner of the ask, like addSourceInspect) and
+  // answer about a folder, never a cluster.
+  'add_scaffold_suggest',
+  'add_scaffold_prepare',
   'notifier_info',
   'notifier_set_target',
   'inbox_list',
@@ -433,6 +444,35 @@ export const opStartAppOpen = (args: AppOpenArgs) => call<OpId>('op_start_app_op
  */
 export const opStartAppAddPrepare = (args: AppAddForm) =>
   call<OpId>('op_start_app_add_prepare', { args });
+/**
+ * The Add wizard's ONE shared runtime detection of the chosen folder beside
+ * the shared registry's closed choices (D.6, WI-1089): what the folder's own
+ * markers detected (slug, confidence, the marker that matched) beside every
+ * preset the registry can render (slug and display, the picker's stable
+ * order) and the closed `--needs` set — one answer, so the page's choices and
+ * the detection cannot drift apart. Read-only filesystem facts about a
+ * folder, never a cluster; `readId` names the ask's owner, as
+ * `addSourceInspect`'s does. A folder that holds nothing detects the blank
+ * fallback — planning it is `addScaffoldPrepare`'s typed refusal by name.
+ */
+export const addScaffoldSuggest = (folder: string, readId: ReadId) =>
+  call<LocalScaffoldSuggestions>('add_scaffold_suggest', { folder, readId });
+/**
+ * Prepare the LOCAL Generate against ONE selected folder (D.6, WI-1089) and
+ * HOLD it: the typed answer is `ready` — the held review (the exact
+ * destination, the exact bytes, the reviewed `.gitignore` effect) beside the
+ * held plan whose `plan.view.opId` the page confirms ONCE through
+ * `opExecute` — or a typed refusal (`unknown_runtime`, or Core's own
+ * `project_missing` / `manifest_exists` / …), decided before any plan exists
+ * and nothing touched. Nothing is written before that confirmation, and a
+ * lock, a cancel or a discard of the held id means no byte is ever written.
+ * The arguments are exactly the page's wizard choices
+ * (generated/LocalScaffoldArgs) plus the ask's owner `readId`; the manifest
+ * body, the destination paths and the gitignore effect are never inputs —
+ * Rust renders and binds them.
+ */
+export const addScaffoldPrepare = (args: LocalScaffoldArgs, readId: ReadId) =>
+  call<LocalScaffoldPlanned>('add_scaffold_prepare', { args, readId });
 /** The notifier's own state and one pulse per target it knows about. */
 export const notifierInfo = () => call<NotifierInfo>('notifier_info');
 /** Enable or disable one notifier target; the page hears `pulse-changed` on the real change. */

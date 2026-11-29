@@ -74,6 +74,17 @@ pub const COMMANDS: &[&str] = &[
     // its own op_execute. Never on the locked allowlist: a registration
     // belongs to the unlocked main window, like the reads beside it.
     "op_start_app_add_prepare",
+    // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the ONE shared
+    // runtime detection of the chosen folder beside the shared registry's
+    // closed choices (`add_scaffold_suggest`), and the local manifest
+    // preparation that holds the reviewed Generate plan (`add_scaffold_prepare`,
+    // its `plan.view.opId` the only way anything is written, through the
+    // existing op_execute). Both answer about a folder, never a cluster, and
+    // are separate from the application's registration prepare above. Never
+    // on the locked allowlist: local consent belongs to the unlocked main
+    // window, like every command beside it.
+    "add_scaffold_suggest",
+    "add_scaffold_prepare",
     "read_cancel",
     "op_start_node_status",
     // D.6 (WI-1065): the application-logs operation over the existing

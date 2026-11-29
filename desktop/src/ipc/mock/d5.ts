@@ -29,9 +29,12 @@ import { INBOX_CHANGED, PULSE_CHANGED } from '../generated/events';
 import { D5_FIXTURES } from '../generated/fixtures/d5-reports';
 import type { InboxId } from '../generated/InboxId';
 import type { InboxItem } from '../generated/InboxItem';
+import type { LocalScaffoldArgs } from '../generated/LocalScaffoldArgs';
+import type { LocalScaffoldSuggestions } from '../generated/LocalScaffoldSuggestions';
 import type { NamedRegistration } from '../generated/NamedRegistration';
 import type { NotifierInfo } from '../generated/NotifierInfo';
 import type { OpEvent } from '../generated/OpEvent';
+import type { PlanView } from '../generated/PlanView';
 import type { PodFact } from '../generated/PodFact';
 import type { SelectedWorkload } from '../generated/SelectedWorkload';
 import type { SiblingFacts } from '../generated/SiblingFacts';
@@ -118,6 +121,8 @@ export interface MockD5 {
       | 'apps'
       | 'app-status'
       | 'add-source'
+      | 'add-scaffold-suggest'
+      | 'add-scaffold-prepare'
       | 'read-cancel'
       | 'node-start'
       | 'app-logs-start'
@@ -806,6 +811,207 @@ const appAddArgsOf = (
 };
 
 /**
+ * The LOCAL Generate wire (WI-1089), the demo answers: the shared registry's
+ * closed choices (every preset's slug and display, in the picker's stable
+ * order — the real registry's own wording) and the closed `--needs` set, so
+ * the wizard's picker and Rust's gate judge the same sets. The arguments are
+ * the validation boundary, as Rust's parser is: a folder, a slug, the name
+ * and namespace, the needs kinds and the owner `readId` are all required —
+ * a shape without any of them is refused as its arguments, before anything
+ * is detected or held.
+ */
+const SCAFFOLD_RUNTIMES: ReadonlyArray<{ runtime: string; display: string }> = [
+  { runtime: 'bun', display: 'Bun' },
+  { runtime: 'node-pnpm', display: 'Node.js (pnpm)' },
+  { runtime: 'node-yarn', display: 'Node.js (yarn)' },
+  { runtime: 'node-npm', display: 'Node.js (npm)' },
+  { runtime: 'python-poetry', display: 'Python (poetry)' },
+  { runtime: 'python-uv', display: 'Python (uv)' },
+  { runtime: 'python-pipenv', display: 'Python (pipenv)' },
+  { runtime: 'python-pip', display: 'Python (pip)' },
+  { runtime: 'rust', display: 'Rust' },
+  { runtime: 'go', display: 'Go' },
+  { runtime: 'docker', display: 'Docker' },
+  { runtime: 'blank', display: 'blank' },
+];
+
+/** The closed launch `--needs` set, in the CLI's own order. */
+const SCAFFOLD_NEEDS: ReadonlyArray<string> = ['pg', 'redis', 'disk'];
+
+const scaffoldReadIdOf = (readId: unknown): number | null =>
+  typeof readId === 'number' && Number.isSafeInteger(readId) && readId >= 0 ? readId : null;
+
+const scaffoldSuggestArgsOf = (
+  args: unknown,
+): { folder: string; readId: number } | { invalid: string } => {
+  const a = (args ?? {}) as { folder?: unknown; readId?: unknown };
+  if (typeof a.folder !== 'string' || a.folder.length === 0) {
+    return { invalid: 'invalid args "folder": a chosen folder is required' };
+  }
+  const readId = scaffoldReadIdOf(a.readId);
+  if (readId === null) {
+    return { invalid: 'invalid args "readId": a JS-safe non-negative integer is required' };
+  }
+  return { folder: a.folder, readId };
+};
+
+const scaffoldPrepareArgsOf = (
+  args: unknown,
+): { form: LocalScaffoldArgs; readId: number } | { invalid: string } => {
+  const a = (args ?? {}) as { args?: unknown; readId?: unknown };
+  if (typeof a.args !== 'object' || a.args === null) {
+    return { invalid: 'invalid args "args": the wizard choices are required' };
+  }
+  const f = a.args as Record<string, unknown>;
+  if (typeof f.folder !== 'string' || f.folder.length === 0) {
+    return { invalid: 'invalid args "args.folder": a chosen folder is required' };
+  }
+  if (typeof f.runtimeSlug !== 'string' || f.runtimeSlug.length === 0) {
+    return { invalid: 'invalid args "args.runtimeSlug": a runtime slug is required' };
+  }
+  for (const name of ['name', 'namespace'] as const) {
+    if (typeof f[name] !== 'string') {
+      return { invalid: `invalid args "args.${name}": a DNS-1123 label is required` };
+    }
+  }
+  if (!Array.isArray(f.needs) || f.needs.some((need) => typeof need !== 'string')) {
+    return { invalid: 'invalid args "args.needs": the closed needs kinds are required' };
+  }
+  const readId = scaffoldReadIdOf(a.readId);
+  if (readId === null) {
+    return { invalid: 'invalid args "readId": a JS-safe non-negative integer is required' };
+  }
+  return {
+    form: {
+      folder: f.folder,
+      runtimeSlug: f.runtimeSlug,
+      name: f.name as string,
+      namespace: f.namespace as string,
+      needs: f.needs as string[],
+    },
+    readId,
+  };
+};
+
+/**
+ * The demo checkout's detection (WI-1089): the bun lockfile, high confidence,
+ * the marker named — as the real shared detection answers a bun checkout. A
+ * `…/no-lock` folder honestly detects nothing: the blank fallback, the only
+ * candidate an empty folder has.
+ */
+const scaffoldDetectionOf = (folder: string): LocalScaffoldSuggestions['detected'] =>
+  folder.endsWith('/no-lock')
+    ? [{ runtime: 'blank', confidence: 'fallback', marker: null }]
+    : [{ runtime: 'bun', confidence: 'high', marker: 'bun.lock' }];
+
+/**
+ * The LOCAL prepare's held answer (WI-1089), as Rust's adapter holds it: the
+ * demo folder gets a REAL single-use plan in this same engine — the page
+ * confirms it ONCE by `op_execute`, and a discard, a cancel, a lock or a
+ * second dispatch makes it `plan_not_found`, exactly the native lifecycle —
+ * whose run answers the typed generate outcome and writes NO file anywhere.
+ * The review carries the exact demo bytes and the reviewed `.gitignore`
+ * effect, so the wizard can render every effect story: `…/-gitignore`
+ * reviews (and reports) the append; the default reviews `absent` (none is
+ * created); `…/-unverified`'s held run ends the truthful partial
+ * `written_but_unverified` (the gitignore not attempted); `…/exists` refuses
+ * typed `manifest_exists`, nothing held; an unknown slug refuses typed
+ * `unknown_runtime` naming the supported slugs.
+ */
+const scaffoldPrepareAnswer = (
+  form: LocalScaffoldArgs,
+  engine: MockOps,
+):
+  | { scaffold: 'ready'; plan: { view: PlanView; review: unknown } }
+  | { scaffold: 'refused'; why: JsonValue } => {
+  const preset = SCAFFOLD_RUNTIMES.find((runtime) => runtime.runtime === form.runtimeSlug);
+  if (preset === undefined) {
+    return {
+      scaffold: 'refused',
+      why: {
+        why: 'unknown_runtime',
+        slug: form.runtimeSlug,
+        supported: SCAFFOLD_RUNTIMES.map((runtime) => runtime.runtime),
+      },
+    };
+  }
+  if (form.folder.endsWith('/exists')) {
+    return {
+      scaffold: 'refused',
+      why: { why: 'manifest_exists', path: `${form.folder}/apprafter/Application.cue` },
+    };
+  }
+  const destination = `${form.folder}/apprafter/Application.cue`;
+  const port =
+    form.runtimeSlug.startsWith('node') || form.runtimeSlug.startsWith('bun') ? 3000 : 8080;
+  const gitignoreAppends = form.folder.endsWith('-gitignore');
+  const review = {
+    project: form.folder,
+    apprafterDir: `${form.folder}/apprafter`,
+    destination,
+    content: `package apprafter\n\nname: "${form.name}"\nnamespace: "${form.namespace}"\nport: ${port}\n`,
+    runtimeSlug: form.runtimeSlug,
+    runtimeDisplay: preset.display,
+    port,
+    name: form.name,
+    namespace: form.namespace,
+    needs: [...new Set(form.needs)],
+    gitignore: gitignoreAppends ? { gitignore: 'append' } : { gitignore: 'absent' },
+  };
+  const unverified = form.folder.endsWith('-unverified');
+  const plan = engine.registerPlan(
+    {
+      class: 'bounded',
+      title: `Generate the local manifest of ${form.name}`,
+      target: null,
+      changes: [
+        {
+          kind: 'LocalManifest',
+          object: destination,
+          action: 'create',
+          detail: `${preset.display} · port ${port} · app ${form.name} · namespace ${form.namespace}`,
+        },
+        {
+          kind: 'Gitignore',
+          object: `${form.folder}/.gitignore`,
+          action: gitignoreAppends ? 'update' : 'keep',
+          detail: gitignoreAppends
+            ? 'append the one apprafter local line'
+            : 'no .gitignore; none is created',
+        },
+      ],
+    },
+    unverified
+      ? {
+          end: () => ({
+            result: {
+              generate: 'written_but_unverified',
+              path: destination,
+              detail: 'the written file could not be reread: the demo cannot verify it',
+              gitignore: {
+                gitignore: 'failed',
+                detail: 'not attempted — the manifest could not be verified',
+              },
+            } as unknown as JsonValue,
+          }),
+        }
+      : {
+          end: () => ({
+            result: {
+              generate: 'done',
+              outcome: {
+                manifestPath: destination,
+                manifestContent: review.content,
+                gitignore: gitignoreAppends ? { gitignore: 'appended' } : { gitignore: 'absent' },
+              } as unknown as JsonValue,
+            },
+          }),
+        },
+  );
+  return { scaffold: 'ready', plan: { view: plan, review } };
+};
+
+/**
  * The review row's repo display fact (the CLI's `app add` review wording):
  * the scheme, any `.git` suffix, and any embedded login/query/fragment cut —
  * the host and path, never the raw typed text.
@@ -1278,6 +1484,37 @@ export function d5Handlers(
         },
       });
       return traced(opId);
+    },
+    // The D.6 LOCAL Generate surface (WI-1089), behind the same gate — the
+    // demo answers, never with a filesystem or a network: the suggestions
+    // answer the demo checkout's own detection beside the shared registry's
+    // closed choices (`…/no-lock` honestly detects nothing but the blank
+    // fallback); the prepare refuses a shape without its owner `readId` as
+    // its arguments, an unknown slug as the typed `unknown_runtime` and
+    // `…/exists` as the typed `manifest_exists` — each holding nothing — and
+    // otherwise holds a REAL single-use plan in this same engine (the page
+    // confirms it once by op_execute; a discard, a cancel, a lock or a
+    // second dispatch makes it plan_not_found, exactly as Rust's manager
+    // does), whose run answers the typed generate outcome — `done` with the
+    // verified facts and the actual gitignore effect, or the truthful
+    // partial `written_but_unverified` on `…/-unverified` — writing NO file
+    // anywhere.
+    add_scaffold_suggest: (args) => {
+      const parsed = scaffoldSuggestArgsOf(args);
+      if ('invalid' in parsed) return Promise.reject(parsed.invalid);
+      d5.trace.push({ kind: 'add-scaffold-suggest', id: String(parsed.readId) });
+      const suggestions: LocalScaffoldSuggestions = {
+        detected: scaffoldDetectionOf(parsed.folder),
+        runtimes: SCAFFOLD_RUNTIMES.map((runtime) => ({ ...runtime })),
+        needs: [...SCAFFOLD_NEEDS],
+      };
+      return Promise.resolve(suggestions);
+    },
+    add_scaffold_prepare: (args) => {
+      const parsed = scaffoldPrepareArgsOf(args);
+      if ('invalid' in parsed) return Promise.reject(parsed.invalid);
+      d5.trace.push({ kind: 'add-scaffold-prepare', id: String(parsed.readId) });
+      return Promise.resolve(scaffoldPrepareAnswer(parsed.form, engine));
     },
     notifier_info: (): NotifierInfo => ({
       state: { status: 'running' },

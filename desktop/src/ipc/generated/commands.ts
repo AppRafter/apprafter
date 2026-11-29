@@ -4,6 +4,8 @@
 /** Every command the shell registers. */
 export const COMMANDS = [
   'activity',
+  'add_scaffold_prepare',
+  'add_scaffold_suggest',
   'add_source_inspect',
   'app_info',
   'app_list',

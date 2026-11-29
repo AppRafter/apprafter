@@ -9,12 +9,14 @@
 #[allow(dead_code)]
 mod common;
 
+use apprafter_core::Outcome;
 use apprafter_desktop_ipc::{errors, OpEvent, OpId, Settings};
 use common::{
-    follow_to_end, invoke, invoke_on, lock_off, rig, rig_live_reads, rig_with_tools_live_reads,
+    code, follow_to_end, invoke, invoke_on, lock_off, rig, rig_live_reads,
+    rig_with_tools_live_reads,
 };
 use serde_json::{json, Value};
-use tauri::{WebviewUrl, WebviewWindowBuilder};
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 /// A live read through the real ACL on an owned store that holds no target: the
 /// real adapter's named-target guard is Core's own `TargetNotFound`, and the
@@ -1291,6 +1293,502 @@ fn a_malformed_app_add_invocation_starts_nothing_and_the_parser_refuses_it() {
         "an omitted skipGitCheck is a well-formed start: {reply:?}"
     );
 }
+
+// The D.6 Add-wizard LOCAL Generate surface (WI-1089) through the same real
+// path: the registered commands and the real ACL (the capability authorizes
+// exactly the MAIN window), the lock gate, the dispatch's synchronous
+// reservation (the page's own owner `readId`, well-shaped only) with its
+// ORIGINAL foreground ticket, the dispatch-captured consent fence, and the
+// typed answers over an owned folder — the held preview writes nothing until
+// the page's own op_execute runs it once, a decline, a cancel, a lock, a
+// reload or a spent id never writes, and a request retired before the body's
+// first poll holds nothing at all. No cluster, no registration: the local
+// confirmations stay separate from `op_start_app_add_prepare`'s.
+
+/// The full choice shape the prepare runs with: the bun preset over `folder`,
+/// owned by the page's `readId`.
+fn scaffold_args(folder: &std::path::Path, read_id: i64) -> Value {
+    json!({
+        "args": {
+            "folder": folder.display().to_string(),
+            "runtimeSlug": "bun",
+            "name": "demo",
+            "namespace": "demo-ns",
+            "needs": ["pg"],
+        },
+        "readId": read_id,
+    })
+}
+
+/// The local Generate suggestions through the real ACL on an owned checkout:
+/// the ONE shared detection of that folder (bun via its lockfile, high
+/// confidence, the marker named) beside the shared registry's closed choices
+/// — every preset's slug and display wording, the closed needs set — one
+/// answer, so the page's choices cannot drift from the detection. The ask
+/// rides the page's own `readId`.
+#[test]
+fn the_local_scaffold_suggestions_answer_the_shared_detection_and_the_closed_choices() {
+    let rig = rig_live_reads(lock_off());
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("checkout");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("bun.lock"), "{}\n").unwrap();
+
+    let reply = invoke(
+        &rig,
+        "add_scaffold_suggest",
+        json!({ "folder": folder.display().to_string(), "readId": 30 }),
+    );
+    let Ok(answer) = reply else {
+        panic!("the suggestions refused a well-formed ask: {reply:?}");
+    };
+    let bun = answer["detected"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["runtime"] == "bun")
+        .expect("bun detected");
+    assert_eq!(bun["confidence"], json!("high"), "{answer}");
+    assert_eq!(bun["marker"], json!("bun.lock"), "{answer}");
+    let runtimes = answer["runtimes"].as_array().unwrap();
+    assert!(
+        runtimes.contains(&json!({ "runtime": "bun", "display": "Bun" }))
+            && runtimes.contains(&json!({ "runtime": "blank", "display": "blank" })),
+        "the closed choices, slug beside display: {runtimes:?}"
+    );
+    assert_eq!(answer["needs"], json!(["pg", "redis", "disk"]), "{answer}");
+}
+
+/// A relative folder is refused by name, before anything is read — never
+/// resolved against the app's working directory, and never an empty answer
+/// standing in for one. The prepare refuses the same way: the typed-path rule
+/// is the dispatch boundary's, before the consent fence even matters.
+#[test]
+fn a_relative_scaffold_folder_is_refused_by_name_and_owns_nothing() {
+    let rig = rig_live_reads(lock_off());
+    for (cmd, args) in [
+        (
+            "add_scaffold_suggest",
+            json!({ "folder": "Cargo.toml", "readId": 31 }),
+        ),
+        (
+            "add_scaffold_prepare",
+            json!({
+                "args": {
+                    "folder": "Cargo.toml", "runtimeSlug": "bun",
+                    "name": "demo", "namespace": "demo-ns", "needs": ["pg"],
+                },
+                "readId": 32,
+            }),
+        ),
+    ] {
+        match invoke(&rig, cmd, args) {
+            Err(Value::Object(error)) => {
+                assert_eq!(error["code"], json!(errors::RELATIVE_PATH), "{error:?}");
+                assert_eq!(error["fields"]["path"], json!("Cargo.toml"), "{error:?}");
+            }
+            other => panic!("{cmd} answered a relative folder: {other:?}"),
+        }
+    }
+    assert_eq!(
+        invoke(&rig, "op_list", json!({})).unwrap(),
+        json!([]),
+        "a refused ask registered nothing"
+    );
+}
+
+/// A locked app refuses the whole local surface before any body runs: neither
+/// command is on the locked allowlist, and the gate answers the lock's own
+/// refusal — no detection of a folder into a closed world, no held plan
+/// behind a lock.
+#[test]
+fn a_locked_app_refuses_the_local_scaffold_surface_before_anything_runs() {
+    let rig = rig(Settings::default());
+    assert_eq!(
+        invoke(&rig, "lock_status", json!({})).unwrap()["locked"],
+        true
+    );
+    for (cmd, args) in [
+        (
+            "add_scaffold_suggest",
+            json!({ "folder": "/nowhere/real", "readId": 33 }),
+        ),
+        (
+            "add_scaffold_prepare",
+            scaffold_args(std::path::Path::new("/nowhere/real"), 34),
+        ),
+    ] {
+        match invoke(&rig, cmd, args) {
+            Err(Value::Object(error)) => {
+                assert_eq!(error["code"], json!(errors::LOCKED), "{cmd}: {error:?}");
+            }
+            other => panic!("{cmd} answered a locked app: {other:?}"),
+        }
+    }
+}
+
+/// A foreign webview's invokes are refused by the ACL itself — the capability
+/// authorizes exactly the MAIN window — before the gate, before the body,
+/// with no answer, no detection and no held plan.
+#[test]
+fn the_local_scaffold_surface_is_refused_from_a_foreign_webview_before_the_gate() {
+    let rig = rig(lock_off());
+    let foreign = WebviewWindowBuilder::new(&rig._app, "other", WebviewUrl::default())
+        .build()
+        .unwrap();
+    for (cmd, capability, args) in [
+        (
+            "add_scaffold_suggest",
+            "allow-add-scaffold-suggest",
+            json!({ "folder": "/nowhere/real", "readId": 35 }),
+        ),
+        (
+            "add_scaffold_prepare",
+            "allow-add-scaffold-prepare",
+            scaffold_args(std::path::Path::new("/nowhere/real"), 36),
+        ),
+    ] {
+        match invoke_on(&foreign, cmd, args) {
+            Err(Value::String(error)) => {
+                assert!(
+                    error.contains("not allowed on window") && error.contains("\"other\""),
+                    "{cmd}: {error}"
+                );
+                assert!(
+                    error.contains(capability),
+                    "{cmd}: the refusal is its own capability: {error}"
+                );
+            }
+            other => panic!("{cmd} answered a foreign webview: {other:?}"),
+        }
+    }
+    assert_eq!(
+        invoke(&rig, "op_list", json!({})).unwrap(),
+        json!([]),
+        "the foreign window held nothing"
+    );
+}
+
+/// THE real prepare (WI-1089): an owned folder, the bun choices, and the
+/// typed `ready` answer — the held preview the page confirms ONCE. The review
+/// names the exact destination and the exact bytes, the plan is Bounded with
+/// no target and no gesture, and NOTHING is written before consent: the
+/// manifest does not exist while the answer is only a preview.
+#[test]
+fn the_local_prepare_holds_the_reviewed_preview_and_writes_nothing() {
+    let rig = rig_live_reads(lock_off());
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    let reply = invoke(&rig, "add_scaffold_prepare", scaffold_args(&folder, 37));
+    let Ok(planned) = reply else {
+        panic!("the prepare refused a well-formed ask: {reply:?}");
+    };
+    assert_eq!(planned["scaffold"], json!("ready"), "{planned}");
+    let review = &planned["plan"]["review"];
+    let destination = folder.join("apprafter").join("Application.cue");
+    assert_eq!(review["project"], json!(folder.display().to_string()), "{planned}");
+    assert_eq!(review["destination"], json!(destination.display().to_string()));
+    assert_eq!(review["runtimeSlug"], json!("bun"));
+    assert_eq!(review["name"], json!("demo"));
+    assert_eq!(review["namespace"], json!("demo-ns"));
+    assert_eq!(review["needs"], json!(["pg"]));
+    assert_eq!(review["gitignore"], json!({ "gitignore": "absent" }));
+    let content = review["content"].as_str().unwrap();
+    assert!(
+        content.contains("demo") && content.contains("demo-ns"),
+        "{content}"
+    );
+    assert!(
+        content.contains("3000") && content.contains("pg"),
+        "{content}"
+    );
+    assert!(
+        content.contains("REPLACE-ME"),
+        "this rig has no git on its search path: the origin is genuinely absent,\n\
+         so the image ref is the placeholder, never a guess\n{content}"
+    );
+    let view = &planned["plan"]["view"];
+    assert_eq!(view["class"], json!("bounded"), "{planned}");
+    assert_eq!(view["target"], Value::Null, "no cluster anywhere");
+    assert_eq!(view["gesture"], json!("none"));
+    assert_eq!(view["title"], json!("Generate the local manifest of demo"));
+    assert_eq!(view["changes"][0]["kind"], json!("LocalManifest"));
+    assert_eq!(view["changes"][0]["object"], json!(destination.display().to_string()));
+    assert_eq!(view["changes"][1]["kind"], json!("Gitignore"));
+    assert!(
+        !folder.join("apprafter").exists(),
+        "no file before consent: the answer is a preview, not a write"
+    );
+    assert_eq!(
+        invoke(&rig, "op_list", json!({})).unwrap(),
+        json!([]),
+        "a held plan is not a started operation"
+    );
+}
+
+/// The held id is the ONLY way a byte is written: `op_execute` runs it ONCE —
+/// the manifest lands byte-for-byte the review showed, the finished outcome is
+/// the typed `done` with the verified facts — and the spent id refuses a
+/// second dispatch (`plan_not_found`), writing nothing more.
+#[test]
+fn the_held_local_generate_runs_once_through_op_execute_and_reports_the_effects() {
+    let rig = rig_live_reads(lock_off());
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    let planned = invoke(&rig, "add_scaffold_prepare", scaffold_args(&folder, 38)).unwrap();
+    let op_id = planned["plan"]["view"]["opId"].as_u64().expect("the held OpId");
+    let content = planned["plan"]["review"]["content"].as_str().unwrap().to_string();
+
+    let reply = invoke(
+        &rig,
+        "op_execute",
+        json!({ "opId": op_id, "onEvent": "__CHANNEL__:7" }),
+    );
+    assert!(reply.is_ok(), "the execute refused a held plan: {reply:?}");
+    let events = follow_to_end(&rig, OpId(op_id));
+    match events.last() {
+        Some(OpEvent::Finished {
+            outcome: Outcome::Completed { result },
+        }) => {
+            assert_eq!(result["generate"], json!("done"), "{result}");
+            assert_eq!(
+                result["outcome"]["manifestPath"],
+                json!(folder.join("apprafter").join("Application.cue").display().to_string()),
+                "{result}"
+            );
+            assert_eq!(
+                result["outcome"]["manifestContent"],
+                json!(content),
+                "the verified reread is the reviewed content"
+            );
+            assert_eq!(result["outcome"]["gitignore"], json!({ "gitignore": "absent" }));
+        }
+        other => panic!("the held generate did not end done: {other:?}"),
+    }
+    let written =
+        std::fs::read_to_string(folder.join("apprafter").join("Application.cue")).unwrap();
+    assert_eq!(written, content, "the disk holds the reviewed bytes");
+
+    // Once: the id is spent, and no second dispatch can write again.
+    let again = invoke(
+        &rig,
+        "op_execute",
+        json!({ "opId": op_id, "onEvent": "__CHANNEL__:8" }),
+    );
+    assert_eq!(code(&again), Some(errors::PLAN_NOT_FOUND), "{again:?}");
+    assert_eq!(
+        std::fs::read_to_string(folder.join("apprafter").join("Application.cue")).unwrap(),
+        content,
+        "the second dispatch wrote nothing"
+    );
+}
+
+/// A decline makes the held plan unrunnable: `op_cancel` drops it whole, the
+/// execute refuses its id, and the folder was never touched.
+#[test]
+fn a_declined_local_generate_writes_nothing_and_the_id_refuses() {
+    let rig = rig_live_reads(lock_off());
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    let planned = invoke(&rig, "add_scaffold_prepare", scaffold_args(&folder, 39)).unwrap();
+    let op_id = planned["plan"]["view"]["opId"].as_u64().unwrap();
+
+    assert_eq!(invoke(&rig, "op_cancel", json!({ "opId": op_id })), Ok(Value::Null));
+    let spent = invoke(
+        &rig,
+        "op_execute",
+        json!({ "opId": op_id, "onEvent": "__CHANNEL__:9" }),
+    );
+    assert_eq!(code(&spent), Some(errors::PLAN_NOT_FOUND), "{spent:?}");
+    assert!(
+        !folder.join("apprafter").exists(),
+        "a decline writes nothing"
+    );
+    assert_eq!(
+        invoke(&rig, "op_list", json!({})).unwrap(),
+        json!([]),
+        "the declined plan left no operation behind"
+    );
+}
+
+/// A lock after the review drops the held plan before any write: the lock's
+/// own transition discards it in the manager, the execute answers
+/// `plan_not_found`, and the folder stays untouched — the dispatch-captured
+/// consent fence's whole story, at the boundary. The store here starts locked
+/// (the rig's default settings): unlock through the stand-in OS, prepare, and
+/// lock again.
+#[test]
+fn a_lock_after_the_review_drops_the_held_local_plan() {
+    // The SANDBOXED rig (the reserved commands' admission capture demands the
+    // development sandbox) with the default settings: it STARTS locked.
+    let rig = rig_live_reads(Settings::default());
+    assert_eq!(
+        invoke(&rig, "lock_status", json!({})).unwrap()["locked"],
+        true
+    );
+    assert_eq!(invoke(&rig, "unlock", json!({})).unwrap()["locked"], false);
+
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    let planned = invoke(&rig, "add_scaffold_prepare", scaffold_args(&folder, 40)).unwrap();
+    let op_id = planned["plan"]["view"]["opId"].as_u64().unwrap();
+    assert_eq!(invoke(&rig, "lock_now", json!({})).unwrap()["locked"], true);
+
+    // While locked, the execute is the gate's own refusal: the local surface
+    // is unlocked-only, so a stale consent cannot even be dispatched.
+    let refused = invoke(
+        &rig,
+        "op_execute",
+        json!({ "opId": op_id, "onEvent": "__CHANNEL__:10" }),
+    );
+    assert_eq!(code(&refused), Some(errors::LOCKED), "{refused:?}");
+    assert!(
+        !folder.join("apprafter").exists(),
+        "a locked-away plan writes nothing"
+    );
+
+    // Unlocked again, the pre-lock id is gone: the lock's own transition
+    // dropped the held plan, and no late dispatch can resurrect it.
+    assert_eq!(invoke(&rig, "unlock", json!({})).unwrap()["locked"], false);
+    let dropped = invoke(
+        &rig,
+        "op_execute",
+        json!({ "opId": op_id, "onEvent": "__CHANNEL__:11" }),
+    );
+    assert_eq!(code(&dropped), Some(errors::PLAN_NOT_FOUND), "{dropped:?}");
+    assert!(
+        !folder.join("apprafter").exists(),
+        "no late dispatch after the drop writes anything"
+    );
+}
+
+/// The typed refusals, each decided before any plan exists and nothing
+/// touched: a slug the suggestions do not carry is `unknown_runtime` naming
+/// the supported slugs; an existing manifest is `manifest_exists` left
+/// byte-identical; a missing folder is `project_missing` — a typed refusal,
+/// never an empty success standing in for one.
+#[test]
+fn the_local_prepare_refuses_typed_and_touches_nothing() {
+    let rig = rig_live_reads(lock_off());
+    let root = tempfile::tempdir().unwrap();
+
+    // The slug is not one the suggestions carry.
+    let folder = root.path().join("slug");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut ask = scaffold_args(&folder, 41);
+    ask["args"]["runtimeSlug"] = json!("makefiles");
+    let refused = invoke(&rig, "add_scaffold_prepare", ask).unwrap();
+    assert_eq!(refused["scaffold"], json!("refused"), "{refused}");
+    assert_eq!(refused["why"]["why"], json!("unknown_runtime"), "{refused}");
+    assert_eq!(refused["why"]["slug"], json!("makefiles"));
+    assert!(
+        refused["why"]["supported"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("bun")),
+        "{refused}"
+    );
+    assert!(!folder.join("apprafter").exists());
+
+    // The manifest is already there: refused by name, byte-identical.
+    let folder = root.path().join("existing");
+    let existing = folder.join("apprafter");
+    std::fs::create_dir_all(&existing).unwrap();
+    std::fs::write(existing.join("Application.cue"), "keep me\n").unwrap();
+    let refused = invoke(&rig, "add_scaffold_prepare", scaffold_args(&folder, 42)).unwrap();
+    assert_eq!(refused["scaffold"], json!("refused"), "{refused}");
+    assert_eq!(refused["why"]["why"], json!("manifest_exists"), "{refused}");
+    assert_eq!(
+        refused["why"]["path"],
+        json!(existing.join("Application.cue").display().to_string())
+    );
+    assert_eq!(
+        std::fs::read_to_string(existing.join("Application.cue")).unwrap(),
+        "keep me\n",
+        "nothing replaced"
+    );
+
+    // The folder is missing: a typed refusal by name, never a success.
+    let ghost = root.path().join("ghost");
+    let refused = invoke(&rig, "add_scaffold_prepare", scaffold_args(&ghost, 43)).unwrap();
+    assert_eq!(refused["scaffold"], json!("refused"), "{refused}");
+    assert_eq!(refused["why"]["why"], json!("project_missing"), "{refused}");
+    assert_eq!(refused["why"]["path"], json!(ghost.display().to_string()));
+
+    // The whole time, no plan was registered for any refusal.
+    assert_eq!(
+        invoke(&rig, "op_list", json!({})).unwrap(),
+        json!([]),
+        "a refusal registers nothing"
+    );
+}
+
+/// A nonexistent or unreadable selected folder is refused by name — the
+/// core's own `apprafter::io::error`, a typed rejection — never the blank
+/// fallback standing in for a folder that cannot be read. A real, readable
+/// directory that holds nothing is the only thing that answers blank.
+#[test]
+fn a_missing_or_unreadable_folder_is_refused_distinctly_from_a_blank_one() {
+    let rig = rig_live_reads(lock_off());
+    let root = tempfile::tempdir().unwrap();
+    // Nonexistent: the OS's own not-found, typed.
+    let ghost = root.path().join("ghost");
+    let reply = invoke(
+        &rig,
+        "add_scaffold_suggest",
+        json!({ "folder": ghost.display().to_string(), "readId": 46 }),
+    );
+    match reply {
+        Err(Value::Object(error)) => {
+            assert_eq!(error["code"], json!("apprafter::io::error"), "{error:?}");
+        }
+        other => panic!("a missing folder answered suggestions: {other:?}"),
+    }
+    // Unreadable as a folder: a FILE where a folder was chosen.
+    let file = root.path().join("a-file");
+    std::fs::write(&file, b"not a folder\n").unwrap();
+    let reply = invoke(
+        &rig,
+        "add_scaffold_suggest",
+        json!({ "folder": file.display().to_string(), "readId": 47 }),
+    );
+    match reply {
+        Err(Value::Object(error)) => {
+            assert_eq!(error["code"], json!("apprafter::io::error"), "{error:?}");
+            assert!(
+                error["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("not a directory")),
+                "{error:?}"
+            );
+        }
+        other => panic!("a file answered suggestions: {other:?}"),
+    }
+    // A real, readable, EMPTY directory: the blank fallback — a genuine
+    // answer, distinct from both refusals above.
+    let empty = root.path().join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let answer = invoke(
+        &rig,
+        "add_scaffold_suggest",
+        json!({ "folder": empty.display().to_string(), "readId": 48 }),
+    )
+    .unwrap();
+    assert_eq!(
+        answer["detected"],
+        json!([{ "runtime": "blank", "confidence": "fallback", "marker": null }]),
+        "{answer}"
+    );
+}
+
 
 // The foreground notification-authorization pair (WI-993) through the
 // real ACL on this Linux test OS: the honest `unsupported` state — the

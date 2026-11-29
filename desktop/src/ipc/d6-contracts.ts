@@ -17,6 +17,9 @@ import type { AddSourceRead } from './generated/AddSourceRead';
 import type { AppAddForm } from './generated/AppAddForm';
 import type { AppListRow } from './generated/AppListRow';
 import type { LiveRead } from './generated/LiveRead';
+import type { LocalScaffoldArgs } from './generated/LocalScaffoldArgs';
+import type { LocalScaffoldPlanned } from './generated/LocalScaffoldPlanned';
+import type { LocalScaffoldSuggestions } from './generated/LocalScaffoldSuggestions';
 import type { NamedRegistration } from './generated/NamedRegistration';
 import type { OpId } from './generated/OpId';
 import type { ReadId } from './generated/ReadId';
@@ -128,6 +131,26 @@ export interface D6Api {
    * manifest cannot exist.
    */
   opStartAppAddPrepare(args: AppAddForm): Promise<OpId>;
+  /**
+   * The Add wizard's ONE shared runtime detection of the chosen folder beside
+   * the shared registry's closed choices (WI-1089): the folder's own
+   * detection (slug, confidence, marker) beside every preset's slug and
+   * display and the closed `--needs` set, one answer. Read-only folder facts,
+   * never a cluster; `readId` names the ask's owner.
+   */
+  addScaffoldSuggest(folder: string, readId: ReadId): Promise<LocalScaffoldSuggestions>;
+  /**
+   * Prepare the LOCAL Generate against ONE selected folder (WI-1089) and HOLD
+   * it: `ready` holds the reviewed facts (the exact bytes, the destination,
+   * the reviewed `.gitignore` effect) beside the held plan the page confirms
+   * ONCE by `opExecute` on its own `plan.view.opId`; every refusal
+   * (`unknown_runtime`, Core's `project_missing` / `manifest_exists` / …) is
+   * a typed end with nothing held and nothing touched. The arguments are
+   * exactly the page's wizard choices (generated/LocalScaffoldArgs) plus the
+   * owner `readId` — no manifest body, destination path or gitignore effect
+   * is ever accepted back from the page.
+   */
+  addScaffoldPrepare(args: LocalScaffoldArgs, readId: ReadId): Promise<LocalScaffoldPlanned>;
 }
 
 // --- Compile-only witnesses. Type facts, erased before any run: the project's own
@@ -146,6 +169,8 @@ export type D6ApiHasExactlyTheTwoReadsAndTheThreeStarts = Expect<
     | 'opStartAppLogs'
     | 'opStartAppOpen'
     | 'opStartAppAddPrepare'
+    | 'addScaffoldSuggest'
+    | 'addScaffoldPrepare'
   >
 >;
 export type AppListTakesTargetAndReadId = Expect<
@@ -189,6 +214,18 @@ export type AppAddPrepareTakesItsFormObject = Expect<
 >;
 export type AppAddPrepareAnswersTheOperationId = Expect<
   Equal<ReturnType<D6Api['opStartAppAddPrepare']>, Promise<OpId>>
+>;
+export type AddScaffoldSuggestTakesFolderAndItsOwnerReadId = Expect<
+  Equal<Parameters<D6Api['addScaffoldSuggest']>, [folder: string, readId: ReadId]>
+>;
+export type AddScaffoldSuggestAnswersTheSuggestionsEnvelope = Expect<
+  Equal<ReturnType<D6Api['addScaffoldSuggest']>, Promise<LocalScaffoldSuggestions>>
+>;
+export type AddScaffoldPrepareTakesItsFormAndItsOwnerReadId = Expect<
+  Equal<Parameters<D6Api['addScaffoldPrepare']>, [args: LocalScaffoldArgs, readId: ReadId]>
+>;
+export type AddScaffoldPrepareAnswersTheTypedPlanned = Expect<
+  Equal<ReturnType<D6Api['addScaffoldPrepare']>, Promise<LocalScaffoldPlanned>>
 >;
 export type GeneratedReadIdsAreBareNumbers = Expect<Equal<ReadId, number>>;
 export type GeneratedOpIdsAreBareNumbers = Expect<Equal<OpId, number>>;
@@ -284,3 +321,40 @@ export const probeAppAddPrepareFormNeedsEveryEditableField = (api: D6Api): Promi
     // @ts-expect-error the form carries no caller-supplied manifest, plan or provenance
     manifest: '{"kind":"Application"}',
   });
+
+export const probeAddScaffoldSuggestNeedsItsOwnerReadId = (
+  api: D6Api,
+): Promise<LocalScaffoldSuggestions> =>
+  // @ts-expect-error a suggestions ask without its owner readId is not the command
+  api.addScaffoldSuggest('/picked/landing');
+
+export const probeAddScaffoldPrepareNeedsItsOwnerReadId = (
+  api: D6Api,
+): Promise<LocalScaffoldPlanned> =>
+  api.addScaffoldPrepare(
+    {
+      folder: '/picked/landing',
+      runtimeSlug: 'bun',
+      name: 'demo',
+      namespace: 'demo-ns',
+      needs: ['pg'],
+    },
+    // @ts-expect-error the owner readId is required, never optional
+    undefined,
+  );
+
+export const probeAddScaffoldPrepareAcceptsNoManifestBody = (
+  api: D6Api,
+): Promise<LocalScaffoldPlanned> =>
+  api.addScaffoldPrepare(
+    {
+      folder: '/picked/landing',
+      runtimeSlug: 'bun',
+      name: 'demo',
+      namespace: 'demo-ns',
+      needs: ['pg'],
+      // @ts-expect-error the choices are the only input: no manifest body, no destination, no gitignore effect
+      manifestContent: 'package apprafter\n',
+    },
+    411,
+  );

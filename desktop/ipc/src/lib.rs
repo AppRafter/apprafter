@@ -7,6 +7,7 @@
 
 mod app_add;
 mod app_info;
+mod app_scaffold;
 mod auth;
 mod lock;
 mod notice_permission;
@@ -24,6 +25,11 @@ pub mod errors;
 
 pub use app_add::{AppAddForm, AppAddFormRefusal, AppAddPrepared};
 pub use app_info::{AppInfo, Os, SecretsInfo, SessionEvents, STORE_CHANGED};
+pub use app_scaffold::{
+    ExtraWhy, HeldLocalScaffold, LocalScaffoldArgs, LocalScaffoldConfidence,
+    LocalScaffoldDetection, LocalScaffoldPlanned, LocalScaffoldRefusal, LocalScaffoldRuntimeChoice,
+    LocalScaffoldSuggestions,
+};
 pub use auth::{AuthInfo, AuthMethod, AuthOutcome, CancelledBy, UnavailableReason};
 pub use commands::{ALLOWED_WHILE_LOCKED, COMMANDS};
 pub use lock::{LockOffPlan, LockOnPlan, LockReason, LockSectionInfo, LockState, LOCK_CHANGED};

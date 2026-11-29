@@ -89,9 +89,9 @@ use apprafter_core::lock::{HolderHardening, UnlockWindow};
 use apprafter_core::secrets::{VaultAccess, STORE_FILE};
 use apprafter_core::{Context, CoreError, SecretString, UiError};
 use apprafter_desktop_ipc::{
-    AppInfo, LockReason, LockState, OpId, Os, PlanView, Quitting, ReadId, SecretsInfo,
-    SessionEvents, Settings, SubscriptionId, UnavailableReason, INBOX_CHANGED, LOCK_CHANGED,
-    PULSE_CHANGED, QUITTING, STORE_CHANGED, TRAY_CHANGED,
+    AppInfo, LocalScaffoldArgs, LockReason, LockState, OpId, Os, PlanView, Quitting, ReadId,
+    SecretsInfo, SessionEvents, Settings, SubscriptionId, UnavailableReason, INBOX_CHANGED,
+    LOCK_CHANGED, PULSE_CHANGED, QUITTING, STORE_CHANGED, TRAY_CHANGED,
 };
 use apprafter_os_auth::{Listening, SessionEvent, SessionWatch};
 use serde::Deserialize;
@@ -1990,6 +1990,15 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         // an unsupported form before any Git or cluster action, and the
         // typed answer holding the bounded review the page confirms once.
         commands::op_start_app_add_prepare,
+        // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the one
+        // shared runtime detection beside the registry's closed choices, and
+        // the local manifest preparation holding the reviewed Generate plan
+        // (confirmed once by the existing op_execute). Both async on the
+        // blocking pool (the prepare spawns real git children), their consent
+        // fence captured in the dispatch prologue, and answered about a
+        // folder, never a cluster — separate from the registration prepare.
+        commands::add_scaffold_suggest,
+        commands::add_scaffold_prepare,
         commands::notifier_info,
         commands::notifier_set_target,
         commands::inbox_list,
@@ -2162,20 +2171,43 @@ struct AddSourceInspectArgs {
     _remote: Option<String>,
 }
 
+/// `add_scaffold_suggest`'s wire shape (D.6, WI-1089): the chosen folder plus
+/// the page's own owner id — only a shape the command will run with reserves.
+#[derive(Deserialize)]
+struct AddScaffoldSuggestArgs {
+    folder: String,
+    #[serde(rename = "readId")]
+    read_id: ReadId,
+}
+
+/// `add_scaffold_prepare`'s wire shape (D.6, WI-1089): the WHOLE wizard
+/// choices object ([`LocalScaffoldArgs`] — folder, slug, name, namespace,
+/// needs) plus the owner id. A choices object that is missing or malformed
+/// reserves nothing — the command's own parser refuses it, and no entry can
+/// outlive an invoke the command will never run.
+#[derive(Deserialize)]
+struct AddScaffoldPrepareArgs {
+    args: LocalScaffoldArgs,
+    #[serde(rename = "readId")]
+    read_id: ReadId,
+}
+
 /// Capture before the lock gate, reserve after it, then demand that same stamp
 /// at the registry join. Even a whole lock/unlock between gate and reservation
 /// cannot admit the old request under a new stamp. The lock's refusal has priority
 /// over the captured fence verdict; malformed arguments never own an id.
 fn admit_command(cell: &ShellCell, command: &str, payload: &InvokeBody) -> Result<(), UiError> {
-    const LIVE_READS: [&str; 6] = [
+    const RESERVED: [&str; 8] = [
         "cluster_status",
         "cluster_top",
         "platform_show",
         "app_list",
         "app_status",
         "add_source_inspect",
+        "add_scaffold_suggest",
+        "add_scaffold_prepare",
     ];
-    if !LIVE_READS.contains(&command) {
+    if !RESERVED.contains(&command) {
         return guard(cell, command).map_err(|error| error.to_ui());
     }
     let Some(shell) = cell.get() else {
@@ -2214,6 +2246,24 @@ fn admit_command(cell: &ShellCell, command: &str, payload: &InvokeBody) -> Resul
                     read_id: args.read_id,
                     _target: args.path,
                 }),
+            // The LOCAL Generate surface (WI-1089): the folder — and, for the
+            // prepare, the WHOLE wizard choices object — is part of the shape
+            // the command will run with: a parse without them reserves
+            // nothing.
+            "add_scaffold_suggest" => serde_json::from_value::<AddScaffoldSuggestArgs>(
+                value.clone(),
+            )
+            .map(|args| LiveReadArgs {
+                read_id: args.read_id,
+                _target: args.folder,
+            }),
+            "add_scaffold_prepare" => serde_json::from_value::<AddScaffoldPrepareArgs>(
+                value.clone(),
+            )
+            .map(|args| LiveReadArgs {
+                read_id: args.read_id,
+                _target: args.args.folder,
+            }),
             _ => serde_json::from_value::<LiveReadArgs>(value.clone()),
         },
         InvokeBody::Raw(_) => Err(serde::de::Error::custom(

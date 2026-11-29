@@ -67,11 +67,14 @@ pub use app_add::{start_app_add_prepare, AppAddForm, AppAddFormRefusal, AppAddPr
 
 // D.6 (WI-1087): the Add wizard's LOCAL scaffold confirmation — Core's own
 // apps::scaffold plan/generate as one held plan in the existing operation
-// manager, native-only, independent from the cluster registration.
+// manager, native-only, independent from the cluster registration. WI-1089
+// moved the wire types to desktop-ipc (`app_scaffold`), where the TypeScript
+// export generates them; the adapter re-uses them under the same names.
 mod app_scaffold;
 pub use app_scaffold::{
-    plan_local_scaffold, scaffold_runtime_suggestions, HeldLocalScaffold, LocalScaffoldArgs,
-    LocalScaffoldPlanned, LocalScaffoldRefusal,
+    local_scaffold_suggestions, plan_local_scaffold, scaffold_runtime_suggestions,
+    HeldLocalScaffold, LocalScaffoldArgs, LocalScaffoldPlanned, LocalScaffoldRefusal,
+    LocalScaffoldSuggestions,
 };
 
 /// A report as the page receives it. A derived `Serialize` with string keys cannot fail; if it

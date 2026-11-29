@@ -30,10 +30,11 @@ use apprafter_core::top::TopRead;
 use apprafter_core::{SecretString, UiError};
 use apprafter_desktop_ipc::{
     AddSourceRead, AppAddForm, AppInfo, CatalogueSourceArg, DraftId, InboxId, InboxItem, LiveRead,
-    LockOffPlan, LockOnPlan, LockSectionInfo, LockState, NoticePermission,
-    NoticePermissionIntroduction, NoticePermissionOutcome, NotifierInfo, OpEvent, OpId, OpSummary,
-    PlanView, ReadId, Settings, Subscribed, SubscriptionId, TargetAddArgs, Theme, TrayInfo,
-    TrayNoticeChoice, TrayNoticeRegistration,
+    LocalScaffoldArgs, LocalScaffoldPlanned, LocalScaffoldSuggestions, LockOffPlan, LockOnPlan,
+    LockSectionInfo, LockState, NoticePermission, NoticePermissionIntroduction,
+    NoticePermissionOutcome, NotifierInfo, OpEvent, OpId, OpSummary, PlanView, ReadId, Settings,
+    Subscribed, SubscriptionId, TargetAddArgs, Theme, TrayInfo, TrayNoticeChoice,
+    TrayNoticeRegistration,
 };
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Runtime, State, Webview, WebviewWindow};
@@ -808,6 +809,76 @@ pub fn op_start_app_open<R: Runtime>(
 #[tauri::command]
 pub fn op_start_app_add_prepare(shell: ShellState<'_>, args: AppAddForm) -> Result<OpId, UiError> {
     target_ops::start_app_add_prepare(&shell, args)
+}
+
+// D.6 (WI-1089): the Add wizard's LOCAL Generate surface. Both are ASYNC and
+// do their work on the runtime's blocking pool — the prepare's bounded
+// checkout-source read spawns real `git` children, and a synchronous body
+// would run them on the main thread. The consent fence is captured HERE, in
+// the dispatch boundary's synchronous prologue, before the blocking work is
+// scheduled: the body hands that epoch to the adapter, whose post-read and
+// post-registration checks answer `locked` the moment it has moved, whose
+// insert-window check cancels a just-registered held plan it can no longer
+// stand behind, and whose executor rechecks the same epoch at entry — a
+// stale consent ends cancelled, never a write. Both answer about a folder,
+// never a cluster, and are separate from `op_start_app_add_prepare`'s
+// registration: a cancelled registration step leaves the generated file
+// exactly as this step's outcome reported it. Unlocked main window only:
+// the gate refuses them locked, and the capability (`main.json5`)
+// authorizes exactly the MAIN window.
+
+/// The ONE shared runtime detection of the chosen folder beside the shared
+/// registry's closed choices: every preset's slug and display wording (the
+/// picker's stable order) and the closed `--needs` set, so the page's choices
+/// and the detection come from one answer. Read-only filesystem reads; a
+/// folder that holds nothing detects the blank fallback — planning it is
+/// [`add_scaffold_prepare`]'s typed refusal by name, and a nonexistent or
+/// unreadable folder is refused by name (the core's own `apprafter::io::error`),
+/// never the blank fallback standing in for it. `read_id` is the page's owner
+/// id: the dispatch reserved it synchronously before this body was polled, and
+/// the body re-proves that original admission — a `read_cancel`, a quit, a
+/// lock transition or a reload that retired it, or a lock since the dispatch,
+/// refuses the answer whole.
+#[tauri::command]
+pub async fn add_scaffold_suggest(
+    shell: ShellState<'_>,
+    folder: String,
+    read_id: ReadId,
+) -> Result<LocalScaffoldSuggestions, UiError> {
+    let fence = shell.drafts.epoch();
+    on_shell(&shell, move |shell| {
+        target_ops::local_scaffold_suggestions(shell, fence, read_id, &folder)
+    })
+    .await
+}
+
+/// Prepare the local Generate against ONE selected folder and HOLD it: the
+/// typed answer is `ready` (the held [`PlanView`] whose `opId` the page
+/// confirms ONCE through the existing `op_execute`, beside the reviewed
+/// facts — the exact destination, the exact bytes, the reviewed `.gitignore`
+/// effect) or a typed refusal — `unknown_runtime` (a slug the suggestions do
+/// not carry) or Core's own `NoLocalManifest` (`project_missing`,
+/// `manifest_exists`, `vendored_module`, …), each decided before any plan
+/// exists and nothing touched. Nothing is written here: the held plan's
+/// executor is Core's `generate`, bound to the reviewed folder, run once by
+/// `op_execute`, and a lock or a cancel after the review drops the held plan
+/// whole. `read_id` is the page's owner id, reserved synchronously at the
+/// dispatch and re-proven at the entry, after the git and filesystem work and
+/// after the plan's insertion — a request retired in any of those windows
+/// holds nothing (a just-inserted plan is cancelled, never delivered), while a
+/// DELIVERED plan is bound to the consent fence alone and stays confirmable
+/// once by `op_execute` however its reservation later ends.
+#[tauri::command]
+pub async fn add_scaffold_prepare(
+    shell: ShellState<'_>,
+    args: LocalScaffoldArgs,
+    read_id: ReadId,
+) -> Result<LocalScaffoldPlanned, UiError> {
+    let fence = shell.drafts.epoch();
+    on_shell(&shell, move |shell| {
+        target_ops::plan_local_scaffold(shell, fence, read_id, args)
+    })
+    .await
 }
 
 /// The notifier's own state and one pulse per target it knows about.

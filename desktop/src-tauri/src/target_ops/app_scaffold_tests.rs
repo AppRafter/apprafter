@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use apprafter_core::apps::scaffold::{GitignoreDone, LocalScaffoldGenerated};
 use apprafter_core::secrets::testing::locked_store;
-use apprafter_core::{Context, Outcome, PathSource, PlanClass};
-use apprafter_desktop_ipc::{errors, Gesture, OpEvent, OpId, OpState, PlanView, Settings};
+use apprafter_core::{Context, CoreError, Outcome, PathSource, PlanClass};
+use apprafter_desktop_ipc::{errors, Gesture, OpEvent, OpId, OpState, PlanView, ReadId, Settings};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
@@ -28,21 +28,61 @@ use crate::errors::DesktopError;
 use crate::ops::{EventSink, SystemClock};
 use crate::settings::SettingsStore;
 
+/// The dispatch's own reservation, as `admit_command` makes it: `id` owned
+/// under the shell's current foreground stamp, so the adapters' admission
+/// checks have the dispatch's facts to re-prove. The guard's RAII removes the
+/// entry when the call returns, so the same id can be reserved again.
+fn reserve(shell: &Shell, id: u64) -> ReadId {
+    let stamp = shell
+        .reads
+        .foreground_ticket()
+        .expect("an unlocked shell admits");
+    shell
+        .page_reads
+        .reserve(ReadId(id), stamp)
+        .expect("the id is free");
+    ReadId(id)
+}
+
 struct Store {
     _dir: tempfile::TempDir,
     shell: Arc<Shell>,
 }
 
+fn fixture_extras(dir: &Path) -> ShellExtras {
+    let store = dir.join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    ShellExtras {
+        live_read_permission: Some(crate::env::native_fence::gate(
+            true,
+            &store,
+            Some(dir.as_os_str()),
+        )),
+        ..Default::default()
+    }
+}
+
 fn store() -> Store {
     let dir = tempfile::tempdir().unwrap();
     let ctx = Context::for_desktop(dir.path().join("store"), "http://127.0.0.1:9");
-    let shell = Shell::new(
-        SettingsStore::load(dir.path(), &SystemClock),
+    // The dispatch's reservation (the admission checks' facts) needs an open
+    // foreground admission, so these shells start UNLOCKED — the startup lock
+    // is off, as the rig's lock_off is; the lock tests build their own shells.
+    let settings = SettingsStore::load(dir.path(), &SystemClock);
+    settings
+        .set(Settings {
+            lock_on_start: false,
+            ..Settings::default()
+        })
+        .unwrap();
+    let shell = Shell::new_with(
+        settings,
         Arc::new(FakeAuthenticator::new()),
         Arc::new(SystemClock),
         ctx,
         ToolSearchPath::known(OsString::new(), PathSource::Explicit),
         false,
+        fixture_extras(dir.path()),
         |_| {},
     );
     Store { _dir: dir, shell }
@@ -100,7 +140,8 @@ fn result_of(events: Vec<OpEvent>) -> Value {
 /// Plan the scaffold over `folder` and return the held view plus the review as the
 /// wire shows it.
 fn ready(s: &Store, folder: &Path) -> (PlanView, Value) {
-    match plan_local_scaffold(&s.shell, args(folder)).unwrap() {
+    let read_id = reserve(&s.shell, 1);
+    match plan_local_scaffold(&s.shell, s.shell.drafts.epoch(), read_id, args(folder)).unwrap() {
         super::LocalScaffoldPlanned::Ready { plan } => {
             let review = serde_json::to_value(&plan.review).unwrap();
             (plan.view, review)
@@ -120,7 +161,8 @@ fn run(s: &Store, view: &PlanView) -> Value {
 
 /// The typed refusal as the wire shows it.
 fn refused(s: &Store, args: LocalScaffoldArgs) -> Value {
-    match plan_local_scaffold(&s.shell, args).unwrap() {
+    let read_id = reserve(&s.shell, 2);
+    match plan_local_scaffold(&s.shell, s.shell.drafts.epoch(), read_id, args).unwrap() {
         super::LocalScaffoldPlanned::Refused { why } => serde_json::to_value(&why).unwrap(),
         other => panic!("not refused: {other:?}"),
     }
@@ -342,7 +384,7 @@ fn a_lock_drops_the_held_plan_before_any_write() {
         Context::for_desktop(root.clone(), "http://127.0.0.1:9"),
         ToolSearchPath::known(OsString::new(), PathSource::Explicit),
         false,
-        ShellExtras::default(),
+        fixture_extras(dir.path()),
         |_| {},
     );
     shell
@@ -351,7 +393,9 @@ fn a_lock_drops_the_held_plan_before_any_write() {
 
     let folder = dir.path().join("project");
     std::fs::create_dir_all(&folder).unwrap();
-    let (view, _) = match plan_local_scaffold(&shell, args(&folder)).unwrap() {
+    let fence = shell.drafts.epoch();
+    let read_id = reserve(&shell, 1);
+    let (view, _) = match plan_local_scaffold(&shell, fence, read_id, args(&folder)).unwrap() {
         super::LocalScaffoldPlanned::Ready { plan } => (plan.view, ()),
         other => panic!("not ready: {other:?}"),
     };
@@ -437,7 +481,13 @@ fn a_relative_folder_is_refused_by_name_never_resolved_against_the_apps_folder()
     let mut ask = args(Path::new("project"));
     ask.folder = "Cargo.toml".into();
 
-    let e = plan_local_scaffold(&s.shell, ask).unwrap_err();
+    let e = plan_local_scaffold(
+        &s.shell,
+        s.shell.drafts.epoch(),
+        reserve(&s.shell, 1),
+        ask,
+    )
+    .unwrap_err();
     let ui = e.to_ui();
     assert_eq!(ui.code.as_deref(), Some(errors::RELATIVE_PATH), "{ui:?}");
     assert_eq!(ui.fields["path"], json!("Cargo.toml"));
@@ -480,18 +530,29 @@ fn suggestions_are_the_shared_detection_of_the_selected_folder() {
     assert_eq!(fallback[0]["runtime"], "blank");
     assert_eq!(fallback[0]["confidence"], "fallback");
 
-    let refused = scaffold_runtime_suggestions(&s.shell, "Cargo.toml").unwrap_err();
+    let refused = scaffold_runtime_suggestions(
+        &s.shell,
+        s.shell.drafts.epoch(),
+        reserve(&s.shell, 1),
+        "Cargo.toml",
+    )
+    .unwrap_err();
     let ui = refused.to_ui();
     assert_eq!(ui.code.as_deref(), Some(errors::RELATIVE_PATH), "{ui:?}");
 }
 
 /// The suggestions of one folder as the wire shows them.
 fn detected(s: &Store, folder: &Path) -> Vec<Value> {
-    scaffold_runtime_suggestions(&s.shell, &folder.display().to_string())
-        .unwrap()
-        .iter()
-        .map(|d| serde_json::to_value(d).unwrap())
-        .collect()
+    scaffold_runtime_suggestions(
+        &s.shell,
+        s.shell.drafts.epoch(),
+        reserve(&s.shell, 1),
+        &folder.display().to_string(),
+    )
+    .unwrap()
+    .iter()
+    .map(|d| serde_json::to_value(d).unwrap())
+    .collect()
 }
 
 /// A store whose tool search path holds `git` built from `script` (a `/bin/sh`
@@ -513,13 +574,21 @@ fn store_with_git_script(bin: &Path, script: &str) -> Store {
     }
     let dir = tempfile::tempdir().unwrap();
     let ctx = Context::for_desktop(dir.path().join("store"), "http://127.0.0.1:9");
-    let shell = Shell::new(
-        SettingsStore::load(dir.path(), &SystemClock),
+    let settings = SettingsStore::load(dir.path(), &SystemClock);
+    settings
+        .set(Settings {
+            lock_on_start: false,
+            ..Settings::default()
+        })
+        .unwrap();
+    let shell = Shell::new_with(
+        settings,
         Arc::new(FakeAuthenticator::new()),
         Arc::new(SystemClock),
         ctx,
         ToolSearchPath::known(bin.as_os_str().to_owned(), PathSource::LoginShell),
         false,
+        fixture_extras(dir.path()),
         |_| {},
     );
     Store { _dir: dir, shell }
@@ -638,8 +707,10 @@ fn a_lock_across_the_pending_prepare_leaves_no_held_id_and_no_write() {
     let folder = project(&s, "remote-checkout");
 
     let shell = Arc::clone(&s.shell);
+    let fence = s.shell.drafts.epoch();
+    let read_id = reserve(&s.shell, 1);
     let ask = args(&folder);
-    let prepared = std::thread::spawn(move || plan_local_scaffold(&shell, ask));
+    let prepared = std::thread::spawn(move || plan_local_scaffold(&shell, fence, read_id, ask));
     wait_for_file(&arrived, "the prepare's origin read");
 
     // The lock, exactly as the lock transition performs it: the epoch moves on
@@ -698,4 +769,67 @@ fn the_generate_answer_stays_typed_for_the_partial_and_the_refusal() {
     };
     assert_eq!(result["generate"], "refused", "{result}");
     assert_eq!(result["why"]["why"], "manifest_exists", "{result}");
+}
+
+/// A request retired while it queued — the reservation made, then tripped by
+/// the page's own `read_cancel` before the body claims it — is the cancelled
+/// end, and holds nothing: no plan is registered, no file is written.
+#[test]
+fn a_request_cancelled_while_queued_is_the_cancelled_end_and_holds_nothing() {
+    let s = store();
+    let folder = s._dir.path().join("queued-cancel");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    let read_id = reserve(&s.shell, 1);
+    s.shell.page_reads.cancel(read_id);
+
+    let e = plan_local_scaffold(&s.shell, s.shell.drafts.epoch(), read_id, args(&folder))
+        .unwrap_err();
+    assert!(
+        matches!(e, DesktopError::Core(CoreError::Cancelled)),
+        "a tripped reservation is the cancelled end: {e:?}"
+    );
+    assert!(
+        s.shell.ops.list().is_empty(),
+        "a retired request registered no plan"
+    );
+    assert!(
+        !folder.join("apprafter").exists(),
+        "a retired request wrote nothing"
+    );
+}
+
+/// The first poll AFTER a lock and an unlock, under the NEW consent epoch a
+/// fresh dispatch would capture: the ORIGINAL reservation still refuses — the
+/// lock transition tripped it and retired its pre-lock stamp — so no usable
+/// plan is held and no file is written. A DELIVERED plan is the different
+/// story the executor tells: it is bound to the consent fence alone.
+#[test]
+fn the_first_poll_after_a_lock_and_unlock_still_refuses_the_original_reservation() {
+    let s = store();
+    let folder = s._dir.path().join("lock-unlock");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    let read_id = reserve(&s.shell, 1);
+    assert!(s.shell.lock_now().locked, "the rig's lock locks");
+    s.shell.unlock().expect("the stand-in OS verifies");
+    // The NEW epoch: exactly what a fresh dispatch would capture now.
+    let fence_new = s.shell.drafts.epoch();
+
+    let e = plan_local_scaffold(&s.shell, fence_new, read_id, args(&folder)).unwrap_err();
+    assert!(
+        matches!(
+            e,
+            DesktopError::Core(CoreError::Cancelled) | DesktopError::Locked
+        ),
+        "the original reservation still refuses after lock+unlock: {e:?}"
+    );
+    assert!(
+        s.shell.ops.list().is_empty(),
+        "no usable plan survives the original reservation"
+    );
+    assert!(
+        !folder.join("apprafter").exists(),
+        "the refused poll wrote nothing"
+    );
 }

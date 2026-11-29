@@ -1205,6 +1205,162 @@ describe('the application add prepare (D.6, WI-1085)', () => {
   });
 });
 
+describe('the local scaffold surface (D.6, WI-1089)', () => {
+  /** The wizard's choices over the demo checkout. */
+  const form = {
+    folder: '/picked/landing',
+    runtimeSlug: 'bun',
+    name: 'demo',
+    namespace: 'demo-ns',
+    needs: ['pg'],
+  };
+
+  /** The typed finished outcome of operation `opId`, narrowed once. */
+  const finishedOf = async (opId: number) => {
+    const row = await untilEnded(opId);
+    expect(row.state).toBe('finished');
+    const { replay } = await api.opSubscribe(opId, new Channel<OpEvent>());
+    const finished = replay.find((event) => event.kind === 'finished');
+    if (finished?.kind !== 'finished')
+      throw new Error(`no finished event: ${JSON.stringify(replay)}`);
+    return finished.outcome;
+  };
+
+  test('the suggestions answer the demo detection beside the closed choices', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const answer = await api.addScaffoldSuggest('/picked/landing', 401);
+    expect(answer.detected).toEqual([{ runtime: 'bun', confidence: 'high', marker: 'bun.lock' }]);
+    expect(answer.runtimes).toContainEqual({ runtime: 'bun', display: 'Bun' });
+    expect(answer.runtimes).toContainEqual({ runtime: 'blank', display: 'blank' });
+    expect(answer.needs).toEqual(['pg', 'redis', 'disk']);
+    // An empty folder honestly detects nothing but the blank fallback.
+    const empty = await api.addScaffoldSuggest('/picked/no-lock', 402);
+    expect(empty.detected).toEqual([{ runtime: 'blank', confidence: 'fallback', marker: null }]);
+  });
+
+  test('the typed ready answer holds a REAL single-use plan; op_execute runs it once answering done', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const planned = await api.addScaffoldPrepare(form, 403);
+    if (planned.scaffold !== 'ready') throw new Error(`expected ready: ${JSON.stringify(planned)}`);
+    expect(planned.plan.view.class).toBe('bounded');
+    expect(planned.plan.view.target).toBe(null);
+    expect(planned.plan.view.title).toBe('Generate the local manifest of demo');
+    expect(planned.plan.review.destination).toBe('/picked/landing/apprafter/Application.cue');
+    expect(planned.plan.review.gitignore).toEqual({ gitignore: 'absent' });
+
+    const held = planned.plan.view.opId;
+    const subscription = await api.opExecute(held, new Channel<OpEvent>());
+    expect(Number.isSafeInteger(subscription)).toBe(true);
+    const outcome = await finishedOf(held);
+    if (outcome.status !== 'completed')
+      throw new Error(`the run failed: ${JSON.stringify(outcome)}`);
+    expect(outcome.result).toEqual({
+      generate: 'done',
+      outcome: {
+        manifestPath: '/picked/landing/apprafter/Application.cue',
+        manifestContent: planned.plan.review.content,
+        gitignore: { gitignore: 'absent' },
+      },
+    });
+    // Once: the plan is spent, and the second dispatch is plan_not_found.
+    await expect(api.opExecute(held, new Channel<OpEvent>())).rejects.toMatchObject({
+      error: { code: 'apprafter::desktop::plan_not_found' },
+    });
+  });
+
+  test('a reviewed plan discarded like the registration plan refuses its execute', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const planned = await api.addScaffoldPrepare(form, 404);
+    if (planned.scaffold !== 'ready') throw new Error(`expected ready: ${JSON.stringify(planned)}`);
+    const held = planned.plan.view.opId;
+    // The same opDiscard semantic the registration plan's dismiss uses: the
+    // plan goes, and no later dispatch can resurrect it.
+    await api.opDiscard(held);
+    await expect(api.opExecute(held, new Channel<OpEvent>())).rejects.toMatchObject({
+      error: { code: 'apprafter::desktop::plan_not_found' },
+    });
+  });
+
+  test('the gitignore effect and the truthful partial are distinct stories the wizard can show', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    // The reviewed append: the review names it, the run reports it done.
+    const append = await api.addScaffoldPrepare(
+      { ...form, folder: '/picked/landing-gitignore' },
+      405,
+    );
+    if (append.scaffold !== 'ready') throw new Error(`expected ready: ${JSON.stringify(append)}`);
+    expect(append.plan.review.gitignore).toEqual({ gitignore: 'append' });
+    expect(append.plan.view.changes[1]).toMatchObject({ kind: 'Gitignore', action: 'update' });
+    await api.opExecute(append.plan.view.opId, new Channel<OpEvent>());
+    const appendOutcome = await finishedOf(append.plan.view.opId);
+    if (appendOutcome.status !== 'completed')
+      throw new Error(`the run failed: ${JSON.stringify(appendOutcome)}`);
+    expect(appendOutcome.result).toMatchObject({
+      generate: 'done',
+      outcome: { gitignore: { gitignore: 'appended' } },
+    });
+
+    // The truthful partial: the manifest was written but could not be
+    // verified — a COMPLETED answer the page reads, the gitignore not
+    // attempted. Never a silent success.
+    const partial = await api.addScaffoldPrepare(
+      { ...form, folder: '/picked/landing-unverified' },
+      406,
+    );
+    if (partial.scaffold !== 'ready') throw new Error(`expected ready: ${JSON.stringify(partial)}`);
+    await api.opExecute(partial.plan.view.opId, new Channel<OpEvent>());
+    const partialOutcome = await finishedOf(partial.plan.view.opId);
+    if (partialOutcome.status !== 'completed')
+      throw new Error(`the run failed: ${JSON.stringify(partialOutcome)}`);
+    expect(partialOutcome.result).toMatchObject({
+      generate: 'written_but_unverified',
+      path: '/picked/landing-unverified/apprafter/Application.cue',
+      gitignore: { gitignore: 'failed' },
+    });
+  });
+
+  test('unknown slugs and an existing manifest refuse typed, holding nothing', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const slug = await api.addScaffoldPrepare({ ...form, runtimeSlug: 'makefiles' }, 407);
+    expect(slug).toEqual({
+      scaffold: 'refused',
+      why: {
+        why: 'unknown_runtime',
+        slug: 'makefiles',
+        supported: expect.arrayContaining(['bun', 'blank']),
+      },
+    });
+    const exists = await api.addScaffoldPrepare({ ...form, folder: '/picked/exists' }, 408);
+    expect(exists).toEqual({
+      scaffold: 'refused',
+      why: { why: 'manifest_exists', path: '/picked/exists/apprafter/Application.cue' },
+    });
+    // Nothing was held behind either refusal.
+    await expect(api.opExecute(9999, new Channel<OpEvent>())).rejects.toMatchObject({
+      error: { code: 'apprafter::desktop::plan_not_found' },
+    });
+  });
+
+  test('a shape without its owner readId refuses as its arguments and holds nothing', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    await expect(
+      api.addScaffoldSuggest('/picked/landing', undefined as unknown as number),
+    ).rejects.toMatchObject({ error: { code: null } });
+    await expect(
+      api.addScaffoldPrepare({ ...form, needs: 'pg' } as unknown as typeof form, 409),
+    ).rejects.toMatchObject({ error: { code: null } });
+    // The whole time, nothing was held: a fresh ask still works.
+    const planned = await api.addScaffoldPrepare(form, 410);
+    expect(planned.scaffold).toBe('ready');
+  });
+});
+
 describe('the harness fixture routing (WI-816)', () => {
   test('a case override routes the node operation for an existing target', async () => {
     installMockIpc({ opDelayMs: 0 });
