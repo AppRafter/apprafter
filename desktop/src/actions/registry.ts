@@ -35,12 +35,13 @@ export const ACTION_IDS = [
   'platform.env.show',
   // D.6: the Applications tab's read-only list (WI-1053/1054), one registration's own
   // status drill-in (WI-1057/1058), the detail's own log streams (WI-1063), and the
-  // detail's own managed forward (WI-1068), plus registration from the list (WI-1071).
+  // detail's own managed forward (WI-1068), registration from the list, and reviewed removal.
   'app.list',
   'app.status',
   'app.logs',
   'app.open',
   'app.add',
+  'app.remove',
 ] as const;
 
 export type ActionId = (typeof ACTION_IDS)[number];
@@ -93,6 +94,8 @@ export const ACTION_COMMANDS: { readonly [K in ActionId]: ApiCommand } = {
   'app.open': 'op_start_app_open',
   // Register: review a change on the selected target; local Generate has its own consent.
   'app.add': 'op_start_app_add_prepare',
+  // Registration detail: the reviewed set is held natively until destructive confirmation.
+  'app.remove': 'op_start_app_remove_prepare',
 };
 
 /**

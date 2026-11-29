@@ -7,6 +7,12 @@ the patch matches the (sub-)subphase. Milestone tags
 (`v0.1.0-mvp`, `v0.2.0-services`, etc.) point at the closing
 patch of each phase.
 
+## Desktop — unreleased
+
+- **Applications:** remove one registration or its labelled group on the selected target.
+  Review the affected resources and choose whether to retain them. If removal stops partway
+  through, the result names the requests already accepted and the registrations not attempted.
+
 ## Phase 2 — Platform-services core closed 2026-06-10 (milestone M2, plan gate 2.1–2.12)
 
 ## cli v0.2.76 / platform-stack 0.2.78 — a backup carries the streams now, and an older snapshot still says it does not (2.6d-6, unreleased)

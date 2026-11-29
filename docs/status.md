@@ -278,6 +278,12 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > committing or pushing them. Only **Register application** creates the Argo CD
 > registration. If the server response is lost, **Check Applications** reads the list
 > without repeating the write.
+> In a registration’s details, **Remove** lets you review that registration or all registrations
+> with its application label on the selected target. Choose whether to keep the synced workloads
+> and other resources or ask Argo CD to clean them up. After confirmation, the result shows
+> which deletion requests were accepted, refused or left uncertain, and which registrations were
+> never touched. **Check applications** rereads the list; an accepted request does not prove
+> the registration or its workloads are gone.
 > Each Target page also has a Notifications switch backed by its saved native preference;
 > native handler and mounted Shell tests cover saving and reading it back. Each target's pulse
 > is shown natively too: a status dot on the target's card and beside its tab, plus a badge

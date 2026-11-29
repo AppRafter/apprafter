@@ -21,7 +21,7 @@ action = "app.open"
 slice = "D.6"
 
 [leaf."app remove"]
-status = "planned"
+action = "app.remove"
 slice = "D.6"
 
 [leaf."app restart"]

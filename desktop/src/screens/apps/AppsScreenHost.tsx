@@ -75,6 +75,8 @@ import { AppStatusScreen } from './AppStatusScreen';
 import { AppsScreen } from './AppsScreen';
 import { AddAppFlow } from './add/AddAppFlow';
 import { sourceInspectOf } from './add/adapter';
+import type { AppRemoveAsk, AppRemoveWiring } from './remove/AppRemove';
+import { AppRemoveFlow } from './remove/AppRemoveFlow';
 
 /** What the gates answer while the OS has said nothing: closed, and never a claimed fact. */
 const NOT_KNOWN: WindowVisibility = { visible: false, minimized: null };
@@ -300,11 +302,13 @@ function AppStatusView({
   open,
   onBack,
   onChooseWorkload,
+  onRemoveAsk,
 }: {
   facts: SectionFacts;
   open: OpenRegistration;
   onBack: () => void;
   onChooseWorkload: (workload: string | null) => void;
+  onRemoveAsk: (ask: AppRemoveAsk) => void;
 }): ReactNode {
   const { owner } = facts;
   const query = useAppStatusRead({
@@ -399,6 +403,14 @@ function AppStatusView({
             if (!inert) openState.continueAnyway();
           },
   };
+  // The Remove section's wiring (WI-1100): the one real review hand-off, gated like every
+  // other command on this page. The ask is exactly the choices the dialog took — the route
+  // and the owner do the rest.
+  const removeWiring: AppRemoveWiring = {
+    onReview: (ask) => {
+      if (!inert) onRemoveAsk(ask);
+    },
+  };
   return (
     <AppStatusScreen
       target={owner.target}
@@ -421,6 +433,7 @@ function AppStatusView({
       liveControl={chrome.controls}
       logs={logsWiring}
       open={openWiring}
+      remove={removeWiring}
     />
   );
 }
@@ -599,8 +612,38 @@ export function AppsScreenHost({
 
   // The section's own navigation state: the list, or the one registration + pick open now.
   // The host is keyed by the target (ShellTab), so a tab's mount never answers for another
-  // target, and a new mount starts at the list.
+  // target, and a new mount starts at the list. The Remove overlay's state lives above this
+  // navigation (WI-1100): it is THIS host's overlay, so the result stays visible past the
+  // confirm's close, past the detail page's refresh, and past the row reading back missing.
   const [open, setOpen] = useState<OpenRegistration | null>(null);
+
+  // The actual Remove mount (WI-1100): the detail ask becomes this host's overlay — the flow
+  // prepares against THIS route's explicit target with the selected registration, holds the
+  // destructive review on the overlay's scope, and keeps the per-registration result above
+  // the row whose disappearance it reports. Check applications closes the overlay, returns
+  // to the selected target's list, and lets that list's own query read again — read-only,
+  // never a resend. No second manager anywhere: one overlay scope per ask, the owner's ids
+  // and cancel path underneath.
+  const openRemove = useCallback(
+    (ask: AppRemoveAsk) => {
+      runCommand(() =>
+        showOverlay((close) => (
+          <AppRemoveFlow
+            target={owner.target}
+            ask={ask}
+            onCheckApplications={() => {
+              close();
+              setOpen(null);
+              refreshList();
+            }}
+            onClose={close}
+          />
+        )),
+      );
+    },
+    [runCommand, showOverlay, owner.target, refreshList],
+  );
+
   return open === null ? (
     <AppsListView
       key={owner.target}
@@ -615,6 +658,7 @@ export function AppsScreenHost({
       open={open}
       onBack={() => setOpen(null)}
       onChooseWorkload={(workload) => setOpen({ ...open, workload })}
+      onRemoveAsk={openRemove}
     />
   );
 }
