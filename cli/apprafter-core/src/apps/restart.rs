@@ -35,6 +35,14 @@
 use serde::Serialize;
 use serde_json::{json, Value};
 
+/// The read-only prepare (WI-1103): this fold and review connected to a
+/// real [`crate::kube::Kube`] read on one named target — the exact selected
+/// registration, each selected workload's actual Deployment and Application
+/// CR, and the bounded [`RestartReview`] over what the reads answered. Only
+/// reads; the public door is
+/// [`crate::cluster::ClusterAccess::app_restart_prepare`].
+pub mod prepare;
+
 /// The annotation the restart writes, on both objects.
 ///
 /// One key for both because they record the same fact at two

@@ -28,6 +28,9 @@ use crate::apps::remove::execute::{execute_removal, RemoveApplied};
 use crate::apps::remove::prepare::{
     prepare_removal, RemovePlanPayload, RemovePrepared, RemoveScopeChoice,
 };
+use crate::apps::restart::prepare::{
+    prepare_restart, RestartPrepared, RestartWorkloadChoice,
+};
 use crate::apps::{
     logs_launch_plan, named_managed_registration, open_with, AppLogs, AppOpen, CoverageGate,
     ForwardEnd, LogsCounts, LogsEnd, NoLogsRead, NoOpenRead, OpenReady, RegistrationApplied,
@@ -299,6 +302,50 @@ impl ClusterAccess {
         cancel: &CancellationToken,
     ) -> CoreResult<RemoveApplied> {
         execute_removal(&self.kube, &self.target, plan, cancel)
+    }
+
+    /// The restart prepare read (WI-1103): the explicit roll's bounded plan
+    /// for THIS access's own target, prepared from the cluster's own answers
+    /// and nothing else — the exact visible managed registration the
+    /// selected row names at the apps visibility PINNED in the restart
+    /// prepare (no caller argument can widen or move the reviewed
+    /// collection, and nothing derives `<logical>-<env>` here: the caller
+    /// names the exact registration it selected), the caller's explicit
+    /// workload choice ([`RestartWorkloadChoice`] — every
+    /// `apprafter.io/Application` the registration tracks, or the one named;
+    /// a workload name answers ONLY against the registration's own refs, and
+    /// it is never the registration, another registration's workload, or a
+    /// way to an arbitrary Deployment or namespace), each selected
+    /// workload's Deployment read as the CLI reads it — REQUIRED, with an
+    /// absent one the typed
+    /// [`NoRestartPlan::MissingDeployment`](crate::apps::restart::prepare::
+    /// NoRestartPlan::MissingDeployment) — and its Application CR optional
+    /// in exactly the CLI's sense (the apiserver's own absence plans without
+    /// the pause and restore facts; a refused or failed read is the read's
+    /// own classified error, never folded into a fact), and the ONE WI-1102
+    /// review over the folds: a scaled-to-zero or restore-in-flight workload
+    /// refuses the WHOLE request
+    /// ([`NoRestartPlan::NothingToReplace`](crate::apps::restart::prepare::
+    /// NoRestartPlan::NothingToReplace), the refused review verbatim — idle
+    /// causes and live siblings), a paused migration stays a NOTICE on a
+    /// proceeding review. The ready plan's wire carries names, namespaces
+    /// and the REAL Deployment replica counts the reads answered, and no
+    /// object JSON; the payload (`#[serde(skip)]`) holds this target, the
+    /// caller's choice and every selected object's held uid and
+    /// resourceVersion for the later executor's strict preconditions, and
+    /// never serialises. NOTHING is written: the read seam has no write on
+    /// this path, no clock, no child beyond the shared seam, no CLI or GUI
+    /// here. A cancellation, a denied or unreachable read is the read's own
+    /// classified error; every other refusal is typed
+    /// ([`NoRestartPlan`](crate::apps::restart::prepare::NoRestartPlan)) and
+    /// yields no ready plan.
+    pub fn app_restart_prepare(
+        &self,
+        selected: &str,
+        choice: RestartWorkloadChoice,
+        cancel: &CancellationToken,
+    ) -> CoreResult<RestartPrepared> {
+        prepare_restart(self.kube(), &self.target, selected, choice, cancel)
     }
 
     /// The cluster API over this access's copy.
