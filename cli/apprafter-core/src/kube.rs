@@ -41,6 +41,14 @@ pub use forward::{
     forwarding_port, free_loopback_port, port_forward_args, DEFAULT_LOCAL_PORT, LOCAL_PORT_PROBES,
 };
 
+/// The identity-conditional Remove transport (WI-1095), beside [`KubeCreate`]: the ONE
+/// conditional DELETE and the ONE conditional keep-data finalizer patch a confirmed
+/// Remove may send for one reviewed registration Application — typed verdicts, the
+/// server-side identity check, no retry, no general editor.
+pub mod remove;
+
+pub use remove::{KubeDeleted, KubeFinalizersPatched};
+
 /// How long past the request timeout kubectl may take to start, fail and exit.
 const KUBECTL_GRACE: Duration = Duration::from_secs(2);
 /// kubectl can print a whole HTML page through a misbehaving proxy; a detail is one short line.
