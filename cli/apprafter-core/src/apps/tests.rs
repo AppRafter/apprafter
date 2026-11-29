@@ -1752,7 +1752,9 @@ fn the_composed_read_drills_into_the_selected_workload_cr_and_pods() {
                     name: "web".into(),
                 },
                 cr: CrFacts::Found {
-                    phase: Some("Ready".into())
+                    phase: Some("Ready".into()),
+                    pin: Some(ImagePin::NotPinned),
+                    image: None,
                 },
                 pods: PodFacts::Listed {
                     pods: vec![pod_fact(&running_pod())]
@@ -1815,12 +1817,461 @@ fn the_unique_workload_is_picked_by_default_and_a_phase_absent_cr_is_found_with_
                     namespace: Some("team".into()),
                     name: "web".into(),
                 },
-                cr: CrFacts::Found { phase: None },
+                cr: CrFacts::Found {
+                    phase: None,
+                    pin: Some(ImagePin::NotPinned),
+                    image: None,
+                },
                 pods: PodFacts::Listed { pods: Vec::new() },
             }
         }
     );
     kube.assert_all_answered();
+}
+
+// --- WI-1120: the readback's revision and pin facts -----------------------------------------
+
+/// The single-workload primary carrying the two revisions a status readback must keep
+/// apart: `spec.source.targetRevision` (the request) and `status.sync.revision` (the
+/// observation). `None` removes the field entirely — the pre-write shape.
+fn revisions_primary(target: Option<&str>, synced: Option<&str>) -> Value {
+    let mut primary = single_workload_primary();
+    if let Some(target) = target {
+        primary["spec"]["source"]["targetRevision"] = json!(target);
+    }
+    if let Some(synced) = synced {
+        primary["status"]["sync"]["revision"] = json!(synced);
+    }
+    primary
+}
+
+/// The inner CR with a WI-1120 annotation map and an optional `status.image` — fields no
+/// answer carried before this readback existed.
+fn annotated_inner_cr(annotations: Value, image: Option<Value>) -> Value {
+    let mut cr = inner_cr(Some("Ready"));
+    cr["metadata"]["annotations"] = annotations;
+    if let Some(image) = image {
+        cr["status"]["image"] = image;
+    }
+    cr
+}
+
+/// The drill-in's four reads, answered: the primary and CR given, an empty sibling scope,
+/// no pods.
+fn drill_replies(primary: Value, cr: Value) -> FakeKube {
+    FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&primary).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_get(
+            &cr_get("web", "team"),
+            FakeReply::Out(serde_json::to_string(&cr).unwrap()),
+        )
+        .on_list(
+            &pods_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+}
+
+#[test]
+fn the_status_read_names_requested_and_synced_revisions_as_two_distinct_facts() {
+    let kube = drill_replies(
+        revisions_primary(Some("v1.2.3"), Some("abc123")),
+        inner_cr(Some("Ready")),
+    );
+    let out = registration_status_with(
+        &kube,
+        "shop-prod",
+        Some("web"),
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    // The request and the observation, verbatim and SEPARATE: neither field stands in
+    // for the other.
+    assert_eq!(status.target_revision.as_deref(), Some("v1.2.3"));
+    assert_eq!(status.sync_revision.as_deref(), Some("abc123"));
+    let wire = serde_json::to_value(&status).unwrap();
+    assert_eq!(wire["targetRevision"], json!("v1.2.3"), "{wire}");
+    assert_eq!(wire["syncRevision"], json!("abc123"), "{wire}");
+    // No additional kubectl calls: both revisions rode the primary's ONE get — the
+    // drill-in's usual four reads, nothing more.
+    assert_eq!(kube.calls().len(), 4, "{:?}", kube.calls());
+    kube.assert_all_answered();
+}
+
+#[test]
+fn an_absent_revision_stays_absent_and_never_reads_as_the_other() {
+    // Neither revision written — the shape a registration has before its first sync and
+    // any explicit target: both facts absent, nothing invented, and an absent request is
+    // never proof of a sync.
+    let kube = drill_replies(revisions_primary(None, None), inner_cr(Some("Ready")));
+    let out = registration_status_with(
+        &kube,
+        "shop-prod",
+        None,
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    assert_eq!(status.target_revision, None);
+    assert_eq!(status.sync_revision, None);
+    // And the wire omits both keys, so an old consumer sees exactly the old bytes.
+    let wire = serde_json::to_value(&status).unwrap();
+    assert!(wire.get("targetRevision").is_none(), "{wire}");
+    assert!(wire.get("syncRevision").is_none(), "{wire}");
+    kube.assert_all_answered();
+}
+
+#[test]
+fn the_cr_read_measures_the_pin_annotation_pinned_not_pinned_and_malformed() {
+    // Pinned: the annotation's reference verbatim, nothing re-derived.
+    let pinned = drill_replies(
+        single_workload_primary(),
+        annotated_inner_cr(
+            json!({ "apprafter.io/image-pin": "ghcr.io/acme/web@sha256:1234" }),
+            None,
+        ),
+    );
+    let out = registration_status_with(
+        &pinned,
+        "shop-prod",
+        Some("web"),
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    let SelectedWorkload::Read { detail } = status.selected else {
+        panic!("the pick descends")
+    };
+    assert_eq!(
+        detail.cr,
+        CrFacts::Found {
+            phase: Some("Ready".into()),
+            pin: Some(ImagePin::Pinned {
+                reference: "ghcr.io/acme/web@sha256:1234".into(),
+            }),
+            image: None,
+        }
+    );
+    pinned.assert_all_answered();
+
+    // Measured absence: the CR answered whole and carries no annotation — NOT pinned, a
+    // fact, never a refusal dressed up. Same phase, same pods: a refresh that changes
+    // only the pin changes only this fact.
+    let unpinned = drill_replies(single_workload_primary(), inner_cr(Some("Ready")));
+    let out = registration_status_with(
+        &unpinned,
+        "shop-prod",
+        Some("web"),
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    let SelectedWorkload::Read { detail } = status.selected else {
+        panic!("the pick descends")
+    };
+    assert_eq!(
+        detail.cr,
+        CrFacts::Found {
+            phase: Some("Ready".into()),
+            pin: Some(ImagePin::NotPinned),
+            image: None,
+        }
+    );
+    unpinned.assert_all_answered();
+
+    // Malformed: the annotation's value is not a string, so its shape is unreadable —
+    // the pin state stays unavailable, never "not pinned".
+    let malformed = drill_replies(
+        single_workload_primary(),
+        annotated_inner_cr(json!({ "apprafter.io/image-pin": 7 }), None),
+    );
+    let out = registration_status_with(
+        &malformed,
+        "shop-prod",
+        Some("web"),
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    let SelectedWorkload::Read { detail } = status.selected else {
+        panic!("the pick descends")
+    };
+    assert_eq!(
+        detail.cr,
+        CrFacts::Found {
+            phase: Some("Ready".into()),
+            pin: Some(ImagePin::Malformed),
+            image: None,
+        }
+    );
+    malformed.assert_all_answered();
+}
+
+#[test]
+fn the_cr_read_carries_tracked_tag_and_resolved_digest_when_reported() {
+    // Reported: both fields verbatim, the CR's own words.
+    let reported = drill_replies(
+        single_workload_primary(),
+        annotated_inner_cr(
+            json!({}),
+            Some(json!({
+                "tag": "ghcr.io/acme/web:live",
+                "resolved": "ghcr.io/acme/web@sha256:abcd"
+            })),
+        ),
+    );
+    let out = registration_status_with(
+        &reported,
+        "shop-prod",
+        Some("web"),
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    let SelectedWorkload::Read { detail } = status.selected else {
+        panic!("the pick descends")
+    };
+    let CrFacts::Found { image, .. } = detail.cr else {
+        panic!("the CR was found")
+    };
+    assert_eq!(
+        image,
+        Some(ImageStatus {
+            tag: Some("ghcr.io/acme/web:live".into()),
+            resolved: Some("ghcr.io/acme/web@sha256:abcd".into()),
+        })
+    );
+    reported.assert_all_answered();
+
+    // `status.image` present but fieldless: the struct reports, the fields stay absent.
+    let bare = drill_replies(
+        single_workload_primary(),
+        annotated_inner_cr(json!({}), Some(json!({}))),
+    );
+    let out = registration_status_with(
+        &bare,
+        "shop-prod",
+        Some("web"),
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    let SelectedWorkload::Read { detail } = status.selected else {
+        panic!("the pick descends")
+    };
+    let CrFacts::Found { image, .. } = detail.cr else {
+        panic!("the CR was found")
+    };
+    assert_eq!(
+        image,
+        Some(ImageStatus {
+            tag: None,
+            resolved: None,
+        })
+    );
+    bare.assert_all_answered();
+
+    // No `status.image` at all (resolution opted out, or none yet): no image facts, and
+    // none invented.
+    let none = drill_replies(single_workload_primary(), inner_cr(Some("Ready")));
+    let out = registration_status_with(
+        &none,
+        "shop-prod",
+        Some("web"),
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    let SelectedWorkload::Read { detail } = status.selected else {
+        panic!("the pick descends")
+    };
+    let CrFacts::Found { image, .. } = detail.cr else {
+        panic!("the CR was found")
+    };
+    assert_eq!(image, None);
+    none.assert_all_answered();
+}
+
+#[test]
+fn the_new_facts_omit_url_and_credential_shaped_values_never_echoing_them() {
+    // The annotation map in a shape no kubectl answer carries — null, or a string —
+    // cannot be vouched for: the pin stays unavailable, never "not pinned".
+    for annotations in [json!(null), json!("annotations")] {
+        let broken = drill_replies(
+            single_workload_primary(),
+            annotated_inner_cr(annotations, None),
+        );
+        let out = registration_status_with(&broken, "shop-prod", Some("web"), "apps", false, &CancellationToken::new()).expect("the read");
+        let NamedRegistration::Found { status } = out else {
+            panic!("the registration is there")
+        };
+        let SelectedWorkload::Read { detail } = status.selected else {
+            panic!("the pick descends")
+        };
+        let CrFacts::Found { pin, .. } = detail.cr else {
+            panic!("the CR was found")
+        };
+        assert_eq!(pin, Some(ImagePin::Malformed), "{pin:?}");
+        broken.assert_all_answered();
+    }
+
+    // A pin value that is blank, or carries a URL/credential shape no image reference
+    // has, is omitted into the same unavailable — never echoed, never a pin. A
+    // scheme-less bare token in a registry authority (`userinfo@host.example/image`)
+    // is a login all the same: withheld, though it carries no colon.
+    for reference in [
+        "   ",
+        "https://ghcr.io/acme/web?token=tok",
+        "user:pass@ghcr.io/x",
+        "userinfo@host.example/image",
+        "name:secret@bare",
+    ] {
+        let shaped = drill_replies(
+            single_workload_primary(),
+            annotated_inner_cr(json!({ "apprafter.io/image-pin": reference }), None),
+        );
+        let out = registration_status_with(&shaped, "shop-prod", Some("web"), "apps", false, &CancellationToken::new()).expect("the read");
+        let NamedRegistration::Found { status } = out else {
+            panic!("the registration is there")
+        };
+        let SelectedWorkload::Read { detail } = status.selected else {
+            panic!("the pick descends")
+        };
+        let CrFacts::Found { pin, .. } = detail.cr else {
+            panic!("the CR was found")
+        };
+        assert_eq!(pin, Some(ImagePin::Malformed), "{reference}: {pin:?}");
+        shaped.assert_all_answered();
+    }
+
+    // Honest OCI references are carried VERBATIM, their `@` a digest separator and not
+    // a login: the short repository digests (`nginx@sha256:…`, `name:tag@sha256:…` — no
+    // authority at all), the canonical long repo digest, and a registry host WITH A
+    // PORT (`localhost:5000/x` is not a login).
+    for reference in [
+        "nginx@sha256:3f7a9c2e5b1d8f04a6c9e2b7d5f0813a4c6e9b2d5f8a1c4e7b0d3f6a9c2e5b18",
+        "acme/web:live@sha256:9c2f7e21b6a8d305f4e1c7b9a2d8e6f03b5c8a1d4e7f0b2c5d8e1a4b7c0d3f69",
+        "ghcr.io/acme/web@sha256:3f7a9c2e5b1d8f04a6c9e2b7d5f0813a4c6e9b2d5f8a1c4e7b0d3f6a9c2e5b18",
+        "localhost:5000/x/web@sha256:1234",
+    ] {
+        let carried = drill_replies(
+            single_workload_primary(),
+            annotated_inner_cr(json!({ "apprafter.io/image-pin": reference }), None),
+        );
+        let out = registration_status_with(&carried, "shop-prod", Some("web"), "apps", false, &CancellationToken::new()).expect("the read");
+        let NamedRegistration::Found { status } = out else {
+            panic!("the registration is there")
+        };
+        let SelectedWorkload::Read { detail } = status.selected else {
+            panic!("the pick descends")
+        };
+        let CrFacts::Found { pin, .. } = detail.cr else {
+            panic!("the CR was found")
+        };
+        assert_eq!(
+            pin,
+            Some(ImagePin::Pinned {
+                reference: reference.to_string(),
+            }),
+            "{reference}: {pin:?}"
+        );
+        carried.assert_all_answered();
+    }
+
+    // The image fields follow the same rule: a URL-shaped tag is omitted — the field is
+    // unreported, never the raw echo.
+    let url_tag = drill_replies(
+        single_workload_primary(),
+        annotated_inner_cr(json!({}), Some(json!({ "tag": "https://ghcr.io/x?token=1" }))),
+    );
+    let out = registration_status_with(&url_tag, "shop-prod", Some("web"), "apps", false, &CancellationToken::new()).expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    let SelectedWorkload::Read { detail } = status.selected else {
+        panic!("the pick descends")
+    };
+    let CrFacts::Found { image, .. } = detail.cr else {
+        panic!("the CR was found")
+    };
+    assert_eq!(
+        image,
+        Some(ImageStatus {
+            tag: None,
+            resolved: None,
+        }),
+        "{image:?}"
+    );
+    url_tag.assert_all_answered();
+
+    // And a revision fact: a URL-shaped "targetRevision" is omitted while the sync
+    // revision beside it rides verbatim — the guard omits one field, never the pair.
+    let url_target = drill_replies(
+        revisions_primary(Some("https://user:pass@example/acme/shop"), Some("abc123")),
+        inner_cr(Some("Ready")),
+    );
+    let out = registration_status_with(&url_target, "shop-prod", Some("web"), "apps", false, &CancellationToken::new()).expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    assert_eq!(status.target_revision, None);
+    assert_eq!(status.sync_revision.as_deref(), Some("abc123"));
+    url_target.assert_all_answered();
+}
+
+#[test]
+fn an_answer_without_these_facts_serializes_as_the_old_bytes() {
+    // A recorded answer that predates the readback's facts — the pin and image fields
+    // absent — serializes to exactly the old shape: recorded answers keep their bytes,
+    // and an absent pin stays unavailable, never "not pinned".
+    let cr = CrFacts::Found {
+        phase: Some("Ready".into()),
+        pin: None,
+        image: None,
+    };
+    assert_eq!(
+        serde_json::to_string(&cr).unwrap(),
+        r#"{"cr":"found","phase":"Ready"}"#
+    );
 }
 
 #[test]
@@ -1980,7 +2431,9 @@ fn partial_child_facts_survive_a_refused_child_read_either_way() {
                     name: "web".into(),
                 },
                 cr: CrFacts::Found {
-                    phase: Some("Ready".into())
+                    phase: Some("Ready".into()),
+                    pin: Some(ImagePin::NotPinned),
+                    image: None,
                 },
                 pods: PodFacts::Failed {
                     reason: KubeErrorKind::Forbidden
@@ -2416,6 +2869,8 @@ fn the_drill_in_types_carry_typescript_declarations() {
     assert_eq!(<CrFacts as TS>::name(&cfg), "CrFacts");
     assert_eq!(<WorkloadDetail as TS>::name(&cfg), "WorkloadDetail");
     assert_eq!(<SelectedWorkload as TS>::name(&cfg), "SelectedWorkload");
+    assert_eq!(<ImagePin as TS>::name(&cfg), "ImagePin");
+    assert_eq!(<ImageStatus as TS>::name(&cfg), "ImageStatus");
     // The wire, not the Rust type: camelCase fields, nullable unknowns, and the tagged
     // arms the desktop switches on.
     let wl = WorkloadRef::inline(&cfg);
@@ -2458,6 +2913,22 @@ fn the_drill_in_types_carry_typescript_declarations() {
         assert!(cr.contains(arm), "{arm} missing from {cr}");
     }
     assert!(cr.contains("phase: string | null"), "{cr}");
+    // WI-1120: the pin and image facts ride the found arm as OPTIONAL fields — absent on
+    // old answers, never defaulted to a word.
+    assert!(cr.contains("pin?: ImagePin"), "{cr}");
+    assert!(cr.contains("image?: ImageStatus"), "{cr}");
+    let pin = ImagePin::inline(&cfg);
+    for arm in ["pinned", "not_pinned", "malformed"] {
+        assert!(pin.contains(arm), "{arm} missing from {pin}");
+    }
+    assert!(pin.contains("reference: string"), "{pin}");
+    let image = ImageStatus::inline(&cfg);
+    assert!(image.contains("tag?: string"), "{image}");
+    assert!(image.contains("resolved?: string"), "{image}");
+    let status = RegistrationStatus::inline(&cfg);
+    // WI-1120: the two revisions, requested and synced, as separate optional facts.
+    assert!(status.contains("targetRevision?: string"), "{status}");
+    assert!(status.contains("syncRevision?: string"), "{status}");
 }
 
 // -------------------------------------------------------------------------------------------

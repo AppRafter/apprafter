@@ -2,10 +2,13 @@
 // One registration's own status page (WI-1058): the drill-in an Applications row opens —
 // the exact read `app status` answers for this name and this workload pick. The facts are
 // the typed answer's own, worded with the list's projection: the registration row, the
-// logical application label, the sibling registrations of the same application as the
-// scoped sibling list answered, the bundle's workloads, and — for the workload the read
-// carried — the exact inner CR's phase and the pods in the kubelet's own words (name,
-// readiness out of its own denominator, the waiting reason, the restart count).
+// logical application label, the requested Git revision beside the synced revision (kept
+// apart, WI-1120 — neither proves the other), the sibling registrations of the same
+// application as the scoped sibling list answered, the bundle's workloads, and — for the
+// workload the read carried — the exact inner CR's phase, its measured image-pin (pinned,
+// honestly not pinned, or unavailable; WI-1120) with the tracked tag and resolved digest
+// when reported, and the pods in the kubelet's own words (name, readiness out of its own
+// denominator, the waiting reason, the restart count).
 //
 // The read gates everything, as the list page does (B78): pending, rejected, the whole
 // ClusterReach, a reached `missing` (a no-match answer — never an error, never another
@@ -369,16 +372,58 @@ function NoChildRead({ why }: { why: NoPodRead }): ReactNode {
   }
 }
 
-/** The CR's own three answers, side by side with the pods' — one failing never costs the
- *  other its facts. */
+/** The CR's own answers, side by side with the pods' — one failing never costs the
+ *  other its facts. On a read CR (WI-1120) the pin annotation and the observed image
+ *  facts are said in their own measured words: a pin is the annotation's reference, a
+ *  whole CR without one is honestly not pinned, and everything else — an old answer, a
+ *  malformed annotation, an unreported tag — stays unavailable, never dressed up as
+ *  "not pinned" or as a digest that was never read. */
 function Cr({ cr }: { cr: CrFacts }): ReactNode {
   if (cr.cr === 'found') {
+    let pin: ReactNode;
+    if (cr.pin === undefined) {
+      pin = 'The read carried no pin facts, so the pin state is unavailable.';
+    } else {
+      switch (cr.pin.pin) {
+        case 'pinned':
+          pin = `The workload CR is pinned to ${cr.pin.reference} (its image-pin annotation).`;
+          break;
+        case 'not_pinned':
+          pin =
+            'The workload CR was read whole and carries no image-pin annotation: it is not pinned.';
+          break;
+        case 'malformed':
+          pin =
+            'The CR’s image-pin annotation is not a readable image reference, so the pin state is unavailable.';
+          break;
+        default: {
+          const rest: never = cr.pin;
+          pin = rest;
+        }
+      }
+    }
+    const tag = cr.image?.tag;
+    const resolved = cr.image?.resolved;
     return (
-      <p style={{ margin: 0 }} role="note">
-        {cr.phase === null
-          ? 'The inner Application CR was read; its status.phase is not written yet.'
-          : `The inner Application CR’s phase: ${cr.phase}.`}
-      </p>
+      <div style={{ display: 'grid', gap: 6 }}>
+        <p style={{ margin: 0 }} role="note">
+          {cr.phase === null
+            ? 'The inner Application CR was read; its status.phase is not written yet.'
+            : `The inner Application CR’s phase: ${cr.phase}.`}
+        </p>
+        <p style={{ margin: 0 }} role="note">
+          {pin}
+        </p>
+        {(tag !== undefined || resolved !== undefined) && (
+          <p style={{ margin: 0 }} role="note">
+            {tag !== undefined && resolved !== undefined
+              ? `The CR tracks ${tag}, resolved to ${resolved}.`
+              : tag !== undefined
+                ? `The CR tracks ${tag}; no resolved digest is reported.`
+                : `The CR’s resolved image: ${resolved}; no tracked tag is reported.`}
+          </p>
+        )}
+      </div>
     );
   }
   if (cr.cr === 'missing') {
@@ -531,6 +576,11 @@ function Found({
     { fact: 'Workloads', value: row.workloads === null ? UNMEASURED : String(row.workloads) },
     { fact: 'Repo', value: row.repo ?? UNMEASURED },
     { fact: 'Sync', value: row.sync ?? 'Unknown' },
+    // WI-1120: the two revisions the readback keeps apart — what the registration
+    // requests, and what Argo CD last synced. Absent is UNMEASURED, never the other
+    // field, and neither row reads as a deployment verdict.
+    { fact: 'Requested Git revision', value: answer.targetRevision ?? UNMEASURED },
+    { fact: 'Synced revision', value: answer.syncRevision ?? UNMEASURED },
     {
       fact: 'Health',
       value: healthWords(row.health),
@@ -552,6 +602,10 @@ function Found({
         onSort={keepSort}
         empty="The read named no facts."
       />
+      <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
+        The requested Git revision is what this registration asks for; the synced revision is what
+        Argo CD last applied. Neither proves the other.
+      </p>
       <section style={{ display: 'grid', gap: 8 }}>
         <h2 style={{ margin: 0, fontSize: 16 }}>Workloads of this registration</h2>
         <Workloads workloads={workloads} picked={picked} onChooseWorkload={onChooseWorkload} />

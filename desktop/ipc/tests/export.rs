@@ -1437,6 +1437,66 @@ fn export_app_remove_wire_selective() {
     }
 }
 
+/// The selective committed writer for the status readback's widened facts (WI-1120) —
+/// the same safe seam as the writers above, never the unfiltered suite: it renders the
+/// whole surface into an owned tempdir and writes ONLY the four files the readback's
+/// projection touches — the two widened answers (`RegistrationStatus.ts`, `CrFacts.ts`)
+/// and the two new pin/image types their closure renders (`ImagePin.ts`,
+/// `ImageStatus.ts`) — over the committed tree, then verifies exactly those files
+/// against the render. No command registry file is approved: the readback adds no
+/// command, provider, read or query, so `commands.ts` must not move. Every written byte
+/// is a rendered byte; nothing is hand-authored, and no other working file is read for
+/// comparison or written.
+#[test]
+fn export_app_status_wire_selective() {
+    let _serial = writes();
+    let tmp = tempfile::tempdir().unwrap();
+    let files = render_into(tmp.path());
+
+    let dest = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("src/ipc/generated");
+    let approved: &[&Path] = &[
+        Path::new("RegistrationStatus.ts"),
+        Path::new("CrFacts.ts"),
+        Path::new("ImagePin.ts"),
+        Path::new("ImageStatus.ts"),
+    ];
+    // The render carries every approved output.
+    for output in approved {
+        assert!(files.contains(*output), "{}: missing from the render", output.display());
+    }
+
+    // The approved outputs are written only when they differ from the
+    // committed bytes — a new type file may not exist yet, in which case it
+    // is simply written; an existing one is never rewritten when it already
+    // matches. Every other working file is left exactly as it is.
+    for output in approved {
+        let rendered = fs::read(tmp.path().join(output)).unwrap();
+        let committed = fs::read(dest.join(output)).unwrap_or_default();
+        if rendered != committed {
+            if let Some(parent) = dest.join(output).parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::copy(tmp.path().join(output), dest.join(output)).unwrap();
+        }
+    }
+
+    // Exactly the approved files are verified against the render, and
+    // nothing else is asserted about the tree.
+    for output in approved {
+        let rendered = fs::read(tmp.path().join(output)).unwrap();
+        let written = fs::read(dest.join(output)).unwrap();
+        assert_eq!(
+            rendered,
+            written,
+            "{}: committed bytes differ from the render",
+            output.display()
+        );
+    }
+}
+
 /// The selective committed writer for the Restart wire (WI-1110) — the same
 /// safe seam as the writer above, never the unfiltered suite: it renders
 /// the whole surface into an owned tempdir and writes ONLY the regenerated

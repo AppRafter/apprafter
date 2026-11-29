@@ -28,6 +28,8 @@ import { CORE_ERROR_CODES } from '../generated/core-errors';
 import { DESKTOP_ERROR_CODES } from '../generated/errors';
 import { INBOX_CHANGED, PULSE_CHANGED } from '../generated/events';
 import { D5_FIXTURES } from '../generated/fixtures/d5-reports';
+import type { ImagePin } from '../generated/ImagePin';
+import type { ImageStatus } from '../generated/ImageStatus';
 import type { InboxId } from '../generated/InboxId';
 import type { InboxItem } from '../generated/InboxItem';
 import type { LocalScaffoldArgs } from '../generated/LocalScaffoldArgs';
@@ -393,6 +395,11 @@ interface DemoRegistration {
   readonly workloads: WorkloadRef[];
   /** The application's other per-environment registrations, as the scope answered. */
   readonly siblings: SiblingFacts;
+  /** The requested Git revision (`spec.source.targetRevision`), when the demo records one
+   *  (WI-1120) — held beside, never folded into, `syncRevision`. */
+  readonly targetRevision?: string;
+  /** The observed sync revision (`status.sync.revision`), when the demo records one. */
+  readonly syncRevision?: string;
 }
 
 const REGISTRATIONS: Record<string, Record<string, DemoRegistration>> = {
@@ -406,7 +413,9 @@ const REGISTRATIONS: Record<string, Record<string, DemoRegistration>> = {
       ],
       siblings: { siblings: 'listed', rows: [] },
     },
-    // Three workloads, same rule; the pods show a crash-looping container.
+    // Three workloads, same rule; the pods show a crash-looping container. This
+    // registration also carries the WI-1120 readback facts: the revision it requests
+    // beside the one Argo CD last synced, and its `api` workload CR pinned (below).
     'api-prod': {
       application: 'api',
       workloads: [
@@ -415,6 +424,8 @@ const REGISTRATIONS: Record<string, Record<string, DemoRegistration>> = {
         { namespace: 'api', name: 'api-cron' },
       ],
       siblings: { siblings: 'listed', rows: [] },
+      targetRevision: 'main',
+      syncRevision: '1a2b3c4d5e6f70819a2b3c4d5e6f70819a2b3c4d',
     },
     // The legacy unlabelled registration, nothing synced: the drill-in answers
     // `not_synced` and the siblings answer `unlabelled` — no scope asked.
@@ -449,10 +460,29 @@ const PODS: Record<string, PodFact[]> = {
   ],
 };
 
+/**
+ * The drill-in's per-workload CR facts beyond the phase (WI-1120): the image-pin
+ * annotation and the observed image facts, only where the demo records them. A workload
+ * this table does not name answers exactly the old CR shape — absent facts unavailable,
+ * never "not pinned".
+ */
+const CR_FACTS: Partial<Record<string, { pin?: ImagePin; image?: ImageStatus }>> = {
+  api: {
+    pin: {
+      pin: 'pinned',
+      reference: 'ghcr.io/apprafter-demo/api@sha256:5f8a1c4e7b0d3f6a9c2e5b18d4f7a0c3e6b9d2f5',
+    },
+    image: {
+      tag: 'ghcr.io/apprafter-demo/api:live',
+      resolved: 'ghcr.io/apprafter-demo/api@sha256:5f8a1c4e7b0d3f6a9c2e5b18d4f7a0c3e6b9d2f5',
+    },
+  },
+};
+
 /** The drill-in's two child reads for one known workload ref (WI-1056's shape). */
 const workloadDetail = (ref: WorkloadRef): WorkloadDetail => ({
   workload: structuredClone(ref),
-  cr: { cr: 'found', phase: 'Ready' },
+  cr: { cr: 'found', phase: 'Ready', ...(CR_FACTS[ref.name] ?? {}) },
   pods: { kind: 'listed', pods: structuredClone(PODS[ref.name] ?? []) },
 });
 
@@ -496,6 +526,10 @@ const registrationAnswer = (
       application: demo.application,
       workloads: structuredClone(demo.workloads),
       siblings: structuredClone(demo.siblings),
+      // The WI-1120 readback's revision facts, carried only where the demo records them —
+      // the registrations without keep the exact old answer shape.
+      ...(demo.targetRevision !== undefined && { targetRevision: demo.targetRevision }),
+      ...(demo.syncRevision !== undefined && { syncRevision: demo.syncRevision }),
       selected,
     },
   };

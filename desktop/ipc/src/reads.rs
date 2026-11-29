@@ -580,6 +580,10 @@ mod tests {
                     name: "web".into(),
                 }],
                 siblings: SiblingFacts::Unlabelled,
+                // WI-1120 literals: the echo's answer predates the revision/pin facts —
+                // absent, unavailable, and serialized exactly as the old bytes.
+                target_revision: None,
+                sync_revision: None,
                 selected: SelectedWorkload::Read {
                     detail: WorkloadDetail {
                         workload: WorkloadRef {
@@ -588,6 +592,8 @@ mod tests {
                         },
                         cr: CrFacts::Found {
                             phase: Some("Ready".into()),
+                            pin: None,
+                            image: None,
                         },
                         pods: PodFacts::Failed {
                             reason: KubeErrorKind::Unreachable,

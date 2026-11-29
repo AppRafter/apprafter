@@ -51,7 +51,8 @@ const WORKLOADS: WorkloadRef[] = [
 
 /** A found answer: the registration facts, the label, the bundle, and the carried child.
  *  `application` is honoured as given — `null` is the legacy unlabelled case, `undefined`
- *  falls back to the labelled default. */
+ *  falls back to the labelled default. The WI-1120 revision facts ride only where given:
+ *  an override left out keeps the old answer's shape (the fact is absent, unavailable). */
 function found(
   selected: RegistrationStatus['selected'],
   overrides: Partial<{
@@ -59,6 +60,8 @@ function found(
     application: string | null;
     workloads: WorkloadRef[];
     siblings: RegistrationStatus['siblings'];
+    targetRevision: string;
+    syncRevision: string;
   }> = {},
 ): NamedRegistration {
   return {
@@ -68,6 +71,10 @@ function found(
       application: 'application' in overrides ? (overrides.application as string | null) : 'web',
       workloads: overrides.workloads ?? WORKLOADS,
       siblings: overrides.siblings ?? { siblings: 'listed', rows: [] },
+      ...(overrides.targetRevision !== undefined && {
+        targetRevision: overrides.targetRevision,
+      }),
+      ...(overrides.syncRevision !== undefined && { syncRevision: overrides.syncRevision }),
       selected,
     },
   };
@@ -568,6 +575,134 @@ describe('AppStatusScreen — the found answer’s own facts', () => {
     // The other pick is still a real ask.
     await user.click(screen.getByRole('button', { name: 'Read web-worker' }));
     expect(onChooseWorkload).toHaveBeenCalledWith('web-worker');
+  });
+});
+
+describe('AppStatusScreen — the readback’s revision and pin facts (WI-1120)', () => {
+  test('the requested Git revision and the synced revision are two rows, kept apart; absent is unmeasured', () => {
+    renderStatus(
+      readOf(
+        found({ selected: 'not_requested' }, { targetRevision: 'main', syncRevision: 'abc123' }),
+      ),
+    );
+    const facts = screen.getByRole('table', { name: 'Registration facts of web-prod' });
+    expect(within(facts).getByText('main')).toBeDefined();
+    expect(within(facts).getByText('abc123')).toBeDefined();
+    expect(
+      screen.getByText(
+        'The requested Git revision is what this registration asks for; the synced revision is what Argo CD last applied. Neither proves the other.',
+      ),
+    ).toBeDefined();
+  });
+
+  test('an old answer without the revision facts shows the unmeasured dash, never a verdict', () => {
+    renderStatus(readOf(found({ selected: 'not_requested' })));
+    const facts = screen.getByRole('table', { name: 'Registration facts of web-prod' });
+    const rows = within(facts).getAllByRole('row');
+    // The two new rows are there and both read the unmeasured dash.
+    expect(
+      rows.some((row) => row.textContent === 'Requested Git revision—'),
+      JSON.stringify(rows.map((row) => row.textContent)),
+    ).toBe(true);
+    expect(
+      rows.some((row) => row.textContent === 'Synced revision—'),
+      JSON.stringify(rows.map((row) => row.textContent)),
+    ).toBe(true);
+  });
+
+  test('a pinned CR names the pin reference and the tracked tag beside the resolved digest', () => {
+    renderStatus(
+      readOf(
+        found({
+          selected: 'read',
+          detail: {
+            workload: { namespace: 'web', name: 'web' },
+            cr: {
+              cr: 'found',
+              phase: 'Ready',
+              pin: { pin: 'pinned', reference: 'ghcr.io/acme/web@sha256:abc' },
+              image: {
+                tag: 'ghcr.io/acme/web:live',
+                resolved: 'ghcr.io/acme/web@sha256:abc',
+              },
+            },
+            pods: { kind: 'listed', pods: [] },
+          },
+        }),
+      ),
+    );
+    expect(
+      screen.getByText(
+        'The workload CR is pinned to ghcr.io/acme/web@sha256:abc (its image-pin annotation).',
+      ),
+    ).toBeDefined();
+    expect(
+      screen.getByText(
+        'The CR tracks ghcr.io/acme/web:live, resolved to ghcr.io/acme/web@sha256:abc.',
+      ),
+    ).toBeDefined();
+  });
+
+  test('a measured no pin is said, a malformed annotation and an old answer stay unavailable', () => {
+    // Measured absence: the CR answered whole without the annotation.
+    renderStatus(
+      readOf(
+        found({
+          selected: 'read',
+          detail: {
+            workload: { namespace: 'web', name: 'web' },
+            cr: { cr: 'found', phase: 'Ready', pin: { pin: 'not_pinned' } },
+            pods: { kind: 'listed', pods: [] },
+          },
+        }),
+      ),
+    );
+    expect(
+      screen.getByText(
+        'The workload CR was read whole and carries no image-pin annotation: it is not pinned.',
+      ),
+    ).toBeDefined();
+    // No image facts reported: no image line at all.
+    expect(screen.queryByText(/The CR tracks /)).toBeNull();
+  });
+
+  test('a malformed pin annotation is unavailable, never “not pinned”', () => {
+    renderStatus(
+      readOf(
+        found({
+          selected: 'read',
+          detail: {
+            workload: { namespace: 'web', name: 'web' },
+            cr: { cr: 'found', phase: 'Ready', pin: { pin: 'malformed' } },
+            pods: { kind: 'listed', pods: [] },
+          },
+        }),
+      ),
+    );
+    expect(
+      screen.getByText(
+        'The CR’s image-pin annotation is not a readable image reference, so the pin state is unavailable.',
+      ),
+    ).toBeDefined();
+  });
+
+  test('an old CR answer without pin facts says so, never a pin verdict', () => {
+    renderStatus(
+      readOf(
+        found({
+          selected: 'read',
+          detail: {
+            workload: { namespace: 'web', name: 'web' },
+            // The pre-WI-1120 shape: no pin field on the wire at all.
+            cr: { cr: 'found', phase: 'Ready' },
+            pods: { kind: 'listed', pods: [] },
+          },
+        }),
+      ),
+    );
+    expect(
+      screen.getByText('The read carried no pin facts, so the pin state is unavailable.'),
+    ).toBeDefined();
   });
 });
 

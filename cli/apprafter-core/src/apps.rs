@@ -828,6 +828,47 @@ pub enum SiblingFacts {
     Unlabelled,
 }
 
+/// The selected workload CR's image-pin annotation (`apprafter.io/image-pin`), as the
+/// CR itself answers (WI-1120). The three answers stay distinct: a pin is the
+/// annotation's reference verbatim; a read CR without the annotation is a MEASURED
+/// not-pinned, never a read failure dressed up; and an annotation whose value is not a
+/// string leaves the pin state unavailable — never "not pinned".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "pin", rename_all = "snake_case")]
+pub enum ImagePin {
+    /// The CR carries the annotation; `reference` is its value, verbatim.
+    Pinned {
+        /// The pinned image reference the annotation holds, verbatim.
+        reference: String,
+    },
+    /// The CR was successfully read whole and carries no such annotation — a measured
+    /// absence, never invented and never a refusal.
+    NotPinned,
+    /// The annotation's value is not a string, so its shape is unreadable: the pin state
+    /// is unavailable, never "not pinned".
+    Malformed,
+}
+
+/// The selected workload CR's observed image facts (`status.image`), when the operator
+/// reports them (WI-1120): the tag the CR tracks and the resolved reference the operator
+/// last resolved it to, both verbatim. Each absent field is unreported (`imagePolicy
+/// resolve: off`, or no resolution yet) — unavailable, never invented.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ImageStatus {
+    /// The CR's `status.image.tag`, verbatim — the tracked tag it deploys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub tag: Option<String>,
+    /// The CR's `status.image.resolved`, verbatim — the resolved image reference
+    /// (`repo@sha256:…`) the tag last resolved to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub resolved: Option<String>,
+}
+
 /// The selected workload's own AppRafter `Application` CR (`application.apprafter.io`),
 /// read by its EXACT inner name in its resolved namespace (WI-1056).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -836,10 +877,22 @@ pub enum SiblingFacts {
 pub enum CrFacts {
     /// The CR is there. `phase` is the operator's `status.phase`, verbatim — `None` when
     /// the CR has not been given one yet, a fact and never an invented word. No other
-    /// field of the CR rides along.
+    /// field of the CR rides along. WI-1120 projects the same object's image-pin
+    /// annotation ([`ImagePin`]) and observed image facts ([`ImageStatus`]): a live read
+    /// always measures the pin (the CR it read is whole), while `pin: None` is the
+    /// OLDER answer's shape — an answer recorded before these facts existed — and stays
+    /// unavailable, never "not pinned".
     Found {
         /// The CR's `status.phase`, verbatim.
         phase: Option<String>,
+        /// The CR's image-pin annotation, measured ([`ImagePin`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        pin: Option<ImagePin>,
+        /// The CR's observed image facts ([`ImageStatus`]), when reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        image: Option<ImageStatus>,
     },
     /// No CR by that exact inner name in that namespace. The pods read still answers
     /// independently ([`SelectedWorkload::Read`] carries both).
@@ -920,6 +973,18 @@ pub struct RegistrationStatus {
     /// scope exactly: [`REGISTRATIONS_MANAGED`] + the project filter, matched by the
     /// application label, the selected registration excluded, cluster list order.
     pub siblings: SiblingFacts,
+    /// The registration's requested Git revision (`spec.source.targetRevision`),
+    /// verbatim — what the operator asked Argo CD to sync (WI-1120). A rollback patch
+    /// writes exactly this field; it is a REQUEST, never evidence of what synced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub target_revision: Option<String>,
+    /// The registration's observed sync revision (`status.sync.revision`), verbatim —
+    /// what Argo CD last synced (WI-1120). Held beside [`Self::target_revision`], never
+    /// folded into it: neither revision proves the other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub sync_revision: Option<String>,
     /// Whether the drill-in descended into a workload, and what it read there
     /// ([`SelectedWorkload`]). [`registration_with`] — the primary-and-siblings read —
     /// reports [`SelectedWorkload::NotRequested`] here: it was not asked to drill in.
@@ -1039,6 +1104,14 @@ pub fn registration_with(
             application,
             workloads: workload_refs(&app),
             siblings,
+            // The same GET's two revisions, projected as the two distinct facts they are
+            // (WI-1120): what the registration requests, and what Argo CD last synced —
+            // one read, never one standing in for the other. [`honest_ref`] keeps a
+            // URL-shaped "revision" from being echoed.
+            target_revision: string_at(&app, "/spec/source/targetRevision")
+                .and_then(|rev| honest_ref(&rev)),
+            sync_revision: string_at(&app, "/status/sync/revision")
+                .and_then(|rev| honest_ref(&rev)),
             selected: SelectedWorkload::NotRequested,
         }),
     })
@@ -1130,6 +1203,73 @@ fn pods_facts_with(
     }
 }
 
+/// The pin annotation's three answers off one already-read CR ([`ImagePin`], WI-1120).
+/// Measured absence is exactly: no annotations map at all, or a map with no pin key —
+/// the CR was read whole, so the absence is a fact. Everything else keeps the pin state
+/// unavailable, never "not pinned": a map PRESENT in another shape (null, string,
+/// array), a pin value that is not a string, and a string that is blank or carries a
+/// URL/credential shape no image reference has.
+fn image_pin_facts(cr: &Value) -> ImagePin {
+    let annotations = match cr.pointer("/metadata/annotations") {
+        None => return ImagePin::NotPinned,
+        Some(Value::Object(map)) => map,
+        Some(_) => return ImagePin::Malformed,
+    };
+    match annotations.get("apprafter.io/image-pin") {
+        None => ImagePin::NotPinned,
+        Some(Value::String(reference)) => match honest_ref(reference) {
+            Some(reference) => ImagePin::Pinned { reference },
+            None => ImagePin::Malformed,
+        },
+        Some(_) => ImagePin::Malformed,
+    }
+}
+
+/// The already-read CR's observed image facts ([`ImageStatus`], WI-1120): the tracked tag
+/// and the resolved reference, verbatim, when the operator reports them at all — an
+/// absent `status.image` reports no image facts, never an invented one.
+fn image_status_facts(cr: &Value) -> Option<ImageStatus> {
+    cr.pointer("/status/image").map(|_| ImageStatus {
+        tag: string_at(cr, "/status/image/tag").and_then(|tag| honest_ref(&tag)),
+        resolved: string_at(cr, "/status/image/resolved").and_then(|r| honest_ref(&r)),
+    })
+}
+
+/// The honest string a new status fact may carry (WI-1120): the value verbatim, but only
+/// when its shape is a plain reference — an OCI image reference (registry host, optional
+/// port, `repo@sha256:…`) or a Git revision. A value carrying a URL scheme, userinfo, a
+/// query, a fragment or whitespace is not echoed: the read omits it — unavailable —
+/// rather than forwarding something credential-shaped. Pure.
+fn honest_ref(value: &str) -> Option<String> {
+    if value.is_empty()
+        || value.chars().any(char::is_whitespace)
+        || value.contains("://")
+        || value.contains('?')
+        || value.contains('#')
+    {
+        return None;
+    }
+    // The login boundary. With a registry authority — anything BEFORE the first `/` —
+    // an `@` there is a login marker whatever it carries (`user:pass@ghcr.io/x`, and a
+    // scheme-less bare token `userinfo@host.example/image` too): refused. A registry
+    // port (`localhost:5000/x`) keeps its colon. WITHOUT a `/` there is no authority at
+    // all, so the `@` is a digest separator — the short repository digests
+    // `nginx@sha256:…` and `name:tag@sha256:…` carry verbatim — refused only as a
+    // password slot, a colon BEFORE an `@` whose tail carries no `sha256:` digest.
+    match value.split_once('/') {
+        Some((authority, _)) if authority.contains('@') => return None,
+        None => {
+            if let Some((before, tail)) = value.rsplit_once('@') {
+                if before.contains(':') && !tail.contains("sha256:") {
+                    return None;
+                }
+            }
+        }
+        _ => {}
+    }
+    Some(value.to_string())
+}
+
 /// The selected workload's own AppRafter `Application` CR, by EXACT inner name in its
 /// resolved namespace — the first child read of [`registration_status_with`].
 fn cr_facts_with(
@@ -1146,10 +1286,14 @@ fn cr_facts_with(
         },
         cancel,
     ) {
-        // The operator's `status.phase`, verbatim — None when the CR carries none. No
-        // other field rides along, and nothing is inferred from Argo's verdict.
+        // The operator's `status.phase`, verbatim — None when the CR carries none. The
+        // pin annotation and the observed image facts are projected from the SAME
+        // object (WI-1120); no other field rides along, and nothing is inferred from
+        // Argo's verdict.
         Ok(Some(cr)) => Ok(CrFacts::Found {
             phase: string_at(&cr, "/status/phase"),
+            pin: Some(image_pin_facts(&cr)),
+            image: image_status_facts(&cr),
         }),
         Ok(None) => Ok(CrFacts::Missing),
         Err(e @ CoreError::Cancelled) => Err(e),

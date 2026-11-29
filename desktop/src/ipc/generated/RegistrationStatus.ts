@@ -41,6 +41,18 @@ workloads: Array<WorkloadRef>,
  */
 siblings: SiblingFacts, 
 /**
+ * The registration's requested Git revision (`spec.source.targetRevision`),
+ * verbatim — what the operator asked Argo CD to sync (WI-1120). A rollback patch
+ * writes exactly this field; it is a REQUEST, never evidence of what synced.
+ */
+targetRevision?: string, 
+/**
+ * The registration's observed sync revision (`status.sync.revision`), verbatim —
+ * what Argo CD last synced (WI-1120). Held beside [`Self::target_revision`], never
+ * folded into it: neither revision proves the other.
+ */
+syncRevision?: string, 
+/**
  * Whether the drill-in descended into a workload, and what it read there
  * ([`SelectedWorkload`]). [`registration_with`] — the primary-and-siblings read —
  * reports [`SelectedWorkload::NotRequested`] here: it was not asked to drill in.

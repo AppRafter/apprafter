@@ -408,6 +408,10 @@ fn echo_status(registration: &str) -> RegistrationStatus {
         application: Some(registration.to_string()),
         workloads: Vec::new(),
         siblings: apprafter_core::apps::SiblingFacts::Unlabelled,
+        // The echo carries none of the WI-1120 readback facts — the literals stay the
+        // old answer's shape, absent facts unavailable.
+        target_revision: None,
+        sync_revision: None,
         selected: apprafter_core::apps::SelectedWorkload::NotRequested,
     }
 }
