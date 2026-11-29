@@ -17,10 +17,10 @@
 // where none ran. Back and the workload picker are real controls the host wires: the picker
 // asks the wire again with that exact pick (a new identity), it claims nothing itself.
 // No query, no effect, no transport, no clock of its own; the optional `liveControl` is a
-// header slot the host injects, and the optional `logs`, `open`, `remove` and `restart`
-// wirings are the host's sections — Remove (WI-1098) renders its choices-before-review and
-// Restart (WI-1107) its explicit workload/bundle asks, only on this Found body, from the
-// read's own facts.
+// header slot the host injects, and the optional `logs`, `open`, `remove`, `restart` and
+// `rollback` wirings are the host's sections — Remove (WI-1098) renders its
+// choices-before-review, Restart (WI-1107) its explicit workload/bundle asks, and Rollback
+// (WI-1113) its revision-or-digest ask, only on this Found body, from the read's own facts.
 import type { ReactNode } from 'react';
 import { Button } from '../../components/Button';
 import { type DataColumn, DataTable, type SortState } from '../../components/DataTable';
@@ -50,6 +50,7 @@ import { AppOpenPanel } from './AppOpenPanel';
 import { envCell, healthTone, healthWords, UNMEASURED } from './AppsScreen';
 import { AppRemoveSection, type AppRemoveWiring } from './remove/AppRemove';
 import { AppRestartSection, type AppRestartWiring } from './restart/AppRestart';
+import { AppRollbackSection, type AppRollbackWiring } from './rollback/AppRollback';
 
 export interface AppStatusScreenProps {
   /** The read target's name, for the access panels' titles. */
@@ -116,6 +117,15 @@ export interface AppStatusScreenProps {
    * rendered without it), no Restart section exists at all: no dead action is advertised.
    */
   readonly restart?: AppRestartWiring;
+  /**
+   * The Rollback section's wiring, the host owns (WI-1113): the one real review callback the
+   * owning route supplies once the native rollback port lands. The section renders only on
+   * the Found body — a reached read of a found, named registration — and never where the
+   * page's workload pick has gone stale (a stale child selection is never widened to the
+   * whole registration). Absent (a screen rendered without it), no Rollback section exists
+   * at all: no dead action is advertised.
+   */
+  readonly rollback?: AppRollbackWiring;
 }
 
 /** The CLI's classified why, as one honest phrase — no reclassification, no invention. */
@@ -496,6 +506,7 @@ function Found({
   open,
   remove,
   restart,
+  rollback,
 }: {
   answer: RegistrationStatus;
   picked: string | null;
@@ -504,6 +515,7 @@ function Found({
   open: AppOpenPanelWiring | undefined;
   remove: AppRemoveWiring | undefined;
   restart: AppRestartWiring | undefined;
+  rollback: AppRollbackWiring | undefined;
 }): ReactNode {
   const { row, application, workloads, siblings, selected } = answer;
   const podNames =
@@ -578,6 +590,20 @@ function Found({
           workloads={workloads}
           picked={picked}
           wiring={restart}
+        />
+      )}
+      {/* Rollback asks exactly what the read's own facts name (WI-1113): the row's real
+          metadata.name is the registration, the bundle's reported workloads are the only
+          child selections offered, and a stale pick hides the section rather than widening.
+          Unlike Restart, the section stands even where no workloads are reported: an
+          explicit whole-registration Git revision needs no workload inventory, and the
+          dialog never claims a zero count for an inventory it does not know. */}
+      {rollback !== undefined && row.name !== null && (
+        <AppRollbackSection
+          registration={row.name}
+          workloads={workloads}
+          picked={picked}
+          wiring={rollback}
         />
       )}
       {/* Remove is the last section and only where the read's own facts name a registration:
@@ -662,6 +688,7 @@ function Body(props: AppStatusScreenProps): ReactNode {
       open={props.open}
       remove={props.remove}
       restart={props.restart}
+      rollback={props.rollback}
     />
   );
 }

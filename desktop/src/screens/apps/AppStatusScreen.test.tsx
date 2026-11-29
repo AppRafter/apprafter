@@ -959,3 +959,371 @@ describe('AppStatusScreen — the Restart choices before the review (WI-1107)', 
     expect(screen.queryByRole('button', { name: /^Restart/ })).toBeNull();
   });
 });
+
+describe('AppStatusScreen — the Rollback choices before the review (WI-1113)', () => {
+  /** The registration's own name differs from every workload it deploys: a rollback ask that
+   *  derived a workload from the name could only ever answer wrong, so the asks below must
+   *  carry the read's own workload names — and the whole-registration asks must carry none. */
+  const ROLLBACK_WORKLOADS: WorkloadRef[] = [
+    { namespace: 'web', name: 'web' },
+    { namespace: 'web', name: 'web-worker' },
+  ];
+  const DIGEST = `sha256:${'a'.repeat(64)}`;
+
+  /** A found answer with the given pick actually carried and read, over the given bundle. */
+  const withPick = (
+    pick: string,
+    workloads: WorkloadRef[] = ROLLBACK_WORKLOADS,
+  ): NamedRegistration =>
+    found(
+      {
+        selected: 'read',
+        detail: {
+          workload: { namespace: 'web', name: pick },
+          cr: { cr: 'found', phase: 'Ready' },
+          pods: { kind: 'listed', pods: [] },
+        },
+      },
+      { workloads },
+    );
+
+  test('without a real callback wired there is no rollback control anywhere', () => {
+    renderStatus(readOf(withPick('web-worker')));
+    expect(screen.queryByRole('heading', { name: 'Roll back' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Roll back…' })).toBeNull();
+  });
+
+  test('missing, unreachable, and no-report answers show no rollback even wired', () => {
+    const wired: AppStatusScreenProps['rollback'] = { onReview: mock() };
+    const answers: AppStatusScreenProps['read'][] = [
+      readOf({ registration: 'missing' }),
+      readOf(null, pack.reaches.unreachable),
+      readOf(null),
+    ];
+    for (const read of answers) {
+      const view = render(
+        <AppStatusScreen
+          target="prod-eu"
+          registration="web-prod"
+          workload="web"
+          lastContact={CONTACT}
+          now={NOW}
+          actions={actions()}
+          read={read}
+          fetching={false}
+          polling={false}
+          lastReadAt={pack.at}
+          refreshOpen={false}
+          onBack={mock()}
+          onChooseWorkload={mock()}
+          rollback={wired}
+        />,
+      );
+      expect(view.queryByRole('heading', { name: 'Roll back' })).toBeNull();
+      expect(view.queryByRole('button', { name: 'Roll back…' })).toBeNull();
+      view.unmount();
+    }
+  });
+
+  test('the defaults are the whole registration to its previous state, handed over once', async () => {
+    const onReview = mock();
+    const user = userEvent.setup();
+    renderStatus(readOf(withPick('web')), { workload: 'web', rollback: { onReview } });
+    await user.click(screen.getByRole('button', { name: 'Roll back…' }));
+    const dialog = screen.getByRole('dialog', { name: 'Roll back web-prod' });
+    expect(
+      (
+        within(dialog).getByRole('radio', {
+          name: 'The whole registration (web-prod)',
+        }) as HTMLInputElement
+      ).checked,
+    ).toBe(true);
+    expect(
+      (
+        within(dialog).getByRole('radio', {
+          name: 'The previous state (no revision given)',
+        }) as HTMLInputElement
+      ).checked,
+    ).toBe(true);
+    await user.click(within(dialog).getByRole('button', { name: 'Review rollback' }));
+    expect(onReview).toHaveBeenCalledTimes(1);
+    expect(onReview).toHaveBeenCalledWith({
+      registration: 'web-prod',
+      scope: { scope: 'registration' },
+      target: { to: 'previous' },
+    });
+    // Handed over: the dialog is gone, and the owner — not this page — reviews next.
+    expect(screen.queryByRole('dialog', { name: 'Roll back web-prod' })).toBeNull();
+  });
+
+  test('an explicit Git revision for the whole registration names the registration, never a workload', async () => {
+    const onReview = mock();
+    const user = userEvent.setup();
+    renderStatus(readOf(withPick('web')), { workload: 'web', rollback: { onReview } });
+    await user.click(screen.getByRole('button', { name: 'Roll back…' }));
+    const dialog = screen.getByRole('dialog', { name: 'Roll back web-prod' });
+    await user.click(
+      within(dialog).getByRole('radio', { name: 'A specific revision or image digest' }),
+    );
+    await user.type(within(dialog).getByLabelText('Revision or digest'), 'v1.2.3');
+    await user.click(within(dialog).getByRole('button', { name: 'Review rollback' }));
+    expect(onReview).toHaveBeenCalledTimes(1);
+    expect(onReview).toHaveBeenCalledWith({
+      registration: 'web-prod',
+      scope: { scope: 'registration' },
+      target: { to: 'explicit', value: 'v1.2.3' },
+    });
+    // Exactly the identity above: no workload, no namespace, no computed image reference.
+    expect(onReview).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        scope: { scope: 'workload', workload: expect.anything() },
+      }),
+    );
+  });
+
+  test('previous for a selected workload: the ask names that exact workload', async () => {
+    const onReview = mock();
+    const user = userEvent.setup();
+    renderStatus(readOf(withPick('web-worker')), {
+      workload: 'web-worker',
+      rollback: { onReview },
+    });
+    await user.click(screen.getByRole('button', { name: 'Roll back…' }));
+    const dialog = screen.getByRole('dialog', { name: 'Roll back web-prod' });
+    await user.click(within(dialog).getByRole('radio', { name: 'Only workload web-worker' }));
+    await user.click(within(dialog).getByRole('button', { name: 'Review rollback' }));
+    expect(onReview).toHaveBeenCalledTimes(1);
+    expect(onReview).toHaveBeenCalledWith({
+      registration: 'web-prod',
+      scope: { scope: 'workload', workload: 'web-worker' },
+      target: { to: 'previous' },
+    });
+  });
+
+  test('an explicit digest in a bundle pins exactly the selected workload', async () => {
+    const onReview = mock();
+    const user = userEvent.setup();
+    renderStatus(readOf(withPick('web')), { workload: 'web', rollback: { onReview } });
+    await user.click(screen.getByRole('button', { name: 'Roll back…' }));
+    const dialog = screen.getByRole('dialog', { name: 'Roll back web-prod' });
+    await user.click(within(dialog).getByRole('radio', { name: 'Only workload web' }));
+    await user.click(
+      within(dialog).getByRole('radio', { name: 'A specific revision or image digest' }),
+    );
+    await user.type(within(dialog).getByLabelText('Revision or digest'), DIGEST);
+    await user.click(within(dialog).getByRole('button', { name: 'Review rollback' }));
+    expect(onReview).toHaveBeenCalledTimes(1);
+    expect(onReview).toHaveBeenCalledWith({
+      registration: 'web-prod',
+      scope: { scope: 'workload', workload: 'web' },
+      target: { to: 'explicit', value: DIGEST },
+    });
+    // The digest rides as typed — never widened to the registration, never rewritten into
+    // a composed image reference.
+    expect(onReview).not.toHaveBeenCalledWith({
+      registration: 'web-prod',
+      scope: { scope: 'registration' },
+      target: { to: 'explicit', value: DIGEST },
+    });
+  });
+
+  test('a blank explicit value is no submission at all — never the previous state', async () => {
+    const onReview = mock();
+    const user = userEvent.setup();
+    renderStatus(readOf(withPick('web')), { workload: 'web', rollback: { onReview } });
+    await user.click(screen.getByRole('button', { name: 'Roll back…' }));
+    const dialog = screen.getByRole('dialog', { name: 'Roll back web-prod' });
+    await user.click(
+      within(dialog).getByRole('radio', { name: 'A specific revision or image digest' }),
+    );
+    await user.type(within(dialog).getByLabelText('Revision or digest'), '   ');
+    expect(within(dialog).getByText(/never read as the previous state/)).toBeDefined();
+    const review = within(dialog).getByRole('button', { name: 'Review rollback' });
+    expect((review as HTMLButtonElement).disabled).toBe(true);
+    await user.click(review);
+    expect(onReview).not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog', { name: 'Roll back web-prod' })).not.toBeNull();
+  });
+
+  test('a malformed digest cannot become a Git revision; a canonical digest can address a single-workload registration', async () => {
+    const onReview = mock();
+    const user = userEvent.setup();
+    renderStatus(readOf(withPick('web', [{ name: 'web', namespace: 'web' }])), {
+      workload: 'web',
+      rollback: { onReview },
+    });
+    await user.click(screen.getByRole('button', { name: 'Roll back…' }));
+    const dialog = within(screen.getByRole('dialog', { name: 'Roll back web-prod' }));
+    await user.click(dialog.getByRole('radio', { name: 'A specific revision or image digest' }));
+    const input = dialog.getByLabelText('Revision or digest');
+    await user.type(input, 'sha256:xyz');
+    const review = dialog.getByRole('button', { name: 'Review rollback' });
+    expect((review as HTMLButtonElement).disabled).toBe(true);
+    expect(dialog.getByText(/A Git revision cannot contain a colon/)).toBeDefined();
+    await user.click(review);
+    expect(onReview).not.toHaveBeenCalled();
+    await user.clear(input);
+    await user.type(input, DIGEST);
+    await user.click(review);
+    expect(onReview).toHaveBeenCalledTimes(1);
+    expect(onReview).toHaveBeenCalledWith({
+      registration: 'web-prod',
+      scope: { scope: 'registration' },
+      target: { to: 'explicit', value: DIGEST },
+    });
+  });
+
+  test('a Git revision beside a selected workload is refused in words, never silently widened', async () => {
+    const onReview = mock();
+    const user = userEvent.setup();
+    renderStatus(readOf(withPick('web-worker')), {
+      workload: 'web-worker',
+      rollback: { onReview },
+    });
+    await user.click(screen.getByRole('button', { name: 'Roll back…' }));
+    const dialog = screen.getByRole('dialog', { name: 'Roll back web-prod' });
+    await user.click(within(dialog).getByRole('radio', { name: 'Only workload web-worker' }));
+    await user.click(
+      within(dialog).getByRole('radio', { name: 'A specific revision or image digest' }),
+    );
+    await user.type(within(dialog).getByLabelText('Revision or digest'), 'v1.2.3');
+    expect(
+      within(dialog).getByText(/it cannot be asked for workload “web-worker” alone/),
+    ).toBeDefined();
+    const review = within(dialog).getByRole('button', { name: 'Review rollback' });
+    expect((review as HTMLButtonElement).disabled).toBe(true);
+    await user.click(review);
+    // Never a request — and in particular never the silent whole-registration widening.
+    expect(onReview).not.toHaveBeenCalled();
+  });
+
+  test('a whole-registration digest over a multi-workload bundle is refused: one pin needs its workload', async () => {
+    const onReview = mock();
+    const user = userEvent.setup();
+    renderStatus(readOf(withPick('web')), { workload: 'web', rollback: { onReview } });
+    await user.click(screen.getByRole('button', { name: 'Roll back…' }));
+    const dialog = screen.getByRole('dialog', { name: 'Roll back web-prod' });
+    await user.click(
+      within(dialog).getByRole('radio', { name: 'A specific revision or image digest' }),
+    );
+    await user.type(within(dialog).getByLabelText('Revision or digest'), DIGEST);
+    expect(within(dialog).getByText(/A digest pins exactly one workload/)).toBeDefined();
+    const review = within(dialog).getByRole('button', { name: 'Review rollback' });
+    expect((review as HTMLButtonElement).disabled).toBe(true);
+    await user.click(review);
+    expect(onReview).not.toHaveBeenCalled();
+  });
+
+  test('a chosen workload the refreshed facts drop is never submitted as the whole registration', async () => {
+    const onReview = mock();
+    const user = userEvent.setup();
+    const view = renderStatus(readOf(withPick('web')), { workload: 'web', rollback: { onReview } });
+    await user.click(screen.getByRole('button', { name: 'Roll back…' }));
+    let dialog = screen.getByRole('dialog', { name: 'Roll back web-prod' });
+    await user.click(within(dialog).getByRole('radio', { name: 'Only workload web-worker' }));
+    // A refresh whose bundle no longer carries web-worker — the dialog's own choice went
+    // stale, and submitting it as anything (least of all the whole registration) must refuse.
+    view.rerender(
+      <AppStatusScreen
+        target="prod-eu"
+        registration="web-prod"
+        workload="web"
+        lastContact={CONTACT}
+        now={NOW}
+        actions={actions()}
+        read={readOf(withPick('web', [{ namespace: 'web', name: 'web' }]))}
+        fetching={false}
+        polling={false}
+        lastReadAt={pack.at}
+        refreshOpen={false}
+        onBack={mock()}
+        onChooseWorkload={mock()}
+        rollback={{ onReview }}
+      />,
+    );
+    dialog = screen.getByRole('dialog', { name: 'Roll back web-prod' });
+    expect(
+      within(dialog).getByText(/silently widen the ask to the whole registration/),
+    ).toBeDefined();
+    const review = within(dialog).getByRole('button', { name: 'Review rollback' });
+    expect((review as HTMLButtonElement).disabled).toBe(true);
+    await user.click(review);
+    expect(onReview).not.toHaveBeenCalled();
+  });
+
+  test('Cancel and Esc close the dialog and ask for nothing', async () => {
+    const onReview = mock();
+    const user = userEvent.setup();
+    renderStatus(readOf(withPick('web')), { workload: 'web', rollback: { onReview } });
+    await user.click(screen.getByRole('button', { name: 'Roll back…' }));
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(onReview).not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog', { name: 'Roll back web-prod' })).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Roll back…' }));
+    await user.keyboard('{Escape}');
+    expect(onReview).not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog', { name: 'Roll back web-prod' })).toBeNull();
+  });
+
+  test('a stale pick is never widened: an unknown pick shows no rollback control', () => {
+    renderStatus(
+      readOf(
+        found({
+          selected: 'not_asked',
+          why: { why: 'unknown_workload', asked: 'ghost', available: ['web', 'web-worker'] },
+        }),
+      ),
+      { workload: 'ghost', rollback: { onReview: mock() } },
+    );
+    expect(screen.queryByRole('heading', { name: 'Roll back' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Roll back…' })).toBeNull();
+  });
+
+  test('an absent workload inventory still allows the whole-registration explicit Git revision', async () => {
+    const onReview = mock();
+    const user = userEvent.setup();
+    renderStatus(
+      readOf(found({ selected: 'not_asked', why: { why: 'not_synced' } }, { workloads: [] })),
+      { rollback: { onReview } },
+    );
+    await user.click(screen.getByRole('button', { name: 'Roll back…' }));
+    const dialog = screen.getByRole('dialog', { name: 'Roll back web-prod' });
+    // The absent inventory is said as absent — never as a measured zero.
+    expect(
+      within(dialog).getByText(
+        'The read reported no workload inventory for this registration, so there is no workload to select: the ask can only address the whole registration.',
+      ),
+    ).toBeDefined();
+    expect(within(dialog).queryByText(/0 workloads/)).toBeNull();
+    await user.click(
+      within(dialog).getByRole('radio', { name: 'A specific revision or image digest' }),
+    );
+    await user.type(within(dialog).getByLabelText('Revision or digest'), 'v1.2.3');
+    await user.click(within(dialog).getByRole('button', { name: 'Review rollback' }));
+    expect(onReview).toHaveBeenCalledTimes(1);
+    expect(onReview).toHaveBeenCalledWith({
+      registration: 'web-prod',
+      scope: { scope: 'registration' },
+      target: { to: 'explicit', value: 'v1.2.3' },
+    });
+  });
+
+  test('the copy distinguishes the targetRevision change from the persistent pin', async () => {
+    const user = userEvent.setup();
+    renderStatus(readOf(withPick('web')), { workload: 'web', rollback: { onReview: mock() } });
+    await user.click(screen.getByRole('button', { name: 'Roll back…' }));
+    const dialog = screen.getByRole('dialog', { name: 'Roll back web-prod' });
+    expect(
+      within(dialog).getByText(
+        'No revision is sent. The native review decides what “previous” is here: the retained image digest, where one is held, otherwise the previous entry of the Git history.',
+      ),
+    ).toBeDefined();
+    expect(
+      within(dialog).getByText(
+        'A Git revision (commit, tag or branch) changes the registration’s targetRevision — every workload in the bundle moves. A canonical sha256 digest pins one workload’s image, and it stops following its tag until Unpin.',
+      ),
+    ).toBeDefined();
+    expect(within(dialog).getByRole('button', { name: 'Review rollback' })).toBeDefined();
+    expect(within(dialog).queryByRole('button', { name: 'Roll back' })).toBeNull();
+  });
+});
