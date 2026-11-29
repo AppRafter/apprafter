@@ -15,6 +15,9 @@ patch of each phase.
 - **Applications:** request a restart of one workload or a whole registration. Review replica
   counts before confirming, then check which Deployment requests were accepted and which
   Application records were written.
+- **Applications:** roll a registration back to a Git revision or pin one workload to an image
+  digest. After confirming, check the requested revision or pin separately from the observed
+  sync revision or image, including when the server’s reply was lost.
 
 ## Phase 2 — Platform-services core closed 2026-06-10 (milestone M2, plan gate 2.1–2.12)
 

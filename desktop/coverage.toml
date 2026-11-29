@@ -29,7 +29,7 @@ action = "app.restart"
 slice = "D.6"
 
 [leaf."app rollback"]
-status = "planned"
+action = "app.rollback"
 slice = "D.6"
 
 [leaf."app scaffold"]

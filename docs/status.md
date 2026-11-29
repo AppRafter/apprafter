@@ -288,6 +288,12 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > shows each Deployment’s desired replica count. The result distinguishes a restart request from
 > its record on the workload’s Application; a failed record does not undo an accepted request.
 > **Check status** rereads the registration and the selected workload without restarting again.
+> **Roll back…** lets you change the Git revision for the whole registration or pin one workload
+> to an image digest. The review names the revision change or the full image reference. If the
+> selected workload has no previous image, Desktop does not roll back the whole registration
+> instead. A pin stops the workload from following its tag until the pin is released.
+> After a request, **Check status** shows the requested and synced Git revisions separately,
+> or the workload’s pin alongside its observed image. It does not repeat the write.
 > Each Target page also has a Notifications switch backed by its saved native preference;
 > native handler and mounted Shell tests cover saving and reading it back. Each target's pulse
 > is shown natively too: a status dot on the target's card and beside its tab, plus a badge

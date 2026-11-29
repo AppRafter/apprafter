@@ -79,6 +79,8 @@ import type { AppRemoveAsk, AppRemoveWiring } from './remove/AppRemove';
 import { AppRemoveFlow } from './remove/AppRemoveFlow';
 import type { AppRestartAsk, AppRestartWiring } from './restart/AppRestart';
 import { AppRestartFlow } from './restart/AppRestartFlow';
+import type { AppRollbackAsk, AppRollbackWiring } from './rollback/AppRollback';
+import { AppRollbackFlow } from './rollback/AppRollbackFlow';
 
 /** What the gates answer while the OS has said nothing: closed, and never a claimed fact. */
 const NOT_KNOWN: WindowVisibility = { visible: false, minimized: null };
@@ -306,6 +308,7 @@ function AppStatusView({
   onChooseWorkload,
   onRemoveAsk,
   onRestartAsk,
+  onRollbackAsk,
 }: {
   facts: SectionFacts;
   open: OpenRegistration;
@@ -313,6 +316,7 @@ function AppStatusView({
   onChooseWorkload: (workload: string | null) => void;
   onRemoveAsk: (ask: AppRemoveAsk) => void;
   onRestartAsk: (ask: AppRestartAsk) => void;
+  onRollbackAsk: (ask: AppRollbackAsk) => void;
 }): ReactNode {
   const { owner } = facts;
   const query = useAppStatusRead({
@@ -423,6 +427,14 @@ function AppStatusView({
       if (!inert) onRestartAsk(ask);
     },
   };
+  // The Rollback section's wiring (WI-1117): the one real review hand-off, gated like every
+  // other command on this page. The ask is exactly the explicit scope + destination choices
+  // the dialog took, over the read's own registration — the route and the owner do the rest.
+  const rollbackWiring: AppRollbackWiring = {
+    onReview: (ask) => {
+      if (!inert) onRollbackAsk(ask);
+    },
+  };
   return (
     <AppStatusScreen
       target={owner.target}
@@ -447,6 +459,7 @@ function AppStatusView({
       open={openWiring}
       remove={removeWiring}
       restart={restartWiring}
+      rollback={rollbackWiring}
     />
   );
 }
@@ -695,6 +708,39 @@ export function AppsScreenHost({
     [runCommand, showOverlay, owner.target, open, refreshStatus],
   );
 
+  // The actual Rollback mount (WI-1117): the detail ask becomes this host's overlay — the
+  // flow prepares against THIS route's explicit target with the read's own registration and
+  // the explicitly chosen closed scope + destination, holds the bounded review on the
+  // overlay's scope, and keeps the ONE write's receipt above the page whose read the run
+  // outran. Check status closes the overlay, keeps the drill-in on the EXACT registration,
+  // and selects the workload the receipt itself names where it names one — a pin's own
+  // workload, even where the card began unpicked; the host never widens a workload ask past
+  // what was reviewed (a registration ask keeps the page's current pick, `null` included) —
+  // and triggers that page's own query to read again: read-only, never a resend. No second
+  // manager anywhere: one overlay scope per ask, the owner's ids and cancel path underneath.
+  const openRollback = useCallback(
+    (ask: AppRollbackAsk) => {
+      runCommand(() => {
+        const pagePick = open?.workload ?? null;
+        showOverlay((close) => (
+          <AppRollbackFlow
+            target={owner.target}
+            ask={ask}
+            onCheckStatus={(receiptPick) => {
+              const workload =
+                receiptPick ?? (ask.scope.scope === 'workload' ? ask.scope.workload : pagePick);
+              close();
+              setOpen({ registration: ask.registration, workload });
+              refreshStatus(ask.registration, workload);
+            }}
+            onClose={close}
+          />
+        ));
+      });
+    },
+    [runCommand, showOverlay, owner.target, open, refreshStatus],
+  );
+
   return open === null ? (
     <AppsListView
       key={owner.target}
@@ -711,6 +757,7 @@ export function AppsScreenHost({
       onChooseWorkload={(workload) => setOpen({ ...open, workload })}
       onRemoveAsk={openRemove}
       onRestartAsk={openRestart}
+      onRollbackAsk={openRollback}
     />
   );
 }

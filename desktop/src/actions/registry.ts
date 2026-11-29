@@ -35,7 +35,7 @@ export const ACTION_IDS = [
   'platform.env.show',
   // D.6: the Applications tab's read-only list (WI-1053/1054), one registration's own
   // status drill-in (WI-1057/1058), the detail's own log streams (WI-1063), and the
-  // detail's own managed forward (WI-1068), registration from the list, and reviewed removal.
+  // detail's own managed forward (WI-1068), registration from the list, removal, restart and rollback.
   'app.list',
   'app.status',
   'app.logs',
@@ -43,6 +43,7 @@ export const ACTION_IDS = [
   'app.add',
   'app.remove',
   'app.restart',
+  'app.rollback',
 ] as const;
 
 export type ActionId = (typeof ACTION_IDS)[number];
@@ -99,6 +100,8 @@ export const ACTION_COMMANDS: { readonly [K in ActionId]: ApiCommand } = {
   'app.remove': 'op_start_app_remove_prepare',
   // One workload or all workloads of the selected registration; confirmation starts the roll.
   'app.restart': 'op_start_app_restart_prepare',
+  // The review names either the registration's Git revision or one workload's pinned image.
+  'app.rollback': 'op_start_app_rollback_prepare',
 };
 
 /**
