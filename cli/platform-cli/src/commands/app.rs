@@ -799,8 +799,13 @@ pub(crate) fn creds_notice_lines(
 /// required → private. Anything else, or a transport error
 /// (`None`), is treated conservatively as NOT public, so the
 /// operator still sees the credential guidance.
+///
+/// WI-1083: the rule itself is the core's one copy
+/// (`register::probe::anonymous_advert_is_public`) — the desktop's
+/// post-create notice reads the same verdict, so a public repo is
+/// quiet on BOTH surfaces and the rule cannot drift.
 fn git_probe_verdict(status: Option<u16>) -> bool {
-    matches!(status, Some(200))
+    apprafter_core::apps::register::probe::anonymous_advert_is_public(status)
 }
 
 /// Anonymously probe a Git HTTPS repo's smart-HTTP advertisement
@@ -808,10 +813,26 @@ fn git_probe_verdict(status: Option<u16>) -> bool {
 /// — the exact view a credential-less Argo CD repo-server has. A
 /// 200 means the repo is publicly cloneable; 401/403 means private.
 /// 5s timeout; any transport error is treated as not-public.
+///
+/// WI-1083 review: the endpoint is the core's one policy
+/// (`register::probe::anonymous_advert_url`), and that policy also
+/// decides WHETHER to probe at all — a credential-bearing or
+/// ambiguous form (userinfo, query, fragment, a lookalike authority)
+/// skips the network entirely, so nothing is sent, no token-bearing
+/// URL leaves the process and no other repo is guessed; the verdict
+/// stays not-public and the notice shows. Redirects are never
+/// followed (`redirects(0)`): a 3xx is the answer and stays one — a
+/// login page behind a redirect cannot become a 200, and no second
+/// request is made. The transport stays this CLI's own (B5 — what
+/// spawns stays the CLI's).
 fn is_git_repo_anonymously_public(repo_url: &str) -> bool {
-    let probe = format!("{repo_url}/info/refs?service=git-upload-pack");
+    let Some(probe) = apprafter_core::apps::register::probe::anonymous_advert_url(repo_url) else {
+        // Credential-bearing or ambiguous form: no request, conservative verdict.
+        return false;
+    };
     let agent = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(5))
+        .redirects(0)
         .build();
     let status = match agent.get(&probe).call() {
         Ok(resp) => Some(resp.status()),

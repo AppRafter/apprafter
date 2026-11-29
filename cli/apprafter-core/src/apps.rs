@@ -2273,7 +2273,10 @@ pub use register::prepare::{NoRegistration, RegistrationPlanPayload, Registratio
 /// The registration's third slice (WI-1078): the confirmed execute — the rechecks at
 /// the write's door and the one create-only Application request, answered in short,
 /// truthful outcomes. The public door is
-/// [`crate::cluster::ClusterAccess::app_register_execute`].
+/// [`crate::cluster::ClusterAccess::app_register_execute`]. After a `Created`, the
+/// present-mode coverage notice's eligibility is decided as the CLI decides it (WI-1083):
+/// one anonymous advert probe through [`register::probe`] — the endpoint, the bound and
+/// the 200-means-public verdict as the one shared copy.
 pub use register::execute::{RegistrationApplied, RegistrationNotice};
 
 #[cfg(test)]

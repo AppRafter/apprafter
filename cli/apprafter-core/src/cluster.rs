@@ -22,6 +22,7 @@ use serde::Serialize;
 
 use crate::apps::register::execute::execute_registration;
 use crate::apps::register::prepare::prepare_registration;
+use crate::apps::register::probe;
 use crate::apps::register::RegistrationProposal;
 use crate::apps::{
     logs_launch_plan, named_managed_registration, open_with, AppLogs, AppOpen, CoverageGate,
@@ -197,14 +198,25 @@ impl ClusterAccess {
     /// or `Refused`; a definitive denial of the write is the read's own classified
     /// error. A cancel before dispatch is `Err(Cancelled)` and provably wrote nothing.
     /// The present-mode coverage notice is a best-effort observation after `Created`:
-    /// it can never turn the successful write into a failure. No raw URL, no manifest
-    /// body and no credential fact ever leaves an outcome.
+    /// it can never turn the successful write into a failure. When it is eligible
+    /// (present gate, `https` repo, no covering credential), the CLI's anonymous advert
+    /// probe runs ONCE through this access's own transport
+    /// ([`crate::apps::register::probe::anonymous_advert_status`], WI-1083): a 200 — an
+    /// anonymously public repo — suppresses the notice; any other answer, or a failed
+    /// or cancelled probe, is not proof of privacy and keeps it. No raw URL, no
+    /// manifest body and no credential fact ever leaves an outcome.
     pub fn app_register_execute(
         &self,
         plan: Plan<RegistrationPlanPayload>,
         cancel: &CancellationToken,
     ) -> CoreResult<RegistrationApplied> {
-        execute_registration(&self.kube, &self.target, plan, cancel)
+        execute_registration(
+            &self.kube,
+            &self.target,
+            plan,
+            cancel,
+            &probe::anonymous_advert_status,
+        )
     }
 
     /// The cluster API over this access's copy.

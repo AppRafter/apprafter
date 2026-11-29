@@ -59,6 +59,12 @@ pub mod prepare;
 /// write.
 pub mod execute;
 
+/// The anonymous publicness probe (WI-1083): the CLI's post-registration smart-HTTP
+/// advert check as the ONE policy both surfaces read — the exact endpoint, the
+/// credentials-never-attached transport, the bounded request and the 200-means-public
+/// verdict ([`probe::anonymous_advert_is_public`]).
+pub mod probe;
+
 /// Argo CD's cascade-deletion finalizer (background variant). EXACT string per the
 /// Argo CD docs — note `resources-finalizer` (NOT `resources-finalization`); a typo
 /// makes Argo ignore it and the Application hangs in `Terminating` forever.

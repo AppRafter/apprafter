@@ -7,12 +7,20 @@
 //! an ambiguous write `Unknown` and never retried; a plan from another target refused
 //! without a read; a cancel before the door writing nothing; and the present-mode
 //! coverage notice that is best-effort — its failure never turning a successful write
-//! into a failure. No cluster, no subprocess, no clock, no credential, no raw URL.
+//! into a failure, and its one anonymous advert probe (WI-1083) fired only when the
+//! notice is eligible AND the repo form is safely anonymous (a credential-bearing or
+//! ambiguous URL skips the request entirely): a 200 suppresses the notice, every other
+//! answer — and every ineligible or unsafe arm — keeps it (or notices nothing). No
+//! cluster, no subprocess, no clock, no credential, no raw URL.
 
 use serde_json::{json, Value};
+use std::cell::RefCell;
 
-use super::register::execute::{execute_registration, RegistrationApplied, RegistrationNotice};
+use super::register::execute::{
+    execute_registration, present_notice, RegistrationApplied, RegistrationNotice,
+};
 use super::register::prepare::{NoRegistration, RegistrationPlanPayload};
+use super::register::probe;
 use super::register::{registration_review, render_application_manifest, RegistrationProposal};
 use super::CoverageGate;
 use crate::cancel::CancellationToken;
@@ -100,13 +108,53 @@ fn collision_get_argv(name: &str) -> Vec<String> {
     .args()
 }
 
-fn creds_list_argv() -> Vec<String> {
+fn creds_list() -> KubeList<'static> {
     KubeList {
         resource: "sourcecredential",
         selector: "",
         scope: KubeScope::Namespace(crate::platform::NAMESPACE),
     }
-    .args()
+}
+
+fn creds_list_argv() -> Vec<String> {
+    creds_list().args()
+}
+
+/// The anonymous probe fixture (WI-1083): records every advert URL the notice asked
+/// for and answers the one canned status. No network, no transport — the probe's own
+/// wire (the exact endpoint, the anonymous headers, the bound) is proven by the
+/// loopback fixtures in [`probe`]'s own tests.
+struct ProbeSpy {
+    urls: RefCell<Vec<String>>,
+    status: Option<u16>,
+}
+
+impl ProbeSpy {
+    /// A probe that answers `status` for every URL it is asked about — an HTTP status,
+    /// or `None` for a transport failure (the CLI's own probe's shape).
+    fn answering(status: Option<u16>) -> Self {
+        Self {
+            urls: RefCell::new(Vec::new()),
+            status,
+        }
+    }
+
+    fn call(&self, url: &str) -> Option<u16> {
+        self.urls.borrow_mut().push(url.to_string());
+        self.status
+    }
+
+    /// Every advert URL the notice asked for, in order.
+    fn asked(&self) -> Vec<String> {
+        self.urls.borrow().clone()
+    }
+}
+
+/// The probe every NO-advert case runs with: the notice gate opening where it must not
+/// fails the case then and there, naming the URL that was about to be asked — the "no
+/// anonymous request" half of WI-1083, structural rather than asserted.
+fn refused_probe() -> impl Fn(&str) -> Option<u16> {
+    |url| panic!("an anonymous advert request was made where none is allowed: {url}")
 }
 
 /// One SourceCredential fixture: a declared repo prefix and, when given, a GitValid
@@ -161,7 +209,9 @@ fn forbidden_create() -> FakeReply {
 }
 
 /// Run the execute with `kube` and the confirmed plan; the fake must be fully answered
-/// afterwards — a case that passed on the fake's own error pins nothing.
+/// afterwards — a case that passed on the fake's own error pins nothing. The probe is
+/// [`refused_probe`]: any anonymous advert request fails the case (the cases where the
+/// notice IS eligible use [`run_probed`]).
 #[track_caller]
 fn run(
     kube: &FakeKube,
@@ -171,7 +221,26 @@ fn run(
 ) -> RegistrationApplied {
     let cancel = CancellationToken::new();
     let plan = confirmed_plan(target, proposal, gate);
-    let out = execute_registration(kube, target, plan, &cancel).expect("the execute errored");
+    let out = execute_registration(kube, target, plan, &cancel, &refused_probe())
+        .expect("the execute errored");
+    kube.assert_all_answered();
+    out
+}
+
+/// The same run with a recording probe — the cases where the notice IS eligible and
+/// the one anonymous request is expected.
+#[track_caller]
+fn run_probed(
+    kube: &FakeKube,
+    target: &TargetRef,
+    proposal: &RegistrationProposal,
+    gate: CoverageGate,
+    spy: &ProbeSpy,
+) -> RegistrationApplied {
+    let cancel = CancellationToken::new();
+    let plan = confirmed_plan(target, proposal, gate);
+    let out = execute_registration(kube, target, plan, &cancel, &|url: &str| spy.call(url))
+        .expect("the execute errored");
     kube.assert_all_answered();
     out
 }
@@ -238,8 +307,9 @@ fn the_confirmed_plan_rechecks_then_creates_exactly_one_matching_application() {
 }
 
 /// Present mode on ordinary state creates too — and the CLI's post-registration
-/// coverage notice fires as the typed fact when no credential's prefix covers the
-/// private repo: the display fact only, never the raw URL.
+/// coverage notice fires as the typed fact when no credential's prefix covers a PRIVATE
+/// repo (the anonymous advert answered 401): the display fact only, never the raw URL,
+/// and exactly one anonymous request, the CLI's exact advert endpoint.
 #[test]
 fn present_mode_creates_and_reports_the_coverage_notice_as_a_display_fact() {
     let target = target_ref("cluster-x");
@@ -254,18 +324,15 @@ fn present_mode_creates_and_reports_the_coverage_notice_as_a_display_fact() {
             not_found("web-prod"),
         )
         .on_list(
-            &KubeList {
-                resource: "sourcecredential",
-                selector: "",
-                scope: KubeScope::Namespace(crate::platform::NAMESPACE),
-            },
+            &creds_list(),
             FakeReply::Out(json!({ "items": [] }).to_string()),
         )
         .on_create(created_stdout("web-prod"));
-    let out = run(&kube, &target, &proposal, CoverageGate::Present);
+    let spy = ProbeSpy::answering(Some(401));
+    let out = run_probed(&kube, &target, &proposal, CoverageGate::Present, &spy);
     // The full order: the collision GET is the only PRE-create read (present mode never
     // re-reads credentials before the write — the gate is not confirmed), then the one
-    // create, and only THEN the notice's credential list.
+    // create, and only THEN the notice's credential list and its anonymous probe.
     assert_eq!(
         kube.calls(),
         [
@@ -273,6 +340,11 @@ fn present_mode_creates_and_reports_the_coverage_notice_as_a_display_fact() {
             create_call(),
             creds_list_argv(),
         ]
+    );
+    // The private repo was asked exactly once, at the exact endpoint the CLI asks.
+    assert_eq!(
+        spy.asked(),
+        [probe::anonymous_advert_url("https://github.com/foo/bar").expect("a canonical form")]
     );
     assert_eq!(
         out,
@@ -293,6 +365,131 @@ fn present_mode_creates_and_reports_the_coverage_notice_as_a_display_fact() {
     } else {
         panic!("expected the notice, got {out:?}");
     }
+}
+
+/// A 200 from the anonymous advert — an anonymously public repo, cloneable by a
+/// credential-less Argo CD repo-server — suppresses the coverage notice entirely: the
+/// write stands, nothing else is asked, and the one probe was the CLI's exact advert
+/// endpoint.
+#[test]
+fn an_anonymous_200_advert_suppresses_the_coverage_notice() {
+    let target = target_ref("cluster-x");
+    let proposal = proposal();
+    let kube = FakeKube::new()
+        .on_get(
+            &KubeGet {
+                resource: "application.argoproj.io",
+                name: Some("web-prod"),
+                scope: KubeScope::Namespace(ARGOCD_NAMESPACE),
+            },
+            not_found("web-prod"),
+        )
+        .on_list(
+            &creds_list(),
+            FakeReply::Out(json!({ "items": [] }).to_string()),
+        )
+        .on_create(created_stdout("web-prod"));
+    let spy = ProbeSpy::answering(Some(200));
+    let out = run_probed(&kube, &target, &proposal, CoverageGate::Present, &spy);
+    assert_eq!(
+        out,
+        RegistrationApplied::Created {
+            name: "web-prod".to_string(),
+            notice: None,
+        },
+        "a public repo's notice did not suppress"
+    );
+    assert_eq!(kube.creates().len(), 1);
+    // Bounded: exactly ONE anonymous request, at the exact advert endpoint — never a
+    // retry, never a second URL.
+    assert_eq!(
+        spy.asked(),
+        [probe::anonymous_advert_url("https://github.com/foo/bar").expect("a canonical form")]
+    );
+}
+
+/// A probe that cannot answer — transport failure, `None` — is NOT proof of privacy:
+/// the possible missing coverage is still named and the write still stands, exactly as
+/// the CLI's conservative verdict keeps its notice. The failed probe is never retried,
+/// and the raw URL never rides the outcome.
+#[test]
+fn an_unavailable_advert_keeps_the_notice_on_a_created_write() {
+    let target = target_ref("cluster-x");
+    let proposal = proposal();
+    let kube = FakeKube::new()
+        .on_get(
+            &KubeGet {
+                resource: "application.argoproj.io",
+                name: Some("web-prod"),
+                scope: KubeScope::Namespace(ARGOCD_NAMESPACE),
+            },
+            not_found("web-prod"),
+        )
+        .on_list(
+            &creds_list(),
+            FakeReply::Out(json!({ "items": [] }).to_string()),
+        )
+        .on_create(created_stdout("web-prod"));
+    let spy = ProbeSpy::answering(None);
+    let out = run_probed(&kube, &target, &proposal, CoverageGate::Present, &spy);
+    assert_eq!(
+        out,
+        RegistrationApplied::Created {
+            name: "web-prod".to_string(),
+            notice: Some(RegistrationNotice::NoMatchingCreds {
+                repo: "github.com/foo/bar".to_string(),
+            }),
+        },
+        "an unavailable repo was called private or dropped the notice"
+    );
+    assert_eq!(spy.asked().len(), 1, "a failed probe was retried");
+    let shown = format!("{out:?}");
+    assert!(!shown.contains("://"), "a raw URL leaked into {shown}");
+}
+
+/// A credential-bearing repo form SKIPS the anonymous probe entirely (WI-1083 review):
+/// no request is made — [`refused_probe`] fails the case if the seam is even reached —
+/// nothing is rewritten into another repo, and the possible missing coverage is still
+/// named on a `Created` write. The outcome carries the display fact only: no userinfo,
+/// no scheme, no token-shaped substring anywhere in it.
+#[test]
+fn a_credential_bearing_repo_skips_the_probe_and_keeps_the_notice() {
+    let target = target_ref("cluster-x");
+    let mut proposal = proposal();
+    proposal.repo_url = "https://operator:hush-token@github.com/foo/bar".to_string();
+    let kube = FakeKube::new()
+        .on_get(
+            &KubeGet {
+                resource: "application.argoproj.io",
+                name: Some("web-prod"),
+                scope: KubeScope::Namespace(ARGOCD_NAMESPACE),
+            },
+            not_found("web-prod"),
+        )
+        .on_list(
+            &creds_list(),
+            FakeReply::Out(json!({ "items": [] }).to_string()),
+        )
+        .on_create(created_stdout("web-prod"));
+    let out = run(&kube, &target, &proposal, CoverageGate::Present);
+    assert_eq!(
+        out,
+        RegistrationApplied::Created {
+            name: "web-prod".to_string(),
+            notice: Some(RegistrationNotice::NoMatchingCreds {
+                repo: "github.com/foo/bar".to_string(),
+            }),
+        },
+        "a skipped probe suppressed the notice or lost the write"
+    );
+    assert_eq!(kube.creates().len(), 1);
+    let shown = format!("{out:?}");
+    assert!(
+        !shown.contains("hush-token"),
+        "a credential leaked into {shown}"
+    );
+    assert!(!shown.contains('@'), "a userinfo leaked into {shown}");
+    assert!(!shown.contains("://"), "a raw URL leaked into {shown}");
 }
 
 /// A failed POST-create observation is never a failed write: the notice list is
@@ -413,7 +610,7 @@ fn a_denied_write_is_the_classified_error_in_our_own_words() {
         .on_create(forbidden_create());
     let cancel = CancellationToken::new();
     let plan = confirmed_plan(&target, &proposal, CoverageGate::Present);
-    let got = execute_registration(&kube, &target, plan, &cancel);
+    let got = execute_registration(&kube, &target, plan, &cancel, &refused_probe());
     kube.assert_all_answered();
     match got {
         Err(e) => {
@@ -535,7 +732,7 @@ fn a_cancel_before_the_door_reads_and_writes_nothing() {
     let cancel = CancellationToken::new();
     cancel.cancel();
     let plan = confirmed_plan(&target, &proposal, CoverageGate::Present);
-    let got = execute_registration(&kube, &target, plan, &cancel);
+    let got = execute_registration(&kube, &target, plan, &cancel, &refused_probe());
     assert!(matches!(got, Err(CoreError::Cancelled)), "{got:?}");
     assert!(kube.calls().is_empty(), "{:?}", kube.calls());
     assert!(kube.creates().is_empty());
@@ -552,8 +749,8 @@ fn a_plan_from_another_target_is_refused_without_a_read() {
     let kube = FakeKube::new();
     let cancel = CancellationToken::new();
     let plan = confirmed_plan(&prepared_on, &proposal, CoverageGate::Present);
-    let got =
-        execute_registration(&kube, &executed_on, plan, &cancel).expect("refused, not errored");
+    let got = execute_registration(&kube, &executed_on, plan, &cancel, &refused_probe())
+        .expect("refused, not errored");
     assert_eq!(
         got,
         RegistrationApplied::Refused {
@@ -623,4 +820,152 @@ fn a_self_disagreeing_payload_writes_nothing() {
     );
     assert!(kube.calls().is_empty());
     assert!(kube.creates().is_empty());
+}
+
+/// The notice gate (WI-1083), armed directly — the arms that must never reach the
+/// anonymous request. A cancelled observation: the credential read itself is stopped by
+/// the cancel, no advert URL is ever asked, and there is no notice — a cancelled
+/// observation can neither suppress nor show.
+#[test]
+fn a_cancelled_observation_probes_nothing_and_notices_nothing() {
+    let kube = FakeKube::new().on_list(
+        &creds_list(),
+        FakeReply::Out(json!({ "items": [] }).to_string()),
+    );
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let spy = ProbeSpy::answering(Some(200));
+    let out = present_notice(
+        &kube,
+        &proposal(),
+        CoverageGate::Present,
+        &cancel,
+        &|url: &str| spy.call(url),
+    );
+    assert_eq!(out, None);
+    assert!(spy.asked().is_empty(), "{:?}", spy.asked());
+    kube.assert_all_answered();
+}
+
+/// A non-https remote is neither read for nor probed: the CLI does not probe SSH's
+/// credential shape, so the notice gate keeps BOTH the credential list and the advert
+/// request from being made.
+#[test]
+fn a_non_https_remote_is_never_probed_or_even_read_for() {
+    let mut ssh = proposal();
+    ssh.repo_url = "git@github.com:foo/bar".to_string();
+    let kube = FakeKube::new();
+    let cancel = CancellationToken::new();
+    let spy = ProbeSpy::answering(Some(200));
+    let out = present_notice(&kube, &ssh, CoverageGate::Present, &cancel, &|url: &str| {
+        spy.call(url)
+    });
+    assert_eq!(out, None);
+    assert!(spy.asked().is_empty(), "{:?}", spy.asked());
+    assert!(
+        kube.calls().is_empty(),
+        "a non-https repo was read for: {:?}",
+        kube.calls()
+    );
+}
+
+/// A confirmed gate never reaches the notice at all — its validated credential was
+/// enforced before the write — so no read and no probe happen behind it either.
+#[test]
+fn a_confirmed_gate_probes_nothing() {
+    let kube = FakeKube::new();
+    let cancel = CancellationToken::new();
+    let spy = ProbeSpy::answering(Some(200));
+    let out = present_notice(
+        &kube,
+        &proposal(),
+        CoverageGate::Confirmed,
+        &cancel,
+        &|url: &str| spy.call(url),
+    );
+    assert_eq!(out, None);
+    assert!(spy.asked().is_empty(), "{:?}", spy.asked());
+    assert!(
+        kube.calls().is_empty(),
+        "a confirmed gate read for the notice: {:?}",
+        kube.calls()
+    );
+}
+
+/// A credential whose declared prefix covers the repo suppresses the notice WITHOUT the
+/// anonymous request: matched coverage is the cheap verdict, the advert is never asked.
+#[test]
+fn matched_coverage_suppresses_the_notice_without_a_probe() {
+    let kube = FakeKube::new().on_list(
+        &creds_list(),
+        FakeReply::Out(
+            json!({ "items": [credential("https://github.com/foo/", None)] }).to_string(),
+        ),
+    );
+    let cancel = CancellationToken::new();
+    let spy = ProbeSpy::answering(Some(200));
+    let out = present_notice(
+        &kube,
+        &proposal(),
+        CoverageGate::Present,
+        &cancel,
+        &|url: &str| spy.call(url),
+    );
+    assert_eq!(out, None);
+    assert!(spy.asked().is_empty(), "{:?}", spy.asked());
+    assert_eq!(kube.calls(), [creds_list_argv()]);
+}
+
+/// A DENIED credential read is no notice and no probe — the CLI's own warn returns
+/// silently on a failed fetch, and a failed fetch can never open the advert request
+/// either.
+#[test]
+fn a_denied_coverage_read_probes_nothing() {
+    let kube = FakeKube::new().on_list(
+        &creds_list(),
+        FakeReply::Fail {
+            exit: 1,
+            stderr: "Error from server (Forbidden): sourcecredentials.apprafter.io is \
+                     forbidden: User \"operator\" cannot list resource \"sourcecredentials\""
+                .to_string(),
+        },
+    );
+    let cancel = CancellationToken::new();
+    let spy = ProbeSpy::answering(Some(200));
+    let out = present_notice(
+        &kube,
+        &proposal(),
+        CoverageGate::Present,
+        &cancel,
+        &|url: &str| spy.call(url),
+    );
+    assert_eq!(out, None);
+    assert!(spy.asked().is_empty(), "{:?}", spy.asked());
+    assert_eq!(kube.calls(), [creds_list_argv()]);
+}
+
+/// The eligible case, armed directly: present gate, https repo, no covering
+/// credential, a live observation — the probe is asked EXACTLY the CLI's advert URL,
+/// once, and a 200 answer suppresses.
+#[test]
+fn an_eligible_notice_probes_the_exact_advert_url_once() {
+    let kube = FakeKube::new().on_list(
+        &creds_list(),
+        FakeReply::Out(json!({ "items": [] }).to_string()),
+    );
+    let cancel = CancellationToken::new();
+    let spy = ProbeSpy::answering(Some(200));
+    let out = present_notice(
+        &kube,
+        &proposal(),
+        CoverageGate::Present,
+        &cancel,
+        &|url: &str| spy.call(url),
+    );
+    assert_eq!(out, None, "an anonymously public repo kept the notice");
+    assert_eq!(
+        spy.asked(),
+        [probe::anonymous_advert_url("https://github.com/foo/bar").expect("a canonical form")]
+    );
+    kube.assert_all_answered();
 }

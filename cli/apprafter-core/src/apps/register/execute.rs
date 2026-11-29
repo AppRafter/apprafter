@@ -55,10 +55,18 @@
 //! URL). Its reads are advisory — a denied, unreachable or cancelled observation leaves
 //! the notice absent and the write `Created`, exactly as the CLI's post-registration
 //! warn returns silently when its fetch fails. A successful write is never turned into
-//! a failure by what is observed after it; the anonymous-public probe that suppresses
-//! the CLI's notice for public repos is an HTTP fixture concern outside this slice, so
-//! the notice here is coverage-judged only. No raw repo URL and no raw object ever
-//! rides along: the notice carries the display fact, as every arm of this module does.
+//! a failure by what is observed after it. When the notice IS eligible — the one case
+//! where the write already succeeded and no credential covers an `https` repo — the
+//! CLI's anonymous smart-HTTP probe ([`super::probe`]) runs ONCE, credentials never
+//! attached, and ONLY for a repo URL whose form is safely anonymous: a
+//! credential-bearing or ambiguous URL (userinfo, query, fragment, a lookalike
+//! authority) skips the request entirely rather than forward a login or ask another
+//! repo. A 200 (an anonymously public repo, cloneable by a credential-less Argo CD
+//! repo-server) suppresses the notice; any other answer — including a redirect, which
+//! is never followed — and a failed, skipped or cancelled probe is NOT proof of
+//! privacy: the notice stays, erring toward showing it. No raw repo URL and no raw
+//! object ever rides along: the notice carries the display fact, as every arm of this
+//! module does.
 
 use serde::Serialize;
 
@@ -72,7 +80,22 @@ use crate::target_ref::TargetRef;
 use super::argo_application_name;
 use super::coverage::{self, CoverageGate};
 use super::prepare::{collision_get, creds_list, NoRegistration, RegistrationPlanPayload};
+use super::probe;
 use super::{render_application_manifest, RegistrationProposal};
+
+/// The one anonymous request the notice may make (WI-1083): GET the given ADVERT
+/// REQUEST URL — exactly what [`probe::anonymous_advert_url`] returns for the repo —
+/// with no credentials, and answer the HTTP status; `None` when the transport itself
+/// failed. The CLI's `is_git_repo_anonymously_public` shape, as the single seam the
+/// notice's publicness check goes through: the real one is
+/// [`probe::anonymous_advert_status`], a test's one a canned answer or a loopback
+/// fixture. The SAFE-FORM policy is NOT this seam's job: the caller applies it first
+/// ([`probe::anonymous_advert_url`] — a credential-bearing or ambiguous repo form skips
+/// the request entirely) so a fake and the real transport cannot disagree about which
+/// inputs may be asked. Nothing else about the wire is configurable — the endpoint is
+/// the policy's one construction, the verdict [`probe::anonymous_advert_is_public`],
+/// the bound [`probe::ADVERT_TIMEOUT`] — so there is no second probe policy to drift.
+pub(crate) type AdvertProbe<'a> = dyn Fn(&str) -> Option<u16> + 'a;
 
 /// The one advisory fact the CLI's present-mode registration prints after a successful
 /// write, typed for the desktop twin. The repo is the display fact — host and protocol,
@@ -87,10 +110,11 @@ use super::{render_application_manifest, RegistrationProposal};
     rename_all_fields = "camelCase"
 )]
 pub enum RegistrationNotice {
-    /// Present gate, `https` repo: no SourceCredential's declared prefix covers the
-    /// URL. (The CLI's anonymous-public suppression probe is outside this slice — the
-    /// coverage verdict alone decides here, which errs toward showing the CLI's notice,
-    /// never toward hiding a private repo's.)
+    /// Present gate, `https` repo: no SourceCredential's declared prefix covers the URL
+    /// AND the anonymous advert did not answer 200 (WI-1083) — a private repo, or an
+    /// unavailable one: unavailability is not proof of privacy, so the possible missing
+    /// coverage is still named, exactly as the CLI's warn does. The probe is
+    /// [`super::probe`], the one copy both surfaces read; a 200 suppresses this notice.
     NoMatchingCreds {
         /// The repo URL as displayed.
         repo: String,
@@ -150,13 +174,17 @@ pub enum RegistrationApplied {
 /// Crate-internal over the [`KubeCreate`] seam — the test seam is [`crate::kube::
 /// FakeKube`], the public door is [`crate::cluster::ClusterAccess::app_register_execute`],
 /// which supplies its own target so the plan can only ever be executed on the access it
-/// was prepared for. A cancelled or ambiguous request is never silently retried; no raw
-/// URL or manifest body ever reaches an outcome.
+/// was prepared for, and its own anonymous advert probe
+/// ([`probe::anonymous_advert_status`]) so the post-create notice's one network call is
+/// injectable ([`AdvertProbe`]) and a test can prove no request where none is allowed.
+/// A cancelled or ambiguous request is never silently retried; no raw URL or manifest
+/// body ever reaches an outcome.
 pub(crate) fn execute_registration(
     kube: &dyn KubeCreate,
     target: &TargetRef,
     plan: Plan<RegistrationPlanPayload>,
     cancel: &CancellationToken,
+    advert: &AdvertProbe<'_>,
 ) -> CoreResult<RegistrationApplied> {
     // (0) A cancel that landed before the execute is the typed error, before anything
     // is asked or dispatched (B84's shape at this door).
@@ -242,7 +270,7 @@ pub(crate) fn execute_registration(
     // child stderr, response body or manifest value is ever quoted.
     match kube.create(&manifest, cancel)? {
         crate::kube::KubeCreated::Created => {
-            let notice = present_notice(kube, &proposal, payload.gate, cancel);
+            let notice = present_notice(kube, &proposal, payload.gate, cancel, advert);
             Ok(RegistrationApplied::Created { name, notice })
         }
         crate::kube::KubeCreated::AlreadyExists => Ok(RegistrationApplied::AlreadyExists { name }),
@@ -269,20 +297,51 @@ fn refused_words(kind: crate::kube::KubeErrorKind) -> String {
 /// The CLI's present-mode post-registration notice, best-effort: present gate and an
 /// `https` repo only — confirmed mode enforced a validated credential before the write,
 /// so the notice can only fire here, and a non-https remote never gates (the CLI does
-/// not probe SSH's credential shape). A denied, unreachable or cancelled read is NO
-/// notice — never a failed write (the CLI's own warn returns silently when its fetch
-/// fails). One SourceCredential list, judged by the shared prefix predicate.
-fn present_notice(
+/// not probe SSH's credential shape). A denied, unreachable or cancelled credential
+/// read is NO notice and NO probe — never a failed write (the CLI's own warn returns
+/// silently when its fetch fails). When the notice IS eligible, the anonymous advert
+/// probe (WI-1083) runs ONCE — never earlier: matched coverage, a non-https repo, a
+/// confirmed gate, a denied read and a cancelled observation all keep the request from
+/// ever being made — and a 200 suppresses the notice (the repo is cloneable without
+/// credentials, so the credential guidance would be noise); anything else, including a
+/// failed probe, keeps it: that is not proof of privacy, only the absence of proof of
+/// publicness. One SourceCredential list, judged by the shared prefix predicate; one
+/// probe, judged by the shared verdict; no retry of either.
+pub(crate) fn present_notice(
     kube: &dyn KubeCreate,
     proposal: &RegistrationProposal,
     gate: CoverageGate,
     cancel: &CancellationToken,
+    advert: &AdvertProbe<'_>,
 ) -> Option<RegistrationNotice> {
     if gate != CoverageGate::Present || !proposal.repo_url.starts_with("https://") {
         return None;
     }
     let creds = kube.list(&creds_list(), cancel).ok()?;
     if coverage::any_credential_covers(&creds, &proposal.repo_url) {
+        return None;
+    }
+    // Notice-ELIGIBLE — and only now may the anonymous request go out, and only for a
+    // repo URL whose form is SAFELY anonymous (WI-1083 review): a credential-bearing or
+    // ambiguous form — userinfo, a query or fragment, a lookalike or backslash
+    // authority, controls, a non-https scheme — is SKIPPED ENTIRELY, no request is
+    // made, and nothing is rewritten into another repo; the notice stays, because the
+    // absence of a safe probe is never proof of publicness. A cancel that landed
+    // between the list and here gets no probe either (B84's shape: a cancel after a
+    // successful read still stops what follows).
+    let advert_url = match probe::anonymous_advert_url(&proposal.repo_url) {
+        Some(url) => url,
+        None => {
+            return Some(RegistrationNotice::NoMatchingCreds {
+                repo: display_repo_url(&proposal.repo_url),
+            });
+        }
+    };
+    if cancel.check().is_err() {
+        return None;
+    }
+    let status = advert(&advert_url);
+    if probe::anonymous_advert_is_public(status) {
         return None;
     }
     Some(RegistrationNotice::NoMatchingCreds {
