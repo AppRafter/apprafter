@@ -41,6 +41,15 @@
 //! holding for a registration whose git renders a Deployment directly**,
 //! which is why that case is a refusal here rather than a warning.
 //!
+//! # Where the facts live
+//!
+//! The pure half — the per-workload fold ([`WorkloadRestart`]), the two
+//! partial annotation bodies and the bounded request review — is
+//! `apprafter_core::apps::restart` (WI-1102): one copy for the CLI and
+//! Desktop. What stays here is the verb: the prompt, refusals and notices
+//! are this CLI's words about those facts, and the kubectl argv, the field
+//! manager and the write order are unchanged.
+//!
 //! # It lives in its own module
 //!
 //! `app.rs` is already the largest file in the workspace and holds the
@@ -53,9 +62,12 @@
 use std::io::{self, IsTerminal};
 use std::path::Path;
 
+use apprafter_core::apps::restart::{
+    restart_record_manifest, restart_roll_manifest, WorkloadRestart,
+};
 use cli_core::{CliError, Result};
 use cli_providers::k8s::kubectl::APPRAFTER_CLI_RESTART_FIELD_MANAGER;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::commands::app::{
     resolve_app_for_command, unknown_workload_message, unplaceable_workload_message, workload_for,
@@ -66,78 +78,6 @@ use crate::commands::k8s_helpers::{
     ensure_kubeconfig_tempfile, kubectl_apply_server_side, kubectl_get_json,
 };
 use crate::commands::restore::PRE_RESTORE_REPLICAS_ANNOTATION;
-
-/// The annotation this verb writes, on both objects.
-///
-/// One key for both because they record the same fact at two
-/// granularities — "this workload was restarted at T" — and a reader who
-/// finds it on a pod template must be able to find the same string on the
-/// CR without learning a second spelling.
-///
-/// Deliberately NOT `kubectl.kubernetes.io/restartedAt`: that key is
-/// `kubectl rollout restart`'s, and reusing it would make an AppRafter
-/// restart indistinguishable from a hand-run one in exactly the audit
-/// that wants to tell them apart.
-pub(crate) const RESTARTED_AT_ANNOTATION: &str = "apprafter.io/restarted-at";
-
-/// The `status.phase` the operator writes while a MigrationPlan gates a
-/// destructive edit (`operator_core::PHASE_AWAITING_MIGRATION_APPROVAL`).
-///
-/// Re-declared rather than imported: the CLI does not depend on the
-/// operator crates, and this is read off a decoded CR as a plain string
-/// either way. [`paused_notice_line`] is pinned against the literal so
-/// the two cannot drift silently in the direction that matters — a
-/// renamed phase makes the notice disappear, never makes the restart
-/// wrong.
-const PHASE_AWAITING_MIGRATION_APPROVAL: &str = "AwaitingMigrationApproval";
-
-/// The condition type carried alongside that phase; its `message` names
-/// the gating plan and its namespace.
-const COND_MIGRATION_PENDING: &str = "MigrationPending";
-
-/// One workload, and everything the two reads say about restarting it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WorkloadRestart {
-    pub name: String,
-    pub namespace: String,
-    /// The rendered Deployment's `spec.replicas`.
-    ///
-    /// Read off the DEPLOYMENT, not off the CR's `spec.base.replicas`.
-    /// The CR's number is the declared one and has to be unified with
-    /// `spec.environments[<env>]` before it means anything; the
-    /// Deployment's is the resolved one, written by the operator out of
-    /// whatever unification it performed, and it is the count of pods a
-    /// restart actually replaces. Reimplementing the unification here to
-    /// answer "how many pods" would be a second implementation of it,
-    /// and the two would disagree on exactly the env-override manifests
-    /// nobody tests by hand.
-    pub replicas: i64,
-    /// The `MigrationPending` condition's message when the workload is
-    /// paused on a plan — surfaced verbatim rather than parsed, so a
-    /// reworded operator message degrades to a less specific notice and
-    /// never to a wrong one.
-    pub paused_on: Option<String>,
-    /// The raw [`PRE_RESTORE_REPLICAS_ANNOTATION`] value when a restore
-    /// recorded one. Its presence means a `restore --data-only` is in
-    /// flight: the annotation is written in the same patch as the
-    /// scale-to-zero and removed by the resume.
-    pub pre_restore_replicas: Option<String>,
-}
-
-impl WorkloadRestart {
-    /// Whether restarting it would replace no pods.
-    ///
-    /// TWO conditions, because they are true at different moments and
-    /// the window between them is exactly where a false success gets
-    /// printed. `replicas == 0` is the settled state. The annotation
-    /// covers the window BEFORE the operator has reconciled a
-    /// scale-to-zero it has already been told about: the CR says zero,
-    /// the Deployment still says three, and a restart issued there rolls
-    /// pods that are about to be deleted out from under it.
-    fn replaces_nothing(&self) -> bool {
-        self.replicas == 0 || self.pre_restore_replicas.is_some()
-    }
-}
 
 /// `apprafter app restart <application> [--workload <name>] [--env <e>]
 /// [--yes]` (ADR 0064).
@@ -274,69 +214,19 @@ fn read_workload(target: &PlacedWorkload, kubeconfig: &Path) -> Result<WorkloadR
 }
 
 /// Pure — fold one workload's two objects into its restart plan.
+///
+/// The CLI door to the shared fold
+/// ([`apprafter_core::apps::restart::plan_workload`]): the placed
+/// workload's identity goes in, the core computes everything else. Kept
+/// as a wrapper so the verb's call sites and tests keep one CLI-shaped
+/// signature; the fold itself is the single copy in `apprafter-core`
+/// (WI-1102).
 pub(crate) fn plan_workload(
     target: &PlacedWorkload,
     deployment: &Value,
     cr: Option<&Value>,
 ) -> WorkloadRestart {
-    WorkloadRestart {
-        name: target.name.clone(),
-        namespace: target.namespace.clone(),
-        // `spec.replicas` is optional in the API and defaults to 1, so an
-        // absent field is ONE pod, never zero. Defaulting the other way
-        // would turn every Deployment written without the field into a
-        // spurious refusal.
-        replicas: deployment
-            .pointer("/spec/replicas")
-            .and_then(Value::as_i64)
-            .unwrap_or(1),
-        paused_on: cr.and_then(paused_on),
-        pre_restore_replicas: cr.and_then(pre_restore_replicas),
-    }
-}
-
-/// Pure — the gating plan a CR is paused on, if it is paused.
-///
-/// Gated on the PHASE, and only then enriched by the condition: the
-/// phase is what the operator's early return keys on, so it is the fact
-/// that matters, and a condition the operator has not yet rewritten
-/// must not be able to report a pause that has ended.
-fn paused_on(cr: &Value) -> Option<String> {
-    if cr.pointer("/status/phase").and_then(Value::as_str)? != PHASE_AWAITING_MIGRATION_APPROVAL {
-        return None;
-    }
-    let detail = cr
-        .pointer("/status/conditions")
-        .and_then(Value::as_array)
-        .and_then(|cs| {
-            cs.iter().find(|c| {
-                c.get("type").and_then(Value::as_str) == Some(COND_MIGRATION_PENDING)
-                    && c.get("status").and_then(Value::as_str) == Some("True")
-            })
-        })
-        .and_then(|c| c.get("message").and_then(Value::as_str))
-        .filter(|m| !m.trim().is_empty())
-        .unwrap_or("a MigrationPlan is awaiting approval");
-    Some(detail.to_string())
-}
-
-/// Pure — the replica count a `restore --data-only` recorded before it
-/// scaled this application to zero.
-///
-/// Addressed key by key rather than by JSON pointer: the annotation key
-/// holds a `/`, which a pointer reads as a path separator.
-fn pre_restore_replicas(cr: &Value) -> Option<String> {
-    let raw = cr
-        .get("metadata")?
-        .get("annotations")?
-        .get(PRE_RESTORE_REPLICAS_ANNOTATION)?;
-    // Annotations are `map[string]string`, so anything else did not come
-    // from the API. Reported as its JSON rather than coerced, exactly as
-    // `restore::recorded_replicas` reports the same shape.
-    Some(match raw.as_str() {
-        Some(text) => text.to_string(),
-        None => raw.to_string(),
-    })
+    apprafter_core::apps::restart::plan_workload(&target.name, &target.namespace, deployment, cr)
 }
 
 /// Pure — what a registration deploying no AppRafter workload is told
@@ -569,53 +459,10 @@ fn env_suffix(env: Option<&str>) -> String {
     env.map(|e| format!(" --env {e}")).unwrap_or_default()
 }
 
-/// Pure — the partial `Deployment` whose apply rolls the pods.
-///
-/// **It names the pod-template annotation and nothing else.** That is
-/// what makes the write safe under server-side apply: the manager it is
-/// applied by owns exactly `f:spec.f:template.f:metadata.f:annotations`
-/// → one key, so the operator's `replicas` and image are neither claimed
-/// nor contested. A body carrying a second field would make this manager
-/// an owner of that field too, and the repository's "omission prunes"
-/// lesson would then apply to it on the next write.
-pub(crate) fn restart_roll_manifest(name: &str, namespace: &str, at: &str) -> Value {
-    let mut annotations = serde_json::Map::new();
-    annotations.insert(RESTARTED_AT_ANNOTATION.to_string(), json!(at));
-    json!({
-        "apiVersion": "apps/v1",
-        "kind": "Deployment",
-        "metadata": { "name": name, "namespace": namespace },
-        "spec": {
-            "template": {
-                "metadata": { "annotations": Value::Object(annotations) }
-            }
-        },
-    })
-}
-
-/// Pure — the partial `Application` CR carrying the durable record.
-///
-/// Same shape and same reasoning as ADR 0059's `pin_manifest`: nothing
-/// but the annotation. It exists separately from the roll because the
-/// operator's one-time selector delete-and-recreate drops the
-/// Deployment's annotations — harmless for a roll that has already
-/// happened, fatal for the only record that it did.
-pub(crate) fn restart_record_manifest(name: &str, namespace: &str, at: &str) -> Value {
-    let mut annotations = serde_json::Map::new();
-    annotations.insert(RESTARTED_AT_ANNOTATION.to_string(), json!(at));
-    json!({
-        "apiVersion": "apprafter.io/v1alpha1",
-        "kind": "Application",
-        "metadata": {
-            "name": name,
-            "namespace": namespace,
-            "annotations": Value::Object(annotations),
-        },
-    })
-}
-
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn placed(name: &str, namespace: &str) -> PlacedWorkload {
@@ -724,41 +571,6 @@ mod tests {
             Some(&cr),
         )];
         assert!(paused_notice_lines(&planned).is_empty());
-    }
-
-    #[test]
-    fn a_pause_is_read_off_the_phase_not_off_a_stale_condition() {
-        // The operator's early return keys on the PHASE, so the phase is
-        // the fact. A `MigrationPending=True` condition it has not
-        // rewritten yet must not be able to report a pause that ended —
-        // that would print a notice describing an approval the reader
-        // already gave.
-        let cr = json!({
-            "metadata": { "name": "api", "namespace": "shop" },
-            "status": {
-                "phase": "Ready",
-                "conditions": [
-                    { "type": "MigrationPending", "status": "True",
-                      "message": "MigrationPlan shop/api-migration-1 is awaiting approval" }
-                ]
-            }
-        });
-        assert_eq!(paused_on(&cr), None);
-    }
-
-    #[test]
-    fn a_pause_without_a_readable_condition_still_says_so() {
-        // `MigrationFailed` reaches the same phase with a different
-        // condition type, and a CR read under a narrowed RBAC may carry
-        // the phase and no conditions at all. Silence there would be the
-        // worse failure: the reader is not told the application is
-        // halted.
-        let cr = json!({
-            "metadata": { "name": "api", "namespace": "shop" },
-            "status": { "phase": "AwaitingMigrationApproval" }
-        });
-        let detail = paused_on(&cr).expect("the phase alone is enough");
-        assert!(detail.contains("MigrationPlan"), "{detail}");
     }
 
     // -------------------------------------------- behaviour 2: zero replicas
@@ -955,100 +767,6 @@ mod tests {
     // ------------------------------------------------------------ the writes
 
     #[test]
-    fn the_roll_manifest_carries_the_pod_template_annotation_and_nothing_else() {
-        // What makes the write safe under server-side apply. A partial
-        // body claims ownership of exactly the fields it names, so this
-        // one owns `f:spec.f:template.f:metadata.f:annotations` → one
-        // key. Naming `replicas` or the image here would make this
-        // manager an owner of them, put it in conflict with the operator
-        // on every reconcile, and bring the repository's
-        // "omission prunes" lesson down on whichever field was dropped
-        // next.
-        let body = restart_roll_manifest("api", "shop", "2026-09-14T10:00:00+00:00");
-        assert_eq!(body["apiVersion"], "apps/v1");
-        assert_eq!(body["kind"], "Deployment");
-        assert_eq!(body["metadata"]["name"], "api");
-        assert_eq!(body["metadata"]["namespace"], "shop");
-        assert_eq!(
-            body["spec"]["template"]["metadata"]["annotations"][RESTARTED_AT_ANNOTATION],
-            "2026-09-14T10:00:00+00:00"
-        );
-
-        // Nothing else, asserted by walking the body rather than by
-        // listing the fields it must not have: a future field nobody
-        // thought to forbid is exactly the one that would slip through a
-        // deny-list.
-        let spec = body["spec"].as_object().expect("spec is an object");
-        assert_eq!(
-            spec.keys().collect::<Vec<_>>(),
-            vec!["template"],
-            "{spec:?}"
-        );
-        let template = body["spec"]["template"]
-            .as_object()
-            .expect("template is an object");
-        assert_eq!(
-            template.keys().collect::<Vec<_>>(),
-            vec!["metadata"],
-            "the pod template must carry no `spec` — that is the operator's: {template:?}"
-        );
-        let meta = body["spec"]["template"]["metadata"]
-            .as_object()
-            .expect("template metadata is an object");
-        assert_eq!(
-            meta.keys().collect::<Vec<_>>(),
-            vec!["annotations"],
-            "no labels: the selector is immutable and the labels are the operator's: {meta:?}"
-        );
-        let anns = body["spec"]["template"]["metadata"]["annotations"]
-            .as_object()
-            .expect("annotations is an object");
-        assert_eq!(anns.len(), 1, "{anns:?}");
-    }
-
-    #[test]
-    fn the_record_manifest_carries_the_cr_annotation_and_nothing_else() {
-        // The ADR 0059 shape. The record lives on the CR because the
-        // operator's one-time selector delete-and-recreate drops the
-        // Deployment's annotations — harmless for a roll that already
-        // happened, fatal for the only evidence that it did.
-        let body = restart_record_manifest("api", "shop", "2026-09-14T10:00:00+00:00");
-        assert_eq!(body["apiVersion"], "apprafter.io/v1alpha1");
-        assert_eq!(body["kind"], "Application");
-        assert_eq!(
-            body["metadata"]["annotations"][RESTARTED_AT_ANNOTATION],
-            "2026-09-14T10:00:00+00:00"
-        );
-        assert!(
-            body.get("spec").is_none(),
-            "a `spec` here would make the restart manager an owner of it: {body}"
-        );
-        let meta = body["metadata"].as_object().expect("metadata is an object");
-        let mut keys: Vec<&String> = meta.keys().collect();
-        keys.sort();
-        assert_eq!(keys, vec!["annotations", "name", "namespace"], "{meta:?}");
-    }
-
-    #[test]
-    fn the_two_writes_record_one_timestamp_under_one_key() {
-        // A reader who finds the annotation on a pod template must find
-        // the same string on the CR without learning a second spelling,
-        // and the two objects must agree on WHEN — they record one event.
-        let at = "2026-09-14T10:00:00+00:00";
-        assert_eq!(
-            restart_roll_manifest("api", "shop", at)["spec"]["template"]["metadata"]["annotations"]
-                [RESTARTED_AT_ANNOTATION],
-            restart_record_manifest("api", "shop", at)["metadata"]["annotations"]
-                [RESTARTED_AT_ANNOTATION],
-        );
-        // Not `kubectl`'s key: an AppRafter restart must stay
-        // distinguishable from a hand-run `kubectl rollout restart` in
-        // the audit that wants to tell them apart.
-        assert_ne!(RESTARTED_AT_ANNOTATION, "kubectl.kubernetes.io/restartedAt");
-        assert!(RESTARTED_AT_ANNOTATION.starts_with("apprafter.io/"));
-    }
-
-    #[test]
     fn the_restart_manager_is_its_own_and_is_not_argo_shaped() {
         // It must NOT be the pin manager: `app unpin` re-applies that
         // one's body with the keys omitted and server-side apply prunes
@@ -1112,30 +830,7 @@ mod tests {
         assert_eq!(planned.pre_restore_replicas, None);
     }
 
-    #[test]
-    fn a_pre_restore_annotation_that_is_not_a_count_is_reported_not_coerced() {
-        // Same rule `restore::recorded_replicas` applies to the same
-        // key: annotations are `map[string]string`, so anything else did
-        // not come from the API and must not be silently read as a
-        // number.
-        let cr = json!({
-            "metadata": {
-                "name": "api", "namespace": "shop",
-                "annotations": { "apprafter.io/pre-restore-replicas": 3 }
-            }
-        });
-        assert_eq!(pre_restore_replicas(&cr).as_deref(), Some("3"));
-        let cr = json!({
-            "metadata": {
-                "name": "api", "namespace": "shop",
-                "annotations": { "apprafter.io/pre-restore-replicas": "three" }
-            }
-        });
-        assert_eq!(pre_restore_replicas(&cr).as_deref(), Some("three"));
-    }
-
     // ---------------------------------------------------------- the renders
-
     #[test]
     fn the_prompt_names_every_workload_and_what_the_restart_does_not_fix() {
         // It replaces running pods, so the reader is shown exactly what

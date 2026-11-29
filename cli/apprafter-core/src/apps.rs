@@ -2324,3 +2324,11 @@ pub mod remove;
 
 #[cfg(test)]
 mod remove_tests;
+
+// D.6 Restart (WI-1102): the explicit roll's shared facts and annotation
+// builders — the CLI's `app restart` per-workload fold (the ACTUAL Deployment
+// replica count, the migration pause, the restore marker), the two partial
+// annotation bodies and the bounded request review a Desktop words its own
+// way. Kept as its own hunk below `remove` so it reviews and merges
+// separately from it (the remove executor stays untouched).
+pub mod restart;
