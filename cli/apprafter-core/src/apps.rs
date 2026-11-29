@@ -2314,3 +2314,13 @@ mod source_tests;
 
 #[cfg(test)]
 mod scaffold_tests;
+
+// D.6 Remove (WI-1094): the shared remove selection and destructive review —
+// the CLI's `app remove` selection (`plan_remove` and the `--env` exact
+// derivation) moved beside the other app projections, plus the typed
+// destructive review a Desktop confirms from. Kept as its own hunk below
+// `scaffold` so it reviews and merges separately.
+pub mod remove;
+
+#[cfg(test)]
+mod remove_tests;

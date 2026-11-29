@@ -32,6 +32,7 @@ use std::process::Command;
 
 #[cfg(test)]
 use apprafter_core::apps::plan_matched_selector;
+use apprafter_core::apps::remove::{select_exact, RemoveSelection as RemovePlan};
 use apprafter_core::apps::{
     any_matched_selector, deployed_workload_names, status_render_plan, StatusPlan,
 };
@@ -4880,10 +4881,23 @@ pub fn remove(name: &str, yes: bool, keep_data: bool, env: Option<String>) -> Re
     // ADR 0044 (2.9): `--env <env>` targets the ONE per-environment
     // deployment registered as `<name>-<env>`. Without `--env`, remove
     // is logical — it tears down EVERY env-deployment grouped under the
-    // `apprafter.io/application=<name>` label.
+    // `apprafter.io/application=<name>` label. Both selections are the
+    // core's since WI-1094: the exact derivation is the same one `app
+    // add` registered under, and the name in the delete argv is unchanged.
     if let Some(e) = &env {
-        let argo_app_name = format!("{name}-{e}");
-        return remove_single_app(&argo_app_name, yes, keep_data, kc.path());
+        match select_exact(name, e) {
+            RemovePlan::Single(argo_app_name) => {
+                return remove_single_app(&argo_app_name, yes, keep_data, kc.path());
+            }
+            // Unreachable by construction — an exact selection is exactly
+            // one registration — and a batch must never delete from this
+            // arm.
+            RemovePlan::Batch(_) => {
+                return Err(CliError::Other(
+                    "internal error: --env resolved to more than one registration".into(),
+                ));
+            }
+        }
     }
 
     // No `--env`: list all env-deployments grouped by the logical-app
@@ -4930,45 +4944,24 @@ pub fn remove(name: &str, yes: bool, keep_data: bool, env: Option<String>) -> Re
     Ok(())
 }
 
-/// What `apprafter app remove <name>` (no `--env`) resolves to once the
-/// logical-app label selector has been read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RemovePlan {
-    /// Delete exactly this Argo CD `metadata.name`, confirming as usual.
-    Single(String),
-    /// Delete every one of these, behind ONE batch confirmation.
-    Batch(Vec<String>),
-}
-
-/// Pure helper — decide what a no-`--env` remove deletes. Extracted from
-/// [`remove`] so the pre-2.9 fallback is testable without a cluster.
+/// Pure helper — decide what a no-`--env` remove deletes. The decision moved
+/// to [`apprafter_core::apps::remove::select_logical_group`] (WI-1094), beside
+/// the other app projections; this wrapper keeps the CLI's call sites and
+/// tests on one name while every input routes through the shared rule, so the
+/// CLI and Desktop cannot grow a second selection.
 ///
-/// INVARIANT: an EMPTY selector result falls back to the bare logical
-/// name — a pre-2.9 app carries no `apprafter.io/application` label, so
-/// "the selector matched nothing" must not be read as "there is nothing
-/// to delete". A single match uses that object's OWN `metadata.name`
-/// (which may be `<name>-<env>`), never the logical name, or the delete
-/// would target a non-existent Application.
+/// INVARIANTS (now owned by the core function, identical here): an EMPTY
+/// selector result falls back to the bare logical name (a pre-2.9 app carries
+/// no `apprafter.io/application` label, so "the selector matched nothing"
+/// must not be read as "there is nothing to delete"); a single match uses
+/// that object's OWN `metadata.name` (which may be `<name>-<env>`, never the
+/// logical name — the delete would target a non-existent Application);
+/// several matches become a batch in cluster list order, entries without a
+/// name skipped rather than deleted blind; and a workload name is never
+/// consulted — no hyphen inference, no escalation to the registration that
+/// deploys it.
 pub(crate) fn plan_remove(name: &str, grouped: &[Value]) -> RemovePlan {
-    if grouped.len() <= 1 {
-        return RemovePlan::Single(
-            grouped
-                .first()
-                .and_then(|a| a.pointer("/metadata/name").and_then(Value::as_str))
-                .map(String::from)
-                .unwrap_or_else(|| name.to_string()),
-        );
-    }
-    RemovePlan::Batch(
-        grouped
-            .iter()
-            .filter_map(|a| {
-                a.pointer("/metadata/name")
-                    .and_then(Value::as_str)
-                    .map(String::from)
-            })
-            .collect(),
-    )
+    apprafter_core::apps::remove::select_logical_group(name, grouped)
 }
 
 /// Pure helper — the batch-delete confirmation preamble. Extracted from
