@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::source::{
-    CheckoutSource, GIT_READ_TIMEOUT, SourceSuggestion, SourceUnavailable, checkout_source,
-    derive_app_name, normalise_git_url, presentable_repo_url, render_relative_path,
-    strip_apprafter_tail, suggestion_from,
+    CheckoutSource, GIT_READ_TIMEOUT, GitProbe, ProbeUnavailable, SourceSuggestion,
+    SourceUnavailable, checkout_source, derive_app_name, normalise_git_url, presentable_repo_url,
+    probe_reachable, render_relative_path, strip_apprafter_tail, suggestion_from,
 };
 use crate::cancel::CancellationToken;
 use crate::context::{Context, PathSource};
@@ -567,5 +567,172 @@ fn a_cancelled_read_is_the_read_error_and_never_a_fact() {
     match checkout_source(&ctx, &repo, "origin", GIT_READ_TIMEOUT, &cancel) {
         Err(CoreError::Cancelled) => {}
         other => panic!("a cancelled read is the read's error, never a fact: {other:?}"),
+    }
+}
+
+// -------------------------------------------------------------------------
+// The reachability probe (the CLI's normal `app add` pre-flight)
+// -------------------------------------------------------------------------
+
+/// A fake `git` on the context's search path: every invocation's argv (and
+/// `GIT_TERMINAL_PROMPT`) is recorded on `log`, then `behavior` runs. The
+/// recorded prefix distinguishes probe calls from any other git read.
+#[cfg(unix)]
+fn fake_git(bin: &Path, log: &Path, behavior: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::create_dir_all(bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\nprintf 'prompt=%s :: %s\\n' \"$GIT_TERMINAL_PROMPT\" \"$*\" >> {}\n{behavior}\n",
+        log.display()
+    );
+    let fake = bin.join("git");
+    std::fs::write(&fake, script).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A probe context whose tool search path is ONLY `bin`.
+#[cfg(unix)]
+fn probe_ctx(bin: &Path) -> crate::context::Context {
+    crate::context::Context::for_desktop(bin.parent().unwrap().join("store").into(), "http://unused")
+        .with_tool_search_path(bin.as_os_str().to_owned(), PathSource::Explicit)
+}
+
+#[cfg(unix)]
+#[test]
+fn the_probe_runs_the_exact_prelight_argv_noninteractively_and_answers_reachable() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    let log = dir.path().join("git-calls.log");
+    fake_git(&bin, &log, "exit 0");
+    let ctx = probe_ctx(&bin);
+
+    let got = probe_reachable(
+        &ctx,
+        "https://git.example.com/org/web",
+        GIT_READ_TIMEOUT,
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert_eq!(got, GitProbe::Reachable);
+    // The CLI's own pre-flight, byte for byte, and noninteractive: the
+    // prompt var was exported as 0 to the child.
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        calls.trim(),
+        "prompt=0 :: ls-remote --exit-code https://git.example.com/org/web HEAD"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_nonzero_answer_is_unreachable_and_no_stderr_rides_along() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    let log = dir.path().join("git-calls.log");
+    fake_git(&bin, &log, "echo 'fatal: REACH-STDERR-MARKER' >&2\nexit 128");
+    let ctx = probe_ctx(&bin);
+
+    match probe_reachable(&ctx, "https://git.example.com/org/web", GIT_READ_TIMEOUT, &CancellationToken::new()).unwrap() {
+        GitProbe::Unreachable => {}
+        other => panic!("a nonzero pre-flight is unreachable: {other:?}"),
+    }
+    // The typed answer is the whole answer: nothing the child printed can
+    // be in it, because there is nowhere for it to be.
+}
+
+#[cfg(unix)]
+#[test]
+fn a_probe_that_outlives_its_bound_is_unavailable_and_the_child_is_killed() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    let log = dir.path().join("git-calls.log");
+    fake_git(&bin, &log, &format!("exec '{}' 30\n", sleep_bin()));
+    let ctx = probe_ctx(&bin);
+
+    let started = std::time::Instant::now();
+    match probe_reachable(&ctx, "https://git.example.com/org/web", std::time::Duration::from_millis(300), &CancellationToken::new()).unwrap() {
+        GitProbe::Unavailable {
+            why: ProbeUnavailable::Timeout,
+        } => {}
+        other => panic!("a silent remote is unavailable, not a fact: {other:?}"),
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "bounded");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_probe_without_git_is_the_missing_tool_answer_with_no_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = dir.path().join("git-calls.log");
+    let ctx = probe_ctx(&bin);
+
+    match probe_reachable(&ctx, "https://git.example.com/org/web", GIT_READ_TIMEOUT, &CancellationToken::new()).unwrap() {
+        GitProbe::Unavailable {
+            why: ProbeUnavailable::NoGit,
+        } => {}
+        other => panic!("no git is unavailable, not a fact: {other:?}"),
+    }
+    assert!(!log.exists(), "no child ever ran");
+}
+
+#[test]
+fn only_the_validated_https_form_is_ever_probed() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    let log = dir.path().join("git-calls.log");
+    #[cfg(unix)]
+    fake_git(&bin, &log, "exit 0");
+    let ctx = desktop_ctx(&dir.path().join("store"));
+
+    // A remote-helper URL is a COMMAND in git's eyes; it must never become
+    // the child's argument, whatever the caller passes.
+    for unsafe_form in [
+        "ext::sh -c touch /tmp/reach-pwn",
+        "git@host:org/repo",
+        "file:///srv/repo",
+        "ssh://host/org/repo",
+    ] {
+        match probe_reachable(&ctx, unsafe_form, GIT_READ_TIMEOUT, &CancellationToken::new()).unwrap() {
+            GitProbe::Unavailable {
+                why: ProbeUnavailable::UnsafeForm,
+            } => {}
+            other => panic!("{unsafe_form}: {other:?}"),
+        }
+    }
+    #[cfg(unix)]
+    assert!(!log.exists(), "no child ever ran for an unsafe form");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cancelled_probe_is_the_read_error_and_never_an_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    let log = dir.path().join("git-calls.log");
+    fake_git(&bin, &log, &format!("exec '{}' 30\n", sleep_bin()));
+    let ctx = probe_ctx(&bin);
+
+    // The cancel trips WHILE the child runs: the read's error, never an
+    // answer — the caller cannot have learned anything about the remote.
+    let cancel = CancellationToken::new();
+    let handle = std::thread::spawn({
+        let ctx = ctx.clone();
+        let cancel = cancel.clone();
+        move || {
+            probe_reachable(&ctx, "https://git.example.com/org/web", GIT_READ_TIMEOUT, &cancel)
+        }
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !log.exists() {
+        assert!(std::time::Instant::now() < deadline, "the probe never ran");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    cancel.cancel();
+    match handle.join().unwrap() {
+        Err(CoreError::Cancelled) => {}
+        other => panic!("a cancelled probe is the read's error: {other:?}"),
     }
 }

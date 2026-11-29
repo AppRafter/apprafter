@@ -259,6 +259,122 @@ fn git_line(
     }
 }
 
+/// How long ONE reachability probe may take: `git ls-remote --exit-code
+/// <url> HEAD` dials the network, so it gets a generous-but-finite bound —
+/// a silent remote is killed and reported [`GitProbe::Unavailable`],
+/// never left holding the wizard open. Bounded and cancellable like every
+/// read; the caller may pass a tighter bound (the tests do).
+pub const GIT_REACH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Why the reachability probe could not be asked at all ([`GitProbe::
+/// Unavailable`]). Typed and closed — no git output, no raw URL, no detail
+/// string ever rides along.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeUnavailable {
+    /// `git` is not on the context's tool search path — or a resolved git
+    /// that then did not run. No fact either way.
+    NoGit,
+    /// The probe did not finish inside its bound; the child was killed.
+    Timeout,
+    /// The URL was not the validated canonical `https://` form, so no
+    /// child was ever run for it: the probe's argument must be a plain
+    /// https URL, because git would EXECUTE any other shape's remote
+    /// helper (`ext::sh -c …`) instead of contacting a repository.
+    UnsafeForm,
+}
+
+/// The one reachability answer (the CLI's normal `app add` pre-flight,
+/// `--no-ping` aside): the remote answered, the remote did not answer, or
+/// the probe could not be asked. Typed on every arm — no raw URL and no
+/// git stderr ever rides along. A probe is a GATE, not a verified fact:
+/// nothing here vouches for the repository beyond this one answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "probe", rename_all = "snake_case")]
+pub enum GitProbe {
+    /// `ls-remote --exit-code <url> HEAD` exited 0: the remote answered.
+    Reachable,
+    /// The probe ran and exited nonzero: the remote did not answer as
+    /// spelled (`--exit-code` makes even a reachable-but-empty remote
+    /// nonzero, as the CLI's pre-flight counts it).
+    Unreachable,
+    /// No answer was possible; `why` says which.
+    Unavailable {
+        /// The typed impossibility.
+        why: ProbeUnavailable,
+    },
+}
+
+/// Probe one VALIDATED CANONICAL `https://` URL exactly as the CLI's
+/// normal pre-flight does — `git ls-remote --exit-code <url> HEAD` —
+/// bounded by `bound`, cancellable, and noninteractive (`GIT_TERMINAL_
+/// PROMPT=0`; the child's stdin is null and its `PATH` is the context's
+/// tool search path, so nothing interactive can be reached and nothing
+/// ambient leaks in). git is resolved on the context's tool search path,
+/// never the process `PATH`. The URL is the ONE argument the probe takes,
+/// and only the `https://` form is ever probed: any other form is
+/// answered [`ProbeUnavailable::UnsafeForm`] before any child exists
+/// (a remote-helper or command-looking URL can never become the child's
+/// argument, whatever the caller passes). A cancellation that landed
+/// before the probe, or trips while it runs, is the read's own error
+/// ([`CoreError::Cancelled`]); a nonzero exit is [`GitProbe::Unreachable`];
+/// a missing git, a child that outlives the bound, or the unsafe form is
+/// [`GitProbe::Unavailable`].
+pub fn probe_reachable(
+    ctx: &Context,
+    https_url: &str,
+    bound: Duration,
+    cancel: &CancellationToken,
+) -> CoreResult<GitProbe> {
+    // A cancel that landed before the probe is the typed error, before
+    // anything runs (B84's shape at this read's door).
+    cancel.check()?;
+    // The safe form, and only the safe form — the helper's own gate,
+    // regardless of the caller's: `https://` is what the registration's
+    // canonicalisation produces, and the only shape whose argument cannot
+    // be a remote-helper command. A control character would break the argv
+    // shape too; neither is ever spawned for.
+    if !https_url.starts_with("https://") || https_url.contains([' ', '\n', '\r', '\t']) {
+        return Ok(GitProbe::Unavailable {
+            why: ProbeUnavailable::UnsafeForm,
+        });
+    }
+    let git = match ctx.tools().resolve(ToolId::Git) {
+        Ok(path) => path,
+        Err(_) => return Ok(GitProbe::Unavailable { why: ProbeUnavailable::NoGit }),
+    };
+    let mut cmd = Command::new(git);
+    cmd.args(["ls-remote", "--exit-code", https_url, "HEAD"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env(PATH_ENV, ctx.tool_search_path());
+    let out = match run_bounded(cmd, bound, cancel) {
+        Ok(out) => out,
+        // The tool resolved but did not run: the missing-tool arm, never a
+        // made-up answer about the remote.
+        Err(_) => {
+            return Ok(GitProbe::Unavailable {
+                why: ProbeUnavailable::NoGit,
+            })
+        }
+    };
+    if cancel.is_cancelled() {
+        // A cancelled probe is the read's error, never an absent fact (the
+        // crate's rule for reads).
+        return Err(CoreError::Cancelled);
+    }
+    if out.timed_out {
+        return Ok(GitProbe::Unavailable {
+            why: ProbeUnavailable::Timeout,
+        });
+    }
+    Ok(match out.status {
+        Some(status) if status.success() => GitProbe::Reachable,
+        _ => GitProbe::Unreachable,
+    })
+}
+
 /// Normalise a git URL to the HTTPS form Argo CD prefers — the exact
 /// transformation `apprafter app add` has registered with since B.1.79a,
 /// moved here (WI-1076) so Desktop proposes the SAME registration URL:

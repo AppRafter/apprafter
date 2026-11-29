@@ -59,6 +59,12 @@ pub use app_logs::start_app_logs;
 mod app_open;
 pub use app_open::start_app_open;
 
+// D.6 (WI-1084): the application-add prepare/execute — the wizard's
+// reviewed registration held over the exact selected target's own access
+// and dispatched by its OpId through the normal op_execute.
+mod app_add;
+pub use app_add::{start_app_add_prepare, AppAddForm, AppAddFormRefusal, AppAddPrepared};
+
 /// A report as the page receives it. A derived `Serialize` with string keys cannot fail; if it
 /// ever did, the panic is the operation's `internal` error.
 fn to_json<T: Serialize>(value: &T) -> serde_json::Value {
