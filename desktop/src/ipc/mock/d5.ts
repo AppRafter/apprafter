@@ -23,6 +23,7 @@
 import { emit } from '@tauri-apps/api/event';
 import type { AddSourceRead } from '../generated/AddSourceRead';
 import type { AppListRow } from '../generated/AppListRow';
+import type { AppRestartScope } from '../generated/AppRestartScope';
 import { CORE_ERROR_CODES } from '../generated/core-errors';
 import { DESKTOP_ERROR_CODES } from '../generated/errors';
 import { INBOX_CHANGED, PULSE_CHANGED } from '../generated/events';
@@ -129,7 +130,8 @@ export interface MockD5 {
       | 'app-open-start'
       | 'app-open-browser'
       | 'app-add-start'
-      | 'app-remove-start';
+      | 'app-remove-start'
+      | 'app-restart-start';
     id: string;
   }[];
   /** Which read kinds wait for the harness instead of answering on their macrotask. */
@@ -867,6 +869,75 @@ const appRemoveArgsOf = (
       keepData: f.keepData,
     },
   };
+};
+
+/**
+ * The Restart wire (WI-1110), the validation boundary as Rust's serde is:
+ * the three user-facing choices only — an unknown field is refused
+ * (`deny_unknown_fields`), and the REQUIRED every-vs-one scope is never
+ * defaulted. The scope variant is closed exactly as serde closes it: the
+ * tag must be exactly `every` or `one`, `every` is EMPTY (a `workload`
+ * riding it is refused — foreign data cannot widen a restart), and `one`
+ * requires exactly its workload.
+ */
+const appRestartArgsOf = (
+  args: unknown,
+):
+  | { args: { target: string; registration: string; scope: AppRestartScope } }
+  | { invalid: string } => {
+  const a = (args ?? {}) as { args?: unknown };
+  if (typeof a.args !== 'object' || a.args === null) {
+    return { invalid: 'invalid args "args": the restart form is required' };
+  }
+  const f = a.args as Record<string, unknown>;
+  const extra = Object.keys(f).filter((key) => !['target', 'registration', 'scope'].includes(key));
+  if (extra.length > 0) {
+    return { invalid: `invalid args "args.${extra[0]}": an unknown field` };
+  }
+  if (typeof f.target !== 'string' || f.target.length === 0) {
+    return { invalid: 'invalid args "args.target": a named target is required' };
+  }
+  if (typeof f.registration !== 'string' || f.registration.length === 0) {
+    return {
+      invalid: 'invalid args "args.registration": the selected registration is required',
+    };
+  }
+  if (typeof f.scope !== 'object' || f.scope === null) {
+    return {
+      invalid: 'invalid args "args.scope": the every-vs-one choice is required',
+    };
+  }
+  const s = f.scope as Record<string, unknown>;
+  const scopeExtra = (keep: string[]): string[] =>
+    Object.keys(s).filter((key) => !keep.includes(key));
+  if (s.scope === 'every') {
+    const extraKeys = scopeExtra(['scope']);
+    if (extraKeys.length > 0) {
+      return { invalid: `invalid args "args.scope.${extraKeys[0]}": an unknown field` };
+    }
+    return {
+      args: { target: f.target, registration: f.registration, scope: { scope: 'every' } },
+    };
+  }
+  if (s.scope === 'one') {
+    if (typeof s.workload !== 'string') {
+      return {
+        invalid: 'invalid args "args.scope.workload": the workload name is required',
+      };
+    }
+    const extraKeys = scopeExtra(['scope', 'workload']);
+    if (extraKeys.length > 0) {
+      return { invalid: `invalid args "args.scope.${extraKeys[0]}": an unknown field` };
+    }
+    return {
+      args: {
+        target: f.target,
+        registration: f.registration,
+        scope: { scope: 'one', workload: s.workload },
+      },
+    };
+  }
+  return { invalid: 'invalid args "args.scope.scope": "every" or "one" is required' };
 };
 
 /**
@@ -1650,6 +1721,109 @@ export function d5Handlers(
                   registration: name,
                   finalizers: null,
                   delete: { outcome: 'requested' },
+                })),
+              } as unknown as JsonValue,
+            }),
+          });
+          return { result: { prepare: 'ready', plan } as unknown as JsonValue };
+        },
+      });
+      return traced(opId);
+    },
+    // The D.6 Restart prepare (WI-1110), over the EXISTING operation engine —
+    // the page follows the OpId (`opSubscribe`) and stops it (`opCancel`), a
+    // lock cancels it. The demo answers, never with a network: a target the
+    // store does not hold ANSWERS an OpId and fails with the store's own
+    // refusal; a registration the demo table does not hold is the completed
+    // typed `refused`/`missing` answer; nothing synced (docs-prod) is the
+    // typed `refused`/`no_observed_inventory`; an explicit workload the row
+    // does not track is the typed `refused`/`unknown_workload` naming the
+    // row's actual workloads. A well-formed form over a real registration
+    // ends completed with the typed `ready` answer, HOLDING a REAL BOUNDED
+    // review as a plan in this same engine — class `bounded`, so
+    // `op_execute` asks NO destructive gesture and runs it ONCE. The run
+    // answers the typed applied facts, each roll an ACCEPTED REQUEST and
+    // each record RECORDED on the CR the demo's own status read finds —
+    // never a claim that the pods were replaced or the rollout completed
+    // (the demo names no cluster fact it does not have, and neither the
+    // review nor any receipt carries a completion state). A second dispatch,
+    // a discard, a cancel or a lock makes it `plan_not_found`/cancelled,
+    // exactly as the engine does.
+    op_start_app_restart_prepare: (args) => {
+      const parsed = appRestartArgsOf(args);
+      if ('invalid' in parsed) return Promise.reject(parsed.invalid);
+      const form = parsed.args;
+      const traced = (opId: number) => {
+        d5.trace.push({ kind: 'app-restart-start', id: String(opId) });
+        return Promise.resolve(opId);
+      };
+      if (routedCasesOf(d5, store, form.target) === null) {
+        const opId = engine.startRead(`Restart application · ${form.registration}`, form.target, {
+          end: () => ({ error: storeRefused(store, form.target) }),
+        });
+        return traced(opId);
+      }
+      const demo = REGISTRATIONS[form.target]?.[form.registration];
+      const refused = (why: JsonValue) => {
+        const opId = engine.startRead(`Restart application · ${form.registration}`, form.target, {
+          end: () => ({ result: { prepare: 'refused', why } as unknown as JsonValue }),
+        });
+        return traced(opId);
+      };
+      if (demo === undefined) {
+        return refused({ why: 'missing', selected: form.registration });
+      }
+      // The selected set, resolved against the demo's OWN rows: `every` is
+      // every workload the registration tracks, in list order; `one` is the
+      // explicitly picked workload — never a guess past it.
+      const tracked = demo.workloads.map((ref) => ({ name: ref.name, namespace: ref.namespace }));
+      if (tracked.length === 0) {
+        return refused({ why: 'no_observed_inventory', selected: form.registration });
+      }
+      const picked = form.scope.scope === 'one' ? form.scope.workload : null;
+      if (picked !== null && !tracked.some((row) => row.name === picked)) {
+        return refused({
+          why: 'unknown_workload',
+          asked: picked,
+          available: tracked.map((row) => row.name),
+        });
+      }
+      const selected = picked !== null ? tracked.filter((row) => row.name === picked) : tracked;
+      const title =
+        selected.length === 1
+          ? `Restart application '${form.registration}'`
+          : `Restart application '${form.registration}' (${selected.length} workloads)`;
+      const review: Parameters<MockOps['registerPlan']>[0] = {
+        class: 'bounded',
+        title,
+        target: form.target,
+        changes: selected.flatMap((row) => [
+          {
+            kind: 'Deployment',
+            object: row.name,
+            action: 'update' as const,
+            detail: `namespace ${row.namespace} — the pods replaced by the pod-template annotation (the demo reads no replica count)`,
+          },
+          {
+            kind: 'Application',
+            object: row.name,
+            action: 'update' as const,
+            detail: `namespace ${row.namespace} — the record under apprafter.io/restarted-at`,
+          },
+        ]),
+      };
+      const opId = engine.startRead(`Restart application · ${form.registration}`, form.target, {
+        end: () => {
+          const plan = engine.registerPlan(review, {
+            end: () => ({
+              result: {
+                restarted: 'applied',
+                at: new Date().toISOString(),
+                receipts: selected.map((row) => ({
+                  workload: row.name,
+                  namespace: row.namespace,
+                  roll: { roll: 'requested' },
+                  record: { record: 'recorded' },
                 })),
               } as unknown as JsonValue,
             }),

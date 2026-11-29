@@ -287,6 +287,22 @@ describe('each function sends its command with camelCase arguments', () => {
         },
       },
     ],
+    opStartAppRestartPrepare: [
+      () =>
+        api.opStartAppRestartPrepare({
+          target: 'prod-eu',
+          registration: 'web-prod',
+          scope: { scope: 'one', workload: 'web' },
+        }),
+      'op_start_app_restart_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          registration: 'web-prod',
+          scope: { scope: 'one', workload: 'web' },
+        },
+      },
+    ],
     addScaffoldSuggest: [
       () => api.addScaffoldSuggest('/picked/landing', 307),
       'add_scaffold_suggest',

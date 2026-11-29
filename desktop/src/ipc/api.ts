@@ -9,6 +9,7 @@ import type { AppAddForm } from './generated/AppAddForm';
 import type { AppInfo } from './generated/AppInfo';
 import type { AppListRow } from './generated/AppListRow';
 import type { AppRemoveForm } from './generated/AppRemoveForm';
+import type { AppRestartForm } from './generated/AppRestartForm';
 import type { CatalogueSourceArg } from './generated/CatalogueSourceArg';
 import type { COMMANDS } from './generated/commands';
 import type { DraftId } from './generated/DraftId';
@@ -127,6 +128,13 @@ export const API_COMMANDS = [
   // DESTRUCTIVE plan runs once by opExecute, whose gesture asks the OS (or
   // the store's secret) before anything writes.
   'op_start_app_remove_prepare',
+  // D.6 (WI-1110): the Restart confirmation's prepare — the three user-facing
+  // choices ride as `args` (the every-vs-one scope REQUIRED, never
+  // defaulted), the answer's OpId is followed to the typed
+  // AppRestartPrepared, and a ready answer's held BOUNDED plan runs once by
+  // opExecute — a restart replaces pods and loses nothing, so no
+  // destructive gesture is asked.
+  'op_start_app_restart_prepare',
   // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the one shared
   // runtime detection of the chosen folder beside the registry's closed
   // choices, and the local manifest preparation holding the reviewed
@@ -470,6 +478,27 @@ export const opStartAppAddPrepare = (args: AppAddForm) =>
  */
 export const opStartAppRemovePrepare = (args: AppRemoveForm) =>
   call<OpId>('op_start_app_remove_prepare', { args });
+/**
+ * Prepare the Restart confirmation's reviewed restart on one exact named
+ * target (D.6, WI-1110): the operation lifecycle — the answer is the OpId
+ * to follow with `opSubscribe`; its finished outcome carries the typed
+ * `AppRestartPrepared` (generated/AppRestartPrepared): `ready` holds the
+ * BOUNDED review the page confirms ONCE by `opExecute` on `plan.opId` — a
+ * restart replaces pods and loses nothing, so its `gesture` is `none` and
+ * no owner password is asked — and `refused` is the core's typed why. The
+ * arguments are exactly the three user-facing choices
+ * (generated/AppRestartForm): the explicitly selected target, the selected
+ * row's exact `metadata.name`, and the REQUIRED every-vs-one scope
+ * (generated/AppRestartScope) — an omitted or malformed scope is a refused
+ * argument, never a silent every-workload roll. No namespace, no manifest,
+ * no timestamp, no workload array, no replica count and no finished plan
+ * exists on this wire; the workload set is derived from the registration's
+ * own refs, and the whole validated payload stays under the held plan's
+ * one OpId. Neither a receipt nor the review ever claims the rollout
+ * completed — the pods are replaced by a controller afterwards.
+ */
+export const opStartAppRestartPrepare = (args: AppRestartForm) =>
+  call<OpId>('op_start_app_restart_prepare', { args });
 /**
  * The Add wizard's ONE shared runtime detection of the chosen folder beside
  * the shared registry's closed choices (D.6, WI-1089): what the folder's own

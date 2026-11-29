@@ -1444,6 +1444,272 @@ describe('the application remove prepare (D.6, WI-1099)', () => {
   });
 });
 
+describe('the application restart prepare (D.6, WI-1110)', () => {
+  /** The full form, as the api sends it: `{ args: … }`, the exact three choices. */
+  const startRestart = async (
+    overrides: Partial<Parameters<typeof api.opStartAppRestartPrepare>[0]> = {},
+  ) =>
+    api.opStartAppRestartPrepare({
+      target: 'prod-eu',
+      registration: 'web-prod',
+      scope: { scope: 'one', workload: 'web' },
+      ...overrides,
+    });
+
+  /** The typed finished outcome of operation `opId`, narrowed once. */
+  const finishedOf = async (opId: number) => {
+    const row = await untilEnded(opId);
+    expect(row.state).toBe('finished');
+    const { replay } = await api.opSubscribe(opId, new Channel<OpEvent>());
+    const finished = replay.find((event) => event.kind === 'finished');
+    if (finished?.kind !== 'finished')
+      throw new Error(`no finished event: ${JSON.stringify(replay)}`);
+    return { replay, outcome: finished.outcome };
+  };
+
+  /** The held bounded plan off a ready answer. */
+  const readyPlan = async (
+    overrides: Partial<Parameters<typeof api.opStartAppRestartPrepare>[0]> = {},
+  ): Promise<{
+    opId: number;
+    class: string;
+    title: string;
+    target: string;
+    gesture: string;
+    changes: { kind: string; object: string; action: string; detail: string | null }[];
+  }> => {
+    const opId = await startRestart(overrides);
+    const { outcome } = await finishedOf(opId);
+    if (outcome.status !== 'completed')
+      throw new Error(`the prepare failed: ${JSON.stringify(outcome)}`);
+    const prepared = outcome.result as {
+      prepare: string;
+      plan?: {
+        opId: number;
+        class: string;
+        title: string;
+        target: string;
+        gesture: string;
+        changes: { kind: string; object: string; action: string; detail: string | null }[];
+      };
+    };
+    expect(prepared.prepare).toBe('ready');
+    return prepared.plan as {
+      opId: number;
+      class: string;
+      title: string;
+      target: string;
+      gesture: string;
+      changes: { kind: string; object: string; action: string; detail: string | null }[];
+    };
+  };
+
+  test('a ready ONE holds a REAL bounded plan the engine runs once with NO gesture, answering typed requested/recorded facts', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const plan = await readyPlan();
+    // The review is the BOUNDED review of the selected workload over the
+    // exact target: no destructive gesture — confirming it runs it.
+    expect(plan.class).toBe('bounded');
+    expect(plan.title).toBe("Restart application 'web-prod'");
+    expect(plan.target).toBe('prod-eu');
+    expect(plan.gesture).toBe('none');
+    // One roll row and one record row for the one selected workload, the
+    // demo's own facts, nothing more.
+    expect(plan.changes.map((row) => row.kind)).toEqual(['Deployment', 'Application']);
+    expect(plan.changes.map((row) => row.object)).toEqual(['web', 'web']);
+    expect(plan.changes.map((row) => row.action)).toEqual(['update', 'update']);
+    expect(plan.changes[0]?.detail).toContain('namespace web');
+    expect(plan.changes[1]?.detail).toContain('apprafter.io/restarted-at');
+    // No gesture is asked: the plain execute runs it ONCE, answering the
+    // typed applied facts — an ACCEPTED REQUEST and a RECORDED record, the
+    // demo's own truthful answers, never a claim that the rollout completed.
+    const subscription = await api.opExecute(plan.opId, new Channel<OpEvent>());
+    expect(Number.isSafeInteger(subscription)).toBe(true);
+    const { outcome: ran } = await finishedOf(plan.opId);
+    if (ran.status !== 'completed') throw new Error(`the run failed: ${JSON.stringify(ran)}`);
+    const applied = ran.result as {
+      restarted: string;
+      at: string;
+      receipts: {
+        workload: string;
+        namespace: string;
+        roll: { roll: string };
+        record: { record: string };
+      }[];
+    };
+    expect(applied.restarted).toBe('applied');
+    expect(applied.at).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    expect(applied.receipts).toEqual([
+      {
+        workload: 'web',
+        namespace: 'web',
+        roll: { roll: 'requested' },
+        record: { record: 'recorded' },
+      },
+    ]);
+    // One shot: the plan is spent; the second execute is plan_not_found.
+    await expect(api.opExecute(plan.opId, new Channel<OpEvent>())).rejects.toMatchObject({
+      error: { code: 'apprafter::desktop::plan_not_found' },
+    });
+  });
+
+  test('EVERY covers the row’s whole tracked set, reviewed as one bounded plan', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const plan = await readyPlan({ scope: { scope: 'every' } });
+    // The demo row's two tracked workloads, in list order, two rows each.
+    expect(plan.title).toBe("Restart application 'web-prod' (2 workloads)");
+    expect(plan.changes.map((row) => row.object)).toEqual([
+      'web',
+      'web',
+      'web-worker',
+      'web-worker',
+    ]);
+    const subscription = await api.opExecute(plan.opId, new Channel<OpEvent>());
+    expect(Number.isSafeInteger(subscription)).toBe(true);
+    const { outcome: ran } = await finishedOf(plan.opId);
+    if (ran.status !== 'completed') throw new Error(`the run failed: ${JSON.stringify(ran)}`);
+    const applied = ran.result as {
+      restarted: string;
+      receipts: {
+        workload: string;
+        namespace: string;
+        roll: { roll: string };
+        record: { record: string };
+      }[];
+    };
+    expect(applied.restarted).toBe('applied');
+    expect(applied.receipts).toEqual([
+      {
+        workload: 'web',
+        namespace: 'web',
+        roll: { roll: 'requested' },
+        record: { record: 'recorded' },
+      },
+      {
+        workload: 'web-worker',
+        namespace: 'web',
+        roll: { roll: 'requested' },
+        record: { record: 'recorded' },
+      },
+    ]);
+  });
+
+  test('discard and cancel leave nothing runnable: the bounded confirm cannot run behind either', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    // Dismissed: the confirm cannot run behind a dismiss.
+    const dismissed = await readyPlan();
+    await api.opDiscard(dismissed.opId);
+    await expect(api.opExecute(dismissed.opId, new Channel<OpEvent>())).rejects.toMatchObject({
+      error: { code: 'apprafter::desktop::plan_not_found' },
+    });
+    // Cancelled: the owner said no.
+    const cancelled = await readyPlan();
+    await api.opCancel(cancelled.opId);
+    await expect(api.opExecute(cancelled.opId, new Channel<OpEvent>())).rejects.toMatchObject({
+      error: { code: 'apprafter::desktop::plan_not_found' },
+    });
+  });
+
+  test('typed refusals hold nothing: missing, nothing synced, and an unknown workload naming the tracked set', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    // A registration the demo table does not hold: the typed refusal, and
+    // no plan exists to execute.
+    const missing = await startRestart({ registration: 'ghost-app' });
+    const { outcome } = await finishedOf(missing);
+    if (outcome.status !== 'completed')
+      throw new Error(`the prepare failed: ${JSON.stringify(outcome)}`);
+    expect(outcome.result).toEqual({
+      prepare: 'refused',
+      why: { why: 'missing', selected: 'ghost-app' },
+    });
+    // The unlabelled registration has nothing synced: no observed inventory.
+    const unsynced = await startRestart({ registration: 'docs-prod', scope: { scope: 'every' } });
+    const ended = await finishedOf(unsynced);
+    if (ended.outcome.status !== 'completed')
+      throw new Error(`the prepare failed: ${JSON.stringify(ended.outcome)}`);
+    expect(ended.outcome.result).toEqual({
+      prepare: 'refused',
+      why: { why: 'no_observed_inventory', selected: 'docs-prod' },
+    });
+    // An explicit workload the row does not track: the typed refusal names
+    // the row's actual workloads, never a guess past it.
+    const unknown = await startRestart({ scope: { scope: 'one', workload: 'worker' } });
+    const unknownEnded = await finishedOf(unknown);
+    if (unknownEnded.outcome.status !== 'completed')
+      throw new Error(`the prepare failed: ${JSON.stringify(unknownEnded.outcome)}`);
+    expect(unknownEnded.outcome.result).toEqual({
+      prepare: 'refused',
+      why: { why: 'unknown_workload', asked: 'worker', available: ['web', 'web-worker'] },
+    });
+    const plan = await api.opList();
+    expect(plan.every((row) => row.state !== 'running')).toBe(true);
+  });
+
+  test('a target the store does not hold answers an OpId and fails with its own verdict', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const opId = await startRestart({ target: 'ghost' });
+    const row = await untilEnded(opId);
+    expect(row.state).toBe('failed');
+    const { replay } = await api.opSubscribe(opId, new Channel<OpEvent>());
+    const failed = replay.find((event) => event.kind === 'failed');
+    if (failed?.kind !== 'failed') throw new Error('no failed event');
+    expect(failed.error.code).toBe('apprafter::target::not_found');
+  });
+
+  test('a mistyped form is refused as its arguments and starts nothing — the scope is never defaulted', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const before = (await api.opList()).length;
+    const malformed = [
+      // No form object at all.
+      {},
+      // The every-vs-one choice is REQUIRED — an omitted scope is never a
+      // silent every-workload roll.
+      { args: { target: 'prod-eu', registration: 'web-prod' } },
+      // The scope tag is the closed pair, never a string.
+      { args: { target: 'prod-eu', registration: 'web-prod', scope: 'everything' } },
+      // `every` is EMPTY: a workload riding it is refused, so foreign data
+      // cannot widen a restart.
+      {
+        args: {
+          target: 'prod-eu',
+          registration: 'web-prod',
+          scope: { scope: 'every', workload: 'web' },
+        },
+      },
+      // `one` requires exactly its workload.
+      { args: { target: 'prod-eu', registration: 'web-prod', scope: { scope: 'one' } } },
+      // Unknown fields are refused, on the form and on the scope variant.
+      {
+        args: {
+          target: 'prod-eu',
+          registration: 'web-prod',
+          scope: { scope: 'one', workload: 'web', namespace: 'web' },
+        },
+      },
+      {
+        args: {
+          target: 'prod-eu',
+          registration: 'web-prod',
+          workloads: ['web'],
+          scope: { scope: 'every' },
+        },
+      },
+    ] as unknown as Parameters<typeof api.opStartAppRestartPrepare>[0][];
+    for (const form of malformed) {
+      await expect(api.opStartAppRestartPrepare(form)).rejects.toMatchObject({
+        error: { code: null },
+      });
+    }
+    expect((await api.opList()).length).toBe(before);
+  });
+});
+
 describe('the local scaffold surface (D.6, WI-1089)', () => {
   /** The wizard's choices over the demo checkout. */
   const form = {
