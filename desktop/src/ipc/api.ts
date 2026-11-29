@@ -41,6 +41,8 @@ import type { SelectedValidation } from './generated/SelectedValidation';
 import type { Settings } from './generated/Settings';
 import type { SshKeyCandidate } from './generated/SshKeyCandidate';
 import type { SshKeyInfo } from './generated/SshKeyInfo';
+import type { StandaloneScaffoldArgs } from './generated/StandaloneScaffoldArgs';
+import type { StandaloneScaffoldPlanned } from './generated/StandaloneScaffoldPlanned';
 import type { StatusReport } from './generated/StatusReport';
 import type { Subscribed } from './generated/Subscribed';
 import type { SubscriptionId } from './generated/SubscriptionId';
@@ -166,6 +168,16 @@ export const API_COMMANDS = [
   // answer about a folder, never a cluster.
   'add_scaffold_suggest',
   'add_scaffold_prepare',
+  // D.6 (WI-1134): the STANDALONE scaffold's prepare — the desktop twin of
+  // `apprafter app scaffold`: the explicitly chosen folder, the closed
+  // Create/Replace intent and the runtime/name/namespace/needs choices ride
+  // the arguments, and the typed answer holds the BOUNDED review the page
+  // confirms once by opExecute (the standalone result or partial outcome is
+  // preserved there). It carries the page's own readId (the owner of the
+  // ask, like addScaffoldPrepare) and answers about a folder, never a
+  // cluster; it is a separate door from the Add wizard's LOCAL Generate
+  // surface above, which gains nothing from it.
+  'scaffold_prepare',
   'notifier_info',
   'notifier_set_target',
   'inbox_list',
@@ -614,6 +626,32 @@ export const addScaffoldSuggest = (folder: string, readId: ReadId) =>
  */
 export const addScaffoldPrepare = (args: LocalScaffoldArgs, readId: ReadId) =>
   call<LocalScaffoldPlanned>('add_scaffold_prepare', { args, readId });
+/**
+ * Prepare the STANDALONE scaffold against ONE explicitly chosen folder (D.6,
+ * WI-1134) — the desktop twin of `apprafter app scaffold` — and HOLD it: the
+ * typed answer is `ready` — the held review (the exact NEW bytes, the exact
+ * destinations, the reviewed replacement's path and size, the reviewed legacy
+ * module's relative paths, the reviewed `.gitignore` effect) beside the held
+ * plan whose `plan.view.opId` the page confirms ONCE through `opExecute` —
+ * or a typed refusal (`unknown_runtime`, or Core's own `project_missing` /
+ * `manifest_exists` against a Create / `nothing_to_replace` against a
+ * Replace / `legacy_module_symlink` / …), decided before any plan exists and
+ * nothing touched. The caller's closed Create/Replace intent rides the
+ * arguments (`generated/StandaloneScaffoldIntent`) and is never widened:
+ * neither arm silently becomes the other. Nothing is written, removed or
+ * cleaned before that confirmation, the execute's typed outcome — the
+ * verified receipt (`generated/StandaloneScaffoldOutcome`), the truthful
+ * `writtenButUnverified` partial, or the stale-review refusal that preserves
+ * what it found — crosses whole as the operation's result, and a lock, a
+ * cancel or a discard of the held id means nothing is ever touched. The
+ * arguments are exactly the page's choices
+ * (generated/StandaloneScaffoldArgs) plus the ask's owner `readId`; the
+ * manifest body, the destination paths, the replacement's facts and the
+ * gitignore effect are never inputs — Rust renders and binds them, and no
+ * old-file bytes, identities or digests ever cross.
+ */
+export const scaffoldPrepare = (args: StandaloneScaffoldArgs, readId: ReadId) =>
+  call<StandaloneScaffoldPlanned>('scaffold_prepare', { args, readId });
 /** The notifier's own state and one pulse per target it knows about. */
 export const notifierInfo = () => call<NotifierInfo>('notifier_info');
 /** Enable or disable one notifier target; the page hears `pulse-changed` on the real change. */

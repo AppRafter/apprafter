@@ -145,6 +145,16 @@ pub const COMMANDS: &[&str] = &[
     // window, like every command beside it.
     "add_scaffold_suggest",
     "add_scaffold_prepare",
+    // D.6 (WI-1134): the STANDALONE scaffold's one prepare — the explicitly
+    // chosen folder, the closed Create/Replace intent and the runtime/name/
+    // namespace/needs choices ride the arguments, and the typed answer holds
+    // the BOUNDED review the page confirms once by its own op_execute (the
+    // standalone result or partial outcome is preserved there) — the desktop
+    // twin of `apprafter app scaffold`, independent of any registration and
+    // of the Add wizard's own LOCAL Generate surface above, which gains
+    // nothing from it. Never on the locked allowlist: local consent belongs
+    // to the unlocked main window, like every command beside it.
+    "scaffold_prepare",
     "read_cancel",
     "op_start_node_status",
     // D.6 (WI-1065): the application-logs operation over the existing

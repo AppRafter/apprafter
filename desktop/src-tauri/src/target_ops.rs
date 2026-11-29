@@ -72,9 +72,10 @@ pub use app_add::{start_app_add_prepare, AppAddForm, AppAddFormRefusal, AppAddPr
 // export generates them; the adapter re-uses them under the same names.
 mod app_scaffold;
 pub use app_scaffold::{
-    local_scaffold_suggestions, plan_local_scaffold, scaffold_runtime_suggestions,
-    HeldLocalScaffold, LocalScaffoldArgs, LocalScaffoldPlanned, LocalScaffoldRefusal,
-    LocalScaffoldSuggestions,
+    local_scaffold_suggestions, plan_local_scaffold, plan_standalone_scaffold,
+    scaffold_runtime_suggestions, HeldLocalScaffold, HeldStandaloneScaffold, LocalScaffoldArgs,
+    LocalScaffoldPlanned, LocalScaffoldRefusal, LocalScaffoldSuggestions, StandaloneScaffoldArgs,
+    StandaloneScaffoldPlanned, StandaloneScaffoldRefusal,
 };
 
 // D.6 (WI-1099): the Remove confirmation's prepare/execute — the selected

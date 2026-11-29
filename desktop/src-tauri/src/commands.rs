@@ -34,8 +34,9 @@ use apprafter_desktop_ipc::{
     AppUnpinForm, CatalogueSourceArg, DraftId, InboxId, InboxItem, LiveRead, LocalScaffoldArgs,
     LocalScaffoldPlanned, LocalScaffoldSuggestions, LockOffPlan, LockOnPlan, LockSectionInfo,
     LockState, NoticePermission, NoticePermissionIntroduction, NoticePermissionOutcome,
-    NotifierInfo, OpEvent, OpId, OpSummary, PlanView, ReadId, Settings, Subscribed, SubscriptionId,
-    TargetAddArgs, Theme, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration,
+    NotifierInfo, OpEvent, OpId, OpSummary, PlanView, ReadId, Settings, StandaloneScaffoldArgs,
+    StandaloneScaffoldPlanned, Subscribed, SubscriptionId, TargetAddArgs, Theme, TrayInfo,
+    TrayNoticeChoice, TrayNoticeRegistration,
 };
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Runtime, State, Webview, WebviewWindow};
@@ -1023,6 +1024,52 @@ pub async fn add_scaffold_prepare(
     let fence = shell.drafts.epoch();
     on_shell(&shell, move |shell| {
         target_ops::plan_local_scaffold(shell, fence, read_id, args)
+    })
+    .await
+}
+
+// D.6 (WI-1134): the STANDALONE scaffold's prepare. ASYNC on the runtime's
+// blocking pool for the same reason as `add_scaffold_prepare` beside it — the
+// bounded checkout-source read spawns real `git` children — with the consent
+// fence captured HERE, in the dispatch boundary's synchronous prologue,
+// before the blocking work is scheduled. Unlocked main window only: the gate
+// refuses it locked, and the capability (`main.json5`) authorizes exactly the
+// MAIN window.
+
+/// Prepare the STANDALONE scaffold — the desktop twin of `apprafter app
+/// scaffold` — against ONE explicitly chosen folder and HOLD it: the typed
+/// answer is `ready` (the held [`PlanView`] whose `opId` the page confirms
+/// ONCE through the existing `op_execute`, beside the reviewed facts — the
+/// exact new bytes, the reviewed replacement, the reviewed legacy module's
+/// paths, the reviewed `.gitignore` effect) or a typed refusal —
+/// `unknown_runtime` (a slug the suggestions do not carry) or Core's own
+/// `NoStandaloneScaffold` (`project_missing`, `manifest_exists` against a
+/// Create, `nothing_to_replace` against a Replace, `legacy_module_symlink`,
+/// …), each decided before any plan exists and nothing touched. The caller's
+/// closed Create/Replace intent rides the arguments and is never widened.
+/// Nothing is written, removed or cleaned here: the held plan's executor is
+/// Core's `generate_standalone`, bound to the reviewed folder and the
+/// reviewed intent, run once by `op_execute`, and its typed outcome — the
+/// verified receipt, the truthful partial, or the stale-review refusal that
+/// preserves what it found — crosses whole as the operation's result. A lock
+/// or a cancel after the review drops the held plan whole. `read_id` is the
+/// page's owner id, reserved synchronously at the dispatch and re-proven at
+/// the entry, after the git and filesystem work and after the plan's
+/// insertion — a request retired in any of those windows holds nothing (a
+/// just-inserted plan is cancelled, never delivered), while a DELIVERED plan
+/// is bound to the consent fence alone and stays confirmable once by
+/// `op_execute` however its reservation later ends. Never on the locked
+/// allowlist: local consent belongs to the unlocked main window, like every
+/// command beside it.
+#[tauri::command]
+pub async fn scaffold_prepare(
+    shell: ShellState<'_>,
+    args: StandaloneScaffoldArgs,
+    read_id: ReadId,
+) -> Result<StandaloneScaffoldPlanned, UiError> {
+    let fence = shell.drafts.epoch();
+    on_shell(&shell, move |shell| {
+        target_ops::plan_standalone_scaffold(shell, fence, read_id, args)
     })
     .await
 }

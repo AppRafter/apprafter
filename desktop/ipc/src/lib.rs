@@ -20,6 +20,7 @@ mod ops;
 mod quit;
 mod reads;
 mod settings;
+mod standalone_scaffold;
 mod targets;
 mod tray;
 
@@ -39,6 +40,10 @@ pub use app_scaffold::{
     ExtraWhy, HeldLocalScaffold, LocalScaffoldArgs, LocalScaffoldConfidence,
     LocalScaffoldDetection, LocalScaffoldPlanned, LocalScaffoldRefusal, LocalScaffoldRuntimeChoice,
     LocalScaffoldSuggestions,
+};
+pub use standalone_scaffold::{
+    HeldStandaloneScaffold, StandaloneScaffoldArgs, StandaloneScaffoldIntent,
+    StandaloneScaffoldPlanned, StandaloneScaffoldRefusal,
 };
 pub use auth::{AuthInfo, AuthMethod, AuthOutcome, CancelledBy, UnavailableReason};
 pub use commands::{ALLOWED_WHILE_LOCKED, COMMANDS};

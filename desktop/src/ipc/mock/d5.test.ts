@@ -15,6 +15,7 @@ import { D5_FIXTURES } from '../generated/fixtures/d5-reports';
 import type { LiveRead } from '../generated/LiveRead';
 import type { NamedRegistration } from '../generated/NamedRegistration';
 import type { OpEvent } from '../generated/OpEvent';
+import type { StandaloneScaffoldArgs } from '../generated/StandaloneScaffoldArgs';
 import { PROD_EU_CASES } from './d5';
 import { nodeOutcome, platformFixture, statusFixture, topFixture } from './d5-fixtures';
 import { installMockIpc, mockD5State } from './index';
@@ -2649,6 +2650,219 @@ describe('the local scaffold surface (D.6, WI-1089)', () => {
     // The whole time, nothing was held: a fresh ask still works.
     const planned = await api.addScaffoldPrepare(form, 410);
     expect(planned.scaffold).toBe('ready');
+  });
+});
+
+describe('the standalone scaffold door (D.6, WI-1134)', () => {
+  /** The standalone door's choices over the demo checkout: a fresh CREATE. */
+  const create: StandaloneScaffoldArgs = {
+    folder: '/picked/landing',
+    intent: 'create',
+    runtimeSlug: 'bun',
+    name: 'demo',
+    namespace: 'demo-ns',
+    needs: ['pg'],
+  };
+
+  /** The typed finished outcome of operation `opId`, narrowed once. */
+  const finishedOf = async (opId: number) => {
+    const row = await untilEnded(opId);
+    expect(row.state).toBe('finished');
+    const { replay } = await api.opSubscribe(opId, new Channel<OpEvent>());
+    const finished = replay.find((event) => event.kind === 'finished');
+    if (finished?.kind !== 'finished')
+      throw new Error(`no finished event: ${JSON.stringify(replay)}`);
+    return finished.outcome;
+  };
+
+  test('a ready CREATE holds a REAL single-use plan; op_execute runs it once answering the typed done', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const planned = await api.scaffoldPrepare(create, 421);
+    if (planned.standalone !== 'ready')
+      throw new Error(`expected ready: ${JSON.stringify(planned)}`);
+    expect(planned.plan.view.class).toBe('bounded');
+    expect(planned.plan.view.target).toBe(null);
+    expect(planned.plan.view.gesture).toBe('none');
+    expect(planned.plan.view.title).toBe('Generate the standalone manifest of demo');
+    expect(planned.plan.view.changes[0]).toMatchObject({
+      kind: 'LocalManifest',
+      object: '/picked/landing/apprafter/Application.cue',
+      action: 'create',
+    });
+    expect(planned.plan.view.changes[1]).toMatchObject({ kind: 'Gitignore' });
+    expect(planned.plan.review.destination).toBe('/picked/landing/apprafter/Application.cue');
+    expect(planned.plan.review.gitignore).toEqual({ gitignore: 'absent' });
+    // A create's review carries neither a replacement nor a legacy module:
+    // the optional facts are ABSENT KEYS, never nulls standing in for them —
+    // the exact wire omission the core serialises (skip_serializing_if) and
+    // the generated type's `replaces?` / `legacyModule?` promise.
+    expect('replaces' in planned.plan.review).toBe(false);
+    expect('legacyModule' in planned.plan.review).toBe(false);
+    expect(planned.plan.review).not.toHaveProperty('replaces');
+    expect(planned.plan.review).not.toHaveProperty('legacyModule');
+
+    const held = planned.plan.view.opId;
+    await api.opExecute(held, new Channel<OpEvent>());
+    const outcome = await finishedOf(held);
+    if (outcome.status !== 'completed')
+      throw new Error(`the run failed: ${JSON.stringify(outcome)}`);
+    expect(outcome.result).toMatchObject({
+      generate: 'done',
+      outcome: {
+        manifest: {
+          manifest: 'created',
+          path: '/picked/landing/apprafter/Application.cue',
+          content: planned.plan.review.content,
+        },
+        cleanup: { cleanup: 'absent' },
+        gitignore: { gitignore: 'absent' },
+      },
+    });
+    // Once: the spent id is plan_not_found, exactly the native lifecycle.
+    await expect(api.opExecute(held, new Channel<OpEvent>())).rejects.toMatchObject({
+      error: { code: 'apprafter::desktop::plan_not_found' },
+    });
+  });
+
+  test('the closed intent decides: an existing manifest refuses a CREATE and nothing standing refuses a REPLACE', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const exists = await api.scaffoldPrepare({ ...create, folder: '/picked/exists' }, 422);
+    expect(exists).toEqual({
+      standalone: 'refused',
+      why: { why: 'manifest_exists', path: '/picked/exists/apprafter/Application.cue' },
+    });
+    const nothing = await api.scaffoldPrepare(
+      { ...create, folder: '/picked/nothing-there', intent: 'replace' },
+      423,
+    );
+    expect(nothing).toEqual({
+      standalone: 'refused',
+      why: {
+        why: 'nothing_to_replace',
+        path: '/picked/nothing-there/apprafter/Application.cue',
+      },
+    });
+    // Neither refusal held anything runnable.
+    await expect(api.opExecute(9999, new Channel<OpEvent>())).rejects.toMatchObject({
+      error: { code: 'apprafter::desktop::plan_not_found' },
+    });
+  });
+
+  test('a ready REPLACE reviews the standing file and lands the replaced receipt', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const planned = await api.scaffoldPrepare(
+      { ...create, folder: '/picked/exists', intent: 'replace' },
+      424,
+    );
+    if (planned.standalone !== 'ready')
+      throw new Error(`expected ready: ${JSON.stringify(planned)}`);
+    const manifestRow = planned.plan.view.changes[0];
+    if (manifestRow === undefined) throw new Error('no manifest row');
+    expect(manifestRow).toMatchObject({
+      kind: 'LocalManifest',
+      action: 'replace',
+    });
+    expect(manifestRow.detail).toContain(`replaces a ${'old bytes\n'.length}-byte manifest`);
+    // A replace's review PRESENTS the replacement as a real key — the one
+    // intent whose review carries it — and still carries no legacy module.
+    expect('replaces' in planned.plan.review).toBe(true);
+    expect(planned.plan.review.replaces).toEqual({
+      path: '/picked/exists/apprafter/Application.cue',
+      sizeBytes: 'old bytes\n'.length,
+    });
+    expect('legacyModule' in planned.plan.review).toBe(false);
+    await api.opExecute(planned.plan.view.opId, new Channel<OpEvent>());
+    const outcome = await finishedOf(planned.plan.view.opId);
+    if (outcome.status !== 'completed')
+      throw new Error(`the run failed: ${JSON.stringify(outcome)}`);
+    expect(outcome.result).toMatchObject({
+      generate: 'done',
+      outcome: {
+        manifest: { manifest: 'replaced', path: '/picked/exists/apprafter/Application.cue' },
+        cleanup: { cleanup: 'absent' },
+      },
+    });
+  });
+
+  test('a reviewed legacy module rides the review, the plan row and the removed receipt', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const planned = await api.scaffoldPrepare({ ...create, folder: '/picked/legacy' }, 425);
+    if (planned.standalone !== 'ready')
+      throw new Error(`expected ready: ${JSON.stringify(planned)}`);
+    // The create intent over a legacy folder: the legacy module PRESENTS,
+    // the replacement does not — each optional fact rides only its own arm.
+    expect('legacyModule' in planned.plan.review).toBe(true);
+    expect(planned.plan.review.legacyModule).toEqual({
+      paths: ['apprafter/cue.mod', 'apprafter/cue.mod/pkg.cue'],
+    });
+    expect('replaces' in planned.plan.review).toBe(false);
+    expect(planned.plan.view.changes[1]).toMatchObject({
+      kind: 'LegacyModule',
+      object: '/picked/legacy/apprafter/cue.mod',
+      action: 'delete',
+    });
+    await api.opExecute(planned.plan.view.opId, new Channel<OpEvent>());
+    const outcome = await finishedOf(planned.plan.view.opId);
+    if (outcome.status !== 'completed')
+      throw new Error(`the run failed: ${JSON.stringify(outcome)}`);
+    expect(outcome.result).toMatchObject({
+      generate: 'done',
+      outcome: {
+        cleanup: {
+          cleanup: 'removed',
+          removed: ['apprafter/cue.mod/pkg.cue', 'apprafter/cue.mod'],
+        },
+      },
+    });
+  });
+
+  test('the truthful partial and every typed refusal hold nothing writable', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const partial = await api.scaffoldPrepare(
+      { ...create, folder: '/picked/landing-unverified' },
+      426,
+    );
+    if (partial.standalone !== 'ready')
+      throw new Error(`expected ready: ${JSON.stringify(partial)}`);
+    await api.opExecute(partial.plan.view.opId, new Channel<OpEvent>());
+    const outcome = await finishedOf(partial.plan.view.opId);
+    if (outcome.status !== 'completed')
+      throw new Error(`the run failed: ${JSON.stringify(outcome)}`);
+    expect(outcome.result).toMatchObject({
+      generate: 'written_but_unverified',
+      path: '/picked/landing-unverified/apprafter/Application.cue',
+      cleanup: { cleanup: 'not_attempted' },
+      gitignore: { gitignore: 'failed' },
+    });
+
+    const slug = await api.scaffoldPrepare({ ...create, runtimeSlug: 'makefiles' }, 427);
+    expect(slug).toEqual({
+      standalone: 'refused',
+      why: {
+        why: 'unknown_runtime',
+        slug: 'makefiles',
+        supported: expect.arrayContaining(['bun', 'blank']),
+      },
+    });
+  });
+
+  test('a malformed shape refuses as its arguments and holds nothing', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    await expect(
+      api.scaffoldPrepare({ ...create, intent: 'force' } as unknown as typeof create, 428),
+    ).rejects.toMatchObject({ error: { code: null } });
+    await expect(api.scaffoldPrepare(create, undefined as unknown as number)).rejects.toMatchObject(
+      { error: { code: null } },
+    );
+    // Nothing was held behind either refusal: a fresh ask still works.
+    const planned = await api.scaffoldPrepare(create, 429);
+    expect(planned.standalone).toBe('ready');
   });
 });
 

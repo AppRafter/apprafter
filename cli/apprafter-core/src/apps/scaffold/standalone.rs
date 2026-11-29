@@ -305,6 +305,7 @@ pub struct StandaloneScaffoldReview {
     /// [`StandaloneIntent::Replace`] and a regular manifest stood
     /// at the destination. Absent on a create.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
     pub replaces: Option<ReplacedManifest>,
     /// The preset's slug (the `--runtime` spelling).
     pub runtime_slug: String,
@@ -325,6 +326,7 @@ pub struct StandaloneScaffoldReview {
     /// The reviewed legacy vendored module, when one exists beneath
     /// the selection. Absent when there is none.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
     pub legacy_module: Option<LegacyModuleCleanup>,
 }
 

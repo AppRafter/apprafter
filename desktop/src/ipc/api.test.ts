@@ -371,6 +371,32 @@ describe('each function sends its command with camelCase arguments', () => {
         readId: 308,
       },
     ],
+    scaffoldPrepare: [
+      () =>
+        api.scaffoldPrepare(
+          {
+            folder: '/picked/landing',
+            intent: 'create',
+            runtimeSlug: 'bun',
+            name: 'demo',
+            namespace: 'demo-ns',
+            needs: ['pg'],
+          },
+          314,
+        ),
+      'scaffold_prepare',
+      {
+        args: {
+          folder: '/picked/landing',
+          intent: 'create',
+          runtimeSlug: 'bun',
+          name: 'demo',
+          namespace: 'demo-ns',
+          needs: ['pg'],
+        },
+        readId: 314,
+      },
+    ],
     notifierInfo: [() => api.notifierInfo(), 'notifier_info', {}],
     notifierSetTarget: [
       () => api.notifierSetTarget('prod-eu', false),

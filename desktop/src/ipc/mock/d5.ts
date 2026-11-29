@@ -42,6 +42,7 @@ import type { PodFact } from '../generated/PodFact';
 import type { SelectedValidation } from '../generated/SelectedValidation';
 import type { SelectedWorkload } from '../generated/SelectedWorkload';
 import type { SiblingFacts } from '../generated/SiblingFacts';
+import type { StandaloneScaffoldArgs } from '../generated/StandaloneScaffoldArgs';
 import type { JsonValue } from '../generated/serde_json/JsonValue';
 import type { TargetPulse } from '../generated/TargetPulse';
 import type { UiError } from '../generated/UiError';
@@ -130,6 +131,7 @@ export interface MockD5 {
       | 'validate'
       | 'add-scaffold-suggest'
       | 'add-scaffold-prepare'
+      | 'scaffold-prepare'
       | 'read-cancel'
       | 'node-start'
       | 'app-logs-start'
@@ -1292,6 +1294,197 @@ const scaffoldPrepareAnswer = (
   return { scaffold: 'ready', plan: { view: plan, review } };
 };
 
+const standalonePrepareArgsOf = (
+  args: unknown,
+): { form: StandaloneScaffoldArgs; readId: number } | { invalid: string } => {
+  const a = (args ?? {}) as { args?: unknown; readId?: unknown };
+  if (typeof a.args !== 'object' || a.args === null) {
+    return { invalid: 'invalid args "args": the standalone choices are required' };
+  }
+  const f = a.args as Record<string, unknown>;
+  if (typeof f.folder !== 'string' || f.folder.length === 0) {
+    return { invalid: 'invalid args "args.folder": a chosen folder is required' };
+  }
+  if (f.intent !== 'create' && f.intent !== 'replace') {
+    return {
+      invalid:
+        'invalid args "args.intent": the closed Create/Replace intent ("create" | "replace") is required',
+    };
+  }
+  if (typeof f.runtimeSlug !== 'string' || f.runtimeSlug.length === 0) {
+    return { invalid: 'invalid args "args.runtimeSlug": a runtime slug is required' };
+  }
+  for (const name of ['name', 'namespace'] as const) {
+    if (typeof f[name] !== 'string') {
+      return { invalid: `invalid args "args.${name}": a DNS-1123 label is required` };
+    }
+  }
+  if (!Array.isArray(f.needs) || f.needs.some((need) => typeof need !== 'string')) {
+    return { invalid: 'invalid args "args.needs": the closed needs kinds are required' };
+  }
+  const readId = scaffoldReadIdOf(a.readId);
+  if (readId === null) {
+    return { invalid: 'invalid args "readId": a JS-safe non-negative integer is required' };
+  }
+  return {
+    form: {
+      folder: f.folder,
+      intent: f.intent,
+      runtimeSlug: f.runtimeSlug,
+      name: f.name as string,
+      namespace: f.namespace as string,
+      needs: f.needs as string[],
+    },
+    readId,
+  };
+};
+
+/**
+ * The STANDALONE prepare's held answer (WI-1134), as Rust's adapter holds
+ * it: the demo folder gets a REAL single-use plan in this same engine — the
+ * page confirms it ONCE by `op_execute`, and a discard, a cancel, a lock or
+ * a second dispatch makes it `plan_not_found`, exactly the native lifecycle —
+ * whose run answers the typed standalone outcome and writes NO file
+ * anywhere. The closed intent decides the story, and neither arm silently
+ * becomes the other: `create` on `…/exists` refuses typed `manifest_exists`;
+ * `replace` on a folder with nothing standing refuses typed
+ * `nothing_to_replace`; an unknown slug refuses typed `unknown_runtime`
+ * naming the supported slugs. A ready review carries the exact demo bytes,
+ * the reviewed `.gitignore` effect (`…/-gitignore` reviews — and reports —
+ * the append; the default reviews `absent`), and for a ready REPLACE the
+ * reviewed standing file's path and size; `…/legacy` additionally reviews a
+ * vendored module whose receipt the run reports removed. `…/-unverified`'s
+ * held run ends the truthful partial `written_but_unverified` (the cleanup
+ * and the gitignore not attempted).
+ */
+const standalonePrepareAnswer = (
+  form: StandaloneScaffoldArgs,
+  engine: MockOps,
+):
+  | { standalone: 'ready'; plan: { view: PlanView; review: unknown } }
+  | { standalone: 'refused'; why: JsonValue } => {
+  const preset = SCAFFOLD_RUNTIMES.find((runtime) => runtime.runtime === form.runtimeSlug);
+  if (preset === undefined) {
+    return {
+      standalone: 'refused',
+      why: {
+        why: 'unknown_runtime',
+        slug: form.runtimeSlug,
+        supported: SCAFFOLD_RUNTIMES.map((runtime) => runtime.runtime),
+      },
+    };
+  }
+  const destination = `${form.folder}/apprafter/Application.cue`;
+  const port =
+    form.runtimeSlug.startsWith('node') || form.runtimeSlug.startsWith('bun') ? 3000 : 8080;
+  const gitignoreAppends = form.folder.endsWith('-gitignore');
+  const standing = form.folder.endsWith('/exists')
+    ? { path: destination, sizeBytes: 'old bytes\n'.length }
+    : null;
+  if (form.intent === 'create' && standing !== null) {
+    return { standalone: 'refused', why: { why: 'manifest_exists', path: destination } };
+  }
+  if (form.intent === 'replace' && standing === null) {
+    return { standalone: 'refused', why: { why: 'nothing_to_replace', path: destination } };
+  }
+  const legacyPaths = form.folder.endsWith('/legacy')
+    ? ['apprafter/cue.mod', 'apprafter/cue.mod/pkg.cue']
+    : null;
+  const review = {
+    project: form.folder,
+    apprafterDir: `${form.folder}/apprafter`,
+    destination,
+    content: `package apprafter\n\nname: "${form.name}"\nnamespace: "${form.namespace}"\nport: ${port}\n`,
+    ...(standing !== null ? { replaces: standing } : {}),
+    runtimeSlug: form.runtimeSlug,
+    runtimeDisplay: preset.display,
+    port,
+    name: form.name,
+    namespace: form.namespace,
+    needs: [...new Set(form.needs)],
+    gitignore: gitignoreAppends ? { gitignore: 'append' } : { gitignore: 'absent' },
+    ...(legacyPaths !== null ? { legacyModule: { paths: [...legacyPaths] } } : {}),
+  };
+  const unverified = form.folder.endsWith('-unverified');
+  const plan = engine.registerPlan(
+    {
+      class: 'bounded',
+      title: `Generate the standalone manifest of ${form.name}`,
+      target: null,
+      changes: [
+        {
+          kind: 'LocalManifest',
+          object: destination,
+          action: standing !== null ? ('replace' as const) : ('create' as const),
+          detail:
+            standing !== null
+              ? `${preset.display} · port ${port} · app ${form.name} · namespace ${form.namespace} · replaces a ${standing.sizeBytes}-byte manifest`
+              : `${preset.display} · port ${port} · app ${form.name} · namespace ${form.namespace}`,
+        },
+        ...(legacyPaths !== null
+          ? [
+              {
+                kind: 'LegacyModule',
+                object: `${form.folder}/apprafter/cue.mod`,
+                action: 'delete' as const,
+                detail: `remove the stale vendored module (${legacyPaths.length} reviewed paths)`,
+              },
+            ]
+          : []),
+        {
+          kind: 'Gitignore',
+          object: `${form.folder}/.gitignore`,
+          action: gitignoreAppends ? ('update' as const) : ('keep' as const),
+          detail: gitignoreAppends
+            ? 'append the one apprafter local line'
+            : 'no .gitignore; none is created',
+        },
+      ],
+    },
+    unverified
+      ? {
+          end: () => ({
+            result: {
+              generate: 'written_but_unverified',
+              path: destination,
+              detail: 'the written file could not be reread: the demo cannot verify it',
+              cleanup: {
+                cleanup: 'not_attempted',
+                detail: 'not attempted — the manifest could not be verified',
+              },
+              gitignore: {
+                gitignore: 'failed',
+                detail: 'not attempted — the manifest could not be verified',
+              },
+            } as unknown as JsonValue,
+          }),
+        }
+      : {
+          end: () => ({
+            result: {
+              generate: 'done',
+              outcome: {
+                manifest: {
+                  manifest: standing !== null ? 'replaced' : 'created',
+                  path: destination,
+                  content: review.content,
+                },
+                cleanup:
+                  legacyPaths !== null
+                    ? {
+                        cleanup: 'removed',
+                        removed: [...legacyPaths].reverse(),
+                      }
+                    : { cleanup: 'absent' },
+                gitignore: gitignoreAppends ? { gitignore: 'appended' } : { gitignore: 'absent' },
+              } as unknown as JsonValue,
+            },
+          }),
+        },
+  );
+  return { standalone: 'ready', plan: { view: plan, review } };
+};
+
 /**
  * The review row's repo display fact (the CLI's `app add` review wording):
  * the scheme, any `.git` suffix, and any embedded login/query/fragment cut —
@@ -2209,6 +2402,12 @@ export function d5Handlers(
       if ('invalid' in parsed) return Promise.reject(parsed.invalid);
       d5.trace.push({ kind: 'add-scaffold-prepare', id: String(parsed.readId) });
       return Promise.resolve(scaffoldPrepareAnswer(parsed.form, engine));
+    },
+    scaffold_prepare: (args) => {
+      const parsed = standalonePrepareArgsOf(args);
+      if ('invalid' in parsed) return Promise.reject(parsed.invalid);
+      d5.trace.push({ kind: 'scaffold-prepare', id: String(parsed.readId) });
+      return Promise.resolve(standalonePrepareAnswer(parsed.form, engine));
     },
     notifier_info: (): NotifierInfo => ({
       state: { status: 'running' },

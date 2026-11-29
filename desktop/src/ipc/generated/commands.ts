@@ -58,6 +58,7 @@ export const COMMANDS = [
   'platform_show',
   'quit',
   'read_cancel',
+  'scaffold_prepare',
   'settings_get',
   'settings_set',
   'ssh_key_candidates',

@@ -217,6 +217,16 @@
     // only these two app commands.
     "allow-add-scaffold-suggest",
     "allow-add-scaffold-prepare",
+    // D.6 (WI-1134): the STANDALONE scaffold's prepare in the unlocked MAIN
+    // window — the explicitly chosen folder, the closed Create/Replace intent
+    // and the runtime/name/namespace/needs choices ride the arguments, and
+    // the typed answer holds the BOUNDED review whose opId is confirmed once
+    // by `allow-op-execute` above. The desktop twin of `apprafter app
+    // scaffold`, independent of the registration prepare and of the Add
+    // wizard's own LOCAL Generate surface above: no filesystem, manifest,
+    // plan or kubeconfig permission is granted here, only this one app
+    // command.
+    "allow-scaffold-prepare",
     // The notifier's state and one pulse per target it knows about.
     "allow-notifier-info",
     // One target's notification preference; the page hears pulse-changed.

@@ -24,6 +24,8 @@ import type { NamedRegistration } from './generated/NamedRegistration';
 import type { OpId } from './generated/OpId';
 import type { ReadId } from './generated/ReadId';
 import type { SelectedValidation } from './generated/SelectedValidation';
+import type { StandaloneScaffoldArgs } from './generated/StandaloneScaffoldArgs';
+import type { StandaloneScaffoldPlanned } from './generated/StandaloneScaffoldPlanned';
 import type { UnhealthyAck } from './generated/UnhealthyAck';
 
 /**
@@ -165,6 +167,25 @@ export interface D6Api {
    * is ever accepted back from the page.
    */
   addScaffoldPrepare(args: LocalScaffoldArgs, readId: ReadId): Promise<LocalScaffoldPlanned>;
+  /**
+   * Prepare the STANDALONE scaffold against ONE explicitly chosen folder
+   * (WI-1134) — the desktop twin of `apprafter app scaffold` — and HOLD it:
+   * `ready` holds the reviewed facts (the exact NEW bytes, the reviewed
+   * replacement's path and size, the reviewed legacy module's relative
+   * paths, the reviewed `.gitignore` effect) beside the held plan the page
+   * confirms ONCE by `opExecute` on its own `plan.view.opId`; every refusal
+   * (`unknown_runtime`, Core's `project_missing` / `manifest_exists` /
+   * `nothing_to_replace` / `legacy_module_symlink` / …) is a typed end with
+   * nothing held and nothing touched. The caller's closed Create/Replace
+   * intent rides the arguments and is never widened. The arguments are
+   * exactly the page's choices (generated/StandaloneScaffoldArgs) plus the
+   * owner `readId` — no manifest body, destination path, replacement fact or
+   * gitignore effect is ever accepted back from the page, and no old-file
+   * bytes, identities or digests ever cross. The real client is
+   * `api.ts`'s `scaffoldPrepare`; the operation's finished outcome is the
+   * core's own `generated/StandaloneScaffoldGenerated`, carried whole.
+   */
+  scaffoldPrepare(args: StandaloneScaffoldArgs, readId: ReadId): Promise<StandaloneScaffoldPlanned>;
 }
 
 // --- Compile-only witnesses. Type facts, erased before any run: the project's own
@@ -186,6 +207,7 @@ export type D6ApiHasExactlyTheTwoReadsAndTheThreeStarts = Expect<
     | 'opStartAppAddPrepare'
     | 'addScaffoldSuggest'
     | 'addScaffoldPrepare'
+    | 'scaffoldPrepare'
   >
 >;
 export type AppListTakesTargetAndReadId = Expect<
@@ -247,6 +269,12 @@ export type AddScaffoldPrepareTakesItsFormAndItsOwnerReadId = Expect<
 >;
 export type AddScaffoldPrepareAnswersTheTypedPlanned = Expect<
   Equal<ReturnType<D6Api['addScaffoldPrepare']>, Promise<LocalScaffoldPlanned>>
+>;
+export type ScaffoldPrepareTakesItsClosedIntentAndChoicesAndItsOwnerReadId = Expect<
+  Equal<Parameters<D6Api['scaffoldPrepare']>, [args: StandaloneScaffoldArgs, readId: ReadId]>
+>;
+export type ScaffoldPrepareAnswersTheTypedPlanned = Expect<
+  Equal<ReturnType<D6Api['scaffoldPrepare']>, Promise<StandaloneScaffoldPlanned>>
 >;
 export type GeneratedReadIdsAreBareNumbers = Expect<Equal<ReadId, number>>;
 export type GeneratedOpIdsAreBareNumbers = Expect<Equal<OpId, number>>;

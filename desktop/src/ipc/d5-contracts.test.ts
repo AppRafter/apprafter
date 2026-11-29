@@ -57,8 +57,8 @@ test('the four frozen D5 event names are exactly the generated frozen ones', () 
 
 // WI-1131's Validate read joined the surface: 73 registered, 13 allowed
 // while locked.
-test('the generated surface is 73 commands with 13 locked, and holds exactly the ten D5 commands — none answered while locked', () => {
-  expect(COMMANDS).toHaveLength(73);
+test('the generated surface is 74 commands with 13 locked, and holds exactly the ten D5 commands — none answered while locked', () => {
+  expect(COMMANDS).toHaveLength(74);
   expect(ALLOWED_WHILE_LOCKED).toHaveLength(13);
   for (const command of D5_COMMANDS) {
     expect(COMMANDS, command).toContain(command);
@@ -102,6 +102,15 @@ test('the generated surface is 73 commands with 13 locked, and holds exactly the
   expect(ALLOWED_WHILE_LOCKED, 'add_scaffold_suggest').not.toContain('add_scaffold_suggest');
   expect(COMMANDS, 'add_scaffold_prepare').toContain('add_scaffold_prepare');
   expect(ALLOWED_WHILE_LOCKED, 'add_scaffold_prepare').not.toContain('add_scaffold_prepare');
+  // The STANDALONE scaffold's prepare (WI-1134, the existing held-plan
+  // lifecycle): the explicitly chosen folder, the closed Create/Replace
+  // intent and the runtime/name/namespace/needs choices ride as `args`, the
+  // typed answer holds the BOUNDED review the page confirms once — the
+  // standalone result or partial outcome preserved through opExecute —
+  // registered beside the reads, never answered while locked, and a separate
+  // door from the Add wizard's LOCAL Generate surface beside it.
+  expect(COMMANDS, 'scaffold_prepare').toContain('scaffold_prepare');
+  expect(ALLOWED_WHILE_LOCKED, 'scaffold_prepare').not.toContain('scaffold_prepare');
   // The Remove confirmation's prepare (WI-1099, the same operation
   // lifecycle): the four user-facing choices ride as `args` (explicit
   // retention required), the typed answer holds the DESTRUCTIVE review the

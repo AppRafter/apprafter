@@ -48,30 +48,53 @@
 //! registered at all; a cancel that landed before the generate is the operation's
 //! own `Err(CoreError::Cancelled)`.
 //!
+//! The STANDALONE door (WI-1134) rides the same framework for the desktop twin
+//! of `apprafter app scaffold`: one explicitly chosen folder, the caller's
+//! CLOSED [`StandaloneScaffoldIntent`] (a fresh create, or an explicitly
+//! reviewed replacement) beside the runtime/name/namespace/needs choices, and
+//! Core's own [`prepare_standalone`] read-only review — the exact new bytes,
+//! the reviewed replacement, the reviewed legacy vendored module's paths and
+//! the reviewed `.gitignore` effect — held as ONE plan in the same manager.
+//! Execution is the EXISTING confirm path: [`generate_standalone`] runs only
+//! the held plan's facts once, by the view's [`PlanView::op_id`] alone, and its
+//! typed [`StandaloneScaffoldGenerated`] — the verified receipt, the truthful
+//! partial, or the stale-review refusal that preserves what it found — crosses
+//! whole as the operation's result. The renderer cannot supply confirmed
+//! bytes, a cleanup path or a different destination at commit: the request is
+//! choices only, the payload stays in Rust (`#[serde(skip)]`), and nothing on
+//! this wire has a `Deserialize` but the request. The Add surface above gains
+//! nothing from it: its wire, its plan and its generate are exactly as
+//! accepted — the standalone's own tests prove the two doors never touch each
+//! other's flags.
+//!
 //! NOT here, by scope: the command wrappers (a later integration step wires
 //! them over these bodies), the reachable registration-wizard action and the
 //! source/folder fields of the wizard UI, and the post-generate reinspection
 //! through the ordinary selected-manifest read. The wire types this module
-//! answers with live in desktop-ipc (WI-1089,
-//! `apprafter_desktop_ipc::app_scaffold`) — the request, the held ready
-//! answer, the typed refusals and the runtime-suggestions DTO, exported for
-//! the TypeScript client there — re-used here under the same names, so this
-//! module stays the native-only adapter those wrappers call.
+//! answers with live in desktop-ipc (WI-1089, WI-1134,
+//! `apprafter_desktop_ipc::{app_scaffold, standalone_scaffold}`) — the
+//! requests, the held ready answers, the typed refusals and the
+//! runtime-suggestions DTO, exported for the TypeScript client there —
+//! re-used here under the same names, so this module stays the native-only
+//! adapter those wrappers call.
 
 use std::sync::Arc;
 
 use apprafter_core::apps::scaffold::{
-    generate, plan, GitignorePlan, LocalScaffoldChoices, LocalScaffoldGenerated, LocalScaffoldPlan,
-    LocalScaffoldPrepared, LocalScaffoldReview,
+    generate, generate_standalone, plan, prepare_standalone, GitignorePlan, LocalScaffoldChoices,
+    LocalScaffoldGenerated, LocalScaffoldPlan, LocalScaffoldPrepared, LocalScaffoldReview,
+    StandaloneIntent, StandaloneScaffoldGenerated, StandaloneScaffoldPlan,
+    StandaloneScaffoldPrepared, StandaloneScaffoldReview,
 };
 use apprafter_core::apps::source::{checkout_source, CheckoutSource, GIT_READ_TIMEOUT};
 use apprafter_core::{
     CancellationToken, ChangeAction, CoreError, CoreResult, Outcome, PlanClass, PlannedChange,
 };
 pub use apprafter_desktop_ipc::{
-    ExtraWhy, HeldLocalScaffold, LocalScaffoldArgs, LocalScaffoldConfidence,
-    LocalScaffoldDetection, LocalScaffoldPlanned, LocalScaffoldRefusal, LocalScaffoldRuntimeChoice,
-    LocalScaffoldSuggestions,
+    ExtraWhy, HeldLocalScaffold, HeldStandaloneScaffold, LocalScaffoldArgs,
+    LocalScaffoldConfidence, LocalScaffoldDetection, LocalScaffoldPlanned, LocalScaffoldRefusal,
+    LocalScaffoldRuntimeChoice, LocalScaffoldSuggestions, StandaloneScaffoldArgs,
+    StandaloneScaffoldIntent, StandaloneScaffoldPlanned, StandaloneScaffoldRefusal,
 };
 use cli_core::scaffold::{
     defaults_for, detect_runtimes, parse_runtime_slug, Confidence, Runtime, KNOWN_NEEDS,
@@ -386,6 +409,257 @@ pub fn plan_local_scaffold(
     })
 }
 
+/// The STANDALONE scaffold's reviewed manifest effect as one plan row: a
+/// create names the destination it will create NEW; a replacement names the
+/// same facts beside the reviewed file's exact size — the closed intent the
+/// review bound, never a widened one.
+fn standalone_manifest_change(review: &StandaloneScaffoldReview) -> PlannedChange {
+    let (action, detail) = match &review.replaces {
+        None => (
+            ChangeAction::Create,
+            format!(
+                "{} · port {} · app {} · namespace {}",
+                review.runtime_display, review.port, review.name, review.namespace
+            ),
+        ),
+        Some(replaced) => (
+            ChangeAction::Replace,
+            format!(
+                "{} · port {} · app {} · namespace {} · replaces a {}-byte manifest",
+                review.runtime_display, review.port, review.name, review.namespace,
+                replaced.size_bytes
+            ),
+        ),
+    };
+    PlannedChange {
+        kind: "LocalManifest".into(),
+        object: review.destination.clone(),
+        action,
+        detail: Some(detail),
+    }
+}
+
+/// The reviewed legacy vendored module as one plan row, when the review
+/// measured one: the row names the module root and how many reviewed paths
+/// the receipt will enumerate — the review itself carries every exact
+/// relative path, and the execute removes only those.
+fn standalone_legacy_change(review: &StandaloneScaffoldReview) -> Option<PlannedChange> {
+    let legacy = review.legacy_module.as_ref()?;
+    Some(PlannedChange {
+        kind: "LegacyModule".into(),
+        object: std::path::Path::new(&review.project)
+            .join("apprafter")
+            .join("cue.mod")
+            .display()
+            .to_string(),
+        action: ChangeAction::Delete,
+        detail: Some(format!(
+            "remove the stale vendored module ({} reviewed paths)",
+            legacy.paths.len()
+        )),
+    })
+}
+
+/// The standalone review's `.gitignore` action as one plan row — the same
+/// five reviewed states the Add plan's row names, read from the standalone
+/// review's own field.
+fn standalone_gitignore_change(review: &StandaloneScaffoldReview) -> PlannedChange {
+    let (action, detail) = match &review.gitignore {
+        GitignorePlan::Append => (
+            ChangeAction::Update,
+            "append the one apprafter local line".to_string(),
+        ),
+        GitignorePlan::Keep => (
+            ChangeAction::Keep,
+            "the line is already there; nothing written".to_string(),
+        ),
+        GitignorePlan::Absent => (
+            ChangeAction::Keep,
+            "no .gitignore; none is created".to_string(),
+        ),
+        GitignorePlan::SkippedSymlink => (
+            ChangeAction::Keep,
+            "a symlink; not followed, nothing appended".to_string(),
+        ),
+        GitignorePlan::Unreadable { detail } => (
+            ChangeAction::Keep,
+            format!("could not be inspected ({detail}); nothing appended unreviewed"),
+        ),
+    };
+    PlannedChange {
+        kind: "Gitignore".into(),
+        object: std::path::Path::new(&review.project)
+            .join(".gitignore")
+            .display()
+            .to_string(),
+        action,
+        detail: Some(detail),
+    }
+}
+
+/// The standalone generate outcome as the operation's terminal answer, every
+/// arm faithful: a completed typed result — `done` (the verified manifest,
+/// the cleanup's exact `absent`/`removed`/`partial` receipt and the actual
+/// gitignore effect), `writtenButUnverified` (the truthful partial: the
+/// manifest stands, nothing is deleted, the cleanup and the gitignore never
+/// ran) or `refused` (a re-checked fact changed: nothing was written,
+/// nothing was removed) — so the page reads the whole truth from the replay.
+/// The only `Err` is the cancel that landed before any write, which ends the
+/// operation cancelled.
+fn standalone_finish(
+    generated: StandaloneScaffoldGenerated,
+) -> CoreResult<Outcome<serde_json::Value>> {
+    Ok(Outcome::Completed {
+        result: super::to_json(&generated),
+    })
+}
+
+/// Plan the STANDALONE scaffold against ONE explicitly chosen folder and HOLD
+/// it for `op_execute` — the desktop twin of `apprafter app scaffold`
+/// ([`plan_local_scaffold`]'s framework, the standalone's own closed intent):
+/// read-only, typed, and registered in the existing manager so only its
+/// `op_id` can generate. A refusal registers nothing. `fence` is the consent
+/// epoch and `read_id` the page's owner id the command's dispatch boundary
+/// captured and reserved synchronously, before the prepare was scheduled —
+/// the same admission story as the Add prepare beside it: the original
+/// admission is re-proven at the entry, after the git and filesystem work,
+/// and after the plan's insertion (a plan it can no longer deliver is
+/// cancelled, never left behind), and every check below — the executor's
+/// entry check included — compares against THAT epoch.
+///
+/// The intent is the caller's CLOSED choice carried on the wire: `create`
+/// refuses an existing destination without a plan, `replace` refuses a
+/// missing one — neither silently becomes the other. The git origin is the
+/// selected checkout's OWN fact, read by the same bounded checkout-source
+/// read the Add prepare uses — never a webview input.
+pub fn plan_standalone_scaffold(
+    shell: &Shell,
+    fence: crate::drafts::DraftEpoch,
+    read_id: apprafter_desktop_ipc::ReadId,
+    args: StandaloneScaffoldArgs,
+) -> Result<StandaloneScaffoldPlanned, DesktopError> {
+    // The dispatch's own admission, re-proven before anything is read: a
+    // request retired while it queued (a read_cancel, a quit, a lock
+    // transition, a reload) is the cancelled end, a retired admission or a
+    // moved consent fence the lock's own refusal.
+    let guard = claimed(shell, read_id)?;
+    if admission_retired(shell, &guard, fence) {
+        return Err(retired_answer(&guard));
+    }
+    // The folder: the page's typed-path rule — `~/` expanded against the
+    // context's home, a relative path refused by name. The selected project
+    // is the ONLY write target.
+    let folder = super::typed_folder(shell, &args.folder)?;
+    // The runtime: a slug the shared registry knows — the choices the page
+    // sends are meant to come from this shell's own suggestions. Anything
+    // else is refused before anything is read or probed.
+    let runtime = match parse_runtime_slug(&args.runtime_slug) {
+        Some(runtime) => runtime,
+        None => {
+            return Ok(StandaloneScaffoldPlanned::Refused {
+                why: StandaloneScaffoldRefusal::UnknownRuntime {
+                    why: ExtraWhy::UnknownRuntime,
+                    slug: args.runtime_slug,
+                    supported: Runtime::ALL.iter().map(|r| r.slug().to_string()).collect(),
+                },
+            })
+        }
+    };
+    // The closed intent, carried whole: neither arm widens into the other.
+    let intent = match args.intent {
+        StandaloneScaffoldIntent::Create => StandaloneIntent::Create,
+        StandaloneScaffoldIntent::Replace => StandaloneIntent::Replace,
+    };
+    // The selected project's OWN origin, read by the shipped bounded
+    // checkout-source read — the same local, timeout-bounded `git` children
+    // the Add prepare reads, never a webview input. An origin the checkout
+    // does not name stays genuinely `None`: the review's image ref is the
+    // placeholder, not a guess.
+    let git_origin = match checkout_source(
+        &shell.tool_context(),
+        &folder,
+        "origin",
+        GIT_READ_TIMEOUT,
+        &CancellationToken::new(),
+    )? {
+        CheckoutSource::Suggestion(said) => said.repo_url,
+        CheckoutSource::Unavailable(_) => None,
+    };
+    // The choices, with that origin: the image ref derives exactly as the
+    // CLI's standalone scaffold derives it for the same checkout.
+    let choices = LocalScaffoldChoices {
+        runtime,
+        name: args.name,
+        namespace: args.namespace,
+        needs: args.needs,
+        git_origin,
+    };
+    // Core's own read-only prepare: the identity judged first, the
+    // destination's real facts as the intent names them, the legacy vendored
+    // module measured whole, the exact bytes rendered through the CLI's one
+    // template copy. Nothing is written, removed or cleaned here; a cancel
+    // has nothing to cancel (no operation yet); every refusal is a typed
+    // answer.
+    let prepared = prepare_standalone(&folder, intent, &choices, &CancellationToken::new())?;
+    // The reads answered — for the lock period they were admitted in. A
+    // retired request or a moved consent fence makes this answer nobody's:
+    // it is refused whole, no plan is made of it, and the caller re-plans
+    // after unlock.
+    if admission_retired(shell, &guard, fence) {
+        return Err(retired_answer(&guard));
+    }
+    let held = match prepared {
+        StandaloneScaffoldPrepared::Ready { plan } => *plan,
+        StandaloneScaffoldPrepared::Refused { why } => {
+            return Ok(StandaloneScaffoldPlanned::Refused {
+                why: StandaloneScaffoldRefusal::Core(why),
+            })
+        }
+    };
+    let review = held.review.clone();
+    let title = format!("Generate the standalone manifest of {}", review.name);
+    let mut changes = vec![standalone_manifest_change(&review)];
+    if let Some(legacy) = standalone_legacy_change(&review) {
+        changes.push(legacy);
+    }
+    changes.push(standalone_gitignore_change(&review));
+    // The held plan: Bounded (a reviewed, bounded local change), no target
+    // (no cluster anywhere), and the executor runs Core's
+    // `generate_standalone` ONCE — bound to the reviewed folder, the
+    // reviewed closed intent, the reviewed legacy set only — under the
+    // manager's cancellation. Its first act is the consent fence, bound to
+    // the ORIGINAL admitted epoch (never a freshly read one): a lock between
+    // the review and the execute drops the held plan in the manager's
+    // transition, and this entry check closes the race where the plan was
+    // registered while that transition was still in flight — a stale consent
+    // ends cancelled, never a write.
+    let payload: StandaloneScaffoldPlan = held;
+    let drafts = Arc::clone(&shell.drafts);
+    let executor: Executor = Box::new(move |_reporter, cancel| {
+        if consent_stale(&drafts, fence) {
+            return Err(CoreError::Cancelled);
+        }
+        standalone_finish(generate_standalone(&payload, cancel)?)
+    });
+    let mut parts = PlanParts::new(PlanClass::Bounded, title, "generate");
+    parts.changes = changes;
+    let view = shell.register_plan(parts, executor);
+    // The insert window: a lock (or lock→unlock), a quit, a reload or a
+    // read_cancel that landed while the plan was being registered leaves NO
+    // held executable id behind — the just-registered plan is cancelled (it
+    // cannot be delivered), spent, and the caller is told the truth. A plan
+    // that IS delivered is bound to the consent fence alone: the executor
+    // re-checks the epoch at entry and never the (by then dropped) read
+    // guard, so the delivered preview stays confirmable on its own.
+    if admission_retired(shell, &guard, fence) {
+        shell.ops.cancel(view.op_id).ok();
+        return Err(retired_answer(&guard));
+    }
+    Ok(StandaloneScaffoldPlanned::Ready {
+        plan: Box::new(HeldStandaloneScaffold { view, review }),
+    })
+}
+
 /// The reviewed `.gitignore` action as one plan row: the effect is named as it was
 /// reviewed — an append only ever appends the one line to the file's end — and every
 /// other state is named as the leave-it-alone fact it is.
@@ -436,3 +710,7 @@ fn finish(generated: LocalScaffoldGenerated) -> CoreResult<Outcome<serde_json::V
 #[cfg(test)]
 #[path = "app_scaffold_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "app_scaffold_standalone_tests.rs"]
+mod standalone_tests;

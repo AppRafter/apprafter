@@ -168,6 +168,18 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
         },
         308,
       ),
+    scaffold_prepare: () =>
+      api.scaffoldPrepare(
+        {
+          folder: '/picked/landing',
+          intent: 'create',
+          runtimeSlug: 'bun',
+          name: 'demo',
+          namespace: 'demo-ns',
+          needs: ['pg'],
+        },
+        314,
+      ),
     notifier_info: () => api.notifierInfo(),
     notifier_set_target: () => api.notifierSetTarget('prod-eu', false),
     inbox_list: () => api.inboxList(),

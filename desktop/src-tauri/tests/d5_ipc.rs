@@ -2579,6 +2579,477 @@ fn a_missing_or_unreadable_folder_is_refused_distinctly_from_a_blank_one() {
 }
 
 
+// The STANDALONE scaffold (WI-1134) through the real ACL: the explicitly
+// chosen folder, the CLOSED Create/Replace intent, and the typed answers over
+// an owned folder — the held preview writes, removes and cleans nothing until
+// the page's own op_execute runs it once, a decline, a lock or a spent id
+// never touches anything, a stale replacement or a stale legacy tree is the
+// typed refusal that preserves what it found, and every refusal is decided
+// before any plan exists. The desktop twin of `apprafter app scaffold`,
+// separate from the Add wizard's LOCAL Generate surface above: that surface's
+// commands and plans never move here, and this door gains nothing from them.
+
+/// The standalone choice shape the prepare runs with: `intent` rides beside
+/// the bun preset over `folder`, owned by the page's `readId`.
+fn standalone_args(folder: &std::path::Path, read_id: i64, intent: &str) -> Value {
+    json!({
+        "args": {
+            "folder": folder.display().to_string(),
+            "intent": intent,
+            "runtimeSlug": "bun",
+            "name": "demo",
+            "namespace": "demo-ns",
+            "needs": ["pg"],
+        },
+        "readId": read_id,
+    })
+}
+
+/// THE real standalone prepare (WI-1134), Create intent, on an empty owned
+/// folder: the typed `ready` answer — the held preview the page confirms
+/// ONCE — names the exact destination and the exact bytes, and a create's
+/// review carries neither a replacement nor a legacy module. The plan is
+/// Bounded with no target and no gesture, and NOTHING exists before consent.
+#[test]
+fn the_standalone_create_holds_the_reviewed_preview_and_writes_nothing() {
+    let rig = rig_live_reads(lock_off());
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    let reply = invoke(&rig, "scaffold_prepare", standalone_args(&folder, 50, "create"));
+    let Ok(planned) = reply else {
+        panic!("the prepare refused a well-formed ask: {reply:?}");
+    };
+    assert_eq!(planned["standalone"], json!("ready"), "{planned}");
+    let review = &planned["plan"]["review"];
+    let destination = folder.join("apprafter").join("Application.cue");
+    assert_eq!(review["project"], json!(folder.display().to_string()), "{planned}");
+    assert_eq!(review["destination"], json!(destination.display().to_string()));
+    assert_eq!(review["runtimeSlug"], json!("bun"));
+    assert_eq!(review["name"], json!("demo"));
+    assert_eq!(review["namespace"], json!("demo-ns"));
+    assert_eq!(review["needs"], json!(["pg"]));
+    assert_eq!(review["gitignore"], json!({ "gitignore": "absent" }));
+    assert!(
+        review.get("replaces").is_none() && review.get("legacyModule").is_none(),
+        "a create's review carries no replacement and no legacy module: {planned}"
+    );
+    let content = review["content"].as_str().unwrap();
+    assert!(
+        content.contains("demo") && content.contains("demo-ns") && content.contains("3000"),
+        "{content}"
+    );
+    let view = &planned["plan"]["view"];
+    assert_eq!(view["class"], json!("bounded"), "{planned}");
+    assert_eq!(view["target"], Value::Null, "no cluster anywhere");
+    assert_eq!(view["gesture"], json!("none"));
+    assert_eq!(view["title"], json!("Generate the standalone manifest of demo"));
+    assert_eq!(view["changes"][0]["kind"], json!("LocalManifest"));
+    assert_eq!(view["changes"][0]["action"], json!("create"));
+    assert_eq!(view["changes"][0]["object"], json!(destination.display().to_string()));
+    assert_eq!(view["changes"][1]["kind"], json!("Gitignore"));
+    assert!(
+        !folder.join("apprafter").exists(),
+        "no file before consent: the answer is a preview, not a write"
+    );
+    assert_eq!(
+        invoke(&rig, "op_list", json!({})).unwrap(),
+        json!([]),
+        "a held plan is not a started operation"
+    );
+}
+
+/// The held standalone id is the ONLY way a byte is written or a reviewed
+/// entry is removed: `op_execute` runs it ONCE — the manifest lands
+/// byte-for-byte the review showed, the reviewed legacy vendored module is
+/// gone whole, the finished outcome carries the typed `done` with the
+/// manifest receipt, the cleanup receipt and the actual gitignore effect —
+/// and the spent id refuses a second dispatch, writing nothing more.
+#[test]
+fn the_standalone_held_generate_runs_once_through_op_execute_and_reports_every_effect() {
+    let rig = rig_live_reads(lock_off());
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let cue_mod = folder.join("apprafter").join("cue.mod");
+    std::fs::create_dir_all(&cue_mod).unwrap();
+    std::fs::write(cue_mod.join("pkg.cue"), "package apprafter\n").unwrap();
+
+    let planned = invoke(&rig, "scaffold_prepare", standalone_args(&folder, 51, "create")).unwrap();
+    assert_eq!(planned["plan"]["review"]["legacyModule"], json!({ "paths": ["apprafter/cue.mod", "apprafter/cue.mod/pkg.cue"] }), "{planned}");
+    let view = &planned["plan"]["view"];
+    assert_eq!(view["changes"][0]["kind"], json!("LocalManifest"));
+    assert_eq!(view["changes"][1]["kind"], json!("LegacyModule"));
+    assert_eq!(view["changes"][1]["action"], json!("delete"));
+    assert_eq!(view["changes"][2]["kind"], json!("Gitignore"));
+    let op_id = view["opId"].as_u64().expect("the held OpId");
+    let content = planned["plan"]["review"]["content"].as_str().unwrap().to_string();
+
+    let reply = invoke(
+        &rig,
+        "op_execute",
+        json!({ "opId": op_id, "onEvent": "__CHANNEL__:12" }),
+    );
+    assert!(reply.is_ok(), "the execute refused a held plan: {reply:?}");
+    let events = follow_to_end(&rig, OpId(op_id));
+    match events.last() {
+        Some(OpEvent::Finished {
+            outcome: Outcome::Completed { result },
+        }) => {
+            assert_eq!(result["generate"], json!("done"), "{result}");
+            assert_eq!(
+                result["outcome"]["manifest"],
+                json!({
+                    "manifest": "created",
+                    "path": folder.join("apprafter").join("Application.cue").display().to_string(),
+                    "content": content,
+                }),
+                "the verified manifest receipt is the reviewed bytes"
+            );
+            assert_eq!(
+                result["outcome"]["cleanup"],
+                json!({
+                    "cleanup": "removed",
+                    "removed": ["apprafter/cue.mod/pkg.cue", "apprafter/cue.mod"],
+                }),
+                "the cleanup receipt is the truth, deepest first: {result}"
+            );
+            assert_eq!(result["outcome"]["gitignore"], json!({ "gitignore": "absent" }));
+        }
+        other => panic!("the held generate did not end done: {other:?}"),
+    }
+    let written =
+        std::fs::read_to_string(folder.join("apprafter").join("Application.cue")).unwrap();
+    assert_eq!(written, content, "the disk holds the reviewed bytes");
+    assert!(!cue_mod.exists(), "the reviewed legacy module is gone");
+
+    // Once: the id is spent, and no second dispatch can write or remove again.
+    let again = invoke(
+        &rig,
+        "op_execute",
+        json!({ "opId": op_id, "onEvent": "__CHANNEL__:13" }),
+    );
+    assert_eq!(code(&again), Some(errors::PLAN_NOT_FOUND), "{again:?}");
+    assert_eq!(
+        std::fs::read_to_string(folder.join("apprafter").join("Application.cue")).unwrap(),
+        content,
+        "the second dispatch wrote nothing"
+    );
+}
+
+/// The REPLACE intent reviews the standing manifest (its exact path and size,
+/// never its bytes) and the confirmed execute swaps it once; a replacement
+/// whose reviewed file changed after the review is the typed refusal that
+/// preserves the changed file — a replacement the review never saw never
+/// happens.
+#[test]
+fn the_standalone_replace_lands_once_and_a_stale_replacement_refuses_preserving_the_file() {
+    let rig = rig_live_reads(lock_off());
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("project");
+    let existing = folder.join("apprafter").join("Application.cue");
+    std::fs::create_dir_all(existing.parent().unwrap()).unwrap();
+    std::fs::write(&existing, "old bytes\n").unwrap();
+
+    let planned = invoke(&rig, "scaffold_prepare", standalone_args(&folder, 52, "replace")).unwrap();
+    assert_eq!(planned["standalone"], json!("ready"), "{planned}");
+    assert_eq!(
+        planned["plan"]["review"]["replaces"],
+        json!({
+            "path": existing.display().to_string(),
+            "sizeBytes": 10,
+        }),
+        "{planned}"
+    );
+    assert_eq!(
+        planned["plan"]["view"]["changes"][0]["action"],
+        json!("replace"),
+        "{planned}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&existing).unwrap(),
+        "old bytes\n",
+        "the review is a preview, not a write"
+    );
+
+    let op_id = planned["plan"]["view"]["opId"].as_u64().unwrap();
+    let content = planned["plan"]["review"]["content"].as_str().unwrap().to_string();
+    invoke(&rig, "op_execute", json!({ "opId": op_id, "onEvent": "__CHANNEL__:14" }))
+        .expect("the execute starts");
+    let events = follow_to_end(&rig, OpId(op_id));
+    match events.last() {
+        Some(OpEvent::Finished {
+            outcome: Outcome::Completed { result },
+        }) => {
+            assert_eq!(result["generate"], json!("done"), "{result}");
+            assert_eq!(
+                result["outcome"]["manifest"]["manifest"],
+                json!("replaced"),
+                "{result}"
+            );
+            assert_eq!(result["outcome"]["cleanup"], json!({ "cleanup": "absent" }));
+        }
+        other => panic!("the held replace did not end done: {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read_to_string(&existing).unwrap(),
+        content,
+        "the disk holds the reviewed new bytes"
+    );
+
+    // A stale replacement: a NEW review, then the file edited before the run.
+    let planned = invoke(&rig, "scaffold_prepare", standalone_args(&folder, 53, "replace")).unwrap();
+    let op_id = planned["plan"]["view"]["opId"].as_u64().unwrap();
+    std::fs::write(&existing, "edited after the review\n").unwrap();
+    invoke(&rig, "op_execute", json!({ "opId": op_id, "onEvent": "__CHANNEL__:15" }))
+        .expect("the execute starts");
+    let events = follow_to_end(&rig, OpId(op_id));
+    match events.last() {
+        Some(OpEvent::Finished {
+            outcome: Outcome::Completed { result },
+        }) => {
+            assert_eq!(result["generate"], json!("refused"), "{result}");
+            assert_eq!(result["why"]["why"], json!("replacement_changed"), "{result}");
+        }
+        other => panic!("the stale replace did not end refused: {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read_to_string(&existing).unwrap(),
+        "edited after the review\n",
+        "the changed file is preserved exactly"
+    );
+}
+
+/// A legacy tree that changed after the review refuses before any effect:
+/// nothing is written and no reviewed entry is removed — only the reviewed
+/// set may ever be touched, and this is not it.
+#[test]
+fn a_stale_standalone_legacy_tree_refuses_before_any_effect_and_removes_nothing() {
+    let rig = rig_live_reads(lock_off());
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("project");
+    let cue_mod = folder.join("apprafter").join("cue.mod");
+    std::fs::create_dir_all(&cue_mod).unwrap();
+    let nested = cue_mod.join("pkg.cue");
+    std::fs::write(&nested, "package apprafter\n").unwrap();
+
+    let planned = invoke(&rig, "scaffold_prepare", standalone_args(&folder, 54, "create")).unwrap();
+    let op_id = planned["plan"]["view"]["opId"].as_u64().unwrap();
+    std::fs::write(&nested, "edited after the review\n").unwrap();
+
+    invoke(&rig, "op_execute", json!({ "opId": op_id, "onEvent": "__CHANNEL__:16" }))
+        .expect("the execute starts");
+    let events = follow_to_end(&rig, OpId(op_id));
+    match events.last() {
+        Some(OpEvent::Finished {
+            outcome: Outcome::Completed { result },
+        }) => {
+            assert_eq!(result["generate"], json!("refused"), "{result}");
+            assert_eq!(result["why"]["why"], json!("legacy_module_changed"), "{result}");
+        }
+        other => panic!("the stale legacy generate did not end refused: {other:?}"),
+    }
+    assert!(nested.exists() && cue_mod.exists(), "nothing was removed");
+    assert!(
+        !folder.join("apprafter").join("Application.cue").exists(),
+        "nothing was written either"
+    );
+}
+
+/// A decline (op_cancel) makes the held standalone plan unrunnable: the
+/// execute refuses its id, and the folder — manifest and legacy tree — was
+/// never touched.
+#[test]
+fn a_declined_standalone_generate_touches_nothing_and_the_id_refuses() {
+    let rig = rig_live_reads(lock_off());
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let cue_mod = folder.join("apprafter").join("cue.mod");
+    std::fs::create_dir_all(&cue_mod).unwrap();
+    std::fs::write(cue_mod.join("pkg.cue"), "keep\n").unwrap();
+
+    let planned = invoke(&rig, "scaffold_prepare", standalone_args(&folder, 55, "create")).unwrap();
+    let op_id = planned["plan"]["view"]["opId"].as_u64().unwrap();
+
+    assert_eq!(invoke(&rig, "op_cancel", json!({ "opId": op_id })), Ok(Value::Null));
+    let spent = invoke(
+        &rig,
+        "op_execute",
+        json!({ "opId": op_id, "onEvent": "__CHANNEL__:17" }),
+    );
+    assert_eq!(code(&spent), Some(errors::PLAN_NOT_FOUND), "{spent:?}");
+    assert!(
+        !folder.join("apprafter").join("Application.cue").exists(),
+        "a decline writes nothing"
+    );
+    assert_eq!(
+        std::fs::read_to_string(cue_mod.join("pkg.cue")).unwrap(),
+        "keep\n",
+        "a decline removes nothing"
+    );
+    assert_eq!(
+        invoke(&rig, "op_list", json!({})).unwrap(),
+        json!([]),
+        "the declined plan left no operation behind"
+    );
+}
+
+/// The typed refusals, each decided before any plan exists and nothing
+/// touched: a slug the suggestions do not carry; an existing manifest against
+/// the CREATE intent; nothing standing against the REPLACE intent; a missing
+/// folder. No plan is registered for any of them.
+#[test]
+fn the_standalone_prepare_refuses_typed_and_touches_nothing() {
+    let rig = rig_live_reads(lock_off());
+    let root = tempfile::tempdir().unwrap();
+
+    // The slug is not one the suggestions carry.
+    let folder = root.path().join("slug");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut ask = standalone_args(&folder, 56, "create");
+    ask["args"]["runtimeSlug"] = json!("makefiles");
+    let refused = invoke(&rig, "scaffold_prepare", ask).unwrap();
+    assert_eq!(refused["standalone"], json!("refused"), "{refused}");
+    assert_eq!(refused["why"]["why"], json!("unknown_runtime"), "{refused}");
+    assert_eq!(refused["why"]["slug"], json!("makefiles"));
+    assert!(
+        refused["why"]["supported"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("bun")),
+        "{refused}"
+    );
+    assert!(!folder.join("apprafter").exists());
+
+    // An existing manifest: the CREATE intent refuses it by name,
+    // byte-identical — the intent never silently becomes a replace.
+    let folder = root.path().join("existing");
+    let existing = folder.join("apprafter");
+    std::fs::create_dir_all(&existing).unwrap();
+    std::fs::write(existing.join("Application.cue"), "keep me\n").unwrap();
+    let refused = invoke(&rig, "scaffold_prepare", standalone_args(&folder, 57, "create")).unwrap();
+    assert_eq!(refused["standalone"], json!("refused"), "{refused}");
+    assert_eq!(refused["why"]["why"], json!("manifest_exists"), "{refused}");
+    assert_eq!(
+        refused["why"]["path"],
+        json!(existing.join("Application.cue").display().to_string())
+    );
+    assert_eq!(
+        std::fs::read_to_string(existing.join("Application.cue")).unwrap(),
+        "keep me\n",
+        "nothing replaced"
+    );
+
+    // Nothing standing: the REPLACE intent refuses too — it never silently
+    // becomes a create.
+    let folder = root.path().join("nothing-there");
+    std::fs::create_dir_all(&folder).unwrap();
+    let refused = invoke(&rig, "scaffold_prepare", standalone_args(&folder, 58, "replace")).unwrap();
+    assert_eq!(refused["why"]["why"], json!("nothing_to_replace"), "{refused}");
+    assert!(!folder.join("apprafter").exists());
+
+    // The folder is missing: a typed refusal by name, never a success.
+    let ghost = root.path().join("ghost");
+    let refused = invoke(&rig, "scaffold_prepare", standalone_args(&ghost, 59, "create")).unwrap();
+    assert_eq!(refused["why"]["why"], json!("project_missing"), "{refused}");
+    assert_eq!(refused["why"]["path"], json!(ghost.display().to_string()));
+
+    // The whole time, no plan was registered for any refusal.
+    assert_eq!(
+        invoke(&rig, "op_list", json!({})).unwrap(),
+        json!([]),
+        "a refusal registers nothing"
+    );
+}
+
+/// A relative folder is refused by name through the real ACL, before anything
+/// is read, and owns nothing — never resolved against the app's working
+/// directory.
+#[test]
+fn a_relative_standalone_folder_is_refused_by_name_and_owns_nothing() {
+    let rig = rig_live_reads(lock_off());
+    match invoke(
+        &rig,
+        "scaffold_prepare",
+        json!({
+            "args": {
+                "folder": "Cargo.toml", "intent": "create", "runtimeSlug": "bun",
+                "name": "demo", "namespace": "demo-ns", "needs": ["pg"],
+            },
+            "readId": 60,
+        }),
+    ) {
+        Err(Value::Object(error)) => {
+            assert_eq!(error["code"], json!(errors::RELATIVE_PATH), "{error:?}");
+            assert_eq!(error["fields"]["path"], json!("Cargo.toml"), "{error:?}");
+        }
+        other => panic!("scaffold_prepare answered a relative folder: {other:?}"),
+    }
+    assert_eq!(
+        invoke(&rig, "op_list", json!({})).unwrap(),
+        json!([]),
+        "a refused ask registered nothing"
+    );
+}
+
+/// A locked app refuses the standalone door before any body runs: the
+/// command is not on the locked allowlist, and the gate answers the lock's
+/// own refusal — no review of a folder into a closed world, no held plan
+/// behind a lock.
+#[test]
+fn a_locked_app_refuses_the_standalone_prepare_before_anything_runs() {
+    let rig = rig(Settings::default());
+    assert_eq!(
+        invoke(&rig, "lock_status", json!({})).unwrap()["locked"],
+        true
+    );
+    match invoke(
+        &rig,
+        "scaffold_prepare",
+        standalone_args(std::path::Path::new("/nowhere/real"), 61, "create"),
+    ) {
+        Err(Value::Object(error)) => {
+            assert_eq!(error["code"], json!(errors::LOCKED), "{error:?}");
+        }
+        other => panic!("scaffold_prepare answered a locked app: {other:?}"),
+    }
+}
+
+/// A foreign webview's invoke is refused by the ACL itself — the capability
+/// authorizes exactly the MAIN window — before the gate, before the body,
+/// with no answer, no review and no held plan.
+#[test]
+fn the_standalone_prepare_is_refused_from_a_foreign_webview_before_the_gate() {
+    let rig = rig(lock_off());
+    let foreign = WebviewWindowBuilder::new(&rig._app, "other", WebviewUrl::default())
+        .build()
+        .unwrap();
+    match invoke_on(
+        &foreign,
+        "scaffold_prepare",
+        standalone_args(std::path::Path::new("/nowhere/real"), 62, "create"),
+    ) {
+        Err(Value::String(error)) => {
+            assert!(
+                error.contains("not allowed on window") && error.contains("\"other\""),
+                "{error}"
+            );
+            assert!(
+                error.contains("allow-scaffold-prepare"),
+                "the refusal is its own capability: {error}"
+            );
+        }
+        other => panic!("scaffold_prepare answered a foreign webview: {other:?}"),
+    }
+    assert_eq!(
+        invoke(&rig, "op_list", json!({})).unwrap(),
+        json!([]),
+        "the foreign window held nothing"
+    );
+}
+
 // The foreground notification-authorization pair (WI-993) through the
 // real ACL on this Linux test OS: the honest `unsupported` state — the
 // macOS route's answer on a platform that has none — and the guarded ask

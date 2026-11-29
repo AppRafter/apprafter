@@ -90,8 +90,9 @@ use apprafter_core::secrets::{VaultAccess, STORE_FILE};
 use apprafter_core::{Context, CoreError, SecretString, UiError};
 use apprafter_desktop_ipc::{
     AppInfo, LocalScaffoldArgs, LockReason, LockState, OpId, Os, PlanView, Quitting, ReadId,
-    SecretsInfo, SessionEvents, Settings, SubscriptionId, UnavailableReason, INBOX_CHANGED,
-    LOCK_CHANGED, PULSE_CHANGED, QUITTING, STORE_CHANGED, TRAY_CHANGED,
+    SecretsInfo, SessionEvents, Settings, StandaloneScaffoldArgs, SubscriptionId,
+    UnavailableReason, INBOX_CHANGED, LOCK_CHANGED, PULSE_CHANGED, QUITTING, STORE_CHANGED,
+    TRAY_CHANGED,
 };
 use apprafter_os_auth::{Listening, SessionEvent, SessionWatch};
 use serde::Deserialize;
@@ -2032,6 +2033,7 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         // folder, never a cluster — separate from the registration prepare.
         commands::add_scaffold_suggest,
         commands::add_scaffold_prepare,
+        commands::scaffold_prepare,
         commands::notifier_info,
         commands::notifier_set_target,
         commands::inbox_list,
@@ -2236,12 +2238,25 @@ struct AddScaffoldPrepareArgs {
     read_id: ReadId,
 }
 
+/// `scaffold_prepare`'s wire shape (D.6, WI-1134): the WHOLE standalone
+/// choices object ([`StandaloneScaffoldArgs`] — folder, closed Create/
+/// Replace intent, slug, name, namespace, needs) plus the owner id. A
+/// choices object that is missing or malformed reserves nothing — the
+/// command's own parser refuses it, and no entry can outlive an invoke the
+/// command will never run.
+#[derive(Deserialize)]
+struct ScaffoldPrepareArgs {
+    args: StandaloneScaffoldArgs,
+    #[serde(rename = "readId")]
+    read_id: ReadId,
+}
+
 /// Capture before the lock gate, reserve after it, then demand that same stamp
 /// at the registry join. Even a whole lock/unlock between gate and reservation
 /// cannot admit the old request under a new stamp. The lock's refusal has priority
 /// over the captured fence verdict; malformed arguments never own an id.
 fn admit_command(cell: &ShellCell, command: &str, payload: &InvokeBody) -> Result<(), UiError> {
-    const RESERVED: [&str; 9] = [
+    const RESERVED: [&str; 10] = [
         "cluster_status",
         "cluster_top",
         "platform_show",
@@ -2251,6 +2266,7 @@ fn admit_command(cell: &ShellCell, command: &str, payload: &InvokeBody) -> Resul
         "app_validate",
         "add_scaffold_suggest",
         "add_scaffold_prepare",
+        "scaffold_prepare",
     ];
     if !RESERVED.contains(&command) {
         return guard(cell, command).map_err(|error| error.to_ui());
@@ -2310,6 +2326,17 @@ fn admit_command(cell: &ShellCell, command: &str, payload: &InvokeBody) -> Resul
                 _target: args.folder,
             }),
             "add_scaffold_prepare" => serde_json::from_value::<AddScaffoldPrepareArgs>(
+                value.clone(),
+            )
+            .map(|args| LiveReadArgs {
+                read_id: args.read_id,
+                _target: args.args.folder,
+            }),
+            // The STANDALONE scaffold's prepare (WI-1134): the folder — and
+            // the WHOLE choices object with its closed intent — is part of
+            // the shape the command will run with: a parse without them
+            // reserves nothing.
+            "scaffold_prepare" => serde_json::from_value::<ScaffoldPrepareArgs>(
                 value.clone(),
             )
             .map(|args| LiveReadArgs {
