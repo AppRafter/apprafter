@@ -57,6 +57,16 @@ use serde_json::Value;
 
 use crate::{CliError, Result};
 
+mod bundle;
+
+/// The pure intra-bundle analysis (`app_workspace::bundle`, WI-1127): the
+/// four consistency refusals and the workload roster, as functions over the
+/// ONE JSON document `cue export . --out json` produces. `pub` so the
+/// CLI's `app validate` and a desktop client consume the SAME ordered
+/// checks and the SAME row type rather than forking either; the module
+/// itself stays private — this re-export list is the whole shared surface.
+pub use bundle::{bundle_rows, check_bundle_consistency, BundleWorkload, PACKAGE_SCOPE_KEY};
+
 /// Every AppRafter `v1alpha1` schema file, embedded at compile time. The
 /// recipe lays these into the scratch workspace's `cue.mod/pkg/`
 /// (inject-wins) so the manifest's
