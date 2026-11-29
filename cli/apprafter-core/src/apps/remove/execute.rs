@@ -183,6 +183,7 @@ pub struct RemovalReceipt {
 /// denied read is the read's own `Err`, never an arm here; no arm carries
 /// facts about an object that was refused — a refusal authorizes nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(
     tag = "refused",
     rename_all = "snake_case",

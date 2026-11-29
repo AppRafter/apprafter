@@ -156,6 +156,7 @@ pub enum RemoveScopeChoice {
 /// carries facts about an object that was refused — a refusal authorizes
 /// nothing.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "why", rename_all = "snake_case")]
 pub enum NoRemovePlan {
     /// The selected string is blank — no read is issued for it.
@@ -254,6 +255,7 @@ pub enum NoRemovePlan {
 /// exact fact the executor's preconditions would compare and the payload
 /// could not hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum MissingIdentity {
     /// No `metadata.name` (or a blank one) — the row can never be addressed.

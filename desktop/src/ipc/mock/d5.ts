@@ -128,7 +128,8 @@ export interface MockD5 {
       | 'app-logs-start'
       | 'app-open-start'
       | 'app-open-browser'
-      | 'app-add-start';
+      | 'app-add-start'
+      | 'app-remove-start';
     id: string;
   }[];
   /** Which read kinds wait for the harness instead of answering on their macrotask. */
@@ -811,6 +812,64 @@ const appAddArgsOf = (
 };
 
 /**
+ * The Remove wire (WI-1099), the validation boundary as Rust's serde is: the
+ * four user-facing choices only — an unknown field is refused
+ * (`deny_unknown_fields`), and the retention choice is REQUIRED, never
+ * defaulted (an omitted `keepData` is a refused argument, not a silent
+ * cascade).
+ */
+const appRemoveArgsOf = (
+  args: unknown,
+):
+  | {
+      args: {
+        target: string;
+        registration: string;
+        scope: 'this_registration' | 'logical_group';
+        keepData: boolean;
+      };
+    }
+  | { invalid: string } => {
+  const a = (args ?? {}) as { args?: unknown };
+  if (typeof a.args !== 'object' || a.args === null) {
+    return { invalid: 'invalid args "args": the remove form is required' };
+  }
+  const f = a.args as Record<string, unknown>;
+  const extra = Object.keys(f).filter(
+    (key) => !['target', 'registration', 'scope', 'keepData'].includes(key),
+  );
+  if (extra.length > 0) {
+    return { invalid: `invalid args "args.${extra[0]}": an unknown field` };
+  }
+  if (typeof f.target !== 'string' || f.target.length === 0) {
+    return { invalid: 'invalid args "args.target": a named target is required' };
+  }
+  if (typeof f.registration !== 'string' || f.registration.length === 0) {
+    return {
+      invalid: 'invalid args "args.registration": the selected registration is required',
+    };
+  }
+  if (f.scope !== 'this_registration' && f.scope !== 'logical_group') {
+    return {
+      invalid: 'invalid args "args.scope": "this_registration" or "logical_group" is required',
+    };
+  }
+  if (typeof f.keepData !== 'boolean') {
+    return {
+      invalid: 'invalid args "args.keepData": the retention choice is required (a boolean)',
+    };
+  }
+  return {
+    args: {
+      target: f.target,
+      registration: f.registration,
+      scope: f.scope,
+      keepData: f.keepData,
+    },
+  };
+};
+
+/**
  * The LOCAL Generate wire (WI-1089), the demo answers: the shared registry's
  * closed choices (every preset's slug and display, in the picker's stable
  * order — the real registry's own wording) and the closed `--needs` set, so
@@ -1479,6 +1538,121 @@ export function d5Handlers(
         end: () => {
           const plan = engine.registerPlan(review, {
             end: () => ({ result: { applied: 'created', name: derived } as unknown as JsonValue }),
+          });
+          return { result: { prepare: 'ready', plan } as unknown as JsonValue };
+        },
+      });
+      return traced(opId);
+    },
+    // The D.6 Remove prepare (WI-1099), over the EXISTING operation engine —
+    // the page follows the OpId (`opSubscribe`) and stops it (`opCancel`), a
+    // lock cancels it. The demo answers, never with a network: a target the
+    // store does not hold ANSWERS an OpId and fails with the store's own
+    // refusal; a registration the demo table does not hold is the completed
+    // typed `refused`/`missing` answer; a group asked of an UNLABELLED
+    // registration is the typed `refused`/`unaddressable_group` — the group
+    // is derived from the ROW's actual label, never the page's words. A
+    // well-formed form over a real registration ends completed with the
+    // typed `ready` answer, HOLDING a REAL DESTRUCTIVE review as a plan in
+    // this same engine — class `destructive`, so `op_execute` asks the
+    // standard gesture first and runs it ONCE. The run answers the typed
+    // applied receipts, each delete an ACCEPTED REQUEST (never a claimed
+    // disappearance — the demo names no cluster fact it does not have); a
+    // second dispatch, a discard, a cancel or a lock makes it
+    // `plan_not_found`/cancelled, exactly as the engine does, and a declined
+    // gesture mutates nothing.
+    op_start_app_remove_prepare: (args) => {
+      const parsed = appRemoveArgsOf(args);
+      if ('invalid' in parsed) return Promise.reject(parsed.invalid);
+      const form = parsed.args;
+      const traced = (opId: number) => {
+        d5.trace.push({ kind: 'app-remove-start', id: String(opId) });
+        return Promise.resolve(opId);
+      };
+      if (routedCasesOf(d5, store, form.target) === null) {
+        const opId = engine.startRead(`Remove application · ${form.registration}`, form.target, {
+          end: () => ({ error: storeRefused(store, form.target) }),
+        });
+        return traced(opId);
+      }
+      const demo = REGISTRATIONS[form.target]?.[form.registration];
+      const refused = (why: JsonValue) => {
+        const opId = engine.startRead(`Remove application · ${form.registration}`, form.target, {
+          end: () => ({ result: { prepare: 'refused', why } as unknown as JsonValue }),
+        });
+        return traced(opId);
+      };
+      if (demo === undefined) {
+        return refused({ why: 'missing', selected: form.registration });
+      }
+      // The scope, resolved against the demo's OWN rows: the group exists
+      // only where the row's actual label says so, and its members are the
+      // rows that carry it — the `web` group of this demo is the selected
+      // row alone.
+      const members: string[] =
+        form.scope === 'this_registration'
+          ? [form.registration]
+          : demo.application === null
+            ? []
+            : Object.entries(REGISTRATIONS[form.target] ?? {})
+                .filter(([, row]) => row.application === demo.application)
+                .map(([name]) => name);
+      if (form.scope === 'logical_group' && members.length === 0) {
+        return refused({ why: 'unaddressable_group', selected: form.registration });
+      }
+      const title =
+        form.scope === 'this_registration'
+          ? `Remove Argo CD Application '${form.registration}'`
+          : `Remove application '${demo.application}' (${members.length} registration${members.length === 1 ? '' : 's'})`;
+      const review: Parameters<MockOps['registerPlan']>[0] = {
+        class: 'destructive',
+        title,
+        target: form.target,
+        changes: [
+          ...members.map((name) => ({
+            kind: 'ArgoApplication',
+            object: name,
+            action: 'delete' as const,
+            detail: `workloads: ${
+              REGISTRATIONS[form.target]?.[name]?.workloads.map((ref) => ref.name).join(', ') ||
+              'none'
+            }`,
+          })),
+          // A cascade review names the data consequence after each member —
+          // honestly "not enumerated" (the demo reads no cluster); keep-data
+          // starts no data row at all.
+          ...(form.keepData
+            ? []
+            : members.map((name) => ({
+                kind: 'DataAtRisk',
+                object: name,
+                action: 'delete' as const,
+                detail:
+                  'no manifest-declared data kinds — the operator-owned claims were not enumerated',
+              }))),
+          {
+            kind: 'SyncedResources',
+            object: form.registration,
+            action: form.keepData ? ('keep' as const) : ('delete' as const),
+            detail: form.keepData
+              ? 'keep-data — the synced resources are retained'
+              : "a plain remove requests Argo CD's ordinary cascading cleanup of the synced resources",
+          },
+        ],
+      };
+      const opId = engine.startRead(`Remove application · ${form.registration}`, form.target, {
+        end: () => {
+          const plan = engine.registerPlan(review, {
+            end: () => ({
+              result: {
+                removed: 'applied',
+                receipts: members.map((name) => ({
+                  registration: name,
+                  finalizers: null,
+                  delete: { outcome: 'requested' },
+                })),
+              } as unknown as JsonValue,
+            }),
           });
           return { result: { prepare: 'ready', plan } as unknown as JsonValue };
         },

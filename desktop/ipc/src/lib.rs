@@ -7,6 +7,7 @@
 
 mod app_add;
 mod app_info;
+mod app_remove;
 mod app_scaffold;
 mod auth;
 mod lock;
@@ -25,6 +26,7 @@ pub mod errors;
 
 pub use app_add::{AppAddForm, AppAddFormRefusal, AppAddPrepared};
 pub use app_info::{AppInfo, Os, SecretsInfo, SessionEvents, STORE_CHANGED};
+pub use app_remove::{AppRemoveForm, AppRemovePrepared, AppRemoveScope};
 pub use app_scaffold::{
     ExtraWhy, HeldLocalScaffold, LocalScaffoldArgs, LocalScaffoldConfidence,
     LocalScaffoldDetection, LocalScaffoldPlanned, LocalScaffoldRefusal, LocalScaffoldRuntimeChoice,

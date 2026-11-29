@@ -1205,6 +1205,245 @@ describe('the application add prepare (D.6, WI-1085)', () => {
   });
 });
 
+describe('the application remove prepare (D.6, WI-1099)', () => {
+  /** The full form, as the api sends it: `{ args: … }`, the exact four choices. */
+  const startRemove = async (
+    overrides: Partial<Parameters<typeof api.opStartAppRemovePrepare>[0]> = {},
+  ) =>
+    api.opStartAppRemovePrepare({
+      target: 'prod-eu',
+      registration: 'web-prod',
+      scope: 'this_registration',
+      keepData: false,
+      ...overrides,
+    });
+
+  /** The typed finished outcome of operation `opId`, narrowed once. */
+  const finishedOf = async (opId: number) => {
+    const row = await untilEnded(opId);
+    expect(row.state).toBe('finished');
+    const { replay } = await api.opSubscribe(opId, new Channel<OpEvent>());
+    const finished = replay.find((event) => event.kind === 'finished');
+    if (finished?.kind !== 'finished')
+      throw new Error(`no finished event: ${JSON.stringify(replay)}`);
+    return { replay, outcome: finished.outcome };
+  };
+
+  /** The held destructive plan off a ready answer. */
+  const readyPlan = async (): Promise<{
+    opId: number;
+    class: string;
+    title: string;
+    target: string;
+    gesture: string;
+    changes: { kind: string; object: string; action: string; detail: string | null }[];
+  }> => {
+    const opId = await startRemove();
+    const { outcome } = await finishedOf(opId);
+    if (outcome.status !== 'completed')
+      throw new Error(`the prepare failed: ${JSON.stringify(outcome)}`);
+    const prepared = outcome.result as {
+      prepare: string;
+      plan?: {
+        opId: number;
+        class: string;
+        title: string;
+        target: string;
+        gesture: string;
+        changes: { kind: string; object: string; action: string; detail: string | null }[];
+      };
+    };
+    expect(prepared.prepare).toBe('ready');
+    return prepared.plan as {
+      opId: number;
+      class: string;
+      title: string;
+      target: string;
+      gesture: string;
+      changes: { kind: string; object: string; action: string; detail: string | null }[];
+    };
+  };
+
+  test('the ready answer holds a REAL destructive plan the engine runs once behind the gesture, answering typed receipts', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const plan = await readyPlan();
+    // The review is the DESTRUCTIVE review of the selected row over the
+    // exact target, the gesture the OS's: confirm runs it, nothing else.
+    expect(plan.class).toBe('destructive');
+    expect(plan.title).toBe("Remove Argo CD Application 'web-prod'");
+    expect(plan.target).toBe('prod-eu');
+    expect(plan.gesture).toBe('os');
+    expect(plan.changes.map((row) => row.kind)).toEqual([
+      'ArgoApplication',
+      'DataAtRisk',
+      'SyncedResources',
+    ]);
+    expect(plan.changes[0]?.object).toBe('web-prod');
+    expect(plan.changes[2]?.action).toBe('delete');
+    // The gesture asked and answered: the run answers the typed applied
+    // receipts — an ACCEPTED REQUEST, never a claimed disappearance.
+    const subscription = await api.opExecute(plan.opId, new Channel<OpEvent>());
+    expect(Number.isSafeInteger(subscription)).toBe(true);
+    const { outcome: ran } = await finishedOf(plan.opId);
+    if (ran.status !== 'completed') throw new Error(`the run failed: ${JSON.stringify(ran)}`);
+    expect(ran.result).toEqual({
+      removed: 'applied',
+      receipts: [{ registration: 'web-prod', finalizers: null, delete: { outcome: 'requested' } }],
+    });
+    // One shot: the plan is spent; the second execute is plan_not_found.
+    await expect(api.opExecute(plan.opId, new Channel<OpEvent>())).rejects.toMatchObject({
+      error: { code: 'apprafter::desktop::plan_not_found' },
+    });
+  });
+
+  test('keepData is an explicit choice: the retention review carries no data row and keeps the synced resources', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const opId = await startRemove({ keepData: true });
+    const { outcome } = await finishedOf(opId);
+    if (outcome.status !== 'completed')
+      throw new Error(`the prepare failed: ${JSON.stringify(outcome)}`);
+    const prepared = outcome.result as {
+      prepare: string;
+      plan: { title: string; changes: { kind: string; action: string }[] };
+    };
+    expect(prepared.plan.title).toBe("Remove Argo CD Application 'web-prod'");
+    expect(prepared.plan.changes.map((row) => row.kind)).toEqual([
+      'ArgoApplication',
+      'SyncedResources',
+    ]);
+    expect(prepared.plan.changes[1]?.action).toBe('keep');
+  });
+
+  test('the group scope derives from the ROW: the label’s whole demo answer, reviewed as one', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const opId = await startRemove({ scope: 'logical_group' });
+    const { outcome } = await finishedOf(opId);
+    if (outcome.status !== 'completed')
+      throw new Error(`the prepare failed: ${JSON.stringify(outcome)}`);
+    const prepared = outcome.result as {
+      prepare: string;
+      plan: { title: string; changes: { kind: string; object: string }[] };
+    };
+    // The demo's `web` group is the selected row alone: one member, its data
+    // row, the cleanup last.
+    expect(prepared.plan.title).toBe("Remove application 'web' (1 registration)");
+    expect(prepared.plan.changes.map((row) => row.object)).toEqual([
+      'web-prod',
+      'web-prod',
+      'web-prod',
+    ]);
+  });
+
+  test('a declined gesture mutates nothing: the confirm is refused and the run never starts', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const plan = await readyPlan();
+    // The mock's gesture on this route refuses a password answer: the
+    // execute rejects, nothing ran, and the plan waits — the next explicit
+    // confirm runs once, never twice.
+    await expect(api.opExecute(plan.opId, new Channel<OpEvent>(), 'guess')).rejects.toMatchObject({
+      error: { code: 'apprafter::desktop::auth_unavailable' },
+    });
+    const subscription = await api.opExecute(plan.opId, new Channel<OpEvent>());
+    expect(Number.isSafeInteger(subscription)).toBe(true);
+    const { outcome: ran } = await finishedOf(plan.opId);
+    if (ran.status !== 'completed') throw new Error(`the run failed: ${JSON.stringify(ran)}`);
+    expect((ran.result as { removed: string }).removed).toBe('applied');
+    await expect(api.opExecute(plan.opId, new Channel<OpEvent>())).rejects.toMatchObject({
+      error: { code: 'apprafter::desktop::plan_not_found' },
+    });
+  });
+
+  test('discard, cancel and a typed refusal hold nothing runnable', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    // Dismissed: the confirm cannot run behind a dismiss.
+    const plan = await readyPlan();
+    await api.opDiscard(plan.opId);
+    await expect(api.opExecute(plan.opId, new Channel<OpEvent>())).rejects.toMatchObject({
+      error: { code: 'apprafter::desktop::plan_not_found' },
+    });
+    // Cancelled: the owner said no.
+    const cancelled = await readyPlan();
+    await api.opCancel(cancelled.opId);
+    await expect(api.opExecute(cancelled.opId, new Channel<OpEvent>())).rejects.toMatchObject({
+      error: { code: 'apprafter::desktop::plan_not_found' },
+    });
+    // A registration the demo table does not hold: the typed refusal, and
+    // no plan exists to execute.
+    const missing = await startRemove({ registration: 'ghost-app' });
+    const { outcome } = await finishedOf(missing);
+    if (outcome.status !== 'completed')
+      throw new Error(`the prepare failed: ${JSON.stringify(outcome)}`);
+    expect(outcome.result).toEqual({
+      prepare: 'refused',
+      why: { why: 'missing', selected: 'ghost-app' },
+    });
+    // The unlabelled registration has no derivable group.
+    const unlabelled = await startRemove({ registration: 'docs-prod', scope: 'logical_group' });
+    const ended = await finishedOf(unlabelled);
+    if (ended.outcome.status !== 'completed')
+      throw new Error(`the prepare failed: ${JSON.stringify(ended.outcome)}`);
+    expect(ended.outcome.result).toEqual({
+      prepare: 'refused',
+      why: { why: 'unaddressable_group', selected: 'docs-prod' },
+    });
+  });
+
+  test('a target the store does not hold answers an OpId and fails with its own verdict', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const opId = await startRemove({ target: 'ghost' });
+    const row = await untilEnded(opId);
+    expect(row.state).toBe('failed');
+    const { replay } = await api.opSubscribe(opId, new Channel<OpEvent>());
+    const failed = replay.find((event) => event.kind === 'failed');
+    if (failed?.kind !== 'failed') throw new Error('no failed event');
+    expect(failed.error.code).toBe('apprafter::target::not_found');
+  });
+
+  test('a mistyped form is refused as its arguments and starts nothing', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const before = (await api.opList()).length;
+    const malformed = [
+      // No form object at all.
+      {},
+      // The retention choice is REQUIRED — an omitted keepData is never a
+      // silent cascade.
+      { args: { target: 'prod-eu', registration: 'web-prod', scope: 'this_registration' } },
+      // The scope is the closed pair, never a string.
+      {
+        args: {
+          target: 'prod-eu',
+          registration: 'web-prod',
+          scope: 'everything',
+          keepData: false,
+        },
+      },
+      // Unknown fields are refused: no member array rides this wire.
+      {
+        args: {
+          target: 'prod-eu',
+          registration: 'web-prod',
+          scope: 'this_registration',
+          keepData: false,
+          registrations: [{ name: 'x' }],
+        },
+      },
+    ] as unknown as Parameters<typeof api.opStartAppRemovePrepare>[0][];
+    for (const form of malformed) {
+      await expect(api.opStartAppRemovePrepare(form)).rejects.toMatchObject({
+        error: { code: null },
+      });
+    }
+    expect((await api.opList()).length).toBe(before);
+  });
+});
+
 describe('the local scaffold surface (D.6, WI-1089)', () => {
   /** The wizard's choices over the demo checkout. */
   const form = {

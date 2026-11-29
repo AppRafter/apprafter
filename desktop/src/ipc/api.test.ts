@@ -269,6 +269,24 @@ describe('each function sends its command with camelCase arguments', () => {
         },
       },
     ],
+    opStartAppRemovePrepare: [
+      () =>
+        api.opStartAppRemovePrepare({
+          target: 'prod-eu',
+          registration: 'web-prod',
+          scope: 'this_registration',
+          keepData: false,
+        }),
+      'op_start_app_remove_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          registration: 'web-prod',
+          scope: 'this_registration',
+          keepData: false,
+        },
+      },
+    ],
     addScaffoldSuggest: [
       () => api.addScaffoldSuggest('/picked/landing', 307),
       'add_scaffold_suggest',

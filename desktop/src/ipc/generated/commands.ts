@@ -42,6 +42,7 @@ export const COMMANDS = [
   'op_start_app_add_prepare',
   'op_start_app_logs',
   'op_start_app_open',
+  'op_start_app_remove_prepare',
   'op_start_doctor',
   'op_start_machine_catalogue',
   'op_start_node_status',

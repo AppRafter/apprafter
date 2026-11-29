@@ -29,12 +29,12 @@ use apprafter_core::tools::ToolchainReport;
 use apprafter_core::top::TopRead;
 use apprafter_core::{SecretString, UiError};
 use apprafter_desktop_ipc::{
-    AddSourceRead, AppAddForm, AppInfo, CatalogueSourceArg, DraftId, InboxId, InboxItem, LiveRead,
-    LocalScaffoldArgs, LocalScaffoldPlanned, LocalScaffoldSuggestions, LockOffPlan, LockOnPlan,
-    LockSectionInfo, LockState, NoticePermission, NoticePermissionIntroduction,
-    NoticePermissionOutcome, NotifierInfo, OpEvent, OpId, OpSummary, PlanView, ReadId, Settings,
-    Subscribed, SubscriptionId, TargetAddArgs, Theme, TrayInfo, TrayNoticeChoice,
-    TrayNoticeRegistration,
+    AddSourceRead, AppAddForm, AppInfo, AppRemoveForm, CatalogueSourceArg, DraftId, InboxId,
+    InboxItem, LiveRead, LocalScaffoldArgs, LocalScaffoldPlanned, LocalScaffoldSuggestions,
+    LockOffPlan, LockOnPlan, LockSectionInfo, LockState, NoticePermission,
+    NoticePermissionIntroduction, NoticePermissionOutcome, NotifierInfo, OpEvent, OpId, OpSummary,
+    PlanView, ReadId, Settings, Subscribed, SubscriptionId, TargetAddArgs, Theme, TrayInfo,
+    TrayNoticeChoice, TrayNoticeRegistration,
 };
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Runtime, State, Webview, WebviewWindow};
@@ -809,6 +809,35 @@ pub fn op_start_app_open<R: Runtime>(
 #[tauri::command]
 pub fn op_start_app_add_prepare(shell: ShellState<'_>, args: AppAddForm) -> Result<OpId, UiError> {
     target_ops::start_app_add_prepare(&shell, args)
+}
+
+/// Prepare the Remove confirmation's reviewed removal on one exact named
+/// target (D.6, WI-1099); the page follows the answer's OpId (`op_subscribe`)
+/// and the typed `AppRemovePrepared` it completes with — a held DESTRUCTIVE
+/// review (`Ready`) the page confirms ONCE by its own `op_execute` (the OS —
+/// or the store's secret — asked inside it, before anything writes), or the
+/// core's typed refusal. The arguments are exactly the four user-facing
+/// choices ([`AppRemoveForm`]): the explicitly selected target, the selected
+/// row's exact `metadata.name`, the single-vs-group scope and the retention
+/// choice (`keepData`, required even for a plain remove). Nothing else is
+/// accepted — no group member array, no UID, no resourceVersion, no
+/// finalizers, no patch or path, and no finished plan crosses in; the
+/// logical group is derived by Core from the row's own label, and the whole
+/// validated payload stays in Rust under the held plan's one OpId. The
+/// executor runs only the accepted WI-1097 core door over the access the
+/// prepare opened; its typed per-member receipts cross whole. SYNCHRONOUS,
+/// the same one-step capture-and-registration as [`op_start_app_add_prepare`]:
+/// the foreground admission ticket is captured here and rechecked by the
+/// executor on both sides of the plan's hold, so a lock or a cancel that
+/// lands mid-prepare holds nothing. Unlocked main window only: the gate
+/// refuses it locked, and the capability (`main.json5`) authorizes exactly
+/// the MAIN window.
+#[tauri::command]
+pub fn op_start_app_remove_prepare(
+    shell: ShellState<'_>,
+    args: AppRemoveForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_app_remove_prepare(&shell, args)
 }
 
 // D.6 (WI-1089): the Add wizard's LOCAL Generate surface. Both are ASYNC and

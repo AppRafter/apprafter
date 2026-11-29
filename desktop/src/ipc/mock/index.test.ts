@@ -129,6 +129,13 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
         gate: 'present',
         skipGitCheck: false,
       }),
+    op_start_app_remove_prepare: () =>
+      api.opStartAppRemovePrepare({
+        target: 'prod-eu',
+        registration: 'web-prod',
+        scope: 'this_registration',
+        keepData: false,
+      }),
     add_scaffold_suggest: () => api.addScaffoldSuggest('/picked/landing', 307),
     add_scaffold_prepare: () =>
       api.addScaffoldPrepare(

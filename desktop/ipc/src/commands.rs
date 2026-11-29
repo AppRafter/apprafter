@@ -74,6 +74,17 @@ pub const COMMANDS: &[&str] = &[
     // its own op_execute. Never on the locked allowlist: a registration
     // belongs to the unlocked main window, like the reads beside it.
     "op_start_app_add_prepare",
+    // D.6 (WI-1099): the Remove confirmation's prepare — the explicitly
+    // selected target, the selected row's exact metadata.name, the user's
+    // single-vs-group choice and the retention choice ride the arguments, and
+    // NOTHING else is accepted (no member array, no UID, no resourceVersion,
+    // no finalizers, no patch or path, no finished plan). The typed answer
+    // holds the destructive review the page confirms once by its own
+    // op_execute — whose gesture asks the OS (or the store's secret) before
+    // anything writes. Never on the locked allowlist: a destructive
+    // confirmation belongs to the unlocked main window, like the reads
+    // beside it.
+    "op_start_app_remove_prepare",
     // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the ONE shared
     // runtime detection of the chosen folder beside the shared registry's
     // closed choices (`add_scaffold_suggest`), and the local manifest

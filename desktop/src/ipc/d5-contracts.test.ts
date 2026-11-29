@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
 // WI-664 holds the D.5 contracts to the generated wire facts they sit on: the four frozen event
-// names, and the active command surface (68 registered, 13 allowed while locked since
-// WI-1089's local Generate surface joined WI-1085's registration prepare,
+// names, and the active command surface (69 registered, 13 allowed while locked since
+// WI-1099's Remove prepare joined WI-1089's local Generate surface, which
+// joined WI-1085's registration prepare,
 // WI-1081's Add-source inspection and WI-1070's D.6 app-open operation,
 // WI-1065's app-logs operation and WI-1057's app status and WI-1053's app list)
 // that holds the ten D.5 commands since WI-813. Everything else here is
@@ -51,8 +52,10 @@ test('the four frozen D5 event names are exactly the generated frozen ones', () 
   ]);
 });
 
-test('the generated surface is 68 commands with 13 locked, and holds exactly the ten D5 commands — none answered while locked', () => {
-  expect(COMMANDS).toHaveLength(68);
+// WI-1099's Remove prepare joined the surface: 69 registered, 13 allowed
+// while locked.
+test('the generated surface is 69 commands with 13 locked, and holds exactly the ten D5 commands — none answered while locked', () => {
+  expect(COMMANDS).toHaveLength(69);
   expect(ALLOWED_WHILE_LOCKED).toHaveLength(13);
   for (const command of D5_COMMANDS) {
     expect(COMMANDS, command).toContain(command);
@@ -91,6 +94,15 @@ test('the generated surface is 68 commands with 13 locked, and holds exactly the
   expect(ALLOWED_WHILE_LOCKED, 'add_scaffold_suggest').not.toContain('add_scaffold_suggest');
   expect(COMMANDS, 'add_scaffold_prepare').toContain('add_scaffold_prepare');
   expect(ALLOWED_WHILE_LOCKED, 'add_scaffold_prepare').not.toContain('add_scaffold_prepare');
+  // The Remove confirmation's prepare (WI-1099, the same operation
+  // lifecycle): the four user-facing choices ride as `args` (explicit
+  // retention required), the typed answer holds the DESTRUCTIVE review the
+  // page confirms once — registered beside the reads, never answered while
+  // locked.
+  expect(COMMANDS, 'op_start_app_remove_prepare').toContain('op_start_app_remove_prepare');
+  expect(ALLOWED_WHILE_LOCKED, 'op_start_app_remove_prepare').not.toContain(
+    'op_start_app_remove_prepare',
+  );
 });
 
 // --- Compile-only witnesses. Type facts, erased before any run: the project's own

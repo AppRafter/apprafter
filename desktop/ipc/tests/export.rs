@@ -38,12 +38,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use apprafter_core::apps::remove::execute::{RemovalReceipt, RemoveApplied};
+use apprafter_core::apps::remove::prepare::NoRemovePlan;
+use apprafter_core::apps::scaffold::{
+    GitignoreDone, GitignorePlan, LocalScaffoldGenerated, LocalScaffoldOutcome,
+    LocalScaffoldReview, NoLocalManifest,
+};
 use apprafter_core::apps::{
     AppListRow, AppLogs, AppOpen, NamedRegistration, RegistrationApplied, UnhealthyAck,
-};
-use apprafter_core::apps::scaffold::{
-    GitignoreDone, GitignorePlan, LocalScaffoldGenerated, LocalScaffoldOutcome, LocalScaffoldReview,
-    NoLocalManifest,
 };
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::doctor::{
@@ -80,19 +82,19 @@ use apprafter_core::{
 };
 use apprafter_desktop_ipc::{
     errors, AddSourceManifest, AddSourceRead, AppAddForm, AppAddFormRefusal, AppAddPrepared,
-    AppInfo, AuthInfo, AuthMethod, AuthOutcome, AutoLock, CancelledBy, CatalogueSourceArg,
-    CheckGap, DraftId, ExtraWhy, GapReason, Gesture, HeldLocalScaffold, InboxId, InboxItem,
-    InboxKind, LiveRead, LocalScaffoldArgs, LocalScaffoldConfidence, LocalScaffoldDetection,
-    LocalScaffoldPlanned, LocalScaffoldRefusal, LocalScaffoldRuntimeChoice,
-    LocalScaffoldSuggestions, LockOffPlan, LockOnPlan, LockReason, LockSectionInfo, LockState,
-    Navigate, NavigationSection, NoticePermission, NoticePermissionIntroduction,
-    NoticePermissionOutcome, NotifierInfo, NotifierState, OpEvent, OpId, OpState, OpSummary, Os,
-    OutputStream, PlanView, Quitting, ReadId, Refresh, SecretsInfo, SessionEvents, Settings,
-    Subscribed, SubscriptionId, TargetAddArgs, TargetPulse, Theme, TokenVerified, TrayCapability,
-    TrayCloseNotice, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration, UiError,
-    UnavailableReason, WindowVisibility, ALLOWED_WHILE_LOCKED, COMMANDS, INBOX_CHANGED,
-    LOCK_CHANGED, NAVIGATE, PULSE_CHANGED, QUITTING, STORE_CHANGED, TRAY_CHANGED,
-    WINDOW_VISIBILITY,
+    AppInfo, AppRemoveForm, AppRemovePrepared, AppRemoveScope, AuthInfo, AuthMethod, AuthOutcome,
+    AutoLock, CancelledBy, CatalogueSourceArg, CheckGap, DraftId, ExtraWhy, GapReason, Gesture,
+    HeldLocalScaffold, InboxId, InboxItem, InboxKind, LiveRead, LocalScaffoldArgs,
+    LocalScaffoldConfidence, LocalScaffoldDetection, LocalScaffoldPlanned, LocalScaffoldRefusal,
+    LocalScaffoldRuntimeChoice, LocalScaffoldSuggestions, LockOffPlan, LockOnPlan, LockReason,
+    LockSectionInfo, LockState, Navigate, NavigationSection, NoticePermission,
+    NoticePermissionIntroduction, NoticePermissionOutcome, NotifierInfo, NotifierState, OpEvent,
+    OpId, OpState, OpSummary, Os, OutputStream, PlanView, Quitting, ReadId, Refresh, SecretsInfo,
+    SessionEvents, Settings, Subscribed, SubscriptionId, TargetAddArgs, TargetPulse, Theme,
+    TokenVerified, TrayCapability, TrayCloseNotice, TrayInfo, TrayNoticeChoice,
+    TrayNoticeRegistration, UiError, UnavailableReason, WindowVisibility, ALLOWED_WHILE_LOCKED,
+    COMMANDS, INBOX_CHANGED, LOCK_CHANGED, NAVIGATE, PULSE_CHANGED, QUITTING, STORE_CHANGED,
+    TRAY_CHANGED, WINDOW_VISIBILITY,
 };
 use cli_core::Tier;
 use ts_rs::TS;
@@ -228,8 +230,9 @@ fn preview_d5_bindings_manifest() {
     // unlocked-only command — 65 / 13. The Add wizard's registration
     // prepare (WI-1085) adds one more unlocked-only command — 66 / 13. The
     // Add wizard's LOCAL Generate surface (WI-1089) adds two more
-    // unlocked-only commands — 68 / 13.
-    assert_eq!(COMMANDS.len(), 68);
+    // unlocked-only commands — 68 / 13. The Remove confirmation's prepare
+    // (WI-1099) adds one more unlocked-only command — 69 / 13.
+    assert_eq!(COMMANDS.len(), 69);
     assert_eq!(ALLOWED_WHILE_LOCKED.len(), 13);
     assert!(COMMANDS.contains(&"app_list") && !ALLOWED_WHILE_LOCKED.contains(&"app_list"));
     assert!(COMMANDS.contains(&"app_status") && !ALLOWED_WHILE_LOCKED.contains(&"app_status"));
@@ -248,6 +251,12 @@ fn preview_d5_bindings_manifest() {
     assert!(
         COMMANDS.contains(&"op_start_app_add_prepare")
             && !ALLOWED_WHILE_LOCKED.contains(&"op_start_app_add_prepare")
+    );
+    // The Remove confirmation's prepare (WI-1099): unlocked-only, like every
+    // command beside it.
+    assert!(
+        COMMANDS.contains(&"op_start_app_remove_prepare")
+            && !ALLOWED_WHILE_LOCKED.contains(&"op_start_app_remove_prepare")
     );
     // The Add wizard's LOCAL Generate surface (WI-1089): both unlocked-only,
     // like every command beside them.
@@ -312,6 +321,20 @@ fn preview_d5_bindings_manifest() {
         "ProbeUnavailable.ts",
         "RegistrationApplied.ts",
         "RegistrationNotice.ts",
+        // WI-1099: the Remove wire — the four-choice form, the scope choice,
+        // the prepare answer and its dependency closure (the core review's
+        // typed refusals and the missing identity fact), and the confirmed
+        // execution's outcome with its per-member receipts.
+        "AppRemoveForm.ts",
+        "AppRemoveScope.ts",
+        "AppRemovePrepared.ts",
+        "NoRemovePlan.ts",
+        "MissingIdentity.ts",
+        "NoRemoveExecution.ts",
+        "RemoveApplied.ts",
+        "RemovalReceipt.ts",
+        "FinalizersFact.ts",
+        "DeleteFact.ts",
         // WI-1089: the Add wizard's LOCAL Generate wire — the request, the
         // suggestions DTO and its closure, the held ready answer and its
         // typed refusals over the CORE's own review/refusal types, and the
@@ -801,6 +824,7 @@ fn export_tray_commands_selective() {
     const LATER_APP_OPEN_COMMANDS: [&str; 1] = ["op_start_app_open"];
     const LATER_APP_ADD_COMMANDS: [&str; 1] = ["op_start_app_add_prepare"];
     const LATER_APP_SCAFFOLD_COMMANDS: [&str; 2] = ["add_scaffold_suggest", "add_scaffold_prepare"];
+    const LATER_APP_REMOVE_COMMANDS: [&str; 1] = ["op_start_app_remove_prepare"];
     let _serial = writes();
     let tmp = tempfile::tempdir().unwrap();
     let files = render_into(tmp.path());
@@ -943,6 +967,14 @@ fn export_tray_commands_selective() {
             .collect()
     };
     let app_scaffold_to_do = committed_set == without_app_scaffold(&rendered_set);
+    let without_app_remove = |names: &BTreeSet<String>| -> BTreeSet<String> {
+        names
+            .iter()
+            .filter(|name| !LATER_APP_REMOVE_COMMANDS.contains(&name.as_str()))
+            .cloned()
+            .collect()
+    };
+    let app_remove_to_do = committed_set == without_app_remove(&rendered_set);
     let landed = committed_set == rendered_set;
     assert!(
         still_to_do
@@ -954,6 +986,7 @@ fn export_tray_commands_selective() {
             || app_open_to_do
             || app_add_to_do
             || app_scaffold_to_do
+            || app_remove_to_do
             || landed,
         "the committed registry drifted: {committed_commands:?}"
     );
@@ -964,9 +997,9 @@ fn export_tray_commands_selective() {
     );
 
     // The source of truth agrees: the crate's own registry is exactly the
-    // render's, and nothing else moved. WI-1089's LOCAL Generate surface
-    // made it sixty-eight.
-    assert_eq!(COMMANDS.len(), 68, "{COMMANDS:?}");
+    // render's, and nothing else moved. WI-1099's Remove prepare made it
+    // sixty-nine.
+    assert_eq!(COMMANDS.len(), 69, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -1037,6 +1070,7 @@ fn export_notice_readiness_selective() {
     const LATER_APP_OPEN_COMMANDS: [&str; 1] = ["op_start_app_open"];
     const LATER_APP_ADD_COMMANDS: [&str; 1] = ["op_start_app_add_prepare"];
     const LATER_APP_SCAFFOLD_COMMANDS: [&str; 2] = ["add_scaffold_suggest", "add_scaffold_prepare"];
+    const LATER_APP_REMOVE_COMMANDS: [&str; 1] = ["op_start_app_remove_prepare"];
     let _serial = writes();
     let tmp = tempfile::tempdir().unwrap();
     let files = render_into(tmp.path());
@@ -1181,6 +1215,14 @@ fn export_notice_readiness_selective() {
             .collect()
     };
     let app_scaffold_to_do = committed_set == without_app_scaffold(&rendered_set);
+    let without_app_remove = |names: &BTreeSet<String>| -> BTreeSet<String> {
+        names
+            .iter()
+            .filter(|name| !LATER_APP_REMOVE_COMMANDS.contains(&name.as_str()))
+            .cloned()
+            .collect()
+    };
+    let app_remove_to_do = committed_set == without_app_remove(&rendered_set);
     let landed = committed_set == rendered_set;
     assert!(
         still_to_do
@@ -1191,14 +1233,15 @@ fn export_notice_readiness_selective() {
             || app_open_to_do
             || app_add_to_do
             || app_scaffold_to_do
+            || app_remove_to_do
             || landed,
         "the committed registry drifted: {committed_commands:?}"
     );
 
     // The source of truth agrees: the crate's own registry is exactly the
-    // render's, and nothing else moved. WI-1089's LOCAL Generate surface
-    // made it sixty-eight.
-    assert_eq!(COMMANDS.len(), 68, "{COMMANDS:?}");
+    // render's, and nothing else moved. WI-1099's Remove prepare made it
+    // sixty-nine.
+    assert_eq!(COMMANDS.len(), 69, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -1248,6 +1291,121 @@ fn export_notice_readiness_selective() {
             written,
             "{}: committed bytes differ from the render",
             file.display()
+        );
+    }
+}
+
+/// The selective committed writer for the Remove wire (WI-1099) — the same
+/// safe seam as the writers above, never the unfiltered suite: it renders
+/// the whole surface into an owned tempdir and writes ONLY the regenerated
+/// constant file (`commands.ts`) and the Remove wire's own new type files
+/// over the committed tree, then verifies exactly those files against the
+/// render. commands.ts's whole intended diff is checked first: the committed
+/// COMMANDS are exactly the render's registry WITHOUT the Remove prepare
+/// command (still to do) or exactly the render's (landed), and the locked
+/// allowlist does not move. Every written byte is a rendered byte; nothing
+/// is hand-authored, and no other working file is read for comparison or
+/// written.
+#[test]
+fn export_app_remove_wire_selective() {
+    let _serial = writes();
+    let tmp = tempfile::tempdir().unwrap();
+    let files = render_into(tmp.path());
+
+    let dest = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("src/ipc/generated");
+    let commands_ts = Path::new("commands.ts");
+    let approved: &[&Path] = &[
+        commands_ts,
+        Path::new("AppRemoveForm.ts"),
+        Path::new("AppRemoveScope.ts"),
+        Path::new("AppRemovePrepared.ts"),
+        Path::new("NoRemovePlan.ts"),
+        Path::new("MissingIdentity.ts"),
+        Path::new("NoRemoveExecution.ts"),
+        Path::new("RemoveApplied.ts"),
+        Path::new("RemovalReceipt.ts"),
+        Path::new("FinalizersFact.ts"),
+        Path::new("DeleteFact.ts"),
+    ];
+    // The render carries every approved output.
+    for output in approved {
+        assert!(files.contains(*output), "{}: missing from the render", output.display());
+    }
+
+    // commands.ts's whole intended diff is the one new command: the
+    // committed registry is exactly the render's WITHOUT it (still to do) or
+    // exactly the render's (landed). Nothing else about the registry or the
+    // locked allowlist may move.
+    let registry = |path: &Path| -> (Vec<String>, Vec<String>) {
+        let text = fs::read_to_string(path).unwrap();
+        (
+            constants_of(&text, "COMMANDS"),
+            constants_of(&text, "ALLOWED_WHILE_LOCKED"),
+        )
+    };
+    let (committed_commands, committed_locked) = registry(&dest.join(commands_ts));
+    let (rendered_commands, rendered_locked) = registry(&tmp.path().join(commands_ts));
+    let committed_locked_set: BTreeSet<String> = committed_locked.iter().cloned().collect();
+    let rendered_locked_set: BTreeSet<String> = rendered_locked.iter().cloned().collect();
+    assert_eq!(rendered_locked.len(), 13, "{rendered_locked:?}");
+    assert_eq!(
+        committed_locked_set, rendered_locked_set,
+        "the locked allowlist drifted"
+    );
+    let committed_set: BTreeSet<String> = committed_commands.iter().cloned().collect();
+    let rendered_set: BTreeSet<String> = rendered_commands.iter().cloned().collect();
+    assert_eq!(committed_commands.len(), committed_set.len());
+    assert_eq!(
+        rendered_commands.len(),
+        rendered_set.len(),
+        "a rendered command twice: {rendered_commands:?}"
+    );
+    assert!(
+        rendered_set.contains("op_start_app_remove_prepare"),
+        "{rendered_set:?}"
+    );
+    let without_remove = |names: &BTreeSet<String>| -> BTreeSet<String> {
+        names
+            .iter()
+            .filter(|name| *name != "op_start_app_remove_prepare")
+            .cloned()
+            .collect()
+    };
+    let remove_to_do = committed_set == without_remove(&rendered_set);
+    let landed = committed_set == rendered_set;
+    assert!(
+        remove_to_do || landed,
+        "the committed registry drifted: {committed_commands:?}"
+    );
+
+    // The approved outputs are written only when they differ from the
+    // committed bytes — a new type file may not exist yet, in which case it
+    // is simply written; an existing one is never rewritten when it already
+    // matches. Every other working file is left exactly as it is.
+    for output in approved {
+        let rendered = fs::read(tmp.path().join(output)).unwrap();
+        let committed = fs::read(dest.join(output)).unwrap_or_default();
+        if rendered != committed {
+            if let Some(parent) = dest.join(output).parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::copy(tmp.path().join(output), dest.join(output)).unwrap();
+        }
+    }
+
+    // Exactly the approved files are verified against the render, and
+    // nothing else is asserted about the tree.
+    for output in approved {
+        let rendered = fs::read(tmp.path().join(output)).unwrap();
+        let written = fs::read(dest.join(output)).unwrap();
+        assert_eq!(
+            rendered,
+            written,
+            "{}: committed bytes differ from the render",
+            output.display()
         );
     }
 }
@@ -1331,6 +1489,13 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         // carries RegistrationNotice) each into their own file.
         AddSourceRead, AddSourceManifest,
         AppAddForm, AppAddFormRefusal, AppAddPrepared, RegistrationApplied,
+        // WI-1099 roots the Remove wire beside them: the four-choice form
+        // (explicit retention, unknown fields refused), the scope choice, the
+        // prepare answer's dependency closure (the core review's typed
+        // refusals and the missing identity fact), and the confirmed
+        // execution's typed outcome with its per-member receipts.
+        AppRemoveForm, AppRemoveScope, AppRemovePrepared, NoRemovePlan, RemoveApplied,
+        RemovalReceipt,
         // WI-1089 roots the Add wizard's LOCAL Generate wire beside them: the
         // request, the suggestions DTO (whose detection/confidence/choice
         // closure renders each into its own file), the held ready answer and

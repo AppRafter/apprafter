@@ -1990,6 +1990,11 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         // an unsupported form before any Git or cluster action, and the
         // typed answer holding the bounded review the page confirms once.
         commands::op_start_app_add_prepare,
+        // D.6 (WI-1099): the Remove confirmation's prepare — the four
+        // user-facing choices riding the arguments, the core's typed
+        // refusals, and the typed answer holding the DESTRUCTIVE review the
+        // page confirms once (the gesture asked inside op_execute).
+        commands::op_start_app_remove_prepare,
         // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the one
         // shared runtime detection beside the registry's closed choices, and
         // the local manifest preparation holding the reviewed Generate plan

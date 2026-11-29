@@ -8,6 +8,7 @@ import type { AddSourceRead } from './generated/AddSourceRead';
 import type { AppAddForm } from './generated/AppAddForm';
 import type { AppInfo } from './generated/AppInfo';
 import type { AppListRow } from './generated/AppListRow';
+import type { AppRemoveForm } from './generated/AppRemoveForm';
 import type { CatalogueSourceArg } from './generated/CatalogueSourceArg';
 import type { COMMANDS } from './generated/commands';
 import type { DraftId } from './generated/DraftId';
@@ -120,6 +121,12 @@ export const API_COMMANDS = [
   // user-editable form rides as `args`, the answer's OpId is followed to the
   // typed AppAddPrepared, and a ready answer's held plan runs once by opExecute.
   'op_start_app_add_prepare',
+  // D.6 (WI-1099): the Remove confirmation's prepare — the four user-facing
+  // choices ride as `args` (explicit retention required), the answer's OpId
+  // is followed to the typed AppRemovePrepared, and a ready answer's held
+  // DESTRUCTIVE plan runs once by opExecute, whose gesture asks the OS (or
+  // the store's secret) before anything writes.
+  'op_start_app_remove_prepare',
   // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the one shared
   // runtime detection of the chosen folder beside the registry's closed
   // choices, and the local manifest preparation holding the reviewed
@@ -444,6 +451,25 @@ export const opStartAppOpen = (args: AppOpenArgs) => call<OpId>('op_start_app_op
  */
 export const opStartAppAddPrepare = (args: AppAddForm) =>
   call<OpId>('op_start_app_add_prepare', { args });
+/**
+ * Prepare the Remove confirmation's reviewed removal on one exact named
+ * target (D.6, WI-1099): the operation lifecycle — the answer is the OpId to
+ * follow with `opSubscribe`; its finished outcome carries the typed
+ * `AppRemovePrepared` (generated/AppRemovePrepared): `ready` holds the
+ * DESTRUCTIVE review the page confirms ONCE by `opExecute` on `plan.opId`
+ * (the OS — or the store's secret — asked inside it, before anything
+ * writes), and `refused` is the core's typed why. The arguments are exactly
+ * the four user-facing choices (generated/AppRemoveForm): the explicitly
+ * selected target, the selected row's exact `metadata.name`, the
+ * single-vs-group scope, and the retention choice — REQUIRED, never
+ * defaulted: a missing `keepData` is refused, the caller always sends its
+ * choice explicitly (the UI's default sends `false`). No group member array,
+ * UID, resourceVersion, finalizers, patch or finished plan exists on this
+ * wire; the logical group is derived from the row's own label, and the whole
+ * validated payload stays under the held plan's one OpId.
+ */
+export const opStartAppRemovePrepare = (args: AppRemoveForm) =>
+  call<OpId>('op_start_app_remove_prepare', { args });
 /**
  * The Add wizard's ONE shared runtime detection of the chosen folder beside
  * the shared registry's closed choices (D.6, WI-1089): what the folder's own
