@@ -1800,8 +1800,18 @@ pub fn generate_standalone(
             // (The rename itself is one atomic entry-swap; a world
             // that changes in the sliver between this check and the
             // rename is the same window every check-then-act write
-            // here has.)
-            match bind_replacement(&destination)? {
+            // here has.) An I/O error here lands AFTER the private
+            // scratch is prepared: the scratch is best-effort
+            // discarded and the ORIGINAL error propagates, exactly
+            // like every refusal below.
+            let rebound = match bind_replacement(&destination) {
+                Ok(found) => found,
+                Err(e) => {
+                    discard_scratch();
+                    return Err(e);
+                }
+            };
+            match rebound {
                 ReplacementFound::Held(now) if replacement_still_held(held, &now) => {}
                 ReplacementFound::Held(_) => {
                     discard_scratch();
