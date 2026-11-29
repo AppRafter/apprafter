@@ -2755,3 +2755,178 @@ fn a_workload_that_names_no_namespace_is_refused_not_defaulted() {
         LogsResolution::Unplaceable("api".to_string())
     );
 }
+
+// -------------------------------------------------------------------------------------------
+// The open verb's Service facts and port decision (WI-1066): the `kubectl get svc` payload
+// parser, the Service selection and the remote-port resolution, asserted as the typed
+// answers both clients resolve from. The CLI words each refusal at its own surface (its
+// unit tests pin those words byte-for-byte); the Desktop words its own. No kubectl, no
+// cluster: fixture JSON in, typed answers out — the same fixture-driven style the CLI's
+// pre-move tests used, now pinning the SHARED rule.
+
+/// A `kubectl get svc -o json` payload over the given `(name, ports)` pairs, in list
+/// order — the shape [`parse_services`] consumes.
+fn svc_payload(services: &[(&str, &[u16])]) -> Value {
+    let items: Vec<Value> = services
+        .iter()
+        .map(|(name, ports)| {
+            json!({
+                "metadata": { "name": name },
+                "spec": { "ports": ports.iter()
+                    .map(|p| json!({ "port": p }))
+                    .collect::<Vec<Value>>() }
+            })
+        })
+        .collect();
+    json!({ "items": items })
+}
+
+#[test]
+fn parse_services_extracts_names_and_ports_in_list_order() {
+    // Two Services, one port each — the happy multi-entry listing, order preserved:
+    // the selection's enumeration and the first-port-wins rule both ride on it.
+    let payload = svc_payload(&[("landing-web", &[80]), ("landing-cms", &[3000])]);
+    let svcs = parse_services(&payload);
+    assert_eq!(
+        svcs,
+        vec![
+            ServiceInfo {
+                name: "landing-web".into(),
+                ports: vec![80],
+            },
+            ServiceInfo {
+                name: "landing-cms".into(),
+                ports: vec![3000],
+            },
+        ]
+    );
+}
+
+#[test]
+fn parse_services_keeps_declared_port_order_for_first_port_wins() {
+    // A multi-port Service (http + grpc on one object): the ports list preserves
+    // declared order, because `resolve_container_port` defaults to the FIRST entry.
+    let payload = svc_payload(&[("api", &[8080, 9090])]);
+    assert_eq!(parse_services(&payload)[0].ports, vec![8080, 9090]);
+}
+
+#[test]
+fn parse_services_drops_unnamed_items_and_keeps_portless_ones() {
+    // Shape drift: an item without a name cannot be addressed (`svc/<name>`) and is
+    // dropped whole; an item WITH a name but missing or unparseable ports is kept with
+    // an EMPTY list — "exists, declares no ports" is a different fact from "does not
+    // exist", and the caller words them differently. Non-integer and out-of-`u16` ports
+    // are not Service ports; the item survives, the port does not.
+    let payload = json!({
+        "items": [
+            { "spec": { "ports": [{ "port": 80 }] } },            // no name
+            { "metadata": { "name": "noports" } },                 // no spec.ports
+            { "metadata": { "name": "stringport" },
+              "spec": { "ports": [{ "port": "eighty" }] } },       // non-int port
+            { "metadata": { "name": "hugeport" },
+              "spec": { "ports": [{ "port": 70000 }] } },          // outside u16
+            { "metadata": { "name": "ok" },
+              "spec": { "ports": [{ "port": 80 }] } }
+        ]
+    });
+    let svcs = parse_services(&payload);
+    let names: Vec<&str> = svcs.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, vec!["noports", "stringport", "hugeport", "ok"]);
+    for svc in &svcs {
+        if svc.name != "ok" {
+            assert!(svc.ports.is_empty(), "{} must carry no ports", svc.name);
+        }
+    }
+    assert_eq!(svcs[3].ports, vec![80]);
+}
+
+#[test]
+fn parse_services_answers_an_empty_listing_with_no_facts() {
+    // `items: []` and a payload without `items` at all are both simply no Services.
+    assert!(parse_services(&json!({ "items": [] })).is_empty());
+    assert!(parse_services(&json!({})).is_empty());
+}
+
+#[test]
+fn a_single_service_is_the_selection_and_composes_with_the_parser() {
+    // Exactly one match is the happy arm: `app open` forwards it whole, facts intact.
+    let svcs = parse_services(&svc_payload(&[("landing-web", &[80])]));
+    assert_eq!(
+        select_service(&svcs),
+        ServiceSelection::Single(ServiceInfo {
+            name: "landing-web".into(),
+            ports: vec![80],
+        })
+    );
+}
+
+#[test]
+fn an_empty_listing_selects_no_service() {
+    // Zero matches is a typed arm, not an error: the caller words the diagnostic (the
+    // CLI's names the label value and three causes; Desktop words its own).
+    assert_eq!(select_service(&[]), ServiceSelection::NoMatch);
+    let empty = parse_services(&json!({ "items": [] }));
+    assert_eq!(select_service(&empty), ServiceSelection::NoMatch);
+}
+
+#[test]
+fn an_ambiguous_listing_carries_every_candidate_in_list_order() {
+    // Several matches: every candidate rides along in cluster list order — that order
+    // is what a caller's enumeration shows, and dropping any of them would hide a
+    // Service the operator could forward manually.
+    let svcs = parse_services(&svc_payload(&[("first", &[80]), ("second", &[3000])]));
+    match select_service(&svcs) {
+        ServiceSelection::Ambiguous(many) => {
+            let names: Vec<&str> = many.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(names, vec!["first", "second"]);
+        }
+        other => panic!("expected Ambiguous, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_override_port_wins_over_the_services_own_ports() {
+    // `--container-port 9090` over a Service declaring 80 and 443: the operator's
+    // explicit pin outranks every declared port.
+    let svc = ServiceInfo {
+        name: "api".into(),
+        ports: vec![80, 443],
+    };
+    assert_eq!(
+        resolve_container_port(Some(9090), &svc),
+        PortResolution::Port(9090)
+    );
+}
+
+#[test]
+fn without_an_override_the_first_declared_port_is_the_target() {
+    // First-port-wins: declared order is load-bearing ([`ServiceInfo::ports`]).
+    let svc = ServiceInfo {
+        name: "api".into(),
+        ports: vec![8080, 9090],
+    };
+    assert_eq!(
+        resolve_container_port(None, &svc),
+        PortResolution::Port(8080)
+    );
+}
+
+#[test]
+fn an_override_needs_no_service_ports_but_no_override_has_no_answer() {
+    // A Service that declares no ports (headless, or rendered without user-app
+    // traffic): an explicit override still pins a port onto it — exactly how an
+    // operator forwards such a Service — while without one there is nothing to pick,
+    // and the caller words the hint.
+    let headless = ServiceInfo {
+        name: "headless".into(),
+        ports: vec![],
+    };
+    assert_eq!(
+        resolve_container_port(Some(9090), &headless),
+        PortResolution::Port(9090)
+    );
+    assert_eq!(
+        resolve_container_port(None, &headless),
+        PortResolution::NoPorts
+    );
+}

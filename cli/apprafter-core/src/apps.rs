@@ -1646,6 +1646,124 @@ pub fn logs_launch_plan(
     })
 }
 
+// -------------------------------------------------------------------------------------------
+// The open verb's Service facts and port decision (WI-1066 — the pure decisions only)
+//
+// `app open` port-forwards ONE of a registration's workload Services (ADR 0062): it lists
+// the destination namespace's Services by the operator's
+// `app.kubernetes.io/name=<apprafter-app-name>` label — the label value is the INNER
+// AppRafter Application CR's `metadata.name`, the same workload identity
+// [`apprafter_app_refs`] resolves — picks one Service, and resolves the remote port
+// `kubectl port-forward` targets. The three decisions below are `platform-cli`'s
+// `commands::app_open` `ServiceInfo`, `parse_services`, `select_service` and
+// `resolve_container_port`, moved beside the other app projections (unchanged in meaning)
+// so the CLI and Desktop resolve the exact same Service and port from one rule — never a
+// second one. They stay PURE: no kubectl, no spawn, no cluster — a caller parses here and
+// runs the listing itself. The listing's transport, the health prompt, the child launch
+// and every error WORD stay the client's (the roll-up's rule B5): the zero-match,
+// multi-match and no-port answers come back typed, and each client words them its own way.
+
+/// One Service the `app open` listing answered: its object name and every
+/// `spec.ports[].port` it declares, in declared order. First-port-wins for the container
+/// target, so the order is load-bearing. An EMPTY `ports` is a Service that declares no
+/// ports — a fact, not an error: the caller refuses or overrides its own way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceInfo {
+    /// `/metadata/name`.
+    pub name: String,
+    /// Every `spec.ports[].port`, in declared order. Empty when the Service declares
+    /// none — headless, or a Service rendered without any user-app traffic: the
+    /// `--container-port`-override territory.
+    pub ports: Vec<u16>,
+}
+
+/// Pure — extract [`ServiceInfo`] entries from a `kubectl get svc -o json` payload, in
+/// list order. An item without a `metadata/name` is skipped (a Service that cannot be
+/// named has no `svc/<name>` to forward); one WITH a name but no parseable ports is KEPT
+/// with an empty list, because "exists but declares no ports" and "does not exist" are
+/// different facts a caller words differently. A port the JSON carries as a non-integer
+/// or outside `u16` is not a Service port and is dropped from the list. Defensive
+/// against kubectl JSON shape drift.
+pub fn parse_services(payload: &Value) -> Vec<ServiceInfo> {
+    let items = payload.get("items").and_then(Value::as_array);
+    let Some(items) = items else { return vec![] };
+    items
+        .iter()
+        .filter_map(|item| {
+            let name = item
+                .pointer("/metadata/name")
+                .and_then(Value::as_str)?
+                .to_string();
+            let ports = item
+                .pointer("/spec/ports")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| p.get("port").and_then(Value::as_u64))
+                        .filter_map(|n| u16::try_from(n).ok())
+                        .collect::<Vec<u16>>()
+                })
+                .unwrap_or_default();
+            Some(ServiceInfo { name, ports })
+        })
+        .collect()
+}
+
+/// The Service-selection decision over one labelled listing, typed instead of worded.
+/// The CLI's `select_service` words each arm into its operator-facing refusals (naming
+/// the label value it asked about — the caller's own input, so no arm carries it); this
+/// is the fact those words must be true of, and the answer Desktop renders from. Exactly
+/// one match is the happy arm; zero and several are the caller's to word.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceSelection {
+    /// The one Service to forward.
+    Single(ServiceInfo),
+    /// No Service in the destination namespace matched the label.
+    NoMatch,
+    /// Several matched — every candidate, in the order the cluster listed them. That
+    /// order is what a caller's enumeration shows; disambiguating by Service name is a
+    /// future walk-fix both clients await together.
+    Ambiguous(Vec<ServiceInfo>),
+}
+
+/// Pure — pick the Service to forward out of one labelled listing. Zero, one or many,
+/// decided without a cluster: this is the whole of the ambiguity rule, shared so the
+/// clients cannot drift.
+pub fn select_service(services: &[ServiceInfo]) -> ServiceSelection {
+    match services {
+        [] => ServiceSelection::NoMatch,
+        [one] => ServiceSelection::Single(one.clone()),
+        many => ServiceSelection::Ambiguous(many.to_vec()),
+    }
+}
+
+/// The container-port decision, typed instead of worded: the remote port
+/// `kubectl port-forward` targets, or the fact that the Service offers none to pick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortResolution {
+    /// The remote port to forward: the caller's explicit override, else the Service's
+    /// first declared port.
+    Port(u16),
+    /// No override, and the Service declares no `spec.ports` — nothing to pick. The
+    /// caller words the hint (the CLI's names `--container-port`).
+    NoPorts,
+}
+
+/// Pure — resolve the remote port to target: the operator's explicit `--container-port`
+/// override wins over everything, otherwise the Service's FIRST declared port (declared
+/// order is load-bearing — [`ServiceInfo::ports`]). An override needs no Service ports at
+/// all: pinning a port onto a Service that declares none is exactly how an operator
+/// forwards a headless Service.
+pub fn resolve_container_port(override_port: Option<u16>, service: &ServiceInfo) -> PortResolution {
+    if let Some(p) = override_port {
+        return PortResolution::Port(p);
+    }
+    match service.ports.first() {
+        Some(&p) => PortResolution::Port(p),
+        None => PortResolution::NoPorts,
+    }
+}
+
 #[cfg(test)]
 mod logs_tests;
 

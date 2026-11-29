@@ -59,16 +59,12 @@ pub(crate) use apprafter_core::rollup::{apprafter_app_refs, CrRef};
 const DEFAULT_LOCAL_PORT: u16 = 8080;
 const LOCAL_PORT_MAX_PROBES: u16 = 10;
 
-/// Resolved service surface returned by the kubectl listing.
-/// Pulled out so tests can exercise selection and port
-/// resolution against fixture JSON without cluster.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ServiceInfo {
-    pub name: String,
-    /// First-port-wins for the container target. Empty when
-    /// the Service declares no ports — caller rejects.
-    pub ports: Vec<u16>,
-}
+// The Service facts and the selection / remote-port decisions are the shared core's
+// since WI-1066 (`apprafter_core::apps::ServiceInfo`, `parse_services`,
+// `select_service`, `resolve_container_port`) — the same typed facts Desktop resolves
+// from. This module keeps the listing transport, the prompts, the child launch and the
+// WORDS for the typed refusals; the core keeps the decisions those words must be true of.
+pub(crate) use apprafter_core::apps::ServiceInfo;
 
 /// Entry point for `apprafter app open <name>`.
 ///
@@ -289,28 +285,10 @@ fn list_services_for_apprafter_app(
 /// get svc -o json` payload. Tests drive this directly with
 /// fixture JSON.
 pub(crate) fn parse_services(payload: &Value) -> Vec<ServiceInfo> {
-    let items = payload.get("items").and_then(Value::as_array);
-    let Some(items) = items else { return vec![] };
-    items
-        .iter()
-        .filter_map(|item| {
-            let name = item
-                .pointer("/metadata/name")
-                .and_then(Value::as_str)?
-                .to_string();
-            let ports = item
-                .pointer("/spec/ports")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|p| p.get("port").and_then(Value::as_u64))
-                        .filter_map(|n| u16::try_from(n).ok())
-                        .collect::<Vec<u16>>()
-                })
-                .unwrap_or_default();
-            Some(ServiceInfo { name, ports })
-        })
-        .collect()
+    // The parser is the shared core's (`apprafter_core::apps::parse_services`,
+    // WI-1066); this delegate keeps the CLI's name at the listing site and in the
+    // fixture tests.
+    apprafter_core::apps::parse_services(payload)
 }
 
 /// Pick the Service to forward. Plan §1.79b says the wizard
@@ -318,12 +296,19 @@ pub(crate) fn parse_services(payload: &Value) -> Vec<ServiceInfo> {
 /// matches, we're done. Zero matches → fall through to a direct
 /// `svc/<app-name>` lookup in a follow-up walk-fix (for now —
 /// error with hint). Multi-match → error with names listed.
+///
+/// The decision itself is the shared core's
+/// (`apprafter_core::apps::select_service`, WI-1066), typed —
+/// [`apprafter_core::apps::ServiceSelection`]; this match is only the CLI's WORDS for
+/// each arm, byte-identical to the pre-move messages.
 pub(crate) fn select_service(
     services: &[ServiceInfo],
     apprafter_app_name: &str,
 ) -> Result<ServiceInfo> {
-    match services.len() {
-        0 => Err(CliError::Other(format!(
+    use apprafter_core::apps::ServiceSelection;
+    match apprafter_core::apps::select_service(services) {
+        ServiceSelection::Single(svc) => Ok(svc),
+        ServiceSelection::NoMatch => Err(CliError::Other(format!(
             "No Service found in the destination namespace with label \
              `app.kubernetes.io/name={apprafter_app_name}` (the value comes \
              from the AppRafter Application CR's `metadata.name`, stamped by \
@@ -336,9 +321,8 @@ pub(crate) fn select_service(
              target); (c) the label was overridden by a manifest's \
              `metadata.labels` block on the AppRafter CR."
         ))),
-        1 => Ok(services[0].clone()),
-        _ => {
-            let names: Vec<&str> = services.iter().map(|s| s.name.as_str()).collect();
+        ServiceSelection::Ambiguous(many) => {
+            let names: Vec<&str> = many.iter().map(|s| s.name.as_str()).collect();
             Err(CliError::Other(format!(
                 "Multiple Services match label `app.kubernetes.io/name=\
                  {apprafter_app_name}`: {}. Disambiguation by Service name is \
@@ -354,20 +338,24 @@ pub(crate) fn select_service(
 /// override wins; otherwise first declared port on the
 /// Service. Empty `ports` (Service declares none) is rejected
 /// with a clear hint.
+///
+/// The decision itself is the shared core's
+/// (`apprafter_core::apps::resolve_container_port`, WI-1066), typed —
+/// [`apprafter_core::apps::PortResolution`]; this match is only the CLI's WORD for the
+/// no-port arm, byte-identical to the pre-move message.
 pub(crate) fn resolve_container_port(
     override_port: Option<u16>,
     service: &ServiceInfo,
 ) -> Result<u16> {
-    if let Some(p) = override_port {
-        return Ok(p);
-    }
-    service.ports.first().copied().ok_or_else(|| {
-        CliError::Other(format!(
+    use apprafter_core::apps::PortResolution;
+    match apprafter_core::apps::resolve_container_port(override_port, service) {
+        PortResolution::Port(p) => Ok(p),
+        PortResolution::NoPorts => Err(CliError::Other(format!(
             "Service '{}' declares no `spec.ports` entries; pass \
              `--container-port <N>` to specify which port to forward.",
             service.name
-        ))
-    })
+        ))),
+    }
 }
 
 /// Probe-bind a TcpListener to 127.0.0.1:port; if it binds,
