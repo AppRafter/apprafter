@@ -20,12 +20,13 @@ use cli_state::{State, StatePaths};
 use miette::Diagnostic;
 use serde::Serialize;
 
+use crate::apps::register::execute::execute_registration;
 use crate::apps::register::prepare::prepare_registration;
 use crate::apps::register::RegistrationProposal;
 use crate::apps::{
     logs_launch_plan, named_managed_registration, open_with, AppLogs, AppOpen, CoverageGate,
-    ForwardEnd, LogsCounts, LogsEnd, NoLogsRead, NoOpenRead, OpenReady, RegistrationPrepared,
-    UnhealthyAck,
+    ForwardEnd, LogsCounts, LogsEnd, NoLogsRead, NoOpenRead, OpenReady, RegistrationApplied,
+    RegistrationPlanPayload, RegistrationPrepared, UnhealthyAck,
 };
 use crate::cancel::CancellationToken;
 use crate::context::Context;
@@ -36,6 +37,7 @@ use crate::kube::forward::{
 };
 use crate::kube::{kube_error_kind, KubeErrorKind};
 use crate::kube::{Kube, KubectlKube};
+use crate::op::Plan;
 use crate::report::Reporter;
 use crate::runtime::{materialise, MaterialisedKubeconfig};
 use crate::target_ref::TargetRef;
@@ -176,6 +178,33 @@ impl ClusterAccess {
         cancel: &CancellationToken,
     ) -> CoreResult<RegistrationPrepared> {
         prepare_registration(self.kube(), &self.target, proposal, gate, cancel)
+    }
+
+    /// The registration's confirmed execute (WI-1078): consume the ready plan
+    /// [`Self::app_register_prepare`] produced — after the caller confirmed it — and
+    /// make the ONE create-only Application write on THIS access's own target. The
+    /// plan's payload binds the target it was prepared on and the validated proposal;
+    /// this door re-checks that the plan really is this access's (a plan carried from
+    /// another connection is the typed [`crate::apps::NoRegistration::WrongTarget`]
+    /// refusal before any read), re-runs the mutable gates (the collision GET, the
+    /// confirmed-mode coverage), and then renders the manifest from the payload's
+    /// proposal — never accepting another one — for a single `kubectl create
+    /// --save-config -f <owner-only tempfile>` over the pinned seam. No patch, no
+    /// apply, no replace, no retry: the outcomes ([`crate::apps::RegistrationApplied`])
+    /// say exactly what is known — `Created`, `AlreadyExists` (a name that raced in
+    /// after the recheck; nothing replaced), `Unknown` (dispatched, no definitive
+    /// answer: the deadline or the cancel — never retried, never claimed either way),
+    /// or `Refused`; a definitive denial of the write is the read's own classified
+    /// error. A cancel before dispatch is `Err(Cancelled)` and provably wrote nothing.
+    /// The present-mode coverage notice is a best-effort observation after `Created`:
+    /// it can never turn the successful write into a failure. No raw URL, no manifest
+    /// body and no credential fact ever leaves an outcome.
+    pub fn app_register_execute(
+        &self,
+        plan: Plan<RegistrationPlanPayload>,
+        cancel: &CancellationToken,
+    ) -> CoreResult<RegistrationApplied> {
+        execute_registration(&self.kube, &self.target, plan, cancel)
     }
 
     /// The cluster API over this access's copy.

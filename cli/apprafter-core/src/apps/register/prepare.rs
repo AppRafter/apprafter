@@ -58,8 +58,9 @@ use super::coverage::{self, CoverageGate};
 use super::{registration_review, RegistrationProposal};
 
 /// The EXACT collision GET every prepare makes: the CLI's pre-flight, by the derived
-/// Argo CD Application name in Argo CD's namespace.
-fn collision_get<'a>(name: &'a str) -> KubeGet<'a> {
+/// Argo CD Application name in Argo CD's namespace. Shared with the execute recheck
+/// (WI-1078) so the prepare's check and the write's recheck are literally one request.
+pub(super) fn collision_get<'a>(name: &'a str) -> KubeGet<'a> {
     KubeGet {
         resource: "application.argoproj.io",
         name: Some(name),
@@ -68,8 +69,10 @@ fn collision_get<'a>(name: &'a str) -> KubeGet<'a> {
 }
 
 /// The EXACT credential list the confirmed gate makes: every SourceCredential of
-/// apprafter-system, unfiltered — the CLI's own fetch.
-fn creds_list() -> KubeList<'static> {
+/// apprafter-system, unfiltered — the CLI's own fetch. Shared with the execute recheck
+/// and the post-create present-mode notice (WI-1078): one request shape everywhere the
+/// policy asks.
+pub(super) fn creds_list() -> KubeList<'static> {
     KubeList {
         resource: "sourcecredential",
         selector: "",
@@ -149,6 +152,16 @@ pub enum NoRegistration {
         name: String,
         /// The name the shared derivation derives from the same logical name and env.
         derived: String,
+    },
+    /// The plan was prepared for a DIFFERENT target than the access executing it —
+    /// the caller mixed two connections. The execute door's arm alone (WI-1078):
+    /// refused before any read or write, because one access never executes another
+    /// target's plan and a write on the wrong cluster is unrecoverable.
+    WrongTarget {
+        /// The target the executing access was opened for.
+        expected: String,
+        /// The target the plan was prepared on.
+        carried: String,
     },
 }
 

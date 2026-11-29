@@ -52,6 +52,13 @@ pub mod coverage;
 /// payload bound.
 pub mod prepare;
 
+/// The confirmed execute (WI-1078): the rechecks at the write's door and the ONE
+/// create-only Application request over the [`crate::kube::KubeCreate`] seam, with the
+/// typed outcomes — Created, AlreadyExists, Unknown, Refused — and the CLI's
+/// present-mode coverage notice as a best-effort observation that can never fail the
+/// write.
+pub mod execute;
+
 /// Argo CD's cascade-deletion finalizer (background variant). EXACT string per the
 /// Argo CD docs — note `resources-finalizer` (NOT `resources-finalization`); a typo
 /// makes Argo ignore it and the Application hangs in `Terminating` forever.

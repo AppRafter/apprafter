@@ -13,8 +13,8 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::{
-    get_of, list_of, no_answer, raw_args, raw_of, version_of, Finished, Kube, KubeErrorKind,
-    KubeGet, KubeList, KubeVersion, KUBECTL_GRACE,
+    create_of, get_of, list_of, no_answer, raw_args, raw_of, version_of, Finished, Kube,
+    KubeCreate, KubeCreated, KubeErrorKind, KubeGet, KubeList, KubeVersion, KUBECTL_GRACE,
 };
 use crate::cancel::CancellationToken;
 use crate::context::DEFAULT_REQUEST_TIMEOUT;
@@ -54,6 +54,14 @@ pub struct FakeKube {
     replies: BTreeMap<Vec<String>, FakeReply>,
     otherwise: Option<FakeReply>,
     seen: Mutex<Seen>,
+    /// The one answer any create-only write gets (WI-1078): a run creates at most once,
+    /// so one slot keys it — the tempfile path a real run would carry is dynamic, and
+    /// the manifest itself is what a case asserts against.
+    create_reply: Option<FakeReply>,
+    /// Every manifest the create seam was handed, in order — the evidence exactly one
+    /// matching Application was dispatched (and that a refusal or a cancel dispatched
+    /// none).
+    creates: Mutex<Vec<Value>>,
 }
 
 impl FakeKube {
@@ -83,6 +91,23 @@ impl FakeKube {
     pub fn otherwise(mut self, reply: FakeReply) -> Self {
         self.otherwise = Some(reply);
         self
+    }
+
+    /// `reply` for the create-only write (WI-1078), whatever tempfile path a real run
+    /// would have named. `Silent` is the deadline shape: the write was dispatched and no
+    /// definitive answer arrived — the ambiguity the executor must survive.
+    pub fn on_create(mut self, reply: FakeReply) -> Self {
+        self.create_reply = Some(reply);
+        self
+    }
+
+    /// Every manifest the create seam was handed, in order. A case that expects one
+    /// write asserts `len() == 1` and equality with the rendered Application.
+    pub fn creates(&self) -> Vec<Value> {
+        self.creates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Every call it got, in order.
@@ -167,5 +192,61 @@ impl Kube for FakeKube {
 
     fn raw(&self, path: &str, cancel: &CancellationToken) -> CoreResult<Result<Value, String>> {
         Ok(raw_of(path, &self.answer(raw_args(path), cancel)?))
+    }
+}
+
+/// The create-only write, over the same answer vocabulary as the reads (WI-1078). The
+/// order mirrors the real seam: the cancel is checked BEFORE anything is dispatched —
+/// a `Cancelled` here never even records a manifest — then the manifest is recorded
+/// (dispatched) and the slot answers.
+impl KubeCreate for FakeKube {
+    fn create(&self, manifest: &Value, cancel: &CancellationToken) -> CoreResult<KubeCreated> {
+        cancel.check()?;
+        self.creates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(manifest.clone());
+        // The synthetic key in the shared call order too (the real argv's tempfile path
+        // is dynamic): a case can then pin the create's ORDER among the reads — the
+        // rechecks before it, the post-create notice after it.
+        self.seen().calls.push(vec![
+            "create".to_string(),
+            "--save-config".to_string(),
+            "-f".to_string(),
+            "-".to_string(),
+        ]);
+        let reply = self.create_reply.clone().ok_or_else(|| {
+            // Same hygiene as an unanswered read: recorded, and
+            // `assert_all_answered` fails the case unless the test names a
+            // create reply.
+            let mut seen = self.seen();
+            seen.unanswered.push(vec![
+                "create".to_string(),
+                "--save-config".to_string(),
+                "-f".to_string(),
+                "-".to_string(),
+            ]);
+            CoreError::Kube {
+                kind: KubeErrorKind::Other,
+                detail: "FakeKube has no create reply".to_string(),
+            }
+        })?;
+        Ok(match reply {
+            FakeReply::Out(stdout) => create_of(&Finished {
+                success: true,
+                exit: Some(0),
+                stdout: stdout.into_bytes(),
+                stderr: String::new(),
+            }),
+            FakeReply::Fail { exit, stderr } => create_of(&Finished {
+                success: false,
+                exit: Some(exit),
+                stdout: Vec::new(),
+                stderr,
+            }),
+            // The real seam's deadline shape: the child ran and was stopped with no
+            // definitive answer — exactly the ambiguity `Unknown` carries.
+            FakeReply::Silent => KubeCreated::Unknown,
+        })
     }
 }

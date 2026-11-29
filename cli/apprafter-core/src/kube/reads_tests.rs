@@ -1029,3 +1029,284 @@ fn the_kubectl_child_under_its_own_077_umask() {
         "the kubectl child's created file must be 0600: {created:?}"
     );
 }
+
+// -------------------------------------------------------------------------------------------
+// The create-only write (WI-1078): the pinned child gets the client's flags, `create
+// --save-config -f <owner-only tempfile>` and the marker pair LAST; the manifest
+// travels by owner-only tempfile and is gone after the run; ONLY the apiserver's own
+// verdict (exit 0, a 409, a 401, a 403) is a definitive answer — every other end
+// (empty/unrecognised stderr, a 5xx, the deadline, the cancel) is Unknown, and no raw
+// server text ever rides on an answer. Shell fake, Unix; no test measures time
+// (GOTCHA-332): waits are for the fake's own markers, bounds only turn a hang into a
+// failure.
+// -------------------------------------------------------------------------------------------
+
+/// The WI-1078 argv/body/privacy pin: the full configured argv with the marker pair
+/// LAST, `KUBECONFIG` naming only the materialised copy, the manifest handed by
+/// tempfile in the exact bytes the caller rendered (pretty JSON — the CLI's own
+/// tempfile shape), and the tempfile removed when the call returns. The create exits 0,
+/// so the answer is `Created`.
+#[cfg(unix)]
+#[test]
+fn a_create_sends_the_manifest_by_owner_only_tempfile_through_the_pinned_argv() {
+    let r = rig(Duration::from_secs(1));
+    super::tests::fake_kubectl(
+        &r.bin,
+        concat!(
+            "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"${0%/*}/argv\"\n",
+            "printf '%s' \"$KUBECONFIG\" > \"${0%/*}/kubeconfig-env\"\n",
+            "printf '<%s>' \"$7\" > \"${0%/*}/dbg\"\n",
+            ": > \"${0%/*}/body\"\n",
+            "while IFS= read -r line || [ -n \"$line\" ]; do printf '%s\\n' \"$line\" >> \"${0%/*}/body\"; done < \"$7\"\n",
+            "printf 'application.argoproj.io/web-prod created'\n",
+        ),
+    );
+    let manifest = json!({
+        "apiVersion": "argoproj.io/v1alpha1",
+        "kind": "Application",
+        "metadata": { "name": "web-prod", "namespace": "argocd" },
+    });
+    let answer = r
+        .kube()
+        .create(&manifest, &CancellationToken::new())
+        .unwrap();
+    assert_eq!(answer, KubeCreated::Created);
+    // The argv: client flags, then the create-only argv, then the marker pair LAST.
+    let argv = std::fs::read_to_string(r.bin.join("argv")).unwrap();
+    let lines: Vec<&str> = argv.lines().collect();
+    let path = r.file.path().display().to_string();
+    let marker = r
+        .ctx
+        .marker_location()
+        .unwrap()
+        .path()
+        .display()
+        .to_string();
+    assert_eq!(lines[0], "--kubeconfig");
+    assert_eq!(lines[1], path);
+    assert_eq!(lines[2], "--request-timeout=1s");
+    assert_eq!(lines[3..6], ["create", "--save-config", "-f"]);
+    let handed = lines[6];
+    assert_eq!(lines[7..], ["--cache-dir", marker.as_str()]);
+    // The child saw the manifest's exact bytes, by tempfile, never on the argv.
+    // The builtin-only fake copies line by line, so the copy carries one trailing
+    // newline the original lacks — the bytes in between must be exact.
+    let body = std::fs::read(r.bin.join("body")).unwrap();
+    let mut want = serde_json::to_vec_pretty(&manifest).unwrap();
+    want.push(b'\n');
+    assert_eq!(
+        body,
+        want,
+        "dbg={:?}",
+        std::fs::read_to_string(r.bin.join("dbg"))
+    );
+    assert!(
+        !handed.contains("web-prod"),
+        "the manifest reached the argv: {lines:?}"
+    );
+    // Never the ambient kubeconfig.
+    assert_eq!(
+        std::fs::read_to_string(r.bin.join("kubeconfig-env")).unwrap(),
+        path
+    );
+    // The tempfile was removed with the run.
+    assert!(!Path::new(handed).exists(), "{handed} outlived the create");
+}
+
+/// The apiserver's definitive 409 — the `(AlreadyExists)` stderr `kubectl create`
+/// prints — is the typed `AlreadyExists`, never a generic error and never a retry.
+#[cfg(unix)]
+#[test]
+fn a_create_the_apiserver_answers_already_exists_is_that_answer() {
+    let r = rig(Duration::from_secs(1));
+    super::tests::fake_kubectl(
+        &r.bin,
+        concat!(
+            "printf '%s\\n' 'Error from server (AlreadyExists): error when creating",
+            " \"STDIN\": applications.argoproj.io \\\"web-prod\\\" already exists' >&2\n",
+            "exit 1\n",
+        ),
+    );
+    let manifest = json!({ "metadata": { "name": "web-prod", "namespace": "argocd" } });
+    let answer = r
+        .kube()
+        .create(&manifest, &CancellationToken::new())
+        .unwrap();
+    assert_eq!(answer, KubeCreated::AlreadyExists);
+}
+
+/// Any other definitive PRE-COMMIT refusal — a 403 among them — is the classified kind
+/// ALONE: no server sentence, and the synthetic secret-looking token in this fixture's
+/// stderr must never appear in the answer or its Debug.
+#[cfg(unix)]
+#[test]
+fn a_definitively_refused_create_is_classified() {
+    let r = rig(Duration::from_secs(1));
+    let stderr = "Error from server (Forbidden): applications.argoproj.io is forbidden: \
+                  User \"operator\" cannot create resource \"applications\" \
+                  (audit ref hush-hush-token-9f3a)";
+    super::tests::fake_kubectl(&r.bin, &format!("printf '%s\\n' '{stderr}' >&2\nexit 1\n"));
+    let manifest = json!({ "metadata": { "name": "web-prod", "namespace": "argocd" } });
+    let answer = r
+        .kube()
+        .create(&manifest, &CancellationToken::new())
+        .unwrap();
+    assert_eq!(
+        answer,
+        KubeCreated::Refused {
+            kind: KubeErrorKind::Forbidden,
+        }
+    );
+    // The verdict is the kind alone: nothing the server said — least of all the
+    // synthetic token — rides on the answer.
+    let shown = format!("{answer:?}");
+    assert!(!shown.contains("hush-hush-token-9f3a"), "{shown}");
+    assert!(!shown.contains("forbidden"), "{shown}");
+}
+
+/// A 401 is a definitive pre-commit refusal too — the classified kind alone.
+#[cfg(unix)]
+#[test]
+fn an_unauthorized_create_is_a_refused_kind() {
+    let r = rig(Duration::from_secs(1));
+    super::tests::fake_kubectl(
+        &r.bin,
+        concat!(
+            "printf '%s\\n' 'error: You must be logged in to the server (Unauthorized)' >&2\n",
+            "exit 1\n",
+        ),
+    );
+    let manifest = json!({ "metadata": { "name": "web-prod", "namespace": "argocd" } });
+    let answer = r
+        .kube()
+        .create(&manifest, &CancellationToken::new())
+        .unwrap();
+    assert_eq!(
+        answer,
+        KubeCreated::Refused {
+            kind: KubeErrorKind::Unauthorized,
+        }
+    );
+}
+
+/// A child that exits nonzero with an EMPTY stderr — the shape of an EOF after the
+/// request was dispatched — is `Unknown`: a nonzero exit does NOT prove no write, and
+/// neither "created" nor "refused" may be claimed from it.
+#[cfg(unix)]
+#[test]
+fn a_nonzero_end_with_no_verdict_is_unknown() {
+    let r = rig(Duration::from_secs(1));
+    super::tests::fake_kubectl(
+        &r.bin,
+        concat!(
+            "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"${0%/*}/argv\"\n",
+            "exit 1\n",
+        ),
+    );
+    let manifest = json!({ "metadata": { "name": "web-prod", "namespace": "argocd" } });
+    let answer = r
+        .kube()
+        .create(&manifest, &CancellationToken::new())
+        .unwrap();
+    assert_eq!(answer, KubeCreated::Unknown);
+    // The argv dump proves the child ran — dispatched, then gone without a verdict.
+    assert!(r.bin.join("argv").exists());
+}
+
+/// A synthetic 5xx-shaped stderr carrying a secret-looking token is NOT a verdict (a
+/// 5xx may follow a commit): `Unknown`, and the token never appears in the answer.
+#[cfg(unix)]
+#[test]
+fn a_server_error_shape_after_dispatch_is_unknown_and_leaks_nothing() {
+    let r = rig(Duration::from_secs(1));
+    let stderr = "Error from server (InternalError): an internal error occurred \
+                  (token sk-9f3a-hush-hush)";
+    super::tests::fake_kubectl(&r.bin, &format!("printf '%s\\n' '{stderr}' >&2\nexit 1\n"));
+    let manifest = json!({ "metadata": { "name": "web-prod", "namespace": "argocd" } });
+    let answer = r
+        .kube()
+        .create(&manifest, &CancellationToken::new())
+        .unwrap();
+    assert_eq!(answer, KubeCreated::Unknown);
+    let shown = format!("{answer:?}");
+    assert!(!shown.contains("sk-9f3a-hush-hush"), "{shown}");
+    assert!(!shown.contains("InternalError"), "{shown}");
+}
+
+/// A child killed at our deadline AFTER it was dispatched is `Unknown`: the request may
+/// have been delivered, so neither `Created` nor any plain error may be claimed — the
+/// executor must not retry it, and the tempfile is still cleaned up.
+#[cfg(unix)]
+#[test]
+fn a_create_killed_at_the_deadline_is_unknown() {
+    let r = rig(Duration::from_secs(1));
+    super::tests::fifo(&r.bin);
+    super::tests::fake_kubectl(
+        &r.bin,
+        concat!(
+            "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"${0%/*}/argv\"\n",
+            "read line < \"${0%/*}/fifo\"\n",
+        ),
+    );
+    let manifest = json!({ "metadata": { "name": "web-prod", "namespace": "argocd" } });
+    let answer = r
+        .kube()
+        .create(&manifest, &CancellationToken::new())
+        .unwrap();
+    assert_eq!(answer, KubeCreated::Unknown);
+    // The tempfile was removed even on the ambiguous end.
+    let argv = std::fs::read_to_string(r.bin.join("argv")).unwrap();
+    let handed = argv.lines().nth(6).unwrap();
+    assert!(!Path::new(handed).exists(), "{handed} outlived the create");
+}
+
+/// A cancel that lands while the child RUNS is `Unknown`, not `Cancelled`: the request
+/// may have been delivered by then, and the packet's rule is that a cancelled write is
+/// never silently claimed as unwritten (or as written). The wait is for the fake's own
+/// `sent` marker — dispatched, then hung, then stopped.
+#[cfg(unix)]
+#[test]
+fn a_cancel_mid_flight_create_is_unknown() {
+    let r = rig(Duration::from_secs(60));
+    super::tests::fifo(&r.bin);
+    super::tests::fake_kubectl(
+        &r.bin,
+        concat!(
+            "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"${0%/*}/argv\"\n",
+            ": > \"${0%/*}/sent\"\n",
+            "read line < \"${0%/*}/fifo\"\n",
+        ),
+    );
+    let cancel = CancellationToken::new();
+    let trip = cancel.clone();
+    let sent = r.bin.join("sent");
+    let t = std::thread::spawn(move || {
+        super::tests::wait_for(&sent);
+        trip.cancel();
+    });
+    let manifest = json!({ "metadata": { "name": "web-prod", "namespace": "argocd" } });
+    let answer = r.kube().create(&manifest, &cancel).unwrap();
+    t.join().unwrap();
+    assert_eq!(answer, KubeCreated::Unknown);
+}
+
+/// A cancel that landed BEFORE the create is the typed error, and nothing was ever
+/// dispatched: the fake never even wrote its argv dump.
+#[cfg(unix)]
+#[test]
+fn a_cancel_before_the_create_dispatches_nothing() {
+    let r = rig(Duration::from_secs(1));
+    super::tests::fake_kubectl(
+        &r.bin,
+        "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"${0%/*}/argv\"\n",
+    );
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let manifest = json!({ "metadata": { "name": "web-prod", "namespace": "argocd" } });
+    let got = r.kube().create(&manifest, &cancel);
+    assert!(matches!(got, Err(CoreError::Cancelled)), "{got:?}");
+    assert!(
+        !r.bin.join("argv").exists(),
+        "a cancelled create dispatched a child"
+    );
+}

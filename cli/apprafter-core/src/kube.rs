@@ -178,6 +178,53 @@ pub fn raw_args(path: &str) -> Vec<String> {
     vec!["get".to_string(), "--raw".to_string(), path.to_string()]
 }
 
+/// What one create-only write answered (WI-1078). The one question a write may answer
+/// is whether the apiserver committed — and only the server's own verdict decides:
+/// `Created` is its acceptance (kubectl's exit 0), `AlreadyExists` and `Refused` are
+/// refusals it returned BEFORE any commit (a 409, a 401, a 403 — the create was
+/// rejected, nothing was written). Everything else — a nonzero end with empty or
+/// unrecognised stderr, a reset or EOF after the request was dispatched, a timeout, a
+/// signal, a 5xx — is [`KubeCreated::Unknown`]: a commit may already have happened, so
+/// neither "created" nor "not created" may be claimed and nothing may retry. No raw
+/// child stderr, response body or manifest value ever rides on any arm — the refusals
+/// carry the classified kind alone. `Err` (never a variant here) covers only what
+/// PROVABLY happened before dispatch: a cancel that already landed, a missing kubectl,
+/// a refused marker or manifest tempfile, a spawn that failed before exec (ENOENT).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum KubeCreated {
+    /// kubectl exited 0: the apiserver accepted this exact object.
+    Created,
+    /// The apiserver's definitive 409 — an object of this name already existed, the
+    /// create was rejected pre-commit: nothing was created and nothing was replaced.
+    AlreadyExists,
+    /// The apiserver refused the request BEFORE any commit (a 401 or a 403): the
+    /// classified kind alone — no server text, no manifest value, no stderr.
+    Refused { kind: KubeErrorKind },
+    /// No definitive server verdict: the child ended or was stopped after (or before a
+    /// provable) dispatch with anything else — an unrecognised stderr, a dead
+    /// connection, a 5xx, our deadline, the cancel. Whether the object was created is
+    /// NOT known. Truthfully ambiguous, never retried.
+    Unknown,
+}
+
+/// The cluster API's one create-only write (WI-1078), beside [`Kube`]'s reads: the
+/// confirmed-execution seam, implemented by [`KubectlKube`] (the pinned child) and
+/// [`FakeKube`] (tests). One call creates one object — no patch, no apply, no replace,
+/// no retry: a name that is already taken is the apiserver's own 409, reported, never
+/// overwritten.
+pub trait KubeCreate: Kube {
+    /// Create `manifest` EXACTLY ONCE through this seam's pinned client:
+    /// `create --save-config -f <owner-only tempfile>` — the manifest travels by file
+    /// path to the child (never on the argv, never through IPC), the object is created
+    /// with the same last-applied annotation `kubectl apply` would stamp, and a second
+    /// object by that name is [`KubeCreated::AlreadyExists`], not an overwrite.
+    /// `Ok` is the apiserver's verdict or the honest [`KubeCreated::Unknown`]; `Err` is
+    /// typed only for what PROVABLY happened before dispatch — a cancel, a missing
+    /// kubectl, a refused marker or tempfile, a spawn ENOENT — so `Err` never means
+    /// "the write may have landed".
+    fn create(&self, manifest: &Value, cancel: &CancellationToken) -> CoreResult<KubeCreated>;
+}
+
 /// The cluster API, as the core uses it.
 pub trait Kube: Send + Sync {
     /// `GET /version` within the context's request timeout.
@@ -458,6 +505,80 @@ impl Kube for KubectlKube {
     }
 }
 
+/// The create-only write over the pinned client (WI-1078). The same complete
+/// configuration every read gets — the Tools-resolved kubectl, `--kubeconfig <the
+/// materialised copy>` (never the ambient one), `KUBECONFIG`, stdin null, the mandatory
+/// no-cache marker as the LAST argv mutation (ADR 0072), the child-only umask — bounded
+/// by the request timeout plus a grace. What sets a write apart is the truth about the
+/// END: only the apiserver's own verdict decides ([`create_of`] — exit 0, a 409, a 401,
+/// a 403), and every other end is [`KubeCreated::Unknown`] — a nonzero exit does not
+/// prove no write, because the connection may have died after a commit. Nothing here
+/// ever retries. Every `Err` fires at a point that PROVES no dispatch (the entry
+/// cancel, the marker or tempfile refusal, tool resolution, a spawn ENOENT).
+impl KubeCreate for KubectlKube {
+    fn create(&self, manifest: &Value, cancel: &CancellationToken) -> CoreResult<KubeCreated> {
+        // A cancel that already landed is the typed error before anything is built,
+        // written or spawned: no request was dispatched (B84's shape at the write's
+        // door).
+        cancel.check()?;
+        // The manifest's bytes first: the exact object the executor rendered,
+        // pretty-serialised as the CLI's apply tempfile body is.
+        let body = serde_json::to_vec_pretty(manifest).map_err(|e| CoreError::Kube {
+            kind: KubeErrorKind::Other,
+            detail: format!("serialise the application manifest: {e}"),
+        })?;
+        // Owner-only from its first byte (WI-473), removed when dropped: the manifest is
+        // handed to the pinned child by file path — private transfer, never on the
+        // argv, never through IPC.
+        let file = cli_core::owner_only::write_temp_file("apprafter-app-", ".json", &body)
+            .map_err(io_error)?;
+        let mut cmd = match self.configured_command(&create_args(file.path())) {
+            Ok(cmd) => cmd,
+            Err(e) => {
+                drop(file);
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.no_cache_marker(&mut cmd) {
+            drop(file);
+            return Err(e);
+        }
+        child_umask(&mut cmd);
+        let deadline = self.ctx.request_timeout() + KUBECTL_GRACE;
+        let out = match run_bounded(cmd, deadline, cancel) {
+            Ok(out) => out,
+            // Only ENOENT proves the exec itself failed — no child ever ran, no request
+            // was dispatched (spawn ENOENT is tool_not_found for every tool, spec §3.1:
+            // ask the resolver again so the error is the typed one it gives). ANY other
+            // I/O error may have surfaced while the child ran (a watch error after
+            // dispatch among them): conservatively ambiguous — `Unknown`, never a
+            // claimed non-write.
+            Err(e) => {
+                drop(file);
+                if e.kind() == io::ErrorKind::NotFound {
+                    self.ctx.tools().resolve(ToolId::Kubectl)?;
+                    return Err(io_error(e));
+                }
+                return Ok(KubeCreated::Unknown);
+            }
+        };
+        drop(file);
+        // No status at all is a child killed mid-flight — the deadline's tree kill or
+        // the cancel's. The child RAN, so the request may have been delivered:
+        // `Unknown`, never a bare `Cancelled` (that would claim no write happened) and
+        // never a retry.
+        if out.status.is_none() {
+            return Ok(KubeCreated::Unknown);
+        }
+        Ok(create_of(&Finished {
+            success: out.status.is_some_and(|s| s.success()),
+            exit: out.status.and_then(|s| s.code()),
+            stdout: out.stdout,
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }))
+    }
+}
+
 /// Our own deadline passed with no answer: `unreachable` (spec §3.1), in doctor's words.
 fn no_answer(deadline: Duration) -> CoreError {
     CoreError::Kube {
@@ -515,6 +636,52 @@ fn raw_of(path: &str, out: &Finished) -> Result<Value, String> {
         return Err(raw_reason(&out.stderr));
     }
     serde_json::from_slice(&out.stdout).map_err(|e| format!("{path}: response was not JSON: {e}"))
+}
+
+/// A create-only write's argv after the client's flags (WI-1078):
+/// `create --save-config -f <file>`. `create` can never patch or replace — a taken name
+/// is the apiserver's own 409, reported, never overwritten — and `--save-config` stamps
+/// the same last-applied annotation a `kubectl apply` first-create would have, so the
+/// CLI's historical apply and any later apply diff this object as first-create parity
+/// demands. The namespace rides in the manifest's own `metadata.namespace` (the CLI's
+/// apply passes none either); the no-cache pair is appended later, LAST, by the marker
+/// decoration.
+fn create_args(file: &std::path::Path) -> Vec<String> {
+    vec![
+        "create".to_string(),
+        "--save-config".to_string(),
+        "-f".to_string(),
+        file.display().to_string(),
+    ]
+}
+
+/// What a finished create-only run answered (WI-1078), one classification for both
+/// implementations. The rule is the server's verdict, not kubectl's exit code: exit 0
+/// is the acceptance; an `(AlreadyExists)` stderr is the definitive 409 (the CLI's own
+/// detection string, `backup.rs`'s `is_already_exists`); a 401 or 403 is the definitive
+/// pre-commit refusal. EVERY OTHER nonzero end — an unrecognised stderr, an empty one,
+/// a reset or EOF after the request was dispatched, a 5xx, a signal — is
+/// [`KubeCreated::Unknown`]: kubectl exiting nonzero does NOT prove no write, because
+/// the connection may have died after the apiserver committed. No raw stderr text ever
+/// leaves this function.
+fn create_of(out: &Finished) -> KubeCreated {
+    use cli_core::diagnose::KubectlFailure as F;
+    if out.success {
+        return KubeCreated::Created;
+    }
+    if out.stderr.contains("(AlreadyExists)") {
+        return KubeCreated::AlreadyExists;
+    }
+    match classify_kubectl(&out.stderr) {
+        F::Unauthorized => KubeCreated::Refused {
+            kind: KubeErrorKind::Unauthorized,
+        },
+        F::Forbidden => KubeCreated::Refused {
+            kind: KubeErrorKind::Forbidden,
+        },
+        // Anything else is not a verdict: a commit may already have happened.
+        _ => KubeCreated::Unknown,
+    }
 }
 
 /// The first non-empty line of kubectl's stderr, whole — the sentence that names the

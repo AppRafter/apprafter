@@ -2270,6 +2270,12 @@ pub mod register;
 pub use register::coverage::CoverageGate;
 pub use register::prepare::{NoRegistration, RegistrationPlanPayload, RegistrationPrepared};
 
+/// The registration's third slice (WI-1078): the confirmed execute — the rechecks at
+/// the write's door and the one create-only Application request, answered in short,
+/// truthful outcomes. The public door is
+/// [`crate::cluster::ClusterAccess::app_register_execute`].
+pub use register::execute::{RegistrationApplied, RegistrationNotice};
+
 #[cfg(test)]
 mod logs_tests;
 
@@ -2278,6 +2284,9 @@ mod open_tests;
 
 #[cfg(test)]
 mod register_prepare_tests;
+
+#[cfg(test)]
+mod register_execute_tests;
 
 #[cfg(test)]
 mod register_tests;
