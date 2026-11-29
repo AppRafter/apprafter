@@ -2256,11 +2256,16 @@ pub enum ForwardEnd {
     },
 }
 
+pub mod register;
+
 #[cfg(test)]
 mod logs_tests;
 
 #[cfg(test)]
 mod open_tests;
+
+#[cfg(test)]
+mod register_tests;
 
 #[cfg(test)]
 mod tests;

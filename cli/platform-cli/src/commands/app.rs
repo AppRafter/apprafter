@@ -54,13 +54,6 @@ use crate::commands::k8s_helpers::{
 use crate::commands::reconcile_timeout::{self, CLAIM_KIND};
 
 pub(crate) const ARGOCD_NAMESPACE: &str = apprafter_core::rollup::ARGOCD_NAMESPACE;
-const APPRAFTER_SOURCE_ANNOTATION: &str = "apprafter.io/source";
-/// Argo CD cascade-deletion finalizer (background variant). EXACT string
-/// per the Argo CD docs — note `resources-finalizer` (NOT
-/// `resources-finalization`); a typo here makes Argo ignore it and the
-/// Application hangs in `Terminating` forever. `/background` deletes the
-/// managed resources without blocking the delete call on child cleanup.
-const ARGOCD_CASCADE_FINALIZER: &str = "resources-finalizer.argocd.argoproj.io/background";
 /// GROUP-QUALIFIED on purpose — a bare `resourceclaim` collides with the
 /// Kubernetes 1.32+ DRA `resourceclaims.resource.k8s.io`, and kubectl
 /// resolves the collision to the built-in, so `app status` would list
@@ -416,11 +409,11 @@ pub fn add(
     // ADR 0044 (2.9): one `app add --env <env>` produces ONE Argo CD
     // Application named `<name>-<env>` (or `<name>` for a base-only
     // deploy). The env (when set) must be one of the manifest's
-    // declared `spec.environments` keys.
-    let argo_app_name = match &env {
-        Some(e) => format!("{derived_name}-{e}"),
-        None => derived_name.clone(),
-    };
+    // declared `spec.environments` keys. The derivation lives in the
+    // core's registration proposal (WI-1072) so no client spells a
+    // second one.
+    let argo_app_name =
+        apprafter_core::apps::register::argo_application_name(&derived_name, env.as_deref());
     if let Some(e) = env.as_deref() {
         // `<name>-<e>` becomes the Argo CD Application `metadata.name`, so the
         // env value has to satisfy DNS-1123 too — validate it FIRST so an
@@ -516,6 +509,13 @@ pub fn add(
         enforce_confirmed_coverage(&repo_url, kc.path())?;
     }
 
+    // The applied manifest is RENDERED from the shared typed input (WI-1072):
+    // `build_application_manifest` builds the registration proposal and renders
+    // it through `apprafter_core::apps::register` — the same input the core's
+    // bounded registration review reads, so what an operator is told about a
+    // registration and what `kubectl apply` receives cannot drift. The CLI
+    // prints nothing new here; its stdout stays byte-stable, and the review
+    // surface is the core's (Desktop's confirmation sheet consumes it).
     let manifest = build_application_manifest(
         &derived_name,
         &argo_app_name,
@@ -6161,8 +6161,18 @@ pub(crate) fn pick_previous_revision(app: &Value) -> Result<&str> {
         })
 }
 
-/// Build the Argo CD `Application` CR manifest YAML. Pure fn
+/// Build the Argo CD `Application` CR manifest. Pure fn
 /// — tests cover the shape exhaustively without a cluster.
+///
+/// WI-1072: this is no longer a JSON copy — the object is RENDERED from
+/// the shared typed input ([`build_registration_proposal`] →
+/// `apprafter_core::apps::register::render_application_manifest`), the
+/// single model both the CLI's registration and its bounded review
+/// derive from. The eight parameters below are the proposal's fields;
+/// the exact emitted object (logical vs Argo name, explicit
+/// env/plugin, namespace/project, relative `spec.source.path`,
+/// finalizer, source annotation, sync policy) is unchanged — the
+/// manifest tests pin it.
 ///
 /// `destination_namespace` controls Argo CD's
 /// `spec.destination.namespace` — the namespace whose existence
@@ -6200,65 +6210,46 @@ pub(crate) fn build_application_manifest(
     destination_namespace: &str,
     env: Option<&str>,
 ) -> Value {
-    let normalised_path = normalise_argocd_source_path(path);
-    let mut manifest = json!({
-        "apiVersion": "argoproj.io/v1alpha1",
-        "kind": "Application",
-        "metadata": {
-            "name": argo_app_name,
-            "namespace": ARGOCD_NAMESPACE,
-            "labels": {
-                "apprafter.io/managed-by": "apprafter",
-                "apprafter.io/application": logical_name,
-            },
-            "annotations": {
-                APPRAFTER_SOURCE_ANNOTATION: "cli",
-            },
-            // Argo CD owns cascade deletion of the resources it syncs (the
-            // AppRafter Application CR), whose ownerReference then GC's the
-            // operator's Deployment. Without this finalizer, deleting the
-            // Argo Application orphans the synced CR + workload.
-            "finalizers": [ARGOCD_CASCADE_FINALIZER],
-        },
-        "spec": {
-            "project": project,
-            "source": {
-                "repoURL": repo_url,
-                "path": normalised_path,
-                "targetRevision": target_revision,
-            },
-            "destination": {
-                "server": "https://kubernetes.default.svc",
-                "namespace": destination_namespace,
-            },
-            "syncPolicy": {
-                "automated": {
-                    "prune": true,
-                    "selfHeal": true,
-                },
-                "syncOptions": [
-                    "CreateNamespace=true",
-                    "ServerSideApply=true",
-                ],
-            },
-        },
-    });
+    apprafter_core::apps::register::render_application_manifest(&build_registration_proposal(
+        logical_name,
+        argo_app_name,
+        repo_url,
+        target_revision,
+        path,
+        project,
+        destination_namespace,
+        env,
+    ))
+}
 
-    // Per-environment deploy (ADR 0044): label the env + hand the CMP
-    // the env name via a config-management-plugin env var. The cue-cmp
-    // sidecar reads `APPRAFTER_APP_ENV` and stamps `spec.environment`
-    // onto the rendered CR so the operator unifies the matching
-    // `spec.environments.<env>` override onto base.
-    if let Some(e) = env {
-        manifest["metadata"]["labels"]["apprafter.io/environment"] = json!(e);
-        manifest["spec"]["source"]["plugin"] = json!({
-            "env": [
-                { "name": "APPRAFTER_APP_ENV", "value": e },
-            ],
-        });
+/// The concrete registration proposal `add` (and its tests) build from the
+/// derived facts: the one typed input the rendered manifest and the bounded
+/// registration review (`apprafter_core::apps::register::registration_review`)
+/// both consume, so what an operator is told about a registration and what the
+/// CLI applies can never drift. `origin` stamps the `apprafter.io/source`
+/// annotation — this CLI's proposals are `cli`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_registration_proposal(
+    logical_name: &str,
+    argo_app_name: &str,
+    repo_url: &str,
+    target_revision: &str,
+    path: &str,
+    project: &str,
+    destination_namespace: &str,
+    env: Option<&str>,
+) -> apprafter_core::apps::register::RegistrationProposal {
+    apprafter_core::apps::register::RegistrationProposal {
+        logical_name: logical_name.to_string(),
+        argo_app_name: argo_app_name.to_string(),
+        repo_url: repo_url.to_string(),
+        target_revision: target_revision.to_string(),
+        path: path.to_string(),
+        project: project.to_string(),
+        destination_namespace: destination_namespace.to_string(),
+        env: env.map(String::from),
+        origin: "cli".to_string(),
     }
-
-    manifest
 }
 
 /// Pure helper — translate AppRafter-side path conventions
@@ -6269,17 +6260,14 @@ pub(crate) fn build_application_manifest(
 /// relative path and rejects absolute values with `app path is
 /// absolute`. Map at the boundary so the wizard UX stays
 /// familiar and the stored CR remains valid.
+///
+/// WI-1072: the table itself lives in the core
+/// (`apprafter_core::apps::register::normalise_argocd_source_path`)
+/// beside the manifest render that consumes it — this wrapper keeps
+/// the refusal gate's call site (and the path tests) on the same one
+/// derivation.
 pub(crate) fn normalise_argocd_source_path(path: &str) -> String {
-    let trimmed = path.trim();
-    if trimmed.is_empty() || trimmed == "/" {
-        return ".".to_string();
-    }
-    let stripped = trimmed.trim_start_matches('/');
-    if stripped.is_empty() {
-        ".".to_string()
-    } else {
-        stripped.to_string()
-    }
+    apprafter_core::apps::register::normalise_argocd_source_path(path)
 }
 
 /// Suffixes that mean "this is a file, not a directory" when the local
@@ -7777,6 +7765,112 @@ mod tests {
         assert_eq!(
             m.pointer("/spec/source/path").and_then(Value::as_str),
             Some("p")
+        );
+    }
+
+    #[test]
+    fn the_cli_manifest_is_the_core_render_of_the_shared_proposal() {
+        // WI-1072 route pin: the builder no longer copies JSON — it renders
+        // the shared typed input. If anyone re-inlines a manifest here, the
+        // two surfaces drift again and this fails first (the object's exact
+        // shape itself is pinned in the core's register_tests).
+        for (logical, argo, env) in [("web", "web", None), ("web", "web-dev", Some("dev"))] {
+            let proposal = build_registration_proposal(
+                logical,
+                argo,
+                "https://x/r.git",
+                "main",
+                "/",
+                "apps",
+                "apprafter",
+                env,
+            );
+            assert_eq!(
+                build_application_manifest(
+                    logical,
+                    argo,
+                    "https://x/r.git",
+                    "main",
+                    "/",
+                    "apps",
+                    "apprafter",
+                    env,
+                ),
+                apprafter_core::apps::register::render_application_manifest(&proposal),
+                "route drift for argo app '{argo}'"
+            );
+        }
+    }
+
+    #[test]
+    fn the_bounded_review_names_the_registration_without_credentials_or_payload() {
+        // The review a Desktop sheet (or a future CLI confirm) would show for
+        // exactly the proposal `add` builds — the SAME input the applied
+        // manifest renders from, with every credential-bearing shape a repo
+        // URL can carry, to prove none of it reaches the wire.
+        let proposal = build_registration_proposal(
+            "web",
+            "web-dev",
+            "https://user:sekret@host.example/r?token=a@b#frag",
+            "v2",
+            "/apps/web",
+            "apps",
+            "tenant-x",
+            Some("dev"),
+        );
+        let plan = apprafter_core::apps::register::registration_review(&proposal);
+        assert_eq!(plan.class, apprafter_core::op::PlanClass::Bounded);
+        assert!(plan.title.contains("web-dev"), "title: {}", plan.title);
+        let v = serde_json::to_value(&plan).unwrap();
+        let wire = serde_json::to_string(&v).unwrap();
+        assert!(!wire.contains("sekret"), "userinfo on the wire: {wire}");
+        assert!(!wire.contains("token="), "query on the wire: {wire}");
+        assert!(!wire.contains("frag"), "fragment on the wire: {wire}");
+        assert!(v.get("payload").is_none(), "payload on the wire: {v}");
+        let rows: Vec<String> = v["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                format!(
+                    "{} {} {}",
+                    c["action"].as_str().unwrap_or("?"),
+                    c["object"].as_str().unwrap_or("?"),
+                    c["detail"].as_str().unwrap_or(""),
+                )
+            })
+            .collect();
+        let joined = rows.join("\n");
+        for expected in [
+            "web-dev",
+            "web",
+            "host.example/r",
+            "v2",
+            "apps/web",
+            "apps",
+            "tenant-x",
+            "dev",
+        ] {
+            assert!(
+                joined.contains(expected),
+                "review rows miss {expected}:\n{joined}"
+            );
+        }
+        // The boundary in one contrast: the applied manifest (never IPC)
+        // still carries the raw repoURL Argo CD clones through.
+        let m = build_application_manifest(
+            "web",
+            "web-dev",
+            "https://user:sekret@host.example/r?token=a@b#frag",
+            "v2",
+            "/apps/web",
+            "apps",
+            "tenant-x",
+            Some("dev"),
+        );
+        assert_eq!(
+            m.pointer("/spec/source/repoURL").and_then(Value::as_str),
+            Some("https://user:sekret@host.example/r?token=a@b#frag")
         );
     }
 
