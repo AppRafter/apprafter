@@ -24,26 +24,6 @@ use inquire::{Confirm, InquireError, Select, Text};
 use crate::commands::app_scaffold::{defaults_for, scaffold, ScaffoldOpts, DEFAULT_NAMESPACE};
 use crate::commands::runtime_detect::{detect_runtimes, Confidence, Detection, Runtime};
 
-/// All twelve runtimes, in the order they appear in the
-/// `inquire::Select` list. Order matches plan.md §1.79b
-/// runtime detection table (Node-likes first, then Python,
-/// then compiled, then Docker, then Blank). Stable so tests
-/// can pin specific indices.
-const ALL_RUNTIMES: [Runtime; 12] = [
-    Runtime::Bun,
-    Runtime::NodePnpm,
-    Runtime::NodeYarn,
-    Runtime::NodeNpm,
-    Runtime::PythonPoetry,
-    Runtime::PythonUv,
-    Runtime::PythonPipenv,
-    Runtime::PythonPip,
-    Runtime::Rust,
-    Runtime::Go,
-    Runtime::Docker,
-    Runtime::Blank,
-];
-
 /// Decision tree for `apprafter app add` step 0 — pure
 /// function on the inputs (file existence + wizard mode +
 /// `--scaffold` flag) for exhaustive testing.
@@ -97,7 +77,12 @@ pub fn decide_scaffold_step(
 /// Build the `(labels, runtimes, default_idx)` triple that
 /// `pick_runtime_interactive` feeds to `inquire::Select`.
 /// Pure — tests cover the label format + default cursor
-/// calculation without spawning a terminal.
+/// calculation without spawning a terminal. The list is
+/// [`Runtime::ALL`], the ONE shared copy (cli-core's
+/// `scaffold::detect`), so the CLI wizard and the Desktop twin
+/// offer the same presets in the same order — plan.md §1.79b's
+/// table (Node-likes first, then Python, then compiled, then
+/// Docker, then Blank), stable so tests can pin indices.
 ///
 /// Labels render as `"<slug>"` for undetected runtimes and
 /// `"<slug> (detected via <marker>)"` for detected entries.
@@ -109,7 +94,7 @@ pub fn decide_scaffold_step(
 pub fn build_runtime_select_options(
     detections: &[Detection],
 ) -> (Vec<String>, [Runtime; 12], usize) {
-    let labels: Vec<String> = ALL_RUNTIMES
+    let labels: Vec<String> = Runtime::ALL
         .iter()
         .map(|r| match detections.iter().find(|d| d.runtime == *r) {
             Some(d) => match d.marker.as_deref() {
@@ -125,12 +110,12 @@ pub fn build_runtime_select_options(
     // Default cursor: walk ALL_RUNTIMES in order, pick the
     // first runtime that has a High detection. Fallback: any
     // detection. Fallback: Blank (last index). Walking
-    // ALL_RUNTIMES (not the detections array) means ties
+    // Runtime::ALL (not the detections array) means ties
     // resolve by display order, not detection order — operator
     // running scaffold from repo root with bun.lock + Cargo.toml
     // lands on Bun (idx 0) regardless of which marker the
     // detector found first.
-    let default_idx = ALL_RUNTIMES
+    let default_idx = Runtime::ALL
         .iter()
         .position(|r| {
             detections
@@ -138,13 +123,13 @@ pub fn build_runtime_select_options(
                 .any(|d| d.runtime == *r && d.confidence == Confidence::High)
         })
         .or_else(|| {
-            ALL_RUNTIMES
+            Runtime::ALL
                 .iter()
                 .position(|r| detections.iter().any(|d| d.runtime == *r))
         })
-        .unwrap_or(ALL_RUNTIMES.len() - 1);
+        .unwrap_or(Runtime::ALL.len() - 1);
 
-    (labels, ALL_RUNTIMES, default_idx)
+    (labels, Runtime::ALL, default_idx)
 }
 
 /// Drop into a Select prompt; return the picked `Runtime`.

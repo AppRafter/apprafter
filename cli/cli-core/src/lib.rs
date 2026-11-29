@@ -14,6 +14,7 @@ pub mod owner_only;
 pub mod paths;
 pub mod quantity;
 pub mod resolve;
+pub mod scaffold;
 pub mod secrets;
 pub mod ssh_key;
 pub mod store_privacy;

@@ -1,0 +1,682 @@
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+//! WI-1080's tests: the Add wizard's separately confirmed local
+//! scaffold. Every consent-path fact is pinned on real tempdir
+//! fixtures — what plan READS (and that it writes nothing), every
+//! typed refusal (existing manifest, legacy `cue.mod`, symlink
+//! escape, blocked parent, bad identity, unknown need), the exact
+//! generate effects (create-new manifest, append-only gitignore,
+//! reread bytes), and the CLI-parity of the rendered bytes.
+
+use std::fs;
+use std::path::Path;
+
+use serde_json::Value;
+use tempfile::tempdir;
+
+use cli_core::scaffold::{render_application, Runtime, GITIGNORE_LOCAL_LINE};
+
+use super::scaffold::{
+    generate, plan, GitignoreDone, GitignorePlan, LocalScaffoldChoices, LocalScaffoldGenerated,
+    LocalScaffoldPrepared,
+};
+use crate::cancel::CancellationToken;
+use crate::error::CoreError;
+
+fn choices(runtime: Runtime, name: &str) -> LocalScaffoldChoices {
+    LocalScaffoldChoices {
+        runtime,
+        name: name.to_string(),
+        namespace: "apprafter".to_string(),
+        needs: Vec::new(),
+        git_origin: None,
+    }
+}
+
+fn rust_choices() -> LocalScaffoldChoices {
+    choices(Runtime::Rust, "my-app")
+}
+
+/// A project folder with a Rust marker (Cargo.toml) and nothing
+/// apprafter-shaped in it.
+fn fresh_project() -> tempfile::TempDir {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("Cargo.toml"), "[package]\n").unwrap();
+    dir
+}
+
+fn manifest_path(project: &Path) -> std::path::PathBuf {
+    project.join("apprafter").join("Application.cue")
+}
+
+fn ready_plan(project: &Path, ch: &LocalScaffoldChoices) -> super::scaffold::LocalScaffoldPlan {
+    match plan(project, ch, &CancellationToken::new()).unwrap() {
+        LocalScaffoldPrepared::Ready { plan } => *plan,
+        other => panic!("expected a ready plan, got {other:?}"),
+    }
+}
+
+// ── Plan: read-only, exact, CLI-identical ──────────────────────
+
+#[test]
+fn plan_on_a_missing_manifest_project_is_ready_and_names_exact_destinations() {
+    let dir = fresh_project();
+    let prepared = plan(dir.path(), &rust_choices(), &CancellationToken::new()).unwrap();
+    let LocalScaffoldPrepared::Ready { plan } = prepared else {
+        panic!("expected Ready, got {prepared:?}")
+    };
+    assert_eq!(
+        plan.review.destination,
+        manifest_path(dir.path()).display().to_string()
+    );
+    assert_eq!(
+        plan.review.apprafter_dir,
+        dir.path().join("apprafter").display().to_string()
+    );
+    assert_eq!(plan.review.project, dir.path().display().to_string());
+    assert_eq!(plan.review.runtime_slug, "rust");
+    assert_eq!(plan.review.runtime_display, "Rust");
+    assert_eq!(plan.review.port, 8080);
+    assert_eq!(plan.review.name, "my-app");
+    assert_eq!(plan.review.namespace, "apprafter");
+    assert_eq!(plan.review.gitignore, GitignorePlan::Absent);
+}
+
+#[test]
+fn plan_writes_nothing_ready_or_refused() {
+    // The no-write-before-consent rule, on the happy path AND on a
+    // refusal: after either, the project has exactly the files it
+    // started with.
+    let dir = fresh_project();
+    let before: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+    plan(dir.path(), &rust_choices(), &CancellationToken::new()).unwrap();
+    let after: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+    assert_eq!(before.len(), after.len(), "plan must not create anything");
+    assert!(!dir.path().join("apprafter").exists(), "no apprafter/ yet");
+    assert!(!manifest_path(dir.path()).exists(), "no manifest yet");
+
+    // A refused plan (existing manifest) also writes nothing.
+    fs::create_dir(dir.path().join("apprafter")).unwrap();
+    fs::write(manifest_path(dir.path()), "existing\n").unwrap();
+    let gitignore_before = fs::read(dir.path().join(".gitignore")).ok();
+    let refused = plan(dir.path(), &rust_choices(), &CancellationToken::new()).unwrap();
+    let LocalScaffoldPrepared::Refused { why } = refused else {
+        panic!("expected Refused, got {refused:?}")
+    };
+    assert!(
+        matches!(why, super::scaffold::NoLocalManifest::ManifestExists { .. }),
+        "got {why:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(manifest_path(dir.path())).unwrap(),
+        "existing\n"
+    );
+    assert_eq!(
+        fs::read(dir.path().join(".gitignore")).ok(),
+        gitignore_before
+    );
+}
+
+#[test]
+fn plan_gitignore_preview_append_keep_and_absent() {
+    // Append: a .gitignore with other entries.
+    let dir = fresh_project();
+    fs::write(dir.path().join(".gitignore"), "target/\nnode_modules/\n").unwrap();
+    let p = ready_plan(dir.path(), &rust_choices());
+    assert_eq!(p.review.gitignore, GitignorePlan::Append);
+
+    // Keep: the line is already listed.
+    let dir = fresh_project();
+    fs::write(
+        dir.path().join(".gitignore"),
+        "target/\n.apprafter/local/\n",
+    )
+    .unwrap();
+    let p = ready_plan(dir.path(), &rust_choices());
+    assert_eq!(p.review.gitignore, GitignorePlan::Keep);
+
+    // Absent: no .gitignore at all.
+    let dir = fresh_project();
+    let p = ready_plan(dir.path(), &rust_choices());
+    assert_eq!(p.review.gitignore, GitignorePlan::Absent);
+
+    // Unreadable: a DIRECTORY standing where the file belongs is a
+    // distinct inspection failure, never reported as an absent file.
+    let dir = fresh_project();
+    fs::create_dir(dir.path().join(".gitignore")).unwrap();
+    let p = ready_plan(dir.path(), &rust_choices());
+    assert!(matches!(
+        p.review.gitignore,
+        GitignorePlan::Unreadable { .. }
+    ));
+}
+
+#[test]
+fn rendered_content_is_byte_identical_to_the_cli_engine() {
+    // The desktop generates what `apprafter app scaffold` generates:
+    // the review's content must equal the shared engine's render for
+    // the same inputs, placeholder image and all.
+    let dir = fresh_project();
+    let p = ready_plan(dir.path(), &rust_choices());
+    let expected = render_application(Runtime::Rust, "my-app", "apprafter", None, &[]).unwrap();
+    assert_eq!(p.review.content, expected);
+    assert!(p.review.content.contains("\"my-app\""));
+    assert!(p.review.content.contains("port: 8080"));
+    assert!(p
+        .review
+        .content
+        .contains("import v1alpha1 \"apprafter.io/schemas/v1alpha1\""));
+
+    // Blank runtime → the blank template, same rule.
+    let dir = fresh_project();
+    let p = ready_plan(dir.path(), &choices(Runtime::Blank, "x"));
+    let expected = render_application(Runtime::Blank, "x", "apprafter", None, &[]).unwrap();
+    assert_eq!(p.review.content, expected);
+    assert!(p.review.content.contains("blank template"));
+}
+
+#[test]
+fn git_origin_choice_derives_the_same_image_ref_as_the_cli() {
+    let dir = fresh_project();
+    let mut ch = rust_choices();
+    ch.git_origin = Some("https://github.com/ProcVue/landing".to_string());
+    let p = ready_plan(dir.path(), &ch);
+    let expected = render_application(
+        Runtime::Rust,
+        "my-app",
+        "apprafter",
+        Some("https://github.com/ProcVue/landing"),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(p.review.content, expected);
+    assert!(p.review.content.contains("ghcr.io/procvue/landing:latest"));
+    assert!(p.review.content.contains("Derived from your git origin"));
+    assert!(!p.review.content.contains("REPLACE-ME"));
+}
+
+// ── Typed refusals ────────────────────────────────────────────
+
+#[test]
+fn refuses_manifest_exists_and_never_replaces_it() {
+    // No overwrite on the Add path — not at plan, not at generate.
+    let dir = fresh_project();
+    fs::create_dir(dir.path().join("apprafter")).unwrap();
+    fs::write(manifest_path(dir.path()), "existing\n").unwrap();
+
+    let refused = plan(dir.path(), &rust_choices(), &CancellationToken::new()).unwrap();
+    let LocalScaffoldPrepared::Refused { why } = refused else {
+        panic!("expected Refused, got {refused:?}")
+    };
+    let super::scaffold::NoLocalManifest::ManifestExists { path } = why else {
+        panic!("expected ManifestExists, got {why:?}")
+    };
+    assert_eq!(path, manifest_path(dir.path()).display().to_string());
+    assert_eq!(
+        fs::read_to_string(manifest_path(dir.path())).unwrap(),
+        "existing\n"
+    );
+}
+
+#[test]
+fn refuses_existing_cue_mod_and_never_removes_it() {
+    // The standalone CLI removes a vendored cue.mod/; the Add path
+    // refuses it instead. Both a directory AND a symlinked one are
+    // the same typed refusal, and the tree survives untouched.
+    let dir = fresh_project();
+    let cue_mod = dir.path().join("apprafter").join("cue.mod");
+    let pkg = cue_mod.join("pkg").join("apprafter.io");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(pkg.join("types.cue"), "// stale vendored\n").unwrap();
+
+    let refused = plan(dir.path(), &rust_choices(), &CancellationToken::new()).unwrap();
+    let LocalScaffoldPrepared::Refused { why } = refused else {
+        panic!("expected Refused, got {refused:?}")
+    };
+    let super::scaffold::NoLocalManifest::VendoredModule { path } = why else {
+        panic!("expected VendoredModule, got {why:?}")
+    };
+    assert_eq!(path, cue_mod.display().to_string());
+    assert!(cue_mod.exists(), "cue.mod must survive the refusal");
+    assert_eq!(
+        fs::read_to_string(cue_mod.join("pkg/apprafter.io/types.cue")).unwrap(),
+        "// stale vendored\n"
+    );
+    assert!(!manifest_path(dir.path()).exists(), "nothing was generated");
+
+    // A plain FILE named cue.mod is the same refusal.
+    let dir = fresh_project();
+    fs::create_dir(dir.path().join("apprafter")).unwrap();
+    fs::write(dir.path().join("apprafter").join("cue.mod"), "x").unwrap();
+    let refused = plan(dir.path(), &rust_choices(), &CancellationToken::new()).unwrap();
+    assert!(matches!(
+        refused,
+        LocalScaffoldPrepared::Refused {
+            why: super::scaffold::NoLocalManifest::VendoredModule { .. }
+        }
+    ));
+}
+
+#[test]
+fn refuses_symlinked_apprafter_component_instead_of_following_it() {
+    // apprafter/ as a symlink to another directory INSIDE the tree
+    // — a stand-in for any target. Writing through it could land
+    // outside the chosen project; the rule is to refuse, not probe
+    // where it points.
+    let dir = fresh_project();
+    fs::create_dir(dir.path().join("elsewhere")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.path().join("elsewhere"), dir.path().join("apprafter")).unwrap();
+    #[cfg(not(unix))]
+    {
+        // Windows directory symlinks need privileges; the fixture
+        // falls back to a junction-like surrogate that still fails
+        // the is_symlink check — so on non-Unix this test asserts
+        // the refusal via a regular file instead (see next test).
+        fs::write(dir.path().join("apprafter"), "not a dir").unwrap();
+    }
+
+    let refused = plan(dir.path(), &rust_choices(), &CancellationToken::new()).unwrap();
+    #[cfg(unix)]
+    assert!(matches!(
+        refused,
+        LocalScaffoldPrepared::Refused {
+            why: super::scaffold::NoLocalManifest::Escape { .. }
+        }
+    ));
+    #[cfg(not(unix))]
+    assert!(matches!(
+        refused,
+        LocalScaffoldPrepared::Refused {
+            why: super::scaffold::NoLocalManifest::ManifestParentBlocked { .. }
+        }
+    ));
+    // The link itself survives; nothing was generated anywhere.
+    assert!(dir.path().join("apprafter").exists());
+    assert!(!dir
+        .path()
+        .join("elsewhere")
+        .join("Application.cue")
+        .exists());
+}
+
+#[test]
+fn refuses_apprafter_parent_that_is_not_a_directory() {
+    let dir = fresh_project();
+    fs::write(dir.path().join("apprafter"), "a plain file").unwrap();
+    let refused = plan(dir.path(), &rust_choices(), &CancellationToken::new()).unwrap();
+    let LocalScaffoldPrepared::Refused { why } = refused else {
+        panic!("expected Refused, got {refused:?}")
+    };
+    let super::scaffold::NoLocalManifest::ManifestParentBlocked { path } = why else {
+        panic!("expected ManifestParentBlocked, got {why:?}")
+    };
+    assert_eq!(path, dir.path().join("apprafter").display().to_string());
+    // The blocking file is untouched.
+    assert_eq!(
+        fs::read_to_string(dir.path().join("apprafter")).unwrap(),
+        "a plain file"
+    );
+}
+
+#[test]
+fn refuses_project_folder_that_is_missing_or_not_a_directory() {
+    let dir = fresh_project();
+    let missing = dir.path().join("nope");
+    let refused = plan(&missing, &rust_choices(), &CancellationToken::new()).unwrap();
+    let LocalScaffoldPrepared::Refused { why } = refused else {
+        panic!("expected Refused, got {refused:?}")
+    };
+    let super::scaffold::NoLocalManifest::ProjectMissing { path } = why else {
+        panic!("expected ProjectMissing, got {why:?}")
+    };
+    assert_eq!(path, missing.display().to_string());
+
+    let file_target = dir.path().join("Cargo.toml");
+    let refused = plan(&file_target, &rust_choices(), &CancellationToken::new()).unwrap();
+    assert!(matches!(
+        refused,
+        LocalScaffoldPrepared::Refused {
+            why: super::scaffold::NoLocalManifest::ProjectMissing { .. }
+        }
+    ));
+}
+
+#[test]
+fn refuses_invalid_identity_and_unknown_need_before_any_path_probe() {
+    let dir = fresh_project();
+
+    for (name, namespace) in [("", "apprafter"), ("MyApp", "apprafter"), ("ok", "Bad_NS")] {
+        let mut ch = rust_choices();
+        ch.name = name.to_string();
+        ch.namespace = namespace.to_string();
+        let refused = plan(dir.path(), &ch, &CancellationToken::new()).unwrap();
+        assert!(
+            matches!(
+                &refused,
+                LocalScaffoldPrepared::Refused {
+                    why: super::scaffold::NoLocalManifest::InvalidName { .. }
+                } | LocalScaffoldPrepared::Refused {
+                    why: super::scaffold::NoLocalManifest::InvalidNamespace { .. }
+                }
+            ),
+            "({name:?}, {namespace:?}) must be an identity refusal, got {refused:?}"
+        );
+    }
+
+    let mut ch = rust_choices();
+    ch.needs = vec!["mysql".to_string()];
+    let refused = plan(dir.path(), &ch, &CancellationToken::new()).unwrap();
+    let LocalScaffoldPrepared::Refused { why } = refused else {
+        panic!("expected Refused, got {refused:?}")
+    };
+    let super::scaffold::NoLocalManifest::UnknownNeed { value, supported } = why else {
+        panic!("expected UnknownNeed, got {why:?}")
+    };
+    assert_eq!(value, "mysql");
+    assert_eq!(
+        supported,
+        vec!["pg".to_string(), "redis".to_string(), "disk".to_string()]
+    );
+}
+
+// ── Generate: one confirmed write, truthful effects ───────────
+
+#[test]
+fn generate_writes_the_confirmed_content_once_and_rereads_it() {
+    let dir = fresh_project();
+    let p = ready_plan(dir.path(), &rust_choices());
+    let done = generate(&p, &CancellationToken::new()).unwrap();
+    let LocalScaffoldGenerated::Done { outcome } = done else {
+        panic!("expected Done, got {done:?}")
+    };
+    assert_eq!(
+        outcome.manifest_path,
+        manifest_path(dir.path()).display().to_string()
+    );
+    assert_eq!(outcome.manifest_content, p.review.content);
+    assert_eq!(
+        fs::read_to_string(manifest_path(dir.path())).unwrap(),
+        p.review.content,
+        "the file on disk is the confirmed content"
+    );
+    assert_eq!(outcome.gitignore, GitignoreDone::Absent);
+}
+
+#[test]
+fn generate_appends_one_line_and_preserves_existing_gitignore_entries() {
+    let dir = fresh_project();
+    fs::write(dir.path().join(".gitignore"), "target/\nnode_modules/\n").unwrap();
+    let p = ready_plan(dir.path(), &rust_choices());
+    let done = generate(&p, &CancellationToken::new()).unwrap();
+    let LocalScaffoldGenerated::Done { outcome } = done else {
+        panic!("expected Done, got {done:?}")
+    };
+    assert_eq!(outcome.gitignore, GitignoreDone::Appended);
+    let content = fs::read_to_string(dir.path().join(".gitignore")).unwrap();
+    assert_eq!(content, "target/\nnode_modules/\n.apprafter/local/\n");
+    assert_eq!(content.matches(GITIGNORE_LOCAL_LINE).count(), 1);
+}
+
+#[test]
+fn generate_keeps_a_gitignore_that_already_lists_the_line() {
+    let dir = fresh_project();
+    let original = "target/\n.apprafter/local/\n";
+    fs::write(dir.path().join(".gitignore"), original).unwrap();
+    let p = ready_plan(dir.path(), &rust_choices());
+    let done = generate(&p, &CancellationToken::new()).unwrap();
+    let LocalScaffoldGenerated::Done { outcome } = done else {
+        panic!("expected Done, got {done:?}")
+    };
+    assert_eq!(outcome.gitignore, GitignoreDone::Keep);
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".gitignore")).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn generate_never_follows_a_symlinked_gitignore() {
+    let dir = fresh_project();
+    let outside_target = tempdir().unwrap();
+    fs::write(outside_target.path().join("real.gitignore"), "keep/\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        outside_target.path().join("real.gitignore"),
+        dir.path().join(".gitignore"),
+    )
+    .unwrap();
+
+    let p = ready_plan(dir.path(), &rust_choices());
+    assert_eq!(p.review.gitignore, GitignorePlan::SkippedSymlink);
+    let done = generate(&p, &CancellationToken::new()).unwrap();
+    let LocalScaffoldGenerated::Done { outcome } = done else {
+        panic!("expected Done, got {done:?}")
+    };
+    // The manifest still generated; the gitignore effect is a
+    // reported skip and the SYMLINK TARGET is untouched.
+    assert!(manifest_path(dir.path()).is_file());
+    assert_eq!(outcome.gitignore, GitignoreDone::SkippedSymlink);
+    assert_eq!(
+        fs::read_to_string(outside_target.path().join("real.gitignore")).unwrap(),
+        "keep/\n",
+        "no write may land outside the chosen directory"
+    );
+}
+
+#[test]
+fn generate_refuses_when_facts_changed_since_the_plan() {
+    // A ready plan, then the world moves: an existing manifest, a
+    // new cue.mod, a symlinked apprafter/ — generate re-checks and
+    // refuses with the same typed arms, and writes NOTHING.
+    let dir = fresh_project();
+    let p = ready_plan(dir.path(), &rust_choices());
+
+    // (a) The destination appeared since the plan.
+    fs::create_dir_all(dir.path().join("apprafter")).unwrap();
+    fs::write(manifest_path(dir.path()), "someone else's\n").unwrap();
+    let done = generate(&p, &CancellationToken::new()).unwrap();
+    assert!(matches!(
+        done,
+        LocalScaffoldGenerated::Refused {
+            why: super::scaffold::NoLocalManifest::ManifestExists { .. }
+        }
+    ));
+    assert_eq!(
+        fs::read_to_string(manifest_path(dir.path())).unwrap(),
+        "someone else's\n",
+        "never overwritten"
+    );
+    fs::remove_file(manifest_path(dir.path())).unwrap();
+
+    // (b) A cue.mod appeared since the plan — refused, NEVER
+    // silently removed, and no manifest lands beside it.
+    let cue_mod = dir.path().join("apprafter").join("cue.mod");
+    fs::create_dir_all(cue_mod.join("pkg")).unwrap();
+    fs::write(cue_mod.join("pkg/schema.cue"), "// vendored\n").unwrap();
+    let done = generate(&p, &CancellationToken::new()).unwrap();
+    assert!(matches!(
+        done,
+        LocalScaffoldGenerated::Refused {
+            why: super::scaffold::NoLocalManifest::VendoredModule { .. }
+        }
+    ));
+    assert!(cue_mod.exists(), "cue.mod must survive");
+    assert_eq!(
+        fs::read_to_string(cue_mod.join("pkg/schema.cue")).unwrap(),
+        "// vendored\n"
+    );
+    assert!(!manifest_path(dir.path()).exists(), "nothing was generated");
+    fs::remove_dir_all(&cue_mod).unwrap();
+
+    // (c) The project folder vanished since the plan.
+    let gone = tempdir().unwrap();
+    let p = ready_plan(gone.path(), &rust_choices());
+    let project = gone.path().to_path_buf();
+    drop(gone); // the folder no longer exists
+    let done = generate(&p, &CancellationToken::new()).unwrap();
+    assert!(matches!(
+        done,
+        LocalScaffoldGenerated::Refused {
+            why: super::scaffold::NoLocalManifest::ProjectMissing { .. }
+        }
+    ));
+    assert!(!project.join("apprafter").exists());
+}
+
+#[test]
+fn generate_failure_to_append_gitignore_is_reported_not_swallowed() {
+    // A .gitignore that is a DIRECTORY: the review names it
+    // Unreadable (never an absent file), the execute re-inspects to
+    // the same unreadable state and carries out the reviewed effect
+    // — a truthful `Failed`, never a silent skip. The manifest is
+    // the primary effect and stays.
+    let dir = fresh_project();
+    fs::create_dir(dir.path().join(".gitignore")).unwrap();
+    let p = ready_plan(dir.path(), &rust_choices());
+    assert!(matches!(
+        p.review.gitignore,
+        GitignorePlan::Unreadable { .. }
+    ));
+    let done = generate(&p, &CancellationToken::new()).unwrap();
+    let LocalScaffoldGenerated::Done { outcome } = done else {
+        panic!("expected Done, got {done:?}")
+    };
+    assert!(manifest_path(dir.path()).is_file(), "manifest still lands");
+    assert!(matches!(outcome.gitignore, GitignoreDone::Failed { .. }));
+}
+
+// ── Reviewed-only effects and the bound root ──────────────────
+
+#[test]
+fn generate_never_appends_when_the_gitignore_state_changed_since_the_plan() {
+    // Reviewed ABSENT (no .gitignore), then one appears before the
+    // execute: appending to it would be an append the operator
+    // never reviewed. The execute leaves it untouched and reports
+    // the drift; the manifest still lands (its own reviewed effect
+    // held).
+    let dir = fresh_project();
+    let p = ready_plan(dir.path(), &rust_choices());
+    assert_eq!(p.review.gitignore, GitignorePlan::Absent);
+    fs::write(dir.path().join(".gitignore"), "target/\n").unwrap();
+
+    let done = generate(&p, &CancellationToken::new()).unwrap();
+    let LocalScaffoldGenerated::Done { outcome } = done else {
+        panic!("expected Done, got {done:?}")
+    };
+    let GitignoreDone::StateChanged { planned, current } = outcome.gitignore else {
+        panic!("expected StateChanged, got {:?}", outcome.gitignore)
+    };
+    assert_eq!(planned, "absent");
+    assert_eq!(current, "append");
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".gitignore")).unwrap(),
+        "target/\n",
+        "no unreviewed append — the file is untouched"
+    );
+    assert!(manifest_path(dir.path()).is_file());
+}
+
+#[test]
+fn generate_appends_only_the_required_suffix() {
+    // A .gitignore whose last line has no trailing newline: the
+    // append adds exactly the missing newline + the line, and the
+    // existing bytes are never rewritten.
+    let dir = fresh_project();
+    fs::write(dir.path().join(".gitignore"), "target/").unwrap();
+    let p = ready_plan(dir.path(), &rust_choices());
+    assert_eq!(p.review.gitignore, GitignorePlan::Append);
+
+    let done = generate(&p, &CancellationToken::new()).unwrap();
+    let LocalScaffoldGenerated::Done { outcome } = done else {
+        panic!("expected Done, got {done:?}")
+    };
+    assert_eq!(outcome.gitignore, GitignoreDone::Appended);
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".gitignore")).unwrap(),
+        "target/\n.apprafter/local/\n"
+    );
+}
+
+#[test]
+fn generate_refuses_a_project_directory_replaced_across_consent() {
+    // The reviewed folder is DELETED and a fresh directory is
+    // created at the same path before the execute. The plan is
+    // bound to the reviewed directory (canonical path, and on Unix
+    // device + inode): the stand-in is refused, nothing is written
+    // into it.
+    let base = tempdir().unwrap();
+    let project = base.path().join("my-project");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("Cargo.toml"), "[package]\n").unwrap();
+
+    let p = ready_plan(&project, &rust_choices());
+
+    fs::remove_dir_all(&project).unwrap();
+    fs::create_dir(&project).unwrap(); // same path, a DIFFERENT directory
+
+    let done = generate(&p, &CancellationToken::new()).unwrap();
+    let LocalScaffoldGenerated::Refused { why } = done else {
+        panic!("expected Refused, got {done:?}")
+    };
+    let super::scaffold::NoLocalManifest::ProjectChanged { path } = why else {
+        panic!("expected ProjectChanged, got {why:?}")
+    };
+    assert_eq!(path, project.display().to_string());
+    assert!(
+        !project.join("apprafter").exists(),
+        "nothing was written into the stand-in directory"
+    );
+}
+
+// ── Cancellation ──────────────────────────────────────────────
+
+#[test]
+fn cancelled_reads_and_writes_are_the_typed_error() {
+    let dir = fresh_project();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    let refused = plan(dir.path(), &rust_choices(), &cancel);
+    assert!(matches!(refused, Err(CoreError::Cancelled)));
+
+    let p = ready_plan(dir.path(), &rust_choices());
+    let done = generate(&p, &cancel);
+    assert!(matches!(done, Err(CoreError::Cancelled)));
+    assert!(
+        !dir.path().join("apprafter").exists(),
+        "a cancelled generate wrote nothing"
+    );
+}
+
+// ── Wire shape ────────────────────────────────────────────────
+
+#[test]
+fn review_crosses_the_wire_without_the_rust_payload() {
+    let dir = fresh_project();
+    let p = ready_plan(dir.path(), &rust_choices());
+    let v = serde_json::to_value(&p).unwrap();
+    let Value::Object(map) = v else {
+        panic!("object")
+    };
+    assert!(
+        !map.contains_key("payload"),
+        "the payload never crosses IPC"
+    );
+    let review = map.get("review").expect("the review serialises");
+    assert_eq!(
+        review.get("destination").and_then(Value::as_str),
+        Some(manifest_path(dir.path()).to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        review.get("runtimeSlug").and_then(Value::as_str),
+        Some("rust"),
+        "the runtime crosses as the slug, camelCase fields"
+    );
+    assert_eq!(
+        review
+            .get("gitignore")
+            .and_then(|g| g.get("gitignore"))
+            .and_then(Value::as_str),
+        Some("absent")
+    );
+}

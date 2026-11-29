@@ -2300,5 +2300,14 @@ mod tests;
 // tests so it reviews and merges separately from them.
 pub mod source;
 
+// D.6 Add (WI-1080): the Add wizard's separately confirmed LOCAL scaffold —
+// plan the exact `apprafter/Application.cue` effects for one explicit
+// project folder, generate only on the caller's confirmation. Kept as its
+// own hunk beside `source` so it reviews and merges separately.
+pub mod scaffold;
+
 #[cfg(test)]
 mod source_tests;
+
+#[cfg(test)]
+mod scaffold_tests;
