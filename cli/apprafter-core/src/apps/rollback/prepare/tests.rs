@@ -363,6 +363,7 @@ fn an_explicit_git_revision_readies_the_whole_bundle_without_reading_a_workload_
     let super::RollbackExecution::GitRevision {
         revision,
         workloads: payload_workloads,
+        ..
     } = &plan.payload.scope
     else {
         panic!("expected the Git execution, got {:?}", plan.payload.scope);
@@ -592,6 +593,7 @@ fn a_bare_rollback_of_one_workload_pins_the_retained_digest() {
         workload_cr,
         reference,
         digest: d,
+        ..
     } = &plan.payload.scope
     else {
         panic!("expected the pin execution, got {:?}", plan.payload.scope);
@@ -1560,8 +1562,14 @@ fn a_blank_selection_and_a_pre_cancelled_token_read_nothing() {
     );
     let cancel = CancellationToken::new();
     cancel.cancel();
-    let err = prepare_rollback(&kube, &target_ref(), "shop-prod", request(None, None), &cancel)
-        .expect_err("pre-cancelled");
+    let err = prepare_rollback(
+        &kube,
+        &target_ref(),
+        "shop-prod",
+        request(None, None),
+        &cancel,
+    )
+    .expect_err("pre-cancelled");
     assert!(matches!(err, CoreError::Cancelled), "{err:?}");
     assert_exactly(&kube, vec![]);
 }
@@ -1599,4 +1607,147 @@ fn malformed_to_values_keep_the_clis_exact_refusals() {
         "`--to weird:thing` is neither an image digest nor a Git revision. Image digests are \
          `sha256:<64 hex>`; Git refnames cannot contain `:`."
     );
+}
+
+// ---- pin_manager_ownership: the FieldsV1 self markers vs real extra fields ----
+
+/// One managedFields entry with `manager` and an arbitrary `fieldsV1`.
+fn pin_manager_entry(fields_v1: Value) -> Value {
+    json!({ "manager": "apprafter-cli-pin", "operation": "Apply", "fieldsV1": fields_v1 })
+}
+
+/// The pin annotations map exactly as the apiserver writes it after OUR pin
+/// apply: the map's own empty `.` self marker beside the two pin keys.
+fn pin_annotations_marker() -> Value {
+    json!({
+        ".": {},
+        "f:apprafter.io/image-pin": {},
+        "f:apprafter.io/image-pinned-at": {},
+    })
+}
+
+#[test]
+fn the_standard_self_marker_beside_the_pin_keys_is_not_an_extra_field() {
+    // The production shape the executor must accept: the pin manager holds
+    // the annotations map itself (the `.` marker) plus the two pin keys —
+    // and the pin apply carries that map, so nothing here is prunable.
+    let fields = json!([pin_manager_entry(json!({
+        "f:metadata": { "f:annotations": pin_annotations_marker() }
+    }))]);
+    let facts = super::pin_manager_ownership(fields.as_array().unwrap());
+    assert_eq!(
+        facts,
+        super::PinManagerOwnership {
+            owns_pin: true,
+            owns_at: true,
+            owns_other_fields: false,
+        },
+        "the standard `.` marker must not read as a prunable field"
+    );
+    // Root- and metadata-level self markers — `.` on ancestors the sparse
+    // document names — are the same benign marker.
+    let fields = json!([pin_manager_entry(json!({
+        ".": {},
+        "f:metadata": {
+            ".": {},
+            "f:annotations": { ".": {}, "f:apprafter.io/image-pin": {} }
+        }
+    }))]);
+    let facts = super::pin_manager_ownership(fields.as_array().unwrap());
+    assert!(facts.owns_pin);
+    assert!(!facts.owns_other_fields, "{facts:?}");
+}
+
+#[test]
+fn substantive_extra_paths_of_the_pin_manager_still_refuse() {
+    // (a) A real second annotation key the sparse apply would prune.
+    let fields = json!([pin_manager_entry(json!({
+        "f:metadata": { "f:annotations": {
+            ".": {},
+            "f:apprafter.io/image-pin": {},
+            "f:other.example.com/annotation": {},
+        }}
+    }))]);
+    assert!(super::pin_manager_ownership(fields.as_array().unwrap()).owns_other_fields);
+    // (b) A real spec field.
+    let fields = json!([pin_manager_entry(json!({
+        "f:metadata": { "f:annotations": pin_annotations_marker() },
+        "f:spec": { "f:somethingElse": {} },
+    }))]);
+    assert!(super::pin_manager_ownership(fields.as_array().unwrap()).owns_other_fields);
+    // (c) An associative-list marker under metadata: a real list entry.
+    let fields = json!([pin_manager_entry(json!({
+        "f:metadata": {
+            "f:annotations": pin_annotations_marker(),
+            "k:{\"labels\":null}": { "f:x": {} },
+        },
+    }))]);
+    assert!(super::pin_manager_ownership(fields.as_array().unwrap()).owns_other_fields);
+    // (d) A `.` on a NON-ancestor path — the marker only ever rides the
+    // maps the document names; under any other key it is not that marker.
+    let fields = json!([pin_manager_entry(json!({
+        "f:spec": { ".": {} },
+    }))]);
+    assert!(super::pin_manager_ownership(fields.as_array().unwrap()).owns_other_fields);
+    // (e) A malformed marker: `.` with content, or not an object.
+    let fields = json!([pin_manager_entry(json!({
+        "f:metadata": { "f:annotations": {
+            ".": { "f:not-empty": {} },
+            "f:apprafter.io/image-pin": {},
+        }}
+    }))]);
+    assert!(super::pin_manager_ownership(fields.as_array().unwrap()).owns_other_fields);
+    let fields = json!([pin_manager_entry(json!({
+        "f:metadata": { "f:annotations": {
+            ".": "not an object",
+            "f:apprafter.io/image-pin": {},
+        }}
+    }))]);
+    assert!(super::pin_manager_ownership(fields.as_array().unwrap()).owns_other_fields);
+}
+
+#[test]
+fn facts_union_across_entries_and_other_managers_are_never_read() {
+    // Two entries of the SAME manager (an Apply and an Update, say): the
+    // facts union — each annotation owned by either entry is owned.
+    let fields = json!([
+        pin_manager_entry(json!({
+            "f:metadata": { "f:annotations": { ".": {}, "f:apprafter.io/image-pin": {} } }
+        })),
+        pin_manager_entry(json!({
+            "f:metadata": { "f:annotations": { ".": {}, "f:apprafter.io/image-pinned-at": {} } }
+        })),
+    ]);
+    let facts = super::pin_manager_ownership(fields.as_array().unwrap());
+    assert_eq!(
+        facts,
+        super::PinManagerOwnership {
+            owns_pin: true,
+            owns_at: true,
+            owns_other_fields: false,
+        }
+    );
+    // Another manager owning the pin keys — and a spec field — never
+    // pollutes the PIN MANAGER's facts: the sparse-apply guard is narrowly
+    // about the manager the write uses. (The foreign owner is the existing
+    // verdict scan's refusal, judged before this scan ever runs.)
+    let fields = json!([
+        json!({
+            "manager": "argocd-application-controller",
+            "fieldsV1": { "f:metadata": { "f:annotations": {
+                ".": {},
+                "f:apprafter.io/image-pin": {},
+            }}, "f:spec": { "f:x": {} }},
+        }),
+        pin_manager_entry(json!({
+            "f:metadata": { "f:annotations": { ".": {}, "f:apprafter.io/image-pin": {} } }
+        })),
+    ]);
+    let facts = super::pin_manager_ownership(fields.as_array().unwrap());
+    assert!(facts.owns_pin);
+    assert!(!facts.owns_at);
+    assert!(!facts.owns_other_fields, "{facts:?}");
+    // And no pin-manager entry at all measures to the empty facts.
+    let facts = super::pin_manager_ownership(json!([]).as_array().unwrap());
+    assert_eq!(facts, super::PinManagerOwnership::default());
 }

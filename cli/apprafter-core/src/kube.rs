@@ -65,7 +65,10 @@ pub use restart::{KubeRestart, KubeRestartRecorded, KubeRestartRolled};
 /// resource, no caller-supplied kind, and no write anywhere on the path.
 pub mod rollback;
 
-pub use rollback::{workload_cr_managed_fields_args, KubeRollback};
+pub use rollback::{
+    workload_cr_managed_fields_args, KubePinApplied, KubeRevisionPatched, KubeRollback,
+    KubeRollbackWrite,
+};
 
 /// How long past the request timeout kubectl may take to start, fail and exit.
 const KUBECTL_GRACE: Duration = Duration::from_secs(2);
@@ -287,6 +290,19 @@ pub trait Kube: Send + Sync {
     /// the pin read behind the ONE narrow [`KubeRollback`] seam rather than a
     /// widened `get`.
     fn rollback_reads(&self) -> Option<&dyn KubeRollback> {
+        None
+    }
+
+    /// The confirmed rollback's write transport behind this seam (WI-1114),
+    /// when the implementation carries one: `KubectlKube` answers
+    /// `Some(self)`, every reads-only seam keeps the default `None`. The only
+    /// writes this hook opens are [`KubeRollbackWrite`]'s two — the ONE
+    /// conditional `targetRevision` patch and the ONE pin server-side apply
+    /// a confirmed execute may send, each bound to the identity the execute
+    /// just re-verified. One hook here keeps `cluster.rs` untouched and the
+    /// writes behind the ONE narrow [`KubeRollbackWrite`] seam rather than a
+    /// general editor.
+    fn rollback_writes(&self) -> Option<&dyn KubeRollbackWrite> {
         None
     }
 }
@@ -530,14 +546,19 @@ fn child_umask(_cmd: &mut Command) {}
 
 impl Kube for KubectlKube {
     /// The overrides of the two transport hooks: the shipping seam carries
-    /// the restart writes (WI-1105) and the rollback pin read (WI-1112), so
-    /// every access opened over it answers `Some(self)` for both. A
-    /// reads-only [`Kube`] keeps the traits' default `None`.
+    /// the restart writes (WI-1105), the rollback pin read (WI-1112) and the
+    /// confirmed rollback writes (WI-1114), so every access opened over it
+    /// answers `Some(self)` for all three. A reads-only [`Kube`] keeps the
+    /// traits' default `None`.
     fn restart_transport(&self) -> Option<&dyn KubeRestart> {
         Some(self)
     }
 
     fn rollback_reads(&self) -> Option<&dyn KubeRollback> {
+        Some(self)
+    }
+
+    fn rollback_writes(&self) -> Option<&dyn KubeRollbackWrite> {
         Some(self)
     }
 

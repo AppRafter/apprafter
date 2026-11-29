@@ -45,6 +45,14 @@ use cli_core::CliError;
 /// [`crate::cluster::ClusterAccess::app_rollback_prepare`].
 pub mod prepare;
 
+/// The confirmed execute (WI-1114): the JOIN of the accepted prepare
+/// ([`prepare`]) and the Rollback write transport
+/// ([`crate::kube::rollback`]) — the ONE conditional `targetRevision` patch
+/// or the ONE pin server-side apply a confirmed plan may send, after the
+/// reviewed rollback freshly re-verified. The public door is
+/// [`crate::cluster::ClusterAccess::app_rollback_execute`].
+pub mod execute;
+
 /// What `apprafter app rollback` was asked to roll back to (ADR 0059).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RollbackTarget {

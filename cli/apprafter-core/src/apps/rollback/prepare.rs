@@ -84,14 +84,16 @@
 //! composed `repo@sha256:…` reference, whose repository can differ from the
 //! current image's) and the tag-following it loses until Unpin. The private
 //! payload ([`RollbackPlanPayload`], `#[serde(skip)]`) holds this target,
-//! the registration's held identity and the execute facts — the desired
-//! revision with the measured workloads, or the pinned workload's held
-//! identity and the composed reference — and never serialises: no uid, no
-//! resourceVersion, no managedFields, no raw repo URL ever crosses the
-//! wire. A cancellation, a denied or unreachable read is the read's own
-//! classified error; every other refusal is typed ([`NoRollbackPlan`]) and
-//! yields no ready plan. No write path exists on this slice, and no clock:
-//! the pin's timestamp is the later executor's to stamp.
+//! the ORIGINAL caller request, the registration's held identity and the
+//! execute facts — the desired revision with the measured workloads, or the
+//! pinned workload's held identity, the composed reference, the running
+//! image and the pin manager's measured ownership — and never serialises:
+//! no uid, no resourceVersion, no managedFields, no raw repo URL ever
+//! crosses the wire. A cancellation, a denied or unreachable read is the
+//! read's own classified error; every other refusal is typed
+//! ([`NoRollbackPlan`]) and yields no ready plan. No write path exists on
+//! this slice, and no clock: the pin's timestamp is the later executor's
+//! to stamp.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -459,10 +461,11 @@ pub enum RollbackScope {
 
 /// The execute facts a READY plan carries — Rust-side only. `Plan`'s
 /// `payload` is `#[serde(skip)]`, so none of this crosses IPC. Binding the
-/// exact target, the registration's held identity and the execution scope
-/// means the later executor can only act on what THIS prepare read and
-/// held — never a re-derived target, never a lookalike, and (with `Plan`'s
-/// missing `Deserialize`) never a plan the wire produced.
+/// exact target, the ORIGINAL request, the registration's held identity and
+/// the execution scope means the later executor can only act on what THIS
+/// prepare read and held — never a re-derived target, never a re-guessed
+/// previous choice, never a lookalike, and (with `Plan`'s missing
+/// `Deserialize`) never a plan the wire produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RollbackPlanPayload {
     /// The exact target the reads ran against — for the real door, always
@@ -475,8 +478,35 @@ pub struct RollbackPlanPayload {
     /// the later executor can tell a same-named RECREATED registration from
     /// the one this prepare reviewed.
     pub registration: ObjectIdentity,
+    /// The ORIGINAL request the prepare resolved (WI-1114), retained
+    /// privately: the executor re-evaluates THIS previous/explicit choice on
+    /// the SAME registration — never an invented explicit request for the
+    /// old digest, and never a second caller opinion. A bare request
+    /// re-classifies from the cluster's fresh answers, so a moved history or
+    /// a newly retained digest can only refuse at the execute, never switch
+    /// the target silently.
+    pub request: RollbackRequest,
     /// What a confirmed execute may do — Git revision, or one workload's pin.
     pub scope: RollbackExecution,
+}
+
+/// The pin manager's measured ownership of the reviewed CR at prepare
+/// (WI-1114) — the facts the executor compares between the review and the
+/// fresh answer (a newly owned or disowned pin annotation refuses), and the
+/// fact its sparse-SSA guard reads: a pin apply lists ONLY the two
+/// annotations, so a pin manager that owns any OTHER field on the object
+/// would have that field relinquished/pruned by the apply — the executor
+/// refuses rather than silently affecting it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PinManagerOwnership {
+    /// The pin manager owned `f:apprafter.io/image-pin` at prepare.
+    pub owns_pin: bool,
+    /// The pin manager owned `f:apprafter.io/image-pinned-at` at prepare.
+    pub owns_at: bool,
+    /// The pin manager owned ANY field beyond the two pin annotations —
+    /// another annotation key, a spec or metadata field, a list entry. The
+    /// executor's sparse SSA would prune it; refuse instead.
+    pub owns_other_fields: bool,
 }
 
 /// The private half of [`RollbackScope`]: the facts execute consumes.
@@ -489,6 +519,11 @@ pub enum RollbackExecution {
     /// `status.resources` measured them. Nothing is read per workload on
     /// this path, so nothing per-workload is held.
     GitRevision {
+        /// The registration's `spec.source.targetRevision` at prepare (`?`
+        /// when absent) — the review's `from`, which the executor compares:
+        /// a revision that moved after the review changes what the
+        /// confirmation was about and refuses.
+        current: String,
         /// The revision to move `spec.source.targetRevision` to.
         revision: String,
         /// The measured tracked workloads, `None` when unmeasured.
@@ -508,6 +543,13 @@ pub enum RollbackExecution {
         reference: String,
         /// The bare digest (or retained reference) the request resolved to.
         digest: String,
+        /// What the CR recorded as running at prepare (`?` when it had
+        /// resolved nothing) — the review's `current`, which the executor
+        /// compares: an image that moved after the review refuses.
+        current: String,
+        /// The pin manager's measured ownership at prepare — compared at
+        /// execute, and the fact the executor's sparse-SSA guard reads.
+        pin_manager: PinManagerOwnership,
     },
 }
 
@@ -674,6 +716,7 @@ pub(crate) fn prepare_rollback(
                 &refs,
                 inventory_measured,
                 registration,
+                request.clone(),
                 &revision,
             );
         }
@@ -773,7 +816,7 @@ pub(crate) fn prepare_rollback(
         Some(held) => {
             match classify_rollback_target(request.to.as_deref(), Some(&held.cr), &app)? {
                 RollbackTarget::Digest(digest) => {
-                    return pin_plan(target, selected, &held, registration, &digest);
+                    return pin_plan(target, selected, &held, registration, request, &digest);
                 }
                 RollbackTarget::GitRevision(revision) => {
                     // A blank revision from the history fall-through is
@@ -817,6 +860,7 @@ pub(crate) fn prepare_rollback(
         &refs,
         inventory_measured,
         registration,
+        request,
         &target_revision,
     )
 }
@@ -997,6 +1041,93 @@ fn is_argo_manager(manager: &str) -> bool {
         || manager.contains("application-controller")
 }
 
+/// The pin manager's measured ownership of the reviewed CR (WI-1114), read
+/// from the SAME actual managed fields the ownership verdict above judged —
+/// by then every entry is well formed (a malformed one refused the whole
+/// plan), so this scan only unions what the entries naming the pin manager
+/// ([`PIN_FIELD_MANAGER`]) own:
+///
+/// * the two pin annotation keys, each on its own fact — the executor
+///   compares them so a pin annotation newly owned or disowned since the
+///   review refuses;
+/// * the FieldsV1 `".": {}` SELF markers — the map-holds-itself marker the
+///   apiserver writes on every map a manager carries — ONLY as empty
+///   objects, and ONLY on the ancestor maps the sparse pin document
+///   actually names (the root, `f:metadata`, `f:annotations`): the apply
+///   carries those maps, so holding them costs nothing and the marker is
+///   not a field to prune. A `.` anywhere else, a `.` with any content, or
+///   a non-object `.` is not that marker and refuses;
+/// * ANY other path the pin manager owns — another annotation key, a spec
+///   or metadata field, an associative-list entry (`k:`/`v:` markers
+///   included: they mark real fields the apply would prune) — as
+///   `owns_other_fields`, because the executor's pin apply lists ONLY the
+///   two annotations and server-side apply prunes what its manager owned
+///   and no longer lists. The check is narrowly about the field manager the
+///   write actually uses; ordinary unrelated managers owning other fields
+///   are the common case and never reach this scan.
+fn pin_manager_ownership(fields: &[Value]) -> PinManagerOwnership {
+    let mut facts = PinManagerOwnership::default();
+    for entry in fields {
+        if entry.get("manager").and_then(Value::as_str) != Some(PIN_FIELD_MANAGER) {
+            continue;
+        }
+        let Some(Value::Object(top)) = entry.get("fieldsV1") else {
+            continue;
+        };
+        for (key, value) in top {
+            match key.as_str() {
+                // The map's own self marker, on the document's named root.
+                "." => facts.owns_other_fields |= !is_empty_self_marker(value),
+                "f:metadata" => scan_metadata_marker(value, &mut facts),
+                _ => facts.owns_other_fields = true,
+            }
+        }
+    }
+    facts
+}
+
+/// The `f:metadata` level of a pin-manager entry: only the self marker and
+/// `f:annotations` are ancestors the pin document names; anything else is a
+/// substantive field the sparse apply would prune.
+fn scan_metadata_marker(metadata: &Value, facts: &mut PinManagerOwnership) {
+    let Some(Value::Object(entries)) = Some(metadata) else {
+        facts.owns_other_fields = true;
+        return;
+    };
+    for (key, value) in entries {
+        match key.as_str() {
+            "." => facts.owns_other_fields |= !is_empty_self_marker(value),
+            "f:annotations" => scan_annotations_marker(value, facts),
+            _ => facts.owns_other_fields = true,
+        }
+    }
+}
+
+/// The `f:annotations` level of a pin-manager entry: the self marker plus
+/// the two pin keys are what the pin document carries; any other key is a
+/// substantive annotation the sparse apply would prune.
+fn scan_annotations_marker(annotations: &Value, facts: &mut PinManagerOwnership) {
+    let Some(Value::Object(entries)) = Some(annotations) else {
+        facts.owns_other_fields = true;
+        return;
+    };
+    for (key, value) in entries {
+        match key.as_str() {
+            "." => facts.owns_other_fields |= !is_empty_self_marker(value),
+            PIN_ANNOTATION => facts.owns_pin = true,
+            PIN_AT_ANNOTATION => facts.owns_at = true,
+            _ => facts.owns_other_fields = true,
+        }
+    }
+}
+
+/// ONLY the EMPTY object is the FieldsV1 self marker (`".": {}`): a `.` with
+/// any content, or one that is not an object, is not the map-holds-itself
+/// marker and is refused as substantive or malformed.
+fn is_empty_self_marker(value: &Value) -> bool {
+    matches!(value, Value::Object(map) if map.is_empty())
+}
+
 /// A blank Git revision is unusable: never a write, never a re-read as
 /// "previous". `to` is the caller's trimmed `--to` when the blank came from
 /// an explicit request, `None` when it came from the registration's own
@@ -1015,7 +1146,11 @@ fn unusable_revision(revision: &str, to: Option<&str>) -> Option<NoRollbackPlan>
 /// on the wire as moving with it. An inventory that did not answer leaves
 /// the affected workloads UNKNOWN — said on the visible registration row and
 /// typed on the scope — never worded as a measured zero. A no-op (desired ==
-/// current) is refused, never reported as success.
+/// current) is refused, never reported as success. The caller's ORIGINAL
+/// request rides the payload, retained for the later execute. (Eight
+/// arguments: each is a fact the prepare already resolved and named; a
+/// struct would be a second shape beside the payload's.)
+#[allow(clippy::too_many_arguments)]
 fn git_plan(
     target: &TargetRef,
     selected: &str,
@@ -1023,6 +1158,7 @@ fn git_plan(
     refs: &[WorkloadRef],
     inventory_measured: bool,
     registration: ObjectIdentity,
+    request: RollbackRequest,
     revision: &str,
 ) -> CoreResult<RollbackPrepared> {
     let current = current_target_revision(app);
@@ -1068,7 +1204,7 @@ fn git_plan(
         return Ok(RollbackPrepared::Ready {
             scope: RollbackScope::GitRevision {
                 application: selected.to_string(),
-                from: current,
+                from: current.clone(),
                 to: revision.to_string(),
                 workloads,
             },
@@ -1080,7 +1216,9 @@ fn git_plan(
                     target: target.clone(),
                     selected: selected.to_string(),
                     registration,
+                    request,
                     scope: RollbackExecution::GitRevision {
+                        current,
                         revision: revision.to_string(),
                         workloads: None,
                     },
@@ -1105,7 +1243,7 @@ fn git_plan(
     Ok(RollbackPrepared::Ready {
         scope: RollbackScope::GitRevision {
             application: selected.to_string(),
-            from: current,
+            from: current.clone(),
             to: revision.to_string(),
             workloads,
         },
@@ -1117,7 +1255,9 @@ fn git_plan(
                 target: target.clone(),
                 selected: selected.to_string(),
                 registration,
+                request,
                 scope: RollbackExecution::GitRevision {
+                    current,
                     revision: revision.to_string(),
                     workloads: Some(refs.to_vec()),
                 },
@@ -1131,11 +1271,14 @@ fn git_plan(
 /// (its refusals are the CLI's exact bytes), then ownership from the ACTUAL
 /// managed fields (unmeasured never reads as ownerless; Git-owned never
 /// writes; a foreign manager is named, never force-taken), then the no-op.
+/// The caller's ORIGINAL request and the pin manager's measured ownership
+/// ride the payload, retained for the later execute.
 fn pin_plan(
     target: &TargetRef,
     selected: &str,
     held: &HeldPin,
     registration: ObjectIdentity,
+    request: RollbackRequest,
     digest: &str,
 ) -> CoreResult<RollbackPrepared> {
     let HeldPin {
@@ -1234,12 +1377,15 @@ fn pin_plan(
                 target: target.clone(),
                 selected: selected.to_string(),
                 registration,
+                request,
                 scope: RollbackExecution::ImagePin {
                     workload: name.to_string(),
                     namespace: namespace.to_string(),
                     workload_cr: cr_identity.clone(),
                     reference,
                     digest: digest.to_string(),
+                    current: current.to_string(),
+                    pin_manager: pin_manager_ownership(fields),
                 },
             },
         }),
