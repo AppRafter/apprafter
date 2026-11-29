@@ -34,11 +34,13 @@ export const ACTION_IDS = [
   'platform.autoscale.show',
   'platform.env.show',
   // D.6: the Applications tab's read-only list (WI-1053/1054), one registration's own
-  // status drill-in (WI-1057/1058), and the detail's own log streams (WI-1063); the rest
-  // of the app slice stays planned until its screens exist.
+  // status drill-in (WI-1057/1058), the detail's own log streams (WI-1063), and the
+  // detail's own managed forward (WI-1068); the rest of the app slice stays planned
+  // until its screens exist.
   'app.list',
   'app.status',
   'app.logs',
+  'app.open',
 ] as const;
 
 export type ActionId = (typeof ACTION_IDS)[number];
@@ -85,6 +87,10 @@ export const ACTION_COMMANDS: { readonly [K in ActionId]: ApiCommand } = {
   // The application detail's own log streams (D.6, WI-1063): one operation per ask,
   // followed through the existing operations store.
   'app.logs': 'op_start_app_logs',
+  // The application detail's own managed forward (D.6, WI-1068): one operation per ask,
+  // followed through the existing operations store; the browser-on-ready choice opens
+  // natively in the command, never from the page.
+  'app.open': 'op_start_app_open',
 };
 
 /**

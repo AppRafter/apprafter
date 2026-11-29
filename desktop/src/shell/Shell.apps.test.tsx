@@ -580,3 +580,423 @@ describe('the application logs in the actual App (WI-1063)', () => {
     expect(cancels.map((entry) => entry.args?.opId)).toEqual([id]);
   });
 });
+
+/** The drill-in path to an Open section ready for its asks (WI-1068). */
+async function openForOpen(
+  user: ReturnType<typeof userEvent.setup>,
+  registration: string,
+  pick: string | null,
+): Promise<void> {
+  await user.click(screen.getByRole('button', { name: 'Applications' }));
+  await user.click(await screen.findByRole('button', { name: registration }));
+  expect(await screen.findByRole('heading', { level: 1, name: registration })).toBeDefined();
+  if (pick === null) return;
+  await user.click(await screen.findByRole('button', { name: `Read ${pick}` }));
+  await screen.findByRole('table', { name: 'Pods' });
+}
+
+describe('the application open in the actual App (WI-1068)', () => {
+  test('forward-only with port overrides rides the exact ask, serves the bound address, and Stop removes it before the cancel even answers', async () => {
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await openForOpen(user, 'web-prod', 'web');
+    await user.type(screen.getByLabelText('Service port'), '8443');
+    await user.type(screen.getByLabelText('Local port'), '9090');
+    await user.click(screen.getByRole('button', { name: 'Forward only' }));
+    await until('the open ask rides the wire', () => count('op_start_app_open') === 1);
+    expect(calls.find((entry) => entry.cmd === 'op_start_app_open')?.args).toEqual({
+      target: 'prod-eu',
+      registration: 'web-prod',
+      workload: 'web',
+      containerPort: 8443,
+      localPort: 9090,
+      ack: null,
+      openBrowser: false,
+    });
+    expect(mockD5().trace.some((entry) => entry.kind === 'app-open-browser')).toBe(false);
+    // The typed ready fact's own address: the port actually bound, never another.
+    const address = (await screen.findByLabelText('Ready address')) as HTMLInputElement;
+    expect(address.value).toBe('http://localhost:9090');
+    expect(screen.getByText(/Forwarding svc\/web in namespace web/)).toBeDefined();
+    expect(screen.getByText('[web] forwarding on loopback')).toBeDefined();
+    const id = Number(mockD5().trace.find((entry) => entry.kind === 'app-open-start')?.id);
+    // Hold the cancel: no terminal can arrive, so what disappears now does so on the click alone.
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__: {
+          invoke: (cmd: string, args?: unknown, options?: unknown) => unknown;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    const invoke = internals.invoke;
+    const held: { release: (() => void) | null } = { release: null };
+    internals.invoke = (cmd: string, args?: unknown, options?: unknown) => {
+      if (cmd === 'op_cancel') {
+        return new Promise((resolve) => {
+          held.release = () => resolve(invoke(cmd, args, options));
+        });
+      }
+      return invoke(cmd, args, options);
+    };
+    await user.click(screen.getByRole('button', { name: 'Stop' }));
+    expect(screen.queryByLabelText('Ready address')).toBeNull();
+    expect(screen.queryByRole('group', { name: 'Ready forward' })).toBeNull();
+    expect(
+      screen.getByText('Stopping — the address, if one was served, is no longer served.'),
+    ).toBeDefined();
+    held.release?.();
+    await until('the stop cancels the owned forward', () => count('op_cancel') === 1);
+    expect(calls.find((entry) => entry.cmd === 'op_cancel')?.args?.opId).toBe(id);
+    expect(await screen.findByRole('heading', { name: 'Stopped' })).toBeDefined();
+    expect(screen.getByText('The forward ended when you pressed Stop.')).toBeDefined();
+    await settleIpc();
+    expect(count('op_cancel')).toBe(1);
+    expect(count('op_start_app_open')).toBe(1);
+  });
+
+  test('Open browser when ready traces the choice and serves the address as a selectable field — the page opens nothing itself', async () => {
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await openForOpen(user, 'web-prod', 'web');
+    await user.click(screen.getByRole('button', { name: 'Open browser when ready' }));
+    await until('the browser ask rides the wire', () => count('op_start_app_open') === 1);
+    expect(calls.find((entry) => entry.cmd === 'op_start_app_open')?.args?.openBrowser).toBe(true);
+    const startId = mockD5().trace.find((entry) => entry.kind === 'app-open-start')?.id ?? '';
+    expect(mockD5().trace).toContainEqual({ kind: 'app-open-browser', id: startId });
+    const address = (await screen.findByLabelText('Ready address')) as HTMLInputElement;
+    expect(address.value).toBe('http://localhost:8080');
+    // A selectable, copyable field — never a link, never an opener on this page.
+    expect(address.tagName).toBe('INPUT');
+    expect(address.readOnly).toBe(true);
+    expect(document.querySelector('a[href="http://localhost:8080"]')).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Stop' }));
+    await until('the stop cancels the owned forward', () => count('op_cancel') === 1);
+    await settleIpc();
+  });
+
+  test('the unhealthy refusal shows the observed facts, and Continue re-asks this selection with exactly that pair', async () => {
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await openForOpen(user, 'api-prod', 'api');
+    await user.click(screen.getByRole('button', { name: 'Forward only' }));
+    await until('the refused ask rides the wire', () => count('op_start_app_open') === 1);
+    expect(calls.find((entry) => entry.cmd === 'op_start_app_open')?.args).toMatchObject({
+      target: 'prod-eu',
+      registration: 'api-prod',
+      workload: 'api',
+      ack: null,
+    });
+    expect(
+      await screen.findByRole('heading', { name: 'This registration is not Healthy' }),
+    ).toBeDefined();
+    expect(screen.getByText(/sync Synced, health Degraded/)).toBeDefined();
+    expect(screen.queryByRole('group', { name: 'Ready forward' })).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Continue anyway' }));
+    await until('the continued ask rides the wire', () => count('op_start_app_open') === 2);
+    expect(calls.filter((entry) => entry.cmd === 'op_start_app_open')[1]?.args).toEqual({
+      target: 'prod-eu',
+      registration: 'api-prod',
+      workload: 'api',
+      containerPort: null,
+      localPort: null,
+      ack: { sync: 'Synced', health: 'Degraded' },
+      openBrowser: false,
+    });
+    // The honoured continue reaches the real forward, on the typed ready fact.
+    const address = (await screen.findByLabelText('Ready address')) as HTMLInputElement;
+    expect(address.value).toBe('http://localhost:8080');
+    expect(screen.getByText(/Forwarding svc\/api in namespace api/)).toBeDefined();
+    await settleIpc();
+    // The ended refusal's operation was discarded, never cancelled; the forward runs on.
+    expect(count('op_cancel')).toBe(0);
+    expect(
+      calls
+        .filter((entry) => entry.cmd === 'op_discard')
+        .map((entry) => entry.args?.opId)
+        .map(String),
+    ).toEqual([String(mockD5().trace.find((entry) => entry.kind === 'app-open-start')?.id)]);
+    await user.click(screen.getByRole('button', { name: 'Stop' }));
+    await settleIpc();
+    // A pick change retires the whole section: the shown refusal and its Continue go with it.
+    await user.click(screen.getByRole('button', { name: 'Read api-worker' }));
+    await until('the pick change discards the ended forward', () => count('op_discard') === 2);
+    expect(screen.queryByRole('button', { name: 'Continue anyway' })).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'This registration is not Healthy' })).toBeNull();
+    expect(screen.queryByRole('group', { name: 'Ready forward' })).toBeNull();
+    expect(count('op_cancel')).toBe(1);
+  });
+
+  test('Stop while the id is still being answered lands once the id arrives — and no address is ever claimed', async () => {
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await openForOpen(user, 'web-prod', 'web');
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__: {
+          invoke: (cmd: string, args?: unknown, options?: unknown) => unknown;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    const invoke = internals.invoke;
+    const gate: { id: number | null; release: (() => void) | null } = { id: null, release: null };
+    internals.invoke = (cmd: string, args?: unknown, options?: unknown) => {
+      if (cmd === 'op_start_app_open') {
+        void Promise.resolve(invoke(cmd, args, options)).then((opId) => {
+          gate.id = Number(opId);
+        });
+        return new Promise<number>((resolve) => {
+          gate.release = () => resolve(gate.id ?? -1);
+        });
+      }
+      return invoke(cmd, args, options);
+    };
+    await user.click(screen.getByRole('button', { name: 'Forward only' }));
+    await until('the held ask rides the wire', () => count('op_start_app_open') === 1);
+    const id = Number(mockD5().trace.find((entry) => entry.kind === 'app-open-start')?.id);
+    expect(screen.getByText('Starting the forward…')).toBeDefined();
+    await user.click(screen.getByRole('button', { name: 'Stop' }));
+    expect(screen.queryByRole('group', { name: 'Ready forward' })).toBeNull();
+    gate.release?.();
+    await until('the stop lands on the late id once', () => count('op_cancel') === 1);
+    expect(calls.find((entry) => entry.cmd === 'op_cancel')?.args?.opId).toBe(id);
+    expect(await screen.findByRole('heading', { name: 'Stopped' })).toBeDefined();
+    await settleIpc();
+    expect(screen.queryByLabelText('Ready address')).toBeNull();
+    expect(count('op_cancel')).toBe(1);
+  });
+
+  test('back cancels the owned forward exactly once and leaves no stale address behind', async () => {
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await openForOpen(user, 'web-prod', 'web');
+    await user.click(screen.getByRole('button', { name: 'Forward only' }));
+    await until('the ask rides the wire', () => count('op_start_app_open') === 1);
+    const id = Number(mockD5().trace.find((entry) => entry.kind === 'app-open-start')?.id);
+    await screen.findByLabelText('Ready address');
+    await user.click(screen.getByRole('button', { name: 'Back to applications' }));
+    await until('the back cancels the owned forward', () => count('op_cancel') === 1);
+    expect(calls.find((entry) => entry.cmd === 'op_cancel')?.args?.opId).toBe(id);
+    await screen.findByRole('table', { name: 'Applications' });
+    expect(screen.queryByLabelText('Ready address')).toBeNull();
+    // The same registration again: a fresh section, no carried run.
+    await user.click(await screen.findByRole('button', { name: 'web-prod' }));
+    await screen.findByRole('heading', { level: 1, name: 'web-prod' });
+    expect(screen.queryByRole('group', { name: 'Ready forward' })).toBeNull();
+    expect(
+      (screen.getByRole('button', { name: 'Forward only' }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+    await settleIpc();
+    expect(count('op_cancel')).toBe(1);
+  });
+
+  test('a pick change cancels the running forward once, and the next ask names the new pick alone', async () => {
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await openForOpen(user, 'web-prod', 'web');
+    await user.click(screen.getByRole('button', { name: 'Forward only' }));
+    await until('the first ask rides the wire', () => count('op_start_app_open') === 1);
+    const id = Number(mockD5().trace.find((entry) => entry.kind === 'app-open-start')?.id);
+    await screen.findByLabelText('Ready address');
+    await user.click(screen.getByRole('button', { name: 'Read web-worker' }));
+    await until('the pick change cancels the owned forward', () => count('op_cancel') === 1);
+    expect(calls.find((entry) => entry.cmd === 'op_cancel')?.args?.opId).toBe(id);
+    expect(screen.queryByLabelText('Ready address')).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Forward only' }));
+    await until('the new pick’s ask rides the wire', () => count('op_start_app_open') === 2);
+    expect(calls.filter((entry) => entry.cmd === 'op_start_app_open')[1]?.args?.workload).toBe(
+      'web-worker',
+    );
+    const address = (await screen.findByLabelText('Ready address')) as HTMLInputElement;
+    expect(address.value).toBe('http://localhost:8080');
+    expect(screen.getByText(/Forwarding svc\/web-worker in namespace web/)).toBeDefined();
+    await user.click(screen.getByRole('button', { name: 'Stop' }));
+    await settleIpc();
+    expect(count('op_cancel')).toBe(2);
+  });
+
+  test('the lock cancels the owned forward exactly once', async () => {
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await openForOpen(user, 'web-prod', 'web');
+    await user.click(screen.getByRole('button', { name: 'Forward only' }));
+    await until('the ask rides the wire', () => count('op_start_app_open') === 1);
+    const id = Number(mockD5().trace.find((entry) => entry.kind === 'app-open-start')?.id);
+    await user.click(screen.getByRole('button', { name: /^Lock/ }));
+    await screen.findByRole('heading', { name: 'AppRafter is locked' });
+    await until('the lock cancels the owned forward', () => count('op_cancel') >= 1);
+    await settleIpc();
+    expect(
+      calls.filter((entry) => entry.cmd === 'op_cancel').map((entry) => entry.args?.opId),
+    ).toEqual([id]);
+  });
+
+  test('a start that answers after the back is cancelled and discarded once, never shown', async () => {
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await openForOpen(user, 'web-prod', 'web');
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__: {
+          invoke: (cmd: string, args?: unknown, options?: unknown) => unknown;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    const invoke = internals.invoke;
+    const gate: { id: number | null; release: (() => void) | null } = { id: null, release: null };
+    internals.invoke = (cmd: string, args?: unknown, options?: unknown) => {
+      if (cmd === 'op_start_app_open') {
+        void Promise.resolve(invoke(cmd, args, options)).then((opId) => {
+          gate.id = Number(opId);
+        });
+        return new Promise<number>((resolve) => {
+          gate.release = () => resolve(gate.id ?? -1);
+        });
+      }
+      return invoke(cmd, args, options);
+    };
+    await user.click(screen.getByRole('button', { name: 'Forward only' }));
+    await until('the held ask rides the wire', () => count('op_start_app_open') === 1);
+    const id = Number(mockD5().trace.find((entry) => entry.kind === 'app-open-start')?.id);
+    await user.click(screen.getByRole('button', { name: 'Back to applications' }));
+    await screen.findByRole('table', { name: 'Applications' });
+    gate.release?.();
+    await settleIpc();
+    expect(
+      calls.filter((entry) => entry.cmd === 'op_cancel').map((entry) => entry.args?.opId),
+    ).toEqual([id]);
+    expect(
+      calls.filter((entry) => entry.cmd === 'op_discard').map((entry) => entry.args?.opId),
+    ).toEqual([id]);
+    expect(screen.queryByRole('group', { name: 'Ready forward' })).toBeNull();
+    expect(screen.queryByLabelText('Ready address')).toBeNull();
+  });
+
+  test('the honest refusals: a bundle with no pick is the chooser, a legacy registration has nothing to open, and an empty-Service answer is its own words', async () => {
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await user.click(screen.getByRole('button', { name: 'Applications' }));
+    await user.click(await screen.findByRole('button', { name: 'web-prod' }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'web-prod' })).toBeDefined();
+    await user.click(screen.getByRole('button', { name: 'Forward only' }));
+    await until('the chooser ask rides the wire', () => count('op_start_app_open') === 1);
+    expect(await screen.findByRole('heading', { name: 'Choose a workload first' })).toBeDefined();
+    expect(screen.getByText(/deploys 2 workloads \(web, web-worker\)/)).toBeDefined();
+    expect(screen.queryByRole('group', { name: 'Ready forward' })).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Back to applications' }));
+    await user.click(await screen.findByRole('button', { name: 'docs-prod' }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'docs-prod' })).toBeDefined();
+    await user.click(screen.getByRole('button', { name: 'Forward only' }));
+    await until('the legacy ask rides the wire', () => count('op_start_app_open') === 2);
+    expect(await screen.findByRole('heading', { name: 'Nothing to open' })).toBeDefined();
+    expect(screen.getByText(/so there is no Service to forward/)).toBeDefined();
+    // The empty-Service answer, intercepted: the matched Service declares no ports.
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__: {
+          invoke: (cmd: string, args?: unknown, options?: unknown) => unknown;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    const invoke = internals.invoke;
+    internals.invoke = (cmd: string, args?: unknown, options?: unknown) => {
+      if (cmd === 'op_start_app_open') {
+        const opId = mockOps().startRead('App open · web-prod', 'prod-eu', {
+          end: () => ({
+            result: {
+              open: 'refused',
+              why: { why: 'no_service_port', service: 'web' },
+            } as unknown as JsonValue,
+          }),
+        });
+        return Promise.resolve(opId);
+      }
+      return invoke(cmd, args, options);
+    };
+    await user.click(screen.getByRole('button', { name: 'Back to applications' }));
+    await user.click(await screen.findByRole('button', { name: 'web-prod' }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'web-prod' })).toBeDefined();
+    await user.click(await screen.findByRole('button', { name: 'Read web' }));
+    await screen.findByRole('table', { name: 'Pods' });
+    await user.click(screen.getByRole('button', { name: 'Forward only' }));
+    expect(
+      await screen.findByRole('heading', { name: 'Service “web” declares no ports' }),
+    ).toBeDefined();
+    expect(screen.getByText(/unless you override the service port above/i)).toBeDefined();
+    expect(screen.queryByRole('group', { name: 'Ready forward' })).toBeNull();
+    await settleIpc();
+  });
+
+  test('a forward that fails early says the failure it ended with, and claims no address', async () => {
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await openForOpen(user, 'web-prod', 'web');
+    await user.click(screen.getByRole('button', { name: 'Forward only' }));
+    await until('the ask rides the wire', () => count('op_start_app_open') === 1);
+    const id = Number(mockD5().trace.find((entry) => entry.kind === 'app-open-start')?.id);
+    mockOps().settleRead(id, { kind: 'refusal', reason: 'synthetic forward failure' });
+    expect(await screen.findByRole('heading', { name: 'The forward failed' })).toBeDefined();
+    expect(screen.getByText('synthetic forward failure')).toBeDefined();
+    expect(screen.queryByRole('group', { name: 'Ready forward' })).toBeNull();
+    await settleIpc();
+    expect(count('op_cancel')).toBe(0);
+  });
+
+  test('a refreshed missing detail keeps one reachable Stop for the running forward, and nothing else of the Open section', async () => {
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await openForOpen(user, 'web-prod', 'web');
+    await user.click(screen.getByRole('button', { name: 'Forward only' }));
+    await until('the ask rides the wire', () => count('op_start_app_open') === 1);
+    const id = Number(mockD5().trace.find((entry) => entry.kind === 'app-open-start')?.id);
+    await screen.findByLabelText('Ready address');
+    // The next refresh's read answers the typed `missing` for the shown registration.
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__: {
+          invoke: (cmd: string, args?: unknown, options?: unknown) => unknown;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    const invoke = internals.invoke;
+    internals.invoke = (cmd: string, args?: unknown, options?: unknown) => {
+      if (cmd === 'app_status') {
+        return invoke(
+          cmd,
+          { ...(args as Record<string, unknown>), registration: 'nope-prod' },
+          options,
+        );
+      }
+      return invoke(cmd, args, options);
+    };
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    // The Found body is gone: the typed missing answer is the page's own honest panel.
+    expect(
+      await screen.findByRole('heading', { name: 'Nothing answers for “web-prod”' }),
+    ).toBeDefined();
+    // The Open section went with it — and no stale address is claimed anywhere.
+    expect(screen.queryByRole('button', { name: 'Forward only' })).toBeNull();
+    expect(screen.queryByRole('group', { name: 'Ready forward' })).toBeNull();
+    expect(screen.queryByLabelText('Ready address')).toBeNull();
+    // The already-active owned forward keeps exactly one reachable Stop.
+    await user.click(screen.getByRole('button', { name: 'Stop the forward' }));
+    await until('the strip’s stop cancels the owned forward', () => count('op_cancel') === 1);
+    expect(calls.find((entry) => entry.cmd === 'op_cancel')?.args?.opId).toBe(id);
+    // The end retires the strip: nothing of the run remains offered.
+    await settleIpc();
+    expect(screen.queryByRole('button', { name: 'Stop the forward' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Stop' })).toBeNull();
+    expect(count('op_cancel')).toBe(1);
+    expect(count('op_start_app_open')).toBe(1);
+  });
+});

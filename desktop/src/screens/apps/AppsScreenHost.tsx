@@ -37,7 +37,12 @@ import {
 import { Button } from '../../components/Button';
 import { StatusPill } from '../../components/StatusPill';
 import { Switch } from '../../components/Switch';
-import { appList as appListWire, appStatus as appStatusWire, opStartAppLogs } from '../../ipc/api';
+import {
+  appList as appListWire,
+  appStatus as appStatusWire,
+  opStartAppLogs,
+  opStartAppOpen,
+} from '../../ipc/api';
 import type { LiveRead } from '../../ipc/generated/LiveRead';
 import type { NotifierInfo } from '../../ipc/generated/NotifierInfo';
 import type { Refresh } from '../../ipc/generated/Refresh';
@@ -46,6 +51,7 @@ import type { WindowVisibility } from '../../ipc/generated/WindowVisibility';
 import type { Scope } from '../../ipc/lifecycle';
 import { relativeAge } from '../../state/ages';
 import { type AppLogsCleanupFailure, createAppLogsPort, useAppLogs } from '../../state/appLogs';
+import { type AppOpenCleanupFailure, createAppOpenPort, useAppOpen } from '../../state/appOpen';
 import { useAppStatusRead, useAppsListRead } from '../../state/apps';
 import { NOTIFIER_INFO_KEY } from '../../state/inbox';
 import { isLivePolling } from '../../state/live';
@@ -56,6 +62,7 @@ import type { AccessActions } from '../access/AccessState';
 import { useTargetFlows } from '../flows';
 import type { ReadTabPreviewOwner } from '../readTab/ReadTabPreview';
 import type { AppLogsPanelWiring } from './AppLogsPanel';
+import type { AppOpenPanelWiring } from './AppOpenPanel';
 import { AppStatusScreen } from './AppStatusScreen';
 import { AppsScreen } from './AppsScreen';
 
@@ -336,6 +343,49 @@ function AppStatusView({
       if (!inert) logs.stop();
     },
   };
+  // The Open section's port and lifetime (WI-1068): the real `op_start_app_open`, the
+  // owner's rejection conversion, and the owner's sink for a refused cleanup call. The
+  // canonical operations store stays the ONE manager — this hook owns at most one forward
+  // for this registration+pick, and no second one exists anywhere.
+  const openPort = useMemo(
+    () =>
+      createAppOpenPort({
+        start: opStartAppOpen,
+        errorOf: owner.errorOf,
+        onCleanupError: (failure: AppOpenCleanupFailure) => owner.onCancelError(failure.reason),
+      }),
+    [owner.errorOf, owner.onCancelError],
+  );
+  const openState = useAppOpen({
+    target: owner.target,
+    registration: open.registration,
+    workload: open.workload,
+    port: openPort,
+  });
+  const openWiring: AppOpenPanelWiring = {
+    state: openState.state,
+    lines: openState.view?.lines ?? [],
+    hasView: openState.view !== undefined,
+    form: openState.form,
+    onForm: openState.setForm,
+    askOpen: !inert && openState.portsOpen,
+    stopOpen: !inert && openState.stopOpen,
+    stopping: openState.stopping,
+    ready: openState.ready,
+    readyUrl: openState.readyUrl,
+    onAsk: (openBrowser) => {
+      if (!inert) openState.ask(openBrowser);
+    },
+    onStop: () => {
+      if (!inert) openState.stop();
+    },
+    onContinue:
+      openState.unhealthyEnd === null
+        ? null
+        : () => {
+            if (!inert) openState.continueAnyway();
+          },
+  };
   return (
     <AppStatusScreen
       target={owner.target}
@@ -357,6 +407,7 @@ function AppStatusView({
       }}
       liveControl={chrome.controls}
       logs={logsWiring}
+      open={openWiring}
     />
   );
 }

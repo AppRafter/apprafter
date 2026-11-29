@@ -42,6 +42,8 @@ import type { WorkloadRef } from '../../ipc/generated/WorkloadRef';
 import { type AccessActions, AccessState, ReadErrorState } from '../access/AccessState';
 import type { AppLogsPanelWiring } from './AppLogsPanel';
 import { AppLogsPanel } from './AppLogsPanel';
+import type { AppOpenPanelWiring } from './AppOpenPanel';
+import { AppOpenPanel } from './AppOpenPanel';
 import { envCell, healthTone, healthWords, UNMEASURED } from './AppsScreen';
 
 export interface AppStatusScreenProps {
@@ -87,6 +89,12 @@ export interface AppStatusScreenProps {
    * Absent (a screen rendered without it), no Logs section exists at all.
    */
   readonly logs?: AppLogsPanelWiring;
+  /**
+   * The Open section's wiring, the host owns (WI-1068); the section renders only where a
+   * registration was found — `app open` is usable for exactly the shown selection. Absent
+   * (a screen rendered without it), no Open section exists at all.
+   */
+  readonly open?: AppOpenPanelWiring;
 }
 
 /** The CLI's classified why, as one honest phrase — no reclassification, no invention. */
@@ -464,11 +472,13 @@ function Found({
   picked,
   onChooseWorkload,
   logs,
+  open,
 }: {
   answer: RegistrationStatus;
   picked: string | null;
   onChooseWorkload: (name: string) => void;
   logs: AppLogsPanelWiring | undefined;
+  open: AppOpenPanelWiring | undefined;
 }): ReactNode {
   const { row, application, workloads, siblings, selected } = answer;
   const podNames =
@@ -526,6 +536,12 @@ function Found({
         <section style={{ display: 'grid', gap: 8 }}>
           <h2 style={{ margin: 0, fontSize: 16 }}>Logs</h2>
           <AppLogsPanel {...logs} pods={podNames} workloadPick={picked} />
+        </section>
+      )}
+      {open !== undefined && (
+        <section style={{ display: 'grid', gap: 8 }}>
+          <h2 style={{ margin: 0, fontSize: 16 }}>Open</h2>
+          <AppOpenPanel {...open} />
         </section>
       )}
     </div>
@@ -595,11 +611,50 @@ function Body(props: AppStatusScreenProps): ReactNode {
       picked={props.workload}
       onChooseWorkload={props.onChooseWorkload}
       logs={props.logs}
+      open={props.open}
     />
   );
 }
 
+/** A forward this page started while the registration was still found: wherever the body
+ *  lands when a refresh stops saying Found — pending, a refused read, a denied or
+ *  unreachable cluster, no report, or the typed `missing` — the owned run keeps ONE
+ *  reachable Stop. The Open section and its address are gone with the Found body (nothing
+ *  stale is claimed), the run is not silently kept alive without its control, and the end
+ *  retires the strip (WI-1068). */
+function ActiveForward({ open }: { open: AppOpenPanelWiring }): ReactNode {
+  if (!open.stopOpen) return null;
+  return (
+    <aside
+      aria-label="Application port-forward"
+      style={{
+        display: 'flex',
+        gap: 10,
+        alignItems: 'center',
+        flexWrap: 'wrap',
+        margin: '0 0 12px',
+        padding: '10px 12px',
+        borderRadius: 8,
+        border: '1px solid var(--border)',
+      }}
+    >
+      <p style={{ margin: 0, fontSize: 12 }}>
+        The registration’s status is unavailable. You can still stop the port-forward requested
+        from this page.
+      </p>
+      <Button onClick={open.onStop}>Stop the forward</Button>
+    </aside>
+  );
+}
+
 export function AppStatusScreen(props: AppStatusScreenProps): ReactNode {
+  // The one fact that decides whether the Open section exists: the body says Found. Any
+  // other body keeps the owned forward's Stop reachable, once above the body.
+  const foundShown =
+    props.read.status === 'ready' &&
+    props.read.value.reach.status === 'reached' &&
+    props.read.value.report !== null &&
+    props.read.value.report.registration !== 'missing';
   return (
     <div className="page">
       {/* The visible back action is the page's own: it returns to the list on the same target. */}
@@ -614,6 +669,7 @@ export function AppStatusScreen(props: AppStatusScreenProps): ReactNode {
         sub="One registration's own status — the read `app status` answers for exactly this name and workload pick."
         actions={props.liveControl}
       />
+      {!foundShown && props.open !== undefined && <ActiveForward open={props.open} />}
       <Body {...props} />
     </div>
   );

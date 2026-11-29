@@ -17,7 +17,7 @@ action = "app.logs"
 slice = "D.6"
 
 [leaf."app open"]
-status = "planned"
+action = "app.open"
 slice = "D.6"
 
 [leaf."app remove"]
