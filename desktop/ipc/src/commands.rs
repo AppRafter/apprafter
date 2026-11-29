@@ -67,6 +67,13 @@ pub const COMMANDS: &[&str] = &[
     // path: page-owned id, reservation at dispatch, Git and manifest
     // answers side by side, never a cluster question.
     "add_source_inspect",
+    // D.6 (WI-1085): the Add wizard's registration prepare — the exact
+    // user-editable form rides the arguments, the native gate refuses a
+    // malformed or unsupported one before any Git or cluster action, and
+    // the typed answer holds the bounded review the page confirms once by
+    // its own op_execute. Never on the locked allowlist: a registration
+    // belongs to the unlocked main window, like the reads beside it.
+    "op_start_app_add_prepare",
     "read_cancel",
     "op_start_node_status",
     // D.6 (WI-1065): the application-logs operation over the existing

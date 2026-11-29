@@ -122,7 +122,8 @@ export interface MockD5 {
       | 'node-start'
       | 'app-logs-start'
       | 'app-open-start'
-      | 'app-open-browser';
+      | 'app-open-browser'
+      | 'app-add-start';
     id: string;
   }[];
   /** Which read kinds wait for the harness instead of answering on their macrotask. */
@@ -734,6 +735,95 @@ const appOpenArgsOf = (
 };
 
 /**
+ * The Add wizard's registration form, as the wire carries it (WI-1085): the
+ * invoke payload is exactly `{ args: <the form> }`, and the form's fields are
+ * the typed editable set. The arguments are the validation boundary, as Rust's
+ * parser is: a missing or mistyped field is refused as its arguments before any
+ * operation exists. `skipGitCheck` is omitted on the wire whenever the page
+ * omits it — Rust's `#[serde(default)]` answers false, and so does the mock.
+ * The SEMANTIC gate (a remote no cluster Application may carry, an option-
+ * shaped or empty field) stays Rust's: the demo answers only well-formed
+ * shapes, never a fabricated verdict.
+ */
+const appAddArgsOf = (
+  args: unknown,
+):
+  | {
+      args: {
+        target: string;
+        repoUrl: string;
+        revision: string;
+        directory: string;
+        logicalName: string;
+        project: string;
+        namespace: string;
+        env: string | null;
+        gate: 'present' | 'confirmed';
+        skipGitCheck: boolean;
+      };
+    }
+  | { invalid: string } => {
+  const a = (args ?? {}) as { args?: unknown };
+  if (typeof a.args !== 'object' || a.args === null) {
+    return { invalid: 'invalid args "args": the registration form is required' };
+  }
+  const f = a.args as Record<string, unknown>;
+  const text = (name: string): string | null => {
+    const value = f[name];
+    return typeof value === 'string' ? value : null;
+  };
+  if ((text('target') ?? '').length === 0) {
+    return { invalid: 'invalid args "args.target": a named target is required' };
+  }
+  for (const name of ['repoUrl', 'revision', 'directory', 'logicalName', 'project', 'namespace']) {
+    if (text(name) === null) {
+      return { invalid: `invalid args "args.${name}": a string is required` };
+    }
+  }
+  if (f.env !== undefined && f.env !== null && typeof f.env !== 'string') {
+    return { invalid: 'invalid args "args.env": a name or null is required' };
+  }
+  if (f.gate !== 'present' && f.gate !== 'confirmed') {
+    return { invalid: 'invalid args "args.gate": "present" or "confirmed" is required' };
+  }
+  if (f.skipGitCheck !== undefined && typeof f.skipGitCheck !== 'boolean') {
+    return { invalid: 'invalid args "args.skipGitCheck": a boolean is required' };
+  }
+  return {
+    args: {
+      target: f.target as string,
+      repoUrl: f.repoUrl as string,
+      revision: f.revision as string,
+      directory: f.directory as string,
+      logicalName: f.logicalName as string,
+      project: f.project as string,
+      namespace: f.namespace as string,
+      env: typeof f.env === 'string' ? f.env : null,
+      gate: f.gate,
+      skipGitCheck: f.skipGitCheck === true,
+    },
+  };
+};
+
+/**
+ * The review row's repo display fact (the CLI's `app add` review wording):
+ * the scheme, any `.git` suffix, and any embedded login/query/fragment cut —
+ * the host and path, never the raw typed text.
+ */
+const appAddRepoDisplay = (repoUrl: string): string => {
+  const body = repoUrl.trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
+  const cut = (body.split(/[?#]/)[0] ?? body).replace(/\.git$/i, '');
+  // The scp spelling's login is a display cut, never a wire fact: a colon
+  // starting the path after a path-free `user@host` prefix sheds the user.
+  const colon = cut.indexOf(':');
+  const head = colon === -1 ? cut : cut.slice(0, colon);
+  if (colon !== -1 && !head.includes('/') && head.includes('@')) {
+    return `${head.slice(head.lastIndexOf('@') + 1)}${cut.slice(colon)}`;
+  }
+  return cut;
+};
+
+/**
  * The demo forward's one honest output line and its typed readiness fact: the
  * registration's own destination namespace, the picked workload's service and
  * workload names, the pinned local port (the caller's override or the CLI
@@ -1103,6 +1193,89 @@ export function d5Handlers(
         events: appOpenForward(target, registration, picked.name, containerPort, localPort),
         hold: true,
         end: () => ({ result: { open: 'forwarded' } as unknown as JsonValue }),
+      });
+      return traced(opId);
+    },
+    // The D.6 app-add prepare (WI-1085), over the EXISTING operation engine —
+    // the page follows the OpId (`opSubscribe`) and stops it (`opCancel`), a
+    // lock cancels it, exactly like the operations beside it. The demo answers,
+    // never with a network: a target the store does not hold ANSWERS an OpId
+    // and fails with the store's own refusal; a well-formed form over a real
+    // target ends completed with the typed `ready` answer, HOLDING the bounded
+    // review as a real plan in this same engine — the derived Argo name
+    // (`<logicalName>-<env>`, never a page-supplied one), the review rows, the
+    // 10-minute expiry — which the page's `op_execute` runs ONCE (the run
+    // answers the typed `created` with that derived name; a second dispatch,
+    // a discard, a cancel, a lock or a quit makes it `plan_not_found`, exactly
+    // as Rust's operation manager does). Nothing here registers, probes or
+    // writes: the demo cluster's one create is the run's own answer.
+    op_start_app_add_prepare: (args) => {
+      const parsed = appAddArgsOf(args);
+      if ('invalid' in parsed) return Promise.reject(parsed.invalid);
+      const form = parsed.args;
+      const traced = (opId: number) => {
+        d5.trace.push({ kind: 'app-add-start', id: String(opId) });
+        return Promise.resolve(opId);
+      };
+      if (routedCasesOf(d5, store, form.target) === null) {
+        const opId = engine.startRead(`Add application · ${form.logicalName}`, form.target, {
+          end: () => ({ error: storeRefused(store, form.target) }),
+        });
+        return traced(opId);
+      }
+      const derived = form.env === null ? form.logicalName : `${form.logicalName}-${form.env}`;
+      // The reachability choice mirrors Rust's gate: a REQUESTED check is
+      // never silently skipped for a remote the probe cannot safely take.
+      // The demo never canonicalises the page's words and never runs a
+      // child, so any non-HTTPS remote with the check asked for answers the
+      // typed `probe_unavailable`/`unsafe_form` — nothing held, nothing
+      // read; only `skipGitCheck` proceeds, exactly as Rust's explicit opt-
+      // out does. (An `https://` remote is the probeable shape, and the
+      // canonicalising aliases are Rust's own answers, never the mock's.)
+      if (!form.skipGitCheck && !form.repoUrl.startsWith('https://')) {
+        const opId = engine.startRead(`Add application · ${form.logicalName}`, form.target, {
+          end: () => ({
+            result: {
+              prepare: 'probe_unavailable',
+              why: 'unsafe_form',
+              repo: appAddRepoDisplay(form.repoUrl),
+            } as unknown as JsonValue,
+          }),
+        });
+        return traced(opId);
+      }
+      const repo = appAddRepoDisplay(form.repoUrl);
+      const review: Parameters<MockOps['registerPlan']>[0] = {
+        class: 'bounded',
+        title: `Register Argo CD Application '${derived}'`,
+        target: form.target,
+        changes: [
+          { kind: 'Application', object: derived, action: 'create', detail: `repository: ${repo}` },
+          {
+            kind: 'Application',
+            object: derived,
+            action: 'create',
+            detail: `path: ${form.directory}`,
+          },
+          ...(form.env === null
+            ? []
+            : [
+                {
+                  kind: 'Application',
+                  object: derived,
+                  action: 'create' as const,
+                  detail: `environment: ${form.env}`,
+                },
+              ]),
+        ],
+      };
+      const opId = engine.startRead(`Add application · ${form.logicalName}`, form.target, {
+        end: () => {
+          const plan = engine.registerPlan(review, {
+            end: () => ({ result: { applied: 'created', name: derived } as unknown as JsonValue }),
+          });
+          return { result: { prepare: 'ready', plan } as unknown as JsonValue };
+        },
       });
       return traced(opId);
     },

@@ -163,6 +163,12 @@
     // operation's events; no URL and no opener permission is granted here
     // (the scoped `opener:allow-open-url` above stays exactly as it is).
     "allow-op-start-app-open",
+    // D.6 (WI-1085): the Add wizard's registration prepare on one exact
+    // named target — the same existing operation lifecycle in the unlocked
+    // MAIN window. The typed answer holds the bounded review the page
+    // confirms once by `op_execute`; no manifest, plan or kubeconfig
+    // permission is granted here, only this one app command.
+    "allow-op-start-app-add-prepare",
     // The notifier's state and one pulse per target it knows about.
     "allow-notifier-info",
     // One target's notification preference; the page hears pulse-changed.

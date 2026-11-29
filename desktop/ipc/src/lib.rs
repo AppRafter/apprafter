@@ -5,6 +5,7 @@
 //! which then run on any OS without WebKitGTK. The wire shape of every type here is the
 //! contract with the frontend, and each module's tests pin it.
 
+mod app_add;
 mod app_info;
 mod auth;
 mod lock;
@@ -21,6 +22,7 @@ mod tray;
 pub mod commands;
 pub mod errors;
 
+pub use app_add::{AppAddForm, AppAddFormRefusal, AppAddPrepared};
 pub use app_info::{AppInfo, Os, SecretsInfo, SessionEvents, STORE_CHANGED};
 pub use auth::{AuthInfo, AuthMethod, AuthOutcome, CancelledBy, UnavailableReason};
 pub use commands::{ALLOWED_WHILE_LOCKED, COMMANDS};

@@ -54,19 +54,21 @@ use apprafter_core::apps::register::{
     argo_application_name, normalise_argocd_source_path, RegistrationProposal,
 };
 use apprafter_core::apps::source::{
-    self, normalise_git_url, presentable_repo_url, probe_reachable, GitProbe, ProbeUnavailable,
+    self, normalise_git_url, presentable_repo_url, probe_reachable, GitProbe,
 };
-use apprafter_core::apps::{
-    display_repo_url, CoverageGate, NoRegistration, RegistrationPlanPayload, RegistrationPrepared,
-};
+use apprafter_core::apps::{display_repo_url, RegistrationPlanPayload, RegistrationPrepared};
 use apprafter_core::cluster::ClusterAccess;
 use apprafter_core::{CancellationToken, CoreError, CoreResult, Outcome, Plan, TargetRef, UiError};
+pub use apprafter_desktop_ipc::{AppAddForm, AppAddFormRefusal, AppAddPrepared};
 use apprafter_desktop_ipc::{OpId, PlanView};
-use serde::Serialize;
 
 use crate::app::Shell;
 use crate::ops::{Executor, OperationManager, PlanParts};
 use crate::read_registry::Registry;
+
+// The wire types — the form the page fills, the typed form refusal, the
+// prepare answer — are owned by desktop-ipc (WI-1085), where the TypeScript
+// export generates them; this module holds the GATE and the readers.
 
 /// The provenance stamped under `apprafter.io/source` for every registration
 /// this surface proposes — this client's own mark, as the CLI's carry `cli`
@@ -78,171 +80,6 @@ pub const APPS_ORIGIN: &str = "desktop";
 /// verb). A bounded registration asks no gesture today; the verb names the
 /// change should that ever change, as `target add`'s "add" does.
 const CONFIRM_VERB: &str = "add";
-
-/// The form the Add wizard confirms: exactly the user-editable fields, in
-/// the page's own words. Every text field is trimmed here (the CLI's wizard
-/// trims its prompts the same way) and refused when the trimmed value is
-/// clearly unusable — empty, option-shaped (`-…`), credential-bearing, or
-/// not an identity Kubernetes could ever have given an object — before
-/// anything is read or probed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AppAddForm {
-    /// The explicitly selected target the registration is prepared against.
-    /// Resolved as [`TargetRef::named`] — never the CLI's active pointer,
-    /// never substituted.
-    pub target: String,
-    /// The Git repository, in any form [`normalise_git_url`] canonicalises
-    /// (the registration shape Argo CD clones is derived here, not carried).
-    pub repo_url: String,
-    /// `spec.source.targetRevision` — the branch or tag as typed.
-    pub revision: String,
-    /// The in-repo source directory as typed (`/`, empty and a leading `/`
-    /// all mean the repository root, per the shared normalisation).
-    pub directory: String,
-    /// The logical application name (the `apprafter.io/application` label).
-    pub logical_name: String,
-    /// The Argo CD AppProject (`spec.project`).
-    pub project: String,
-    /// The destination namespace (`spec.destination.namespace`) — the exact
-    /// caller value is kept, never derived from the name.
-    pub namespace: String,
-    /// The deployment environment (ADR 0044), if any: `<name>-<env>` is
-    /// derived from it, never typed twice.
-    pub env: Option<String>,
-    /// The credential-coverage choice (1.79c S5): `Present` never blocks,
-    /// `Confirmed` pre-flights a private repo against the cluster's
-    /// validated credentials.
-    pub gate: CoverageGate,
-    /// The reachability choice, the user's own (the CLI's `--no-ping`,
-    /// typed): `false` (omitted on the wire) runs the CLI's normal
-    /// pre-flight — ONE bounded, cancellable, noninteractive `git
-    /// ls-remote --exit-code <url> HEAD` against the validated canonical
-    /// HTTPS form, before any cluster read; `true` runs no git child at
-    /// all. Nothing else probes, and no `verified` fact is invented either
-    /// way: the probe is a gate, its answer never becomes a wire claim.
-    pub skip_git_check: bool,
-}
-
-/// Why the form itself is refused — the module's own typed gate, decided
-/// before the target is resolved, before any access opens and before any
-/// child runs. Every refusal says WHICH field; a `repo` fact is always the
-/// display form ([`presentable_repo_url`]: the scheme kept, any embedded
-/// login, query and fragment cut), exactly the reduction the review and the
-/// `app list` cell take.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(
-    tag = "why",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
-pub enum AppAddFormRefusal {
-    /// A required field is empty after trimming. Nothing is guessed in its
-    /// place — a default would be a destination the operator did not name.
-    Empty {
-        /// Which form field (`"repository"`, `"name"`, …).
-        field: &'static str,
-    },
-    /// The field begins with `-`: an option-shaped value, the shape of a
-    /// CLI flag pasted into a form field. Refused as itself, never parsed
-    /// into a value it was not meant to be.
-    OptionShaped {
-        /// Which form field.
-        field: &'static str,
-    },
-    /// The remote, after the shared canonicalisation, still carries a place
-    /// a credential hides: a userinfo in its authority, or a query or
-    /// fragment. Such a URL would paste those bytes into the cluster's
-    /// Application object, where anyone who can read the CR can read them.
-    /// Refused, never cleaned up silently.
-    UnsafeRemote {
-        /// The remote as displayed (login, query and fragment cut).
-        repo: String,
-    },
-    /// A scheme-less remote whose first path-free segment reads as
-    /// credentials in search of a scheme (`user:secret@host/org/repo` — a
-    /// colon before the `@`). Which part is login and which is host cannot
-    /// be known, so no canonical form exists to register and no display cut
-    /// can be trusted with it: the core's own suggestion path refuses the
-    /// same shape rather than guess, and this refusal echoes nothing back.
-    AmbiguousRemote,
-    /// The source path names a manifest FILE, not a directory (ADR 0063
-    /// §Decision 4): Argo CD only rejects it at manifest-generation time,
-    /// so the Application would be admitted and then sit in
-    /// `ComparisonError` forever with nothing else to catch it. The CLI's
-    /// same rule — the local-checkout arm is the source-suggestion step's,
-    /// so this gate carries its remote-only half: a known manifest
-    /// extension on the last segment.
-    ManifestFile {
-        /// The path as the render would store it (the normalised shape).
-        path: String,
-    },
-    /// An identity that is clearly not a Kubernetes name: the namespace
-    /// (and, as a fast pre-check agreeing with WI-1077's own authority, the
-    /// logical name and env) is not a DNS-1123 label. The exact typed
-    /// refusal for those two remains the core prepare's `InvalidName` —
-    /// this gate only refuses what no read is needed to see.
-    InvalidIdentity {
-        /// Which form field (`"namespace"`, `"name"`, `"environment"`).
-        field: &'static str,
-        /// The value that failed.
-        name: String,
-    },
-}
-
-/// What the prepare read answers, typed, as its operation's completed
-/// result. All three arms are truthful ends: nothing has been applied in
-/// any of them, and a `Ready` plan is only ever answered while this
-/// operation's admission still stands.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(
-    tag = "prepare",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
-pub enum AppAddPrepared {
-    /// WI-1077's checks passed and the bounded review is HELD in the
-    /// operation manager: confirm runs it by its [`OpId`] through the
-    /// normal `op_execute`, and nothing about it is accepted again.
-    Ready {
-        /// What the page shows and confirms; the plan itself stays in Rust.
-        plan: PlanView,
-    },
-    /// The exact typed preflight refusal WI-1077's prepare produced —
-    /// verbatim (`name_taken`, `coverage_uncovered`, `coverage_unverified`,
-    /// `invalid_name`, `identity_mismatch`), never re-worded, no read
-    /// invented for it.
-    Refused {
-        /// The typed why.
-        why: NoRegistration,
-    },
-    /// The form was refused by this module's own gate — typed
-    /// ([`AppAddFormRefusal`]), before the target was resolved and before
-    /// anything was probed.
-    Invalid {
-        /// The typed why, naming the field.
-        why: AppAddFormRefusal,
-    },
-    /// The normal pre-flight (the user's reachability choice left it on)
-    /// refused: the validated canonical HTTPS remote did not answer
-    /// `git ls-remote --exit-code … HEAD`. Typed and controlled — the repo
-    /// as DISPLAYED, never the raw URL, never git's stderr — and NO
-    /// cluster read follows it.
-    Unreachable {
-        /// The repo as displayed.
-        repo: String,
-    },
-    /// The pre-flight could not be asked at all — git missing on the tool
-    /// search path, the read outliving its bound, or the URL not being the
-    /// safe validated HTTPS form (no child ever runs for that one).
-    /// Distinct from [`AppAddPrepared::Unreachable`] on purpose: nothing
-    /// was learned about the remote, and that is a different truth.
-    ProbeUnavailable {
-        /// The typed impossibility.
-        why: ProbeUnavailable,
-        /// The repo as displayed.
-        repo: String,
-    },
-}
 
 /// The file extensions that mark a manifest file rather than a source
 /// directory — the CLI's `ARGOCD_SOURCE_PATH_FILE_SUFFIXES` table (ADR 0063
@@ -329,11 +166,50 @@ fn remote_is_ambiguous(url: &str) -> bool {
     }
 }
 
-/// The repository, canonicalised by the shared helper and gated: never
-/// empty, never option-shaped, never a remote that pastes a credential into
-/// the cluster object, never the ambiguous half-URL nobody can register
-/// knowingly. The canonical form is what the proposal carries — the page's
-/// text is never registered verbatim.
+/// True for a canonicalised remote the registration actually supports: the
+/// normalised `https://` remote — a non-empty host, no whitespace, the shape the
+/// probe speaks and the coverage prefixes compare — or git's own scp/ssh alias of
+/// it. The alias forms the shared canonicalisation rewrites (`git@host:path`,
+/// `ssh://[git@]host/path`) have already become `https://` by the time this runs;
+/// what remains besides them is the scheme-less scp spelling git itself accepts
+/// (`[user@]host:path`, both halves non-empty, a one-letter "host" refused as the
+/// Windows drive it is). Everything else — another scheme (`file://`, `git://`),
+/// git's remote-helper syntax (`ext::…`), a local, bare or backslash path — is not
+/// a repository any cluster Application may carry.
+fn remote_is_supported(url: &str) -> bool {
+    if let Some(rest) = url.strip_prefix("https://") {
+        // The normalised HTTPS form: a non-empty host and no whitespace (a
+        // space is not a URL character; the core probe refuses the same shape).
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        return authority_end > 0 && !rest.contains([' ', '\n', '\r', '\t']);
+    }
+    // No other scheme — real (`file://`, `git://`) or helper-shaped — is ever
+    // a supported registration remote.
+    if url.contains("://") || url.contains("::") {
+        return false;
+    }
+    // A backslash is a local Windows path, never a remote; whitespace is
+    // neither a URL's nor an scp remote's character.
+    if url.contains('\\') || url.contains([' ', '\n', '\r', '\t']) {
+        return false;
+    }
+    // git's scp-like alias: `[user@]host:path`, both halves non-empty. A
+    // one-letter host is a drive letter (`C:\repo` written with a slash), not
+    // a machine.
+    let Some((head, path)) = url.split_once(':') else {
+        return false;
+    };
+    let host = head.rsplit_once('@').map(|(_, host)| host).unwrap_or(head);
+    !(host.is_empty() || path.is_empty() || host.len() == 1)
+}
+
+/// The repository, canonicalised by the shared helper and gated: never empty,
+/// never option-shaped, never a remote that pastes a credential into the
+/// cluster object, never the ambiguous half-URL nobody can register knowingly,
+/// and never an unsupported or unsafe form — the gate is the FORM gate, so a
+/// refused remote never reaches the probe, the target resolution or the
+/// cluster, whatever [`AppAddForm::skip_git_check`] says. The canonical form is
+/// what the proposal carries — the page's text is never registered verbatim.
 fn repository_field(field: &'static str, raw: &str) -> Result<String, AppAddFormRefusal> {
     let repo = normalise_git_url(&field_text(field, raw)?);
     if repo.is_empty() {
@@ -346,6 +222,9 @@ fn repository_field(field: &'static str, raw: &str) -> Result<String, AppAddForm
         return Err(AppAddFormRefusal::UnsafeRemote {
             repo: presentable_repo_url(&repo),
         });
+    }
+    if !remote_is_supported(&repo) {
+        return Err(AppAddFormRefusal::UnsupportedRemote);
     }
     Ok(repo)
 }
@@ -412,7 +291,10 @@ pub(crate) type WindowHook = Arc<dyn Fn() + Send + Sync>;
 /// the canonicalised `https://` URL. A non-https remote (`file://`,
 /// `git://`, an scp login form) is never the argument of a child, and a
 /// remote-helper or command-looking URL can never become one — whatever
-/// the form, the core probe's own gate refuses to spawn for it too.
+/// the form, the core probe's own gate refuses to spawn for it too. A
+/// REQUESTED check on a supported non-https alias is not silently
+/// skipped here: the executor answers it typed
+/// ([`AppAddPrepared::ProbeUnavailable`]) before any read.
 fn probe_needed(form: &AppAddForm, canonical_url: &str) -> bool {
     !form.skip_git_check && canonical_url.starts_with("https://")
 }
@@ -541,12 +423,25 @@ fn start_app_add_prepare_with(
         };
         let ctx = context();
         cancel.check()?;
-        // The user's reachability choice, BEFORE any cluster read: unless
-        // opted out, ONE bounded, cancellable, noninteractive git child
-        // asks the validated canonical HTTPS remote — and only that form
-        // (a helper or command-looking URL can never become the child's
-        // argument). A typed refusal, or an unavailable answer, ends the
-        // read here with nothing probed beyond it and nothing invented.
+        // The user's reachability choice, BEFORE any cluster read. Unless
+        // opted out, the check is REQUESTED — and a requested check is never
+        // silently skipped: a supported remote the probe cannot safely take
+        // (a genuine scp alias that stays non-HTTPS — the shared
+        // canonicalisation already flipped `git@host:…` and `ssh://…` to
+        // HTTPS, so what remains here is the scheme-less scp spelling git
+        // itself accepts) answers the typed `probe_unavailable`/`unsafe_form`
+        // before any Git child and before any cluster read — the same typed
+        // impossibility the core probe itself answers for an unsafe form.
+        // Only an explicit `skipGitCheck` bypasses the check, and even then
+        // the form gate has already refused every unsupported helper, local
+        // or ambiguous form: no remote-helper URL is ever probed or
+        // registered either way.
+        if !form.skip_git_check && !proposal.repo_url.starts_with("https://") {
+            return completed(AppAddPrepared::ProbeUnavailable {
+                why: source::ProbeUnavailable::UnsafeForm,
+                repo: display_repo_url(&proposal.repo_url),
+            });
+        }
         if probe_needed(&form, &proposal.repo_url) {
             match probe_reachable(&ctx, &proposal.repo_url, source::GIT_REACH_TIMEOUT, cancel)? {
                 GitProbe::Reachable => {}
@@ -712,6 +607,64 @@ mod form_gates {
         form.repo_url = "bob@git.example.com:org/web.git".into();
         let proposal = build_proposal(&form).unwrap();
         assert_eq!(proposal.repo_url, "bob@git.example.com:org/web");
+    }
+
+    /// A remote that is not a repository this surface can register — another
+    /// scheme, git's remote-helper syntax, a local or bare path, a Windows
+    /// drive, a host-less https URL — is refused typed, with nothing of the
+    /// rejected text echoed back; the documented valid forms (the normalised
+    /// HTTPS remote and its scp/ssh input aliases) stay accepted.
+    #[test]
+    fn an_unsupported_form_is_refused_without_echoing_the_text() {
+        for raw in [
+            "file:///srv/repo",
+            "git://host/org/repo",
+            "ext::sh -c touch /tmp/form-pwn",
+            "/srv/repo",
+            "../repo",
+            "not a remote at all",
+            "C:/repo",
+            "https://",
+            "https:///org/repo",
+            "https://git.example.com/org web",
+        ] {
+            let mut form = good();
+            form.repo_url = raw.into();
+            assert_eq!(
+                build_proposal(&form),
+                Err(AppAddFormRefusal::UnsupportedRemote),
+                "{raw}"
+            );
+        }
+        // The supported forms: the normalised HTTPS remote, the scp and ssh
+        // aliases that canonicalise into it, and git's own scheme-less scp
+        // spelling beside them.
+        for (raw, canonical) in [
+            (
+                "https://git.example.com/org/web.git",
+                "https://git.example.com/org/web",
+            ),
+            (
+                "git@git.example.com:org/web.git",
+                "https://git.example.com/org/web",
+            ),
+            (
+                "ssh://git@git.example.com/org/web.git",
+                "https://git.example.com/org/web",
+            ),
+            (
+                "bob@git.example.com:org/web.git",
+                "bob@git.example.com:org/web",
+            ),
+            ("git.example.com:org/web.git", "git.example.com:org/web"),
+        ] {
+            let mut form = good();
+            form.repo_url = raw.into();
+            match build_proposal(&form) {
+                Ok(proposal) => assert_eq!(proposal.repo_url, canonical, "{raw}"),
+                other => panic!("{raw}: {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -1457,6 +1410,70 @@ mod native_tests {
         assert_eq!(runs.len(), 1, "{runs:?}");
         assert!(!fx.ran("ls-remote"), "{runs:?}");
         assert!(fx.ran("get application.argoproj.io"), "{runs:?}");
+    }
+
+    /// A REQUESTED reachability check is never silently skipped for a
+    /// supported remote the probe cannot safely take: a genuine scp alias
+    /// that stays non-HTTPS (`bob@host:org/web` — the canonicaliser already
+    /// flipped the `git@` and `ssh://` aliases to HTTPS) answers the typed
+    /// `probe_unavailable`/`unsafe_form` before any Git child and before
+    /// any cluster read — the runs log holds NOTHING — and nothing is held.
+    /// Only an explicit skip may bypass the check; the form's words appear
+    /// nowhere on the wire.
+    #[test]
+    fn a_requested_check_on_a_non_https_scp_alias_answers_probe_unavailable_before_any_cluster_read(
+    ) {
+        let fx = Fixture::with_fixture(NO_COLLISION, Some("exit 0"));
+        let sink = Arc::new(Recorder::default());
+        // The DEFAULT form: skip_git_check stays false — the check is asked for.
+        let mut form = form(CoverageGate::Present);
+        form.repo_url = "bob@git.example.com:org/web.git".into();
+        let id = start_app_add_prepare(&fx.shell, form).unwrap();
+        let result = result_of(terminal(&fx.shell, id, &sink));
+        assert_eq!(result["prepare"], "probe_unavailable", "{result}");
+        assert_eq!(result["why"], "unsafe_form", "{result}");
+        // The display fact: the login cut, the remote still named.
+        assert_eq!(result["repo"], "git.example.com:org/web", "{result}");
+        // Zero children of either kind: no git probe, no kubectl — the typed
+        // answer landed before the target was even resolved, and no plan
+        // exists behind it.
+        assert_eq!(fx.runs(), Vec::<String>::new(), "{:?}", fx.runs());
+        let text = format!("{result}");
+        assert!(
+            !text.contains("bob@"),
+            "the login never crosses the wire: {text}"
+        );
+    }
+
+    /// The FORM gate is the source-side gate the bridge exposure requires:
+    /// a remote no cluster Application may carry (`file://`, a remote helper,
+    /// a bare path) is refused typed BEFORE any Git or cluster action — zero
+    /// children of either kind — even with the reachability choice set to
+    /// skip, and even before the target is resolved. The refusal names its
+    /// shape and never echoes the rejected text.
+    #[test]
+    fn an_unsupported_remote_is_refused_before_any_git_or_cluster_action_even_skipped() {
+        for raw in [
+            "file:///srv/repo",
+            "ext::sh -c touch /tmp/reach-pwn",
+            "/srv/repo",
+        ] {
+            let fx = Fixture::with_fixture(NO_COLLISION, Some("exit 0"));
+            let sink = Arc::new(Recorder::default());
+            let mut form = form_without_probe(CoverageGate::Present);
+            form.repo_url = raw.into();
+            let id = start_app_add_prepare(&fx.shell, form).unwrap();
+            let result = result_of(terminal(&fx.shell, id, &sink));
+            assert_eq!(result["prepare"], "invalid", "{raw}: {result}");
+            assert_eq!(result["why"]["why"], "unsupported_remote", "{result}");
+            // Reflected back: nothing but the typed shape. The raw text, its
+            // scheme and its command body appear nowhere on the wire.
+            let text = format!("{result}");
+            assert!(!text.contains(raw), "{text}");
+            // Zero children: no git probe, no kubectl — the gate ran before
+            // the target was even resolved.
+            assert_eq!(fx.runs(), Vec::<String>::new(), "{raw}");
+        }
     }
 
     /// No git on the tool search path: the probe's typed unavailable

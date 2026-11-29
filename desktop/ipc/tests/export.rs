@@ -38,7 +38,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use apprafter_core::apps::{AppListRow, AppLogs, AppOpen, NamedRegistration, UnhealthyAck};
+use apprafter_core::apps::{
+    AppListRow, AppLogs, AppOpen, NamedRegistration, RegistrationApplied, UnhealthyAck,
+};
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::doctor::{
     Check, CheckFix, CheckGroup, CheckId, CheckStatus, DoctorReport, GroupId, RenewWhy,
@@ -73,16 +75,17 @@ use apprafter_core::{
     ActivePointerChange, ChangeAction, CoreError, Outcome, PathSource, PlanClass, PlannedChange,
 };
 use apprafter_desktop_ipc::{
-    errors, AddSourceManifest, AddSourceRead, AppInfo, AuthInfo, AuthMethod, AuthOutcome, AutoLock,
-    CancelledBy, CatalogueSourceArg, CheckGap, DraftId, GapReason, Gesture, InboxId, InboxItem,
-    InboxKind, LiveRead, LockOffPlan, LockOnPlan, LockReason, LockSectionInfo, LockState, Navigate,
-    NavigationSection, NoticePermission, NoticePermissionIntroduction, NoticePermissionOutcome,
-    NotifierInfo, NotifierState, OpEvent, OpId, OpState, OpSummary, Os, OutputStream, PlanView,
-    Quitting, ReadId, Refresh, SecretsInfo, SessionEvents, Settings, Subscribed, SubscriptionId,
-    TargetAddArgs, TargetPulse, Theme, TokenVerified, TrayCapability, TrayCloseNotice, TrayInfo,
-    TrayNoticeChoice, TrayNoticeRegistration, UiError, UnavailableReason, WindowVisibility,
-    ALLOWED_WHILE_LOCKED, COMMANDS, INBOX_CHANGED, LOCK_CHANGED, NAVIGATE, PULSE_CHANGED,
-    QUITTING, STORE_CHANGED, TRAY_CHANGED, WINDOW_VISIBILITY,
+    errors, AddSourceManifest, AddSourceRead, AppAddForm, AppAddFormRefusal, AppAddPrepared,
+    AppInfo, AuthInfo, AuthMethod, AuthOutcome, AutoLock, CancelledBy, CatalogueSourceArg,
+    CheckGap, DraftId, GapReason, Gesture, InboxId, InboxItem, InboxKind, LiveRead, LockOffPlan,
+    LockOnPlan, LockReason, LockSectionInfo, LockState, Navigate, NavigationSection,
+    NoticePermission, NoticePermissionIntroduction, NoticePermissionOutcome, NotifierInfo,
+    NotifierState, OpEvent, OpId, OpState, OpSummary, Os, OutputStream, PlanView, Quitting, ReadId,
+    Refresh, SecretsInfo, SessionEvents, Settings, Subscribed, SubscriptionId, TargetAddArgs,
+    TargetPulse, Theme, TokenVerified, TrayCapability, TrayCloseNotice, TrayInfo, TrayNoticeChoice,
+    TrayNoticeRegistration, UiError, UnavailableReason, WindowVisibility, ALLOWED_WHILE_LOCKED,
+    COMMANDS, INBOX_CHANGED, LOCK_CHANGED, NAVIGATE, PULSE_CHANGED, QUITTING, STORE_CHANGED,
+    TRAY_CHANGED, WINDOW_VISIBILITY,
 };
 use cli_core::Tier;
 use ts_rs::TS;
@@ -215,8 +218,9 @@ fn preview_d5_bindings_manifest() {
     // operation (WI-1065) adds one more unlocked-only command — 63 / 13. The
     // app-open operation (WI-1070) adds one more unlocked-only command — 64 / 13.
     // The Add wizard's one local source inspection (WI-1081) adds one more
-    // unlocked-only command — 65 / 13.
-    assert_eq!(COMMANDS.len(), 65);
+    // unlocked-only command — 65 / 13. The Add wizard's registration
+    // prepare (WI-1085) adds one more unlocked-only command — 66 / 13.
+    assert_eq!(COMMANDS.len(), 66);
     assert_eq!(ALLOWED_WHILE_LOCKED.len(), 13);
     assert!(COMMANDS.contains(&"app_list") && !ALLOWED_WHILE_LOCKED.contains(&"app_list"));
     assert!(COMMANDS.contains(&"app_status") && !ALLOWED_WHILE_LOCKED.contains(&"app_status"));
@@ -231,6 +235,10 @@ fn preview_d5_bindings_manifest() {
     assert!(
         COMMANDS.contains(&"add_source_inspect")
             && !ALLOWED_WHILE_LOCKED.contains(&"add_source_inspect")
+    );
+    assert!(
+        COMMANDS.contains(&"op_start_app_add_prepare")
+            && !ALLOWED_WHILE_LOCKED.contains(&"op_start_app_add_prepare")
     );
     for name in [
         "AppListRow.ts",
@@ -273,6 +281,18 @@ fn preview_d5_bindings_manifest() {
         "SelectedManifestRead.ts",
         "UnreadableWhy.ts",
         "ManifestFacts.ts",
+        // WI-1085: the Add wizard's registration wire — the form the page
+        // fills, its typed refusals, the prepare answer and its dependency
+        // closure (the gate and probe enums, the core prepare's refusal and
+        // the confirmed execution's outcome).
+        "AppAddForm.ts",
+        "AppAddFormRefusal.ts",
+        "AppAddPrepared.ts",
+        "CoverageGate.ts",
+        "NoRegistration.ts",
+        "ProbeUnavailable.ts",
+        "RegistrationApplied.ts",
+        "RegistrationNotice.ts",
     ] {
         assert!(files2.contains(Path::new(name)), "{name} missing");
     }
@@ -447,8 +467,14 @@ fn preview_d5_bindings_manifest() {
     assert!(logs_end.contains(r#""end": "stopped""#), "{logs_end}");
     assert!(logs_end.contains("exit: number | null,"), "{logs_end}");
     let logs_counts = fs::read_to_string(kept_root.join("LogsCounts.ts")).unwrap();
-    assert!(logs_counts.contains("stdoutEvents: number,"), "{logs_counts}");
-    assert!(logs_counts.contains("stderrEvents: number,"), "{logs_counts}");
+    assert!(
+        logs_counts.contains("stdoutEvents: number,"),
+        "{logs_counts}"
+    );
+    assert!(
+        logs_counts.contains("stderrEvents: number,"),
+        "{logs_counts}"
+    );
     // The generic envelope: nullable report, epoch-millisecond `at` — `check` already
     // refuses a bigint in every file.
     let live_read = fs::read_to_string(kept_root.join("LiveRead.ts")).unwrap();
@@ -736,6 +762,7 @@ fn export_tray_commands_selective() {
     const LATER_APP_STATUS_COMMANDS: [&str; 1] = ["app_status"];
     const LATER_APP_LOGS_COMMANDS: [&str; 1] = ["op_start_app_logs"];
     const LATER_APP_OPEN_COMMANDS: [&str; 1] = ["op_start_app_open"];
+    const LATER_APP_ADD_COMMANDS: [&str; 1] = ["op_start_app_add_prepare"];
     let _serial = writes();
     let tmp = tempfile::tempdir().unwrap();
     let files = render_into(tmp.path());
@@ -862,6 +889,14 @@ fn export_tray_commands_selective() {
             .collect()
     };
     let app_open_to_do = committed_set == without_app_open(&rendered_set);
+    let without_app_add = |names: &BTreeSet<String>| -> BTreeSet<String> {
+        names
+            .iter()
+            .filter(|name| !LATER_APP_ADD_COMMANDS.contains(&name.as_str()))
+            .cloned()
+            .collect()
+    };
+    let app_add_to_do = committed_set == without_app_add(&rendered_set);
     let landed = committed_set == rendered_set;
     assert!(
         still_to_do
@@ -871,6 +906,7 @@ fn export_tray_commands_selective() {
             || app_status_to_do
             || app_logs_to_do
             || app_open_to_do
+            || app_add_to_do
             || landed,
         "the committed registry drifted: {committed_commands:?}"
     );
@@ -881,9 +917,9 @@ fn export_tray_commands_selective() {
     );
 
     // The source of truth agrees: the crate's own registry is exactly the
-    // render's, and nothing else moved. WI-1081's local source inspection
-    // made it sixty-five.
-    assert_eq!(COMMANDS.len(), 65, "{COMMANDS:?}");
+    // render's, and nothing else moved. WI-1085's registration prepare
+    // made it sixty-six.
+    assert_eq!(COMMANDS.len(), 66, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -952,6 +988,7 @@ fn export_notice_readiness_selective() {
     const LATER_APP_STATUS_COMMANDS: [&str; 1] = ["app_status"];
     const LATER_APP_LOGS_COMMANDS: [&str; 1] = ["op_start_app_logs"];
     const LATER_APP_OPEN_COMMANDS: [&str; 1] = ["op_start_app_open"];
+    const LATER_APP_ADD_COMMANDS: [&str; 1] = ["op_start_app_add_prepare"];
     let _serial = writes();
     let tmp = tempfile::tempdir().unwrap();
     let files = render_into(tmp.path());
@@ -1080,16 +1117,31 @@ fn export_notice_readiness_selective() {
             .collect()
     };
     let app_open_to_do = committed_set == without_app_open(&rendered_set);
+    let without_app_add = |names: &BTreeSet<String>| -> BTreeSet<String> {
+        names
+            .iter()
+            .filter(|name| !LATER_APP_ADD_COMMANDS.contains(&name.as_str()))
+            .cloned()
+            .collect()
+    };
+    let app_add_to_do = committed_set == without_app_add(&rendered_set);
     let landed = committed_set == rendered_set;
     assert!(
-        still_to_do || authorization_to_do || introduction_to_do || app_status_to_do || app_logs_to_do || app_open_to_do || landed,
+        still_to_do
+            || authorization_to_do
+            || introduction_to_do
+            || app_status_to_do
+            || app_logs_to_do
+            || app_open_to_do
+            || app_add_to_do
+            || landed,
         "the committed registry drifted: {committed_commands:?}"
     );
 
     // The source of truth agrees: the crate's own registry is exactly the
-    // render's, and nothing else moved. WI-1081's local source inspection
-    // made it sixty-five.
-    assert_eq!(COMMANDS.len(), 65, "{COMMANDS:?}");
+    // render's, and nothing else moved. WI-1085's registration prepare
+    // made it sixty-six.
+    assert_eq!(COMMANDS.len(), 66, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -1215,8 +1267,13 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         // the report's two halves (Git beside manifest), whose dependency closures
         // (CheckoutSource, SourceSuggestion, SourceUnavailable, SelectedManifestRead,
         // UnreadableWhy, ManifestFacts, ManifestReadUnavailable) render each into
-        // their own file.
+        // their own file. WI-1085 roots the Add wizard's registration wire beside
+        // them: the form the page fills, its typed refusals, the prepare answer's
+        // dependency closure (CoverageGate, NoRegistration, ProbeUnavailable) and
+        // the confirmed execution's outcome (RegistrationApplied, whose closure
+        // carries RegistrationNotice) each into their own file.
         AddSourceRead, AddSourceManifest,
+        AppAddForm, AppAddFormRefusal, AppAddPrepared, RegistrationApplied,
         Outcome<NodeStatus>, NodeStatus, ClusterReach, Health, StatusReport, TopRead,
         PlatformReport, Line, LineView, NotifierState, NotifierInfo, TargetPulse, InboxId,
         InboxKind, GapReason, CheckGap, InboxItem, NavigationSection, WindowVisibility, Navigate,

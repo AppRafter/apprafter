@@ -29,11 +29,11 @@ use apprafter_core::tools::ToolchainReport;
 use apprafter_core::top::TopRead;
 use apprafter_core::{SecretString, UiError};
 use apprafter_desktop_ipc::{
-    AddSourceRead, AppInfo, CatalogueSourceArg, DraftId, InboxId, InboxItem, LiveRead, LockOffPlan,
-    LockOnPlan, LockSectionInfo, LockState, NoticePermission, NoticePermissionIntroduction,
-    NoticePermissionOutcome, NotifierInfo, OpEvent, OpId, OpSummary, PlanView, ReadId, Settings,
-    Subscribed, SubscriptionId, TargetAddArgs, Theme, TrayInfo, TrayNoticeChoice,
-    TrayNoticeRegistration,
+    AddSourceRead, AppAddForm, AppInfo, CatalogueSourceArg, DraftId, InboxId, InboxItem, LiveRead,
+    LockOffPlan, LockOnPlan, LockSectionInfo, LockState, NoticePermission,
+    NoticePermissionIntroduction, NoticePermissionOutcome, NotifierInfo, OpEvent, OpId, OpSummary,
+    PlanView, ReadId, Settings, Subscribed, SubscriptionId, TargetAddArgs, Theme, TrayInfo,
+    TrayNoticeChoice, TrayNoticeRegistration,
 };
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Runtime, State, Webview, WebviewWindow};
@@ -785,6 +785,29 @@ pub fn op_start_app_open<R: Runtime>(
         ack,
         launch,
     )
+}
+
+/// Prepare the Add wizard's registration on one exact named target (D.6,
+/// WI-1085); the page follows the answer's OpId (`op_subscribe`) and the typed
+/// `AppAddPrepared` it completes with — a held bounded review (`Ready`) the
+/// page confirms ONCE by its own `op_execute`, or a typed refusal. The
+/// arguments are exactly the form the page fills ([`AppAddForm`]): the selected
+/// target, the repository (canonicalised and gated), the revision, the source
+/// directory, the logical name, the AppProject, the destination namespace, the
+/// optional environment, the coverage gate and the reachability choice
+/// (`skipGitCheck`, default false). Nothing else is accepted — no manifest, no
+/// plan, no provenance, no Argo name crosses in; the gate refuses a malformed
+/// or unsupported form before any Git or cluster action, a skipped
+/// reachability check included. SYNCHRONOUS, the same one-step
+/// capture-and-registration as [`op_start_app_logs`]: the foreground admission
+/// ticket is captured here and rechecked by the executor on both sides of the
+/// plan's hold, so a lock or a cancel that lands mid-prepare holds nothing and
+/// no late orphan PlanView is ever answered. Unlocked main window only: the
+/// gate refuses it locked, and the capability (`main.json5`) authorizes
+/// exactly the MAIN window.
+#[tauri::command]
+pub fn op_start_app_add_prepare(shell: ShellState<'_>, args: AppAddForm) -> Result<OpId, UiError> {
+    target_ops::start_app_add_prepare(&shell, args)
 }
 
 /// The notifier's own state and one pulse per target it knows about.

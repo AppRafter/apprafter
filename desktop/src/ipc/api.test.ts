@@ -239,6 +239,36 @@ describe('each function sends its command with camelCase arguments', () => {
         openBrowser: true,
       },
     ],
+    opStartAppAddPrepare: [
+      () =>
+        api.opStartAppAddPrepare({
+          target: 'prod-eu',
+          repoUrl: 'git@git.example.com:org/web.git',
+          revision: 'main',
+          directory: 'apps/web',
+          logicalName: 'web',
+          project: 'apps',
+          namespace: 'web-prod-ns',
+          env: 'prod',
+          gate: 'present',
+          skipGitCheck: false,
+        }),
+      'op_start_app_add_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          repoUrl: 'git@git.example.com:org/web.git',
+          revision: 'main',
+          directory: 'apps/web',
+          logicalName: 'web',
+          project: 'apps',
+          namespace: 'web-prod-ns',
+          env: 'prod',
+          gate: 'present',
+          skipGitCheck: false,
+        },
+      },
+    ],
     notifierInfo: [() => api.notifierInfo(), 'notifier_info', {}],
     notifierSetTarget: [
       () => api.notifierSetTarget('prod-eu', false),

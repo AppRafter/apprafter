@@ -1985,6 +1985,11 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         // typed readiness fact crossing as an operation event only while the
         // operation's own foreground admission stands.
         commands::op_start_app_open,
+        // D.6 (WI-1085): the Add wizard's registration prepare — the exact
+        // user-editable form riding the arguments, the native gate refusing
+        // an unsupported form before any Git or cluster action, and the
+        // typed answer holding the bounded review the page confirms once.
+        commands::op_start_app_add_prepare,
         commands::notifier_info,
         commands::notifier_set_target,
         commands::inbox_list,

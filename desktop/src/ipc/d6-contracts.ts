@@ -14,6 +14,7 @@
 // import is `import type`, erased before any run).
 
 import type { AddSourceRead } from './generated/AddSourceRead';
+import type { AppAddForm } from './generated/AppAddForm';
 import type { AppListRow } from './generated/AppListRow';
 import type { LiveRead } from './generated/LiveRead';
 import type { NamedRegistration } from './generated/NamedRegistration';
@@ -114,6 +115,19 @@ export interface D6Api {
    * fails the operation, and the stop is the cancelled end.
    */
   opStartAppOpen(args: AppOpenArgs): Promise<OpId>;
+  /**
+   * Prepare the Add wizard's registration on one exact named target (WI-1085):
+   * the operation lifecycle — the answer is the OpId to follow (`opSubscribe`)
+   * and stop (`opCancel`). The finished outcome carries the typed
+   * `AppAddPrepared`: `ready` holds the bounded review (the generated
+   * `PlanView`) the page confirms ONCE by `opExecute` on its own `plan.opId`,
+   * and every other arm (`refused`, `invalid`, `unreachable`,
+   * `probe_unavailable`) is a typed end with nothing applied. The arguments are
+   * exactly the user-editable form (generated/AppAddForm); nothing about the
+   * registration is accepted back from the page, and a second caller-supplied
+   * manifest cannot exist.
+   */
+  opStartAppAddPrepare(args: AppAddForm): Promise<OpId>;
 }
 
 // --- Compile-only witnesses. Type facts, erased before any run: the project's own
@@ -123,10 +137,15 @@ export type Equal<X, Y> =
   (<T>() => T extends X ? 1 : 2) extends <T>() => T extends Y ? 1 : 2 ? true : false;
 export type Expect<T extends true> = T;
 
-export type D6ApiHasExactlyTheTwoReadsAndTheTwoStarts = Expect<
+export type D6ApiHasExactlyTheTwoReadsAndTheThreeStarts = Expect<
   Equal<
     keyof D6Api,
-    'appList' | 'appStatus' | 'addSourceInspect' | 'opStartAppLogs' | 'opStartAppOpen'
+    | 'appList'
+    | 'appStatus'
+    | 'addSourceInspect'
+    | 'opStartAppLogs'
+    | 'opStartAppOpen'
+    | 'opStartAppAddPrepare'
   >
 >;
 export type AppListTakesTargetAndReadId = Expect<
@@ -164,6 +183,12 @@ export type AppOpenStartTakesItsArgsObject = Expect<
 >;
 export type AppOpenStartAnswersTheOperationId = Expect<
   Equal<ReturnType<D6Api['opStartAppOpen']>, Promise<OpId>>
+>;
+export type AppAddPrepareTakesItsFormObject = Expect<
+  Equal<Parameters<D6Api['opStartAppAddPrepare']>, [args: AppAddForm]>
+>;
+export type AppAddPrepareAnswersTheOperationId = Expect<
+  Equal<ReturnType<D6Api['opStartAppAddPrepare']>, Promise<OpId>>
 >;
 export type GeneratedReadIdsAreBareNumbers = Expect<Equal<ReadId, number>>;
 export type GeneratedOpIdsAreBareNumbers = Expect<Equal<OpId, number>>;
@@ -238,4 +263,24 @@ export const probeAppOpenAckIsTheTypedPair = (api: D6Api): Promise<OpId> =>
     // @ts-expect-error the acknowledgment is the typed sync/health pair, never a string
     ack: 'continue anyway',
     openBrowser: false,
+  });
+
+export const probeAppAddPrepareNeedsItsWholeForm = (api: D6Api): Promise<OpId> =>
+  // @ts-expect-error a prepare without its form object is not the command
+  api.opStartAppAddPrepare();
+
+export const probeAppAddPrepareFormNeedsEveryEditableField = (api: D6Api): Promise<OpId> =>
+  api.opStartAppAddPrepare({
+    target: 'fixture-prod',
+    repoUrl: 'https://git.example.com/org/web',
+    revision: 'main',
+    directory: 'apps/web',
+    logicalName: 'web',
+    project: 'apps',
+    namespace: 'web-prod-ns',
+    env: null,
+    gate: 'present',
+    skipGitCheck: false,
+    // @ts-expect-error the form carries no caller-supplied manifest, plan or provenance
+    manifest: '{"kind":"Application"}',
   });

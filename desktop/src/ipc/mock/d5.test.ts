@@ -996,6 +996,215 @@ describe('the application open operation', () => {
   });
 });
 
+describe('the application add prepare (D.6, WI-1085)', () => {
+  /** The full form, as the api sends it: `{ args: … }`, the exact editable set. */
+  const startAdd = async (
+    overrides: Partial<Parameters<typeof api.opStartAppAddPrepare>[0]> = {},
+  ) =>
+    api.opStartAppAddPrepare({
+      target: 'prod-eu',
+      // The already-normalised remote (the shared canonicalisation's product);
+      // a raw scp spelling is the page's word and Rust's gate answers it — the
+      // mock never re-implements that gate.
+      repoUrl: 'https://git.example.com/org/web.git',
+      revision: 'main',
+      directory: 'apps/web',
+      logicalName: 'web',
+      project: 'apps',
+      namespace: 'web-prod-ns',
+      env: 'prod',
+      gate: 'present',
+      skipGitCheck: false,
+      ...overrides,
+    });
+
+  /** The typed finished outcome of operation `opId`, narrowed once. */
+  const finishedOf = async (opId: number) => {
+    const row = await untilEnded(opId);
+    expect(row.state).toBe('finished');
+    const { replay } = await api.opSubscribe(opId, new Channel<OpEvent>());
+    const finished = replay.find((event) => event.kind === 'finished');
+    if (finished?.kind !== 'finished')
+      throw new Error(`no finished event: ${JSON.stringify(replay)}`);
+    return { replay, outcome: finished.outcome };
+  };
+
+  test('the typed ready answer holds a REAL plan the engine executes once, answering created', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const opId = await startAdd();
+    expect(Number.isSafeInteger(opId)).toBe(true);
+    const { outcome } = await finishedOf(opId);
+    if (outcome.status !== 'completed')
+      throw new Error(`the prepare failed: ${JSON.stringify(outcome)}`);
+    const prepared = outcome.result as {
+      prepare: string;
+      plan: {
+        opId: number;
+        class: string;
+        title: string;
+        target: string;
+        gesture: string;
+        changes: { detail: string | null }[];
+      };
+    };
+    expect(prepared.prepare).toBe('ready');
+    // The review is the derived identity — never a page-supplied name — over
+    // the exact selected target, with the reachability choice carried.
+    expect(prepared.plan.class).toBe('bounded');
+    expect(prepared.plan.title).toBe("Register Argo CD Application 'web-prod'");
+    expect(prepared.plan.target).toBe('prod-eu');
+    expect(prepared.plan.gesture).toBe('none');
+    const details = prepared.plan.changes.map((row) => row.detail);
+    expect(details).toContain('repository: git.example.com/org/web');
+    expect(details).toContain('path: apps/web');
+    expect(details).toContain('environment: prod');
+    // The held id is a REAL plan in the same engine: it answers its own OpId.
+    const held = prepared.plan.opId;
+    expect(held).not.toBe(opId);
+    // op_execute runs it ONCE and answers the typed created — the derived name.
+    const subscription = await api.opExecute(held, new Channel<OpEvent>());
+    expect(Number.isSafeInteger(subscription)).toBe(true);
+    const { outcome: ran } = await finishedOf(held);
+    if (ran.status !== 'completed') throw new Error(`the run failed: ${JSON.stringify(ran)}`);
+    expect(ran.result).toEqual({ applied: 'created', name: 'web-prod' });
+    // One dispatch: the plan is spent; the second execute is plan_not_found.
+    await expect(api.opExecute(held, new Channel<OpEvent>())).rejects.toMatchObject({
+      error: { code: 'apprafter::desktop::plan_not_found' },
+    });
+  });
+
+  test('an omitted skipGitCheck prepares like an explicit false: the default is the normal pre-flight choice', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    // The wire may omit the choice; the shape stays the command's.
+    const form: Record<string, unknown> = {
+      target: 'prod-eu',
+      repoUrl: 'https://git.example.com/org/web',
+      revision: 'main',
+      directory: 'apps/web',
+      logicalName: 'web',
+      project: 'apps',
+      namespace: 'web-prod-ns',
+      env: null,
+      gate: 'present',
+      // skipGitCheck deliberately omitted.
+    };
+    const opId = await api.opStartAppAddPrepare(
+      form as Parameters<typeof api.opStartAppAddPrepare>[0],
+    );
+    const { outcome } = await finishedOf(opId);
+    if (outcome.status !== 'completed')
+      throw new Error(`the prepare failed: ${JSON.stringify(outcome)}`);
+    const prepared = outcome.result as { prepare: string; plan: { title: string } };
+    expect(prepared.prepare).toBe('ready');
+    // No environment, no suffix: the derived identity is the logical name.
+    expect(prepared.plan.title).toBe("Register Argo CD Application 'web'");
+  });
+
+  test('a requested check on a non-HTTPS remote answers probe_unavailable and holds nothing', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    // The genuine scp alias, the check asked for (the default): the typed
+    // refusal, the login cut, nothing held, nothing read.
+    const opId = await startAdd({ repoUrl: 'bob@git.example.com:org/web.git' });
+    const { outcome } = await finishedOf(opId);
+    if (outcome.status !== 'completed')
+      throw new Error(`the prepare failed: ${JSON.stringify(outcome)}`);
+    expect(outcome.result).toEqual({
+      prepare: 'probe_unavailable',
+      why: 'unsafe_form',
+      repo: 'git.example.com:org/web',
+    });
+    // Only an explicit skip proceeds past the gate on this remote.
+    const skipped = await startAdd({
+      repoUrl: 'bob@git.example.com:org/web.git',
+      skipGitCheck: true,
+    });
+    const ran = await finishedOf(skipped);
+    if (ran.outcome.status !== 'completed')
+      throw new Error(`the prepare failed: ${JSON.stringify(ran.outcome)}`);
+    const ready = ran.outcome.result as { prepare: string; plan: { title: string } };
+    expect(ready.prepare).toBe('ready');
+    expect(ready.plan.title).toBe("Register Argo CD Application 'web-prod'");
+  });
+
+  test('a target the store does not hold answers an OpId and fails with its own verdict', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const opId = await startAdd({ target: 'ghost' });
+    const row = await untilEnded(opId);
+    expect(row.state).toBe('failed');
+    const { replay } = await api.opSubscribe(opId, new Channel<OpEvent>());
+    const failed = replay.find((event) => event.kind === 'failed');
+    if (failed?.kind !== 'failed') throw new Error('no failed event');
+    expect(failed.error.code).toBe('apprafter::target::not_found');
+    // Nothing was held behind a refused start.
+    await expect(api.opExecute(9999, new Channel<OpEvent>())).rejects.toMatchObject({
+      error: { code: 'apprafter::desktop::plan_not_found' },
+    });
+  });
+
+  test('a mistyped form is refused as its arguments and starts nothing', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const before = (await api.opList()).length;
+    const malformed = [
+      // No form object at all.
+      {},
+      // The gate is the closed pair, never a string.
+      {
+        args: {
+          target: 'prod-eu',
+          repoUrl: 'https://git.example.com/org/web',
+          revision: 'main',
+          directory: 'apps/web',
+          logicalName: 'web',
+          project: 'apps',
+          namespace: 'web-prod-ns',
+          env: null,
+          gate: 'strict',
+        },
+      },
+      // The reachability choice is a boolean, never a string.
+      {
+        args: {
+          target: 'prod-eu',
+          repoUrl: 'https://git.example.com/org/web',
+          revision: 'main',
+          directory: 'apps/web',
+          logicalName: 'web',
+          project: 'apps',
+          namespace: 'web-prod-ns',
+          env: null,
+          gate: 'present',
+          skipGitCheck: 'yes',
+        },
+      },
+    ] as unknown as Parameters<typeof api.opStartAppAddPrepare>[0][];
+    for (const form of malformed) {
+      await expect(api.opStartAppAddPrepare(form)).rejects.toMatchObject({
+        error: { code: null },
+      });
+    }
+    expect((await api.opList()).length).toBe(before);
+  });
+
+  test('a discarded held review is gone: confirm cannot create behind a dismiss', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const opId = await startAdd();
+    const { outcome } = await finishedOf(opId);
+    if (outcome.status !== 'completed')
+      throw new Error(`the prepare failed: ${JSON.stringify(outcome)}`);
+    const prepared = outcome.result as { prepare: string; plan: { opId: number } };
+    await api.opDiscard(prepared.plan.opId);
+    await expect(api.opExecute(prepared.plan.opId, new Channel<OpEvent>())).rejects.toMatchObject({
+      error: { code: 'apprafter::desktop::plan_not_found' },
+    });
+  });
+});
+
 describe('the harness fixture routing (WI-816)', () => {
   test('a case override routes the node operation for an existing target', async () => {
     installMockIpc({ opDelayMs: 0 });

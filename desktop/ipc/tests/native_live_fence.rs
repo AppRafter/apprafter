@@ -34,6 +34,11 @@ pub mod read_interest;
 pub mod read_registry;
 #[path = "../../src-tauri/src/read_runtime.rs"]
 pub mod read_runtime;
+// The tool-path seam the mounted `reads.rs` consumes (`crate::env`, WI-1081): the
+// real production type lives in the desktop crate's process-environment module;
+// this fixture is its exact two-value contract, reading no environment.
+#[path = "support/env_fixture.rs"]
+pub mod env;
 #[path = "../../src-tauri/src/reads.rs"]
 pub mod reads;
 #[path = "../../src-tauri/src/shared_access.rs"]

@@ -5,6 +5,7 @@
 import { type Channel, type InvokeArgs, invoke } from '@tauri-apps/api/core';
 import type { AppLogsArgs, AppOpenArgs } from './d6-contracts';
 import type { AddSourceRead } from './generated/AddSourceRead';
+import type { AppAddForm } from './generated/AppAddForm';
 import type { AppInfo } from './generated/AppInfo';
 import type { AppListRow } from './generated/AppListRow';
 import type { CatalogueSourceArg } from './generated/CatalogueSourceArg';
@@ -112,6 +113,10 @@ export const API_COMMANDS = [
   // D.6 (WI-1070): one exact registration's managed port-forward, the same
   // operation lifecycle, its typed ready fact and the browser-on-ready choice.
   'op_start_app_open',
+  // D.6 (WI-1085): the Add wizard's registration prepare — the exact
+  // user-editable form rides as `args`, the answer's OpId is followed to the
+  // typed AppAddPrepared, and a ready answer's held plan runs once by opExecute.
+  'op_start_app_add_prepare',
   'notifier_info',
   'notifier_set_target',
   'inbox_list',
@@ -415,6 +420,19 @@ export const opStartAppLogs = (args: AppLogsArgs) => call<OpId>('op_start_app_lo
  * direction, and `openBrowser` only asks Rust to open it natively on that fact.
  */
 export const opStartAppOpen = (args: AppOpenArgs) => call<OpId>('op_start_app_open', { ...args });
+/**
+ * Prepare the Add wizard's registration on one exact named target (D.6,
+ * WI-1085): the operation lifecycle — the answer is the OpId to follow with
+ * `opSubscribe`; its finished outcome carries the typed `AppAddPrepared`
+ * (generated/AppAddPrepared): `ready` holds the bounded review the page
+ * confirms ONCE by `opExecute` on `plan.opId`, and the other arms are typed
+ * refusals. The arguments are exactly the user-editable form
+ * (generated/AppAddForm) — no manifest, plan, provenance or Argo name exists
+ * on this wire; a form the native gate refuses answers typed and starts
+ * nothing beyond the read.
+ */
+export const opStartAppAddPrepare = (args: AppAddForm) =>
+  call<OpId>('op_start_app_add_prepare', { args });
 /** The notifier's own state and one pulse per target it knows about. */
 export const notifierInfo = () => call<NotifierInfo>('notifier_info');
 /** Enable or disable one notifier target; the page hears `pulse-changed` on the real change. */

@@ -9,8 +9,10 @@
 #[allow(dead_code)]
 mod common;
 
-use apprafter_desktop_ipc::{errors, OpId, OpEvent, Settings};
-use common::{follow_to_end, invoke, invoke_on, lock_off, rig, rig_live_reads, rig_with_tools_live_reads};
+use apprafter_desktop_ipc::{errors, OpEvent, OpId, Settings};
+use common::{
+    follow_to_end, invoke, invoke_on, lock_off, rig, rig_live_reads, rig_with_tools_live_reads,
+};
 use serde_json::{json, Value};
 use tauri::{WebviewUrl, WebviewWindowBuilder};
 
@@ -1078,6 +1080,215 @@ fn a_malformed_app_open_invocation_starts_nothing_and_the_parser_refuses_it() {
             .iter()
             .any(|event| matches!(event, OpEvent::Ready { .. })),
         "a refused start never readies, so it never opens: {events:?}"
+    );
+}
+
+// The D.6 application-add prepare operation (WI-1085) through the same real
+// path: the registered command and the real ACL (the capability authorizes
+// exactly the MAIN window), the lock gate, the startup fence at the
+// synchronous ticket capture, and the exact user-editable form as the typed
+// validation boundary — the existing operation lifecycle
+// (op_subscribe / op_cancel on the answer's OpId), never a second registry,
+// never a caller-supplied manifest, and never a write outside op_execute.
+
+/// The full argument shape the command runs with: exactly the user-editable
+/// form, riding as `args`. The reachability choice is the user's own opt-out
+/// (`skipGitCheck` true): the rig carries no git, and the named-target guard —
+/// not a missing tool — is this test's subject, so the pre-flight is skipped
+/// exactly as the page's own choice allows.
+fn add_args(target: &str) -> Value {
+    json!({
+        "args": {
+            "target": target,
+            "repoUrl": "git@git.example.com:org/web.git",
+            "revision": "main",
+            "directory": "apps/web",
+            "logicalName": "web",
+            "project": "apps",
+            "namespace": "web-prod-ns",
+            "env": "prod",
+            "gate": "present",
+            "skipGitCheck": true,
+        }
+    })
+}
+
+/// A main-window invocation through the real ACL starts the prepare the page
+/// follows: the answer is the OpId, the subscription hears the operation's own
+/// terminal error — the named-target guard's store verdict (`ghost` holds no
+/// target), whole — and no cluster was ever asked, no plan was ever held.
+#[test]
+fn the_app_add_prepare_starts_on_the_main_window_and_answers_the_store_s_verdict() {
+    let rig = rig_live_reads(lock_off());
+    let reply = invoke(&rig, "op_start_app_add_prepare", add_args("ghost"));
+    let Ok(op_id) = reply else {
+        panic!("the command refused a well-formed start: {reply:?}");
+    };
+    let id = op_id.as_u64().expect("the OpId is a bare number");
+    let events = follow_to_end(&rig, OpId(id));
+    assert!(
+        events.len() == 1,
+        "the operation said one thing, its error: {events:?}"
+    );
+    match events.first() {
+        Some(OpEvent::Failed { error }) => {
+            assert_eq!(
+                error.code.as_deref(),
+                Some("apprafter::target::not_found"),
+                "{error:?}"
+            );
+            assert_eq!(error.fields["name"], json!("ghost"), "{error:?}");
+        }
+        other => panic!("the operation ended otherwise than its own error: {other:?}"),
+    }
+    // The page may cancel the same opId; an ended one is no error.
+    assert_eq!(
+        invoke(&rig, "op_cancel", json!({ "opId": id })),
+        Ok(Value::Null)
+    );
+}
+
+/// A locked app refuses the application-add prepare before any body runs: the
+/// start is not on the locked allowlist, the gate answers the lock's own
+/// refusal, and no prepare runs and no plan is held behind a lock.
+#[test]
+fn a_locked_app_refuses_the_app_add_prepare_before_anything_runs() {
+    let rig = rig(Settings::default());
+    assert_eq!(
+        invoke(&rig, "lock_status", json!({})).unwrap()["locked"],
+        true
+    );
+    let reply = invoke(&rig, "op_start_app_add_prepare", add_args("prod"));
+    match reply {
+        Err(Value::Object(error)) => {
+            assert_eq!(error["code"], json!(errors::LOCKED), "{error:?}");
+        }
+        other => panic!("a locked app started a registration prepare: {other:?}"),
+    }
+    // The gate refused before the body: the same refusal every locked command
+    // answers (op_list among them — the ipc_mock enumeration pins the list).
+}
+
+/// A foreign webview's invoke is refused by the ACL itself — the capability
+/// authorizes exactly the MAIN window — before the gate, before the body,
+/// with no operation and nothing held.
+#[test]
+fn the_app_add_prepare_is_refused_from_a_foreign_webview_before_the_gate() {
+    let rig = rig(lock_off());
+    let foreign = WebviewWindowBuilder::new(&rig._app, "other", WebviewUrl::default())
+        .build()
+        .unwrap();
+    match invoke_on(&foreign, "op_start_app_add_prepare", add_args("prod")) {
+        Err(Value::String(error)) => {
+            assert!(
+                error.contains("not allowed on window") && error.contains("\"other\""),
+                "{error}"
+            );
+            assert!(
+                error.contains("allow-op-start-app-add-prepare"),
+                "the refusal is the operation's own capability: {error}"
+            );
+        }
+        other => panic!("the operation answered a foreign webview: {other:?}"),
+    }
+    assert_eq!(
+        invoke(&rig, "op_list", json!({})).unwrap(),
+        json!([]),
+        "the foreign window started nothing"
+    );
+}
+
+/// A store the startup fence refused answers the fence's exact typed refusal
+/// at the synchronous ticket capture — before any operation exists, before
+/// the executor, nothing registered, nothing held.
+#[test]
+fn a_fenced_registry_refuses_the_app_add_prepare_at_the_ticket_capture() {
+    let rig = rig(lock_off());
+    let reply = invoke(&rig, "op_start_app_add_prepare", add_args("prod"));
+    match reply {
+        Err(Value::Object(error)) => {
+            assert_eq!(
+                error["code"],
+                json!("apprafter::desktop::outside_sandbox"),
+                "{error:?}"
+            );
+        }
+        other => panic!("the fence did not refuse at dispatch: {other:?}"),
+    }
+    assert_eq!(
+        invoke(&rig, "op_list", json!({})).unwrap(),
+        json!([]),
+        "no operation exists behind a refused ticket"
+    );
+}
+
+/// A shape the command will never run is the command's own parser refusal —
+/// the typed form is the validation boundary — and it registers no
+/// operation. An OMITTED skipGitCheck is the DEFAULT (false, the normal
+/// pre-flight choice), never a skipped check. The same invocation, whole,
+/// still starts one afterwards.
+#[test]
+fn a_malformed_app_add_invocation_starts_nothing_and_the_parser_refuses_it() {
+    let rig = rig_live_reads(lock_off());
+    let mut good_form = add_args("ghost");
+    let malformed = [
+        // No form object at all.
+        json!({}),
+        // A gate that is not the closed pair is not the command's shape.
+        json!({
+            "args": {
+                "target": "prod", "repoUrl": "https://git.example.com/org/web",
+                "revision": "main", "directory": "apps/web", "logicalName": "web",
+                "project": "apps", "namespace": "web-prod-ns", "env": null,
+                "gate": "strict",
+            }
+        }),
+        // A reachability choice that is not a boolean is not one either.
+        json!({
+            "args": {
+                "target": "prod", "repoUrl": "https://git.example.com/org/web",
+                "revision": "main", "directory": "apps/web", "logicalName": "web",
+                "project": "apps", "namespace": "web-prod-ns", "env": null,
+                "gate": "present", "skipGitCheck": "yes",
+            }
+        }),
+        // No target, no prepare.
+        json!({
+            "args": {
+                "repoUrl": "https://git.example.com/org/web",
+                "revision": "main", "directory": "apps/web", "logicalName": "web",
+                "project": "apps", "namespace": "web-prod-ns", "env": null,
+                "gate": "present",
+            }
+        }),
+    ];
+    for args in malformed {
+        match invoke(&rig, "op_start_app_add_prepare", args.clone()) {
+            Err(Value::String(error)) => {
+                assert!(
+                    error.contains("invalid args")
+                        && error.contains("command `op_start_app_add_prepare`"),
+                    "{args}: the command's own parser refuses: {error}"
+                );
+            }
+            other => panic!("{args}: a malformed shape started a prepare: {other:?}"),
+        }
+    }
+    assert_eq!(
+        invoke(&rig, "op_list", json!({})).unwrap(),
+        json!([]),
+        "no malformed shape registered anything"
+    );
+    // An omitted skipGitCheck is the command's shape: the default is false.
+    if let Value::Object(form) = &mut good_form {
+        if let Some(Value::Object(args)) = form.get_mut("args") {
+            args.remove("skipGitCheck");
+        }
+    }
+    let reply = invoke(&rig, "op_start_app_add_prepare", good_form);
+    assert!(
+        reply.is_ok(),
+        "an omitted skipGitCheck is a well-formed start: {reply:?}"
     );
 }
 

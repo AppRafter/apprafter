@@ -42,14 +42,16 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use apprafter_core::cancel::CancellationToken;
+use apprafter_core::apps::source::{CheckoutSource, SourceUnavailable};
 use apprafter_core::apps::{AppListRow, Health, NamedRegistration, RegistrationStatus};
+use apprafter_core::cancel::CancellationToken;
 use apprafter_core::context::Context;
 use apprafter_core::error::CoreError;
 use apprafter_core::fixtures::report as fixture_report;
 use apprafter_core::fixtures::report::{
     fixed_now, PlatformCase, StatusCase, TopCase, FIXED_EPOCH_MS,
 };
+use apprafter_desktop_ipc::{AddSourceManifest, AddSourceRead, ManifestReadUnavailable};
 use tempfile::TempDir;
 
 #[path = "../../src-tauri/src/access_cell.rs"]
@@ -64,6 +66,11 @@ pub mod read_interest;
 pub mod read_registry;
 #[path = "../../src-tauri/src/read_runtime.rs"]
 pub mod read_runtime;
+// The tool-path seam the mounted `reads.rs` consumes (`crate::env`, WI-1081): the
+// real production type lives in the desktop crate's process-environment module; this
+// fixture is its exact two-value contract, reading no environment.
+#[path = "support/env_fixture.rs"]
+pub mod env;
 #[path = "../../src-tauri/src/reads.rs"]
 pub mod reads;
 #[path = "../../src-tauri/src/shared_access.rs"]
@@ -124,6 +131,15 @@ fn answer_of(kind: ReadKind) -> ReadAnswer {
         // nothing there. The selectors' own echo lives in the dedicated tests'
         // fixture; this shared one only needs one honest answer per call.
         ReadKind::AppStatus { .. } => ReadAnswer::AppStatus(NamedRegistration::Missing),
+        // The Add-source inspection's honest no-read answer (WI-1081): `git`
+        // unavailable beside the manifest half's missing tool — two typed
+        // unavailability facts, always equal for the same kind, and never a
+        // fabricated suggestion. This shared fixture never inspects a checkout;
+        // the inspection's own behavior is the native shell's suite.
+        ReadKind::AddSource { .. } => ReadAnswer::AddSource(AddSourceRead {
+            git: CheckoutSource::Unavailable(SourceUnavailable::NoGit),
+            manifest: AddSourceManifest::Unavailable(ManifestReadUnavailable::NoCue),
+        }),
     }
 }
 
@@ -365,11 +381,11 @@ impl Dispatcher for Echo {
             return Err(Arc::new(CoreError::Cancelled));
         }
         match kind {
-            ReadKind::AppStatus { registration, .. } => Ok(ReadAnswer::AppStatus(
-                NamedRegistration::Found {
+            ReadKind::AppStatus { registration, .. } => {
+                Ok(ReadAnswer::AppStatus(NamedRegistration::Found {
                     status: Box::new(echo_status(&registration)),
-                },
-            )),
+                }))
+            }
             other => Ok(answer_of(other)),
         }
     }
@@ -787,7 +803,9 @@ fn cancelling_one_consumer_of_a_shared_app_status_leaves_the_other_alive() {
         registration: "web-prod".into(),
         workload: None,
     };
-    let a = registry.join("prod", kind.clone()).expect("admission is open");
+    let a = registry
+        .join("prod", kind.clone())
+        .expect("admission is open");
     let b = registry.join("prod", kind).expect("admission is open");
     script.await_calls(1);
     a.cancel();
