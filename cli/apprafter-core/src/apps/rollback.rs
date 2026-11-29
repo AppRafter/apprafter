@@ -34,6 +34,17 @@ use serde_json::{json, Value};
 use crate::error::{CoreError, CoreResult};
 use cli_core::CliError;
 
+/// The read-only prepare (WI-1112): this target selection and pin
+/// composition connected to a real [`crate::kube::Kube`] read on ONE named
+/// target — the exact visible registration at the fixed apps visibility,
+/// the caller's CLI-equivalent target request (`previous` vs explicit
+/// `--to`, optional explicit workload) resolved against the cluster's OWN
+/// answers, the pin's ownership judged from ACTUAL managed fields, and the
+/// bounded ready plan (the whole Git revision, or one workload's image
+/// pin) a Desktop words its own way. Only reads; the public door is
+/// [`crate::cluster::ClusterAccess::app_rollback_prepare`].
+pub mod prepare;
+
 /// What `apprafter app rollback` was asked to roll back to (ADR 0059).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RollbackTarget {

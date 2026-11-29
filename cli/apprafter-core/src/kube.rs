@@ -57,6 +57,16 @@ pub mod restart;
 
 pub use restart::{KubeRestart, KubeRestartRecorded, KubeRestartRolled};
 
+/// The Rollback read transport (WI-1112), beside [`Kube`]'s plain reads — and
+/// deliberately NOT a wider `get`: the ONE read-only GET the rollback pin
+/// needs that a plain get cannot serve — ONE named workload's AppRafter CR
+/// WITH its actual `metadata.managedFields` (`--show-managed-fields`, which
+/// plain kubectl output silently strips) — the B1 404 rule, a pinned
+/// resource, no caller-supplied kind, and no write anywhere on the path.
+pub mod rollback;
+
+pub use rollback::{workload_cr_managed_fields_args, KubeRollback};
+
 /// How long past the request timeout kubectl may take to start, fail and exit.
 const KUBECTL_GRACE: Duration = Duration::from_secs(2);
 /// kubectl can print a whole HTML page through a misbehaving proxy; a detail is one short line.
@@ -265,6 +275,18 @@ pub trait Kube: Send + Sync {
     /// hook here keeps `cluster.rs` untouched and the writes behind the ONE narrow
     /// [`KubeRestart`] seam rather than a generic submitter.
     fn restart_transport(&self) -> Option<&dyn KubeRestart> {
+        None
+    }
+
+    /// The rollback prepare's read transport behind this seam (WI-1112), when the
+    /// implementation carries one: `KubectlKube` answers `Some(self)`, every
+    /// reads-only seam keeps the default `None`. The only read this hook opens is
+    /// [`KubeRollback`]'s one managed-fields GET — the pin's ownership answer the
+    /// plain `get` cannot serve (kubectl strips `metadata.managedFields` without
+    /// `--show-managed-fields`). One hook here keeps `cluster.rs` untouched and
+    /// the pin read behind the ONE narrow [`KubeRollback`] seam rather than a
+    /// widened `get`.
+    fn rollback_reads(&self) -> Option<&dyn KubeRollback> {
         None
     }
 }
@@ -507,10 +529,15 @@ fn child_umask(cmd: &mut Command) {
 fn child_umask(_cmd: &mut Command) {}
 
 impl Kube for KubectlKube {
-    /// The one override of the hook: the shipping seam carries the restart
-    /// writes, so every access opened over it answers `Some(self)`. A
-    /// reads-only [`Kube`] keeps the trait's default `None`.
+    /// The overrides of the two transport hooks: the shipping seam carries
+    /// the restart writes (WI-1105) and the rollback pin read (WI-1112), so
+    /// every access opened over it answers `Some(self)` for both. A
+    /// reads-only [`Kube`] keeps the traits' default `None`.
     fn restart_transport(&self) -> Option<&dyn KubeRestart> {
+        Some(self)
+    }
+
+    fn rollback_reads(&self) -> Option<&dyn KubeRollback> {
         Some(self)
     }
 

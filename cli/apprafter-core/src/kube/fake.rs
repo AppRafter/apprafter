@@ -12,9 +12,11 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use super::rollback::{workload_cr_managed_fields_args, WORKLOAD_CR_RESOURCE};
 use super::{
     create_of, get_of, list_of, no_answer, raw_args, raw_of, version_of, Finished, Kube,
-    KubeCreate, KubeCreated, KubeErrorKind, KubeGet, KubeList, KubeVersion, KUBECTL_GRACE,
+    KubeCreate, KubeCreated, KubeErrorKind, KubeGet, KubeList, KubeRollback, KubeVersion,
+    KUBECTL_GRACE,
 };
 use crate::cancel::CancellationToken;
 use crate::context::DEFAULT_REQUEST_TIMEOUT;
@@ -178,6 +180,13 @@ impl FakeKube {
 }
 
 impl Kube for FakeKube {
+    /// The rollback prepare's managed-fields read is carried too (WI-1112):
+    /// the same hook the real seam answers, so the prepare's FakeKube tests
+    /// exercise the exact transport the access would use.
+    fn rollback_reads(&self) -> Option<&dyn KubeRollback> {
+        Some(self)
+    }
+
     fn server_version(&self, cancel: &CancellationToken) -> CoreResult<KubeVersion> {
         version_of(&self.answer(raw_args("/version"), cancel)?, 0)
     }
@@ -192,6 +201,26 @@ impl Kube for FakeKube {
 
     fn raw(&self, path: &str, cancel: &CancellationToken) -> CoreResult<Result<Value, String>> {
         Ok(raw_of(path, &self.answer(raw_args(path), cancel)?))
+    }
+}
+
+/// The rollback prepare's managed-fields CR read (WI-1112), over the same
+/// answer vocabulary as the reads: keyed by the PINNED argv —
+/// `get application.apprafter.io --show-managed-fields <name> -n <ns> -o
+/// json` — and read back through the same B1 404 rule, so `Ok(None)` is only
+/// ever the apiserver's own NotFound and a denied read stays the classified
+/// `Err` it is. GET only: the fake has no write for this path to make.
+impl KubeRollback for FakeKube {
+    fn get_workload_cr_with_managed_fields(
+        &self,
+        name: &str,
+        namespace: &str,
+        cancel: &CancellationToken,
+    ) -> CoreResult<Option<Value>> {
+        get_of(
+            WORKLOAD_CR_RESOURCE,
+            &self.answer(workload_cr_managed_fields_args(name, namespace), cancel)?,
+        )
     }
 }
 
