@@ -570,3 +570,201 @@ describe('AppStatusScreen — the found answer’s own facts', () => {
     expect(onChooseWorkload).toHaveBeenCalledWith('web-worker');
   });
 });
+
+describe('AppStatusScreen — the Remove choices before the review (WI-1098)', () => {
+  /** The label is real and distinct from any hyphen split of `web-prod`: a scope widened by
+   *  name could only ever answer `web`, never `acme-web`. */
+  const LABELLED = { application: 'acme-web' };
+
+  /** The read carried a child workload with its own distinct name, read and shown. */
+  const withReadWorkload = () =>
+    found(
+      {
+        selected: 'read',
+        detail: {
+          workload: { namespace: 'web', name: 'web-worker' },
+          cr: { cr: 'found', phase: 'Ready' },
+          pods: { kind: 'listed', pods: [] },
+        },
+      },
+      LABELLED,
+    );
+
+  test('with no review handler wired there is no Remove action anywhere', () => {
+    renderStatus(readOf(withReadWorkload()));
+    expect(screen.queryByRole('button', { name: 'Remove…' })).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'Remove' })).toBeNull();
+  });
+
+  test('no Remove action on a reached missing answer, nor on a refused reach', () => {
+    const wired: AppStatusScreenProps['remove'] = { onReview: mock() };
+    const missing = render(
+      <AppStatusScreen
+        target="prod-eu"
+        registration="web-prod"
+        workload={null}
+        lastContact={CONTACT}
+        now={NOW}
+        actions={actions()}
+        read={readOf({ registration: 'missing' })}
+        fetching={false}
+        polling={false}
+        lastReadAt={pack.at}
+        refreshOpen={false}
+        onBack={mock()}
+        onChooseWorkload={mock()}
+        remove={wired}
+      />,
+    );
+    expect(missing.queryByRole('button', { name: 'Remove…' })).toBeNull();
+    missing.unmount();
+    const unreachable = render(
+      <AppStatusScreen
+        target="prod-eu"
+        registration="web-prod"
+        workload={null}
+        lastContact={CONTACT}
+        now={NOW}
+        actions={actions()}
+        read={readOf(null, pack.reaches.unreachable)}
+        fetching={false}
+        polling={false}
+        lastReadAt={pack.at}
+        refreshOpen={false}
+        onBack={mock()}
+        onChooseWorkload={mock()}
+        remove={wired}
+      />,
+    );
+    expect(unreachable.queryByRole('button', { name: 'Remove…' })).toBeNull();
+    unreachable.unmount();
+  });
+
+  test('choose the group and keep-data on a registration with a read workload: the port is asked once, with the choices and never the workload', async () => {
+    const onReview = mock();
+    const user = userEvent.setup();
+    renderStatus(readOf(withReadWorkload()), {
+      workload: 'web-worker',
+      remove: { onReview },
+    });
+    // The page really is a current, found registration with the picked child workload's own
+    // read — a selection this ask must never confuse with the remove target.
+    expect(screen.getByRole('heading', { name: 'Workload web-worker' })).toBeDefined();
+    await user.click(screen.getByRole('button', { name: 'Remove…' }));
+    const dialog = screen.getByRole('dialog', { name: 'Remove web-prod' });
+    // The group scope is offered by the real label alone — acme-web, not a name split.
+    await user.click(
+      within(dialog).getByRole('radio', { name: 'All registrations of application acme-web' }),
+    );
+    await user.click(
+      within(dialog).getByRole('radio', { name: 'Keep the synced resources (--keep-data)' }),
+    );
+    await user.click(within(dialog).getByRole('button', { name: 'Review removal' }));
+    expect(onReview).toHaveBeenCalledTimes(1);
+    expect(onReview).toHaveBeenCalledWith({
+      registration: 'web-prod',
+      scope: { scope: 'logical_group', application: 'acme-web' },
+      keepData: true,
+    });
+    // Handed over: the dialog is gone, and the owner — not this page — reviews next.
+    expect(screen.queryByRole('dialog', { name: 'Remove web-prod' })).toBeNull();
+    expect(onReview).not.toHaveBeenCalledWith(
+      expect.objectContaining({ workload: expect.anything() }),
+    );
+  });
+
+  test('the default ask is exactly this registration with cascading cleanup', async () => {
+    const onReview = mock();
+    const user = userEvent.setup();
+    renderStatus(readOf(withReadWorkload()), { remove: { onReview } });
+    await user.click(screen.getByRole('button', { name: 'Remove…' }));
+    const dialog = screen.getByRole('dialog', { name: 'Remove web-prod' });
+    expect(
+      (
+        within(dialog).getByRole('radio', {
+          name: 'Only this registration (web-prod)',
+        }) as HTMLInputElement
+      ).checked,
+    ).toBe(true);
+    await user.click(within(dialog).getByRole('button', { name: 'Review removal' }));
+    expect(onReview).toHaveBeenCalledTimes(1);
+    expect(onReview).toHaveBeenCalledWith({
+      registration: 'web-prod',
+      scope: { scope: 'exact_registration', registration: 'web-prod' },
+      keepData: false,
+    });
+  });
+
+  test('Cancel and Esc close the dialog and ask for nothing', async () => {
+    const onReview = mock();
+    const user = userEvent.setup();
+    renderStatus(readOf(withReadWorkload()), { remove: { onReview } });
+    await user.click(screen.getByRole('button', { name: 'Remove…' }));
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(onReview).not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog', { name: 'Remove web-prod' })).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Remove…' }));
+    await user.keyboard('{Escape}');
+    expect(onReview).not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog', { name: 'Remove web-prod' })).toBeNull();
+  });
+
+  test('the copy differentiates the two retention arms and asks for a review, not a deletion', async () => {
+    const user = userEvent.setup();
+    renderStatus(readOf(withReadWorkload()), { remove: { onReview: mock() } });
+    await user.click(screen.getByRole('button', { name: 'Remove…' }));
+    const dialog = screen.getByRole('dialog', { name: 'Remove web-prod' });
+    expect(
+      within(dialog).getByText(
+        'Ask Argo CD to clean up the workloads and other resources it synced.',
+      ),
+    ).toBeDefined();
+    expect(
+      within(dialog).getByText(
+        'Remove the registration without asking Argo CD to prune its workloads or other synced resources.',
+      ),
+    ).toBeDefined();
+    expect(within(dialog).getByRole('button', { name: 'Review removal' })).toBeDefined();
+    expect(within(dialog).queryByRole('button', { name: 'Remove' })).toBeNull();
+    expect(within(dialog).queryByRole('button', { name: 'Delete' })).toBeNull();
+  });
+
+  test.each([null, ''])(
+    'a row without a group name (%p) can ask only for itself',
+    async (label) => {
+      const onReview = mock();
+      const user = userEvent.setup();
+      renderStatus(
+        readOf(
+          found(
+            {
+              selected: 'read',
+              detail: {
+                workload: { namespace: 'web', name: 'web-worker' },
+                cr: { cr: 'found', phase: 'Ready' },
+                pods: { kind: 'listed', pods: [] },
+              },
+            },
+            { application: label },
+          ),
+        ),
+        { remove: { onReview } },
+      );
+      await user.click(screen.getByRole('button', { name: 'Remove…' }));
+      const dialog = screen.getByRole('dialog', { name: 'Remove web-prod' });
+      expect(
+        within(dialog).getByText(
+          'This registration carries no application label, so the review can address it only exactly, by its own name — there is no logical group to ask for.',
+        ),
+      ).toBeDefined();
+      expect(within(dialog).queryByRole('radio', { name: /whole application/ })).toBeNull();
+      await user.click(within(dialog).getByRole('button', { name: 'Review removal' }));
+      expect(onReview).toHaveBeenCalledTimes(1);
+      expect(onReview).toHaveBeenCalledWith({
+        registration: 'web-prod',
+        scope: { scope: 'exact_registration', registration: 'web-prod' },
+        keepData: false,
+      });
+    },
+  );
+});

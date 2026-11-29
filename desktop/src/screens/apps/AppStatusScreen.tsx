@@ -17,7 +17,9 @@
 // where none ran. Back and the workload picker are real controls the host wires: the picker
 // asks the wire again with that exact pick (a new identity), it claims nothing itself.
 // No query, no effect, no transport, no clock of its own; the optional `liveControl` is a
-// header slot the host injects.
+// header slot the host injects, and the optional `logs`, `open` and `remove` wirings are the
+// host's sections — Remove (WI-1098) renders its choices-before-review only on this Found
+// body, from the read's own facts.
 import type { ReactNode } from 'react';
 import { Button } from '../../components/Button';
 import { type DataColumn, DataTable, type SortState } from '../../components/DataTable';
@@ -45,6 +47,7 @@ import { AppLogsPanel } from './AppLogsPanel';
 import type { AppOpenPanelWiring } from './AppOpenPanel';
 import { AppOpenPanel } from './AppOpenPanel';
 import { envCell, healthTone, healthWords, UNMEASURED } from './AppsScreen';
+import { AppRemoveSection, type AppRemoveWiring } from './remove/AppRemove';
 
 export interface AppStatusScreenProps {
   /** The read target's name, for the access panels' titles. */
@@ -95,6 +98,14 @@ export interface AppStatusScreenProps {
    * (a screen rendered without it), no Open section exists at all.
    */
   readonly open?: AppOpenPanelWiring;
+  /**
+   * The Remove section's wiring, the host owns (WI-1098): the one real review callback the
+   * owning route supplies once the native review port lands. The section renders only on the
+   * Found body — a reached read of a found, named registration — and its ask is exactly the
+   * choices the dialog took. Absent (a screen rendered without it), no Remove section exists
+   * at all: no dead action is advertised.
+   */
+  readonly remove?: AppRemoveWiring;
 }
 
 /** The CLI's classified why, as one honest phrase — no reclassification, no invention. */
@@ -473,12 +484,14 @@ function Found({
   onChooseWorkload,
   logs,
   open,
+  remove,
 }: {
   answer: RegistrationStatus;
   picked: string | null;
   onChooseWorkload: (name: string) => void;
   logs: AppLogsPanelWiring | undefined;
   open: AppOpenPanelWiring | undefined;
+  remove: AppRemoveWiring | undefined;
 }): ReactNode {
   const { row, application, workloads, siblings, selected } = answer;
   const podNames =
@@ -543,6 +556,18 @@ function Found({
           <h2 style={{ margin: 0, fontSize: 16 }}>Open</h2>
           <AppOpenPanel {...open} />
         </section>
+      )}
+      {/* Remove is the last section and only where the read's own facts name a registration:
+          the row's real metadata.name is the exact target, and the read's own application
+          label — never a hyphen split, never the workload pick — is the only group offered
+          (WI-1098). */}
+      {remove !== undefined && row.name !== null && (
+        <AppRemoveSection
+          key={`${row.name}/${application ?? ''}`}
+          registration={row.name}
+          application={application}
+          wiring={remove}
+        />
       )}
     </div>
   );
@@ -612,6 +637,7 @@ function Body(props: AppStatusScreenProps): ReactNode {
       onChooseWorkload={props.onChooseWorkload}
       logs={props.logs}
       open={props.open}
+      remove={props.remove}
     />
   );
 }
