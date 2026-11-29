@@ -42,6 +42,7 @@ export const ACTION_IDS = [
   'app.open',
   'app.add',
   'app.remove',
+  'app.restart',
 ] as const;
 
 export type ActionId = (typeof ACTION_IDS)[number];
@@ -96,6 +97,8 @@ export const ACTION_COMMANDS: { readonly [K in ActionId]: ApiCommand } = {
   'app.add': 'op_start_app_add_prepare',
   // Registration detail: the reviewed set is held natively until destructive confirmation.
   'app.remove': 'op_start_app_remove_prepare',
+  // One workload or all workloads of the selected registration; confirmation starts the roll.
+  'app.restart': 'op_start_app_restart_prepare',
 };
 
 /**

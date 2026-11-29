@@ -284,6 +284,10 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > which deletion requests were accepted, refused or left uncertain, and which registrations were
 > never touched. **Check applications** rereads the list; an accepted request does not prove
 > the registration or its workloads are gone.
+> **Restart** can target the selected workload or every workload in the registration. The review
+> shows each Deployment’s desired replica count. The result distinguishes a restart request from
+> its record on the workload’s Application; a failed record does not undo an accepted request.
+> **Check status** rereads the registration and the selected workload without restarting again.
 > Each Target page also has a Notifications switch backed by its saved native preference;
 > native handler and mounted Shell tests cover saving and reading it back. Each target's pulse
 > is shown natively too: a status dot on the target's card and beside its tab, plus a badge

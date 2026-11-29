@@ -1802,7 +1802,7 @@ export function d5Handlers(
             kind: 'Deployment',
             object: row.name,
             action: 'update' as const,
-            detail: `namespace ${row.namespace} — the pods replaced by the pod-template annotation (the demo reads no replica count)`,
+            detail: `namespace ${row.namespace} — request a Deployment restart (the demo does not read the replica count)`,
           },
           {
             kind: 'Application',

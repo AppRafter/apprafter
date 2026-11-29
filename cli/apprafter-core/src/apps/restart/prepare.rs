@@ -752,16 +752,23 @@ fn answers_as(
         && string_at(object, "/metadata/namespace").as_deref() == Some(namespace)
 }
 
-/// The plan rows: one roll row and one record row per reviewed workload, in
-/// the review's order, derived FROM the review — never a second fold. The
-/// details are neutral one-liners (names, namespaces, the real replica
-/// counts); no timestamp (that is the executor's clock to stamp), no object
-/// JSON, no held identity.
+/// The plan rows: one Deployment roll row per reviewed workload, in the
+/// review's order, derived FROM the review — never a second fold. The row
+/// REQUESTS the restart (it names the real desired replica count the read
+/// answered) and never claims the pods are replaced — that is the
+/// controller's doing after the roll. The record's own row exists only
+/// where the workload's Application CR was held: a CR that was not there
+/// at prepare gets NO fictitious Update row — its absence is said on the
+/// workload's one roll row ("no Application found; no record will be
+/// written"), exactly what the executor will do. A paused migration's
+/// notice rides the roll row it is true of. The details are neutral
+/// one-liners (names, namespaces, counts); no timestamp (that is the
+/// executor's clock to stamp), no object JSON, no held identity.
 fn restart_rows(workloads: &[WorkloadRestart], held: &[HeldWorkload]) -> Vec<PlannedChange> {
-    let mut rows = Vec::with_capacity(workloads.len() * 2);
+    let mut rows = Vec::with_capacity(workloads.len());
     for (w, h) in workloads.iter().zip(held) {
         let mut roll = vec![format!(
-            "namespace {} — {} pod(s) replaced by the pod-template annotation",
+            "namespace {} — request restart of the Deployment with {} desired replica(s)",
             w.namespace, w.replicas
         )];
         if let Some(paused) = &w.paused_on {
@@ -770,27 +777,29 @@ fn restart_rows(workloads: &[WorkloadRestart], held: &[HeldWorkload]) -> Vec<Pla
             // gated change through.
             roll.push(format!("paused: {paused}"));
         }
+        if h.application.is_none() {
+            // The CLI's optional-CR arm, said on the one row this workload
+            // gets: the record's target was not there at prepare, so the
+            // executor writes no record — no fictitious Update row.
+            roll.push("no Application found; no record will be written".to_string());
+        }
         rows.push(PlannedChange {
             kind: DEPLOYMENT_KIND.to_string(),
             object: w.name.clone(),
             action: ChangeAction::Update,
             detail: Some(roll.join("; ")),
         });
-        let mut record = vec![format!(
-            "namespace {} — the record under {RESTARTED_AT_ANNOTATION}",
-            w.namespace
-        )];
-        if h.application.is_none() {
-            // The CLI's optional-CR arm, said on the row it affects: the
-            // record's target was not there at prepare.
-            record.push("the CR was not found at prepare".to_string());
+        if h.application.is_some() {
+            rows.push(PlannedChange {
+                kind: WORKLOAD_KIND.to_string(),
+                object: w.name.clone(),
+                action: ChangeAction::Update,
+                detail: Some(format!(
+                    "namespace {} — the record under {RESTARTED_AT_ANNOTATION}",
+                    w.namespace
+                )),
+            });
         }
-        rows.push(PlannedChange {
-            kind: WORKLOAD_KIND.to_string(),
-            object: w.name.clone(),
-            action: ChangeAction::Update,
-            detail: Some(record.join("; ")),
-        });
     }
     rows
 }

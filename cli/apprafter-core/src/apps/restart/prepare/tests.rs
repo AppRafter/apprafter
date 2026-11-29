@@ -261,9 +261,9 @@ fn two_workload_kube() -> FakeKube {
 
 /// The happy bundle: the registration GET, then BOTH objects of each
 /// workload in list order — exact argv, exact order, nothing else — and a
-/// ready plan whose wire is the WI-1102 review plus the roll/record rows,
-/// whose payload holds the target, the choice and every held identity, and
-/// which never wrote anything.
+/// ready plan whose wire is the WI-1102 review plus the roll rows (a
+/// record row only where the CR is held), whose payload holds the target,
+/// the choice and every held identity, and which never wrote anything.
 #[test]
 fn a_two_workload_bundle_reads_both_objects_of_each_in_order_and_readies() {
     let target = target_ref();
@@ -309,8 +309,8 @@ fn a_two_workload_bundle_reads_both_objects_of_each_in_order_and_readies() {
     let replicas: Vec<i64> = workloads.iter().map(|w| w.replicas).collect();
     assert_eq!(replicas, vec![3, 1]);
     assert!(workloads.iter().all(|w| w.namespace == "shop"));
-    // The plan: bounded, one roll row and one record row per workload, in
-    // the review's order.
+    // The plan: bounded, one roll row per workload plus a record row where
+    // the CR is held — both held here, in the review's order.
     assert_eq!(plan.class, PlanClass::Bounded);
     assert_eq!(plan.title, "Restart application 'shop-prod' (2 workloads)");
     let shapes: Vec<(&str, &str, ChangeAction)> = plan
@@ -833,10 +833,10 @@ fn a_missing_required_deployment_refuses_and_reads_no_cr() {
 
 /// The optional CR read is optional in exactly the CLI's sense: the
 /// apiserver's own absence plans WITHOUT the pause and restore facts (and
-/// says so on the record row), while a REFUSED read is the read's own
-/// classified error — never folded into "absent", never a typed refusal.
-/// The required Deployment's refusal is that error too, not a
-/// `MissingDeployment`.
+/// says so on the workload's one roll row, with no record row at all),
+/// while a REFUSED read is the read's own classified error — never folded
+/// into "absent", never a typed refusal. The required Deployment's refusal
+/// is that error too, not a `MissingDeployment`.
 #[test]
 fn an_absent_optional_cr_plans_and_a_refused_one_is_the_reads_own_error() {
     let target = target_ref();
@@ -866,17 +866,19 @@ fn an_absent_optional_cr_plans_and_a_refused_one_is_the_reads_own_error() {
     assert_eq!(workloads[0].paused_on, None);
     assert_eq!(workloads[0].pre_restore_replicas, None);
     assert_eq!(plan.payload.workloads[0].application, None);
-    // The record row says its target was not there — the one honest line
-    // the CLI's unconditional record write owes the reader.
-    let record_row = &plan.changes[1];
-    assert_eq!(record_row.kind, "Application");
+    // The absent CR gets NO record row at all: its absence is said on the
+    // workload's one roll row — the honest line the executor's skip owes
+    // the reader — never a fictitious Update row.
+    assert_eq!(plan.changes.len(), 1, "{:?}", plan.changes);
+    let roll_row = &plan.changes[0];
+    assert_eq!(roll_row.kind, "Deployment");
     assert!(
-        record_row
+        roll_row
             .detail
             .as_deref()
-            .is_some_and(|d| d.contains("the CR was not found at prepare")),
+            .is_some_and(|d| d.contains("no Application found; no record will be written")),
         "{:?}",
-        record_row
+        roll_row
     );
 
     // (b) Refused: a 403 on the CR read is the read's own classified error,

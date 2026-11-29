@@ -77,6 +77,8 @@ import { AddAppFlow } from './add/AddAppFlow';
 import { sourceInspectOf } from './add/adapter';
 import type { AppRemoveAsk, AppRemoveWiring } from './remove/AppRemove';
 import { AppRemoveFlow } from './remove/AppRemoveFlow';
+import type { AppRestartAsk, AppRestartWiring } from './restart/AppRestart';
+import { AppRestartFlow } from './restart/AppRestartFlow';
 
 /** What the gates answer while the OS has said nothing: closed, and never a claimed fact. */
 const NOT_KNOWN: WindowVisibility = { visible: false, minimized: null };
@@ -303,12 +305,14 @@ function AppStatusView({
   onBack,
   onChooseWorkload,
   onRemoveAsk,
+  onRestartAsk,
 }: {
   facts: SectionFacts;
   open: OpenRegistration;
   onBack: () => void;
   onChooseWorkload: (workload: string | null) => void;
   onRemoveAsk: (ask: AppRemoveAsk) => void;
+  onRestartAsk: (ask: AppRestartAsk) => void;
 }): ReactNode {
   const { owner } = facts;
   const query = useAppStatusRead({
@@ -411,6 +415,14 @@ function AppStatusView({
       if (!inert) onRemoveAsk(ask);
     },
   };
+  // The Restart section's wiring (WI-1111): the one real review hand-off, gated like every
+  // other command on this page. The ask is exactly the explicit one/every choice the section
+  // took, over the read's own registration — the route and the owner do the rest.
+  const restartWiring: AppRestartWiring = {
+    onReview: (ask) => {
+      if (!inert) onRestartAsk(ask);
+    },
+  };
   return (
     <AppStatusScreen
       target={owner.target}
@@ -434,6 +446,7 @@ function AppStatusView({
       logs={logsWiring}
       open={openWiring}
       remove={removeWiring}
+      restart={restartWiring}
     />
   );
 }
@@ -644,6 +657,44 @@ export function AppsScreenHost({
     [runCommand, showOverlay, owner.target, refreshList],
   );
 
+  // The actual Restart mount (WI-1111): the detail ask becomes this host's overlay — the
+  // flow prepares against THIS route's explicit target with the read's own registration and
+  // the explicit one/every scope, holds the bounded review on the overlay's scope, and keeps
+  // the per-workload receipts above the page whose read the run outran. Check status closes
+  // the overlay, keeps the drill-in on the EXACT registration and workload the restart named
+  // (a one-workload ask names its own workload; a bundle ask rereads the page's current
+  // pick), and triggers that page's own query to read again — read-only, never a resend. No
+  // second manager anywhere: one overlay scope per ask, the owner's ids and cancel path
+  // underneath.
+  const refreshStatus = useCallback(
+    (registration: string, workload: string | null) => {
+      void client.invalidateQueries({
+        queryKey: ['live', owner.target, 'app-status', registration, workload],
+      });
+    },
+    [client, owner.target],
+  );
+  const openRestart = useCallback(
+    (ask: AppRestartAsk) => {
+      runCommand(() => {
+        const pick = ask.scope.scope === 'one' ? ask.scope.workload : (open?.workload ?? null);
+        showOverlay((close) => (
+          <AppRestartFlow
+            target={owner.target}
+            ask={ask}
+            onCheckStatus={() => {
+              close();
+              setOpen({ registration: ask.registration, workload: pick });
+              refreshStatus(ask.registration, pick);
+            }}
+            onClose={close}
+          />
+        ));
+      });
+    },
+    [runCommand, showOverlay, owner.target, open, refreshStatus],
+  );
+
   return open === null ? (
     <AppsListView
       key={owner.target}
@@ -659,6 +710,7 @@ export function AppsScreenHost({
       onBack={() => setOpen(null)}
       onChooseWorkload={(workload) => setOpen({ ...open, workload })}
       onRemoveAsk={openRemove}
+      onRestartAsk={openRestart}
     />
   );
 }

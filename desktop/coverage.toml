@@ -25,7 +25,7 @@ action = "app.remove"
 slice = "D.6"
 
 [leaf."app restart"]
-status = "planned"
+action = "app.restart"
 slice = "D.6"
 
 [leaf."app rollback"]

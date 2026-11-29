@@ -537,7 +537,10 @@ mod native_tests {
         assert_eq!(changes[0]["kind"], json!("Deployment"), "{view}");
         assert_eq!(changes[0]["object"], json!("web"), "{view}");
         assert!(
-            changes[0]["detail"].as_str().unwrap().contains("3 pod(s)"),
+            changes[0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("3 desired replica"),
             "{view}"
         );
         assert_eq!(changes[1]["kind"], json!("Application"), "{view}");

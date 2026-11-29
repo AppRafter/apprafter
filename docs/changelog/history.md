@@ -12,6 +12,9 @@ patch of each phase.
 - **Applications:** remove one registration or its labelled group on the selected target.
   Review the affected resources and choose whether to retain them. If removal stops partway
   through, the result names the requests already accepted and the registrations not attempted.
+- **Applications:** request a restart of one workload or a whole registration. Review replica
+  counts before confirming, then check which Deployment requests were accepted and which
+  Application records were written.
 
 ## Phase 2 — Platform-services core closed 2026-06-10 (milestone M2, plan gate 2.1–2.12)
 
