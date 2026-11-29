@@ -130,6 +130,7 @@ mod tests;
 /// pod-template annotation: the roll was REQUESTED, and the pods are
 /// replaced by a controller afterwards — never claimed as replaced here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "roll", rename_all = "snake_case")]
 pub enum RollFact {
     /// The apiserver accepted the roll apply under the dedicated manager
@@ -163,6 +164,7 @@ pub enum RollFact {
 /// record fact, held beside the roll's so a requested roll whose record
 /// failed stays visible as the partial change it is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "record", rename_all = "snake_case")]
 pub enum RecordFact {
     /// The apiserver accepted the record apply under the same dedicated
@@ -200,6 +202,7 @@ pub enum RecordFact {
 /// manifest value, no server text — so putting one on the IPC puts
 /// nothing identity-bearing on it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct RestartReceipt {
     /// The workload's own name — the AppRafter Application CR and the
@@ -218,6 +221,7 @@ pub struct RestartReceipt {
 /// carries facts about an object that was refused — a refusal authorizes
 /// nothing.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(
     tag = "refused",
     rename_all = "snake_case",
@@ -262,6 +266,7 @@ pub enum NoRestartExecution {
 /// before any write. Neither `Applied` nor any receipt claims the pods
 /// were replaced or the rollout completed.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(
     tag = "restarted",
     rename_all = "snake_case",

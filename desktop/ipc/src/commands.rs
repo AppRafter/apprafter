@@ -85,6 +85,18 @@ pub const COMMANDS: &[&str] = &[
     // confirmation belongs to the unlocked main window, like the reads
     // beside it.
     "op_start_app_remove_prepare",
+    // D.6 (WI-1106): the Restart confirmation's prepare — the explicitly
+    // selected target, the selected row's exact metadata.name and the
+    // REQUIRED every-vs-one workload choice ride the arguments, and NOTHING
+    // else is accepted (no namespace, no manifest, no timestamp, no
+    // identities or replica counts; unknown fields refused at the form and
+    // at the scope variant, so omitted or foreign data cannot widen a
+    // restart). The typed answer holds the BOUNDED review the page confirms
+    // once by its own op_execute — a bounded restart replaces pods and
+    // loses nothing, so it asks no destructive owner gesture. Never on the
+    // locked allowlist: a restart confirmation belongs to the unlocked
+    // main window, like the reads beside it.
+    "op_start_app_restart_prepare",
     // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the ONE shared
     // runtime detection of the chosen folder beside the shared registry's
     // closed choices (`add_scaffold_suggest`), and the local manifest

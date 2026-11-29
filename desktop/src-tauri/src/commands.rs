@@ -29,12 +29,12 @@ use apprafter_core::tools::ToolchainReport;
 use apprafter_core::top::TopRead;
 use apprafter_core::{SecretString, UiError};
 use apprafter_desktop_ipc::{
-    AddSourceRead, AppAddForm, AppInfo, AppRemoveForm, CatalogueSourceArg, DraftId, InboxId,
-    InboxItem, LiveRead, LocalScaffoldArgs, LocalScaffoldPlanned, LocalScaffoldSuggestions,
-    LockOffPlan, LockOnPlan, LockSectionInfo, LockState, NoticePermission,
-    NoticePermissionIntroduction, NoticePermissionOutcome, NotifierInfo, OpEvent, OpId, OpSummary,
-    PlanView, ReadId, Settings, Subscribed, SubscriptionId, TargetAddArgs, Theme, TrayInfo,
-    TrayNoticeChoice, TrayNoticeRegistration,
+    AddSourceRead, AppAddForm, AppInfo, AppRemoveForm, AppRestartForm, CatalogueSourceArg, DraftId,
+    InboxId, InboxItem, LiveRead, LocalScaffoldArgs, LocalScaffoldPlanned,
+    LocalScaffoldSuggestions, LockOffPlan, LockOnPlan, LockSectionInfo, LockState,
+    NoticePermission, NoticePermissionIntroduction, NoticePermissionOutcome, NotifierInfo, OpEvent,
+    OpId, OpSummary, PlanView, ReadId, Settings, Subscribed, SubscriptionId, TargetAddArgs, Theme,
+    TrayInfo, TrayNoticeChoice, TrayNoticeRegistration,
 };
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Runtime, State, Webview, WebviewWindow};
@@ -838,6 +838,37 @@ pub fn op_start_app_remove_prepare(
     args: AppRemoveForm,
 ) -> Result<OpId, UiError> {
     target_ops::start_app_remove_prepare(&shell, args)
+}
+
+/// Prepare the Restart confirmation's bounded review on one exact named
+/// target (D.6, WI-1106); the page follows the answer's OpId (`op_subscribe`)
+/// and the typed `AppRestartPrepared` it completes with — a held BOUNDED
+/// review (`Ready`) the page confirms ONCE by its own `op_execute` (no
+/// destructive owner gesture: a restart replaces pods and loses nothing), or
+/// the core's typed refusal. The arguments are exactly the three user-facing
+/// choices ([`AppRestartForm`]): the explicitly selected target, the selected
+/// row's exact `metadata.name`, and the REQUIRED every-vs-one workload choice
+/// (`scope`, its closed `{scope:"every"}` / `{scope:"one",workload}` shape).
+/// Nothing else is accepted — no namespace, no manifest, no timestamp, no
+/// workload identity array, no replica count, and no finished plan crosses
+/// in; the workload set is derived by Core from the registration's own
+/// `status.resources[]`, and the whole validated payload stays in Rust under
+/// the held plan's one OpId. The executor runs only the accepted WI-1105
+/// core door over the access the prepare opened; its typed per-workload
+/// receipts cross whole, a requested roll beside a refused record and every
+/// not-attempted tail visible as the partial change they are. SYNCHRONOUS,
+/// the same one-step capture-and-registration as [`op_start_app_add_prepare`]:
+/// the foreground admission ticket is captured here and rechecked by the
+/// executor on both sides of the plan's hold, so a lock or a cancel that
+/// lands mid-prepare holds nothing. Unlocked main window only: the gate
+/// refuses it locked, and the capability (`main.json5`) authorizes exactly
+/// the MAIN window.
+#[tauri::command]
+pub fn op_start_app_restart_prepare(
+    shell: ShellState<'_>,
+    args: AppRestartForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_app_restart_prepare(&shell, args)
 }
 
 // D.6 (WI-1089): the Add wizard's LOCAL Generate surface. Both are ASYNC and

@@ -92,6 +92,7 @@ const PRE_RESTORE_REPLICAS_ANNOTATION: &str = "apprafter.io/pre-restore-replicas
 
 /// One workload, and everything the two reads say about restarting it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct WorkloadRestart {
     /// The AppRafter `Application` CR's name — the workload the roll
     /// addresses.
@@ -262,6 +263,7 @@ pub fn restart_record_manifest(name: &str, namespace: &str, at: &str) -> Value {
 /// caller words the request its own way; the facts it may truthfully
 /// word are exactly these.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "review", rename_all = "snake_case")]
 pub enum RestartReview {
     /// Every selected workload replaces at least one pod: the roll may be

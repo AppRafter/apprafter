@@ -1995,6 +1995,13 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         // refusals, and the typed answer holding the DESTRUCTIVE review the
         // page confirms once (the gesture asked inside op_execute).
         commands::op_start_app_remove_prepare,
+        // D.6 (WI-1106): the Restart confirmation's prepare — the three
+        // user-facing choices riding the arguments (the every-vs-one choice
+        // REQUIRED, unknown fields refused at the form and the variant), the
+        // core's typed refusals, and the typed answer holding the BOUNDED
+        // review the page confirms once by op_execute (a bounded restart
+        // asks no destructive owner gesture).
+        commands::op_start_app_restart_prepare,
         // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the one
         // shared runtime detection beside the registry's closed choices, and
         // the local manifest preparation holding the reviewed Generate plan

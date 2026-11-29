@@ -85,6 +85,14 @@ pub use app_scaffold::{
 mod app_remove;
 pub use app_remove::start_app_remove_prepare;
 
+// D.6 (WI-1106): the Restart confirmation's prepare/execute — the selected
+// row's reviewed BOUNDED restart held over the exact selected target's own
+// access, dispatched by its OpId through the normal op_execute (a bounded
+// restart asks no destructive owner gesture), running only the accepted
+// WI-1105 core door. The wire types live in desktop-ipc (`app_restart`).
+mod app_restart;
+pub use app_restart::start_app_restart_prepare;
+
 /// A report as the page receives it. A derived `Serialize` with string keys cannot fail; if it
 /// ever did, the panic is the operation's `internal` error.
 fn to_json<T: Serialize>(value: &T) -> serde_json::Value {

@@ -140,6 +140,7 @@ pub enum RestartWorkloadChoice {
 
 /// Which of the objects a refusal or a held identity speaks of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum RestartObject {
     /// The selected registration itself — the Argo CD `Application` the
@@ -157,6 +158,7 @@ pub enum RestartObject {
 /// No arm carries facts about an object that was refused — a refusal
 /// authorizes nothing.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "why", rename_all = "snake_case")]
 pub enum NoRestartPlan {
     /// The selected string is blank — no read is issued for it.
