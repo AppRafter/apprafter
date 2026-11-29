@@ -2259,6 +2259,7 @@ pub enum ForwardEnd {
     },
 }
 
+pub mod manifest_source;
 pub mod register;
 
 /// The registration's second slice (WI-1077): the prepare-only check — the collision

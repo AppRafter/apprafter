@@ -36,90 +36,22 @@
 //! This is the SAME mechanism as `entrypoint.sh` (T6 /
 //! commit c0abc78) — the bash cue-cmp and this Rust CLI feed
 //! `cue` identical inputs so the two NEVER disagree.
+//!
+//! Steps 1–4 are `cli_core::app_workspace` (WI-1079): the recipe moved
+//! there so the Add wizard's selected-project read in `apprafter-core`
+//! evaluates the SAME workspace rather than growing a second schema copy
+//! or a second claim generator. This command owns the parts a second
+//! client must not inherit: the manifest-path discovery rules, the
+//! `cue vet -c` run, the intra-bundle consistency checks, and the words
+//! they print.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use cli_core::app_workspace as workspace;
 use cli_core::{CliError, Result};
 
-/// Every AppRafter `v1alpha1` schema file, embedded at compile
-/// time. The validate path lays these into the temp workspace's
-/// `cue.mod/pkg/` (inject-wins) so the manifest's
-/// `import "apprafter.io/schemas/v1alpha1"` resolves against
-/// the schema THIS CLI ships with (no vendored-copy drift —
-/// ADR 0046 Decision #7).
-///
-/// The WHOLE package, not just `types` + `application`: the
-/// import is of the package, so a manifest naming any other kind
-/// in it (`#SharedVolume`, `#SourceCredential`, …) previously hit
-/// "undefined field" from a *partial* injection — an error about
-/// our workspace, not about the user's file. Every file here is
-/// `package v1alpha1` with no imports of its own, so laying all
-/// fourteen unifies exactly as the real `schemas/v1alpha1/`
-/// directory does; measured cost is ~2 ms.
-macro_rules! workspace_schemas {
-    ($($file:literal),+ $(,)?) => {
-        &[$(($file, include_str!(concat!("../../../../schemas/v1alpha1/", $file)))),+]
-    };
-}
-
-/// Schema files written into the temp workspace's
-/// `cue.mod/pkg/apprafter.io/schemas/v1alpha1/`, mirroring the
-/// repository directory of the same name one-for-one.
-///
-/// `pub` because `docsgen`'s CUE-document check lays the SAME
-/// bundle (through `docs_api`) to vet the manifests printed in the
-/// documentation. Two embeddings of the same files would be two
-/// things to keep in step; one is one.
-///
-/// The list is hand-written and the directory is not, so
-/// `the_workspace_bundle_mirrors_the_schema_directory` below asserts
-/// they match. A file missing here is not a missing file: the bundle
-/// still lays, `cue vet` still runs, and it fails with an
-/// unresolved-reference error about OUR workspace that reads like a
-/// problem with the user's manifest.
-pub const WORKSPACE_SCHEMAS: &[(&str, &str)] = workspace_schemas![
-    "accessgrant.cue",
-    "application.cue",
-    "externalsurface.cue",
-    "infrastructure.cue",
-    "infrastructureproviderplugin.cue",
-    "migrationplan.cue",
-    "platformstack.cue",
-    "resourceclaim.cue",
-    "retainedclaim.cue",
-    "serviceprovider.cue",
-    "serviceproviderplugin.cue",
-    "shareddatabase.cue",
-    "sharedvolume.cue",
-    "sourcecredential.cue",
-    "types.cue",
-];
-
-/// Minimal render-workspace module file. Mirrors the
-/// `entrypoint.sh` `inject_schema_and_claim` module: the module
-/// path is irrelevant to resolving the bundled `pkg/`, but cue
-/// requires the file to exist. A cwd-local `cue.mod` shadows any
-/// parent module so the import resolves unambiguously through
-/// our injected bundle.
-///
-/// `language.version` is the load-bearing field, and `pub` for the
-/// same reason `WORKSPACE_SCHEMAS` is: it pins which CUE language
-/// semantics the evaluation runs under, so a workspace built by
-/// `docsgen` reaches the same verdict as this one even when the two
-/// run against different `cue` binaries.
-pub const WORKSPACE_MODULE_CUE: &str = "module: \"apprafter.io/render-workspace\"
-
-language: {
-\tversion: \"v0.10.0\"
-}
-";
-
-/// The generated claim-binding filename. NO leading underscore:
-/// cue IGNORES files whose name begins with `_` (or `.`), so
-/// `_apprafter_claim_gen.cue` would silently never load. Same
-/// name the cue-cmp's `entrypoint.sh` writes (`CLAIM_GEN`).
-const CLAIM_GEN_FILE: &str = "apprafter_claim_gen.cue";
+pub use cli_core::app_workspace::{WORKSPACE_MODULE_CUE, WORKSPACE_SCHEMAS};
 
 /// What the injected filesystem probe reports about one path — the
 /// whole of what the discovery rules need to know about it.
@@ -213,7 +145,7 @@ pub fn resolve_manifest_path(
         return Ok(bundle_dir);
     }
 
-    if !list_cue_files(cwd).is_empty() {
+    if !workspace::list_cue_files(cwd).is_empty() {
         return Ok(cwd.to_path_buf());
     }
 
@@ -224,22 +156,6 @@ pub fn resolve_manifest_path(
         bundle_dir.display(),
         cwd.display()
     )))
-}
-
-/// Enumerate top-level `*.cue` files directly under `dir`
-/// (non-recursive), sorted for determinism. Returns an empty
-/// vec when the directory can't be read.
-fn list_cue_files(dir: &Path) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = match std::fs::read_dir(dir) {
-        Ok(rd) => rd
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.is_file() && p.extension().map(|x| x == "cue").unwrap_or(false))
-            .collect(),
-        Err(_) => Vec::new(),
-    };
-    out.sort();
-    out
 }
 
 /// Validate the manifest at `manifest` (a file path or a
@@ -295,13 +211,16 @@ fn validate_manifest_workloads(
     std::fs::create_dir_all(&root).map_err(|e| vec![format!("create workspace dir: {e}")])?;
     let root = root.as_path();
 
-    lay_out_workspace(root, manifest).map_err(|e| vec![e.to_string()])?;
+    workspace::lay_out_workspace(root, manifest).map_err(|e| vec![e.to_string()])?;
 
     // The two-pass `claim` binding generation (mirrors
     // entrypoint.sh's inject_schema_and_claim). A failure to
     // detect the package / read needs is non-fatal here — we
     // still run `cue vet`, which surfaces the real error.
-    generate_claim_binding(root);
+    // The CLI's runner is the plain blocking child run the recipe
+    // always used; it never reports a stopped child.
+    workspace::generate_claim_binding(root, Path::new(&cue_bin()), &workspace::blocking_run)
+        .expect("the CLI's blocking runner never stops a child");
 
     // `cue vet` FIRST, and the ordering is load-bearing: a package that
     // does not compile has no workloads to compare, and its real
@@ -347,306 +266,12 @@ pub(crate) fn parse_application_injected(
     std::fs::create_dir_all(&root)
         .map_err(|e| CliError::Other(format!("create workspace dir: {e}")))?;
     let root = root.as_path();
-    lay_out_workspace(root, manifest)?;
+    workspace::lay_out_workspace(root, manifest)?;
     // Mirror validate's two-pass claim binding so a manifest using bare
     // `claim.<type>.<field>` env refs (2.12) still exports.
-    generate_claim_binding(root);
+    workspace::generate_claim_binding(root, Path::new(&cue_bin()), &workspace::blocking_run)
+        .expect("the CLI's blocking runner never stops a child");
     cli_core::manifest::parse_application(root, std::path::Path::new("."))
-}
-
-/// Copy the schema bundle, module file, and the user manifest
-/// into the temp workspace. The manifest may be a single `.cue`
-/// FILE (copied verbatim, keeping its filename) or a DIRECTORY
-/// (all its top-level `.cue` files copied in).
-fn lay_out_workspace(root: &Path, manifest: &Path) -> Result<()> {
-    // 1. cue.mod/module.cue + injected schema bundle.
-    let mod_dir = root.join("cue.mod");
-    let pkg_dir = mod_dir
-        .join("pkg")
-        .join("apprafter.io")
-        .join("schemas")
-        .join("v1alpha1");
-    std::fs::create_dir_all(&pkg_dir)
-        .map_err(|e| CliError::Other(format!("create {}: {e}", pkg_dir.display())))?;
-    std::fs::write(mod_dir.join("module.cue"), WORKSPACE_MODULE_CUE)
-        .map_err(|e| CliError::Other(format!("write module.cue: {e}")))?;
-    for (name, content) in WORKSPACE_SCHEMAS {
-        std::fs::write(pkg_dir.join(name), content)
-            .map_err(|e| CliError::Other(format!("write schema {name}: {e}")))?;
-    }
-
-    // 2. The user manifest(s).
-    if manifest.is_dir() {
-        let mut copied = 0usize;
-        for entry in std::fs::read_dir(manifest)
-            .map_err(|e| CliError::Other(format!("read {}: {e}", manifest.display())))?
-        {
-            let entry = entry.map_err(CliError::from)?;
-            let path = entry.path();
-            if path.is_file() && path.extension().map(|x| x == "cue").unwrap_or(false) {
-                let name = path.file_name().expect("file has a name");
-                std::fs::copy(&path, root.join(name))
-                    .map_err(|e| CliError::Other(format!("copy {}: {e}", path.display())))?;
-                copied += 1;
-            }
-        }
-        if copied == 0 {
-            return Err(CliError::Other(format!(
-                "no `*.cue` files in '{}' to validate.",
-                manifest.display()
-            )));
-        }
-    } else {
-        let name = manifest.file_name().ok_or_else(|| {
-            CliError::Other(format!("invalid manifest path '{}'", manifest.display()))
-        })?;
-        std::fs::copy(manifest, root.join(name))
-            .map_err(|e| CliError::Other(format!("copy {}: {e}", manifest.display())))?;
-    }
-
-    Ok(())
-}
-
-/// Two-pass `claim` binding generation, faithfully mirroring
-/// `entrypoint.sh`'s `inject_schema_and_claim`:
-///
-///   * PASS 1 — write a permissive recursive stub under which
-///     any `claim.*` selector resolves, so the manifest
-///     evaluates and its `needs` can be read.
-///   * collect the per-type `{unnamed, names[]}` union across
-///     every manifest's `base.needs` AND every
-///     `environments[*].needs` (env-agnostic on purpose: a
-///     `cue vet ./...` evaluates every env block, so a claim
-///     ref in a non-active env must resolve too).
-///   * PASS 2 — overwrite the stub with the concrete `claim`
-///     binding whose comprehension runs in the manifest's
-///     package, referencing the cross-package `#ClaimFieldsFor`
-///     table.
-///
-/// Best-effort: any cue/jq failure leaves the pass-1 stub (or
-/// no binding) in place; `cue vet` then surfaces the real
-/// error. Never panics.
-fn generate_claim_binding(root: &Path) {
-    let Some(pkg) = detect_package(root) else {
-        // No detectable package — a stub with an unresolved
-        // package name would itself break the vet, so bail
-        // (matches entrypoint.sh's `pkg=$(detect_package) ||
-        // return 0`). cue vet will report the real issue.
-        return;
-    };
-
-    // PASS 1 — permissive stub.
-    let stub = format!(
-        "package {pkg}\n\
-         // 2.12g pass-1 extraction stub (overwritten in pass 2).\n\
-         _N: {{claim: string}} & {{[!=\"claim\"]: _N}}\n\
-         claim: _N\n"
-    );
-    if std::fs::write(root.join(CLAIM_GEN_FILE), &stub).is_err() {
-        return;
-    }
-
-    // Build the list of spec SCOPES (bare `spec` for Style A
-    // unwrapped manifests, `<name>.spec` for Style B named
-    // wrappers). Mirrors entrypoint.sh step 3.
-    let mut scopes: Vec<String> = vec!["spec".to_string()];
-    for name in top_level_names(root) {
-        scopes.push(format!("{name}.spec"));
-    }
-
-    // Collect the per-type union across base.needs + every
-    // environments[*].needs of every scope (entrypoint.sh
-    // step 4).
-    let mut state = serde_json::json!({});
-    for scope in &scopes {
-        let base = cue_export_json(root, &format!("{scope}.base.needs"))
-            .unwrap_or_else(|| serde_json::json!({}));
-        union_needs(&mut state, &base);
-
-        // Env keys — list lazily via a comprehension (does not
-        // force the env values concrete, whose `claim.*` refs
-        // are still the pass-1 stub).
-        if let Some(keys) =
-            cue_export_json(root, &format!("[for k, _ in {scope}.environments {{k}}]"))
-        {
-            if let Some(arr) = keys.as_array() {
-                for k in arr {
-                    if let Some(envkey) = k.as_str() {
-                        let en =
-                            cue_export_json(root, &format!("{scope}.environments.{envkey}.needs"))
-                                .unwrap_or_else(|| serde_json::json!({}));
-                        union_needs(&mut state, &en);
-                    }
-                }
-            }
-        }
-    }
-
-    // PASS 2 — emit the concrete binding. `state` is embedded
-    // as `_apprafterClaimState` and the comprehension runs over
-    // it, referencing the cross-package `#ClaimFieldsFor` table.
-    let state_cue = serde_json::to_string(&state).unwrap_or_else(|_| "{}".to_string());
-    let binding = format!(
-        "package {pkg}\n\
-         \n\
-         import v1alpha1 \"apprafter.io/schemas/v1alpha1\"\n\
-         \n\
-         // 2.12g generated claim binding (ADR 0046) — runtime artifact.\n\
-         _apprafterClaimState: {state_cue}\n\
-         \n\
-         claim: {{\n\
-         \tfor type, st in _apprafterClaimState if (v1alpha1.#ClaimFieldsFor[type] != _|_) {{\n\
-         \t\t(type): {{\n\
-         \t\t\tif st.unnamed {{\n\
-         \t\t\t\tfor f in v1alpha1.#ClaimFieldsFor[type] {{(f): {{claim: \"\\(type).\\(f)\"}}}}\n\
-         \t\t\t}}\n\
-         \t\t\tfor nm in st.names {{\n\
-         \t\t\t\t(nm): {{for f in v1alpha1.#ClaimFieldsFor[type] {{(f): {{claim: \"\\(type).\\(nm).\\(f)\"}}}}}}\n\
-         \t\t\t}}\n\
-         \t\t}}\n\
-         \t}}\n\
-         }}\n"
-    );
-    let _ = std::fs::write(root.join(CLAIM_GEN_FILE), binding);
-}
-
-/// Detect the `package <name>` clause from the first user
-/// `.cue` file in `root` (skipping our generated sibling and the
-/// `_`/`.` files cue ignores). The generated sibling MUST match
-/// it or cue treats them as different packages and the lexical
-/// `claim` binding is invisible.
-fn detect_package(root: &Path) -> Option<String> {
-    let mut files = list_cue_files(root);
-    files.sort();
-    for path in files {
-        let name = path.file_name()?.to_string_lossy().into_owned();
-        if name == CLAIM_GEN_FILE || name.starts_with('_') || name.starts_with('.') {
-            continue;
-        }
-        let content = std::fs::read_to_string(&path).ok()?;
-        for line in content.lines() {
-            let t = line.trim_start();
-            if let Some(rest) = t.strip_prefix("package ") {
-                let pkg: String = rest
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect();
-                if !pkg.is_empty() {
-                    return Some(pkg);
-                }
-            }
-        }
-    }
-    None
-}
-
-/// List top-level field names via `cue def ./...`, stripping our
-/// own helpers and the literal scalars apiVersion/kind/etc.
-/// Mirrors entrypoint.sh's `cue def | sed | grep -v`.
-fn top_level_names(root: &Path) -> Vec<String> {
-    let out = match Command::new(cue_bin())
-        .current_dir(root)
-        .args(["def", "./..."])
-        .output()
-    {
-        Ok(out) if out.status.success() => out.stdout,
-        _ => return Vec::new(),
-    };
-    let text = String::from_utf8_lossy(&out);
-    let skip = ["_N", "claim", "apiVersion", "kind", "metadata", "spec"];
-    let mut names = Vec::new();
-    for line in text.lines() {
-        // Top-level field declarations look like `name: …` with
-        // no leading whitespace.
-        if line.starts_with(char::is_whitespace) {
-            continue;
-        }
-        let Some((ident, _)) = line.split_once(':') else {
-            continue;
-        };
-        let ident = ident.trim();
-        if ident.is_empty()
-            || skip.contains(&ident)
-            || !ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            || ident.starts_with(|c: char| c.is_ascii_digit())
-        {
-            continue;
-        }
-        if !names.contains(&ident.to_string()) {
-            names.push(ident.to_string());
-        }
-    }
-    names
-}
-
-/// Run `cue export ./... -e <expr> --out json` in `root`,
-/// returning the parsed JSON value or `None` on any failure
-/// (the caller treats `None` as `{}`, matching entrypoint.sh's
-/// `|| echo '{}'`).
-fn cue_export_json(root: &Path, expr: &str) -> Option<serde_json::Value> {
-    let out = Command::new(cue_bin())
-        .current_dir(root)
-        .args(["export", "./...", "-e", expr, "--out", "json"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    serde_json::from_slice(&out.stdout).ok()
-}
-
-/// Fold one `needs` JSON object into the running `{type:
-/// {unnamed, names[]}}` state. Pure — operates on serde_json.
-/// Mirrors entrypoint.sh's `norm1` + `union` jq programs.
-fn union_needs(state: &mut serde_json::Value, incoming: &serde_json::Value) {
-    let Some(obj) = incoming.as_object() else {
-        return;
-    };
-    let map = state.as_object_mut().expect("state is an object");
-    for (ty, val) in obj {
-        let (mut unnamed, mut names): (bool, Vec<String>) = match map.get(ty) {
-            Some(existing) => (
-                existing
-                    .get("unnamed")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
-                existing
-                    .get("names")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|n| n.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-            ),
-            None => (false, Vec::new()),
-        };
-
-        if let Some(arr) = val.as_array() {
-            // Array of named/unnamed entries.
-            for entry in arr {
-                match entry.get("name").and_then(|n| n.as_str()) {
-                    Some(nm) => {
-                        if !names.contains(&nm.to_string()) {
-                            names.push(nm.to_string());
-                        }
-                    }
-                    None => unnamed = true,
-                }
-            }
-        } else {
-            // Scalar struct → the unnamed default claim.
-            unnamed = true;
-        }
-
-        names.sort();
-        names.dedup();
-        map.insert(
-            ty.clone(),
-            serde_json::json!({ "unnamed": unnamed, "names": names }),
-        );
-    }
 }
 
 /// Run `cue vet -c ./...` in `root`, mapping a non-zero exit to
@@ -1315,39 +940,6 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
 
-    #[test]
-    fn the_workspace_bundle_mirrors_the_schema_directory() {
-        // WORKSPACE_SCHEMAS is hand-written; `schemas/v1alpha1/` is not. A
-        // file added there and forgotten here does NOT fail to build — the
-        // bundle lays, `cue vet` runs, and it reports an unresolved reference
-        // that reads like a problem with the user's manifest rather than with
-        // our workspace. (Measured: adding `shareddatabase.cue` without this
-        // line broke the docs gate with `reference "#PgExtension" not found`
-        // pointing at our own injected copy.)
-        //
-        // Read from disk rather than from the include_str! list, because the
-        // list is the thing under test.
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/v1alpha1");
-        let mut on_disk: Vec<String> = fs::read_dir(&dir)
-            .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.ends_with(".cue"))
-            .collect();
-        on_disk.sort();
-        let mut bundled: Vec<String> = WORKSPACE_SCHEMAS
-            .iter()
-            .map(|(n, _)| (*n).to_string())
-            .collect();
-        bundled.sort();
-        assert_eq!(
-            bundled, on_disk,
-            "WORKSPACE_SCHEMAS has drifted from schemas/v1alpha1/. Every file in that \
-             directory must be bundled: a partial bundle fails as an error about the \
-             USER'S manifest."
-        );
-    }
-
     // ── resolve_manifest_path — pure discovery rules ──────────
 
     /// A probe that reports every listed path as a FILE and everything
@@ -1483,62 +1075,9 @@ mod tests {
         assert_eq!(got, PathBuf::from("/work/apprafter"));
     }
 
-    // ── WORKSPACE_SCHEMAS — the injected bundle is the whole package ──
-
-    #[test]
-    fn injected_bundle_mirrors_the_schema_directory() {
-        // The manifest imports the PACKAGE, so a partial bundle makes a
-        // manifest naming a kind we forgot to list fail with "undefined
-        // field" — an error about our workspace, not the user's file.
-        // Adding a file to `schemas/v1alpha1/` must therefore add it here;
-        // this is the machine gate that makes forgetting loud.
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .expect("cli/platform-cli is two levels below the repo root")
-            .join("schemas/v1alpha1");
-        let mut on_disk: Vec<String> = fs::read_dir(&dir)
-            .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
-            .map(|e| {
-                e.expect("dir entry")
-                    .file_name()
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .filter(|n| n.ends_with(".cue"))
-            .collect();
-        on_disk.sort();
-        let mut injected: Vec<String> = WORKSPACE_SCHEMAS
-            .iter()
-            .map(|(n, _)| n.to_string())
-            .collect();
-        injected.sort();
-        assert_eq!(
-            injected, on_disk,
-            "WORKSPACE_SCHEMAS must list every schemas/v1alpha1/*.cue file"
-        );
-    }
-
-    // ── union_needs — pure needs union (no cue) ───────────────
-
-    #[test]
-    fn union_needs_scalar_marks_unnamed() {
-        let mut state = serde_json::json!({});
-        union_needs(&mut state, &serde_json::json!({ "pg": {} }));
-        assert_eq!(state["pg"]["unnamed"], serde_json::json!(true));
-        assert_eq!(state["pg"]["names"], serde_json::json!([]));
-    }
-
-    #[test]
-    fn union_needs_array_collects_names_and_unnamed() {
-        let mut state = serde_json::json!({});
-        union_needs(
-            &mut state,
-            &serde_json::json!({ "pg": [{}, { "name": "main" }] }),
-        );
-        assert_eq!(state["pg"]["unnamed"], serde_json::json!(true));
-        assert_eq!(state["pg"]["names"], serde_json::json!(["main"]));
-    }
+    // ── WORKSPACE_SCHEMAS / union_needs — moved with the recipe to
+    //    cli-core::app_workspace (WI-1079); the mirror and the pure-union
+    //    gates run over the ONE copy there. ──────────────────────
 
     // ── sorted_keys — the one sequence both layers can hold ──
 
@@ -1580,15 +1119,6 @@ mod tests {
         // non-object would be inventing workloads.
         assert!(sorted_keys(&serde_json::json!([1, 2, 3])).is_empty());
         assert!(sorted_keys(&serde_json::json!("string")).is_empty());
-    }
-
-    #[test]
-    fn union_needs_merges_across_calls() {
-        let mut state = serde_json::json!({});
-        union_needs(&mut state, &serde_json::json!({ "pg": {} }));
-        union_needs(&mut state, &serde_json::json!({ "redis": {} }));
-        assert_eq!(state["pg"]["unnamed"], serde_json::json!(true));
-        assert_eq!(state["redis"]["unnamed"], serde_json::json!(true));
     }
 
     // ── validate_manifest — real cue accept/reject ────────────
