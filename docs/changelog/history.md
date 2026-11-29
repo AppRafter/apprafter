@@ -18,6 +18,8 @@ patch of each phase.
 - **Applications:** roll a registration back to a Git revision or pin one workload to an image
   digest. After confirming, check the requested revision or pin separately from the observed
   sync revision or image, including when the server’s reply was lost.
+- **Applications:** release one workload’s image pin after reviewing its pinned image and tag.
+  Check the current pin and observed image even if the release request lost its reply.
 
 ## Phase 2 — Platform-services core closed 2026-06-10 (milestone M2, plan gate 2.1–2.12)
 

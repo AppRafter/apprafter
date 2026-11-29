@@ -81,6 +81,8 @@ import type { AppRestartAsk, AppRestartWiring } from './restart/AppRestart';
 import { AppRestartFlow } from './restart/AppRestartFlow';
 import type { AppRollbackAsk, AppRollbackWiring } from './rollback/AppRollback';
 import { AppRollbackFlow } from './rollback/AppRollbackFlow';
+import type { AppUnpinAsk, AppUnpinWiring } from './unpin/AppUnpin';
+import { AppUnpinFlow } from './unpin/AppUnpinFlow';
 
 /** What the gates answer while the OS has said nothing: closed, and never a claimed fact. */
 const NOT_KNOWN: WindowVisibility = { visible: false, minimized: null };
@@ -309,6 +311,7 @@ function AppStatusView({
   onRemoveAsk,
   onRestartAsk,
   onRollbackAsk,
+  onUnpinAsk,
 }: {
   facts: SectionFacts;
   open: OpenRegistration;
@@ -317,6 +320,7 @@ function AppStatusView({
   onRemoveAsk: (ask: AppRemoveAsk) => void;
   onRestartAsk: (ask: AppRestartAsk) => void;
   onRollbackAsk: (ask: AppRollbackAsk) => void;
+  onUnpinAsk: (ask: AppUnpinAsk) => void;
 }): ReactNode {
   const { owner } = facts;
   const query = useAppStatusRead({
@@ -435,6 +439,15 @@ function AppStatusView({
       if (!inert) onRollbackAsk(ask);
     },
   };
+  // The Unpin section's wiring (WI-1125): the one real prepare hand-off, gated like every
+  // other command on this page. The ask is exactly the subject the section resolved — the
+  // read's own registration and the one workload by its own name — the route and the owner
+  // do the rest.
+  const unpinWiring: AppUnpinWiring = {
+    onPrepare: (ask) => {
+      if (!inert) onUnpinAsk(ask);
+    },
+  };
   return (
     <AppStatusScreen
       target={owner.target}
@@ -460,6 +473,7 @@ function AppStatusView({
       remove={removeWiring}
       restart={restartWiring}
       rollback={rollbackWiring}
+      unpin={unpinWiring}
     />
   );
 }
@@ -741,6 +755,34 @@ export function AppsScreenHost({
     [runCommand, showOverlay, owner.target, open, refreshStatus],
   );
 
+  // The actual Unpin mount (WI-1125): the detail ask becomes this host's overlay — the flow
+  // prepares against THIS route's explicit target with the read's own registration and the
+  // section's exact workload (never a defaulted one), holds the bounded review on the
+  // overlay's scope, and keeps the ONE write's receipt — or the measured no-pin — above the
+  // page whose read the run outran. Check status closes the overlay, keeps the drill-in on
+  // the EXACT registration and workload the ask named, and triggers that page's own query
+  // to read again — read-only, never a resend, never a second write. No second manager
+  // anywhere: one overlay scope per ask, the owner's ids and cancel path underneath.
+  const openUnpin = useCallback(
+    (ask: AppUnpinAsk) => {
+      runCommand(() =>
+        showOverlay((close) => (
+          <AppUnpinFlow
+            target={owner.target}
+            ask={ask}
+            onCheckStatus={() => {
+              close();
+              setOpen({ registration: ask.registration, workload: ask.workload });
+              refreshStatus(ask.registration, ask.workload);
+            }}
+            onClose={close}
+          />
+        )),
+      );
+    },
+    [runCommand, showOverlay, owner.target, refreshStatus],
+  );
+
   return open === null ? (
     <AppsListView
       key={owner.target}
@@ -758,6 +800,7 @@ export function AppsScreenHost({
       onRemoveAsk={openRemove}
       onRestartAsk={openRestart}
       onRollbackAsk={openRollback}
+      onUnpinAsk={openUnpin}
     />
   );
 }

@@ -294,6 +294,11 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > instead. A pin stops the workload from following its tag until the pin is released.
 > After a request, **Check status** shows the requested and synced Git revisions separately,
 > or the workload’s pin alongside its observed image. It does not repeat the write.
+> To release a pin, choose the workload and select **Review the pin…**. The review shows the
+> pinned image and the tag the workload can follow again. **Release the pin** applies only to
+> that workload; Desktop does not remove a pin owned by Git or another manager. If no pin is
+> present, there is nothing to release. After an uncertain response, **Check status** reads
+> the pin and observed image without sending another request to change them.
 > Each Target page also has a Notifications switch backed by its saved native preference;
 > native handler and mounted Shell tests cover saving and reading it back. Each target's pulse
 > is shown natively too: a status dot on the target's card and beside its tab, plus a badge

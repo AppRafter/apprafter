@@ -169,7 +169,7 @@ test('D.5 stays open, and its six read leaves stay actions in it', () => {
 });
 
 /** D.6's shipped leaves: list and per-registration status, logs, a managed forward, and
- *  registration (including the missing-manifest path), removal, restart and rollback. Each
+ *  registration (including the missing-manifest path), removal, restart, rollback and unpin. Each
  *  requires its mounted UI. The slice stays OPEN, so the closed-slice check cannot
  *  hold these; this holds them to their actions until the whole of D.6 ships. */
 const D6_LEAVES = [
@@ -181,6 +181,7 @@ const D6_LEAVES = [
   ['app remove', 'app.remove'],
   ['app restart', 'app.restart'],
   ['app rollback', 'app.rollback'],
+  ['app unpin', 'app.unpin'],
 ] as const;
 
 test('D.6 stays open, and its shipped leaves stay actions in it', () => {

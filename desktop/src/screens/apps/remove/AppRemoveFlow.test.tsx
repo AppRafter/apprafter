@@ -157,8 +157,9 @@ test('confirmed: receipts answer exactly as asked for — requested is not gone,
   await user.type(within(confirm).getByLabelText(/Type web-prod to confirm/), 'web-prod');
   await user.click(within(confirm).getByRole('button', { name: 'Remove application' }));
   // The outcome survives the confirm's close, and says what each registration got — no
-  // disappearance claimed where only a request was accepted.
-  const outcome = await screen.findByRole('dialog', {
+  // disappearance claimed where only a request was accepted. Both dialogs have the same title.
+  await screen.findByText(/Every reviewed registration answered definitively/);
+  const outcome = screen.getByRole('dialog', {
     name: "Remove Argo CD Application 'web-prod'",
   });
   expect(
@@ -200,7 +201,8 @@ test('a stopped run shows the partial change and the untouched tail, and nothing
   });
   await user.type(within(confirm).getByLabelText(/Type web-prod to confirm/), 'web-prod');
   await user.click(within(confirm).getByRole('button', { name: 'Remove application' }));
-  const outcome = await screen.findByRole('dialog', {
+  await screen.findByText(/Never attempted: docs-prod/);
+  const outcome = screen.getByRole('dialog', {
     name: "Remove Argo CD Application 'web-prod'",
   });
   // The keep-data patch's own receipt beside the denied delete: a partial change, never
@@ -250,7 +252,8 @@ test('a run that ends failed keeps the failure up past the confirm’s own settl
   await user.click(within(confirm).getByRole('button', { name: 'Remove application' }));
   // The inner confirm closes itself after the run; the failure stays, and this overlay —
   // with it the facts above the row whose disappearance it reports — stands.
-  const failure = await screen.findByRole('dialog', {
+  await screen.findByText(/the cluster refused the delete/);
+  const failure = screen.getByRole('dialog', {
     name: "Remove Argo CD Application 'web-prod'",
   });
   expect(within(failure).getByText(/the cluster refused the delete/)).toBeDefined();
