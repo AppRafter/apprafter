@@ -40,7 +40,7 @@ use apprafter_core::rollup::{age_secs, live_problems, LedgerProblem};
 use cli_core::kubectl_cache::process_env;
 use cli_core::style;
 use cli_core::{CliError, Result};
-use serde_json::{json, Value};
+use serde_json::Value;
 use tabled::{Table, Tabled};
 
 use cli_providers::k8s::kubectl::APPRAFTER_CLI_PIN_FIELD_MANAGER;
@@ -4103,7 +4103,8 @@ pub fn rollback(
     // entirely, which it must: it moves the whole bundle, so there is
     // nothing for `--workload` to select and nothing to refuse over.
     if to.is_some() {
-        let target = classify_rollback_target(to.as_deref(), None, &app)?;
+        let target = classify_rollback_target(to.as_deref(), None, &app)
+            .map_err(crate::context::into_cli_error)?;
         if let RollbackTarget::GitRevision(rev) = &target {
             // Site (a): the caller may have named a workload this branch
             // cannot honour. Refuse BEFORE the write rather than
@@ -4173,7 +4174,8 @@ pub fn rollback(
         }
     };
 
-    let target = classify_rollback_target(to.as_deref(), cr.as_ref(), &app)?;
+    let target = classify_rollback_target(to.as_deref(), cr.as_ref(), &app)
+        .map_err(crate::context::into_cli_error)?;
     // Site (b): a BARE `rollback --workload api` whose workload has no
     // retained digest falls through to a Git revision here, and that
     // moves every workload. Nothing the caller typed hints at it — this
@@ -4361,7 +4363,7 @@ pub(crate) fn plan_pin(
     digest: &str,
     scope: BundleScope,
 ) -> Result<PinPlan> {
-    let reference = compose_pin_reference(digest, cr)?;
+    let reference = compose_pin_reference(digest, cr).map_err(crate::context::into_cli_error)?;
     let cr_name = cr
         .pointer("/metadata/name")
         .and_then(Value::as_str)
@@ -5918,227 +5920,26 @@ pub(crate) use apprafter_core::apps::{
     build_kubectl_logs_args, build_kubectl_logs_target, KubectlLogsTarget,
 };
 
-/// Pick the "previous" revision from `status.history`. History
-/// is ordered chronologically (oldest first, newest last) with
-/// monotonically increasing `id`. The previous entry is the
-/// second-to-last; roll back to it.
-///
-/// Returns a string with a lifetime tied to `app` through the
-/// `Value` borrow.
-/// What `apprafter app rollback` was asked to roll back to (ADR 0059).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RollbackTarget {
-    /// An image digest — pin the AppRafter CR to `repo@sha256:…`.
-    Digest(String),
-    /// A Git revision — patch the Argo CD Application's `targetRevision`.
-    GitRevision(String),
-}
+/// The rollback verb's target classification and write documents —
+/// [`classify_rollback_target`], [`pick_previous_revision`],
+/// [`compose_pin_reference`], [`pin_manifest`], [`pin_appears_git_managed`]
+/// and [`rollback_patch_body`] — are the shared core's since WI-1109
+/// (`apprafter_core::apps::rollback`, beside the other app projections),
+/// re-exported here under their canonical names so Desktop resolves the
+/// same verdict and the same bodies from the same rule. The refusals
+/// carry the exact pre-move bytes — the core raises them as
+/// `CoreError::Cli(CliError::Other(…))` and `into_cli_error` unwraps that
+/// unchanged — pinned by this module's own tests and the core's.
+pub(crate) use apprafter_core::apps::rollback::{
+    classify_rollback_target, compose_pin_reference, pin_appears_git_managed, pin_manifest,
+    rollback_patch_body, RollbackTarget,
+};
 
-/// Decide whether `--to` names an image digest or a Git revision, and what a
-/// bare `rollback` means (ADR 0059).
-///
-/// `sha256:<64 lowercase hex>` is a digest; anything else is a Git revision.
-/// A value that carries a colon but is not a well-formed digest is REJECTED
-/// rather than passed through, because Git refnames forbid `:` — letting it
-/// fall through would only defer the same failure to Argo CD, with a worse
-/// message and a reconcile cycle in between.
-///
-/// With no `--to`, the retained digest wins when the CR has one. For a
-/// tag-following application a `targetRevision` rollback provably does not
-/// roll the workload back — that is the whole of D9 — so preferring Git there
-/// would be preferring the known-wrong answer. The presence of
-/// `status.image.previous` is exactly the evidence that the digest has moved.
-///
-/// Pure: `cr` is the AppRafter Application CR, `argo` the Argo CD one.
-pub(crate) fn classify_rollback_target(
-    to: Option<&str>,
-    cr: Option<&Value>,
-    argo: &Value,
-) -> Result<RollbackTarget> {
-    if let Some(raw) = to {
-        let raw = raw.trim();
-        if let Some(hex) = raw.strip_prefix("sha256:") {
-            if !is_canonical_sha256_hex(hex) {
-                return Err(CliError::Other(format!(
-                    "`--to {raw}` is not a canonical digest — expected \
-                     `sha256:` followed by 64 lowercase hex characters."
-                )));
-            }
-            return Ok(RollbackTarget::Digest(raw.to_string()));
-        }
-        if raw.contains(':') {
-            return Err(CliError::Other(format!(
-                "`--to {raw}` is neither an image digest nor a Git revision. \
-                 Image digests are `sha256:<64 hex>`; Git refnames cannot \
-                 contain `:`."
-            )));
-        }
-        return Ok(RollbackTarget::GitRevision(raw.to_string()));
-    }
-
-    if let Some(prev) = cr
-        .and_then(|c| c.pointer("/status/image/previous/resolved"))
-        .and_then(Value::as_str)
-    {
-        return Ok(RollbackTarget::Digest(prev.to_string()));
-    }
-    Ok(RollbackTarget::GitRevision(
-        pick_previous_revision(argo)?.to_string(),
-    ))
-}
-
-/// `true` for exactly 64 lowercase hex characters.
-///
-/// Case matters: OCI digests are canonically lowercase, and an uppercase
-/// variant would be a different string to every registry and to the
-/// operator's own validator, so accepting it here would produce a pin the
-/// operator then rejects.
-fn is_canonical_sha256_hex(hex: &str) -> bool {
-    hex.len() == 64
-        && hex
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-/// Turn whatever the user typed into the full `repo@sha256:…` the operator's
-/// repository-identity guard expects (ADR 0059).
-///
-/// A bare `sha256:…` carries no repository, and the annotation must, so the
-/// repository is recovered from a reference the CR itself already recorded —
-/// `status.image.previous.resolved`, then `status.image.resolved`, then
-/// `status.image.tag`. If the digest matches none of them we error rather
-/// than guess: a guessed repository is how a pin ends up pointing at somebody
-/// else's image.
-pub(crate) fn compose_pin_reference(digest: &str, cr: &Value) -> Result<String> {
-    if digest.contains('@') || !digest.starts_with("sha256:") {
-        // Already a full reference (or something we should not touch).
-        return Ok(digest.to_string());
-    }
-    let image = cr.pointer("/status/image");
-    let candidates = [
-        image
-            .and_then(|i| i.pointer("/previous/resolved"))
-            .and_then(Value::as_str),
-        image
-            .and_then(|i| i.get("resolved"))
-            .and_then(Value::as_str),
-        image.and_then(|i| i.get("tag")).and_then(Value::as_str),
-    ];
-    for c in candidates.into_iter().flatten() {
-        if let Some(repo) = reference_repository(c) {
-            return Ok(format!("{repo}@{digest}"));
-        }
-    }
-    Err(CliError::Other(format!(
-        "cannot tell which repository `{digest}` belongs to — the application \
-         has recorded no resolved image yet. Pass the full reference \
-         (`--to <repo>@{digest}`)."
-    )))
-}
-
-/// The `repo` part of `repo@sha256:…` or `repo:tag`.
-fn reference_repository(reference: &str) -> Option<&str> {
-    if let Some((repo, _)) = reference.split_once('@') {
-        return Some(repo);
-    }
-    // `:` is only a tag separator when it comes after the last `/` — a
-    // registry host may carry a port (`localhost:5000/x`).
-    let last_slash = reference.rfind('/').map_or(0, |i| i + 1);
-    match reference[last_slash..].rfind(':') {
-        Some(i) => Some(&reference[..last_slash + i]),
-        None => Some(reference),
-    }
-}
-
-/// The SSA body that places (or, with `pin: None`, removes) the pin.
-///
-/// Carries NOTHING but the two annotations, which is what makes un-pinning
-/// work: server-side apply prunes the keys this manager owns and no longer
-/// lists. A body that also named a spec field would make `unpin` delete that
-/// field too — the 2.10 egress defect at a new address.
-pub(crate) fn pin_manifest(
-    name: &str,
-    namespace: &str,
-    pin: Option<(&str, &str)>,
-) -> serde_json::Value {
-    let mut annotations = serde_json::Map::new();
-    if let Some((reference, at)) = pin {
-        annotations.insert("apprafter.io/image-pin".into(), json!(reference));
-        annotations.insert("apprafter.io/image-pinned-at".into(), json!(at));
-    }
-    json!({
-        "apiVersion": "apprafter.io/v1alpha1",
-        "kind": "Application",
-        "metadata": {
-            "name": name,
-            "namespace": namespace,
-            "annotations": Value::Object(annotations),
-        },
-    })
-}
-
-/// `true` when an Argo-CD-shaped field manager already owns the pin
-/// annotation on this CR (ADR 0059).
-///
-/// If the user's own manifest declares the annotation then Git owns it, the
-/// next sync reverts our write, and reporting success would be a lie. Refuse
-/// instead. Same shape as `platform::egress_field_appears_git_managed`, and
-/// for the same reason.
-pub(crate) fn pin_appears_git_managed(cr: &Value) -> bool {
-    let Some(entries) = cr
-        .pointer("/metadata/managedFields")
-        .and_then(Value::as_array)
-    else {
-        return false;
-    };
-    entries.iter().any(|e| {
-        let manager = e.get("manager").and_then(Value::as_str).unwrap_or("");
-        let is_argo = manager.contains("argocd")
-            || manager.contains("argo-cd")
-            || manager.contains("application-controller");
-        is_argo
-            && e.pointer("/fieldsV1/f:metadata/f:annotations/f:apprafter.io~1image-pin")
-                .is_some()
-    })
-}
-
-/// The Git-revision rollback patch body.
-///
-/// Built with `json!` rather than `format!`: the old hand-spliced string
-/// produced malformed JSON for any revision containing a quote or a
-/// backslash, and a patch body is not a place to discover that.
-pub(crate) fn rollback_patch_body(revision: &str) -> String {
-    json!({ "spec": { "source": { "targetRevision": revision } } }).to_string()
-}
-
-pub(crate) fn pick_previous_revision(app: &Value) -> Result<&str> {
-    let history = app
-        .pointer("/status/history")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            CliError::Other(
-                "Application status.history is empty — no previous revision to roll back to. \
-                 Pass `--to <rev>` explicitly."
-                    .into(),
-            )
-        })?;
-    if history.len() < 2 {
-        return Err(CliError::Other(format!(
-            "Application status.history contains {} entry — not enough to roll back to a \
-             previous revision. Pass `--to <rev>` explicitly.",
-            history.len()
-        )));
-    }
-    history[history.len() - 2]
-        .get("revision")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            CliError::Other(
-                "Previous status.history entry does not carry a `revision` field — corrupt CR?"
-                    .into(),
-            )
-        })
-}
+/// The previous-revision pick has no production caller left in the CLI —
+/// the moved [`classify_rollback_target`] consumes it internally — but this
+/// module's own tests still pin its verdicts against the shared copy.
+#[cfg(test)]
+pub(crate) use apprafter_core::apps::rollback::pick_previous_revision;
 
 /// Build the Argo CD `Application` CR manifest. Pure fn
 /// — tests cover the shape exhaustively without a cluster.
@@ -6986,6 +6787,7 @@ pub(crate) fn format_recommendation_line(cr: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn normalise_git_url_strips_dotgit_suffix() {

@@ -2332,3 +2332,14 @@ mod remove_tests;
 // way. Kept as its own hunk below `remove` so it reviews and merges
 // separately from it (the remove executor stays untouched).
 pub mod restart;
+
+// D.6 Rollback/unpin (WI-1109): the shared rollback TARGET selection and the
+// narrowly scoped WRITE documents — the CLI's `app rollback`/`app unpin`
+// target classification (digest pin vs Git `targetRevision`, ADR 0059), the
+// previous-revision pick, the pin reference composition, the two-annotation
+// pin SSA body (empty for unpin), the Git-revision merge patch and the
+// git-ownership guard. The prompts, success lines and scope vetting stay the
+// CLI's; the refusal strings move wrapped as `CliError::Other` so the
+// recorded sessions replay byte-for-byte. Kept as its own hunk below
+// `restart` so it reviews and merges separately from it.
+pub mod rollback;
