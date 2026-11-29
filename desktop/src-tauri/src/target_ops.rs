@@ -65,6 +65,15 @@ pub use app_open::start_app_open;
 mod app_add;
 pub use app_add::{start_app_add_prepare, AppAddForm, AppAddFormRefusal, AppAddPrepared};
 
+// D.6 (WI-1087): the Add wizard's LOCAL scaffold confirmation — Core's own
+// apps::scaffold plan/generate as one held plan in the existing operation
+// manager, native-only, independent from the cluster registration.
+mod app_scaffold;
+pub use app_scaffold::{
+    plan_local_scaffold, scaffold_runtime_suggestions, HeldLocalScaffold, LocalScaffoldArgs,
+    LocalScaffoldPlanned, LocalScaffoldRefusal,
+};
+
 /// A report as the page receives it. A derived `Serialize` with string keys cannot fail; if it
 /// ever did, the panic is the operation's `internal` error.
 fn to_json<T: Serialize>(value: &T) -> serde_json::Value {
@@ -170,6 +179,13 @@ fn typed_key_path(shell: &Shell, path: &str) -> Result<PathBuf, DesktopError> {
     } else {
         Err(DesktopError::RelativePath { path: path.into() })
     }
+}
+
+/// A folder path the page sends (the Add wizard's selected checkout): the same
+/// typed-path rule as [`typed_key_path`] — `~/` expanded against the context's home,
+/// refused unless absolute, for the same reason.
+pub(crate) fn typed_folder(shell: &Shell, path: &str) -> Result<PathBuf, DesktopError> {
+    typed_key_path(shell, path)
 }
 
 /// Bounded by the core: the probes run concurrently, each killed after 5 s (R14) — and, the
