@@ -184,6 +184,11 @@ describe('each function sends its command with camelCase arguments', () => {
       'app_status',
       { target: 'prod-eu', registration: 'web-prod', workload: 'web', readId: 11 },
     ],
+    addSourceInspect: [
+      () => api.addSourceInspect('/picked/repo', 'origin', 12),
+      'add_source_inspect',
+      { path: '/picked/repo', remote: 'origin', readId: 12 },
+    ],
     readCancel: [() => api.readCancel(7), 'read_cancel', { readId: 7 }],
     opStartNodeStatus: [
       () => api.opStartNodeStatus('prod-eu'),

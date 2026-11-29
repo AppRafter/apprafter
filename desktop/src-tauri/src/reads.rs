@@ -35,11 +35,12 @@ use chrono::DateTime;
 use apprafter_core::apps::{AppListRow, NamedRegistration};
 use apprafter_core::cancel::CancellationToken;
 use apprafter_core::context::Context;
-use apprafter_core::error::CoreError;
+use apprafter_core::error::{CoreError, CoreResult};
 use apprafter_core::platform::PlatformReport;
 use apprafter_core::status::StatusReport;
 use apprafter_core::target_ref::TargetRef;
 use apprafter_core::top::TopRead;
+use apprafter_desktop_ipc::{AddSourceManifest, AddSourceRead, ManifestReadUnavailable};
 
 use crate::access_cell::BorrowError;
 use crate::access_pool::{AccessLease, AccessPool};
@@ -74,6 +75,19 @@ pub enum ReadKind {
         registration: String,
         /// The optional workload drill-in pick.
         workload: Option<String>,
+    },
+    /// The Add wizard's ONE local source inspection (D.6, WI-1081): the explicitly
+    /// chosen folder and its remote name, carried in the kind itself — the identity
+    /// is the payload, so only an identical (folder, remote) pair coalesces onto
+    /// one run. The read is local: no cluster target is named (the path IS the
+    /// coalescing key's target half), no access pool is opened, and Core's two
+    /// local reads answer before anything cluster-shaped is asked.
+    AddSource {
+        /// The user's chosen checkout: an absolute path to an existing directory.
+        path: String,
+        /// The caller's explicit remote name (the CLI's `--remote`, `origin` by
+        /// default): only that remote is asked.
+        remote: String,
     },
 }
 
@@ -111,6 +125,11 @@ pub enum ReadAnswer {
     /// answered, nothing there), never a transport failure and never a fabricated
     /// empty status.
     AppStatus(NamedRegistration),
+    /// The Add wizard's one local source inspection (D.6, WI-1081): the two
+    /// core reads' separate answers for the chosen folder — Git beside manifest,
+    /// an unrunnable half beside a run one, never folded into each other and
+    /// never a cluster answer.
+    AddSource(AddSourceRead),
 }
 
 /// The dispatch seam the read registry runs reads through: one target's read of one
@@ -135,7 +154,10 @@ pub trait Dispatcher: Send + Sync + 'static {
 
 /// The real dispatch: Core's own read APIs over the shell's own context — its target
 /// store, its runtime dir, its `VaultAccess` (so a locked store answers the way the
-/// store answers, never a desktop-side guess).
+/// store answers, never a desktop-side guess). `tools` is the shell's tool search
+/// path: the cluster reads never resolve a tool, and the one local read that does
+/// (the Add-source inspection, WI-1081) asks `tools` for it on its own worker
+/// thread — the same seam the toolchain runs through ([`crate::app::Shell::tool_context`]).
 pub struct CoreReads {
     ctx: Context,
     /// The instant a status read reports, sampled once per read, before it (the
@@ -148,17 +170,73 @@ pub struct CoreReads {
     /// for the overlapping reads, opened through Core's own opener on the slot's own
     /// worker, gone with the last active read.
     pool: AccessPool,
+    /// The shell's tool search path (WI-1081): `git` and `cue` resolve through it,
+    /// on the read's own worker thread — never the process `PATH`, never an
+    /// environment read of the read's own.
+    tools: crate::env::ToolSearchPath,
 }
 
 impl CoreReads {
     /// The adapter over `ctx`, with `now` the epoch-milliseconds instant source
-    /// for status reads.
+    /// for status reads. No tool search path: the mounted fixture harnesses build
+    /// this form, and its Add-source inspection honestly answers every tool as
+    /// unavailable rather than touching the process environment.
     pub fn new(ctx: Context, now: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        CoreReads::with_tools(ctx, now, crate::env::ToolSearchPath::known(Default::default(), apprafter_core::PathSource::Explicit))
+    }
+
+    /// [`Self::new`], with the shell's tool search path — the production
+    /// constructor (WI-1081): the local source inspection resolves `git` and
+    /// `cue` through it, on the read's own worker thread, the way the
+    /// toolchain resolves them ([`crate::app::Shell::tool_context`]).
+    pub fn with_tools(
+        ctx: Context,
+        now: Arc<dyn Fn() -> u64 + Send + Sync>,
+        tools: crate::env::ToolSearchPath,
+    ) -> Self {
         CoreReads {
             pool: AccessPool::new(ctx.clone()),
             ctx,
             now,
+            tools,
         }
+    }
+
+    /// The Add wizard's one local source inspection (D.6, WI-1081): Core's own
+    /// `checkout_source` and `read_selected_manifest` over this process's
+    /// context — the explicitly chosen folder, never the process cwd; no named
+    /// target, no shared-access open, no cluster anywhere. `cancel` is the
+    /// registry run's own token: a trip in either read is the read's
+    /// `Cancelled`, and it retires the whole answer.
+    ///
+    /// The halves move separately: a git that cannot run is the Git half's own
+    /// typed `unavailable`, and a manifest read that cannot run at all (a
+    /// missing `cue`, an unusable selection, an unusable folder) is the
+    /// manifest half's own typed `unavailable` — neither erases the other
+    /// half's observed facts. Only a cancelled read refuses the whole answer.
+    fn add_source(
+        &self,
+        path: &str,
+        remote: &str,
+        cancel: &CancellationToken,
+    ) -> CoreResult<AddSourceRead> {
+        // The tools are the shell's search path, asked on this read's own worker
+        // thread — the same wait the toolchain's context makes (at most the
+        // path probe's bound), never the process environment of this read.
+        let (search_path, source) = self.tools.get();
+        let ctx = self.ctx.clone().with_tool_search_path(search_path, source);
+        let checkout = std::path::Path::new(path);
+        let git = apprafter_core::apps::source::checkout_source(
+            &ctx,
+            checkout,
+            remote,
+            apprafter_core::apps::source::GIT_READ_TIMEOUT,
+            cancel,
+        )?;
+        let manifest = manifest_half(
+            apprafter_core::apps::manifest_source::read_selected_manifest(&ctx, cancel, checkout),
+        )?;
+        Ok(AddSourceRead { git, manifest })
     }
 
     /// The target's shared access for this read: one coalesced open, this caller's
@@ -187,6 +265,29 @@ impl CoreReads {
 /// The shared borrow or the shared error, as the caller holds it.
 type SharedAccess = Result<AccessLease, Arc<CoreError>>;
 
+/// The manifest read's `Err`, kept apart as the half's own unavailable why —
+/// never a verdict about the manifest, never the other half's eraser. A cancel
+/// is never a why: it retires the whole answer. Anything outside the read's
+/// own three refusals stays the whole read's error, never a mislabeled half.
+fn manifest_half(
+    result: CoreResult<apprafter_core::apps::manifest_source::SelectedManifestRead>,
+) -> CoreResult<AddSourceManifest> {
+    match result {
+        Ok(read) => Ok(AddSourceManifest::Read(read)),
+        Err(CoreError::Cancelled) => Err(CoreError::Cancelled),
+        Err(CoreError::Cli(cli_core::CliError::CueNotFound)) => Ok(
+            AddSourceManifest::Unavailable(ManifestReadUnavailable::NoCue),
+        ),
+        Err(CoreError::Cli(cli_core::CliError::Io(_))) => Ok(
+            AddSourceManifest::Unavailable(ManifestReadUnavailable::UnreadableFolder),
+        ),
+        Err(CoreError::Cli(cli_core::CliError::Other(_))) => Ok(
+            AddSourceManifest::Unavailable(ManifestReadUnavailable::InvalidSelection),
+        ),
+        Err(other) => Err(other),
+    }
+}
+
 impl Dispatcher for CoreReads {
     fn read(
         &self,
@@ -194,10 +295,20 @@ impl Dispatcher for CoreReads {
         kind: ReadKind,
         cancel: &CancellationToken,
     ) -> Result<ReadAnswer, Arc<CoreError>> {
-        // The named-target guard, for every kind, before anything else runs: the
-        // target must exist in the store now, and a vanished one is Core's own
-        // `TargetNotFound` naming what is available. The pool never opens for a
-        // target the store does not contain.
+        // The Add-source inspection runs FIRST and wholly local: the explicitly
+        // chosen folder is the coalescing key's target half, never a store target
+        // — no named-target guard, no shared-access open, no cluster reach. Core's
+        // own two local reads answer here, before anything cluster-shaped runs.
+        if let ReadKind::AddSource { path, remote } = kind {
+            return self
+                .add_source(&path, &remote, cancel)
+                .map(ReadAnswer::AddSource)
+                .map_err(Arc::new);
+        }
+        // The named-target guard, for every cluster kind, before anything else
+        // runs: the target must exist in the store now, and a vanished one is
+        // Core's own `TargetNotFound` naming what is available. The pool never
+        // opens for a target the store does not contain.
         let target = TargetRef::named(&self.ctx, target).map_err(Arc::new)?;
         match kind {
             ReadKind::Status => {
@@ -268,6 +379,14 @@ impl Dispatcher for CoreReads {
                 .map(ReadAnswer::AppStatus)
                 .map_err(Arc::new)
             }
+            // Unreachable: the Add-source inspection (WI-1081) answered above,
+            // wholly local, before any cluster access. The arm keeps the match
+            // total without inventing an answer or opening anything.
+            ReadKind::AddSource { .. } => Err(Arc::new(CoreError::from(
+                cli_core::CliError::Other(
+                    "the local source inspection never reaches the cluster dispatcher".into(),
+                ),
+            ))),
         }
     }
 

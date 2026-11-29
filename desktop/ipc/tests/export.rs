@@ -73,16 +73,16 @@ use apprafter_core::{
     ActivePointerChange, ChangeAction, CoreError, Outcome, PathSource, PlanClass, PlannedChange,
 };
 use apprafter_desktop_ipc::{
-    errors, AppInfo, AuthInfo, AuthMethod, AuthOutcome, AutoLock, CancelledBy, CatalogueSourceArg,
-    CheckGap, DraftId, GapReason, Gesture, InboxId, InboxItem, InboxKind, LiveRead, LockOffPlan,
-    LockOnPlan, LockReason, LockSectionInfo, LockState, Navigate, NavigationSection,
-    NoticePermission, NoticePermissionIntroduction, NoticePermissionOutcome, NotifierInfo,
-    NotifierState, OpEvent, OpId, OpState, OpSummary, Os, OutputStream, PlanView, Quitting, ReadId,
-    Refresh, SecretsInfo, SessionEvents, Settings, Subscribed, SubscriptionId, TargetAddArgs,
-    TargetPulse, Theme, TokenVerified, TrayCapability, TrayCloseNotice, TrayInfo, TrayNoticeChoice,
-    TrayNoticeRegistration, UiError, UnavailableReason, WindowVisibility, ALLOWED_WHILE_LOCKED,
-    COMMANDS, INBOX_CHANGED, LOCK_CHANGED, NAVIGATE, PULSE_CHANGED, QUITTING, STORE_CHANGED,
-    TRAY_CHANGED, WINDOW_VISIBILITY,
+    errors, AddSourceManifest, AddSourceRead, AppInfo, AuthInfo, AuthMethod, AuthOutcome, AutoLock,
+    CancelledBy, CatalogueSourceArg, CheckGap, DraftId, GapReason, Gesture, InboxId, InboxItem,
+    InboxKind, LiveRead, LockOffPlan, LockOnPlan, LockReason, LockSectionInfo, LockState, Navigate,
+    NavigationSection, NoticePermission, NoticePermissionIntroduction, NoticePermissionOutcome,
+    NotifierInfo, NotifierState, OpEvent, OpId, OpState, OpSummary, Os, OutputStream, PlanView,
+    Quitting, ReadId, Refresh, SecretsInfo, SessionEvents, Settings, Subscribed, SubscriptionId,
+    TargetAddArgs, TargetPulse, Theme, TokenVerified, TrayCapability, TrayCloseNotice, TrayInfo,
+    TrayNoticeChoice, TrayNoticeRegistration, UiError, UnavailableReason, WindowVisibility,
+    ALLOWED_WHILE_LOCKED, COMMANDS, INBOX_CHANGED, LOCK_CHANGED, NAVIGATE, PULSE_CHANGED,
+    QUITTING, STORE_CHANGED, TRAY_CHANGED, WINDOW_VISIBILITY,
 };
 use cli_core::Tier;
 use ts_rs::TS;
@@ -214,7 +214,9 @@ fn preview_d5_bindings_manifest() {
     // app list (WI-1053) and the app status (WI-1057) — 62 / 13. The app-logs
     // operation (WI-1065) adds one more unlocked-only command — 63 / 13. The
     // app-open operation (WI-1070) adds one more unlocked-only command — 64 / 13.
-    assert_eq!(COMMANDS.len(), 64);
+    // The Add wizard's one local source inspection (WI-1081) adds one more
+    // unlocked-only command — 65 / 13.
+    assert_eq!(COMMANDS.len(), 65);
     assert_eq!(ALLOWED_WHILE_LOCKED.len(), 13);
     assert!(COMMANDS.contains(&"app_list") && !ALLOWED_WHILE_LOCKED.contains(&"app_list"));
     assert!(COMMANDS.contains(&"app_status") && !ALLOWED_WHILE_LOCKED.contains(&"app_status"));
@@ -225,6 +227,10 @@ fn preview_d5_bindings_manifest() {
     assert!(
         COMMANDS.contains(&"op_start_app_open")
             && !ALLOWED_WHILE_LOCKED.contains(&"op_start_app_open")
+    );
+    assert!(
+        COMMANDS.contains(&"add_source_inspect")
+            && !ALLOWED_WHILE_LOCKED.contains(&"add_source_inspect")
     );
     for name in [
         "AppListRow.ts",
@@ -256,6 +262,17 @@ fn preview_d5_bindings_manifest() {
         "ServiceInfo.ts",
         "OpenReady.ts",
         "UnhealthyAck.ts",
+        // WI-1081: the local source inspection's report and its dependency
+        // closure — the two halves and everything they carry.
+        "AddSourceRead.ts",
+        "AddSourceManifest.ts",
+        "ManifestReadUnavailable.ts",
+        "CheckoutSource.ts",
+        "SourceSuggestion.ts",
+        "SourceUnavailable.ts",
+        "SelectedManifestRead.ts",
+        "UnreadableWhy.ts",
+        "ManifestFacts.ts",
     ] {
         assert!(files2.contains(Path::new(name)), "{name} missing");
     }
@@ -864,9 +881,9 @@ fn export_tray_commands_selective() {
     );
 
     // The source of truth agrees: the crate's own registry is exactly the
-    // render's, and nothing else moved. WI-1070's app-open operation made
-    // it sixty-four.
-    assert_eq!(COMMANDS.len(), 64, "{COMMANDS:?}");
+    // render's, and nothing else moved. WI-1081's local source inspection
+    // made it sixty-five.
+    assert_eq!(COMMANDS.len(), 65, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -1070,9 +1087,9 @@ fn export_notice_readiness_selective() {
     );
 
     // The source of truth agrees: the crate's own registry is exactly the
-    // render's, and nothing else moved. WI-1070's app-open operation made
-    // it sixty-four.
-    assert_eq!(COMMANDS.len(), 64, "{COMMANDS:?}");
+    // render's, and nothing else moved. WI-1081's local source inspection
+    // made it sixty-five.
+    assert_eq!(COMMANDS.len(), 65, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -1194,6 +1211,12 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         // and the typed unhealthy acknowledgment is rooted because the command's
         // arguments carry it while no exported type references it.
         AppListRow, LiveRead<NamedRegistration>, NamedRegistration, AppLogs, AppOpen, UnhealthyAck,
+        // WI-1081 roots the Add wizard's one local source inspection beside them:
+        // the report's two halves (Git beside manifest), whose dependency closures
+        // (CheckoutSource, SourceSuggestion, SourceUnavailable, SelectedManifestRead,
+        // UnreadableWhy, ManifestFacts, ManifestReadUnavailable) render each into
+        // their own file.
+        AddSourceRead, AddSourceManifest,
         Outcome<NodeStatus>, NodeStatus, ClusterReach, Health, StatusReport, TopRead,
         PlatformReport, Line, LineView, NotifierState, NotifierInfo, TargetPulse, InboxId,
         InboxKind, GapReason, CheckGap, InboxItem, NavigationSection, WindowVisibility, Navigate,

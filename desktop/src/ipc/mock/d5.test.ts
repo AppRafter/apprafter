@@ -457,6 +457,117 @@ describe('the node status read', () => {
   });
 });
 
+// The D.6 Add-source inspection (WI-1081): the chosen folder and its optional
+// remote select the answer, Git beside manifest and the partial shapes among
+// them, the whole report genuinely cancellable while held — the same held
+// live-read machinery, answered about no cluster.
+describe('the add-source inspection', () => {
+  test('answers the demo checkout with both halves side by side', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const read = await api.addSourceInspect('/picked/landing', 'origin', 60);
+    expect(read).toEqual({
+      git: {
+        suggestion: {
+          repoUrl: 'https://git.example/acme/landing',
+          name: 'landing',
+          revision: 'main',
+          detachedHead: false,
+          relativePath: '/',
+        },
+      },
+      manifest: {
+        read: { kind: 'facts', namespace: 'web', environments: ['prod', 'staging'] },
+      },
+    });
+    // The whole report — no reach, no receipt: it answered about a folder.
+    expect(Object.keys(read).sort()).toEqual(['git', 'manifest']);
+    expect(mockD5State().trace).toContainEqual({ kind: 'add-source', id: '60' });
+  });
+
+  test('a null remote is Rust’s origin default, carried as null on the invoke', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    await api.addSourceInspect('/picked/landing', null, 61);
+    expect(mockD5State().trace).toContainEqual({ kind: 'add-source', id: '61' });
+  });
+
+  test('a missing cue tool cannot erase the observed git facts', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const read = await api.addSourceInspect('/picked/landing/no-cue', null, 62);
+    expect(read.git).toEqual({
+      suggestion: {
+        repoUrl: 'https://git.example/acme/landing',
+        name: 'landing',
+        revision: 'main',
+        detachedHead: false,
+        relativePath: '/',
+      },
+    });
+    expect(read.manifest).toEqual({ unavailable: { kind: 'no_cue' } });
+  });
+
+  test('a missing git leaves the manifest’s own scaffold verdict whole', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const read = await api.addSourceInspect('/picked/no-git', null, 63);
+    expect(read.git).toEqual({ unavailable: { kind: 'no_git' } });
+    expect(read.manifest).toEqual({ read: { kind: 'missing' } });
+  });
+
+  test('a malformed shape refuses as its arguments and fabricates no call', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    // The folder is the read's identity: without it nothing runs, and the
+    // remote and id, when present, are a name and a safe integer.
+    await expect(api.addSourceInspect('', null, 64)).rejects.toMatchObject({
+      command: 'add_source_inspect',
+    });
+    await expect(api.addSourceInspect('/picked', 7 as unknown as string, 64)).rejects.toMatchObject(
+      { command: 'add_source_inspect' },
+    );
+    await expect(api.addSourceInspect('/picked', null, 1.5)).rejects.toMatchObject({
+      command: 'add_source_inspect',
+    });
+    expect(mockD5State().trace.filter((entry) => entry.kind === 'add-source')).toEqual([]);
+    expect(mockD5State().pendingReads.size).toBe(0);
+    // The well-formed read with the same id works — nothing was reserved.
+    await api.addSourceInspect('/picked/landing', null, 64);
+    expect(mockD5State().trace).toContainEqual({ kind: 'add-source', id: '64' });
+  });
+
+  test('read_cancel trips the held inspection, and the lock cancels it too', async () => {
+    installMockIpc({ opDelayMs: 0, holdReads: ['add-source'] });
+    await api.unlock();
+    const pending = api.addSourceInspect('/picked/landing', null, 65);
+    await api.readCancel(65);
+    const error = await refused(() => pending);
+    expect(error.error.code).toBe('apprafter::op::cancelled');
+    expect(mockD5State().pendingReads.has(65)).toBe(false);
+    // The lock's sweep is the same machinery: every in-flight read goes, and no
+    // half of an answer crosses after it.
+    const held = api.addSourceInspect('/picked/landing', null, 66);
+    await api.lockNow();
+    const locked = await refused(() => held);
+    expect(locked.error.code).toBe('apprafter::op::cancelled');
+    expect(mockD5State().pendingReads.size).toBe(0);
+  });
+
+  test('a duplicate active id is refused without replacing the original', async () => {
+    installMockIpc({ opDelayMs: 0, holdReads: ['add-source'] });
+    await api.unlock();
+    const first = api.addSourceInspect('/picked/landing', null, 67);
+    const second = refused(() => api.addSourceInspect('/picked/landing', null, 67));
+    const duplicate = await second;
+    expect(duplicate.error.code).toBe('apprafter::desktop::internal');
+    expect(mockD5State().pendingReads.has(67)).toBe(true);
+    await api.readCancel(67);
+    const error = await refused(() => first);
+    expect(error.error.code).toBe('apprafter::op::cancelled');
+  });
+});
+
 // The D.6 app-logs operation (WI-1065), over the existing operation lifecycle: a
 // finite read (the default `tail: -1`) streams one line per stream and ends
 // completed with its typed `AppLogs`; `--tail=0` honestly streams nothing and is

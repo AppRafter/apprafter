@@ -143,6 +143,11 @@
     // D.6 (WI-1057): one exact named registration's status, with an optional
     // workload pick, in the unlocked main window — the same live-read path.
     "allow-app-status",
+    // D.6 (WI-1081): the Add wizard's one local source inspection — the chosen
+    // folder (and its optional remote) read in the unlocked main window, over
+    // the same live-read path. It answers about no cluster: no new filesystem
+    // permission is granted here, only this one app command.
+    "allow-add-source-inspect",
     // The page gives its own read up; an ended or unknown id is no error.
     "allow-read-cancel",
     // `node status` on one named target: the existing operation lifecycle

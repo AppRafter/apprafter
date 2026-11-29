@@ -154,6 +154,24 @@ pub fn rig_with_tools(settings: Settings, route: Route, tools: ToolSearchPath) -
     rig_on(settings, route, tools, "http://127.0.0.1:9")
 }
 
+/// [`rig_with_tools`], with the shell's ONE registry explicitly allowed to read
+/// this owned store (WI-813): a live read whose tools are the caller's own —
+/// git and cue links in an owned bin dir — answered by the real adapter over
+/// the real registry, the way the started app's registry does when the startup
+/// fence passes.
+pub fn rig_with_tools_live_reads(settings: Settings, tools: ToolSearchPath) -> Rig {
+    rig_on_with(
+        settings,
+        Route::Prompt,
+        tools,
+        "http://127.0.0.1:9",
+        app::ShellExtras {
+            live_read_permission: Some(Ok(())),
+            ..app::ShellExtras::default()
+        },
+    )
+}
+
 /// [`rig`], the provider API at `base_url` (a loopback mock of it).
 // Read by tests/token_secrecy.rs only; the other targets compile this module too.
 #[allow(dead_code)]

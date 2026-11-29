@@ -29,8 +29,8 @@ use apprafter_core::tools::ToolchainReport;
 use apprafter_core::top::TopRead;
 use apprafter_core::{SecretString, UiError};
 use apprafter_desktop_ipc::{
-    AppInfo, CatalogueSourceArg, DraftId, InboxId, InboxItem, LiveRead, LockOffPlan, LockOnPlan,
-    LockSectionInfo, LockState, NoticePermission, NoticePermissionIntroduction,
+    AddSourceRead, AppInfo, CatalogueSourceArg, DraftId, InboxId, InboxItem, LiveRead, LockOffPlan,
+    LockOnPlan, LockSectionInfo, LockState, NoticePermission, NoticePermissionIntroduction,
     NoticePermissionOutcome, NotifierInfo, OpEvent, OpId, OpSummary, PlanView, ReadId, Settings,
     Subscribed, SubscriptionId, TargetAddArgs, Theme, TrayInfo, TrayNoticeChoice,
     TrayNoticeRegistration,
@@ -641,6 +641,24 @@ pub async fn app_status(
 ) -> Result<LiveRead<NamedRegistration>, UiError> {
     on_shell_ui(&shell, move |shell| {
         read_commands::app_status(shell, target, registration, workload, read_id)
+    })
+    .await
+}
+
+/// The Add wizard's one local source inspection (D.6, WI-1081), owned by the
+/// page's `readId`: the chosen folder and its optional remote select the read,
+/// the two halves move back separately (Git beside manifest; an unrunnable
+/// half beside a run one). A cancelled or closed read is the command's error —
+/// never half an answer; no cluster is asked and no reach is reported.
+#[tauri::command]
+pub async fn add_source_inspect(
+    shell: ShellState<'_>,
+    path: String,
+    remote: Option<String>,
+    read_id: ReadId,
+) -> Result<AddSourceRead, UiError> {
+    on_shell_ui(&shell, move |shell| {
+        read_commands::add_source_inspect(shell, path, remote, read_id)
     })
     .await
 }

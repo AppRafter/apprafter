@@ -7,7 +7,10 @@
 //! there is one, and nothing invented when there is not (§4.12: a failed read is an
 //! answer — its Core-classified reach with no report — and only a cancel is the command's
 //! error). `node status` keeps the existing async lifecycle: its typed result is
-//! [`NodeStatusOutcome`]. No reader runs here: these are pure projections of results the
+//! [`NodeStatusOutcome`]. The one read that answers about no cluster at all — the
+//! Add wizard's local source inspection (WI-1081) — is [`AddSourceRead`], a plain
+//! report: its two observations are Core's own typed answers, no reach is invented
+//! for them. No reader runs here: these are pure projections of results the
 //! desktop already has.
 
 use apprafter_core::apps::{AppListRow, NamedRegistration};
@@ -148,6 +151,67 @@ impl LiveRead<NamedRegistration> {
     pub fn from_app_status(result: CoreResult<NamedRegistration>, at: u64) -> CoreResult<Self> {
         projected(result, at, |_| ClusterReach::Reached)
     }
+}
+
+/// The Add wizard's one local source inspection (D.6, WI-1081): the two shipped
+/// core reads' separate answers for the ONE explicitly chosen directory — Git
+/// beside manifest, never folded into each other. A git that cannot run says so
+/// ([`CheckoutSource::Unavailable`]) and leaves the manifest's answer standing; a
+/// manifest whose read cannot run at all says so ([`AddSourceManifest::Unavailable`])
+/// and leaves the Git facts standing. No cluster reach and no receipt ride along:
+/// nothing here answers about a cluster, and the wizard re-asks rather than ages a
+/// stamp. A cancelled or closed read (the page's own id, a lock, a quit) is the
+/// COMMAND's error — no half of an answer crosses after it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct AddSourceRead {
+    /// The checkout's Git facts ([`apprafter_core::apps::source::CheckoutSource`]):
+    /// the suggested repo URL (credential-bearing parts already cut), name,
+    /// revision, detached-head flag and in-repo path — or why no read was possible.
+    /// Absent facts are absent, never guesses.
+    pub git: apprafter_core::apps::source::CheckoutSource,
+    /// The selected project's manifest answer ([`AddSourceManifest`]): the
+    /// namespace and environment picker facts, `missing` (the only scaffold
+    /// verdict), `no_workload` or `unreadable` with its typed why — or why the
+    /// read could not run at all.
+    pub manifest: AddSourceManifest,
+}
+
+/// The manifest half of one Add-source inspection: the read's own typed verdict,
+/// or the reason it could not run at all. The two are kept apart so a missing
+/// `cue` or an unusable selection is never read as a verdict ABOUT the manifest —
+/// and never erases the Git facts that rode in beside it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum AddSourceManifest {
+    /// The read answered — Core's own closed set
+    /// ([`apprafter_core::apps::manifest_source::SelectedManifestRead`]):
+    /// `missing` (and only this) may offer a scaffold, `unreadable` with its
+    /// typed why never may, `no_workload` is present source with nothing to
+    /// prefill, `facts` carries the two picker fields.
+    Read(apprafter_core::apps::manifest_source::SelectedManifestRead),
+    /// The read could not run at all ([`ManifestReadUnavailable`]): a tool or
+    /// selection condition, never a verdict about the manifest.
+    Unavailable(ManifestReadUnavailable),
+}
+
+/// Why the manifest read could not run at all. Closed: each variant is one
+/// step of the read that can refuse before any manifest question is answered —
+/// named for what failed, never the tool's own words, never a path echo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ManifestReadUnavailable {
+    /// `cue` is not on the tool search path — the toolchain's fact (doctor's),
+    /// not the manifest's: a missing tool does not make a missing manifest.
+    NoCue,
+    /// The selection is not an absolute path to an existing directory — the
+    /// caller's input, refused before any manifest question.
+    InvalidSelection,
+    /// The folder or the read's own scratch could not be used on disk.
+    UnreadableFolder,
 }
 
 #[cfg(test)]
@@ -749,6 +813,192 @@ mod tests {
         );
     }
 
+    /// One typed local source inspection (WI-1081): the Git suggestion and the
+    /// manifest facts of one chosen folder, exactly what the two core reads
+    /// answered — nothing rebuilt.
+    fn add_source_read(
+        git: apprafter_core::apps::source::CheckoutSource,
+        manifest: apprafter_core::apps::manifest_source::SelectedManifestRead,
+    ) -> AddSourceRead {
+        AddSourceRead {
+            git,
+            manifest: AddSourceManifest::Read(manifest),
+        }
+    }
+
+    #[test]
+    fn an_add_source_read_moves_its_git_and_manifest_answers_side_by_side() {
+        // The full happy path: the checkout's own suggestion and the manifest's
+        // picker facts, each its own typed answer on the wire.
+        let read = add_source_read(
+            apprafter_core::apps::source::CheckoutSource::Suggestion(
+                apprafter_core::apps::source::SourceSuggestion {
+                    repo_url: Some("https://host.example/acme/landing".into()),
+                    name: Some("landing".into()),
+                    revision: Some("main".into()),
+                    detached_head: false,
+                    relative_path: Some("/".into()),
+                },
+            ),
+            apprafter_core::apps::manifest_source::SelectedManifestRead::Facts(
+                apprafter_core::apps::manifest_source::ManifestFacts {
+                    namespace: Some("web".into()),
+                    environments: vec!["prod".into(), "staging".into()],
+                },
+            ),
+        );
+        let v = serde_json::to_value(&read).unwrap();
+        // Git's half: the credential-cut URL, the derived name, the branch, the path.
+        assert_eq!(
+            v["git"],
+            json!({
+                "suggestion": {
+                    "repoUrl": "https://host.example/acme/landing",
+                    "name": "landing",
+                    "revision": "main",
+                    "detachedHead": false,
+                    "relativePath": "/",
+                }
+            }),
+            "{v}"
+        );
+        // The manifest's half: the namespace preselect and the sorted environment
+        // options — the only two picker facts the wizard prefills from — under the
+        // half's own `read` tag.
+        assert_eq!(
+            v["manifest"],
+            json!({
+                "read": {
+                    "kind": "facts",
+                    "namespace": "web",
+                    "environments": ["prod", "staging"],
+                }
+            }),
+            "{v}"
+        );
+        // The report carries exactly the two observations — no reach, no receipt.
+        let keys: BTreeSet<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, BTreeSet::from(["git", "manifest"]), "{v}");
+    }
+
+    #[test]
+    fn missing_git_does_not_hide_a_valid_manifest_and_unreadable_cue_does_not_erase_git_facts() {
+        // Git cannot run (no binary on the tool search path): the git half says so,
+        // and the manifest's valid answer stands beside it — whole, never folded in.
+        let read = add_source_read(
+            apprafter_core::apps::source::CheckoutSource::Unavailable(
+                apprafter_core::apps::source::SourceUnavailable::NoGit,
+            ),
+            apprafter_core::apps::manifest_source::SelectedManifestRead::Facts(
+                apprafter_core::apps::manifest_source::ManifestFacts {
+                    namespace: None,
+                    environments: Vec::new(),
+                },
+            ),
+        );
+        let v = serde_json::to_value(&read).unwrap();
+        assert_eq!(v["git"], json!({ "unavailable": { "kind": "no_git" } }), "{v}");
+        // EMPTY IS BASE-ONLY: no environments declared is a successful read.
+        assert_eq!(
+            v["manifest"],
+            json!({ "read": { "kind": "facts", "namespace": null, "environments": [] } }),
+            "{v}"
+        );
+        // CUE ran and refused the manifest: the git facts that were already
+        // detected stand, the manifest's why is its own typed refusal.
+        let read = add_source_read(
+            apprafter_core::apps::source::CheckoutSource::Suggestion(
+                apprafter_core::apps::source::SourceSuggestion {
+                    repo_url: Some("https://host.example/acme/landing".into()),
+                    name: Some("landing".into()),
+                    revision: None,
+                    detached_head: true,
+                    relative_path: Some("/services/api".into()),
+                },
+            ),
+            apprafter_core::apps::manifest_source::SelectedManifestRead::Unreadable {
+                why: apprafter_core::apps::manifest_source::UnreadableWhy::CueFailed,
+            },
+        );
+        let v = serde_json::to_value(&read).unwrap();
+        assert_eq!(
+            v["git"]["suggestion"]["detachedHead"],
+            json!(true),
+            "the detached-head fact survives: {v}"
+        );
+        assert_eq!(
+            v["manifest"],
+            json!({ "read": { "kind": "unreadable", "why": "cue_failed" } }),
+            "{v}"
+        );
+    }
+
+    /// The manifest read could not run at all: the half says so without a
+    /// verdict, and the Git answer beside it stays whole (WI-1081).
+    #[test]
+    fn an_unrunnable_manifest_read_is_an_unavailable_half_not_a_verdict() {
+        let git = apprafter_core::apps::source::CheckoutSource::Suggestion(
+            apprafter_core::apps::source::SourceSuggestion {
+                repo_url: Some("https://host.example/acme/landing".into()),
+                name: Some("landing".into()),
+                revision: Some("main".into()),
+                detached_head: false,
+                relative_path: Some("/".into()),
+            },
+        );
+        let read = AddSourceRead {
+            git,
+            manifest: AddSourceManifest::Unavailable(ManifestReadUnavailable::NoCue),
+        };
+        let v = serde_json::to_value(&read).unwrap();
+        // The tool's fact, tagged its own — no manifest verdict is invented.
+        assert_eq!(
+            v["manifest"],
+            json!({ "unavailable": { "kind": "no_cue" } }),
+            "{v}"
+        );
+        // The detected Git facts stand beside it, untouched.
+        assert_eq!(
+            v["git"]["suggestion"]["repoUrl"],
+            json!("https://host.example/acme/landing"),
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn only_a_missing_manifest_is_scaffold_material_and_a_present_source_is_not() {
+        let at = |manifest| {
+            serde_json::to_value(&add_source_read(
+                apprafter_core::apps::source::CheckoutSource::Unavailable(
+                    apprafter_core::apps::source::SourceUnavailable::NoGit,
+                ),
+                manifest,
+            ))
+            .unwrap()["manifest"]
+                .clone()
+        };
+        use apprafter_core::apps::manifest_source::SelectedManifestRead;
+        // Missing is the one verdict a client may offer a scaffold on.
+        assert_eq!(
+            at(SelectedManifestRead::Missing),
+            json!({ "read": { "kind": "missing" } })
+        );
+        // A bundle that evaluates but declares no AppRafter workload is present
+        // source: never Missing, never scaffold bait.
+        assert_eq!(
+            at(SelectedManifestRead::NoWorkload),
+            json!({ "read": { "kind": "no_workload" } })
+        );
+        // A detached HEAD is the one revision absence a client says out loud.
+        let v = at(SelectedManifestRead::Facts(
+            apprafter_core::apps::manifest_source::ManifestFacts {
+                namespace: Some("web".into()),
+                environments: vec!["prod".into()],
+            },
+        ));
+        assert_eq!(v["read"]["kind"], json!("facts"), "{v}");
+    }
+
     #[cfg(feature = "ts")]
     #[test]
     fn the_reads_typescript_declarations_keep_numbers_nulls_and_tags() {
@@ -786,7 +1036,26 @@ mod tests {
         let app_row = AppListRow::decl(&cfg);
         assert!(app_row.contains("health: AppListHealth"), "{app_row}");
         assert!(!app_row.contains("health: Health"), "{app_row}");
-        for decl in [&read_id, &envelope, &outcome, &node_status, &swap, &app_row] {
+        // The Add-source inspection's report (WI-1081): its two observations are
+        // fields, not a reach — no ClusterReach slot is invented for a local read.
+        let add_source = AddSourceRead::decl(&cfg);
+        assert!(add_source.contains("git: CheckoutSource"), "{add_source}");
+        assert!(add_source.contains("manifest: AddSourceManifest"), "{add_source}");
+        assert!(!add_source.contains("reach"), "{add_source}");
+        // The manifest half keeps its two arms: a verdict, or an unavailable why.
+        let manifest_half = AddSourceManifest::decl(&cfg);
+        assert!(manifest_half.contains("read"), "{manifest_half}");
+        assert!(manifest_half.contains("unavailable"), "{manifest_half}");
+        for decl in [
+            &read_id,
+            &envelope,
+            &outcome,
+            &node_status,
+            &swap,
+            &app_row,
+            &add_source,
+            &manifest_half,
+        ] {
             assert!(!decl.contains("bigint"), "{decl}");
         }
     }

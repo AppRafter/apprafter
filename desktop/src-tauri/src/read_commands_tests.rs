@@ -25,7 +25,9 @@ use apprafter_core::platform::PlatformReport;
 use apprafter_core::status::{Health, Section, StatusReport, StatusSummary, TargetHeader};
 use apprafter_core::top::TopRead;
 use apprafter_core::{Context, PathSource, UiError};
-use apprafter_desktop_ipc::{InboxId, InboxItem, InboxKind, OpId, OpState, ReadId, Settings};
+use apprafter_desktop_ipc::{
+    AddSourceRead, InboxId, InboxItem, InboxKind, OpId, OpState, ReadId, Settings,
+};
 use serde_json::json;
 
 use crate::app::ShellExtras;
@@ -37,7 +39,7 @@ use crate::read_requests::ReserveError;
 use crate::reads::{Dispatcher, ReadAnswer, ReadKind};
 use crate::settings::SettingsStore;
 
-use super::{app_list, cluster_status, platform_show, read_cancel};
+use super::{add_source_inspect, app_list, cluster_status, platform_show, read_cancel};
 
 #[cfg(test)]
 #[path = "read_commands_node_contact_tests.rs"]
@@ -62,6 +64,12 @@ struct Scripted {
     /// The app status read's typed answer (WI-1057): the whole
     /// `NamedRegistration`, or the one shared error — same shape as `apps`.
     app_status: Mutex<Result<NamedRegistration, Arc<CoreError>>>,
+    /// The Add-source inspection's typed answer (WI-1081): both halves whole,
+    /// or the one shared error — same shape as `apps`.
+    add_source: Mutex<Result<AddSourceRead, Arc<CoreError>>>,
+    /// The last (target, kind) this dispatcher was asked for: the identity
+    /// proof the Add-source tests read.
+    last: Mutex<Option<(String, ReadKind)>>,
 }
 
 impl Scripted {
@@ -72,6 +80,8 @@ impl Scripted {
             checked_at,
             apps: Mutex::new(Ok(Vec::new())),
             app_status: Mutex::new(Ok(NamedRegistration::Missing)),
+            add_source: Mutex::new(Ok(add_source_read())),
+            last: Mutex::new(None),
         }
     }
 
@@ -84,6 +94,15 @@ impl Scripted {
     fn set_app_status(&self, answer: Result<NamedRegistration, Arc<CoreError>>) {
         *self
             .app_status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = answer;
+    }
+
+    /// The Add-source inspection answers `answer`.
+    #[allow(dead_code)]
+    fn set_add_source(&self, answer: Result<AddSourceRead, Arc<CoreError>>) {
+        *self
+            .add_source
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = answer;
     }
@@ -124,6 +143,10 @@ impl Dispatcher for Scripted {
         _cancel: &CancellationToken,
     ) -> Result<ReadAnswer, Arc<CoreError>> {
         self.reads.fetch_add(1, SeqCst);
+        *self
+            .last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((_target.to_string(), kind.clone()));
         self.hold();
         match kind {
             ReadKind::Status => Ok(ReadAnswer::Status {
@@ -150,7 +173,39 @@ impl Dispatcher for Scripted {
                     .clone();
                 Ok(ReadAnswer::AppStatus(answer?))
             }
+            ReadKind::AddSource { .. } => {
+                let answer = self
+                    .add_source
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                Ok(ReadAnswer::AddSource(answer?))
+            }
         }
+    }
+}
+
+/// The fixture's Add-source answer (WI-1081): the two halves' facts, whole — a
+/// Git suggestion beside manifest facts, never folded into one another.
+fn add_source_read() -> AddSourceRead {
+    AddSourceRead {
+        git: apprafter_core::apps::source::CheckoutSource::Suggestion(
+            apprafter_core::apps::source::SourceSuggestion {
+                repo_url: Some("https://host.example/acme/landing".into()),
+                name: Some("landing".into()),
+                revision: Some("main".into()),
+                detached_head: false,
+                relative_path: Some("/".into()),
+            },
+        ),
+        manifest: apprafter_desktop_ipc::AddSourceManifest::Read(
+            apprafter_core::apps::manifest_source::SelectedManifestRead::Facts(
+                apprafter_core::apps::manifest_source::ManifestFacts {
+                    namespace: Some("web".into()),
+                    environments: vec!["prod".into(), "staging".into()],
+                },
+            ),
+        ),
     }
 }
 
@@ -669,6 +724,187 @@ fn d6_command_a_lock_mid_read_cancels_the_app_list_and_never_shows_an_answer() {
     assert_eq!(ui.code.as_deref(), Some(cancelled_code()), "{ui:?}");
     // The fixture's read still unwinds now that the test has its answer.
     rig.scripted.release();
+}
+
+// The D.6 Add-source inspection (WI-1081): the chosen folder and its remote
+// ARE the read's identity, the two halves move whole, and a cancel, a lock or
+// a stale capture retires the whole answer — the same live-read discipline,
+// answered about no cluster at all.
+
+#[test]
+fn d6_command_add_source_moves_both_halves_whole() {
+    let rig = rig(1_000);
+    let id = ReadId(81);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || add_source_inspect(&shell, "/picked/repo".into(), Some("upstream".into()), id)
+    });
+    entered(&rig);
+    rig.scripted.release();
+    let Ok(read) = page.recv_timeout(LONG).expect("the read finished") else {
+        panic!("the inspection refused");
+    };
+    assert_eq!(read, add_source_read(), "{read:?}");
+    // The folder and its remote ARE the kind: only that exact pair coalesces
+    // onto one run, different folders or remotes never share one.
+    let last = rig
+        .scripted
+        .last
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        .expect("the read ran");
+    assert_eq!(last.0, "/picked/repo");
+    assert_eq!(
+        last.1,
+        ReadKind::AddSource {
+            path: "/picked/repo".into(),
+            remote: "upstream".into(),
+        }
+    );
+}
+
+#[test]
+fn d6_command_add_source_without_a_remote_asks_the_cli_default() {
+    let rig = rig(1_000);
+    let id = ReadId(82);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || add_source_inspect(&shell, "/picked/repo".into(), None, id)
+    });
+    entered(&rig);
+    rig.scripted.release();
+    page.recv_timeout(LONG)
+        .expect("the read finished")
+        .expect("the inspection answered");
+    let last = rig
+        .scripted
+        .last
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        .expect("the read ran");
+    assert_eq!(
+        last.1,
+        ReadKind::AddSource {
+            path: "/picked/repo".into(),
+            remote: "origin".into(),
+        },
+        "an omitted remote is the CLI wizard's own default"
+    );
+}
+
+#[test]
+fn d6_command_a_queued_cancel_ends_the_add_source_before_the_registry_sees_it() {
+    let rig = rig(1_000);
+    let id = ReadId(83);
+    reserve_at_dispatch(&rig, id);
+    rig.shell.page_reads.cancel(id);
+    let answer = within("the queued inspection", {
+        let shell = Arc::clone(&rig.shell);
+        move || add_source_inspect(&shell, "/picked/repo".into(), None, id)
+    });
+    let Err(ui) = answer else {
+        panic!("a cancelled inspection answered {answer:?}");
+    };
+    assert_eq!(ui.code.as_deref(), Some(cancelled_code()), "{ui:?}");
+    assert_eq!(
+        rig.scripted.reads.load(SeqCst),
+        0,
+        "the queued cancel never started a read"
+    );
+}
+
+#[test]
+fn d6_command_read_cancel_trips_an_add_source_in_flight() {
+    let rig = rig(1_000);
+    let id = ReadId(84);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || add_source_inspect(&shell, "/picked/repo".into(), None, id)
+    });
+    entered(&rig);
+    // The page's own cancellation, and only its own: the interest goes, the
+    // wait answers the cancel, and no half of an answer crosses.
+    rig.shell.page_reads.cancel(id);
+    let Err(ui) = page.recv_timeout(LONG).expect("the read finished") else {
+        panic!("a cancelled inspection answered");
+    };
+    assert_eq!(ui.code.as_deref(), Some(cancelled_code()), "{ui:?}");
+    rig.scripted.release();
+}
+
+#[test]
+fn d6_command_a_lock_mid_read_cancels_the_add_source_and_never_shows_an_answer() {
+    let rig = rig(1_000);
+    let id = ReadId(85);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || add_source_inspect(&shell, "/picked/repo".into(), None, id)
+    });
+    entered(&rig);
+    // The hook's files-lock act: the foreground class closes, the interest
+    // goes — the local facts are as retired as any cluster read's.
+    rig.shell.reads.close_foreground();
+    let Err(ui) = page.recv_timeout(LONG).expect("the read finished") else {
+        panic!("a closed world answered with local facts");
+    };
+    assert_eq!(ui.code.as_deref(), Some(cancelled_code()), "{ui:?}");
+    rig.scripted.release();
+}
+
+#[test]
+fn d6_command_an_unowned_add_source_id_is_refused_and_runs_nothing() {
+    let rig = rig(1_000);
+    let id = ReadId(86);
+    let answer = add_source_inspect(&rig.shell, "/picked/repo".into(), None, id);
+    let Err(ui) = answer else {
+        panic!("an unowned id answered {answer:?}");
+    };
+    assert_eq!(ui.code.as_deref(), Some(apprafter_desktop_ipc::errors::INTERNAL), "{ui:?}");
+    assert!(
+        ui.message.contains("not an owned read"),
+        "{ui:?}"
+    );
+    assert_eq!(
+        rig.scripted.reads.load(SeqCst),
+        0,
+        "an unowned id never started a read"
+    );
+}
+
+#[test]
+fn d6_command_a_lock_cycle_between_capture_and_reserve_makes_the_add_source_stale() {
+    // The dispatch boundary's own schedule, materialized: the capture, a whole
+    // lock and unlock, then the reservation. The join demands the CAPTURED
+    // stamp under the registry's hold: stale — no read, no facts, the exact
+    // cancelled error even though the app is unlocked again.
+    let rig = rig(1_000);
+    let id = ReadId(87);
+    let stamp = rig.shell.reads.foreground_ticket().expect("admitted");
+    rig.shell.lock_now();
+    rig.shell.unlock().expect("the fake owner unlocked");
+    rig.shell.page_reads.reserve(id, stamp).unwrap();
+    let answer = within("the stale inspection", {
+        let shell = Arc::clone(&rig.shell);
+        move || add_source_inspect(&shell, "/picked/repo".into(), None, id)
+    });
+    let Err(ui) = answer else {
+        panic!("a stale-capture inspection answered {answer:?}");
+    };
+    assert_eq!(ui.code.as_deref(), Some(cancelled_code()), "{ui:?}");
+    assert_eq!(
+        rig.scripted.reads.load(SeqCst),
+        0,
+        "the stale-capture inspection never started"
+    );
+    // The world's CURRENT stamp admits fresh inspections after the cycle.
+    reserve_at_dispatch(&rig, id);
+    rig.shell.page_reads.cancel(id);
 }
 
 /// The fixture's exclusive service key: sixteen ASCII lower-hex bytes, the

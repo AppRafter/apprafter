@@ -32,7 +32,7 @@ use apprafter_core::target_ref::TargetRef;
 use apprafter_core::top::TopRead;
 use apprafter_core::UiError;
 use apprafter_desktop_ipc::errors;
-use apprafter_desktop_ipc::{InboxId, InboxItem, LiveRead, NotifierInfo, ReadId};
+use apprafter_desktop_ipc::{AddSourceRead, InboxId, InboxItem, LiveRead, NotifierInfo, ReadId};
 
 use crate::app::Shell;
 use crate::errors::DesktopError;
@@ -40,6 +40,11 @@ use crate::notifier::service::{NotifierService, ServiceError};
 use crate::read_registry::JoinError;
 use crate::read_runtime::{Answer, Outcome};
 use crate::reads::{ReadAnswer, ReadKind};
+
+/// The remote a source inspection asks when the caller named none: the CLI
+/// wizard's own `--remote` default (WI-1076), so Desktop proposes the same
+/// origin the CLI does.
+const REMOTE_DEFAULT: &str = "origin";
 
 #[cfg(test)]
 #[path = "read_commands_tests.rs"]
@@ -94,13 +99,15 @@ fn closed_or_cancelled(shell: &Shell) -> UiError {
 /// One live read's whole body: claim the dispatch's reservation, join the shell's
 /// registry, attach the page's cancellation to the interest, wait on this blocking
 /// thread, and hand the run's one result to `envelope` with the receipt instant.
-fn live_read<T>(
+/// The envelope shapes the answer — a cluster read's `LiveRead`, or the local
+/// Add-source inspection's plain report — and its refusal is the command's error.
+fn live_read<R>(
     shell: &Shell,
     target: &str,
     kind: ReadKind,
     read_id: ReadId,
-    envelope: impl FnOnce(ReadOutcome, u64) -> Result<LiveRead<T>, UiError>,
-) -> Result<LiveRead<T>, UiError> {
+    envelope: impl FnOnce(ReadOutcome, u64) -> Result<R, UiError>,
+) -> Result<R, UiError> {
     // The dispatch reserved this id; claiming is its proof of ownership. Without it
     // the command owns nothing and refuses honestly.
     let guard = shell
@@ -192,6 +199,10 @@ fn read_proves_contact(answer: &ReadAnswer) -> bool {
         ReadAnswer::Apps(_) => true,
         ReadAnswer::AppStatus(NamedRegistration::Found { .. }) => true,
         ReadAnswer::AppStatus(NamedRegistration::Missing) => false,
+        // The Add-source inspection answers about a LOCAL folder (WI-1081):
+        // git children and a cue evaluation over the chosen directory — the
+        // cluster is never asked, so it never counts as contacted.
+        ReadAnswer::AddSource(_) => false,
     }
 }
 
@@ -342,6 +353,45 @@ pub(crate) fn app_status(
         },
         read_id,
         app_status_envelope,
+    )
+}
+
+/// The Add-source inspection's envelope (D.6, WI-1081): the whole typed answer
+/// moves — Git beside manifest, an unrunnable half beside a run one — and there
+/// is no reach to classify: this read never asked the cluster, so its shared
+/// failure is the command's error whole (Core's own projection), a cancel the
+/// cancelled error, never an invented reach or an invented half.
+fn add_source_envelope(answer: ReadOutcome, _at: u64) -> Result<AddSourceRead, UiError> {
+    match answer {
+        Ok(ReadAnswer::AddSource(read)) => Ok(read),
+        Ok(_) => Err(internal("the read answered another kind than it ran")),
+        Err(shared) => Err(UiError::from(shared.as_ref())),
+    }
+}
+
+/// The Add wizard's one local source inspection (D.6, WI-1081), owned by the
+/// page's `read_id`: the chosen folder and its remote ARE the read's identity —
+/// only an identical (folder, remote) pair coalesces onto one run — cancelled
+/// with the page's own id, closed by a lock or a quit, the two halves carried
+/// separately, never a cluster question and never a fabricated half (§4.12).
+/// `remote` is the caller's explicit remote; omitted is the CLI's default
+/// (`origin`).
+pub(crate) fn add_source_inspect(
+    shell: &Shell,
+    path: String,
+    remote: Option<String>,
+    read_id: ReadId,
+) -> Result<AddSourceRead, UiError> {
+    let remote = remote.unwrap_or_else(|| REMOTE_DEFAULT.to_string());
+    live_read(
+        shell,
+        &path,
+        ReadKind::AddSource {
+            path: path.clone(),
+            remote,
+        },
+        read_id,
+        add_source_envelope,
     )
 }
 

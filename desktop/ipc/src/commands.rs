@@ -62,6 +62,11 @@ pub const COMMANDS: &[&str] = &[
     // workload pick beside it), over the same live-read path — the
     // selectors ride the arguments and are reserved with the id.
     "app_status",
+    // D.6 (WI-1081): the Add wizard's one local source inspection — the
+    // chosen folder (and its optional remote) over the same live-read
+    // path: page-owned id, reservation at dispatch, Git and manifest
+    // answers side by side, never a cluster question.
+    "add_source_inspect",
     "read_cancel",
     "op_start_node_status",
     // D.6 (WI-1065): the application-logs operation over the existing

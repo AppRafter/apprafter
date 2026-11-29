@@ -10,7 +10,7 @@
 mod common;
 
 use apprafter_desktop_ipc::{errors, OpId, OpEvent, Settings};
-use common::{follow_to_end, invoke, invoke_on, lock_off, rig, rig_live_reads};
+use common::{follow_to_end, invoke, invoke_on, lock_off, rig, rig_live_reads, rig_with_tools_live_reads};
 use serde_json::{json, Value};
 use tauri::{WebviewUrl, WebviewWindowBuilder};
 
@@ -373,6 +373,329 @@ fn a_malformed_app_status_reserves_nothing_and_its_id_stays_free() {
         panic!("the id stayed free for a valid request: {valid:?}");
     };
     assert_eq!(envelope["reach"]["error"]["code"], json!("apprafter::target::not_found"));
+}
+
+// The D.6 Add-source inspection (WI-1081) through the same real path: the
+// registered command and the real ACL (the capability authorizes exactly the
+// MAIN window), the lock gate, the startup fence and the dispatch reservation
+// of the chosen folder's own shape — and the one real native+Git+CUE read from
+// a disposable scratch project, Git beside manifest, an unrunnable half beside
+// a run one, no cluster anywhere on the wire.
+
+/// The full argument shape the inspection runs with.
+fn inspect_args(path: &str, remote: serde_json::Value, id: i64) -> Value {
+    json!({ "path": path, "remote": remote, "readId": id })
+}
+
+/// A disposable scratch checkout the real read answers about: a git repository
+/// with an `origin` remote on a `main` HEAD, holding the two-file unvendored
+/// AppRafter bundle (post-2.12 shape: no `cue.mod`; the schema arrives by
+/// injection) whose facts the CLI wizard would read the same way.
+#[cfg(unix)]
+fn scratch_checkout(root: &std::path::Path) -> std::path::PathBuf {
+    use std::fs;
+    use std::process::Command;
+
+    let checkout = root.join("landing");
+    fs::create_dir_all(checkout.join("apprafter")).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&checkout)
+            .output()
+            .expect("git ran");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "--quiet", "-b", "main"]);
+    git(&["remote", "add", "origin", "https://host.example/acme/landing.git"]);
+    fs::write(
+        checkout.join("apprafter/Application.cue"),
+        r#"package apprafter
+
+import v1alpha1 "apprafter.io/schemas/v1alpha1"
+
+landing: v1alpha1.#Application & {
+	metadata: {
+		name:      "landing"
+		namespace: "shop"
+	}
+	spec: base: {
+		image: "ghcr.io/shop/landing:latest"
+		needs: {
+			pg: {}
+		}
+		env: {
+			DATABASE_URL: claim.pg.url
+		}
+	}
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        checkout.join("apprafter/environments.cue"),
+        r#"package apprafter
+
+landing: spec: environments: {
+	dev:  replicas: 1
+	prod: replicas: 3
+}
+"#,
+    )
+    .unwrap();
+    checkout
+}
+
+/// An owned bin dir linking exactly the tools the test asks for: `git` from the
+/// test's own PATH, `cue` from `CUE_BIN` or PATH (the pinned v0.17.1 the repo
+/// builds with). A missing tool fails loudly — the injected evaluation is
+/// load-bearing, and a green run that never ran it would hide exactly the
+/// regression this read exists to prevent.
+#[cfg(unix)]
+fn tools_dir(root: &std::path::Path, with_git: bool, with_cue: bool) -> std::path::PathBuf {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+
+    let dir = root.join("bin");
+    fs::create_dir_all(&dir).unwrap();
+    let on_path = |env_var: &str, bin: &str| -> PathBuf {
+        if let Some(explicit) = std::env::var_os(env_var).filter(|v| !v.is_empty()) {
+            return PathBuf::from(explicit);
+        }
+        let Some(paths) = std::env::var_os("PATH") else {
+            panic!("`{bin}` not runnable — point {env_var} at the pinned binary; refusing to silently pass");
+        };
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(bin);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        panic!("`{bin}` not runnable — point {env_var} at the pinned binary; refusing to silently pass");
+    };
+    if with_git {
+        symlink(on_path("GIT", "git"), dir.join("git")).unwrap();
+    }
+    if with_cue {
+        symlink(on_path("CUE_BIN", "cue"), dir.join("cue")).unwrap();
+    }
+    dir
+}
+
+/// The caller's own tools as the shell learns them (as the app on macOS learns
+/// its login shell's PATH): an explicit search path of exactly the linked dir.
+#[cfg(unix)]
+fn tools_of(bin: &std::path::Path) -> apprafter_desktop::env::ToolSearchPath {
+    apprafter_desktop::env::ToolSearchPath::known(bin.as_os_str().to_os_string(), apprafter_core::PathSource::Explicit)
+}
+
+/// A store the startup fence refused: the refusal is the WRAPPER's dispatch
+/// answer — the exact typed fence, before any command body exists, with nothing
+/// reserved and no git or cue child started.
+#[test]
+fn a_fenced_registry_refuses_the_add_source_at_dispatch() {
+    let rig = rig(lock_off());
+    let reply = invoke(&rig, "add_source_inspect", inspect_args("/nowhere/real", json!("origin"), 21));
+    match reply {
+        Err(Value::Object(error)) => {
+            assert_eq!(
+                error["code"],
+                json!("apprafter::desktop::outside_sandbox"),
+                "{error:?}"
+            );
+        }
+        other => panic!("the fence did not refuse at dispatch: {other:?}"),
+    }
+}
+
+/// A locked app refuses the inspection before any body runs: the read is not
+/// on the locked allowlist, and the gate answers the lock's own refusal — never
+/// a read of the chosen folder into a closed world.
+#[test]
+fn a_locked_app_refuses_the_add_source_before_anything_runs() {
+    let rig = rig(Settings::default());
+    assert_eq!(
+        invoke(&rig, "lock_status", json!({})).unwrap()["locked"],
+        true
+    );
+    let reply = invoke(&rig, "add_source_inspect", inspect_args("/nowhere/real", json!("origin"), 22));
+    match reply {
+        Err(Value::Object(error)) => {
+            assert_eq!(error["code"], json!(errors::LOCKED), "{error:?}");
+        }
+        other => panic!("a locked app answered an inspection: {other:?}"),
+    }
+}
+
+/// A ReadId beyond JavaScript's safe integers owns nothing of the inspection:
+/// the reservation is refused at dispatch, and the command answers honestly as
+/// unowned — the read never starts.
+#[test]
+fn an_unsafe_read_id_owns_no_add_source_and_the_read_never_starts() {
+    let rig = rig_live_reads(lock_off());
+    let unsafe_id = (1u64 << 53) + 21;
+    let reply = invoke(
+        &rig,
+        "add_source_inspect",
+        json!({ "path": "/nowhere/real", "remote": "origin", "readId": unsafe_id }),
+    );
+    match reply {
+        Err(Value::Object(error)) => {
+            assert_eq!(error["code"], json!(errors::INTERNAL), "{error:?}");
+            assert!(
+                error["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("not an owned read")),
+                "{error:?}"
+            );
+        }
+        other => panic!("an unsafe id answered an inspection: {other:?}"),
+    }
+}
+
+/// A shape the command will never run reserves nothing: a missing path, a path
+/// typed as a number, a remote typed as a number, a missing read id — each is
+/// refused by the command's own argument parser (the reservation demands the
+/// whole shape), and the SAME read id is still free for a valid request after.
+#[test]
+fn a_malformed_add_source_reserves_nothing_and_its_id_stays_free() {
+    let rig = rig_live_reads(lock_off());
+    let id = 23;
+    let malformed = [
+        json!({ "readId": id }),
+        json!({ "path": 7, "readId": id }),
+        json!({ "path": "/tmp", "remote": 7, "readId": id }),
+        json!({ "path": "/tmp" }),
+    ];
+    for args in malformed {
+        match invoke(&rig, "add_source_inspect", args.clone()) {
+            Err(Value::String(error)) => {
+                assert!(
+                    error.contains("invalid args") && error.contains("command `add_source_inspect`"),
+                    "{args}: the command's own parser refuses: {error}"
+                );
+            }
+            other => panic!("{args}: a malformed inspection reached a read: {other:?}"),
+        }
+    }
+    // The whole time, the id was never owned: a valid request takes it and the
+    // honest empty-folder answer comes back (no git on the tool path, no
+    // manifest in the folder — both halves truthful, nothing invented).
+    let dir = tempfile::tempdir().unwrap();
+    let valid = invoke(
+        &rig,
+        "add_source_inspect",
+        inspect_args(dir.path().to_str().unwrap(), json!("origin"), id),
+    );
+    let Ok(read) = valid else {
+        panic!("the id stayed free for a valid request: {valid:?}");
+    };
+    assert_eq!(
+        read["git"],
+        json!({ "unavailable": { "kind": "no_git" } }),
+        "{read}"
+    );
+    assert_eq!(read["manifest"], json!({ "read": { "kind": "missing" } }), "{read}");
+}
+
+/// THE real read (WI-1081): one end-to-end inspection of a disposable scratch
+/// project — the real ACL, the real registry interest, real `git` children in
+/// the chosen folder, and the real injected CUE evaluation of its bundle. Git
+/// and manifest answer side by side on the wire, and nothing cluster-shaped
+/// rides with them: no reach, no receipt, no contact.
+#[test]
+#[cfg(unix)]
+fn an_add_source_inspection_reads_the_real_git_and_cue_of_a_scratch_project() {
+    let root = cli_core::owner_only::temp_dir("d5-add-source-").unwrap();
+    let bin = tools_dir(root.path(), true, true);
+    let checkout = scratch_checkout(root.path());
+    let rig = rig_with_tools_live_reads(lock_off(), tools_of(&bin));
+    let reply = invoke(
+        &rig,
+        "add_source_inspect",
+        inspect_args(checkout.to_str().unwrap(), json!("origin"), 24),
+    );
+    let Ok(read) = reply else {
+        panic!("the real inspection refused: {reply:?}");
+    };
+    // Git's half: the normalised, credential-cut origin, the derived name, the
+    // branch as the revision, the folder's path from the work-tree root.
+    assert_eq!(
+        read["git"]["suggestion"]["repoUrl"],
+        json!("https://host.example/acme/landing"),
+        "{read}"
+    );
+    assert_eq!(read["git"]["suggestion"]["name"], json!("landing"), "{read}");
+    assert_eq!(read["git"]["suggestion"]["revision"], json!("main"), "{read}");
+    assert_eq!(read["git"]["suggestion"]["detachedHead"], json!(false), "{read}");
+    assert_eq!(read["git"]["suggestion"]["relativePath"], json!("/"), "{read}");
+    // The manifest's half: the injected CUE evaluation answered — the
+    // namespace preselect and the sorted environment options, exactly the
+    // CLI wizard's own read of the same folder.
+    assert_eq!(read["manifest"]["read"]["kind"], json!("facts"), "{read}");
+    assert_eq!(read["manifest"]["read"]["namespace"], json!("shop"), "{read}");
+    assert_eq!(
+        read["manifest"]["read"]["environments"],
+        json!(["dev", "prod"]),
+        "{read}"
+    );
+    // The read answered about a folder, not a cluster: no reach, no receipt.
+    assert!(read.get("reach").is_none(), "{read}");
+    assert!(read.get("at").is_none(), "{read}");
+}
+
+/// A missing CUE tool cannot erase the observed Git facts (WI-1081): with only
+/// git linked, the suggestion stands whole and the manifest half says its own
+/// typed `no_cue` — never a verdict about the manifest.
+#[test]
+#[cfg(unix)]
+fn a_missing_cue_cannot_erase_the_observed_git_facts() {
+    let root = cli_core::owner_only::temp_dir("d5-add-source-nocue-").unwrap();
+    let bin = tools_dir(root.path(), true, false);
+    let checkout = scratch_checkout(root.path());
+    let rig = rig_with_tools_live_reads(lock_off(), tools_of(&bin));
+    let reply = invoke(
+        &rig,
+        "add_source_inspect",
+        inspect_args(checkout.to_str().unwrap(), json!("origin"), 25),
+    );
+    let Ok(read) = reply else {
+        panic!("the partial inspection refused: {reply:?}");
+    };
+    assert_eq!(
+        read["git"]["suggestion"]["repoUrl"],
+        json!("https://host.example/acme/landing"),
+        "{read}"
+    );
+    assert_eq!(
+        read["manifest"],
+        json!({ "unavailable": { "kind": "no_cue" } }),
+        "{read}"
+    );
+}
+
+/// A missing git leaves the manifest verdict whole (WI-1081): with only cue
+/// linked, an empty folder answers the typed `no_git` beside the manifest's
+/// own `missing` — the one verdict a client may offer a scaffold on.
+#[test]
+#[cfg(unix)]
+fn a_missing_git_leaves_the_manifest_verdict_whole() {
+    let root = cli_core::owner_only::temp_dir("d5-add-source-nogit-").unwrap();
+    let bin = tools_dir(root.path(), false, true);
+    let folder = root.path().join("empty");
+    std::fs::create_dir_all(&folder).unwrap();
+    let rig = rig_with_tools_live_reads(lock_off(), tools_of(&bin));
+    let reply = invoke(
+        &rig,
+        "add_source_inspect",
+        inspect_args(folder.to_str().unwrap(), json!("origin"), 26),
+    );
+    let Ok(read) = reply else {
+        panic!("the partial inspection refused: {reply:?}");
+    };
+    assert_eq!(read["git"], json!({ "unavailable": { "kind": "no_git" } }), "{read}");
+    assert_eq!(read["manifest"], json!({ "read": { "kind": "missing" } }), "{read}");
 }
 
 // The D.6 application-logs operation (WI-1065) through the same real path: the

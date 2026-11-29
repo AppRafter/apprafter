@@ -21,6 +21,7 @@
 // state — pulses that have never been read say so (null reach, null times, unknown health), the
 // inbox starts with its two demo entries, and marks and toggles really persist for the session.
 import { emit } from '@tauri-apps/api/event';
+import type { AddSourceRead } from '../generated/AddSourceRead';
 import type { AppListRow } from '../generated/AppListRow';
 import { CORE_ERROR_CODES } from '../generated/core-errors';
 import { DESKTOP_ERROR_CODES } from '../generated/errors';
@@ -116,6 +117,7 @@ export interface MockD5 {
       | 'platform'
       | 'apps'
       | 'app-status'
+      | 'add-source'
       | 'read-cancel'
       | 'node-start'
       | 'app-logs-start'
@@ -124,7 +126,9 @@ export interface MockD5 {
     id: string;
   }[];
   /** Which read kinds wait for the harness instead of answering on their macrotask. */
-  readonly holdReads: ReadonlySet<'status' | 'top' | 'platform' | 'apps' | 'app-status'>;
+  readonly holdReads: ReadonlySet<
+    'status' | 'top' | 'platform' | 'apps' | 'app-status' | 'add-source'
+  >;
   /** The harness's per-target case override; genuine pack answers, routed, never rebuilt. */
   readonly cases: Map<string, Cases>;
   /** One target's notification preference; absent is enabled, as Rust's default-on. */
@@ -514,6 +518,74 @@ const appStatusSelectors = (
 };
 
 /**
+ * The Add-source inspection's arguments as Rust reads them (WI-1081): the chosen
+ * folder is REQUIRED — a shape without one, or with a mistyped folder or remote,
+ * is refused as its arguments, before any read exists (no trace entry, no
+ * pending id, nothing reserved — the native dispatch reserves the same shape).
+ * The remote, when present, is a remote's name or null (Rust's `origin` default),
+ * and the read id is a JS-safe non-negative integer.
+ */
+const addSourceArgsOf = (
+  args: unknown,
+): { path: string; remote: string | null; readId: number } | { invalid: string } => {
+  const { path, remote, readId } = (args ?? {}) as {
+    path?: unknown;
+    remote?: unknown;
+    readId?: unknown;
+  };
+  if (typeof path !== 'string' || path.length === 0) {
+    return { invalid: 'invalid args "path": a chosen folder is required' };
+  }
+  if (remote !== undefined && remote !== null && typeof remote !== 'string') {
+    return { invalid: 'invalid args "remote": a remote name or null is required' };
+  }
+  if (typeof readId !== 'number' || !Number.isSafeInteger(readId) || readId < 0) {
+    return { invalid: 'invalid args "readId": a JS-safe non-negative integer is required' };
+  }
+  return {
+    path,
+    remote: typeof remote === 'string' ? remote : null,
+    readId,
+  };
+};
+
+/**
+ * The demo checkout's inspection answer (WI-1081), as Rust's real read answers:
+ * the two halves side by side and never folded. The demo folder (`…/landing`)
+ * holds a git checkout with a clean origin and a valid manifest, so both halves
+ * carry facts. The scope-aware partials answer the OTHER honest shapes: `…/no-cue`
+ * has no cue tool (the Git facts stand, the manifest half says its own typed
+ * `no_cue` — never a verdict about the manifest), and `…/no-git` is an empty
+ * folder with cue available (the typed `no_git` beside the manifest's own
+ * `missing` — the one verdict a client may offer a scaffold on).
+ */
+const addSourceAnswer = (path: string): AddSourceRead => {
+  const git: AddSourceRead['git'] = path.endsWith('/no-git')
+    ? { unavailable: { kind: 'no_git' } }
+    : {
+        suggestion: {
+          repoUrl: 'https://git.example/acme/landing',
+          name: 'landing',
+          revision: 'main',
+          detachedHead: false,
+          relativePath: '/',
+        },
+      };
+  const manifest: AddSourceRead['manifest'] = path.endsWith('/no-cue')
+    ? { unavailable: { kind: 'no_cue' } }
+    : path.endsWith('/no-git')
+      ? { read: { kind: 'missing' } }
+      : {
+          read: {
+            kind: 'facts',
+            namespace: 'web',
+            environments: ['prod', 'staging'],
+          },
+        };
+  return { git, manifest };
+};
+
+/**
  * The application-logs operation (WI-1065), over the EXISTING operation engine: the
  * demo cluster's facts composed as the typed wire answers Rust's operation moves, the
  * run through `engine.startRead` — the page follows the OpId (`opSubscribe`) and stops
@@ -675,8 +747,9 @@ const appOpenForward = (
   containerPort: number | null,
   localPort: number | null,
 ): OpEvent[] => {
-  const namespace = APP_ROWS[target]?.find((row) => row.name === registration)
-    ?.destinationNamespace;
+  const namespace = APP_ROWS[target]?.find(
+    (row) => row.name === registration,
+  )?.destinationNamespace;
   if (typeof namespace !== 'string') {
     throw new Error(`no demo facts for ${target}/${registration}`);
   }
@@ -750,7 +823,7 @@ const appLogsRan = (
 export function d5Handlers(
   engine: MockOps,
   store: MockStore,
-  holdReads: readonly ('status' | 'top' | 'platform' | 'apps' | 'app-status')[] = [],
+  holdReads: readonly ('status' | 'top' | 'platform' | 'apps' | 'app-status' | 'add-source')[] = [],
 ): Record<string, Handler> {
   cancelAllReads();
   const d5: MockD5 = {
@@ -812,6 +885,60 @@ export function d5Handlers(
         }),
         'app-status',
       );
+    },
+    // The D.6 Add-source inspection (WI-1081) rides the same held live-read
+    // machinery — the page's read id, the duplicate refusal, `read_cancel`, and
+    // the lock/quit cancellation — with the chosen folder and its optional
+    // remote as the identity. A shape without the folder, or with a mistyped
+    // remote or id, refuses as its arguments (no trace, no pending id), and the
+    // answer is the whole typed report: Git beside manifest, the partial shapes
+    // among them (no cue tool beside Git facts, no git beside the manifest's
+    // own `missing`). It answers about a folder, never a cluster: no reach, no
+    // receipt on the wire.
+    add_source_inspect: (args) => {
+      const parsed = addSourceArgsOf(args);
+      if ('invalid' in parsed) return Promise.reject(parsed.invalid);
+      const { path, readId } = parsed;
+      d5.trace.push({ kind: 'add-source', id: String(readId) });
+      return new Promise((resolve, reject) => {
+        if (d5.pendingReads.has(readId)) {
+          // A duplicate active id: refused without replacing the original (B20).
+          reject({
+            code: DESKTOP_ERROR_CODES.INTERNAL,
+            message: `read ${readId} is already running: cancel it first, or pick another id`,
+            help: null,
+            causes: [],
+            fields: {},
+          });
+          return;
+        }
+        const trip = () => {
+          if (d5.pendingReads.get(readId)?.trip === trip) d5.pendingReads.delete(readId);
+          reject(cancelled());
+        };
+        const pending: PendingRead = {
+          trip,
+          settle: (outcome) => {
+            if (d5.pendingReads.get(readId)?.trip !== trip) return;
+            d5.pendingReads.delete(readId);
+            if (outcome.kind === 'cancel') {
+              reject(cancelled());
+            } else if (outcome.kind === 'refusal') {
+              // A refused inspection is the command's refusal, not half an
+              // answer: the codeless safe sentence, as Rust's wrapper gives.
+              reject({ code: null, message: outcome.reason, help: null, causes: [], fields: {} });
+            } else {
+              resolve(addSourceAnswer(path));
+            }
+          },
+        };
+        d5.pendingReads.set(readId, pending);
+        if (!d5.holdReads.has('add-source')) {
+          // A macrotask, so a `read_cancel` that arrives first genuinely trips
+          // the read.
+          setTimeout(() => pending.settle({ kind: 'value' }), 0);
+        }
+      });
     },
     read_cancel: (args) => {
       const { readId } = (args ?? {}) as { readId?: number };

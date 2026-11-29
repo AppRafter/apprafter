@@ -13,6 +13,7 @@
 // implement, and no application startup path imports this module at runtime (api.ts's
 // import is `import type`, erased before any run).
 
+import type { AddSourceRead } from './generated/AddSourceRead';
 import type { AppListRow } from './generated/AppListRow';
 import type { LiveRead } from './generated/LiveRead';
 import type { NamedRegistration } from './generated/NamedRegistration';
@@ -88,6 +89,17 @@ export interface D6Api {
    */
   opStartAppLogs(args: AppLogsArgs): Promise<OpId>;
   /**
+   * The Add wizard's one local source inspection (WI-1081): the chosen folder
+   * and its optional remote select the read (`null` is Rust's `origin` default),
+   * owned by the page's `readId`. The whole typed answer moves — `git`'s
+   * suggestion (or its typed unavailable) beside the manifest's verdict (or its
+   * typed unavailable), each half kept apart so one side's absence never erases
+   * the other's facts. The read answers about a folder, never a cluster: no
+   * reach, no receipt. A cancel, the lock, a quitting app, the startup fence or
+   * an unowned read id rejects; `missing` (and only it) may offer a scaffold.
+   */
+  addSourceInspect(path: string, remote: string | null, readId: ReadId): Promise<AddSourceRead>;
+  /**
    * Open (forward) one exact named registration on one named target (WI-1070):
    * the operation lifecycle — the answer is the OpId to follow (`opSubscribe`)
    * and stop (`opCancel`; the stop kills the child's whole tree and ends the
@@ -112,7 +124,10 @@ export type Equal<X, Y> =
 export type Expect<T extends true> = T;
 
 export type D6ApiHasExactlyTheTwoReadsAndTheTwoStarts = Expect<
-  Equal<keyof D6Api, 'appList' | 'appStatus' | 'opStartAppLogs' | 'opStartAppOpen'>
+  Equal<
+    keyof D6Api,
+    'appList' | 'appStatus' | 'addSourceInspect' | 'opStartAppLogs' | 'opStartAppOpen'
+  >
 >;
 export type AppListTakesTargetAndReadId = Expect<
   Equal<Parameters<D6Api['appList']>, [target: string, readId: ReadId]>
@@ -128,6 +143,15 @@ export type AppStatusTakesItsSelectorsTargetRegistrationWorkloadAndReadId = Expe
 >;
 export type AppStatusAnswersTheWholeRegistration = Expect<
   Equal<ReturnType<D6Api['appStatus']>, Promise<LiveRead<NamedRegistration>>>
+>;
+export type AddSourceInspectTakesPathRemoteAndReadId = Expect<
+  Equal<
+    Parameters<D6Api['addSourceInspect']>,
+    [path: string, remote: string | null, readId: ReadId]
+  >
+>;
+export type AddSourceInspectAnswersTheWholeTypedReport = Expect<
+  Equal<ReturnType<D6Api['addSourceInspect']>, Promise<AddSourceRead>>
 >;
 export type AppLogsStartTakesItsArgsObject = Expect<
   Equal<Parameters<D6Api['opStartAppLogs']>, [args: AppLogsArgs]>
@@ -159,6 +183,18 @@ export const probeAppStatusWorkloadIsANameOrNull = (
 ): Promise<LiveRead<NamedRegistration>> =>
   // @ts-expect-error the workload pick is a name or null, never a number
   api.appStatus('fixture-prod', 'web-prod', 7, 1);
+
+export const probeAddSourceInspectNeedsEveryArgument = (api: D6Api): Promise<AddSourceRead> =>
+  // @ts-expect-error an inspection without its folder (or id) is not the command
+  api.addSourceInspect('/picked/repo');
+
+export const probeAddSourceInspectRemoteIsANameOrNull = (api: D6Api): Promise<AddSourceRead> =>
+  api.addSourceInspect(
+    '/picked/repo',
+    // @ts-expect-error the remote is a name or null, never a number
+    7,
+    21,
+  );
 
 export const probeAppLogsStartNeedsItsWholeArgsObject = (api: D6Api): Promise<OpId> =>
   // @ts-expect-error a logs start without its arguments object is not the command

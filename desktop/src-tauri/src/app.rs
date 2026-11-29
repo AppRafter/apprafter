@@ -753,10 +753,10 @@ impl Shell {
         let reads = Registry::with_live_read_permission(
             live_read_permission,
             injected.unwrap_or_else(|| {
-                Arc::new(CoreReads::new(context.clone(), {
+                Arc::new(CoreReads::with_tools(context.clone(), {
                     let clock = Arc::clone(&clock);
                     Arc::new(move || clock.now_ms()) as Arc<dyn Fn() -> u64 + Send + Sync>
-                })) as Arc<dyn Dispatcher>
+                }, tools.clone())) as Arc<dyn Dispatcher>
             }),
         );
         // WI-812: the notifier's pure handle — no IO, no thread. The hook
@@ -1967,6 +1967,11 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         commands::platform_show,
         commands::app_list,
         commands::app_status,
+        // D.6 (WI-1081): the Add wizard's one local source inspection — the
+        // chosen folder (and its optional remote) riding the arguments, the
+        // same dispatch reservation and registry interest as the reads beside
+        // it, answered about no cluster at all.
+        commands::add_source_inspect,
         commands::read_cancel,
         // D.5 node, notifier and inbox (WI-813): the existing operation lifecycle
         // for the node read; the one exclusive service for the notifier's.
@@ -2138,17 +2143,32 @@ struct AppStatusArgs {
     _workload: Option<String>,
 }
 
+/// `add_source_inspect`'s own wire shape (D.6, WI-1081): the chosen folder is
+/// required — the reservation keeps the wrapper's invariant (only a shape the
+/// command will run owns an id), so a path-less invoke reserves nothing and the
+/// command's own parser refuses it. The remote is optional on the wire, exactly
+/// as the command reads it (`origin` when omitted).
+#[derive(Deserialize)]
+struct AddSourceInspectArgs {
+    #[serde(rename = "readId")]
+    read_id: ReadId,
+    path: String,
+    #[serde(rename = "remote")]
+    _remote: Option<String>,
+}
+
 /// Capture before the lock gate, reserve after it, then demand that same stamp
 /// at the registry join. Even a whole lock/unlock between gate and reservation
 /// cannot admit the old request under a new stamp. The lock's refusal has priority
 /// over the captured fence verdict; malformed arguments never own an id.
 fn admit_command(cell: &ShellCell, command: &str, payload: &InvokeBody) -> Result<(), UiError> {
-    const LIVE_READS: [&str; 5] = [
+    const LIVE_READS: [&str; 6] = [
         "cluster_status",
         "cluster_top",
         "platform_show",
         "app_list",
         "app_status",
+        "add_source_inspect",
     ];
     if !LIVE_READS.contains(&command) {
         return guard(cell, command).map_err(|error| error.to_ui());
@@ -2181,6 +2201,13 @@ fn admit_command(cell: &ShellCell, command: &str, payload: &InvokeBody) -> Resul
                 .map(|args| LiveReadArgs {
                     read_id: args.read_id,
                     _target: args._target,
+                }),
+            // The chosen folder is part of the shape the command will run with
+            // (WI-1081): a parse without it reserves nothing.
+            "add_source_inspect" => serde_json::from_value::<AddSourceInspectArgs>(value.clone())
+                .map(|args| LiveReadArgs {
+                    read_id: args.read_id,
+                    _target: args.path,
                 }),
             _ => serde_json::from_value::<LiveReadArgs>(value.clone()),
         },

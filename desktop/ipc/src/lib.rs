@@ -37,7 +37,7 @@ pub use ops::{
     Gesture, OpEvent, OpId, OpState, OpSummary, OutputStream, PlanView, Subscribed, SubscriptionId,
 };
 pub use quit::{Quitting, QUITTING};
-pub use reads::{LiveRead, NodeStatusOutcome, ReadId};
+pub use reads::{AddSourceManifest, AddSourceRead, LiveRead, ManifestReadUnavailable, NodeStatusOutcome, ReadId};
 pub use settings::{AutoLock, Refresh, Settings, Theme};
 pub use targets::{CatalogueSourceArg, DraftId, TargetAddArgs, TokenVerified};
 pub use tray::{

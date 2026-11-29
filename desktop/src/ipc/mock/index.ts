@@ -100,7 +100,14 @@ export interface MockOptions {
    * for exactly the kinds its scenario must hold. The D.6 app list is holdable too
    * (WI-1053), and since WI-1057 the app status read — held by kind, selectors and all.
    */
-  readonly holdReads?: readonly ('status' | 'top' | 'platform' | 'apps' | 'app-status')[];
+  readonly holdReads?: readonly (
+    | 'status'
+    | 'top'
+    | 'platform'
+    | 'apps'
+    | 'app-status'
+    | 'add-source'
+  )[];
   /**
    * `hidden`: the demo window starts hidden — the native window's own pre-reveal state — so
    * `window_ready` replays hidden and the page's reads stay gated until an explicit show.
@@ -156,10 +163,11 @@ export function mockOptionsFromUrl(search: string): MockOptions {
             kind !== 'top' &&
             kind !== 'platform' &&
             kind !== 'apps' &&
-            kind !== 'app-status'
+            kind !== 'app-status' &&
+            kind !== 'add-source'
           ) {
             throw new Error(
-              `mock IPC: ?holdReads=${holds} is not a comma list of status,top,platform,apps,app-status`,
+              `mock IPC: ?holdReads=${holds} is not a comma list of status,top,platform,apps,app-status,add-source`,
             );
           }
           return kind;

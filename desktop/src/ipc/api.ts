@@ -4,6 +4,7 @@
 // authentication refusal is also heard by onAuthRefusal, whichever command it came from.
 import { type Channel, type InvokeArgs, invoke } from '@tauri-apps/api/core';
 import type { AppLogsArgs, AppOpenArgs } from './d6-contracts';
+import type { AddSourceRead } from './generated/AddSourceRead';
 import type { AppInfo } from './generated/AppInfo';
 import type { AppListRow } from './generated/AppListRow';
 import type { CatalogueSourceArg } from './generated/CatalogueSourceArg';
@@ -100,6 +101,10 @@ export const API_COMMANDS = [
   'app_list',
   // D.6 (WI-1057): one exact registration's status, an optional workload pick beside it.
   'app_status',
+  // D.6 (WI-1081): the Add wizard's one local source inspection — the chosen
+  // folder (and its optional remote) over the same live-read path, Git beside
+  // manifest, answered about no cluster.
+  'add_source_inspect',
   'read_cancel',
   'op_start_node_status',
   // D.6 (WI-1065): one exact registration's streamed logs, the operation lifecycle.
@@ -376,6 +381,18 @@ export const appStatus = (
   workload: string | null,
   readId: ReadId,
 ) => call<LiveRead<NamedRegistration>>('app_status', { target, registration, workload, readId });
+/**
+ * The Add wizard's one local source inspection (D.6, WI-1081), owned by the
+ * page's `readId`: the chosen folder and its optional remote select the read
+ * (`null` asks Rust's `origin` default), and the two halves answer side by
+ * side — `git`'s suggestion or why none was possible, beside the manifest's
+ * typed verdict or why it could not run at all. This read answers about a
+ * folder, never a cluster: there is no reach and no receipt on the answer.
+ * Only a command refusal is a rejection: the lock, a quitting app, the startup
+ * fence, an unowned read id, or a cancel — which is the cancelled error.
+ */
+export const addSourceInspect = (path: string, remote: string | null, readId: ReadId) =>
+  call<AddSourceRead>('add_source_inspect', { path, remote, readId });
 /** Cancel one of the page's own reads by its id; an ended or unknown id is no error. */
 export const readCancel = (readId: ReadId) => call<void>('read_cancel', { readId });
 /** Start `node status` on one named target; follow the OpId through `opSubscribe`. */
