@@ -84,7 +84,8 @@ use crate::cancel::CancellationToken;
 use crate::error::CoreResult;
 
 use super::{
-    bind_root, gitignore_plan, io_err, link_kind, GitignorePlan, LocalScaffoldChoices, RootBinding,
+    bind_root, gitignore_plan, gitignore_write, io_err, link_kind, GitignoreDone, GitignorePlan,
+    LocalScaffoldChoices, RootBinding,
 };
 
 /// The caller's closed intent for one standalone scaffold prepare.
@@ -114,6 +115,16 @@ pub enum StandaloneIntent {
 pub enum NoStandaloneScaffold {
     /// The selected folder does not exist or is not a directory.
     ProjectMissing {
+        /// The folder as given.
+        path: String,
+    },
+    /// The folder at `path` is no longer the reviewed project — it
+    /// moved, was replaced by a different directory under the same
+    /// name, or the path now resolves elsewhere. The generate is
+    /// bound to the folder the review inspected (canonical path
+    /// and, on Unix, device + inode); a changed world is refused,
+    /// never written into.
+    ProjectChanged {
         /// The folder as given.
         path: String,
     },
@@ -148,6 +159,18 @@ pub enum NoStandaloneScaffold {
         /// The destination that could not be bound.
         path: String,
         /// Why the bytes could not be bound.
+        detail: String,
+    },
+    /// `Replace`, but what stands at the destination is no longer
+    /// the reviewed file — its identity (a same-name swap) or its
+    /// bytes (an edit, including a same-length one) changed after
+    /// the review. Whatever stands there now is preserved exactly
+    /// as the execute found it; a replacement the operator never
+    /// reviewed never happens.
+    ReplacementChanged {
+        /// The destination that no longer matches the review.
+        path: String,
+        /// What the re-check saw instead of the reviewed bytes.
         detail: String,
     },
     /// `apprafter/` is a symlink — never followed (its target may
@@ -189,6 +212,18 @@ pub enum NoStandaloneScaffold {
         /// The path where the measurement stopped (display form).
         path: String,
         /// The OS's own words.
+        detail: String,
+    },
+    /// The legacy module tree is no longer the reviewed tree — an
+    /// entry appeared, vanished, was replaced or edited (identity
+    /// or digest), or was reviewed as absent and now stands there.
+    /// Nothing was written and no entry was removed: only the
+    /// reviewed set may ever be touched, and this is not it.
+    LegacyModuleChanged {
+        /// The entry (or the module root) where the tree stopped
+        /// matching the review.
+        path: String,
+        /// How the tree now differs from the review.
         detail: String,
     },
     /// The app name is not a DNS-1123 label — refused before
@@ -1013,3 +1048,867 @@ pub fn prepare_standalone(
         }),
     })
 }
+
+/// The confirmed standalone generate's receipt for the manifest —
+/// the verified fact the caller reports. `content` is always the
+/// reread that EQUALS the confirmed bytes (the Add path's verify
+/// rule), never an arbitrary read of a file the world may have
+/// touched underneath.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(
+    tag = "manifest",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum ManifestDone {
+    /// The reviewed Create: the manifest was created NEW (an
+    /// appearing destination is a refusal, never an overwrite) and
+    /// its bytes were reread and verified.
+    Created {
+        /// The destination written (display form).
+        path: String,
+        /// The verified bytes — the reread that equals the
+        /// confirmed content.
+        content: String,
+    },
+    /// The reviewed Replace: the old file stood untouched until the
+    /// replacement bytes were fully prepared and verified in a
+    /// scratch file beside it, then ONE rename swapped the
+    /// directory entry. The old inode's data was never written
+    /// through, so other hard links to the old manifest keep their
+    /// bytes; the new content is a fresh inode.
+    Replaced {
+        /// The destination written (display form).
+        path: String,
+        /// The verified bytes — the reread that equals the
+        /// confirmed content.
+        content: String,
+    },
+}
+
+/// The confirmed standalone generate's receipt for the legacy
+/// module — every reviewed entry's fate, including a partial stop
+/// that names what remains untouched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(
+    tag = "cleanup",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum LegacyCleanupDone {
+    /// No legacy module was reviewed and none stood; nothing to
+    /// clean.
+    Absent,
+    /// EVERY reviewed entry was removed, deepest first (children
+    /// before parents, in removal order). Directories go through
+    /// empty-`remove_dir` only — never a blanket recursive removal
+    /// of the current tree — so an entry the review never saw
+    /// cannot be swept away inside a reviewed directory.
+    Removed {
+        /// The relative paths removed, in removal order.
+        removed: Vec<String>,
+    },
+    /// The cleanup stopped at the first entry that no longer
+    /// matched the review or could not be removed: everything
+    /// BEFORE it (in removal order) is gone, everything from it on
+    /// — including any entry that changed after the review — stands
+    /// untouched. A truthful partial, never folded into a full
+    /// removal or a silent nothing.
+    Partial {
+        /// The relative paths removed so far, in removal order.
+        removed: Vec<String>,
+        /// The reviewed entries NOT removed, in review order —
+        /// preserved exactly as this call last saw them.
+        remained: Vec<String>,
+        /// Why the cleanup stopped.
+        detail: String,
+    },
+    /// The cleanup never ran — the manifest could not be verified,
+    /// so no reviewed effect after it was carried out.
+    NotAttempted {
+        /// Why the cleanup did not run.
+        detail: String,
+    },
+}
+
+/// One successful, VERIFIED standalone generate: the manifest's
+/// verified fact, the legacy cleanup's exact outcome (full, partial
+/// or absent) and the `.gitignore` effect as it ended up — the same
+/// reviewed-only step the Add generate runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct StandaloneScaffoldOutcome {
+    /// What happened to the manifest (created or replaced,
+    /// verified).
+    pub manifest: ManifestDone,
+    /// What happened to the reviewed legacy module.
+    pub cleanup: LegacyCleanupDone,
+    /// What actually happened to `.gitignore` — the same typed
+    /// effect the Add generate reports.
+    pub gitignore: GitignoreDone,
+}
+
+/// The standalone generate outcome: done and verified (every effect
+/// in the receipt), a TRUTHFUL PARTIAL (the manifest exists but
+/// could not be verified — the cleanup and gitignore never ran),
+/// or a typed refusal when a re-checked fact no longer holds — the
+/// project was left as the refusal found it. A cancel before the
+/// first effect is [`CoreError::Cancelled`] with zero writes; once
+/// the manifest write begins the effects run to completion and
+/// every ending is in the receipt — a cancel that lands after a
+/// write never becomes a blanket "nothing changed".
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(
+    tag = "generate",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum StandaloneScaffoldGenerated {
+    /// Written and verified; the cleanup and the gitignore are
+    /// reported as they ended up.
+    Done {
+        /// The per-effect results.
+        outcome: StandaloneScaffoldOutcome,
+    },
+    /// TRUTHFUL PARTIAL: the manifest WAS written at `path` (a
+    /// Create's create-new, or a Replace whose rename already
+    /// swapped the entry) but its content could not be verified as
+    /// the confirmed bytes. The file is left exactly as this call
+    /// last saw it; nothing is deleted; the cleanup and the
+    /// gitignore never ran. The caller must report it.
+    WrittenButUnverified {
+        /// The destination that now exists.
+        path: String,
+        /// Why the content could not be verified.
+        detail: String,
+        /// The legacy cleanup (not attempted).
+        cleanup: LegacyCleanupDone,
+        /// The gitignore effect (not attempted).
+        gitignore: GitignoreDone,
+    },
+    /// A re-checked fact changed or was missed — nothing was
+    /// written, nothing was removed ([`NoStandaloneScaffold`]).
+    Refused {
+        /// The typed why.
+        why: NoStandaloneScaffold,
+    },
+}
+
+/// Whether a re-bound destination is STILL the reviewed
+/// replacement: the same bytes and — on Unix — the same identity.
+/// A same-name file swapped in after the review, or the reviewed
+/// file edited in place (including a same-length rewrite), is not
+/// the reviewed file.
+fn replacement_still_held(held: &ReplacedManifestHeld, now: &ReplacedManifestHeld) -> bool {
+    let same = held.size_bytes == now.size_bytes && held.content == now.content;
+    #[cfg(unix)]
+    let same = same && held.dev == now.dev && held.ino == now.ino;
+    same
+}
+
+/// Compare the re-measured legacy tree against the reviewed one —
+/// exact relative paths, kinds, identities and file digests. `None`
+/// when it is the same tree; `Some((path, detail))` naming the
+/// first difference (in review order) otherwise.
+fn legacy_tree_difference(
+    reviewed: &[LegacyModuleEntryHeld],
+    now: &[LegacyModuleEntryHeld],
+) -> Option<(String, String)> {
+    for a in reviewed {
+        match now.iter().find(|b| b.path == a.path) {
+            None => {
+                return Some((
+                    a.path.clone(),
+                    "the reviewed entry is gone".to_string(),
+                ))
+            }
+            Some(b) if b != a => {
+                return Some((
+                    a.path.clone(),
+                    "the reviewed entry changed after the review".to_string(),
+                ))
+            }
+            Some(_) => {}
+        }
+    }
+    for b in now {
+        if !reviewed.iter().any(|a| a.path == b.path) {
+            return Some((
+                b.path.clone(),
+                "an entry the review never saw".to_string(),
+            ));
+        }
+    }
+    None
+}
+
+/// Re-check one reviewed legacy entry on the disk AS IT IS, right
+/// before its removal: it must still exist, be the reviewed kind,
+/// — on Unix — be the reviewed identity, and — for a regular file —
+/// still hash to its reviewed SHA-256. The identity alone cannot
+/// see an in-place save (same inode, same length, different bytes)
+/// that landed after the preflight — e.g. while the manifest was
+/// being written — so the reviewed BYTES are re-hashed through the
+/// actual file: a changed file stops the cleanup and keeps the
+/// edit. A symlink is never followed and never removed in place of
+/// the reviewed entry. (The hashing runs on a fresh never-tripped
+/// token: once the manifest write has begun the effects run to
+/// completion, so a cancel can never abort here into an unreported
+/// half-state.)
+fn entry_stands_as_reviewed(
+    project: &Path,
+    entry: &LegacyModuleEntryHeld,
+) -> Result<PathBuf, String> {
+    let path = project.join(&entry.path);
+    let md = match std::fs::symlink_metadata(&path) {
+        Ok(md) => md,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "{} vanished before it could be removed: {e}",
+                path.display()
+            ))
+        }
+        Err(e) => {
+            return Err(format!(
+                "{} could not be examined before its removal: {e}",
+                path.display()
+            ))
+        }
+    };
+    if md.file_type().is_symlink() {
+        return Err(format!(
+            "{} is no longer the reviewed entry: it is now a symbolic link",
+            path.display()
+        ));
+    }
+    let kind_matches = match entry.kind {
+        LegacyEntryKind::Dir => md.is_dir(),
+        LegacyEntryKind::File => md.is_file(),
+    };
+    if !kind_matches {
+        return Err(format!(
+            "{} is no longer the reviewed entry: its kind changed",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if md.dev() != entry.dev || md.ino() != entry.ino {
+            return Err(format!(
+                "{} is no longer the reviewed entry: a different entry stands there",
+                path.display()
+            ));
+        }
+    }
+    // The reviewed bytes, re-hashed through the actual file right
+    // before its removal — the check an identity cannot make.
+    if let Some(expected) = entry.digest {
+        let hashed = match hash_regular_file(&path, &md, &CancellationToken::new()) {
+            Ok(FileDigest::Bound(digest)) => digest,
+            Ok(FileDigest::Unmeasurable { detail }) => {
+                return Err(format!(
+                    "{} could not be re-hashed before its removal: {detail}",
+                    path.display()
+                ));
+            }
+            // Unreachable with a never-tripped token; kept defensive.
+            Err(_) => {
+                return Err(format!(
+                    "{} could not be re-hashed before its removal",
+                    path.display()
+                ));
+            }
+        };
+        if hashed != expected {
+            return Err(format!(
+                "{} no longer holds the reviewed bytes (changed after the review) — the edit is preserved",
+                path.display()
+            ));
+        }
+    }
+    Ok(path)
+}
+
+/// Remove exactly the reviewed legacy entries — deepest first
+/// (children before parents, the review order reversed), each
+/// re-checked as the reviewed entry (kind, identity and — for a
+/// regular file — its reviewed SHA-256 bytes) right before its
+/// removal. Directories go through EMPTY-`remove_dir` only: a
+/// reviewed directory an unreviewed entry appeared inside cannot be
+/// swept, and the current tree is never blanket-removed. The first
+/// entry that no longer matches the review — or that cannot be
+/// removed — stops the cleanup; everything from it on stands
+/// untouched, and the receipt is the truthful partial.
+fn cleanup_reviewed_legacy(project: &Path, held: &LegacyModuleHeld) -> LegacyCleanupDone {
+    let mut removed: Vec<String> = Vec::new();
+    let mut stopped: Option<String> = None;
+    for entry in held.entries.iter().rev() {
+        let path = match entry_stands_as_reviewed(project, entry) {
+            Ok(p) => p,
+            Err(detail) => {
+                stopped = Some(detail);
+                break;
+            }
+        };
+        let attempt = match entry.kind {
+            LegacyEntryKind::Dir => std::fs::remove_dir(&path),
+            LegacyEntryKind::File => std::fs::remove_file(&path),
+        };
+        if let Err(e) = attempt {
+            stopped = Some(format!("{} could not be removed: {e}", path.display()));
+            break;
+        }
+        removed.push(entry.path.clone());
+    }
+    if let Some(detail) = stopped {
+        // Removal ran strictly in reverse review order, so the
+        // entries that remain are exactly the review order's prefix.
+        let remained_count = held.entries.len() - removed.len();
+        let remained = held.entries[..remained_count]
+            .iter()
+            .map(|e| e.path.clone())
+            .collect();
+        LegacyCleanupDone::Partial {
+            removed,
+            remained,
+            detail,
+        }
+    } else {
+        LegacyCleanupDone::Removed { removed }
+    }
+}
+
+/// The manifest→cleanup BOUNDARY recheck: the reviewed tree is
+/// re-measured WHOLE right after the manifest effect, so a change
+/// already present there — an entry added during the write, an
+/// in-place save, a vanished entry, a tree that turned unreadable —
+/// is discovered BEFORE any child is removed, instead of surfacing
+/// only as the removal trips over it. `None` when the tree still is
+/// the reviewed tree; `Some(detail)` names the difference for the
+/// receipt's `NotAttempted` cleanup. This NARROWS the race window;
+/// it is a recheck, NOT a cross-file transaction — a change landing
+/// after it is still caught per-entry
+/// ([`entry_stands_as_reviewed`]), and every ending is in the
+/// receipt. Like the removal it guards, it runs on a fresh
+/// never-tripped token: a cancel after a write can never abort this
+/// into an unreported half-state.
+fn legacy_boundary_mismatch(
+    project: &Path,
+    held: &LegacyModuleHeld,
+    cue_mod: &Path,
+) -> Option<String> {
+    let measured =
+        match measure_legacy_module(cue_mod, project, &CancellationToken::new()) {
+            Ok(measured) => measured,
+            // Unreachable with a never-tripped token; kept defensive.
+            Err(_) => {
+                return Some(
+                    "the reviewed legacy tree could not be re-measured after the manifest was written — nothing was removed"
+                        .to_string(),
+                );
+            }
+        };
+    match measured {
+        LegacyFound::Held(entries) => {
+            legacy_tree_difference(&held.entries, &entries).map(|(path, why)| {
+                format!(
+                    "the reviewed legacy tree changed after the manifest was written ({path}: {why}) — nothing was removed"
+                )
+            })
+        }
+        LegacyFound::Absent => Some(format!(
+            "{} is gone after the manifest was written — nothing was removed",
+            cue_mod.display()
+        )),
+        LegacyFound::Symlink { path } => Some(format!(
+            "{path} is a symbolic link after the manifest was written — nothing was removed"
+        )),
+        LegacyFound::Unsupported { path, detail } => Some(format!(
+            "{path} turned unsupported after the manifest was written ({detail}) — nothing was removed"
+        )),
+        LegacyFound::Unmeasurable { path, detail } => Some(format!(
+            "{path} could not be re-measured after the manifest was written ({detail}) — nothing was removed"
+        )),
+    }
+}
+
+/// Generate the CONFIRMED standalone scaffold — the caller's
+/// explicitly confirmed step over one plan [`prepare_standalone`]
+/// returned; this function has no prompt and no re-ask, and ONLY
+/// the held plan's facts are executed: no caller-supplied file
+/// list, no caller-supplied bytes, no flag that widens the intent.
+///
+/// BEFORE any effect, every reviewed fact is re-checked on the disk
+/// AS IT IS: the folder (bound — canonical path and, on Unix,
+/// device + inode), the destination as the plan's closed intent
+/// held it (a Create needs nothing standing there; a Replace needs
+/// the reviewed file's identity AND bytes), and the COMPLETE
+/// reviewed legacy tree (exact entries, identities and file
+/// digests). A world that differs from the review is a typed
+/// refusal — nothing is written, nothing is removed.
+///
+/// The effects then run in the CLI's own order: the manifest, the
+/// legacy cleanup, the `.gitignore`. The manifest lands create-NEW
+/// on a Create (an appearing destination is a refusal, never an
+/// overwrite) and — on a Replace — through a fully prepared and
+/// verified scratch file beside the destination, swapped in by ONE
+/// rename: the old file stands until the replacement is ready, and
+/// its data is never written through, so shared hard links keep
+/// their bytes. The written bytes are reread-verified; a write that
+/// cannot be verified is the truthful partial
+/// [`StandaloneScaffoldGenerated::WrittenButUnverified`] — the
+/// cleanup and the gitignore never ran. The cleanup re-checks the
+/// reviewed set WHOLE at the manifest→cleanup boundary (so a tree
+/// that already changed during the write is caught before any child
+/// is removed), then removes ONLY the enumerated reviewed entries,
+/// deepest first, each re-checked — identity and reviewed bytes —
+/// right before its removal; the first mismatch or failed removal
+/// stops it, every unreviewed entry is preserved, and the receipt
+/// says exactly what was removed and what remains
+/// ([`LegacyCleanupDone::Partial`]). The boundary recheck narrows
+/// the race window; the effects are individually verified, not one
+/// cross-file transaction. The `.gitignore` step is the Add path's
+/// own reviewed-only append ([`super::gitignore_write`]).
+///
+/// A cancel that landed before the first effect is
+/// [`CoreError::Cancelled`] with zero writes; once the manifest
+/// write begins the effects run to completion and every ending is
+/// in the receipt — a cancellation after a write never becomes a
+/// blanket "nothing changed".
+pub fn generate_standalone(
+    plan: &StandaloneScaffoldPlan,
+    cancel: &CancellationToken,
+) -> CoreResult<StandaloneScaffoldGenerated> {
+    cancel.check()?;
+
+    let project: &Path = plan.payload.project.as_path();
+    let review = &plan.review;
+
+    // (1) The identity, re-checked by the SAME rules the prepare
+    // judged — generate must never write under an identity its own
+    // review would have refused.
+    if !is_dns_label(&review.name) {
+        return Ok(StandaloneScaffoldGenerated::Refused {
+            why: NoStandaloneScaffold::InvalidName {
+                name: review.name.clone(),
+            },
+        });
+    }
+    if !is_dns_label(&review.namespace) {
+        return Ok(StandaloneScaffoldGenerated::Refused {
+            why: NoStandaloneScaffold::InvalidNamespace {
+                namespace: review.namespace.clone(),
+            },
+        });
+    }
+    for n in &review.needs {
+        if !KNOWN_NEEDS.contains(&n.as_str()) {
+            return Ok(StandaloneScaffoldGenerated::Refused {
+                why: NoStandaloneScaffold::UnknownNeed {
+                    value: n.clone(),
+                    supported: KNOWN_NEEDS.iter().map(|s| s.to_string()).collect(),
+                },
+            });
+        }
+    }
+
+    // (2) The folder, BOUND to what the review inspected.
+    let root_now = match bind_root(project)? {
+        Some(root) => root,
+        None => {
+            return Ok(StandaloneScaffoldGenerated::Refused {
+                why: NoStandaloneScaffold::ProjectMissing {
+                    path: project.display().to_string(),
+                },
+            })
+        }
+    };
+    if root_now != plan.payload.root {
+        return Ok(StandaloneScaffoldGenerated::Refused {
+            why: NoStandaloneScaffold::ProjectChanged {
+                path: project.display().to_string(),
+            },
+        });
+    }
+
+    let apprafter_dir = project.join("apprafter");
+    let destination = apprafter_dir.join("Application.cue");
+    let cue_mod = apprafter_dir.join("cue.mod");
+
+    // (3) Escape before anything beneath `apprafter/`: a symlinked
+    // component is never followed; a non-directory `apprafter/` is
+    // never replaced.
+    if link_kind(&apprafter_dir)?.is_some_and(|md| md.file_type().is_symlink()) {
+        return Ok(StandaloneScaffoldGenerated::Refused {
+            why: NoStandaloneScaffold::Escape {
+                path: apprafter_dir.display().to_string(),
+            },
+        });
+    }
+    if apprafter_dir.exists() && !apprafter_dir.is_dir() {
+        return Ok(StandaloneScaffoldGenerated::Refused {
+            why: NoStandaloneScaffold::ManifestParentBlocked {
+                path: apprafter_dir.display().to_string(),
+            },
+        });
+    }
+
+    // (4) The destination, as the plan's CLOSED intent held it. A
+    // Create needs nothing standing there; a Replace needs the
+    // reviewed file — same identity, same bytes — still standing.
+    match plan.payload.replaces.as_ref() {
+        None => {
+            let exists = match destination.symlink_metadata() {
+                Ok(_) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Err(io_err(format!("read {}", destination.display()), e)),
+            };
+            if exists {
+                return Ok(StandaloneScaffoldGenerated::Refused {
+                    why: NoStandaloneScaffold::ManifestExists {
+                        path: destination.display().to_string(),
+                    },
+                });
+            }
+        }
+        Some(held) => match bind_replacement(&destination)? {
+            ReplacementFound::Held(now) if replacement_still_held(held, &now) => {}
+            ReplacementFound::Held(_) => {
+                return Ok(StandaloneScaffoldGenerated::Refused {
+                    why: NoStandaloneScaffold::ReplacementChanged {
+                        path: destination.display().to_string(),
+                        detail:
+                            "the reviewed manifest's bytes or identity changed after the review"
+                                .to_string(),
+                    },
+                })
+            }
+            ReplacementFound::Absent => {
+                return Ok(StandaloneScaffoldGenerated::Refused {
+                    why: NoStandaloneScaffold::NothingToReplace {
+                        path: destination.display().to_string(),
+                    },
+                })
+            }
+            ReplacementFound::NotRegular { detail } => {
+                return Ok(StandaloneScaffoldGenerated::Refused {
+                    why: NoStandaloneScaffold::ManifestNotRegular {
+                        path: destination.display().to_string(),
+                        detail,
+                    },
+                })
+            }
+            ReplacementFound::NotBindably { detail } => {
+                return Ok(StandaloneScaffoldGenerated::Refused {
+                    why: NoStandaloneScaffold::ManifestUnreadable {
+                        path: destination.display().to_string(),
+                        detail,
+                    },
+                })
+            }
+        },
+    }
+
+    // (5) The legacy tree, re-measured COMPLETELY — exact entries,
+    // identities and file digests — BEFORE any effect. A tree that
+    // is not the reviewed tree is a refusal: only the reviewed set
+    // may ever be removed, and an unreviewed entry is never swept.
+    let legacy_now = match measure_legacy_module(&cue_mod, project, cancel)? {
+        LegacyFound::Absent => None,
+        LegacyFound::Held(entries) => Some(entries),
+        LegacyFound::Symlink { path } => {
+            return Ok(StandaloneScaffoldGenerated::Refused {
+                why: NoStandaloneScaffold::LegacyModuleSymlink { path },
+            })
+        }
+        LegacyFound::Unsupported { path, detail } => {
+            return Ok(StandaloneScaffoldGenerated::Refused {
+                why: NoStandaloneScaffold::LegacyModuleUnsupported { path, detail },
+            })
+        }
+        LegacyFound::Unmeasurable { path, detail } => {
+            return Ok(StandaloneScaffoldGenerated::Refused {
+                why: NoStandaloneScaffold::LegacyModuleUnmeasurable { path, detail },
+            })
+        }
+    };
+    if let Some((path, detail)) =
+        match (plan.payload.legacy_module.as_ref(), &legacy_now) {
+            (None, None) => None,
+            (Some(held), Some(entries)) => legacy_tree_difference(&held.entries, entries),
+            (None, Some(_)) => Some((
+                cue_mod.display().to_string(),
+                "a legacy module appeared since the review".to_string(),
+            )),
+            (Some(_), None) => Some((
+                cue_mod.display().to_string(),
+                "the reviewed legacy module is gone".to_string(),
+            )),
+        }
+    {
+        return Ok(StandaloneScaffoldGenerated::Refused {
+            why: NoStandaloneScaffold::LegacyModuleChanged { path, detail },
+        });
+    }
+
+    // ── Effects ── From here on, every ending is IN THE RECEIPT.
+    let gitignore_unattempted = || GitignoreDone::Failed {
+        detail: "not attempted — the manifest could not be verified".to_string(),
+    };
+
+    // (6) The manifest — exactly the reviewed bytes, exactly the
+    // reviewed intent.
+    let manifest = match plan.payload.replaces.as_ref() {
+        None => {
+            // CREATE: create_dir_all, then a create-NEW open — the
+            // syscall-level backstop against an overwrite. From the
+            // moment the open succeeds the file EXISTS: every
+            // ending after that is the truthful partial, never a
+            // silent Err.
+            std::fs::create_dir_all(&apprafter_dir)
+                .map_err(|e| io_err(format!("create {}", apprafter_dir.display()), e))?;
+            let mut file = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&destination)
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Ok(StandaloneScaffoldGenerated::Refused {
+                        why: NoStandaloneScaffold::ManifestExists {
+                            path: destination.display().to_string(),
+                        },
+                    })
+                }
+                Err(e) => return Err(io_err(format!("open {}", destination.display()), e)),
+            };
+            use std::io::Write as _;
+            if let Err(e) = file.write_all(review.content.as_bytes()) {
+                return Ok(StandaloneScaffoldGenerated::WrittenButUnverified {
+                    path: destination.display().to_string(),
+                    detail: format!("write failed: {e}"),
+                    cleanup: LegacyCleanupDone::NotAttempted {
+                        detail: "not attempted — the manifest could not be verified".to_string(),
+                    },
+                    gitignore: gitignore_unattempted(),
+                });
+            }
+            if let Err(e) = file.flush() {
+                return Ok(StandaloneScaffoldGenerated::WrittenButUnverified {
+                    path: destination.display().to_string(),
+                    detail: format!("flush failed: {e}"),
+                    cleanup: LegacyCleanupDone::NotAttempted {
+                        detail: "not attempted — the manifest could not be verified".to_string(),
+                    },
+                    gitignore: gitignore_unattempted(),
+                });
+            }
+            let verified = match std::fs::read_to_string(&destination) {
+                Ok(c) => c,
+                Err(e) => {
+                    return Ok(StandaloneScaffoldGenerated::WrittenButUnverified {
+                        path: destination.display().to_string(),
+                        detail: format!("the written file could not be reread: {e}"),
+                        cleanup: LegacyCleanupDone::NotAttempted {
+                            detail: "not attempted — the manifest could not be verified"
+                                .to_string(),
+                        },
+                        gitignore: gitignore_unattempted(),
+                    })
+                }
+            };
+            if verified != review.content {
+                return Ok(StandaloneScaffoldGenerated::WrittenButUnverified {
+                    path: destination.display().to_string(),
+                    detail: "the file's content no longer matches the confirmed bytes"
+                        .to_string(),
+                    cleanup: LegacyCleanupDone::NotAttempted {
+                        detail: "not attempted — the manifest could not be verified".to_string(),
+                    },
+                    gitignore: gitignore_unattempted(),
+                });
+            }
+            ManifestDone::Created {
+                path: destination.display().to_string(),
+                content: verified,
+            }
+        }
+        Some(held) => {
+            // REPLACE: prepare the replacement bytes BESIDE the
+            // destination (same directory, so the swap is one
+            // same-filesystem rename), verify the scratch bytes,
+            // re-bind the destination one last time, then ONE
+            // rename. The reviewed file stands — byte for byte —
+            // until the replacement is fully ready, and its inode's
+            // data is never written through: other hard links to it
+            // keep their bytes.
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let scratch = apprafter_dir.join(format!(
+                ".Application.cue.apprafter-new-{}-{unique}",
+                std::process::id()
+            ));
+            let discard_scratch = || {
+                let _ = std::fs::remove_file(&scratch);
+            };
+            let mut scratch_file = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&scratch)
+            {
+                Ok(f) => f,
+                Err(e) => {
+                    // Nothing was touched: the reviewed file stands,
+                    // no scratch file exists to clean up.
+                    return Err(io_err(format!("open {}", scratch.display()), e));
+                }
+            };
+            use std::io::Write as _;
+            let prepared = scratch_file
+                .write_all(review.content.as_bytes())
+                .and_then(|()| scratch_file.flush());
+            if let Err(e) = prepared {
+                discard_scratch();
+                return Err(io_err(format!("write {}", scratch.display()), e));
+            }
+            drop(scratch_file);
+            let scratch_bytes = match std::fs::read_to_string(&scratch) {
+                Ok(c) => c,
+                Err(e) => {
+                    discard_scratch();
+                    return Err(io_err(format!("read {}", scratch.display()), e));
+                }
+            };
+            if scratch_bytes != review.content {
+                discard_scratch();
+                return Err(io_err(
+                    format!("verify {}", scratch.display()),
+                    std::io::Error::other(
+                        "the prepared replacement bytes do not match the confirmed content",
+                    ),
+                ));
+            }
+            // The last re-bind before the swap: whatever stands at
+            // the destination now must still be the reviewed file.
+            // (The rename itself is one atomic entry-swap; a world
+            // that changes in the sliver between this check and the
+            // rename is the same window every check-then-act write
+            // here has.)
+            match bind_replacement(&destination)? {
+                ReplacementFound::Held(now) if replacement_still_held(held, &now) => {}
+                ReplacementFound::Held(_) => {
+                    discard_scratch();
+                    return Ok(StandaloneScaffoldGenerated::Refused {
+                        why: NoStandaloneScaffold::ReplacementChanged {
+                            path: destination.display().to_string(),
+                            detail:
+                                "the reviewed manifest's bytes or identity changed after the review"
+                                    .to_string(),
+                        },
+                    });
+                }
+                ReplacementFound::Absent => {
+                    discard_scratch();
+                    return Ok(StandaloneScaffoldGenerated::Refused {
+                        why: NoStandaloneScaffold::NothingToReplace {
+                            path: destination.display().to_string(),
+                        },
+                    });
+                }
+                ReplacementFound::NotRegular { detail } => {
+                    discard_scratch();
+                    return Ok(StandaloneScaffoldGenerated::Refused {
+                        why: NoStandaloneScaffold::ManifestNotRegular {
+                            path: destination.display().to_string(),
+                            detail,
+                        },
+                    });
+                }
+                ReplacementFound::NotBindably { detail } => {
+                    discard_scratch();
+                    return Ok(StandaloneScaffoldGenerated::Refused {
+                        why: NoStandaloneScaffold::ManifestUnreadable {
+                            path: destination.display().to_string(),
+                            detail,
+                        },
+                    });
+                }
+            }
+            if let Err(e) = std::fs::rename(&scratch, &destination) {
+                discard_scratch();
+                return Err(io_err(format!("replace {}", destination.display()), e));
+            }
+            let verified = match std::fs::read_to_string(&destination) {
+                Ok(c) => c,
+                Err(e) => {
+                    return Ok(StandaloneScaffoldGenerated::WrittenButUnverified {
+                        path: destination.display().to_string(),
+                        detail: format!("the written file could not be reread: {e}"),
+                        cleanup: LegacyCleanupDone::NotAttempted {
+                            detail: "not attempted — the manifest could not be verified"
+                                .to_string(),
+                        },
+                        gitignore: gitignore_unattempted(),
+                    })
+                }
+            };
+            if verified != review.content {
+                return Ok(StandaloneScaffoldGenerated::WrittenButUnverified {
+                    path: destination.display().to_string(),
+                    detail: "the file's content no longer matches the confirmed bytes"
+                        .to_string(),
+                    cleanup: LegacyCleanupDone::NotAttempted {
+                        detail: "not attempted — the manifest could not be verified".to_string(),
+                    },
+                    gitignore: gitignore_unattempted(),
+                });
+            }
+            ManifestDone::Replaced {
+                path: destination.display().to_string(),
+                content: verified,
+            }
+        }
+    };
+
+    // (7) The legacy cleanup. First the manifest→cleanup BOUNDARY
+    // recheck: the reviewed set is re-measured WHOLE right after the
+    // manifest effect, so a tree that already changed during the
+    // write — an added entry, an in-place save, a vanished entry —
+    // is discovered BEFORE any child is removed. This narrows the
+    // race window; it is a recheck, NOT a cross-file transaction:
+    // changes landing after it are still caught per-entry below.
+    // Then ONLY the reviewed entries, deepest first, each re-checked
+    // (kind, identity and — for a file — its reviewed digest) right
+    // before its removal; the first mismatch or failed removal stops
+    // it and the receipt is the truthful partial.
+    let cleanup = match plan.payload.legacy_module.as_ref() {
+        Some(held_legacy) => match legacy_boundary_mismatch(project, held_legacy, &cue_mod) {
+            Some(detail) => LegacyCleanupDone::NotAttempted { detail },
+            None => cleanup_reviewed_legacy(project, held_legacy),
+        },
+        None => LegacyCleanupDone::Absent,
+    };
+
+    // (8) The `.gitignore` effect — the Add path's own
+    // reviewed-only step: re-inspected, suffix-only, a drifted
+    // state left untouched and reported.
+    let gitignore = gitignore_write(project, &review.gitignore);
+
+    Ok(StandaloneScaffoldGenerated::Done {
+        outcome: StandaloneScaffoldOutcome {
+            manifest,
+            cleanup,
+            gitignore,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests;

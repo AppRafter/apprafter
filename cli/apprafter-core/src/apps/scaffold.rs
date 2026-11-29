@@ -73,6 +73,22 @@
 //! an explicitly reviewed replacement, and a reviewed listing of a
 //! stale vendored `apprafter/cue.mod`. The Add types, wire shape
 //! and plan/generate are unchanged.
+//!
+//! WI-1133 adds the standalone generate beside the Add generate
+//! ([`generate_standalone`], re-exported below): ONLY the held plan
+//! executes — no caller-supplied file list, no caller-supplied
+//! bytes. The reviewed root, target, old bytes and the COMPLETE
+//! legacy tree (identities and digests) are re-verified BEFORE any
+//! effect; the manifest lands create-new on a Create and, on a
+//! Replace, through a fully prepared scratch file and one rename
+//! (the old file stands until the replacement is ready, and shared
+//! hard links never change data); only the enumerated legacy
+//! entries are removed, deepest first — the reviewed set re-checked
+//! whole at the manifest→cleanup boundary and every entry
+//! re-checked (identity and bytes) right before its removal, never
+//! a blanket recursive removal; and the typed receipt reports the
+//! manifest, the cleanup (including a partial stop that preserves
+//! every unreviewed entry) and the gitignore.
 
 use std::path::{Path, PathBuf};
 
@@ -97,10 +113,11 @@ use cli_core::CliError;
 mod standalone;
 
 pub use standalone::{
-    prepare_standalone, LegacyEntryKind, LegacyModuleCleanup, LegacyModuleEntryHeld,
-    LegacyModuleHeld, NoStandaloneScaffold, ReplacedManifest, ReplacedManifestHeld,
-    StandaloneIntent, StandaloneScaffoldPlan, StandaloneScaffoldPayload,
-    StandaloneScaffoldPrepared, StandaloneScaffoldReview,
+    generate_standalone, prepare_standalone, LegacyCleanupDone, LegacyEntryKind,
+    LegacyModuleCleanup, LegacyModuleEntryHeld, LegacyModuleHeld, ManifestDone,
+    NoStandaloneScaffold, ReplacedManifest, ReplacedManifestHeld, StandaloneIntent,
+    StandaloneScaffoldGenerated, StandaloneScaffoldOutcome, StandaloneScaffoldPlan,
+    StandaloneScaffoldPayload, StandaloneScaffoldPrepared, StandaloneScaffoldReview,
 };
 
 /// One filesystem failure at the read/write door: the core's error

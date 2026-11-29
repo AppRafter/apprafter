@@ -10,6 +10,11 @@
 //! bottom: the closed create/replace intent, the privately bound
 //! replacement, the exact legacy-module listing, the honest
 //! refusals, and that a prepare/cancel changes nothing on disk.
+//! WI-1133's standalone generate closes the slice: the held plan
+//! executes alone (create-new vs prepared rename replacement), the
+//! reviewed legacy tree is cleaned deepest-first, and every
+//! changed-world refusal, truthful partial and hard-link fact is
+//! pinned on real fixtures.
 
 use std::fs;
 use std::path::Path;
@@ -20,9 +25,10 @@ use tempfile::tempdir;
 use cli_core::scaffold::{render_application, Runtime, GITIGNORE_LOCAL_LINE};
 
 use super::scaffold::{
-    generate, plan, prepare_standalone, GitignoreDone, GitignorePlan, LocalScaffoldChoices,
-    LocalScaffoldGenerated, LocalScaffoldPrepared, LegacyEntryKind, NoStandaloneScaffold,
-    StandaloneIntent, StandaloneScaffoldPlan, StandaloneScaffoldPrepared,
+    generate, generate_standalone, plan, prepare_standalone, GitignoreDone, GitignorePlan,
+    LegacyCleanupDone, LocalScaffoldChoices, LocalScaffoldGenerated, LocalScaffoldPrepared,
+    LegacyEntryKind, ManifestDone, NoStandaloneScaffold, StandaloneIntent,
+    StandaloneScaffoldGenerated, StandaloneScaffoldPlan, StandaloneScaffoldPrepared,
 };
 use crate::cancel::CancellationToken;
 use crate::error::CoreError;
@@ -1518,4 +1524,520 @@ fn standalone_refuses_an_unreadable_legacy_file_rather_than_binding_nothing() {
         assert!(detail.contains("could not be opened"), "got {detail:?}");
     }
     fs::set_permissions(&types, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+// ── WI-1133: the standalone generate (confirmed, held plan only) ──
+
+fn legacy_types_cue(project: &Path) -> std::path::PathBuf {
+    project
+        .join("apprafter")
+        .join("cue.mod")
+        .join("pkg")
+        .join("apprafter.io")
+        .join("schemas")
+        .join("v1alpha1")
+        .join("types.cue")
+}
+
+fn done_outcome(generated: StandaloneScaffoldGenerated) -> super::scaffold::StandaloneScaffoldOutcome
+{
+    let StandaloneScaffoldGenerated::Done { outcome } = generated else {
+        panic!("expected Done, got {generated:?}")
+    };
+    outcome
+}
+
+#[test]
+fn standalone_generate_create_writes_the_confirmed_bytes_and_cleans_the_reviewed_legacy_tree() {
+    let dir = fresh_project();
+    legacy_fixture(dir.path());
+    // Siblings the cleanup must never touch: one beside the legacy
+    // tree inside `apprafter/`, one at the project root.
+    fs::write(dir.path().join("apprafter").join("keep.cue"), "sibling bytes\n").unwrap();
+    fs::write(dir.path().join("notes.txt"), "root notes\n").unwrap();
+    fs::write(dir.path().join(".gitignore"), "target/\n").unwrap();
+
+    let p = standalone_ready(dir.path(), StandaloneIntent::Create, &rust_choices());
+    let reviewed_paths = p.review.legacy_module.as_ref().unwrap().paths.clone();
+
+    let outcome = done_outcome(generate_standalone(&p, &CancellationToken::new()).unwrap());
+
+    // The manifest: created NEW, the verified confirmed bytes —
+    // exactly the CLI engine's render for the same inputs.
+    let ManifestDone::Created { path, content } = &outcome.manifest else {
+        panic!("expected Created, got {:?}", outcome.manifest)
+    };
+    assert_eq!(path, &manifest_path(dir.path()).display().to_string());
+    let expected =
+        render_application(Runtime::Rust, "my-app", "apprafter", None, &[]).unwrap();
+    assert_eq!(content, &expected);
+    assert_eq!(
+        fs::read_to_string(manifest_path(dir.path())).unwrap(),
+        expected
+    );
+
+    // The cleanup: EVERY reviewed entry, deepest first — exactly
+    // the review order reversed — and nothing else.
+    let LegacyCleanupDone::Removed { removed } = &outcome.cleanup else {
+        panic!("expected Removed, got {:?}", outcome.cleanup)
+    };
+    let mut deepest_first = reviewed_paths.clone();
+    deepest_first.reverse();
+    assert_eq!(removed, &deepest_first);
+    assert!(!dir.path().join("apprafter").join("cue.mod").exists());
+
+    // The siblings survive byte-identical.
+    assert_eq!(
+        fs::read_to_string(dir.path().join("apprafter").join("keep.cue")).unwrap(),
+        "sibling bytes\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("notes.txt")).unwrap(),
+        "root notes\n"
+    );
+
+    // The gitignore: the same append-only effect the CLI create
+    // has — existing entries preserved, only the reviewed suffix.
+    assert_eq!(outcome.gitignore, GitignoreDone::Appended);
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".gitignore")).unwrap(),
+        "target/\n.apprafter/local/\n"
+    );
+}
+
+#[test]
+fn standalone_generate_replace_preserves_the_old_file_until_the_new_bytes_are_ready() {
+    let dir = fresh_project();
+    legacy_fixture(dir.path());
+    let old = "// old manifest bytes\n";
+    fs::write(manifest_path(dir.path()), old).unwrap();
+    // A second hard link to the reviewed manifest: the replacement
+    // must never change data through it.
+    let hardlink = dir.path().join("old-bytes-link");
+    std::fs::hard_link(manifest_path(dir.path()), &hardlink).unwrap();
+
+    let p = standalone_ready(dir.path(), StandaloneIntent::Replace, &rust_choices());
+    let outcome = done_outcome(generate_standalone(&p, &CancellationToken::new()).unwrap());
+
+    // The manifest: replaced, the verified confirmed bytes.
+    let ManifestDone::Replaced { content, .. } = &outcome.manifest else {
+        panic!("expected Replaced, got {:?}", outcome.manifest)
+    };
+    let expected =
+        render_application(Runtime::Rust, "my-app", "apprafter", None, &[]).unwrap();
+    assert_eq!(content, &expected);
+    assert_eq!(
+        fs::read_to_string(manifest_path(dir.path())).unwrap(),
+        expected
+    );
+
+    // The hard link still sees the OLD bytes: the replacement
+    // swapped the directory entry, it never wrote through the old
+    // inode's data.
+    assert_eq!(
+        fs::read_to_string(&hardlink).unwrap(),
+        old,
+        "shared hard links must keep their data"
+    );
+
+    // The reviewed legacy tree is gone; no .gitignore existed and
+    // none was created.
+    assert!(!dir.path().join("apprafter").join("cue.mod").exists());
+    assert_eq!(outcome.cleanup, LegacyCleanupDone::Removed { removed: p.review.legacy_module.as_ref().unwrap().paths.iter().rev().cloned().collect() });
+    assert_eq!(outcome.gitignore, GitignoreDone::Absent);
+    assert!(!dir.path().join(".gitignore").exists());
+}
+
+#[test]
+fn standalone_generate_create_cannot_replace_a_manifest_that_appeared() {
+    // The consent gate: the plan reviewed a CREATE; a manifest that
+    // appears before the execute is refused — a previously existing
+    // manifest cannot be replaced without replacement consent.
+    let dir = fresh_project();
+    let p = standalone_ready(dir.path(), StandaloneIntent::Create, &rust_choices());
+    fs::create_dir(dir.path().join("apprafter")).unwrap();
+    fs::write(manifest_path(dir.path()), "someone else's\n").unwrap();
+
+    let done = generate_standalone(&p, &CancellationToken::new()).unwrap();
+    let StandaloneScaffoldGenerated::Refused {
+        why: NoStandaloneScaffold::ManifestExists { path },
+    } = done
+    else {
+        panic!("expected ManifestExists, got {done:?}")
+    };
+    assert_eq!(path, manifest_path(dir.path()).display().to_string());
+    assert_eq!(
+        fs::read_to_string(manifest_path(dir.path())).unwrap(),
+        "someone else's\n",
+        "never overwritten"
+    );
+}
+
+#[test]
+fn standalone_generate_replace_refuses_a_same_length_edit_of_the_reviewed_manifest() {
+    // The reviewed file is edited IN PLACE after the consent — same
+    // length, different bytes. The old-bytes binding must refuse
+    // the replacement and preserve the file exactly as found.
+    let dir = fresh_project();
+    let old = "original manifest bytes\n";
+    let edited = "edited manifest bytes!!\n";
+    assert_eq!(old.len(), edited.len());
+    fs::create_dir(dir.path().join("apprafter")).unwrap();
+    fs::write(manifest_path(dir.path()), old).unwrap();
+
+    let p = standalone_ready(dir.path(), StandaloneIntent::Replace, &rust_choices());
+    fs::write(manifest_path(dir.path()), edited).unwrap();
+
+    let done = generate_standalone(&p, &CancellationToken::new()).unwrap();
+    let StandaloneScaffoldGenerated::Refused {
+        why: NoStandaloneScaffold::ReplacementChanged { path, .. },
+    } = done
+    else {
+        panic!("expected ReplacementChanged, got {done:?}")
+    };
+    assert_eq!(path, manifest_path(dir.path()).display().to_string());
+    assert_eq!(
+        fs::read_to_string(manifest_path(dir.path())).unwrap(),
+        edited,
+        "no mutation after the changed consent — the file stands as found"
+    );
+    assert!(!dir.path().join("apprafter").join("cue.mod").exists());
+
+    // A same-name swap with the SAME bytes but a fresh inode is
+    // also refused (Unix identity binding).
+    #[cfg(unix)]
+    {
+        let dir = fresh_project();
+        fs::create_dir(dir.path().join("apprafter")).unwrap();
+        fs::write(manifest_path(dir.path()), old).unwrap();
+        let p = standalone_ready(dir.path(), StandaloneIntent::Replace, &rust_choices());
+        fs::remove_file(manifest_path(dir.path())).unwrap();
+        fs::write(manifest_path(dir.path()), old).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let now = fs::symlink_metadata(manifest_path(dir.path())).unwrap();
+        let held = p.payload.replaces.as_ref().unwrap();
+        assert_ne!(
+            held.ino, now.ino(),
+            "the fixture must swap the inode"
+        );
+        let done = generate_standalone(&p, &CancellationToken::new()).unwrap();
+        assert!(matches!(
+            done,
+            StandaloneScaffoldGenerated::Refused {
+                why: NoStandaloneScaffold::ReplacementChanged { .. }
+            }
+        ));
+        assert_eq!(
+            fs::read_to_string(manifest_path(dir.path())).unwrap(),
+            old
+        );
+    }
+}
+
+#[test]
+fn standalone_generate_refuses_a_changed_legacy_tree_before_any_write() {
+    // Same-length edit of a reviewed legacy file: the digest
+    // binding refuses the whole generate before ANY effect.
+    let dir = fresh_project();
+    legacy_fixture(dir.path());
+    let p = standalone_ready(dir.path(), StandaloneIntent::Create, &rust_choices());
+    let types = legacy_types_cue(dir.path());
+    fs::write(&types, "// STALE VENDORED\n").unwrap(); // same 18 bytes, same inode
+    let before = snapshot(dir.path());
+
+    let done = generate_standalone(&p, &CancellationToken::new()).unwrap();
+    let StandaloneScaffoldGenerated::Refused {
+        why: NoStandaloneScaffold::LegacyModuleChanged { path, detail },
+    } = done
+    else {
+        panic!("expected LegacyModuleChanged, got {done:?}")
+    };
+    // The held tree names entries by their project-relative path.
+    assert_eq!(
+        path,
+        "apprafter/cue.mod/pkg/apprafter.io/schemas/v1alpha1/types.cue"
+    );
+    assert!(detail.contains("changed after the review"), "got {detail:?}");
+    assert_eq!(before, snapshot(dir.path()), "zero writes");
+    assert!(!manifest_path(dir.path()).exists());
+
+    // An ADDED entry the review never saw: refused, tree intact.
+    let dir = fresh_project();
+    legacy_fixture(dir.path());
+    let p = standalone_ready(dir.path(), StandaloneIntent::Create, &rust_choices());
+    fs::write(
+        dir.path().join("apprafter").join("cue.mod").join("pkg").join("extra.cue"),
+        "extra\n",
+    )
+    .unwrap();
+    let before = snapshot(dir.path());
+    let done = generate_standalone(&p, &CancellationToken::new()).unwrap();
+    let StandaloneScaffoldGenerated::Refused {
+        why: NoStandaloneScaffold::LegacyModuleChanged { path, detail },
+    } = done
+    else {
+        panic!("expected LegacyModuleChanged, got {done:?}")
+    };
+    assert!(detail.contains("the review never saw"), "got {detail:?}");
+    assert_eq!(path, "apprafter/cue.mod/pkg/extra.cue");
+    assert_eq!(before, snapshot(dir.path()), "zero writes");
+
+    // A VANISHED entry: refused, what remains is intact.
+    let dir = fresh_project();
+    legacy_fixture(dir.path());
+    let p = standalone_ready(dir.path(), StandaloneIntent::Create, &rust_choices());
+    fs::remove_file(legacy_types_cue(dir.path())).unwrap();
+    let before = snapshot(dir.path());
+    let done = generate_standalone(&p, &CancellationToken::new()).unwrap();
+    let StandaloneScaffoldGenerated::Refused {
+        why: NoStandaloneScaffold::LegacyModuleChanged { detail, .. },
+    } = done
+    else {
+        panic!("expected LegacyModuleChanged, got {done:?}")
+    };
+    assert!(detail.contains("gone"), "got {detail:?}");
+    assert_eq!(before, snapshot(dir.path()), "zero writes");
+
+    // The whole reviewed module gone: refused.
+    let dir = fresh_project();
+    legacy_fixture(dir.path());
+    let p = standalone_ready(dir.path(), StandaloneIntent::Create, &rust_choices());
+    fs::remove_dir_all(dir.path().join("apprafter").join("cue.mod")).unwrap();
+    let before = snapshot(dir.path());
+    let done = generate_standalone(&p, &CancellationToken::new()).unwrap();
+    let StandaloneScaffoldGenerated::Refused {
+        why: NoStandaloneScaffold::LegacyModuleChanged { path, detail },
+    } = done
+    else {
+        panic!("expected LegacyModuleChanged, got {done:?}")
+    };
+    assert_eq!(
+        path,
+        dir.path().join("apprafter").join("cue.mod").display().to_string()
+    );
+    assert!(detail.contains("gone"), "got {detail:?}");
+    assert_eq!(before, snapshot(dir.path()), "zero writes");
+
+    // Reviewed as ABSENT, a plain FILE appears at cue.mod: the
+    // unsupported-set refusal — stop, nothing written, nothing
+    // removed.
+    let dir = fresh_project();
+    let p = standalone_ready(dir.path(), StandaloneIntent::Create, &rust_choices());
+    fs::create_dir(dir.path().join("apprafter")).unwrap();
+    fs::write(dir.path().join("apprafter").join("cue.mod"), "stale\n").unwrap();
+    let before = snapshot(dir.path());
+    let done = generate_standalone(&p, &CancellationToken::new()).unwrap();
+    let StandaloneScaffoldGenerated::Refused {
+        why: NoStandaloneScaffold::LegacyModuleUnsupported { path, detail },
+    } = done
+    else {
+        panic!("expected LegacyModuleUnsupported, got {done:?}")
+    };
+    assert_eq!(
+        path,
+        dir.path().join("apprafter").join("cue.mod").display().to_string()
+    );
+    assert!(detail.contains("not a directory"), "got {detail:?}");
+    assert_eq!(before, snapshot(dir.path()), "zero writes");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("apprafter").join("cue.mod")).unwrap(),
+        "stale\n",
+        "the unreviewed module was never removed"
+    );
+
+    // Reviewed as ABSENT, a whole unreviewed TREE appears: the
+    // changed-set refusal — the tree is never swept.
+    let dir = fresh_project();
+    let p = standalone_ready(dir.path(), StandaloneIntent::Create, &rust_choices());
+    legacy_fixture(dir.path());
+    let before = snapshot(dir.path());
+    let done = generate_standalone(&p, &CancellationToken::new()).unwrap();
+    let StandaloneScaffoldGenerated::Refused {
+        why:
+            NoStandaloneScaffold::LegacyModuleChanged {
+                path,
+                detail,
+            },
+    } = done
+    else {
+        panic!("expected LegacyModuleChanged, got {done:?}")
+    };
+    assert_eq!(
+        path,
+        dir.path().join("apprafter").join("cue.mod").display().to_string()
+    );
+    assert!(detail.contains("appeared"), "got {detail:?}");
+    assert_eq!(before, snapshot(dir.path()), "zero writes");
+    assert_eq!(
+        fs::read_to_string(legacy_types_cue(dir.path())).unwrap(),
+        "// stale vendored\n",
+        "the unreviewed tree was never removed"
+    );
+}
+
+#[test]
+fn standalone_generate_refuses_a_project_directory_replaced_across_consent() {
+    // The reviewed folder is deleted and a stand-in created at the
+    // same path — even with the manifest bytes restored inside it,
+    // the folder binding refuses the generate.
+    let base = tempdir().unwrap();
+    let project = base.path().join("my-project");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(project.join("apprafter")).unwrap();
+    fs::write(manifest_path(&project), "original manifest bytes\n").unwrap();
+
+    let p = standalone_ready(&project, StandaloneIntent::Replace, &rust_choices());
+
+    fs::remove_dir_all(&project).unwrap();
+    fs::create_dir(&project).unwrap(); // same path, a DIFFERENT directory
+    fs::create_dir(project.join("apprafter")).unwrap();
+    fs::write(manifest_path(&project), "original manifest bytes\n").unwrap();
+
+    let done = generate_standalone(&p, &CancellationToken::new()).unwrap();
+    let StandaloneScaffoldGenerated::Refused {
+        why: NoStandaloneScaffold::ProjectChanged { path },
+    } = done
+    else {
+        panic!("expected ProjectChanged, got {done:?}")
+    };
+    assert_eq!(path, project.display().to_string());
+    assert_eq!(
+        fs::read_to_string(manifest_path(&project)).unwrap(),
+        "original manifest bytes\n",
+        "the stand-in was never written into"
+    );
+}
+
+#[test]
+fn standalone_generate_precancel_writes_nothing() {
+    let dir = fresh_project();
+    legacy_fixture(dir.path());
+    fs::write(manifest_path(dir.path()), "existing\n").unwrap();
+    fs::write(dir.path().join(".gitignore"), "target/\n").unwrap();
+    let before = snapshot(dir.path());
+
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let p = standalone_ready(dir.path(), StandaloneIntent::Replace, &rust_choices());
+    let done = generate_standalone(&p, &cancel);
+    assert!(matches!(done, Err(CoreError::Cancelled)));
+    assert_eq!(before, snapshot(dir.path()), "a pre-cancel wrote nothing");
+}
+
+#[test]
+fn standalone_generate_reports_a_partial_cleanup_and_preserves_the_remaining_tree() {
+    // The truthful partial: the manifest's verified effect stands,
+    // but the cleanup's first entry cannot be removed (its parent
+    // directory is write-sealed). NOTHING else is touched — the
+    // receipt names exactly what was removed (nothing) and what
+    // remains (the whole reviewed tree), and the unreviewed data is
+    // preserved. Skips its partial assertion under a root user,
+    // where the seal cannot block the unlink.
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = fresh_project();
+    legacy_fixture(dir.path());
+    let sealed = legacy_types_cue(dir.path()).parent().unwrap().to_path_buf();
+    let original = "// stale vendored\n";
+
+    let p = standalone_ready(dir.path(), StandaloneIntent::Create, &rust_choices());
+
+    fs::set_permissions(&sealed, fs::Permissions::from_mode(0o555)).unwrap();
+    // Probe: can this process unlink inside the sealed directory?
+    let probe = sealed.join(".probe");
+    let can_unlink = fs::write(&probe, "x").is_ok() && fs::remove_file(&probe).is_ok();
+
+    let outcome = done_outcome(generate_standalone(&p, &CancellationToken::new()).unwrap());
+
+    fs::set_permissions(&sealed, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // The manifest effect STANDS either way — a partial cleanup is
+    // never a blanket "nothing changed".
+    let ManifestDone::Created { content, .. } = &outcome.manifest else {
+        panic!("expected Created, got {:?}", outcome.manifest)
+    };
+    assert_eq!(
+        content,
+        &render_application(Runtime::Rust, "my-app", "apprafter", None, &[]).unwrap()
+    );
+    assert!(manifest_path(dir.path()).is_file());
+
+    if can_unlink {
+        // The seal does not bind this process (root): the cleanup
+        // completes.
+        assert!(matches!(outcome.cleanup, LegacyCleanupDone::Removed { .. }));
+        assert!(!dir.path().join("apprafter").join("cue.mod").exists());
+    } else {
+        let LegacyCleanupDone::Partial { removed, remained, detail } = &outcome.cleanup else {
+            panic!("expected Partial, got {:?}", outcome.cleanup)
+        };
+        assert!(removed.is_empty(), "the first removal is the blocked one");
+        assert_eq!(remained, &p.review.legacy_module.as_ref().unwrap().paths);
+        assert!(detail.contains("could not be removed"), "got {detail:?}");
+        // Every unreviewed byte preserved.
+        assert!(dir.path().join("apprafter").join("cue.mod").is_dir());
+        assert_eq!(fs::read_to_string(legacy_types_cue(dir.path())).unwrap(), original);
+    }
+}
+
+#[test]
+fn standalone_generate_receipt_serialises_effects_and_never_private_facts() {
+    let dir = fresh_project();
+    legacy_fixture(dir.path());
+    let old = "// old manifest\n";
+    fs::write(manifest_path(dir.path()), old).unwrap();
+
+    let p = standalone_ready(dir.path(), StandaloneIntent::Replace, &rust_choices());
+    let outcome = done_outcome(generate_standalone(&p, &CancellationToken::new()).unwrap());
+
+    let v = serde_json::to_value(&StandaloneScaffoldGenerated::Done { outcome }).unwrap();
+    assert_eq!(v["generate"], "done");
+    assert_eq!(v["outcome"]["manifest"]["manifest"], "replaced");
+    assert_eq!(v["outcome"]["manifest"]["content"], p.review.content);
+    assert_eq!(v["outcome"]["cleanup"]["cleanup"], "removed");
+    assert_eq!(
+        v["outcome"]["gitignore"]["gitignore"],
+        "absent"
+    );
+    let json = v.to_string();
+    assert!(!json.contains("payload"), "the payload never crosses IPC");
+    assert!(!json.contains("digest"), "digests stay off the wire");
+    assert!(!json.contains(old), "no raw old-file bytes in the receipt");
+}
+
+#[test]
+fn standalone_generate_matches_the_cli_bytes_for_explicit_runtime_and_needs() {
+    // The standalone generate's bytes are the CLI create's bytes:
+    // the ONE shared render, an explicit runtime and an explicit
+    // --needs list. With no legacy module, the receipt's cleanup is
+    // plainly Absent.
+    let dir = fresh_project();
+    let ch = LocalScaffoldChoices {
+        runtime: Runtime::Bun,
+        name: "web-app".to_string(),
+        namespace: "apprafter".to_string(),
+        needs: vec!["redis".to_string(), "pg".to_string()],
+        git_origin: None,
+    };
+    let p = standalone_ready(dir.path(), StandaloneIntent::Create, &ch);
+    let outcome = done_outcome(generate_standalone(&p, &CancellationToken::new()).unwrap());
+
+    let ManifestDone::Created { content, .. } = &outcome.manifest else {
+        panic!("expected Created, got {:?}", outcome.manifest)
+    };
+    let expected = render_application(
+        Runtime::Bun,
+        "web-app",
+        "apprafter",
+        None,
+        &["redis".to_string(), "pg".to_string()],
+    )
+    .unwrap();
+    assert_eq!(content, &expected);
+    assert_eq!(fs::read_to_string(manifest_path(dir.path())).unwrap(), expected);
+    assert_eq!(outcome.cleanup, LegacyCleanupDone::Absent);
+    assert!(
+        dir.path().join("apprafter").join("cue.mod").symlink_metadata().is_err(),
+        "no legacy module stood and none was invented"
+    );
 }
