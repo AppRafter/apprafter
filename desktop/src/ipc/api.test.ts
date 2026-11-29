@@ -189,6 +189,11 @@ describe('each function sends its command with camelCase arguments', () => {
       'add_source_inspect',
       { path: '/picked/repo', remote: 'origin', readId: 12 },
     ],
+    appValidate: [
+      () => api.appValidate('/picked/landing', 13),
+      'app_validate',
+      { path: '/picked/landing', readId: 13 },
+    ],
     readCancel: [() => api.readCancel(7), 'read_cancel', { readId: 7 }],
     opStartNodeStatus: [
       () => api.opStartNodeStatus('prod-eu'),

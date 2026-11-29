@@ -1972,6 +1972,11 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         // same dispatch reservation and registry interest as the reads beside
         // it, answered about no cluster at all.
         commands::add_source_inspect,
+        // D.6 (WI-1131): the Validate door's one local read — the explicitly
+        // selected folder or `.cue` file riding the arguments, the same
+        // dispatch reservation and registry interest as the reads beside it,
+        // answered about no cluster at all.
+        commands::app_validate,
         commands::read_cancel,
         // D.5 node, notifier and inbox (WI-813): the existing operation lifecycle
         // for the node read; the one exclusive service for the notifier's.
@@ -2199,6 +2204,17 @@ struct AddSourceInspectArgs {
     _remote: Option<String>,
 }
 
+/// `app_validate`'s own wire shape (D.6, WI-1131): the selected source is
+/// required — the reservation keeps the wrapper's invariant (only a shape the
+/// command will run with owns an id), so a path-less invoke reserves nothing
+/// and the command's own parser refuses it.
+#[derive(Deserialize)]
+struct AppValidateArgs {
+    #[serde(rename = "readId")]
+    read_id: ReadId,
+    path: String,
+}
+
 /// `add_scaffold_suggest`'s wire shape (D.6, WI-1089): the chosen folder plus
 /// the page's own owner id — only a shape the command will run with reserves.
 #[derive(Deserialize)]
@@ -2225,13 +2241,14 @@ struct AddScaffoldPrepareArgs {
 /// cannot admit the old request under a new stamp. The lock's refusal has priority
 /// over the captured fence verdict; malformed arguments never own an id.
 fn admit_command(cell: &ShellCell, command: &str, payload: &InvokeBody) -> Result<(), UiError> {
-    const RESERVED: [&str; 8] = [
+    const RESERVED: [&str; 9] = [
         "cluster_status",
         "cluster_top",
         "platform_show",
         "app_list",
         "app_status",
         "add_source_inspect",
+        "app_validate",
         "add_scaffold_suggest",
         "add_scaffold_prepare",
     ];
@@ -2270,6 +2287,13 @@ fn admit_command(cell: &ShellCell, command: &str, payload: &InvokeBody) -> Resul
             // The chosen folder is part of the shape the command will run with
             // (WI-1081): a parse without it reserves nothing.
             "add_source_inspect" => serde_json::from_value::<AddSourceInspectArgs>(value.clone())
+                .map(|args| LiveReadArgs {
+                    read_id: args.read_id,
+                    _target: args.path,
+                }),
+            // The selected source is part of the shape the command will run
+            // with (WI-1131): a parse without it reserves nothing.
+            "app_validate" => serde_json::from_value::<AppValidateArgs>(value.clone())
                 .map(|args| LiveReadArgs {
                     read_id: args.read_id,
                     _target: args.path,

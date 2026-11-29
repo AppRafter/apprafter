@@ -23,6 +23,7 @@ import type { LocalScaffoldSuggestions } from './generated/LocalScaffoldSuggesti
 import type { NamedRegistration } from './generated/NamedRegistration';
 import type { OpId } from './generated/OpId';
 import type { ReadId } from './generated/ReadId';
+import type { SelectedValidation } from './generated/SelectedValidation';
 import type { UnhealthyAck } from './generated/UnhealthyAck';
 
 /**
@@ -104,6 +105,19 @@ export interface D6Api {
    */
   addSourceInspect(path: string, remote: string | null, readId: ReadId): Promise<AddSourceRead>;
   /**
+   * The Validate door's one local read (WI-1131): the explicitly selected
+   * folder or `.cue` file IS the whole ask, owned by the page's `readId` —
+   * no target, no remote, no manifest body. The typed verdict moves whole:
+   * `missing`, `unreadable` with its typed why, `valid` with the selection's
+   * scope facts and the workload roster, `invalid` with the exact
+   * diagnostics (one element per finding, line breaks intact). The read
+   * answers about a folder, never a cluster: no reach, no receipt. A cancel,
+   * the lock, a quitting app, the startup fence or an unowned read id
+   * rejects; a missing `cue` is the established toolchain refusal, never an
+   * invalid verdict.
+   */
+  appValidate(path: string, readId: ReadId): Promise<SelectedValidation>;
+  /**
    * Open (forward) one exact named registration on one named target (WI-1070):
    * the operation lifecycle — the answer is the OpId to follow (`opSubscribe`)
    * and stop (`opCancel`; the stop kills the child's whole tree and ends the
@@ -166,6 +180,7 @@ export type D6ApiHasExactlyTheTwoReadsAndTheThreeStarts = Expect<
     | 'appList'
     | 'appStatus'
     | 'addSourceInspect'
+    | 'appValidate'
     | 'opStartAppLogs'
     | 'opStartAppOpen'
     | 'opStartAppAddPrepare'
@@ -196,6 +211,12 @@ export type AddSourceInspectTakesPathRemoteAndReadId = Expect<
 >;
 export type AddSourceInspectAnswersTheWholeTypedReport = Expect<
   Equal<ReturnType<D6Api['addSourceInspect']>, Promise<AddSourceRead>>
+>;
+export type AppValidateTakesPathAndReadId = Expect<
+  Equal<Parameters<D6Api['appValidate']>, [path: string, readId: ReadId]>
+>;
+export type AppValidateAnswersTheWholeTypedVerdict = Expect<
+  Equal<ReturnType<D6Api['appValidate']>, Promise<SelectedValidation>>
 >;
 export type AppLogsStartTakesItsArgsObject = Expect<
   Equal<Parameters<D6Api['opStartAppLogs']>, [args: AppLogsArgs]>
@@ -256,6 +277,17 @@ export const probeAddSourceInspectRemoteIsANameOrNull = (api: D6Api): Promise<Ad
     // @ts-expect-error the remote is a name or null, never a number
     7,
     21,
+  );
+
+export const probeAppValidateNeedsEveryArgument = (api: D6Api): Promise<SelectedValidation> =>
+  // @ts-expect-error a validation without its selected source (or id) is not the command
+  api.appValidate('/picked/landing');
+
+export const probeAppValidateSelectionIsAPath = (api: D6Api): Promise<SelectedValidation> =>
+  api.appValidate(
+    // @ts-expect-error the selected source is a path, never a number
+    7,
+    311,
   );
 
 export const probeAppLogsStartNeedsItsWholeArgsObject = (api: D6Api): Promise<OpId> =>

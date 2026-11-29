@@ -568,6 +568,85 @@ describe('the add-source inspection', () => {
   });
 });
 
+// The D.6 Validate read (WI-1131): the explicitly selected source is the whole
+// ask, the typed verdict moves whole (scope and roster beside the exact
+// findings), genuinely cancellable while held — the same held live-read
+// machinery, answered about no cluster.
+describe('the app validation read', () => {
+  test('answers the demo selection valid, with scope and roster and nothing beside them', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    const verdict = await api.appValidate('/picked/landing', 70);
+    expect(verdict).toEqual({
+      kind: 'valid',
+      scope: { kind: 'project_package', files: ['apprafter.cue', 'environments.cue'] },
+      roster: [
+        {
+          key: 'landing',
+          name: 'landing',
+          namespace: 'web',
+          environment: 'prod',
+          environments: ['dev', 'prod'],
+        },
+      ],
+    });
+    // The whole verdict — no reach, no receipt: it answered about a folder.
+    expect(Object.keys(verdict).sort()).toEqual(['kind', 'roster', 'scope']);
+    expect(mockD5State().trace).toContainEqual({ kind: 'validate', id: '70' });
+  });
+
+  test('the partial shapes answer their own typed verdicts, never a different kind', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    // A present selection the vet refused: the exact diagnostic, verbatim.
+    const broken = await api.appValidate('/picked/broken', 71);
+    expect(broken).toEqual({
+      kind: 'invalid',
+      scope: { kind: 'single_file', files: ['landing.cue'] },
+      findings: ['landing.cue:4:5: field replicas does not exist'],
+    });
+    // A folder that holds nothing manifest-like: the one scaffold-shaped verdict.
+    expect(await api.appValidate('/picked/empty', 72)).toEqual({ kind: 'missing' });
+  });
+
+  test('a malformed shape refuses as its arguments and fabricates no call', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    // The selection is the whole identity: without it nothing runs, and the
+    // id, when present, is a safe integer.
+    await expect(api.appValidate('', 73)).rejects.toMatchObject({ command: 'app_validate' });
+    await expect(api.appValidate('/picked', 1.5)).rejects.toMatchObject({
+      command: 'app_validate',
+    });
+    expect(mockD5State().trace.filter((entry) => entry.kind === 'validate')).toEqual([]);
+    expect(mockD5State().pendingReads.size).toBe(0);
+    // The well-formed read with the same id works — nothing was reserved.
+    await api.appValidate('/picked/landing', 73);
+    expect(mockD5State().trace).toContainEqual({ kind: 'validate', id: '73' });
+  });
+
+  test('read_cancel trips the read in flight, and a duplicate id is refused', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    // Same tick: the read is registered pending, and the page's own cancel
+    // trips it before its answer macrotask can run — as `read_cancel` does
+    // against Rust's reservation.
+    const pending = api.appValidate('/picked/landing', 74);
+    await api.readCancel(74);
+    const error = await refused(() => pending);
+    expect(error.error.code).toBe('apprafter::op::cancelled');
+    expect(mockD5State().pendingReads.has(74)).toBe(false);
+    // A duplicate active id: refused without replacing the original — the
+    // second ask lands the same tick, while the first is still in flight.
+    const first = api.appValidate('/picked/landing', 76);
+    const duplicate = await refused(() => api.appValidate('/picked/landing', 76));
+    expect(duplicate.error.code).toBe('apprafter::desktop::internal');
+    expect(mockD5State().pendingReads.has(76)).toBe(true);
+    await api.readCancel(76);
+    expect((await refused(() => first)).error.code).toBe('apprafter::op::cancelled');
+  });
+});
+
 // The D.6 app-logs operation (WI-1065), over the existing operation lifecycle: a
 // finite read (the default `tail: -1`) streams one line per stream and ends
 // completed with its typed `AppLogs`; `--tail=0` honestly streams nothing and is

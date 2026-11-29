@@ -10,6 +10,7 @@ export const COMMANDS = [
   'app_info',
   'app_list',
   'app_status',
+  'app_validate',
   'cluster_status',
   'cluster_top',
   'copy_recovery_key',

@@ -37,6 +37,7 @@ import type { OpSummary } from './generated/OpSummary';
 import type { PlanView } from './generated/PlanView';
 import type { PlatformReport } from './generated/PlatformReport';
 import type { ReadId } from './generated/ReadId';
+import type { SelectedValidation } from './generated/SelectedValidation';
 import type { Settings } from './generated/Settings';
 import type { SshKeyCandidate } from './generated/SshKeyCandidate';
 import type { SshKeyInfo } from './generated/SshKeyInfo';
@@ -113,6 +114,10 @@ export const API_COMMANDS = [
   // folder (and its optional remote) over the same live-read path, Git beside
   // manifest, answered about no cluster.
   'add_source_inspect',
+  // D.6 (WI-1131): the Validate door's one local read — the explicitly
+  // selected folder or `.cue` file over the same live-read path, the typed
+  // verdict whole, answered about no cluster.
+  'app_validate',
   'read_cancel',
   'op_start_node_status',
   // D.6 (WI-1065): one exact registration's streamed logs, the operation lifecycle.
@@ -442,6 +447,21 @@ export const appStatus = (
  */
 export const addSourceInspect = (path: string, remote: string | null, readId: ReadId) =>
   call<AddSourceRead>('add_source_inspect', { path, remote, readId });
+/**
+ * The Validate door's one local read (D.6, WI-1131), owned by the page's
+ * `readId`: the explicitly selected folder or `.cue` file is the whole ask —
+ * no target, no remote, no manifest body — and the typed verdict moves back
+ * whole: `missing`, `unreadable` with its typed why, `valid` with the
+ * selection's scope facts and the workload roster, or `invalid` with the
+ * exact diagnostics, one element per finding. This read answers about a
+ * folder, never a cluster: no reach, no receipt, and nothing is written
+ * outside Rust's own scratch. Only a command refusal is a rejection: the
+ * lock, a quitting app, the startup fence, an unowned read id, or a cancel —
+ * which is the cancelled error; a missing `cue` is the established
+ * toolchain refusal, never an invalid verdict.
+ */
+export const appValidate = (path: string, readId: ReadId) =>
+  call<SelectedValidation>('app_validate', { path, readId });
 /** Cancel one of the page's own reads by its id; an ended or unknown id is no error. */
 export const readCancel = (readId: ReadId) => call<void>('read_cancel', { readId });
 /** Start `node status` on one named target; follow the OpId through `opSubscribe`. */

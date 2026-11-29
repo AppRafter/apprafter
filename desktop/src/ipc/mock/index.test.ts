@@ -94,6 +94,7 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
     app_list: () => api.appList('prod-eu', 304),
     app_status: () => api.appStatus('prod-eu', 'web-prod', null, 305),
     add_source_inspect: () => api.addSourceInspect('/picked/landing', 'origin', 306),
+    app_validate: () => api.appValidate('/picked/landing', 313),
     read_cancel: () => api.readCancel(7),
     op_start_node_status: () => api.opStartNodeStatus('prod-eu'),
     op_start_app_logs: () =>

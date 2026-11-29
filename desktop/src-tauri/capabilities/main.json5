@@ -148,6 +148,12 @@
     // the same live-read path. It answers about no cluster: no new filesystem
     // permission is granted here, only this one app command.
     "allow-add-source-inspect",
+    // D.6 (WI-1131): the Validate door's one local read — the explicitly
+    // selected folder or `.cue` file read in the unlocked main window, over
+    // the same live-read path. It answers about no cluster and writes only
+    // into Rust's own scratch: no new filesystem permission is granted here,
+    // only this one app command.
+    "allow-app-validate",
     // The page gives its own read up; an ended or unknown id is no error.
     "allow-read-cancel",
     // `node status` on one named target: the existing operation lifecycle

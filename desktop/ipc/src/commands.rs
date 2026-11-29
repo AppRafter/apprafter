@@ -125,6 +125,15 @@ pub const COMMANDS: &[&str] = &[
     // release confirmation belongs to the unlocked main window, like the
     // reads beside it.
     "op_start_app_unpin_prepare",
+    // D.6 (WI-1131): the Validate door's one local read — the explicitly
+    // selected folder or `.cue` file over the same live-read path as the
+    // Add-source inspection beside it: page-owned id, reservation at
+    // dispatch, the selection's typed verdict whole (scope and roster beside
+    // the exact findings), never a target, a kubeconfig, a runner flag or a
+    // cluster question, and nothing written outside the shell's own scratch.
+    // Never on the locked allowlist: a validation belongs to the unlocked
+    // main window, like the reads beside it.
+    "app_validate",
     // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the ONE shared
     // runtime detection of the chosen folder beside the shared registry's
     // closed choices (`add_scaffold_suggest`), and the local manifest

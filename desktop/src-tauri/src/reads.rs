@@ -40,6 +40,7 @@ use apprafter_core::platform::PlatformReport;
 use apprafter_core::status::StatusReport;
 use apprafter_core::target_ref::TargetRef;
 use apprafter_core::top::TopRead;
+use apprafter_core::apps::validate::SelectedValidation;
 use apprafter_desktop_ipc::{AddSourceManifest, AddSourceRead, ManifestReadUnavailable};
 
 use crate::access_cell::BorrowError;
@@ -89,6 +90,18 @@ pub enum ReadKind {
         /// default): only that remote is asked.
         remote: String,
     },
+    /// The Validate door's ONE local read (D.6, WI-1131): the explicitly
+    /// selected folder or `.cue` file, carried in the kind itself — the
+    /// identity is the payload, so only an identical selection coalesces onto
+    /// one run. The read is local, like [`ReadKind::AddSource`]: no cluster
+    /// target is named (the path IS the coalescing key's target half), no
+    /// access pool is opened, and Core's one local door answers before
+    /// anything cluster-shaped is asked.
+    Validate {
+        /// The user's selected source: an absolute path to an existing folder
+        /// or `.cue` file. Exactly this selection, nothing beside it.
+        path: String,
+    },
 }
 
 /// The one `app list` query this desktop reads (D.6, WI-1053): the CLI's own
@@ -130,6 +143,12 @@ pub enum ReadAnswer {
     /// an unrunnable half beside a run one, never folded into each other and
     /// never a cluster answer.
     AddSource(AddSourceRead),
+    /// The Validate door's whole typed answer (D.6, WI-1131): Core's own
+    /// [`apprafter_core::apps::validate::SelectedValidation`] — `missing`,
+    /// `unreadable` with its typed why, `valid` with scope and roster, and
+    /// `invalid` with the exact diagnostics, carried verbatim; a cancelled run
+    /// or a missing `cue` is never a verdict and never reaches this arm.
+    Validate(apprafter_core::apps::validate::SelectedValidation),
 }
 
 /// The dispatch seam the read registry runs reads through: one target's read of one
@@ -239,6 +258,24 @@ impl CoreReads {
         Ok(AddSourceRead { git, manifest })
     }
 
+    /// The Validate door's one local read (D.6, WI-1131): Core's own
+    /// `validate_selected` over this process's context — the explicitly
+    /// selected folder or `.cue` file, never the process cwd; no named
+    /// target, no shared-access open, no cluster anywhere, and nothing
+    /// written outside the door's own self-removing scratch. `cancel` is the
+    /// registry run's own token: a trip in any cue child is the read's
+    /// `Cancelled`, and it retires the whole answer — a cancelled run and a
+    /// missing `cue` are the door's `Err`, never a verdict.
+    fn validate(&self, path: &str, cancel: &CancellationToken) -> CoreResult<SelectedValidation> {
+        // The tools are the shell's search path, asked on this read's own
+        // worker thread — the same seam the Add-source inspection and the
+        // toolchain use, never the process environment of this read.
+        let (search_path, source) = self.tools.get();
+        let ctx = self.ctx.clone().with_tool_search_path(search_path, source);
+        let selected = std::path::Path::new(path);
+        apprafter_core::apps::validate::validate_selected(&ctx, cancel, selected)
+    }
+
     /// The target's shared access for this read: one coalesced open, this caller's
     /// own cancellation honored. Success and failure coalesce alike — what this
     /// caller drove nothing of, it answers with the shared error whole
@@ -303,6 +340,16 @@ impl Dispatcher for CoreReads {
             return self
                 .add_source(&path, &remote, cancel)
                 .map(ReadAnswer::AddSource)
+                .map_err(Arc::new);
+        }
+        // The Validate door (WI-1131) runs beside it, wholly local: the explicitly
+        // selected folder or `.cue` file is the coalescing key's target half — the
+        // same no-target, no-pool, no-cluster order as the inspection above, with
+        // the door's whole typed verdict moving back.
+        if let ReadKind::Validate { path } = kind {
+            return self
+                .validate(&path, cancel)
+                .map(ReadAnswer::Validate)
                 .map_err(Arc::new);
         }
         // The named-target guard, for every cluster kind, before anything else
@@ -379,11 +426,12 @@ impl Dispatcher for CoreReads {
                 .map(ReadAnswer::AppStatus)
                 .map_err(Arc::new)
             }
-            // Unreachable: the Add-source inspection (WI-1081) answered above,
-            // wholly local, before any cluster access. The arm keeps the match
-            // total without inventing an answer or opening anything.
-            ReadKind::AddSource { .. } => Err(Arc::new(CoreError::from(
-                cli_core::CliError::Other(
+            // Unreachable: the Add-source inspection (WI-1081) and the Validate
+            // door (WI-1131) answered above, wholly local, before any cluster
+            // access. The arms keep the match total without inventing an answer
+            // or opening anything.
+            ReadKind::AddSource { .. } | ReadKind::Validate { .. } => Err(Arc::new(
+                CoreError::from(cli_core::CliError::Other(
                     "the local source inspection never reaches the cluster dispatcher".into(),
                 ),
             ))),

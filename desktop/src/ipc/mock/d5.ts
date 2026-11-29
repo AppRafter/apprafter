@@ -39,6 +39,7 @@ import type { NotifierInfo } from '../generated/NotifierInfo';
 import type { OpEvent } from '../generated/OpEvent';
 import type { PlanView } from '../generated/PlanView';
 import type { PodFact } from '../generated/PodFact';
+import type { SelectedValidation } from '../generated/SelectedValidation';
 import type { SelectedWorkload } from '../generated/SelectedWorkload';
 import type { SiblingFacts } from '../generated/SiblingFacts';
 import type { JsonValue } from '../generated/serde_json/JsonValue';
@@ -126,6 +127,7 @@ export interface MockD5 {
       | 'apps'
       | 'app-status'
       | 'add-source'
+      | 'validate'
       | 'add-scaffold-suggest'
       | 'add-scaffold-prepare'
       | 'read-cancel'
@@ -142,7 +144,7 @@ export interface MockD5 {
   }[];
   /** Which read kinds wait for the harness instead of answering on their macrotask. */
   readonly holdReads: ReadonlySet<
-    'status' | 'top' | 'platform' | 'apps' | 'app-status' | 'add-source'
+    'status' | 'top' | 'platform' | 'apps' | 'app-status' | 'add-source' | 'validate'
   >;
   /** The harness's per-target case override; genuine pack answers, routed, never rebuilt. */
   readonly cases: Map<string, Cases>;
@@ -688,6 +690,59 @@ const addSourceAnswer = (path: string): AddSourceRead => {
           },
         };
   return { git, manifest };
+};
+
+/**
+ * The Validate read's arguments as Rust reads them (WI-1131): the selected
+ * source is REQUIRED — a shape without one, or with a mistyped selection or
+ * id, is refused as its arguments, before any read exists (no trace entry,
+ * no pending id, nothing reserved — the native dispatch reserves the same
+ * shape). The read id is a JS-safe non-negative integer.
+ */
+const validateArgsOf = (args: unknown): { path: string; readId: number } | { invalid: string } => {
+  const { path, readId } = (args ?? {}) as { path?: unknown; readId?: unknown };
+  if (typeof path !== 'string' || path.length === 0) {
+    return { invalid: 'invalid args "path": a selected source is required' };
+  }
+  if (typeof readId !== 'number' || !Number.isSafeInteger(readId) || readId < 0) {
+    return { invalid: 'invalid args "readId": a JS-safe non-negative integer is required' };
+  }
+  return { path, readId };
+};
+
+/**
+ * The demo selection's validation answer (WI-1131), as Rust's real door
+ * answers: the whole typed verdict, never a reach or a receipt beside it.
+ * The demo folder (`…/landing`) is a valid project package with one
+ * workload; the scope-aware partials answer the OTHER honest shapes:
+ * `…/broken` is a present selection the vet refused (the exact diagnostic,
+ * verbatim, no verdict of a different kind), and `…/empty` is a folder that
+ * holds nothing manifest-like (`missing` — the scaffold-shaped verdict).
+ */
+const validateAnswer = (path: string): SelectedValidation => {
+  if (path.endsWith('/broken')) {
+    return {
+      kind: 'invalid',
+      scope: { kind: 'single_file', files: ['landing.cue'] },
+      findings: ['landing.cue:4:5: field replicas does not exist'],
+    };
+  }
+  if (path.endsWith('/empty')) {
+    return { kind: 'missing' };
+  }
+  return {
+    kind: 'valid',
+    scope: { kind: 'project_package', files: ['apprafter.cue', 'environments.cue'] },
+    roster: [
+      {
+        key: 'landing',
+        name: 'landing',
+        namespace: 'web',
+        environment: 'prod',
+        environments: ['dev', 'prod'],
+      },
+    ],
+  };
 };
 
 /**
@@ -1457,6 +1512,59 @@ export function d5Handlers(
         };
         d5.pendingReads.set(readId, pending);
         if (!d5.holdReads.has('add-source')) {
+          // A macrotask, so a `read_cancel` that arrives first genuinely trips
+          // the read.
+          setTimeout(() => pending.settle({ kind: 'value' }), 0);
+        }
+      });
+    },
+    // The D.6 Validate read (WI-1131) rides the same held live-read machinery
+    // — the page's read id, the duplicate refusal, `read_cancel`, and the
+    // lock/quit cancellation — with the explicitly selected source as the
+    // whole identity. A shape without the selection, or with a mistyped id,
+    // refuses as its arguments (no trace, no pending id), and the answer is
+    // the whole typed verdict: scope and roster beside the exact findings.
+    // It answers about a folder, never a cluster: no reach, no receipt on
+    // the wire.
+    app_validate: (args) => {
+      const parsed = validateArgsOf(args);
+      if ('invalid' in parsed) return Promise.reject(parsed.invalid);
+      const { path, readId } = parsed;
+      d5.trace.push({ kind: 'validate', id: String(readId) });
+      return new Promise((resolve, reject) => {
+        if (d5.pendingReads.has(readId)) {
+          // A duplicate active id: refused without replacing the original (B20).
+          reject({
+            code: DESKTOP_ERROR_CODES.INTERNAL,
+            message: `read ${readId} is already running: cancel it first, or pick another id`,
+            help: null,
+            causes: [],
+            fields: {},
+          });
+          return;
+        }
+        const trip = () => {
+          if (d5.pendingReads.get(readId)?.trip === trip) d5.pendingReads.delete(readId);
+          reject(cancelled());
+        };
+        const pending: PendingRead = {
+          trip,
+          settle: (outcome) => {
+            if (d5.pendingReads.get(readId)?.trip !== trip) return;
+            d5.pendingReads.delete(readId);
+            if (outcome.kind === 'cancel') {
+              reject(cancelled());
+            } else if (outcome.kind === 'refusal') {
+              // A refused read is the command's refusal, not half a verdict:
+              // the codeless safe sentence, as Rust's wrapper gives.
+              reject({ code: null, message: outcome.reason, help: null, causes: [], fields: {} });
+            } else {
+              resolve(validateAnswer(path));
+            }
+          },
+        };
+        d5.pendingReads.set(readId, pending);
+        if (!d5.holdReads.has('validate')) {
           // A macrotask, so a `read_cancel` that arrives first genuinely trips
           // the read.
           setTimeout(() => pending.settle({ kind: 'value' }), 0);

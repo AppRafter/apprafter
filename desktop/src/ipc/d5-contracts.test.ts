@@ -55,10 +55,10 @@ test('the four frozen D5 event names are exactly the generated frozen ones', () 
   ]);
 });
 
-// WI-1123's Unpin prepare joined the surface: 72 registered, 13 allowed
+// WI-1131's Validate read joined the surface: 73 registered, 13 allowed
 // while locked.
-test('the generated surface is 72 commands with 13 locked, and holds exactly the ten D5 commands — none answered while locked', () => {
-  expect(COMMANDS).toHaveLength(72);
+test('the generated surface is 73 commands with 13 locked, and holds exactly the ten D5 commands — none answered while locked', () => {
+  expect(COMMANDS).toHaveLength(73);
   expect(ALLOWED_WHILE_LOCKED).toHaveLength(13);
   for (const command of D5_COMMANDS) {
     expect(COMMANDS, command).toContain(command);
@@ -77,6 +77,11 @@ test('the generated surface is 72 commands with 13 locked, and holds exactly the
   expect(ALLOWED_WHILE_LOCKED, 'app_status').not.toContain('app_status');
   expect(COMMANDS, 'add_source_inspect').toContain('add_source_inspect');
   expect(ALLOWED_WHILE_LOCKED, 'add_source_inspect').not.toContain('add_source_inspect');
+  // The Validate door's one local read (WI-1131, the explicitly selected
+  // folder or `.cue` file over the same live-read path): registered beside
+  // the reads, never answered while locked.
+  expect(COMMANDS, 'app_validate').toContain('app_validate');
+  expect(ALLOWED_WHILE_LOCKED, 'app_validate').not.toContain('app_validate');
   expect(COMMANDS, 'op_start_app_logs').toContain('op_start_app_logs');
   expect(ALLOWED_WHILE_LOCKED, 'op_start_app_logs').not.toContain('op_start_app_logs');
   expect(COMMANDS, 'op_start_app_open').toContain('op_start_app_open');

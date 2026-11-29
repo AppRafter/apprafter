@@ -702,6 +702,273 @@ fn a_missing_git_leaves_the_manifest_verdict_whole() {
     assert_eq!(read["manifest"], json!({ "read": { "kind": "missing" } }), "{read}");
 }
 
+// The D.6 Validate door (WI-1131) through the same real path: the registered
+// command and the real ACL (the capability authorizes exactly the MAIN
+// window), the lock gate, the startup fence, the dispatch reservation of the
+// selection's own shape — and the one real CUE read from a disposable scratch
+// project, the typed verdict whole, nothing written in the selected folder and
+// no cluster anywhere on the wire.
+
+/// The full argument shape the validate read runs with.
+fn validate_args(path: &str, id: i64) -> Value {
+    json!({ "path": path, "readId": id })
+}
+
+/// The selected folder's snapshot: every file's relative path and exact bytes,
+/// sorted — the proof the read wrote nothing inside the selection.
+#[cfg(unix)]
+fn selection_snapshot(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    let mut snapshot = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let relative = path.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                snapshot.push((relative, std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    snapshot.sort();
+    snapshot
+}
+
+/// A locked app refuses the validation before anything runs: the read is not
+/// on the locked allowlist, and the gate answers the lock's own refusal —
+/// never a read of the selection into a closed world.
+#[test]
+fn a_locked_app_refuses_the_validate_before_anything_runs() {
+    let rig = rig(Settings::default());
+    assert_eq!(
+        invoke(&rig, "lock_status", json!({})).unwrap()["locked"],
+        true
+    );
+    let reply = invoke(&rig, "app_validate", validate_args("/nowhere/real", 27));
+    match reply {
+        Err(Value::Object(error)) => {
+            assert_eq!(error["code"], json!(errors::LOCKED), "{error:?}");
+        }
+        other => panic!("a locked app answered a validation: {other:?}"),
+    }
+}
+
+/// A store the startup fence refused: the refusal is the WRAPPER's dispatch
+/// answer — the exact typed fence, before any command body exists, with
+/// nothing reserved and no cue child started.
+#[test]
+fn a_fenced_registry_refuses_the_validate_at_dispatch() {
+    let rig = rig(lock_off());
+    let reply = invoke(&rig, "app_validate", validate_args("/nowhere/real", 28));
+    match reply {
+        Err(Value::Object(error)) => {
+            assert_eq!(
+                error["code"],
+                json!("apprafter::desktop::outside_sandbox"),
+                "{error:?}"
+            );
+        }
+        other => panic!("the fence did not refuse at dispatch: {other:?}"),
+    }
+}
+
+/// A ReadId beyond JavaScript's safe integers owns nothing of the validation:
+/// the reservation is refused at dispatch, and the command answers honestly as
+/// unowned — the read never starts.
+#[test]
+fn an_unsafe_read_id_owns_no_validate_and_the_read_never_starts() {
+    let rig = rig_live_reads(lock_off());
+    let unsafe_id = (1u64 << 53) + 27;
+    let reply = invoke(
+        &rig,
+        "app_validate",
+        json!({ "path": "/nowhere/real", "readId": unsafe_id }),
+    );
+    match reply {
+        Err(Value::Object(error)) => {
+            assert_eq!(error["code"], json!(errors::INTERNAL), "{error:?}");
+            assert!(
+                error["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("not an owned read")),
+                "{error:?}"
+            );
+        }
+        other => panic!("an unsafe id answered a validation: {other:?}"),
+    }
+}
+
+/// A shape the command will never run reserves nothing: a missing selection, a
+/// selection typed as a number, a missing read id — each is refused by the
+/// command's own argument parser (the reservation demands the whole shape),
+/// and the SAME read id is still free for a valid request after.
+#[test]
+fn a_malformed_validate_reserves_nothing_and_its_id_stays_free() {
+    let rig = rig_live_reads(lock_off());
+    let id = 29;
+    let malformed = [
+        json!({ "readId": id }),
+        json!({ "path": 7, "readId": id }),
+        json!({ "path": "/tmp" }),
+    ];
+    for args in malformed {
+        match invoke(&rig, "app_validate", args.clone()) {
+            Err(Value::String(error)) => {
+                assert!(
+                    error.contains("invalid args") && error.contains("command `app_validate`"),
+                    "{args}: the command's own parser refuses: {error}"
+                );
+            }
+            other => panic!("{args}: a malformed validation reached a read: {other:?}"),
+        }
+    }
+    // The whole time, the id was never owned: a valid request takes it and the
+    // honest missing verdict comes back — an empty folder holds nothing
+    // manifest-like, and the answer needs no cue to say so.
+    let dir = tempfile::tempdir().unwrap();
+    let valid = invoke(&rig, "app_validate", validate_args(dir.path().to_str().unwrap(), id));
+    let Ok(verdict) = valid else {
+        panic!("the id stayed free for a valid request: {valid:?}");
+    };
+    assert_eq!(verdict, json!({ "kind": "missing" }), "{verdict}");
+}
+
+/// THE real read (WI-1131): one end-to-end validation of a disposable scratch
+/// project — the real ACL, the real registry interest, the real injected CUE
+/// evaluation of its bundle. The typed verdict moves whole on the wire
+/// (`valid`, scope beside roster), the selected folder is byte-for-byte
+/// unchanged after the read (the only bytes the door writes live in its own
+/// scratch), and nothing cluster-shaped rides with it: no reach, no receipt.
+#[test]
+#[cfg(unix)]
+fn an_app_validate_reads_the_real_cue_verdict_of_a_scratch_project() {
+    let root = cli_core::owner_only::temp_dir("d5-app-validate-").unwrap();
+    let bin = tools_dir(root.path(), true, true);
+    let checkout = scratch_checkout(root.path());
+    let before = selection_snapshot(&checkout);
+    let rig = rig_with_tools_live_reads(lock_off(), tools_of(&bin));
+    let reply = invoke(
+        &rig,
+        "app_validate",
+        validate_args(checkout.to_str().unwrap(), 30),
+    );
+    let Ok(verdict) = reply else {
+        panic!("the real validation refused: {reply:?}");
+    };
+    // The scope: a project folder whose `apprafter/` bundle was the package,
+    // its two sources evaluated (order is the staging copy's, compared as a set).
+    assert_eq!(verdict["kind"], json!("valid"), "{verdict}");
+    assert_eq!(verdict["scope"]["kind"], json!("project_package"), "{verdict}");
+    let files: Vec<&str> = verdict["scope"]["files"]
+        .as_array()
+        .expect("the scope names its files")
+        .iter()
+        .map(|f| f.as_str().expect("a file name"))
+        .collect();
+    assert_eq!(files.len(), 2, "{verdict}");
+    assert!(files.contains(&"Application.cue"), "{verdict}");
+    assert!(files.contains(&"environments.cue"), "{verdict}");
+    // The roster: the bundle's one workload, the shared rows the CLI's success
+    // output lists — sorted keys, `spec.environment` undeclared stays empty.
+    assert_eq!(
+        verdict["roster"],
+        json!([
+            {
+                "key": "landing",
+                "name": "landing",
+                "namespace": "shop",
+                "environment": "",
+                "environments": ["dev", "prod"],
+            }
+        ]),
+        "{verdict}"
+    );
+    // The read answered about a folder, not a cluster: no reach, no receipt.
+    assert!(verdict.get("reach").is_none(), "{verdict}");
+    assert!(verdict.get("at").is_none(), "{verdict}");
+    // Nothing was written inside the selection: every file's bytes are exactly
+    // what they were, and nothing new appeared.
+    assert_eq!(
+        selection_snapshot(&checkout),
+        before,
+        "the validation wrote inside the selected folder"
+    );
+}
+
+/// The real INVALID verdict (WI-1131): a present `.cue` selection the vet
+/// refuses answers `invalid` — the exact diagnostics, one element per finding,
+/// the file it names among them — never a missing/unreadable shape standing in
+/// for a real failure, and never a `valid` with an empty roster.
+#[test]
+#[cfg(unix)]
+fn an_app_validate_answers_the_real_invalid_verdict_with_the_exact_findings() {
+    let root = cli_core::owner_only::temp_dir("d5-app-validate-invalid-").unwrap();
+    let bin = tools_dir(root.path(), true, true);
+    let file = root.path().join("broken.cue");
+    std::fs::write(&file, "package apprafter\n\nlanding: spec: {\n").unwrap();
+    let rig = rig_with_tools_live_reads(lock_off(), tools_of(&bin));
+    let reply = invoke(&rig, "app_validate", validate_args(file.to_str().unwrap(), 31));
+    let Ok(verdict) = reply else {
+        panic!("the invalid validation refused: {reply:?}");
+    };
+    assert_eq!(verdict["kind"], json!("invalid"), "{verdict}");
+    // An explicit FILE is the whole scope: exactly that file, siblings omitted.
+    assert_eq!(verdict["scope"]["kind"], json!("single_file"), "{verdict}");
+    assert_eq!(verdict["scope"]["files"], json!(["broken.cue"]), "{verdict}");
+    let findings = verdict["findings"].as_array().expect("the diagnostics");
+    assert!(
+        !findings.is_empty(),
+        "a refused vet carries its diagnostics: {verdict}"
+    );
+    // The diagnostics are the vet's own words, verbatim — the message beside
+    // the location it names, line breaks kept as separate elements.
+    let joined = findings
+        .iter()
+        .map(|f| f.as_str().expect("a diagnostic line"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined.contains("broken.cue"),
+        "the diagnostics name the file they came from: {verdict}"
+    );
+    assert!(verdict.get("roster").is_none(), "{verdict}");
+}
+
+/// A missing CUE tool is the door's Err (WI-1131): the established UiError
+/// with the toolchain's install hint — a missing tool never becomes an invalid
+/// manifest and never a `missing` verdict.
+#[test]
+#[cfg(unix)]
+fn a_missing_cue_tool_is_the_door_s_err_with_its_install_hint() {
+    let root = cli_core::owner_only::temp_dir("d5-app-validate-nocue-").unwrap();
+    let bin = tools_dir(root.path(), true, false);
+    let checkout = scratch_checkout(root.path());
+    let rig = rig_with_tools_live_reads(lock_off(), tools_of(&bin));
+    let reply = invoke(
+        &rig,
+        "app_validate",
+        validate_args(checkout.to_str().unwrap(), 32),
+    );
+    match reply {
+        Err(Value::Object(error)) => {
+            assert_eq!(
+                error["code"],
+                json!("apprafter::env::cue_not_found"),
+                "{error:?}"
+            );
+            assert!(
+                error["help"]
+                    .as_str()
+                    .is_some_and(|h| h.to_lowercase().contains("cue")),
+                "the install hint names the tool: {error:?}"
+            );
+        }
+        other => panic!("a missing cue answered a verdict: {other:?}"),
+    }
+}
+
 // The D.6 application-logs operation (WI-1065) through the same real path: the
 // registered command and the real ACL (the capability authorizes exactly the MAIN
 // window), the lock gate, the startup fence at the synchronous ticket capture, the

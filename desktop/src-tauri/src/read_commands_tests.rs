@@ -39,7 +39,9 @@ use crate::read_requests::ReserveError;
 use crate::reads::{Dispatcher, ReadAnswer, ReadKind};
 use crate::settings::SettingsStore;
 
-use super::{add_source_inspect, app_list, cluster_status, platform_show, read_cancel};
+use super::{
+    add_source_inspect, app_list, app_validate, cluster_status, platform_show, read_cancel,
+};
 
 #[cfg(test)]
 #[path = "read_commands_node_contact_tests.rs"]
@@ -67,6 +69,9 @@ struct Scripted {
     /// The Add-source inspection's typed answer (WI-1081): both halves whole,
     /// or the one shared error — same shape as `apps`.
     add_source: Mutex<Result<AddSourceRead, Arc<CoreError>>>,
+    /// The Validate door's typed answer (WI-1131): the whole verdict, or the
+    /// one shared error — same shape as `apps`.
+    validate: Mutex<Result<apprafter_core::apps::validate::SelectedValidation, Arc<CoreError>>>,
     /// The last (target, kind) this dispatcher was asked for: the identity
     /// proof the Add-source tests read.
     last: Mutex<Option<(String, ReadKind)>>,
@@ -81,6 +86,7 @@ impl Scripted {
             apps: Mutex::new(Ok(Vec::new())),
             app_status: Mutex::new(Ok(NamedRegistration::Missing)),
             add_source: Mutex::new(Ok(add_source_read())),
+            validate: Mutex::new(Ok(validation_answer())),
             last: Mutex::new(None),
         }
     }
@@ -181,7 +187,34 @@ impl Dispatcher for Scripted {
                     .clone();
                 Ok(ReadAnswer::AddSource(answer?))
             }
+            ReadKind::Validate { .. } => {
+                let answer = self
+                    .validate
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                Ok(ReadAnswer::Validate(answer?))
+            }
         }
+    }
+}
+
+/// The fixture's Validate answer (WI-1131): one whole typed verdict — a valid
+/// selection's scope and roster, exactly what the door answers, never a
+/// reach or a receipt beside it.
+fn validation_answer() -> apprafter_core::apps::validate::SelectedValidation {
+    apprafter_core::apps::validate::SelectedValidation::Valid {
+        scope: apprafter_core::apps::validate::ValidationScope {
+            kind: apprafter_core::apps::validate::ValidationScopeKind::ProjectPackage,
+            files: vec!["apprafter.cue".into(), "environments.cue".into()],
+        },
+        roster: vec![apprafter_core::apps::validate::ValidationWorkload {
+            key: "landing".into(),
+            name: "landing".into(),
+            namespace: "web".into(),
+            environment: "prod".into(),
+            environments: vec!["dev".into(), "prod".into()],
+        }],
     }
 }
 
@@ -905,6 +938,120 @@ fn d6_command_a_lock_cycle_between_capture_and_reserve_makes_the_add_source_stal
     // The world's CURRENT stamp admits fresh inspections after the cycle.
     reserve_at_dispatch(&rig, id);
     rig.shell.page_reads.cancel(id);
+}
+
+// The D.6 Validate door (WI-1131): the explicitly selected source IS the
+// read's identity, the typed verdict moves whole, and a cancel, a lock or a
+// stale capture retires it — the same live-read discipline, answered about no
+// cluster at all.
+
+#[test]
+fn d6_command_app_validate_moves_the_whole_verdict_and_the_selection_is_the_kind() {
+    let rig = rig(1_000);
+    let id = ReadId(88);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || app_validate(&shell, "/picked/landing".into(), id)
+    });
+    entered(&rig);
+    rig.scripted.release();
+    let Ok(verdict) = page.recv_timeout(LONG).expect("the read finished") else {
+        panic!("the validation refused");
+    };
+    assert_eq!(verdict, validation_answer(), "{verdict:?}");
+    // The selected source IS the kind: only that exact path coalesces onto
+    // one run, and the read never names a cluster target.
+    let last = rig
+        .scripted
+        .last
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        .expect("the read ran");
+    assert_eq!(last.0, "/picked/landing");
+    assert_eq!(
+        last.1,
+        ReadKind::Validate {
+            path: "/picked/landing".into(),
+        }
+    );
+}
+
+#[test]
+fn d6_command_a_queued_cancel_ends_the_validate_before_the_registry_sees_it() {
+    let rig = rig(1_000);
+    let id = ReadId(89);
+    reserve_at_dispatch(&rig, id);
+    rig.shell.page_reads.cancel(id);
+    let answer = within("the queued validation", {
+        let shell = Arc::clone(&rig.shell);
+        move || app_validate(&shell, "/picked/landing".into(), id)
+    });
+    let Err(ui) = answer else {
+        panic!("a cancelled validation answered {answer:?}");
+    };
+    assert_eq!(ui.code.as_deref(), Some(cancelled_code()), "{ui:?}");
+    assert_eq!(
+        rig.scripted.reads.load(SeqCst),
+        0,
+        "the queued cancel never started a read"
+    );
+}
+
+#[test]
+fn d6_command_read_cancel_trips_a_validate_in_flight() {
+    let rig = rig(1_000);
+    let id = ReadId(90);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || app_validate(&shell, "/picked/landing".into(), id)
+    });
+    entered(&rig);
+    rig.shell.page_reads.cancel(id);
+    let Err(ui) = page.recv_timeout(LONG).expect("the read finished") else {
+        panic!("a cancelled validation answered");
+    };
+    assert_eq!(ui.code.as_deref(), Some(cancelled_code()), "{ui:?}");
+    rig.scripted.release();
+}
+
+#[test]
+fn d6_command_a_lock_mid_read_cancels_the_validate_and_never_shows_a_verdict() {
+    let rig = rig(1_000);
+    let id = ReadId(91);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || app_validate(&shell, "/picked/landing".into(), id)
+    });
+    entered(&rig);
+    // The hook's files-lock act: the foreground class closes, the interest
+    // goes — the local verdict is as retired as any cluster read's.
+    rig.shell.reads.close_foreground();
+    let Err(ui) = page.recv_timeout(LONG).expect("the read finished") else {
+        panic!("a closed world answered a verdict");
+    };
+    assert_eq!(ui.code.as_deref(), Some(cancelled_code()), "{ui:?}");
+    rig.scripted.release();
+}
+
+#[test]
+fn d6_command_an_unowned_validate_id_is_refused_and_runs_nothing() {
+    let rig = rig(1_000);
+    let id = ReadId(92);
+    let answer = app_validate(&rig.shell, "/picked/landing".into(), id);
+    let Err(ui) = answer else {
+        panic!("an unowned id answered {answer:?}");
+    };
+    assert_eq!(ui.code.as_deref(), Some(apprafter_desktop_ipc::errors::INTERNAL), "{ui:?}");
+    assert!(ui.message.contains("not an owned read"), "{ui:?}");
+    assert_eq!(
+        rig.scripted.reads.load(SeqCst),
+        0,
+        "an unowned id never started a read"
+    );
 }
 
 /// The fixture's exclusive service key: sixteen ASCII lower-hex bytes, the

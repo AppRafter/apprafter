@@ -22,6 +22,7 @@
 
 use std::sync::Arc;
 
+use apprafter_core::apps::validate::SelectedValidation;
 use apprafter_core::apps::{AppListRow, NamedRegistration};
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::error::CoreError;
@@ -203,6 +204,10 @@ fn read_proves_contact(answer: &ReadAnswer) -> bool {
         // git children and a cue evaluation over the chosen directory — the
         // cluster is never asked, so it never counts as contacted.
         ReadAnswer::AddSource(_) => false,
+        // The Validate door answers about a LOCAL selection (WI-1131): a cue
+        // vet/export over the chosen folder or file in owned scratch — the
+        // cluster is never asked, so it never counts as contacted.
+        ReadAnswer::Validate(_) => false,
     }
 }
 
@@ -392,6 +397,40 @@ pub(crate) fn add_source_inspect(
         },
         read_id,
         add_source_envelope,
+    )
+}
+
+/// The Validate door's envelope (D.6, WI-1131): the whole typed verdict moves —
+/// `missing`, `unreadable`, `valid` with its roster, `invalid` with the exact
+/// diagnostics — and there is no reach to classify: this read never asked the
+/// cluster, so its shared failure is the command's error whole (Core's own
+/// projection: a missing `cue` carries the established install hint), a cancel
+/// the cancelled error, never an invented verdict or reach.
+fn validate_envelope(answer: ReadOutcome, _at: u64) -> Result<SelectedValidation, UiError> {
+    match answer {
+        Ok(ReadAnswer::Validate(validation)) => Ok(validation),
+        Ok(_) => Err(internal("the read answered another kind than it ran")),
+        Err(shared) => Err(UiError::from(shared.as_ref())),
+    }
+}
+
+/// The Validate door's one local read (D.6, WI-1131), owned by the page's
+/// `read_id`: the explicitly selected folder or `.cue` file IS the read's
+/// identity — only an identical selection coalesces onto one run — cancelled
+/// with the page's own id, closed by a lock or a quit, the typed verdict
+/// carried whole, never a cluster question and never a fabricated verdict
+/// (§4.12). Nothing is written outside the shell's own scratch.
+pub(crate) fn app_validate(
+    shell: &Shell,
+    path: String,
+    read_id: ReadId,
+) -> Result<SelectedValidation, UiError> {
+    live_read(
+        shell,
+        &path,
+        ReadKind::Validate { path: path.clone() },
+        read_id,
+        validate_envelope,
     )
 }
 

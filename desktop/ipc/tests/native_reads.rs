@@ -140,6 +140,13 @@ fn answer_of(kind: ReadKind) -> ReadAnswer {
             git: CheckoutSource::Unavailable(SourceUnavailable::NoGit),
             manifest: AddSourceManifest::Unavailable(ManifestReadUnavailable::NoCue),
         }),
+        // The Validate door's honest no-verdict answer (WI-1131): a folder that
+        // holds nothing manifest-like, always equal for the same kind. This
+        // shared fixture never evaluates a bundle; the door's own behavior is
+        // the native shell's suite.
+        ReadKind::Validate { .. } => {
+            ReadAnswer::Validate(apprafter_core::apps::validate::SelectedValidation::Missing)
+        }
     }
 }
 
@@ -873,6 +880,35 @@ fn the_real_adapter_names_its_target_against_the_store_for_every_kind() {
         assert_eq!(name, "ghost");
         assert!(available.is_empty(), "the store is empty: {available:?}");
     }
+}
+
+/// The Validate door (WI-1131) is LOCAL-only at the real adapter: an empty
+/// store never names a target — the explicitly selected source is the
+/// coalescing key's target half, and the door answers (here the caller's
+/// input error for a path that is not absolute) where every cluster kind is
+/// refused with `TargetNotFound`.
+#[test]
+fn the_real_validate_read_never_names_a_store_target() {
+    let store = TempDir::new().expect("an owned empty store root");
+    let ctx = Context::for_desktop(store.path().to_path_buf(), "http://unused");
+    let reads = CoreReads::new(ctx, Arc::new(|| FIXED_EPOCH_MS));
+    let cancel = CancellationToken::new();
+    let error = reads
+        .read(
+            "ghost",
+            ReadKind::Validate {
+                path: "relative/selection".into(),
+            },
+            &cancel,
+        )
+        .expect_err("a relative selection is the caller's input error");
+    let CoreError::Cli(cli_core::CliError::Other(message)) = &*error else {
+        panic!("the door's own refusal answers, not a target guard: {error:?}");
+    };
+    assert!(
+        message.contains("must be an absolute path"),
+        "the door's own input refusal: {message}"
+    );
 }
 
 // --- NOTE-1225 regressions: the consumer side, the pause's completion, the own-cancel

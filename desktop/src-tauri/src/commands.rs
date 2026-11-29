@@ -20,6 +20,7 @@
 use std::sync::Arc;
 
 use apprafter_core::apps::{AppListRow, NamedRegistration, UnhealthyAck};
+use apprafter_core::apps::validate::SelectedValidation;
 use apprafter_core::platform::PlatformReport;
 use apprafter_core::session::WhoamiReport;
 use apprafter_core::ssh::{SshKeyCandidate, SshKeyInfo};
@@ -660,6 +661,25 @@ pub async fn add_source_inspect(
 ) -> Result<AddSourceRead, UiError> {
     on_shell_ui(&shell, move |shell| {
         read_commands::add_source_inspect(shell, path, remote, read_id)
+    })
+    .await
+}
+
+/// The Validate door's one local read (D.6, WI-1131), owned by the page's
+/// `readId`: the explicitly selected folder or `.cue` file selects the read,
+/// the typed verdict moves back whole (scope and roster beside the exact
+/// findings). A cancelled or closed read is the command's error — never a
+/// verdict; a missing `cue` is the established UiError with its install
+/// hint; no cluster is asked and nothing is written outside the shell's own
+/// scratch.
+#[tauri::command]
+pub async fn app_validate(
+    shell: ShellState<'_>,
+    path: String,
+    read_id: ReadId,
+) -> Result<SelectedValidation, UiError> {
+    on_shell_ui(&shell, move |shell| {
+        read_commands::app_validate(shell, path, read_id)
     })
     .await
 }

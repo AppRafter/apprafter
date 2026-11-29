@@ -46,6 +46,7 @@ use apprafter_core::apps::rollback::execute::RollbackExecuted;
 use apprafter_core::apps::rollback::prepare::NoRollbackPlan;
 use apprafter_core::apps::unpin::execute::UnpinExecuted;
 use apprafter_core::apps::unpin::NoUnpinPlan;
+use apprafter_core::apps::validate::SelectedValidation;
 use apprafter_core::apps::scaffold::{
     GitignoreDone, GitignorePlan, LocalScaffoldGenerated, LocalScaffoldOutcome,
     LocalScaffoldReview, NoLocalManifest,
@@ -1888,6 +1889,114 @@ fn export_app_unpin_wire_selective() {
         );
     }
 }
+
+/// The selective committed writer for the Validate wire (WI-1131) — the same
+/// safe seam as the writers above, never the unfiltered suite: it renders the
+/// whole surface into an owned tempdir and writes ONLY the regenerated
+/// constant file (`commands.ts`) and the Validate wire's own type files (the
+/// verdict and its scope/roster closure, beside the Add read's shared
+/// `UnreadableWhy`) over the committed tree, then verifies exactly those
+/// files against the render. commands.ts's whole intended diff is checked
+/// first: the committed COMMANDS are exactly the render's registry WITHOUT
+/// the validate command (still to do) or exactly the render's (landed), and
+/// the locked allowlist does not move. Every written byte is a rendered
+/// byte; nothing is hand-authored, and no other working file is read for
+/// comparison or written.
+#[test]
+fn export_app_validate_wire_selective() {
+    let _serial = writes();
+    let tmp = tempfile::tempdir().unwrap();
+    let files = render_into(tmp.path());
+
+    let dest = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("src/ipc/generated");
+    let commands_ts = Path::new("commands.ts");
+    let approved: &[&Path] = &[
+        commands_ts,
+        Path::new("SelectedValidation.ts"),
+        Path::new("ValidationScope.ts"),
+        Path::new("ValidationScopeKind.ts"),
+        Path::new("ValidationWorkload.ts"),
+        Path::new("UnreadableWhy.ts"),
+    ];
+    // The render carries every approved output.
+    for output in approved {
+        assert!(files.contains(*output), "{}: missing from the render", output.display());
+    }
+
+    // commands.ts's whole intended diff is the one new command: the
+    // committed registry is exactly the render's WITHOUT it (still to do) or
+    // exactly the render's (landed). Nothing else about the registry or the
+    // locked allowlist may move.
+    let registry = |path: &Path| -> (Vec<String>, Vec<String>) {
+        let text = fs::read_to_string(path).unwrap();
+        (
+            constants_of(&text, "COMMANDS"),
+            constants_of(&text, "ALLOWED_WHILE_LOCKED"),
+        )
+    };
+    let (committed_commands, committed_locked) = registry(&dest.join(commands_ts));
+    let (rendered_commands, rendered_locked) = registry(&tmp.path().join(commands_ts));
+    let committed_locked_set: BTreeSet<String> = committed_locked.iter().cloned().collect();
+    let rendered_locked_set: BTreeSet<String> = rendered_locked.iter().cloned().collect();
+    assert_eq!(rendered_locked.len(), 13, "{rendered_locked:?}");
+    assert_eq!(
+        committed_locked_set, rendered_locked_set,
+        "the locked allowlist drifted"
+    );
+    let committed_set: BTreeSet<String> = committed_commands.iter().cloned().collect();
+    let rendered_set: BTreeSet<String> = rendered_commands.iter().cloned().collect();
+    assert_eq!(committed_commands.len(), committed_set.len());
+    assert_eq!(
+        rendered_commands.len(),
+        rendered_set.len(),
+        "a rendered command twice: {rendered_commands:?}"
+    );
+    assert!(rendered_set.contains("app_validate"), "{rendered_set:?}");
+    let without_validate = |names: &BTreeSet<String>| -> BTreeSet<String> {
+        names
+            .iter()
+            .filter(|name| *name != "app_validate")
+            .cloned()
+            .collect()
+    };
+    let validate_to_do = committed_set == without_validate(&rendered_set);
+    let landed = committed_set == rendered_set;
+    assert!(
+        validate_to_do || landed,
+        "the committed registry drifted: {committed_commands:?}"
+    );
+
+    // The approved outputs are written only when they differ from the
+    // committed bytes — a new type file may not exist yet, in which case it
+    // is simply written; an existing one is never rewritten when it already
+    // matches. Every other working file is left exactly as it is.
+    for output in approved {
+        let rendered = fs::read(tmp.path().join(output)).unwrap();
+        let committed = fs::read(dest.join(output)).unwrap_or_default();
+        if rendered != committed {
+            if let Some(parent) = dest.join(output).parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::copy(tmp.path().join(output), dest.join(output)).unwrap();
+        }
+    }
+
+    // Exactly the approved files are verified against the render, and
+    // nothing else is asserted about the tree.
+    for output in approved {
+        let rendered = fs::read(tmp.path().join(output)).unwrap();
+        let written = fs::read(dest.join(output)).unwrap();
+        assert_eq!(
+            rendered,
+            written,
+            "{}: committed bytes differ from the render",
+            output.display()
+        );
+    }
+}
 fn ts_config(dir: &Path) -> ts_rs::Config {
     ts_rs::Config::new()
         .with_out_dir(dir)
@@ -1993,6 +2102,12 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         // (UnpinReleaseFact) and the stale-review refusal (NoUnpinExecution),
         // each into its own file through the closure.
         AppUnpinForm, AppUnpinPrepared, NoUnpinPlan, UnpinExecuted,
+        // WI-1131 roots the Validate door's whole typed verdict beside them:
+        // the selection's scope facts and the roster beside the exact
+        // diagnostics, whose dependency closure (ValidationScope,
+        // ValidationScopeKind, ValidationWorkload and the Add read's shared
+        // UnreadableWhy) renders each into its own file.
+        SelectedValidation,
         // WI-1089 roots the Add wizard's LOCAL Generate wire beside them: the
         // request, the suggestions DTO (whose detection/confidence/choice
         // closure renders each into its own file), the held ready answer and
