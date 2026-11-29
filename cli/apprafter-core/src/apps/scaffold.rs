@@ -66,6 +66,13 @@
 //! the serialised review carries slugs and display paths, and
 //! nothing here has a `Deserialize` — nothing outside Rust can hand
 //! a plan back.
+//!
+//! WI-1130 adds the STANDALONE scaffold's read-only prepare beside
+//! this Add surface ([`standalone`], re-exported below): the same
+//! render, rules and bindings, its own closed intent for create vs
+//! an explicitly reviewed replacement, and a reviewed listing of a
+//! stale vendored `apprafter/cue.mod`. The Add types, wire shape
+//! and plan/generate are unchanged.
 
 use std::path::{Path, PathBuf};
 
@@ -79,6 +86,22 @@ use crate::apps::is_dns_label;
 use crate::cancel::CancellationToken;
 use crate::error::{CoreError, CoreResult};
 use cli_core::CliError;
+
+// WI-1130: the STANDALONE scaffold's read-only prepare — its own
+// closed intent (create vs explicitly reviewed replacement) over
+// the SAME render, DNS/needs rules, project binding and
+// `.gitignore` review this module already uses for Add. Kept as
+// its own submodule so the Add surface above — every wire type,
+// `plan` and `generate` — stays exactly as accepted: no flag leaks
+// into the Add generate from it.
+mod standalone;
+
+pub use standalone::{
+    prepare_standalone, LegacyEntryKind, LegacyModuleCleanup, LegacyModuleEntryHeld,
+    LegacyModuleHeld, NoStandaloneScaffold, ReplacedManifest, ReplacedManifestHeld,
+    StandaloneIntent, StandaloneScaffoldPlan, StandaloneScaffoldPayload,
+    StandaloneScaffoldPrepared, StandaloneScaffoldReview,
+};
 
 /// One filesystem failure at the read/write door: the core's error
 /// shape ([`CoreError::Cli`]) around the CLI's [`CliError::Io`], with
