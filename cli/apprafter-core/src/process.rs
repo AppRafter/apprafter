@@ -116,6 +116,13 @@ pub fn run_bounded(
 /// in core. 64 × 8 KiB.
 const STREAM_QUEUE: usize = 64;
 
+/// The longest stdout line the detector will ever see (WI-1069 round 3): a child that
+/// streams without newlines never grows the pre-ready accumulator past this. An
+/// oversized line is abandoned WHOLE — no suffix of it is parsed, not even at end of
+/// pipe — parsing resumes at the next newline, and the raw bytes keep relaying
+/// regardless.
+const DETECT_LINE_CAP: usize = 64 * 1024;
+
 /// What a streamed child left behind.
 #[derive(Debug)]
 pub struct StreamedOutput {
@@ -302,6 +309,303 @@ fn stream_drain(
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => break,
+            }
+        }
+        let _ = packets.send(Packet::Ended);
+    });
+}
+
+// -------------------------------------------------------------------------------------------
+// Watched children (WI-1069 round 2): the streaming shape with a bounded readiness phase.
+// A port-forward must keep running long after its caller has moved on, so the call cannot
+// end at readiness — but it must also refuse to wait unbounded for a child that never
+// readies. One watch: the pipes relayed as they arrive (never buffered whole), the
+// detector consulted per complete stdout LINE until it answers once, `on_ready` fired
+// once on the watching thread, the readiness deadline lifted from that moment, and the
+// tree killed and reaped on the cancel or — pre-readiness only — at the deadline.
+// -------------------------------------------------------------------------------------------
+
+/// What a watched child left behind.
+#[derive(Debug)]
+pub struct WatchedOutput {
+    /// Whether the detector answered while the child was alive: `on_ready` fired exactly
+    /// once for that answer, and the readiness deadline was lifted from that moment. The
+    /// answer itself went to the callback — a caller that wants to keep it captures it
+    /// there.
+    pub readied: bool,
+    /// The child's own exit (`None` when it was killed — the cancel, or a readiness
+    /// deadline that passed).
+    pub status: Option<ExitStatus>,
+    /// Killed because the cancel tripped, not the child's own end.
+    pub cancelled: bool,
+    /// Killed because the readiness deadline passed on a child that never readied.
+    pub timed_out: bool,
+    /// [`Event::Output`] events reported per stream before this value was returned — both
+    /// pipes drained to their end first (one [`DRAIN_GRACE`]), so a status never outruns
+    /// its streams.
+    pub stdout_events: u64,
+    pub stderr_events: u64,
+    pub stdout_bytes: u64,
+    pub stderr_bytes: u64,
+}
+
+/// Spawn `cmd` (stdin null, both outputs piped) in a process tree of its own (module
+/// docs) and watch it for readiness: `detect` is called for every COMPLETE stdout line
+/// (the last, unterminated one included) until it answers — at most one answer, the
+/// FIRST line it accepts. On that answer `on_ready` fires once, on the watching thread,
+/// and the readiness deadline is lifted: the watch continues — output relayed as it
+/// arrives through one bounded queue, exactly as [`run_streaming`]'s — until the child
+/// exits or `cancel` trips. Before readiness the deadline bounds the watch: a SILENT
+/// child (no line it accepts) is killed with its tree and reaped at the deadline
+/// (`timed_out`), as is one that only ever answers lines `detect` rejects.
+///
+/// The stdout drainer is line-reassembling for the detector only; the bytes are relayed
+/// in arrival order regardless of line boundaries, so a reporter sees what the child
+/// wrote, not what the detector asked about. `on_ready` may fire while the child is
+/// already on its way out — its own end is still the outcome (`Exited`), never a
+/// retroactive un-readying.
+pub fn run_watched<T, D, F>(
+    mut cmd: Command,
+    reporter: &dyn Reporter,
+    detect: D,
+    on_ready: F,
+    ready_timeout: Duration,
+    cancel: &CancellationToken,
+) -> io::Result<WatchedOutput>
+where
+    T: Send + 'static,
+    D: FnMut(&str) -> Option<T> + Send + 'static,
+    F: FnOnce(T),
+{
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    tree::isolate(&mut cmd);
+    let mut child = cmd.spawn()?;
+    let tree = tree::Tree::adopt(&mut child)?;
+    let (packets, incoming) = mpsc::sync_channel::<Packet>(STREAM_QUEUE);
+    let (ready_tx, ready_rx) = mpsc::channel::<T>();
+    watched_stdout_drain(child.stdout.take(), detect, ready_tx, &packets);
+    stream_drain(child.stderr.take(), Stream::Stderr, &packets);
+    drop(packets);
+    let mut streamed = Streamed::default();
+    let deadline = Instant::now() + ready_timeout;
+    // Whether the detector answered (and `on_ready` fired): the readiness deadline is
+    // lifted from that moment.
+    let mut readied = false;
+    // `FnOnce` by contract: the callback fires at most once, so the loop takes it.
+    let mut on_ready = Some(on_ready);
+    // The detector answers at most once; once the answer is in (or the drainer is gone
+    // without one) the readiness channel is never consulted again.
+    let mut detector_done = false;
+    let (mut status, mut cancelled, mut timed_out) = (None, false, false);
+    loop {
+        // Relay at most one queue-batch per watch: a flooding child cannot delay the
+        // cancel, exit and bound checks past the batch.
+        for _ in 0..STREAM_QUEUE {
+            match incoming.try_recv() {
+                Ok(packet) => {
+                    if streamed.relay(packet, reporter) {
+                        streamed.ends += 1;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    streamed.ends = 2;
+                    break;
+                }
+            }
+        }
+        if cancelled || status.is_some() {
+            break;
+        }
+        // The cancel, the child's own end and the readiness bound are all checked BEFORE
+        // any queued ready fact is delivered (WI-1069 round 3): a cancelled, expired or
+        // already exited forward must not fire the caller's callback — the one that
+        // opens a browser. The cancel first: a silent child must not wait out anything.
+        if cancel.is_cancelled() {
+            tree.kill(&mut child);
+            let _ = child.wait();
+            cancelled = true;
+            break;
+        }
+        if let Some(s) = child.try_wait()? {
+            tree.release();
+            status = Some(s);
+            break;
+        }
+        // Bounded readiness only: once `on_ready` fired, no deadline applies.
+        if !readied && Instant::now() >= deadline {
+            tree.kill(&mut child);
+            let _ = child.wait();
+            timed_out = true;
+            break;
+        }
+        if !detector_done {
+            match ready_rx.try_recv() {
+                Ok(t) => {
+                    detector_done = true;
+                    readied = true;
+                    // Delivered only after this iteration found the child alive, the
+                    // cancel quiet and the bound unexpired; the deadline is lifted from
+                    // this moment: a ready forward is watched to its own end or the
+                    // cancel, never cut short.
+                    if let Some(fire) = on_ready.take() {
+                        fire(t);
+                    }
+                }
+                // The stdout drainer is gone and never answered: no readiness is coming.
+                Err(mpsc::TryRecvError::Disconnected) => detector_done = true,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        std::thread::sleep(POLL);
+    }
+    // One grace for both pipes (as `run_streaming`'s), bounded by WALL CLOCK even when
+    // packets keep arriving: whatever is relayed within the grace is what the outcome
+    // carries, and the loop cannot outlive it.
+    let grace_end = Instant::now() + DRAIN_GRACE;
+    while streamed.ends < 2 && Instant::now() < grace_end {
+        match incoming.recv_timeout(grace_end.saturating_duration_since(Instant::now())) {
+            Ok(packet) => {
+                if streamed.relay(packet, reporter) {
+                    streamed.ends += 1;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => streamed.ends = 2,
+        }
+    }
+    // Whatever landed in the drains' blocked sends before the reader stopped — the same
+    // wall-clock bound applies while a flood keeps the queue non-empty.
+    while streamed.ends < 2 && Instant::now() < grace_end {
+        match incoming.try_recv() {
+            Ok(packet) => {
+                if streamed.relay(packet, reporter) {
+                    streamed.ends += 1;
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => break,
+            Err(mpsc::TryRecvError::Disconnected) => streamed.ends = 2,
+        }
+    }
+    Ok(WatchedOutput {
+        readied,
+        status,
+        cancelled,
+        timed_out,
+        stdout_events: streamed.stdout_events,
+        stderr_events: streamed.stderr_events,
+        stdout_bytes: streamed.stdout_bytes,
+        stderr_bytes: streamed.stderr_bytes,
+    })
+}
+
+/// Complete every line the chunk completes, hand each one to `detect` (until it answers
+/// once), and drop the consumed prefix — a partial tail stays in `line` for the next
+/// chunk. The bytes themselves are queued by the caller, in arrival order.
+fn feed_lines<T, D>(
+    bytes: &[u8],
+    line: &mut Vec<u8>,
+    signaled: &mut bool,
+    detect: &mut D,
+    ready: &mpsc::Sender<T>,
+) where
+    T: Send + 'static,
+    D: FnMut(&str) -> Option<T>,
+{
+    line.extend_from_slice(bytes);
+    let mut consumed = 0usize;
+    while let Some(pos) = line[consumed..].iter().position(|&b| b == b'\n') {
+        let end = consumed + pos;
+        if !*signaled {
+            let text = String::from_utf8_lossy(&line[consumed..end]).into_owned();
+            if let Some(t) = detect(&text) {
+                *signaled = true;
+                let _ = ready.send(t);
+            }
+        }
+        consumed = end + 1;
+    }
+    line.drain(..consumed);
+}
+
+/// stdout's drain for [`run_watched`]: the bytes are queued chunk by chunk in arrival
+/// order (as [`stream_drain`]'s), while complete lines — reassembled across chunks, the
+/// final unterminated one included — are handed to `detect` until it answers once; the
+/// answer rides its own channel to the watching thread.
+fn watched_stdout_drain<T, D>(
+    pipe: Option<impl Read + Send + 'static>,
+    mut detect: D,
+    ready: mpsc::Sender<T>,
+    packets: &mpsc::SyncSender<Packet>,
+) where
+    T: Send + 'static,
+    D: FnMut(&str) -> Option<T> + Send + 'static,
+{
+    let packets = packets.clone();
+    let Some(mut pipe) = pipe else {
+        let _ = packets.send(Packet::Ended);
+        return;
+    };
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        // The line being reassembled across chunks; empty at line boundaries.
+        let mut line = Vec::new();
+        let mut signaled = false;
+        // Whether the accumulator is mid-abandonment: an oversized line is discarded
+        // whole until its newline ends it (WI-1069 round 3).
+        let mut overflow = false;
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut rest: &[u8] = &chunk[..n];
+                    if overflow {
+                        // Scan ONLY for the newline that ends the abandoned line:
+                        // nothing before it is parsed, however long it runs.
+                        match rest.iter().position(|&b| b == b'\n') {
+                            Some(pos) => {
+                                overflow = false;
+                                line.clear();
+                                rest = &rest[pos + 1..];
+                            }
+                            None => rest = &[],
+                        }
+                    }
+                    if signaled {
+                        // Readiness answered: line assembly is skipped entirely — the
+                        // raw bytes still relay below.
+                        line.clear();
+                    } else if !rest.is_empty() {
+                        feed_lines(rest, &mut line, &mut signaled, &mut detect, &ready);
+                    }
+                    if !signaled && line.len() >= DETECT_LINE_CAP {
+                        // Over the cap with no newline: the line is abandoned whole —
+                        // the accumulator drops it and stays bounded; a suffix is never
+                        // parsed, not even at end of pipe.
+                        overflow = true;
+                        line.clear();
+                    }
+                    // The bytes go out in arrival order, whatever the detector asked.
+                    if packets
+                        .send(Packet::Chunk(Stream::Stdout, chunk[..n].to_vec()))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        // A last line without its newline still counts (kubectl's banner is terminated,
+        // but a truncated pipe must not hide what it did say) — unless it was abandoned
+        // as oversized or cleared after readiness: no suffix is ever parsed.
+        if !line.is_empty() && !signaled && !overflow {
+            let text = String::from_utf8_lossy(&line).into_owned();
+            if let Some(t) = detect(&text) {
+                let _ = ready.send(t);
             }
         }
         let _ = packets.send(Packet::Ended);
@@ -811,6 +1115,204 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    // -----------------------------------------------------------------------------------
+    // The watched child (WI-1069 round 3): the oversized/unterminated-line rule and the
+    // ready-delivery order. Real `sh` children, bounded outcomes (GOTCHA-332), every OS
+    // where `sh` exists — the same Gate as the rest of this module.
+    // -----------------------------------------------------------------------------------
+
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::Arc;
+
+    use crate::report::NullReporter;
+
+    /// A counting detector: how many lines it accepted, shared with the test.
+    fn counting(seen: Arc<AtomicUsize>) -> impl FnMut(&str) -> Option<()> + Send + 'static {
+        move |line: &str| {
+            if line.trim_end() == "READY" {
+                seen.fetch_add(1, AtomicOrdering::SeqCst);
+                Some(())
+            } else {
+                None
+            }
+        }
+    }
+
+    /// An oversized, UNTERMINATED line is abandoned whole, and parsing resumes at the
+    /// next newline: the flood is never parsed, the READY line that follows the
+    /// newline-ending flood is — exactly once.
+    #[test]
+    fn an_oversized_line_is_ignored_whole_and_parsing_resumes_at_the_next_newline() {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let out = run_watched(
+            // Once READY is parsed the deadline is lifted (a ready watch runs until its
+            // own end or the cancel), so the child ends ITSELF shortly after reading —
+            // alive well past the delivery cadence (the exit check must find it alive at
+            // least once), then its own exit ends the run.
+            sh("printf 'A%.0s' $(seq 1 70000); printf '\\nREADY\\n'; sleep 0.3"),
+            &NullReporter,
+            counting(Arc::clone(&seen)),
+            |_: ()| {},
+            Duration::from_secs(3),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            seen.load(AtomicOrdering::SeqCst),
+            1,
+            "the READY line after the oversized one must be parsed exactly once"
+        );
+        assert!(out.readied && !out.timed_out && !out.cancelled, "{out:?}");
+        assert_eq!(out.status.and_then(|s| s.code()), Some(0), "{out:?}");
+    }
+
+    /// The suffix of an abandoned oversized line is NEVER parsed — not even at end of
+    /// pipe: the same flood followed by `READY` without a newline readies nothing, and
+    /// the bound kills the child.
+    #[test]
+    fn an_oversized_line_suffix_is_never_parsed_even_at_end_of_pipe() {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let out = run_watched(
+            sh("printf 'A%.0s' $(seq 1 70000); printf 'READY'; sleep 30"),
+            &NullReporter,
+            counting(Arc::clone(&seen)),
+            |_: ()| {},
+            Duration::from_millis(500),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            seen.load(AtomicOrdering::SeqCst),
+            0,
+            "a suffix of an oversized line was parsed"
+        );
+        assert!(!out.readied && out.timed_out, "{out:?}");
+    }
+
+    /// After the first match, line assembly is skipped entirely (the detector is
+    /// consulted exactly once) while the raw bytes still relay.
+    #[test]
+    fn after_the_first_match_assembly_is_skipped_but_raw_output_still_relays() {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let out = run_watched(
+            // After readiness the deadline is lifted, so the child ends ITSELF shortly
+            // after its three lines — alive well past the delivery cadence, then its own
+            // exit ends the run.
+            sh("printf 'READY\\nREADY\\nREADY\\n'; sleep 0.3"),
+            &NullReporter,
+            counting(Arc::clone(&seen)),
+            |_: ()| {},
+            Duration::from_secs(3),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            seen.load(AtomicOrdering::SeqCst),
+            1,
+            "the detector ran more than once after its first match"
+        );
+        assert!(out.readied, "{out:?}");
+        assert!(
+            out.stdout_bytes >= "READY\nREADY\nREADY\n".len() as u64,
+            "raw output stopped relaying after readiness: {out:?}"
+        );
+        assert_eq!(out.status.and_then(|s| s.code()), Some(0), "{out:?}");
+    }
+
+    /// A cancel that is ALREADY tripped is checked before any queued ready fact is
+    /// delivered: even a child that says READY at once cannot fire the callback (the
+    /// browser opener) for a cancelled forward.
+    #[test]
+    fn a_pre_cancelled_watch_delivers_no_ready_callback() {
+        let fired = Arc::new(AtomicUsize::new(0));
+        let fired_t = Arc::clone(&fired);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let out = run_watched(
+            sh("seq 1 1 >/dev/null; printf 'READY\\n'; sleep 30"),
+            &NullReporter,
+            move |line: &str| {
+                if line.trim_end() == "READY" {
+                    fired_t.fetch_add(1, AtomicOrdering::SeqCst);
+                    Some(())
+                } else {
+                    None
+                }
+            },
+            |_: ()| {},
+            Duration::from_secs(3),
+            &cancel,
+        )
+        .unwrap();
+        assert!(out.cancelled && !out.readied, "{out:?}");
+        assert_eq!(
+            fired.load(AtomicOrdering::SeqCst),
+            0,
+            "a cancelled forward fired the ready callback"
+        );
+    }
+
+    /// An already-expired bound is checked before any queued ready fact: the same
+    /// READY-now child readies nothing under a zero bound, and the callback never fires.
+    #[test]
+    fn an_expired_bound_delivers_no_ready_callback() {
+        let fired = Arc::new(AtomicUsize::new(0));
+        let fired_t = Arc::clone(&fired);
+        let out = run_watched(
+            sh("seq 1 1 >/dev/null; printf 'READY\\n'; sleep 30"),
+            &NullReporter,
+            move |line: &str| {
+                if line.trim_end() == "READY" {
+                    fired_t.fetch_add(1, AtomicOrdering::SeqCst);
+                    Some(())
+                } else {
+                    None
+                }
+            },
+            |_: ()| {},
+            Duration::ZERO,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert!(out.timed_out && !out.readied, "{out:?}");
+        assert_eq!(
+            fired.load(AtomicOrdering::SeqCst),
+            0,
+            "an expired forward fired the ready callback"
+        );
+    }
+
+    /// A child that says READY and exits at once ends its own way: the exit is checked
+    /// before delivery, so the callback fires at most once — only if it was delivered
+    /// while the child was still alive — and the outcome is never a kill.
+    #[test]
+    fn an_exited_child_delivers_at_most_one_queued_ready_and_ends_its_own_way() {
+        let fired = Arc::new(AtomicUsize::new(0));
+        let fired_t = Arc::clone(&fired);
+        let out = run_watched(
+            sh("seq 1 1 >/dev/null; printf 'READY\\n'"),
+            &NullReporter,
+            move |line: &str| {
+                if line.trim_end() == "READY" {
+                    fired_t.fetch_add(1, AtomicOrdering::SeqCst);
+                    Some(())
+                } else {
+                    None
+                }
+            },
+            |_: ()| {},
+            Duration::from_secs(3),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert!(!out.cancelled && !out.timed_out, "{out:?}");
+        assert_eq!(out.status.and_then(|s| s.code()), Some(0), "{out:?}");
+        assert!(
+            fired.load(AtomicOrdering::SeqCst) <= 1,
+            "the callback fired more than once"
+        );
     }
 }
 

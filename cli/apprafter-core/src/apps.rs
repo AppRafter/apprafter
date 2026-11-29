@@ -1667,7 +1667,13 @@ pub fn logs_launch_plan(
 /// `spec.ports[].port` it declares, in declared order. First-port-wins for the container
 /// target, so the order is load-bearing. An EMPTY `ports` is a Service that declares no
 /// ports — a fact, not an error: the caller refuses or overrides its own way.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Serialisable since WI-1069: the open resolution carries the selected Service whole
+/// (name + declared ports), and a refusal's ambiguous candidates list them too — facts a
+/// Desktop words its own way, never a pre-built `svc/<name>` guess.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
 pub struct ServiceInfo {
     /// `/metadata/name`.
     pub name: String,
@@ -1687,26 +1693,29 @@ pub struct ServiceInfo {
 pub fn parse_services(payload: &Value) -> Vec<ServiceInfo> {
     let items = payload.get("items").and_then(Value::as_array);
     let Some(items) = items else { return vec![] };
-    items
-        .iter()
-        .filter_map(|item| {
-            let name = item
-                .pointer("/metadata/name")
-                .and_then(Value::as_str)?
-                .to_string();
-            let ports = item
-                .pointer("/spec/ports")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|p| p.get("port").and_then(Value::as_u64))
-                        .filter_map(|n| u16::try_from(n).ok())
-                        .collect::<Vec<u16>>()
-                })
-                .unwrap_or_default();
-            Some(ServiceInfo { name, ports })
+    items.iter().filter_map(service_info).collect()
+}
+
+/// One Service item, projected — the per-item rule [`parse_services`] applies, shared
+/// with [`open_with`], whose list arrives over the `Kube` seam with `items[]` already
+/// split. One parse rule, so the CLI's fixture-driven listing and the composed read can
+/// never disagree about what a Service item said.
+fn service_info(item: &Value) -> Option<ServiceInfo> {
+    let name = item
+        .pointer("/metadata/name")
+        .and_then(Value::as_str)?
+        .to_string();
+    let ports = item
+        .pointer("/spec/ports")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| p.get("port").and_then(Value::as_u64))
+                .filter_map(|n| u16::try_from(n).ok())
+                .collect::<Vec<u16>>()
         })
-        .collect()
+        .unwrap_or_default();
+    Some(ServiceInfo { name, ports })
 }
 
 /// The Service-selection decision over one labelled listing, typed instead of worded.
@@ -1764,8 +1773,494 @@ pub fn resolve_container_port(override_port: Option<u16>, service: &ServiceInfo)
     }
 }
 
+// -------------------------------------------------------------------------------------------
+// The open verb's plan/read (WI-1069, round 1 — the resolution only, no child)
+//
+// `app open` port-forwards ONE workload's Service of one registration (ADR 0062). The
+// Service facts and the port decision above (WI-1066) are the tail of that resolution;
+// this section adds the head, over the same `Kube` seam as every other read: the EXACT
+// managed registration (the same primary [`named_managed_registration`] the drill-in and
+// the logs read are held to — addressed as the selected row returned it, never a suffix
+// split off a hyphenated name, never a lookalike), the registration's OWN
+// `spec.destination.namespace` as the one namespace the listing and the later forward are
+// scoped by (the CLI's `-n`, preserved verbatim — never a workload ref's own namespace
+// and never a default), the registration's REAL health gate (the CLI's "Continue
+// anyway?", typed — see [`UnhealthyAck`]), the bundle decision (one exact INNER workload
+// name — the value the operator stamps `app.kubernetes.io/name=` with, which need not
+// resemble the Argo CD parent's name at all — never inferred from the registration's name
+// and never guessed), and ONE scoped Service list. The Service and port decisions then
+// reuse WI-1066's rules unchanged. The resolution stays childless: no child, no port
+// probe, no URL, no browser — the launch (round 2) composes these facts with the forward
+// mechanics in `crate::kube::forward` and the entry point
+// `crate::cluster::ClusterAccess::app_open`.
+//
+// The refusal ORDER is the CLI's and is load-bearing: registration → destination
+// namespace → health gate → workload → Service → port. The first arm a state qualifies
+// for is the one returned, so the tests pin pairs, not arms. Every refusal is typed and
+// `Ok` — the caller words it (B5), and no arm carries a word the cluster did not write —
+// while a cancelled or refused read (the GET, the Service list) is the read's own `Err`,
+// never a made-up refusal. Two honest guards sharpen the CLI's looser checks without
+// moving its order: the destination namespace is held to [`is_dns_label`] (the CLI's open
+// would let `-n ""` fall through to the kubeconfig's default namespace and forward
+// whatever shares the name there — the exact hole the logs launch closed in WI-1064
+// round 2), and the selected inner name is held to [`is_dns_subdomain`] where it is used,
+// as a selector value. There is NO raw-YAML fallback arm (unlike the logs read): `app
+// open` has always refused when Argo CD tracks no AppRafter workload, because there is no
+// inner Application CR to take a Service label value from.
+// -------------------------------------------------------------------------------------------
+
+/// What the operator confirmed about a not-Healthy registration — the answer a client
+/// sends back after showing [`NoOpenRead::Unhealthy`] (the CLI's "Continue anyway?" as a
+/// typed fact, WI-1069). The acknowledgment carries the FACTS that were shown: the
+/// registration's `status.sync.status` and `status.health.status` as observed, `None`
+/// where Argo CD had written none (a client words `None` its own way — the CLI prints
+/// `Unknown`). [`open_with`] honours it only when ITS OWN fresh GET of the registration
+/// still reports exactly that pair: an acknowledgment of a state the cluster no longer
+/// reports is refused again with the fresh facts, so a plan can never proceed on what a
+/// screen showed a moment ago. An ack is never demanded for a registration the fresh read
+/// finds Healthy — the gate passes on Healthy alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct UnhealthyAck {
+    /// The `status.sync.status` the operator was shown.
+    pub sync: Option<String>,
+    /// The `status.health.status` the operator was shown — never `"Healthy"`: a Healthy
+    /// registration takes no acknowledgment.
+    pub health: Option<String>,
+}
+
+/// Why the open resolution refused, before any child (WI-1069 round 1). Every arm is an
+/// `Ok` answer the caller words its own way; only a cancelled or refused cluster read is
+/// the operation's `Err`. The arms are DECIDED in the CLI's refusal order (the section
+/// docs above); the variants are listed in that order here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "why", rename_all = "snake_case")]
+pub enum NoOpenRead {
+    /// No registration by that exact name in Argo CD's namespace — or the object there is
+    /// not the requested VISIBLE managed registration (a different object by that name,
+    /// an unmanaged one, one outside the requested AppProject visibility): the three are
+    /// never distinguished, exactly as [`NamedRegistration::Missing`] does not.
+    Missing,
+    /// The registration carries no `spec.destination.namespace` — there is no namespace
+    /// to list Services in or point the forward at. The CLI's first refusal after the
+    /// registration itself.
+    NoDestinationNamespace,
+    /// The registration's own `status.health.status` is not `Healthy` (absent included —
+    /// Argo CD has not health-checked it yet, which is not Healthy either) and no valid
+    /// acknowledgment covers the observed state. `sync` and `health` are what THIS read
+    /// observed; the caller shows exactly these facts, and the operator's answer comes
+    /// back as an [`UnhealthyAck`].
+    Unhealthy {
+        /// The registration's `status.sync.status`, verbatim; `None` when absent.
+        sync: Option<String>,
+        /// The registration's `status.health.status`, verbatim; `None` when absent.
+        health: Option<String>,
+    },
+    /// The bundle deploys several workloads and none was picked: the chooser's case, and
+    /// NO Service list is issued for a bundle the caller has not narrowed — forwarding
+    /// whichever workload sorts first would put a different application on localhost than
+    /// the reader named.
+    ChooseWorkload {
+        /// What it could pick from, in Argo CD's order.
+        available: Vec<String>,
+    },
+    /// A picked workload this registration does not deploy — the likeliest cause is a
+    /// typo; `available` is what corrects it, in Argo CD's own order.
+    UnknownWorkload {
+        /// The name the caller asked for.
+        asked: String,
+        /// What the registration deploys instead, in Argo CD's order.
+        available: Vec<String>,
+    },
+    /// Argo CD tracks no AppRafter workload at all — not synced yet, or a raw-YAML app:
+    /// no inner Application CR, hence no label value to list Services by and no
+    /// port-forward target. Unlike the logs read, the open resolution has ALWAYS refused
+    /// here (no raw-YAML fallback arm), because there is nothing to forward.
+    NoWorkloads,
+    /// The scoped Service list answered EMPTY: no Service in the destination namespace
+    /// carries the workload's `app.kubernetes.io/name=<inner>` label. Never guessed
+    /// around: a `svc/<registration-name>` fallback would forward a Service the operator
+    /// did not render for this workload.
+    NoServiceMatch,
+    /// Several Services carry the label — every candidate, in the order the cluster
+    /// listed them ([`ServiceSelection::Ambiguous`]'s fact). Picking one by name is a
+    /// future walk-fix both clients await together.
+    AmbiguousService {
+        /// The candidates, as their typed facts.
+        candidates: Vec<ServiceInfo>,
+    },
+    /// No remote port was overridden and the selected Service declares no
+    /// `spec.ports[]` — nothing to target. The caller words the hint (the CLI names
+    /// `--container-port`).
+    NoServicePort {
+        /// The Service that declares no ports.
+        service: String,
+    },
+    /// A resolved identity failed the Kubernetes object-name checks — the destination
+    /// namespace cannot be a DNS label (an EMPTY one included: `kubectl -n ""` falls
+    /// through to the kubeconfig's default namespace), or the selected workload's inner
+    /// name cannot be a label value. No Service list is issued past the check.
+    InvalidIdentity {
+        /// The workload name that failed its check (`None` when it was the namespace
+        /// alone).
+        name: Option<String>,
+        /// The namespace that failed its check (`None` when it was a name alone).
+        namespace: Option<String>,
+    },
+    /// A loopback local port of `0` was pinned: kubectl would bind an arbitrary port
+    /// behind the caller's back, and there is no honest `localhost:0` to expose — the
+    /// resolution refuses rather than report a made-up port. Pass a concrete port.
+    LocalPortZero,
+    /// Every candidate of the loopback probe window was taken (`start` through
+    /// `start + LOCAL_PORT_PROBES - 1`, [`crate::kube::LOCAL_PORT_PROBES]): nothing this
+    /// run could bind. The caller words the hint (the CLI names `--port`).
+    NoFreeLocalPort {
+        /// The port the probe started from.
+        start: u16,
+        /// How many candidates were tried ([`crate::kube::LOCAL_PORT_PROBES]).
+        tried: u16,
+    },
+}
+
+/// The namespace, health-gate and workload half of one open resolution — the pure
+/// decision [`open_with`] runs between the exact GET and the Service list, and the facts
+/// a client's banner names before any Service exists. `namespace` is the registration's
+/// own `spec.destination.namespace`, validated ([`is_dns_label`]); `workload` is the
+/// exact INNER name, validated ([`is_dns_subdomain`]); `sync`/`health` are the
+/// registration's own verdicts as observed, gate passed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct OpenTarget {
+    /// The destination namespace the Service list is scoped by — and the `-n` the later
+    /// forward (round 2) inherits. The registration's OWN answer, never a default.
+    pub namespace: String,
+    /// The exact INNER AppRafter Application name whose Service label selects the
+    /// candidates.
+    pub workload: String,
+    /// The registration's `status.sync.status`, as observed.
+    pub sync: Option<String>,
+    /// The registration's `status.health.status`, as observed — `Some("Healthy")` unless
+    /// a valid [`UnhealthyAck`] covered it.
+    pub health: Option<String>,
+}
+
+/// Pure — the destination namespace, real health gate and bundle decision for one exact
+/// registration's open resolution, in the CLI's refusal order and with no IO: the
+/// namespace is taken from `spec.destination.namespace` (presence, then the DNS-label
+/// check — an EMPTY destination namespace refuses here rather than reaching any argv),
+/// the gate reads the registration's OWN `status.health.status` (Healthy passes; anything
+/// else — absent included — passes only under an [`UnhealthyAck`] that matches the
+/// observed `sync`/`health` pair exactly), and the bundle decision is the shared status
+/// plan's ([`status_render_plan`]): the picked name validated even at N=1, the unique
+/// workload of a single-workload bundle outright, and N>1 without a pick a
+/// [`NoOpenRead::ChooseWorkload`] — never a first-workload guess. The chosen inner name
+/// is then held to [`is_dns_subdomain`] as the selector value it becomes. Every workload
+/// ref is placeable by construction here (a non-empty destination namespace is the
+/// fallback [`apprafter_app_refs`] resolves with), which is why this decision has no
+/// unplaceable arm where the logs read has one.
+pub fn resolve_open_target(
+    app: &Value,
+    workload: Option<&str>,
+    ack: Option<&UnhealthyAck>,
+) -> Result<OpenTarget, NoOpenRead> {
+    // (1) The destination namespace: the one namespace the listing and the forward are
+    // scoped by. Presence first (the CLI's own refusal), then validity — `kubectl -n ""`
+    // falls through to the kubeconfig's default namespace, so an empty destination
+    // namespace is refused HERE, before the gate, not after it.
+    let Some(namespace) = app
+        .pointer("/spec/destination/namespace")
+        .and_then(Value::as_str)
+    else {
+        return Err(NoOpenRead::NoDestinationNamespace);
+    };
+    if !is_dns_label(namespace) {
+        return Err(NoOpenRead::InvalidIdentity {
+            name: None,
+            namespace: Some(namespace.to_string()),
+        });
+    }
+    // (2) The real registration health gate — the CLI's "Continue anyway?", typed.
+    // Healthy passes alone; any other verdict (absent included) needs an acknowledgment
+    // of EXACTLY the observed pair, checked against the caller's ack here. The fresh-read
+    // recheck lives in [`open_with`]: it GETs the registration again on every call, so an
+    // ack is always judged against the state the cluster reports NOW.
+    let sync = string_at(app, "/status/sync/status");
+    let health = string_at(app, "/status/health/status");
+    if health.as_deref() != Some("Healthy") {
+        let confirmed = ack.is_some_and(|a| a.sync == sync && a.health == health);
+        if !confirmed {
+            return Err(NoOpenRead::Unhealthy { sync, health });
+        }
+    }
+    // (3) The bundle decision: one exact INNER workload name — the shared status plan's
+    // Detail arm, the same addressing `app status` and the drill-in resolve. N>1 without
+    // a pick is a CHOOSER, decided here, so no Service list is ever issued for an
+    // unnarrowed bundle.
+    let refs = apprafter_app_refs(app);
+    let selected = match status_render_plan(&refs, workload) {
+        StatusPlan::Detail(r) => r,
+        StatusPlan::NoWorkloads => return Err(NoOpenRead::NoWorkloads),
+        StatusPlan::Summary(available) => {
+            return Err(NoOpenRead::ChooseWorkload {
+                available: available.into_iter().map(|r| r.name).collect(),
+            })
+        }
+        StatusPlan::UnknownWorkload { asked, available } => {
+            return Err(NoOpenRead::UnknownWorkload { asked, available })
+        }
+    };
+    // (4) The inner name is validated where it is used — the label value the Service
+    // list selects by (the same rule the logs selector values are held to).
+    if !is_dns_subdomain(&selected.name) {
+        return Err(NoOpenRead::InvalidIdentity {
+            name: Some(selected.name),
+            namespace: None,
+        });
+    }
+    Ok(OpenTarget {
+        namespace: namespace.to_string(),
+        workload: selected.name,
+        sync,
+        health,
+    })
+}
+
+/// The selected registration's open resolution (WI-1069 round 1): the EXACT named managed
+/// registration in the requested visibility (the primary half of
+/// [`registration_with`]), the pure target decision above, ONE scoped Service list over
+/// the `Kube` seam (`get services -l app.kubernetes.io/name=<inner> -n <destination
+/// namespace> -o json` — the operator's own label value, the INNER name, never the Argo
+/// CD parent's and never derived from it), then WI-1066's shared selection and port rules
+/// unchanged. These are the facts a client's banner names and the launch (round 2) hangs
+/// off: which Service, which remote port, in which namespace, for which workload.
+///
+/// Every refusal is typed and `Ok` ([`NoOpenRead`]), decided in the CLI's order; a
+/// cancelled or refused GET or Service list is the read's own `Err` (`Cancelled`, or the
+/// classified cluster error) — never a made-up refusal. Exactly two cluster reads run on
+/// the happy path: the exact GET and the scoped list. No child, no local port probe, no
+/// URL — round 2 adds those on top of [`AppOpen::Resolved`].
+#[allow(clippy::too_many_arguments)]
+pub fn open_with(
+    kube: &dyn Kube,
+    name: &str,
+    workload: Option<&str>,
+    container_port: Option<u16>,
+    ack: Option<&UnhealthyAck>,
+    project: &str,
+    all_projects: bool,
+    cancel: &CancellationToken,
+) -> CoreResult<AppOpen> {
+    // (1) The exact registration — GET, then the same three checks the list rows, the
+    // drill-in and the logs read are held to. Nothing else is read until it answers.
+    let Some(app) = named_managed_registration(kube, name, project, all_projects, cancel)? else {
+        return Ok(AppOpen::Refused {
+            why: NoOpenRead::Missing,
+        });
+    };
+    // (2)–(4) Namespace, health gate, workload: the pure decision, in the CLI's order.
+    let target = match resolve_open_target(&app, workload, ack) {
+        Ok(target) => target,
+        Err(why) => return Ok(AppOpen::Refused { why }),
+    };
+    // (5) ONE scoped Service list — by the operator's label carrying the INNER name, in
+    // the registration's own destination namespace. A refused or cancelled list is the
+    // read's error (propagated), never an empty-answer refusal.
+    let selector = workload_pod_selector(&target.workload);
+    let items = kube.list(
+        &KubeList {
+            resource: "services",
+            selector: &selector,
+            scope: KubeScope::Namespace(&target.namespace),
+        },
+        cancel,
+    )?;
+    let services: Vec<ServiceInfo> = items.iter().filter_map(service_info).collect();
+    let service = match select_service(&services) {
+        ServiceSelection::Single(service) => service,
+        ServiceSelection::NoMatch => {
+            return Ok(AppOpen::Refused {
+                why: NoOpenRead::NoServiceMatch,
+            })
+        }
+        ServiceSelection::Ambiguous(candidates) => {
+            return Ok(AppOpen::Refused {
+                why: NoOpenRead::AmbiguousService { candidates },
+            })
+        }
+    };
+    // (6) The remote port: the override wins, else the Service's first declared port.
+    let container_port = match resolve_container_port(container_port, &service) {
+        PortResolution::Port(port) => port,
+        PortResolution::NoPorts => {
+            return Ok(AppOpen::Refused {
+                why: NoOpenRead::NoServicePort {
+                    service: service.name.clone(),
+                },
+            })
+        }
+    };
+    Ok(AppOpen::Resolved {
+        resolution: OpenResolution {
+            namespace: target.namespace,
+            workload: target.workload,
+            service,
+            container_port,
+            sync: target.sync,
+            health: target.health,
+        },
+    })
+}
+
+/// One open resolution's facts (WI-1069 round 1): what a client's banner names and what
+/// the round-2 launch hangs off — the destination namespace, the exact INNER workload,
+/// the selected Service whole (its declared ports included), the resolved remote port,
+/// and the registration's own verdicts as observed. No local port, no URL, no child: the
+/// local port is probed at launch time, never at resolution time, because the probe's
+/// answer is only true while the listener holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct OpenResolution {
+    /// The destination namespace the Service was listed in — the `-n` the forward
+    /// inherits ([`OpenTarget::namespace`]).
+    pub namespace: String,
+    /// The exact INNER workload whose label selected the Service
+    /// ([`OpenTarget::workload`]).
+    pub workload: String,
+    /// The selected Service, whole: its object name and every declared port.
+    pub service: ServiceInfo,
+    /// The remote port to target: the caller's override, else the Service's first
+    /// declared port.
+    pub container_port: u16,
+    /// The registration's `status.sync.status` as observed.
+    pub sync: Option<String>,
+    /// The registration's `status.health.status` as observed — `Some("Healthy")` unless
+    /// a valid [`UnhealthyAck`] covered it.
+    pub health: Option<String>,
+}
+
+/// The open operation's resolution outcome (WI-1069): a typed refusal, the resolution
+/// alone (the resolve-only read, [`open_with`]), or the resolution run to one of the
+/// forward's ends ([`ClusterAccess::app_open`](crate::cluster::ClusterAccess::app_open),
+/// round 2). The `refused` arm is final; every other arm is an answer the caller words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(
+    tag = "open",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum AppOpen {
+    /// No resolution, and [`NoOpenRead`] is why — every refusal startup can make, decided
+    /// in the CLI's order.
+    Refused {
+        /// The typed why.
+        why: NoOpenRead,
+    },
+    /// The registration, workload, Service and remote port are resolved. These are the
+    /// launch's inputs — nothing has been forwarded yet.
+    Resolved {
+        /// The resolution's facts.
+        resolution: OpenResolution,
+    },
+    /// The forward ran (round 2): the resolution it hung off, the loopback port it was
+    /// pinned to, and how the child ended. A ready fact, if one came, was already
+    /// delivered to its callback — exactly once, only while the child was alive, and only
+    /// for the port pinned here ([`OpenReady`]).
+    Forwarded {
+        /// The resolution the forward was launched from.
+        resolution: OpenResolution,
+        /// The loopback port the child was pinned to bind — the probe's pick, never `0`.
+        local_port: u16,
+        /// How the child ended.
+        end: ForwardEnd,
+    },
+}
+
+/// The ONE ready fact a forward may emit (WI-1069 round 2), and only while the child is
+/// alive: it fires exactly once per run, only after the child's own stdout named a
+/// LOOPBACK listener on the port pinned in the argv ([`crate::kube::forwarding_port`]'s
+/// rule — never another port, never a non-loopback interface, never `localhost:0`, and
+/// never from a banner the child printed before this run). The port is the numeric one
+/// actually bound; there is no URL — a client builds any address it wants from these
+/// facts, or none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct OpenReady {
+    /// The loopback port the banner named — the port pinned in the argv, numeric, never
+    /// `0`.
+    pub local_port: u16,
+    /// The destination namespace the Service lives in.
+    pub namespace: String,
+    /// The exact Service object the forward targets (`svc/<name>`'s name).
+    pub service: String,
+    /// The exact INNER workload the Service belongs to.
+    pub workload: String,
+    /// The remote port the argv pinned (the Service port or the caller's override). The
+    /// banner's own remote side may name the pod's resolved `targetPort` instead — that
+    /// is kubectl's business and is deliberately NOT this fact.
+    pub container_port: u16,
+}
+
+/// The relay counts one forward's pipes produced — the same shape the logs stream counts.
+pub type ForwardCounts = LogsCounts;
+
+/// How a launched `kubectl port-forward` ended (WI-1069 round 2). The child's own end is
+/// split by whether a ready fact had already fired — an exit BEFORE any readiness is the
+/// early failure, an exit after it is just the forward closing — and the caller's Stop is
+/// distinct from both, as is a readiness bound that ran out on a child that readied
+/// nothing. Every arm carries what the reporter relayed per pipe before the outcome was
+/// returned; no stderr text or child diagnostic rides along — the reporter already had
+/// those bytes, and none of them are trusted facts here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "end", rename_all = "snake_case")]
+pub enum ForwardEnd {
+    /// The child's own end AFTER a ready fact: `exit` is its exit code (`None` when a
+    /// signal ended it). The port stopped being forwarded at this moment; a caller keeps
+    /// telling its user only while it relays nothing new.
+    Exited {
+        /// The exit code; `None` when a signal ended the child.
+        exit: Option<i32>,
+        /// What the reporter relayed.
+        counts: ForwardCounts,
+    },
+    /// The cancel tripped: the child's whole tree was killed, the child reaped, and what
+    /// the pipes had delivered up to the kill was relayed. May or may not follow a ready
+    /// fact (the caller knows whether its own callback fired); after either form, the
+    /// pinned port is closed and connections to it are refused.
+    Stopped {
+        /// What the reporter relayed.
+        counts: ForwardCounts,
+    },
+    /// The child's own end BEFORE any ready fact — the readiness banner never landed
+    /// (kubectl's own early failure: no Endpoints, RBAC, an unreachable cluster). Its
+    /// nonzero exit is that value, never an error, and never a ready fact.
+    Failed {
+        /// The exit code; `None` when a signal ended the child first.
+        exit: Option<i32>,
+        /// What the reporter relayed.
+        counts: ForwardCounts,
+    },
+    /// Bounded readiness ran out on a child that readied NOTHING — silent, or only
+    /// banners that never named this loopback listener. The tree was killed, the child
+    /// reaped, and no ready fact was ever emitted: there is nothing to un-emit and no
+    /// port to report.
+    NotReady {
+        /// What the reporter relayed.
+        counts: ForwardCounts,
+    },
+}
+
 #[cfg(test)]
 mod logs_tests;
+
+#[cfg(test)]
+mod open_tests;
 
 #[cfg(test)]
 mod tests;

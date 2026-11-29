@@ -14,18 +14,23 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use cli_state::{State, StatePaths};
 use miette::Diagnostic;
 use serde::Serialize;
 
 use crate::apps::{
-    logs_launch_plan, named_managed_registration, AppLogs, LogsCounts, LogsEnd, NoLogsRead,
+    logs_launch_plan, named_managed_registration, open_with, AppLogs, AppOpen, ForwardEnd,
+    LogsCounts, LogsEnd, NoLogsRead, NoOpenRead, OpenReady, UnhealthyAck,
 };
 use crate::cancel::CancellationToken;
 use crate::context::Context;
 use crate::error::UiError;
 use crate::error::{CoreError, CoreResult};
+use crate::kube::forward::{
+    forwarding_port, free_loopback_port, port_forward_args, DEFAULT_LOCAL_PORT, LOCAL_PORT_PROBES,
+};
 use crate::kube::{kube_error_kind, KubeErrorKind};
 use crate::kube::{Kube, KubectlKube};
 use crate::report::Reporter;
@@ -232,6 +237,144 @@ fn no_cluster(target: &TargetRef, why: NoClusterWhy) -> CoreError {
     CoreError::NoCluster {
         target: target.name().to_string(),
         why,
+    }
+}
+
+impl ClusterAccess {
+    /// The application-open operation (WI-1069 round 2): the round-1 resolution
+    /// ([`crate::apps::open_with`] — the exact managed registration, the CLI's refusal order,
+    /// the same Service and remote port) run to a real forward. The launch is a pinned,
+    /// Tools-resolved, marker-decorated `kubectl port-forward svc/<service> -n <namespace>
+    /// <local>:<remote>` over THIS access's owned kubeconfig copy (alive through the child's
+    /// exit; clones share it, B83), started with NO `--request-timeout` — only the caller's
+    /// cancel or the child's own end closes it — and loopback-only by construction: no
+    /// `--address` flag, and a readiness line counts only when it names a loopback listener
+    /// on the pinned port ([`crate::kube::forwarding_port`]'s rule; the banner's remote side
+    /// is the pod's resolved `targetPort` and is deliberately ignored). No shell, no
+    /// arbitrary URL; the child's stderr is relayed to `reporter` like its stdout and never
+    /// trusted as a fact.
+    ///
+    /// The pinned local port is `local_port` as the probe's START (the CLI's own rule: the
+    /// start, then the next candidates of the window, each probe-bound on `127.0.0.1` alone
+    /// and dropped) — or the CLI's default when none was named. `0` is refused before
+    /// anything is probed ([`NoOpenRead::LocalPortZero`]: there is no honest `localhost:0`),
+    /// and a full window is [`NoOpenRead::NoFreeLocalPort`].
+    ///
+    /// `on_ready` fires AT MOST ONCE per run, on the caller's thread, with the typed
+    /// [`OpenReady`] — the numeric loopback port actually bound — only after the child's own
+    /// stdout said so for THIS listener, only while the child is alive, and never again for a
+    /// later banner (both the v4 and the v6 binding line, per-connection chatter, everything
+    /// after readiness keeps flowing to `reporter` as output). `ready_timeout` bounds the
+    /// wait for that fact: a silent child (or one that only ever answers banners the rule
+    /// rejects) is killed with its tree and reaped at the bound, and no ready fact was ever
+    /// emitted. The outcome is [`AppOpen::Forwarded`] with the forward's end: the child's own
+    /// exit after a ready fact ([`ForwardEnd::Exited`]), the cancel's kill ([`ForwardEnd::
+    /// Stopped`] — the port is closed and connections to it refused from then on), the
+    /// child's own exit before any readiness ([`ForwardEnd::Failed`]), or the exhausted bound
+    /// ([`ForwardEnd::NotReady`]). The `Err`s are the operation's own, typed: a cancellation,
+    /// a missing kubectl, a refused no-cache marker (nothing launched), a failure to start or
+    /// watch the child. No secret, stderr text or raw cluster object rides along in any arm.
+    #[allow(clippy::too_many_arguments)]
+    pub fn app_open(
+        &self,
+        name: &str,
+        project: &str,
+        all_projects: bool,
+        workload: Option<&str>,
+        container_port: Option<u16>,
+        local_port: Option<u16>,
+        ack: Option<&UnhealthyAck>,
+        ready_timeout: Duration,
+        reporter: &dyn Reporter,
+        on_ready: &dyn Fn(OpenReady),
+        cancel: &CancellationToken,
+    ) -> CoreResult<AppOpen> {
+        // The resolution: exactly open_with's read and refusals — the same exact GET, the
+        // same namespace/gate/workload order, the same scoped Service list and port rules.
+        // Nothing is spawned past a refusal.
+        let resolution = match open_with(
+            self.kube(),
+            name,
+            workload,
+            container_port,
+            ack,
+            project,
+            all_projects,
+            cancel,
+        )? {
+            AppOpen::Resolved { resolution } => resolution,
+            AppOpen::Refused { why } => return Ok(AppOpen::Refused { why }),
+            AppOpen::Forwarded { .. } => unreachable!("open_with resolves only"),
+        };
+        // The pinned loopback port: the caller's start (never `0` — no honest address to
+        // expose, refused before anything is probed), then the CLI's probe window.
+        let start = local_port.unwrap_or(DEFAULT_LOCAL_PORT);
+        if start == 0 {
+            return Ok(AppOpen::Refused {
+                why: NoOpenRead::LocalPortZero,
+            });
+        }
+        let local_port = match free_loopback_port(start) {
+            Some(port) => port,
+            None => {
+                return Ok(AppOpen::Refused {
+                    why: NoOpenRead::NoFreeLocalPort {
+                        start,
+                        tried: LOCAL_PORT_PROBES,
+                    },
+                })
+            }
+        };
+        // The pinned argv over the resolved Service, then the watch: piped output relayed as
+        // it arrives (both pipes, never buffered whole), one typed ready fact at most, the
+        // readiness bound only until it fires, the tree killed and reaped on the cancel.
+        let args = port_forward_args(
+            &resolution.service.name,
+            &resolution.namespace,
+            local_port,
+            resolution.container_port,
+        );
+        let detector = {
+            let namespace = resolution.namespace.clone();
+            let service = resolution.service.name.clone();
+            let workload = resolution.workload.clone();
+            let container_port = resolution.container_port;
+            move |line: &str| {
+                forwarding_port(line, local_port).map(|_| OpenReady {
+                    local_port,
+                    namespace: namespace.clone(),
+                    service: service.clone(),
+                    workload: workload.clone(),
+                    container_port,
+                })
+            }
+        };
+        let watched =
+            self.kube
+                .port_forward(&args, reporter, detector, on_ready, ready_timeout, cancel)?;
+        let counts = LogsCounts {
+            stdout_events: watched.stdout_events,
+            stderr_events: watched.stderr_events,
+            stdout_bytes: watched.stdout_bytes,
+            stderr_bytes: watched.stderr_bytes,
+        };
+        // The four ends (the hand-off rule): the cancel's kill is a Stop with or without a
+        // ready fact; the child's own end is split by whether readiness had fired — an exit
+        // before it is the early failure, never a ready fact retroactively taken back; the
+        // exhausted bound is its own arm because it proves the child was silenced, not
+        // failed.
+        let exit = watched.status.and_then(|s| s.code());
+        let end = match (watched.readied, watched.cancelled, watched.timed_out) {
+            (_, true, _) => ForwardEnd::Stopped { counts },
+            (true, false, _) => ForwardEnd::Exited { exit, counts },
+            (false, false, true) => ForwardEnd::NotReady { counts },
+            (false, false, false) => ForwardEnd::Failed { exit, counts },
+        };
+        Ok(AppOpen::Forwarded {
+            resolution,
+            local_port,
+            end,
+        })
     }
 }
 
@@ -899,6 +1042,990 @@ mod logs_tests {
         assert!(
             !bin.join("logs-argv").exists(),
             "a cancelled read launched a logs child"
+        );
+    }
+}
+
+/// WI-1069 round 2's entry-point tests: the whole open operation through
+/// [`ClusterAccess::app_open`] over a REAL child — a `kubectl` shim that execs this test
+/// binary again as the port-forward (`#[ignore]` helper, the windows_tests pattern), a
+/// DISTINCT fixture backend on its own port, a real TCP request carried through the
+/// forward to it, the once-only ready fact for the pinned port only, the Stop that closes
+/// the listener and reaps the child, the silent / wrong-banner / early-exit children that
+/// never ready, the exhausted probe window and the zero pin refusing before anything is
+/// launched, and a stale port never being reused. Like the logs tests, they need `sh` and
+/// pids (the plan's Gate for the Windows check) and live INLINE because `cluster/tests.rs`
+/// is outside this round's allowed paths.
+#[cfg(all(test, unix))]
+mod open_tests {
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::Path;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::kube::tests::fake_kubectl;
+    use crate::process::alive;
+    use crate::report::NullReporter;
+
+    /// A hang guard only (GOTCHA-332): every wait is for an EVENT — a ready callback, a
+    /// byte on the reporter, a return on the channel — and the bounds exist to turn a
+    /// hang into a failure, never to pass on time.
+    const HANG_GUARD: Duration = Duration::from_secs(30);
+
+    /// The bounded readiness the happy-path runs get: generous for a child that readies,
+    /// never the thing a test waits on.
+    const READY_BOUND: Duration = Duration::from_secs(10);
+
+    /// The bounded readiness the never-ready runs get: short, because their point is the
+    /// bound itself.
+    const NOT_READY_BOUND: Duration = Duration::from_millis(700);
+
+    /// The kubeconfig body `open` materialises: no credential of any kind.
+    const YAML: &str = "apiVersion: v1\nkind: Config\nclusters: []\n";
+
+    /// The managed registration the GET answers (the logs fixture's shape), healthy with
+    /// one inner workload `web` in `demo-prod-ns`, and the one-Service listing the
+    /// scoped services read answers — Service port `18080` on `landing-web`.
+    const REGISTRATION: &str = concat!(
+        r#"{"metadata":{"name":"demo-prod","labels":{"apprafter.io/managed-by":"apprafter","#,
+        r#""apprafter.io/application":"demo"}},"spec":{"project":"acme","destination":{"namespace":"demo-prod-ns"}},"#,
+        r#""status":{"sync":{"status":"Synced"},"health":{"status":"Healthy"},"resources":"#,
+        r#"[{"group":"apprafter.io","kind":"Application","name":"web","namespace":"demo-prod-ns"}]}}"#,
+    );
+    const SERVICES: &str = concat!(
+        r#"{"items":[{"metadata":{"name":"landing-web"},"#,
+        r#""spec":{"ports":[{"port":18080,"name":"http"}]}}]}"#,
+    );
+
+    /// The same registration, not Healthy: the gate's fixture for the ack round-trip.
+    const SICK_REGISTRATION: &str = concat!(
+        r#"{"metadata":{"name":"sick","labels":{"apprafter.io/managed-by":"apprafter"}},"#,
+        r#""spec":{"project":"acme","destination":{"namespace":"demo-prod-ns"}},"#,
+        r#""status":{"sync":{"status":"Synced"},"health":{"status":"Progressing"},"resources":"#,
+        r#"[{"group":"apprafter.io","kind":"Application","name":"web","namespace":"demo-prod-ns"}]}}"#,
+    );
+
+    /// The backend's word: distinct enough that only THIS fixture's answer passes.
+    const BACKEND_WORD: &[u8] = b"backend-7f3a-says-hello\n";
+
+    /// The `kubectl` shim: the GET answers (the resolution's two reads), and the
+    /// port-forward branch — which ALONE dumps its full argv (client flags and the
+    /// trailing marker pair included) and its pid, then execs this test binary again as
+    /// the child. The mode and backend address are baked in by the test that wrote it.
+    fn shim(mode: &str, backend: &str, bin: &Path) -> String {
+        format!(
+            concat!(
+                "if [ \"$1\" = \"--kubeconfig\" ] && [ \"$3\" = \"port-forward\" ]; then\n",
+                "  for a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{argv}'\n",
+                "  printf '%s' \"$$\" > '{pid}'\n",
+                "fi\n",
+                "if [ \"$1\" = \"--kubeconfig\" ]; then shift 2; fi\n",
+                "case \"$1\" in --request-timeout=*) shift ;; esac\n",
+                "if [ \"$1\" = \"get\" ]; then\n",
+                "  if [ \"$2\" = \"application.argoproj.io\" ]; then\n",
+                "    case \"$3\" in\n",
+                "    demo-prod) printf '%s' '{registration}' ;;\n",
+                "    sick) printf '%s' '{sick}' ;;\n",
+                "    absent) printf '%s\\n' 'Error from server (NotFound): applications.argoproj.io \\\"absent\\\" not found' >&2\n",
+                "      exit 1 ;;\n",
+                "    esac\n",
+                "    exit 0\n",
+                "  fi\n",
+                "  if [ \"$2\" = \"services\" ]; then\n",
+                "    printf '%s' '{services}'\n",
+                "    exit 0\n",
+                "  fi\n",
+                "  exit 1\n",
+                "fi\n",
+                "if [ \"$1\" = \"port-forward\" ]; then\n",
+                "  export APPRAFTER_PF_MODE={mode}\n",
+                "  export APPRAFTER_PF_BACKEND={backend}\n",
+                "  export APPRAFTER_PF_ARGV='{argv}'\n",
+                "  exec '{exe}' --exact cluster::open_tests::pf_helper --ignored --nocapture --test-threads=1\n",
+                "fi\n",
+                "exit 1\n",
+            ),
+            registration = REGISTRATION,
+            sick = SICK_REGISTRATION,
+            services = SERVICES,
+            argv = bin.join("pf-argv").display(),
+            pid = bin.join("pf-pid").display(),
+            mode = mode,
+            backend = backend,
+            exe = std::env::current_exe().unwrap().display(),
+        )
+    }
+
+    /// Target `prod` of a scratch store in files mode, with the shim as its only
+    /// `kubectl`. Returns the context, the bin dir and the opened access; the kubeconfig
+    /// copy and the marker come off the access and context as usual.
+    fn opened(mode: &str, backend: &str) -> (tempfile::TempDir, Context, PathBuf, ClusterAccess) {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let ctx = Context::for_desktop(dir.path().join("config"), "http://127.0.0.1:1")
+            .with_tool_search_path(
+                bin.clone().into_os_string(),
+                crate::context::PathSource::Explicit,
+            );
+        let t = cli_core::target::Target {
+            name: "prod".into(),
+            config: cli_core::target::TargetConfig {
+                provider: "hetzner-cloud".into(),
+                ..Default::default()
+            },
+            credentials: cli_core::target::TargetCredentials::default(),
+        };
+        cli_core::save_target(&ctx.store(), &t).unwrap();
+        cli_state::State {
+            hetzner_cloud: Some(
+                serde_json::from_value(serde_json::json!({
+                    "server_id": 7, "server_name": "n", "kubeconfig_yaml": YAML
+                }))
+                .unwrap(),
+            ),
+            ..Default::default()
+        }
+        .save(&cli_state::StatePaths::for_active_target(
+            &ctx.store(),
+            "prod",
+        ))
+        .unwrap();
+        let target = TargetRef::named(&ctx, "prod").unwrap();
+        fake_kubectl(&bin, &shim(mode, backend, &bin));
+        let access = ClusterAccess::open(&ctx, &target, &CancellationToken::new()).unwrap();
+        (dir, ctx, bin, access)
+    }
+
+    /// Wait until `path` holds a pid and return it: the event a test waits for (GOTCHA-332).
+    fn wait_pid(path: &Path) -> u32 {
+        for _ in 0..60_000 {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    return pid;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("{} never held a pid", path.display());
+    }
+
+    /// The child was reaped: its pid is gone, within a bound (the reaper may need a moment).
+    fn assert_reaped(pid: u32) {
+        for _ in 0..200 {
+            if alive(pid) == Some(false) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("pid {pid} outlived the stop");
+    }
+
+    /// Connect to the forward's port, retrying within a bound — a hang guard only, since
+    /// readiness has already fired by the time a test calls this.
+    fn connect_through(port: u16) -> TcpStream {
+        for _ in 0..2_000 {
+            if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)) {
+                return stream;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("the forward's port {port} never accepted a connection");
+    }
+
+    /// After a stop the pinned port is closed: every connect is refused, within a bound
+    /// (the kill and the socket close land a moment apart).
+    fn assert_connect_refused(port: u16) {
+        for _ in 0..2_000 {
+            if let Err(e) = TcpStream::connect(("127.0.0.1", port)) {
+                assert_eq!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionRefused,
+                    "port {port}: {e}"
+                );
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the port {port} still accepted connections after the stop");
+    }
+
+    /// What the reporter heard, per stream (the logs tests' shape).
+    #[derive(Debug, Clone, Default)]
+    struct Stats {
+        stdout_events: u64,
+        stderr_events: u64,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    }
+
+    #[derive(Debug, Default)]
+    struct Heard {
+        stats: Mutex<Stats>,
+    }
+
+    impl Heard {
+        fn shared() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+        fn stats(&self) -> Stats {
+            self.stats
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl Reporter for Heard {
+        fn report(&self, event: crate::report::Event) {
+            let crate::report::Event::Output { stream, bytes } = event else {
+                return;
+            };
+            let mut s = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
+            match stream {
+                crate::report::Stream::Stdout => {
+                    s.stdout_events += 1;
+                    s.stdout.extend_from_slice(&bytes);
+                }
+                crate::report::Stream::Stderr => {
+                    s.stderr_events += 1;
+                    s.stderr.extend_from_slice(&bytes);
+                }
+            }
+        }
+    }
+
+    fn dump(bin: &Path, name: &str) -> Vec<String> {
+        std::fs::read_to_string(bin.join(name))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// THE SUBPROCESS ENTRY ONLY — never a test in its own right. This `#[ignore]`d
+    /// helper is the program the eight PARENT tests below actually execute: each test's
+    /// shim `kubectl` (written by [`opened`]) execs this test binary again as
+    /// `kubectl port-forward`, and libtest lands here via
+    /// `--exact cluster::open_tests::pf_helper --ignored`. It parses the pinned port out
+    /// of the production argv dump (never guessed), binds it, prints kubectl's banners
+    /// and proxies TCP to the distinct fixture backend — or plays the failure mode the
+    /// parent asked for (`APPRAFTER_PF_MODE`). Every assertion about readiness, serving,
+    /// stopping and reaping lives in the parent tests; nothing here asserts anything but
+    /// its own fixture behaviour.
+    #[test]
+    #[ignore = "subprocess entry only: exec'd by the parent app_open tests' kubectl shim, never run as a test"]
+    fn pf_helper() {
+        let mode = std::env::var("APPRAFTER_PF_MODE").unwrap_or_default();
+        let backend = std::env::var("APPRAFTER_PF_BACKEND").unwrap_or_default();
+        // The pinned local port comes from the argv the production code built — the
+        // fixture never guesses it: the first `<u16>:<u16>` after `port-forward`.
+        let local = (|| {
+            let argv = std::fs::read_to_string(std::env::var("APPRAFTER_PF_ARGV").ok()?).ok()?;
+            for arg in argv.lines().skip_while(|a| *a != "port-forward") {
+                if let Some((l, r)) = arg.split_once(':') {
+                    if l.parse::<u16>().is_ok() && r.parse::<u16>().is_ok() {
+                        return l.parse::<u16>().ok();
+                    }
+                }
+            }
+            None
+        })()
+        .unwrap_or_default();
+        // kubectl's banner remote side is the pod's resolved targetPort — the fixture
+        // deliberately prints one that differs from the Service port in the argv, so a
+        // rule that rejected on it would refuse this perfectly good forward.
+        let remote_banner = "4321";
+        match mode.as_str() {
+            // The good forward: bind the pinned port, print the v4 AND v6 banners
+            // (readiness must fire exactly once across both), then proxy every
+            // connection to the distinct backend.
+            "serve" => {
+                let listener = TcpListener::bind(("127.0.0.1", local)).unwrap();
+                println!("Forwarding from 127.0.0.1:{local} -> {remote_banner}");
+                println!("Forwarding from [::1]:{local} -> {remote_banner}");
+                loop {
+                    let (mut sock, _) = match listener.accept() {
+                        Ok(s) => s,
+                        Err(_) => continue,
+                    };
+                    println!("Handling connection for {local}");
+                    let backend = backend.clone();
+                    std::thread::spawn(move || {
+                        let mut back = match TcpStream::connect(&backend) {
+                            Ok(s) => s,
+                            Err(_) => return,
+                        };
+                        let mut local_in = sock.try_clone().unwrap();
+                        let mut back_in = back.try_clone().unwrap();
+                        let up = std::thread::spawn(move || {
+                            let _ = std::io::copy(&mut local_in, &mut back);
+                        });
+                        let _ = std::io::copy(&mut back_in, &mut sock);
+                        let _ = up.join();
+                    });
+                }
+            }
+            // The silent child: it holds the pinned port and says nothing, ever — the
+            // bound must kill and reap it, and no ready fact may have fired.
+            "silent" => {
+                let listener = TcpListener::bind(("127.0.0.1", local)).unwrap();
+                std::mem::forget(listener);
+                loop {
+                    std::thread::sleep(Duration::from_secs(3600));
+                }
+            }
+            // The banners that must NEVER ready this run: a non-loopback address, another
+            // local port, and a line that is no banner at all.
+            "wrong-port" => {
+                println!("Forwarding from 10.9.9.9:{local} -> 80");
+                println!("Forwarding from 127.0.0.1:9999 -> 80");
+                println!("not-a-banner");
+                loop {
+                    std::thread::sleep(Duration::from_secs(3600));
+                }
+            }
+            // kubectl's own early failure: stderr, then a nonzero exit, before any
+            // banner.
+            "early-fail" => {
+                eprintln!("error: unable to forward port because pod is not running");
+                std::process::exit(1);
+            }
+            // Readied, then the child's own end: banners first, then its own nonzero
+            // exit a moment later.
+            "exit-after-ready" => {
+                println!("Forwarding from 127.0.0.1:{local} -> {remote_banner}");
+                println!("Forwarding from [::1]:{local} -> {remote_banner}");
+                std::thread::sleep(Duration::from_millis(250));
+                std::process::exit(7);
+            }
+            _ => loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            },
+        }
+    }
+
+    /// The backend thread's one accept-and-answer: it reads the request that travelled
+    /// through the forward and answers with the fixture's own word.
+    fn serve_one_request(backend: &TcpListener) -> mpsc::Receiver<()> {
+        let backend = backend.try_clone().expect("clone the backend listener");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut sock, _) = backend.accept().expect("the backend was never asked");
+            let mut request = [0u8; 64];
+            let _ = sock.read(&mut request);
+            sock.write_all(BACKEND_WORD).unwrap();
+            let _ = tx.send(());
+        });
+        rx
+    }
+
+    /// The happy path and the stale-port rule in one run of events: the forward readies
+    /// EXACTLY ONCE for its pinned port (both the v4 and the v6 banner on stdout, the
+    /// remote side deliberately unlike the argv's Service port), a real TCP request
+    /// carried through the pinned port is answered by the DISTINCT fixture backend, the
+    /// Stop kills the tree, reaps the child and REFUSES the port — and a second forward
+    /// through the same access readies only for ITS OWN pin, never the stale one. The
+    /// argv is the pinned port-forward over the access's OWN kubeconfig copy, with the
+    /// mandatory no-cache pair LAST and no request timeout to be cut short by.
+    #[test]
+    fn a_forward_readies_once_serves_the_backend_and_the_stop_refuses_the_port() {
+        // The distinct fixture backend holds its own port before anything starts.
+        let backend = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let backend_addr = backend.local_addr().unwrap().to_string();
+        // Two distinct pinned ports from the production probe (the stale one must never
+        // be reused by the second forward).
+        let first = free_loopback_port(20_000).unwrap();
+        let second = free_loopback_port(first + 1).unwrap();
+        assert_ne!(second, first);
+        let (_dir, ctx, bin, access) = opened("serve", &backend_addr);
+        let answered = serve_one_request(&backend);
+        let heard = Heard::shared();
+        let ready_log: Arc<Mutex<Vec<OpenReady>>> = Arc::default();
+        let (ready_happened, ready_rx) = mpsc::channel::<()>();
+        let (outcome_tx, outcome_rx) = mpsc::channel();
+        let cancel = CancellationToken::new();
+        let access_t = access.clone();
+        let heard_t = Arc::clone(&heard);
+        let ready_log_t = Arc::clone(&ready_log);
+        let cancel_t = cancel.clone();
+        let runner = std::thread::spawn(move || {
+            let _ = outcome_tx.send(access_t.app_open(
+                "demo-prod",
+                "acme",
+                false,
+                None,
+                None,
+                Some(first),
+                None,
+                READY_BOUND,
+                heard_t.as_ref(),
+                &|ready: OpenReady| {
+                    ready_log_t.lock().unwrap().push(ready);
+                    let _ = ready_happened.send(());
+                },
+                &cancel_t,
+            ));
+        });
+        // The EVENT: the ready fact fired.
+        ready_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("no ready fact arrived");
+        let fired = ready_log.lock().unwrap().clone();
+        assert_eq!(
+            fired.len(),
+            1,
+            "readiness fired more than once across the v4/v6 banners: {fired:?}"
+        );
+        assert_eq!(fired[0].local_port, first);
+        assert_eq!(fired[0].namespace, "demo-prod-ns");
+        assert_eq!(fired[0].service, "landing-web");
+        assert_eq!(fired[0].workload, "web");
+        assert_eq!(fired[0].container_port, 18080);
+        // The call has not returned: the forward runs while it is used.
+        assert!(outcome_rx.try_recv().is_err(), "the run ended early");
+        // A REAL request through the pinned port reaches the DISTINCT backend and its
+        // answer comes back through the same listener.
+        let mut stream = connect_through(first);
+        stream.write_all(b"ping-through-forward\n").unwrap();
+        let mut got = vec![0u8; BACKEND_WORD.len()];
+        stream.read_exact(&mut got).unwrap();
+        assert_eq!(
+            got, BACKEND_WORD,
+            "the answer was not the fixture backend's"
+        );
+        answered
+            .recv_timeout(HANG_GUARD)
+            .expect("the backend was never asked");
+        // The stdout relay carried both banners — the v4 ready line and the v6 line
+        // (drained, never a second ready) — plus libtest's own preamble.
+        let stats = heard.stats();
+        let stdout = String::from_utf8_lossy(&stats.stdout).into_owned();
+        assert!(stdout.contains("Forwarding from "), "{stdout:?}");
+        assert!(
+            stdout.contains("[::1]"),
+            "the v6 banner was not relayed: {stdout:?}"
+        );
+        // Stop: the cancel's end, the child reaped, the port refused.
+        cancel.cancel();
+        let out = outcome_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("the stop never returned")
+            .expect("the forward run failed");
+        match out {
+            AppOpen::Forwarded {
+                resolution,
+                local_port,
+                end,
+            } => {
+                assert_eq!(resolution.service.name, "landing-web");
+                assert_eq!(local_port, first);
+                match end {
+                    ForwardEnd::Stopped { counts } => {
+                        assert!(counts.stdout_events >= 2, "{counts:?}");
+                    }
+                    other => panic!("a stop came back as the child's own end: {other:?}"),
+                }
+            }
+            other => panic!("a valid forward was refused: {other:?}"),
+        }
+        runner.join().unwrap();
+        let pid = wait_pid(&bin.join("pf-pid"));
+        assert_reaped(pid);
+        assert_connect_refused(first);
+        // The argv was the pinned port-forward over THIS access's owned copy, with the
+        // mandatory no-cache pair LAST — and no request timeout to cut it short.
+        let marker = ctx.marker_location().unwrap().path().display().to_string();
+        assert_eq!(
+            dump(&bin, "pf-argv"),
+            [
+                "--kubeconfig",
+                access.kubeconfig_path().display().to_string().as_str(),
+                "port-forward",
+                "svc/landing-web",
+                "-n",
+                "demo-prod-ns",
+                &format!("{first}:18080"),
+                "--cache-dir",
+                marker.as_str(),
+            ]
+        );
+        // A stale port is never reused: the second forward through the SAME access
+        // readies only for its own pin, serves through it, and the FIRST port stays
+        // refused the whole time.
+        let answered_two = serve_one_request(&backend);
+        let ready_log_two: Arc<Mutex<Vec<OpenReady>>> = Arc::default();
+        let (ready_two, ready_two_rx) = mpsc::channel::<()>();
+        let (outcome_two_tx, outcome_two_rx) = mpsc::channel();
+        let cancel_two = CancellationToken::new();
+        let access_t = access.clone();
+        let heard_t = Arc::clone(&heard);
+        let ready_log_t = Arc::clone(&ready_log_two);
+        let cancel_t = cancel_two.clone();
+        let runner_two = std::thread::spawn(move || {
+            let _ = outcome_two_tx.send(access_t.app_open(
+                "demo-prod",
+                "acme",
+                false,
+                None,
+                None,
+                Some(second),
+                None,
+                READY_BOUND,
+                heard_t.as_ref(),
+                &|ready: OpenReady| {
+                    ready_log_t.lock().unwrap().push(ready);
+                    let _ = ready_two.send(());
+                },
+                &cancel_t,
+            ));
+        });
+        ready_two_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("the second forward never readied");
+        let fired_two = ready_log_two.lock().unwrap().clone();
+        assert_eq!(fired_two.len(), 1, "{fired_two:?}");
+        assert_eq!(fired_two[0].local_port, second, "the stale port was reused");
+        let mut stream = connect_through(second);
+        stream.write_all(b"second\n").unwrap();
+        let mut got = vec![0u8; BACKEND_WORD.len()];
+        stream.read_exact(&mut got).unwrap();
+        assert_eq!(got, BACKEND_WORD);
+        drop(stream);
+        answered_two
+            .recv_timeout(HANG_GUARD)
+            .expect("the second backend was never asked");
+        assert!(
+            TcpStream::connect(("127.0.0.1", first)).is_err(),
+            "the stale port {first} came back"
+        );
+        cancel_two.cancel();
+        let out = outcome_two_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("the second stop never returned")
+            .expect("the second forward failed");
+        assert!(
+            matches!(
+                out,
+                AppOpen::Forwarded {
+                    end: ForwardEnd::Stopped { .. },
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+        runner_two.join().unwrap();
+        assert_connect_refused(second);
+        // The owned copy dies with the access: this test's last holder is the original.
+        let copy = access.kubeconfig_path().to_path_buf();
+        drop(access);
+        assert!(!copy.exists(), "the copy outlived its access");
+    }
+
+    /// The bound is real: a child that holds the port and says NOTHING is killed and
+    /// reaped at it — no ready fact ever fired, and the outcome is the bound's own arm,
+    /// distinct from the child's own failure.
+    #[test]
+    fn a_silent_child_is_killed_at_the_bound_and_never_readies() {
+        let (_dir, _ctx, bin, access) = opened("silent", "127.0.0.1:1");
+        let pinned = free_loopback_port(21_000).unwrap();
+        let fired: Arc<Mutex<Vec<OpenReady>>> = Arc::default();
+        let fired_t = Arc::clone(&fired);
+        let started = Instant::now();
+        let out = access
+            .app_open(
+                "demo-prod",
+                "acme",
+                false,
+                None,
+                None,
+                Some(pinned),
+                None,
+                NOT_READY_BOUND,
+                &NullReporter,
+                &|ready: OpenReady| fired_t.lock().unwrap().push(ready),
+                &CancellationToken::new(),
+            )
+            .expect("the silent run failed");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        match out {
+            AppOpen::Forwarded {
+                local_port,
+                end: ForwardEnd::NotReady { .. },
+                ..
+            } => assert_eq!(local_port, pinned),
+            other => panic!("a silent child ended as {other:?}"),
+        }
+        assert!(
+            fired.lock().unwrap().is_empty(),
+            "a silent child readied anyway"
+        );
+        let pid = wait_pid(&bin.join("pf-pid"));
+        assert_reaped(pid);
+        assert_connect_refused(pinned);
+    }
+
+    /// Banners that never name THIS loopback listener — a LAN address, another local
+    /// port, a line that is no banner — never ready the run: the bound kills the child,
+    /// and nothing was ever emitted for the wrong ones.
+    #[test]
+    fn wrong_banners_never_ready_the_pinned_port() {
+        let (_dir, _ctx, bin, access) = opened("wrong-port", "127.0.0.1:1");
+        let pinned = free_loopback_port(22_000).unwrap();
+        let fired: Arc<Mutex<Vec<OpenReady>>> = Arc::default();
+        let fired_t = Arc::clone(&fired);
+        let out = access
+            .app_open(
+                "demo-prod",
+                "acme",
+                false,
+                None,
+                None,
+                Some(pinned),
+                None,
+                NOT_READY_BOUND,
+                &NullReporter,
+                &|ready: OpenReady| fired_t.lock().unwrap().push(ready),
+                &CancellationToken::new(),
+            )
+            .expect("the wrong-banner run failed");
+        assert!(
+            matches!(
+                out,
+                AppOpen::Forwarded {
+                    end: ForwardEnd::NotReady { .. },
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+        assert!(
+            fired.lock().unwrap().is_empty(),
+            "a banner that was not this listener readied anyway"
+        );
+        let pid = wait_pid(&bin.join("pf-pid"));
+        assert_reaped(pid);
+        assert_connect_refused(pinned);
+    }
+
+    /// kubectl's own early failure — a nonzero exit before any banner — is the child's
+    /// own end, never a ready fact, never a stop; its stderr was relayed like any output
+    /// and trusted for nothing.
+    #[test]
+    fn an_early_exit_is_a_failure_never_a_ready_fact() {
+        let (_dir, _ctx, _bin, access) = opened("early-fail", "127.0.0.1:1");
+        let pinned = free_loopback_port(23_000).unwrap();
+        let fired: Arc<Mutex<Vec<OpenReady>>> = Arc::default();
+        let fired_t = Arc::clone(&fired);
+        let out = access
+            .app_open(
+                "demo-prod",
+                "acme",
+                false,
+                None,
+                None,
+                Some(pinned),
+                None,
+                READY_BOUND,
+                &NullReporter,
+                &|ready: OpenReady| fired_t.lock().unwrap().push(ready),
+                &CancellationToken::new(),
+            )
+            .expect("the early-fail run failed");
+        match out {
+            AppOpen::Forwarded {
+                end: ForwardEnd::Failed { exit, .. },
+                ..
+            } => assert_eq!(exit, Some(1)),
+            other => panic!("an early exit came back as {other:?}"),
+        }
+        assert!(fired.lock().unwrap().is_empty(), "an early exit readied");
+    }
+
+    /// The child's own end AFTER readiness is its own exit — the ready fact stands, the
+    /// forward closed, and the port refuses from then on.
+    #[test]
+    fn a_post_ready_exit_is_the_childs_own_nonzero_end() {
+        let (_dir, _ctx, bin, access) = opened("exit-after-ready", "127.0.0.1:1");
+        let pinned = free_loopback_port(24_000).unwrap();
+        let fired: Arc<Mutex<Vec<OpenReady>>> = Arc::default();
+        let fired_t = Arc::clone(&fired);
+        let out = access
+            .app_open(
+                "demo-prod",
+                "acme",
+                false,
+                None,
+                None,
+                Some(pinned),
+                None,
+                READY_BOUND,
+                &NullReporter,
+                &|ready: OpenReady| fired_t.lock().unwrap().push(ready),
+                &CancellationToken::new(),
+            )
+            .expect("the post-ready run failed");
+        match out {
+            AppOpen::Forwarded {
+                local_port,
+                end: ForwardEnd::Exited { exit, .. },
+                ..
+            } => {
+                assert_eq!(local_port, pinned);
+                assert_eq!(exit, Some(7));
+            }
+            other => panic!("a post-ready exit came back as {other:?}"),
+        }
+        let fired = fired.lock().unwrap().clone();
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert_eq!(fired[0].local_port, pinned);
+        assert_reaped(wait_pid(&bin.join("pf-pid")));
+        assert_connect_refused(pinned);
+    }
+
+    /// A pin of `0` is refused before anything is probed or launched, and a full probe
+    /// window is the typed refusal — never a guess, never a made-up port.
+    #[test]
+    fn a_zero_pin_and_a_full_window_refuse_before_anything_is_launched() {
+        let (_dir, _ctx, bin, access) = opened("serve", "127.0.0.1:1");
+        let got = access
+            .app_open(
+                "demo-prod",
+                "acme",
+                false,
+                None,
+                None,
+                Some(0),
+                None,
+                READY_BOUND,
+                &NullReporter,
+                &|_: OpenReady| unreachable!("a refused run never readies"),
+                &CancellationToken::new(),
+            )
+            .expect("a refusal is never an error");
+        assert!(
+            matches!(
+                got,
+                AppOpen::Refused {
+                    why: NoOpenRead::LocalPortZero
+                }
+            ),
+            "{got:?}"
+        );
+        // The whole window busy: hold LOCAL_PORT_PROBES consecutive ports and pin the
+        // window's start.
+        let start = free_loopback_port(25_000).unwrap();
+        let mut held = Vec::new();
+        for offset in 0..LOCAL_PORT_PROBES {
+            held.push(TcpListener::bind(("127.0.0.1", start + offset)).expect("hold the window"));
+        }
+        let got = access
+            .app_open(
+                "demo-prod",
+                "acme",
+                false,
+                None,
+                None,
+                Some(start),
+                None,
+                READY_BOUND,
+                &NullReporter,
+                &|_: OpenReady| unreachable!("a refused run never readies"),
+                &CancellationToken::new(),
+            )
+            .expect("a refusal is never an error");
+        match got {
+            AppOpen::Refused {
+                why:
+                    NoOpenRead::NoFreeLocalPort {
+                        start: got_start,
+                        tried,
+                    },
+            } => {
+                assert_eq!(got_start, start);
+                assert_eq!(tried, LOCAL_PORT_PROBES);
+            }
+            other => panic!("a full window came back as {other:?}"),
+        }
+        drop(held);
+        // Nothing was launched by either refusal: the shim dumps its argv in the
+        // port-forward branch ALONE, and the dump is absent.
+        assert!(
+            !bin.join("pf-argv").exists(),
+            "a refused run launched a port-forward child"
+        );
+    }
+
+    /// The health gate through the full operation: a not-Healthy registration refuses
+    /// with the observed facts and launches NOTHING; the SAME registration with the
+    /// acknowledgment of exactly the observed pair runs to a real forward — the CLI's
+    /// "Continue anyway?" as a typed round-trip, ending in the cancel's Stop.
+    #[test]
+    fn an_unhealthy_registration_refuses_until_its_ack_matches_and_then_forwards() {
+        let (_dir, _ctx, bin, access) = opened("serve", "127.0.0.1:1");
+        let pinned = free_loopback_port(26_000).unwrap();
+        // No acknowledgment: refused with exactly the observed pair, childless.
+        let got = access
+            .app_open(
+                "sick",
+                "acme",
+                false,
+                None,
+                None,
+                Some(pinned),
+                None,
+                READY_BOUND,
+                &NullReporter,
+                &|_: OpenReady| unreachable!("a refused run never readies"),
+                &CancellationToken::new(),
+            )
+            .expect("a refusal is never an error");
+        assert_eq!(
+            got,
+            AppOpen::Refused {
+                why: NoOpenRead::Unhealthy {
+                    sync: Some("Synced".into()),
+                    health: Some("Progressing".into()),
+                }
+            },
+            "{got:?}"
+        );
+        assert!(
+            !bin.join("pf-argv").exists(),
+            "a refused run launched a port-forward child"
+        );
+        // An ack of something else (an out-of-date pair) is refused again — the ack is
+        // rechecked against the fresh GET, childless again.
+        let stale = crate::apps::UnhealthyAck {
+            sync: Some("OutOfSync".into()),
+            health: Some("Progressing".into()),
+        };
+        let got = access
+            .app_open(
+                "sick",
+                "acme",
+                false,
+                None,
+                None,
+                Some(pinned),
+                Some(&stale),
+                READY_BOUND,
+                &NullReporter,
+                &|_: OpenReady| unreachable!("a refused run never readies"),
+                &CancellationToken::new(),
+            )
+            .expect("a refusal is never an error");
+        assert!(
+            matches!(
+                got,
+                AppOpen::Refused {
+                    why: NoOpenRead::Unhealthy { .. }
+                }
+            ),
+            "{got:?}"
+        );
+        assert!(
+            !bin.join("pf-argv").exists(),
+            "a stale ack launched a child"
+        );
+        // The matching acknowledgment: the SAME registration now runs to a real forward —
+        // readied once, stopped by the cancel, the port refused after.
+        let ack = crate::apps::UnhealthyAck {
+            sync: Some("Synced".into()),
+            health: Some("Progressing".into()),
+        };
+        let fired: Arc<Mutex<Vec<OpenReady>>> = Arc::default();
+        let fired_t = Arc::clone(&fired);
+        let (outcome_tx, outcome_rx) = mpsc::channel();
+        let cancel = CancellationToken::new();
+        let access_t = access.clone();
+        let cancel_t = cancel.clone();
+        let runner = std::thread::spawn(move || {
+            let _ = outcome_tx.send(access_t.app_open(
+                "sick",
+                "acme",
+                false,
+                None,
+                None,
+                Some(pinned),
+                Some(&ack),
+                READY_BOUND,
+                &NullReporter,
+                &|ready: OpenReady| fired_t.lock().unwrap().push(ready),
+                &cancel_t,
+            ));
+        });
+        for _ in 0..2_000 {
+            if !fired.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let fired = fired.lock().unwrap().clone();
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert_eq!(fired[0].local_port, pinned);
+        cancel.cancel();
+        let out = outcome_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("the stop never returned")
+            .expect("the acked forward failed");
+        assert!(
+            matches!(
+                out,
+                AppOpen::Forwarded {
+                    end: ForwardEnd::Stopped { .. },
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+        runner.join().unwrap();
+        let pid = wait_pid(&bin.join("pf-pid"));
+        assert_reaped(pid);
+        assert_connect_refused(pinned);
+    }
+
+    /// The resolution's missing-registration refusal launches nothing through the full
+    /// operation: the GET answered NotFound, and the port-forward branch never ran.
+    #[test]
+    fn a_missing_registration_launches_no_child() {
+        let (_dir, _ctx, bin, access) = opened("serve", "127.0.0.1:1");
+        let pinned = free_loopback_port(27_000).unwrap();
+        let got = access
+            .app_open(
+                "absent",
+                "acme",
+                false,
+                None,
+                None,
+                Some(pinned),
+                None,
+                READY_BOUND,
+                &NullReporter,
+                &|_: OpenReady| unreachable!("a refused run never readies"),
+                &CancellationToken::new(),
+            )
+            .expect("a refusal is never an error");
+        assert!(
+            matches!(
+                got,
+                AppOpen::Refused {
+                    why: NoOpenRead::Missing
+                }
+            ),
+            "{got:?}"
+        );
+        assert!(
+            !bin.join("pf-argv").exists(),
+            "a refused run launched a port-forward child"
         );
     }
 }
