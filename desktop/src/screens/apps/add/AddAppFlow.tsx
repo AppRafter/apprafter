@@ -29,8 +29,12 @@
 // PlanConfirm/startPlan away path words the same results honestly for a screen that went
 // entirely (ipc/plans.ts `awayLineOfResult`).
 //
-// The local Generate mount (`generate`) is a typed point for WI-1089's scaffold command
-// surface: absent today, so the wizard shows no Generate at all — never a stand-in.
+// The local Generate mount (`generate`) is the real native generator's entry
+// (WI-1089/WI-1091): the wizard asks it with the exact selected folder and a ONE-USE
+// reinspection callback bound to that selection — a confirmed write (a partial result
+// included) may call it once to ask the form's existing port for a fresh read of the
+// same folder and remote. Absent, the wizard shows no Generate at all — never a
+// stand-in.
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { Button } from '../../../components/Button';
 import { ErrorPanel } from '../../../components/ErrorPanel';
@@ -55,6 +59,7 @@ import { AddAppWizard } from './AddAppWizard';
 import type {
   AddAppReviewArgs,
   AppProject,
+  GenerateEntry,
   ManifestUnavailableWhy,
   ManifestUnreadableWhy,
   SourceInspect,
@@ -88,10 +93,14 @@ export interface AddAppFlowProps {
    */
   readonly prepare?: ((form: AppAddForm) => Promise<OpId>) | undefined;
   /**
-   * The local Generate mount: WI-1089's scaffold command surface, once that command
-   * exists. Absent, the wizard offers no Generate — the frame invents no fallback.
+   * The local Generate mount: the real native generator's entry (WI-1089/WI-1091 plug it
+   * in), asked with the wizard's exact selected folder and the ONE-USE reinspection
+   * callback bound to that selection — a confirmed write (a partial result included)
+   * asks the form's existing port for one fresh read of the same folder and remote;
+   * a dismissal with no write calls nothing. Absent, the wizard offers no Generate —
+   * the frame invents no fallback.
    */
-  readonly generate?: ((path: string) => void) | undefined;
+  readonly generate?: GenerateEntry | undefined;
   readonly onClose: () => void;
 }
 

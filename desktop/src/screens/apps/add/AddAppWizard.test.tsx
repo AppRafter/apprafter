@@ -17,6 +17,7 @@ import { sourceInspectOf } from './adapter';
 import type {
   CheckoutFacts,
   CheckoutRead,
+  GenerateEntry,
   ManifestRead,
   SourceInspect,
   SourceInspectAsk,
@@ -144,10 +145,7 @@ const PARTIAL_WIRE = (facts: CheckoutFacts): AddSourceRead => ({
   manifest: { unavailable: { kind: 'no_cue' } },
 });
 
-const renderWizard = (
-  inspect: SourceInspect,
-  over: { onGenerate?: (path: string) => void } = {},
-) => {
+const renderWizard = (inspect: SourceInspect, over: { onGenerate?: GenerateEntry } = {}) => {
   const onReview = mock();
   const onClose = mock();
   const { unmount } = render(
@@ -748,5 +746,217 @@ describe('the local branch — the real adapter over partial wire answers', () =
     // The manifest half lands too: the namespace waits on the Registration step.
     await user.click(screen.getByRole('button', { name: 'Continue' }));
     expect(field('Destination namespace').value).toBe('team-x');
+  });
+});
+
+describe('the generate return — the one-use reinspection callback (WI-1092)', () => {
+  /** A realistic WI-1081 wire answer whose manifest half is genuinely missing. */
+  const MISSING_WIRE = (facts: CheckoutFacts): AddSourceRead => ({
+    git: { suggestion: { ...facts } },
+    manifest: { read: { kind: 'missing' } },
+  });
+  /** The wire answer after a real write: Git facts beside an observed namespace and envs. */
+  const GENERATED_WIRE = (facts: CheckoutFacts): AddSourceRead => ({
+    git: { suggestion: { ...facts } },
+    manifest: { read: { kind: 'facts', namespace: 'team-x', environments: ['prod', 'staging'] } },
+  });
+
+  /** An owner entry that keeps every one-use callback it was handed, for the test to fire. */
+  const entryCapturing = () => {
+    const fired: (() => void)[] = [];
+    const onGenerate = mock((_path: string, reinspect: () => void) => {
+      fired.push(reinspect);
+    });
+    return { onGenerate, fired };
+  };
+
+  test('a confirmed write asks ONE fresh read of the exact folder and remote; observed facts land, hand-edited fields stand, nothing registers', async () => {
+    const wires = wireHarness();
+    wires.answerWith(41, MISSING_WIRE(FACTS_A));
+    const fresh = wires.defer(42);
+    const { onGenerate, fired } = entryCapturing();
+    const { user, onReview } = renderWizard(wires.inspect, { onGenerate });
+    await goLocal(user);
+    // The named remote belongs to the exact selection: the re-read must ask it again.
+    await user.type(field('Git remote'), 'upstream');
+    await user.tab();
+    await chooseFolder(user, '/repo/a');
+    await waitFor(() => expect(field('Revision').value).toBe(FACTS_A.revision));
+    expect(
+      screen.getByText('No manifest here: the folder holds no apprafter manifest to read.'),
+    ).toBeDefined();
+    // One Git field is the operator's word: no re-read may take it back.
+    await user.clear(field('Revision'));
+    await user.type(field('Revision'), 'my-hand-branch');
+    // Generate hands the exact folder and the one-use callback — and reads nothing yet.
+    await user.click(screen.getByRole('button', { name: 'Generate the manifest' }));
+    expect(onGenerate).toHaveBeenCalledTimes(1);
+    expect(onGenerate.mock.calls[0]?.[0]).toBe('/repo/a');
+    expect(fired).toHaveLength(1);
+    expect(wires.calls).toEqual([{ path: '/repo/a', remote: 'upstream', readId: 41 }]);
+    // A dismissal with no write calls nothing — there is no re-read on its own.
+    // The write is confirmed: exactly ONE new read, same folder, same named remote.
+    await act(async () => {
+      fired[0]?.();
+    });
+    expect(wires.calls).toEqual([
+      { path: '/repo/a', remote: 'upstream', readId: 41 },
+      { path: '/repo/a', remote: 'upstream', readId: 42 },
+    ]);
+    // One use: a second call asks for nothing.
+    await act(async () => {
+      fired[0]?.();
+    });
+    expect(wires.calls).toHaveLength(2);
+    // The real-shaped answer lands whole: manifest facts beside Git's, as one read.
+    await act(async () => {
+      fresh.resolve(GENERATED_WIRE(FACTS_A));
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByText('The manifest was read: namespace team-x; environments: prod, staging.'),
+      ).toBeDefined(),
+    );
+    // Generate is over: a present manifest invites no scaffold.
+    expect(screen.queryByRole('button', { name: /generate/i })).toBeNull();
+    // The operator's Git field stands over the fresh read's own facts.
+    expect(field('Revision').value).toBe('my-hand-branch');
+    // The step never moved and nothing registered on its own.
+    expect(currentStep()).toBe('Source');
+    expect(onReview).not.toHaveBeenCalled();
+    // The observed namespace and the declared environments wait on the Registration step.
+    await user.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(() => expect(field('Destination namespace').value).toBe('team-x'));
+    expect(screen.getByRole('radio', { name: 'staging' })).toBeDefined();
+    expect(onReview).not.toHaveBeenCalled();
+  });
+
+  test('an earlier callback cannot re-read after the selection moved away and back (A→B→A)', async () => {
+    const wires = wireHarness();
+    const first = wires.defer(41);
+    const second = wires.defer(42);
+    wires.answerWith(43, MISSING_WIRE(FACTS_A));
+    const { onGenerate, fired } = entryCapturing();
+    const { user } = renderWizard(wires.inspect, { onGenerate });
+    await goLocal(user);
+    await chooseFolder(user, '/repo/a');
+    // A answers missing: the operator presses Generate, the callback arms for A's read.
+    await act(async () => {
+      first.resolve(MISSING_WIRE(FACTS_A));
+    });
+    await user.click(await screen.findByRole('button', { name: 'Generate the manifest' }));
+    expect(wires.calls).toEqual([{ path: '/repo/a', remote: null, readId: 41 }]);
+    // The operator moves to B, whose read answers…
+    await chooseFolder(user, '/repo/b');
+    await act(async () => {
+      second.resolve(MISSING_WIRE(FACTS_B));
+    });
+    await waitFor(() => expect(field('Repository URL').value).toBe(FACTS_B.repoUrl));
+    // …and back to A: a fresh read of A answers (43) — a new generation either way.
+    await chooseFolder(user, '/repo/a');
+    await waitFor(() => expect(field('Repository URL').value).toBe(FACTS_A.repoUrl));
+    expect(wires.calls).toHaveLength(3);
+    // The callback armed for the first A is retired: firing it re-reads nothing…
+    await act(async () => {
+      fired[0]?.();
+    });
+    expect(wires.calls).toHaveLength(3);
+    // …twice — one use, spent; what shows is the current read's, never a stale one.
+    await act(async () => {
+      fired[0]?.();
+    });
+    expect(wires.calls).toHaveLength(3);
+    expect(field('Repository URL').value).toBe(FACTS_A.repoUrl);
+  });
+
+  test('a named-remote change retires the armed callback: no re-read, the newer read stands', async () => {
+    const wires = wireHarness();
+    wires.answerWith(41, MISSING_WIRE(FACTS_A));
+    const second = wires.defer(42);
+    const { onGenerate, fired } = entryCapturing();
+    const { user } = renderWizard(wires.inspect, { onGenerate });
+    await goLocal(user);
+    await chooseFolder(user, '/repo/a');
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Generate the manifest' })).toBeDefined(),
+    );
+    await user.click(screen.getByRole('button', { name: 'Generate the manifest' }));
+    expect(wires.calls).toEqual([{ path: '/repo/a', remote: null, readId: 41 }]);
+    // The named remote changes: the armed selection is over, and leaving the field
+    // starts the newer read with the remote named.
+    await user.clear(field('Git remote'));
+    await user.type(field('Git remote'), 'upstream');
+    await user.tab();
+    await waitFor(() => expect(wires.calls).toHaveLength(2));
+    await act(async () => {
+      fired[0]?.();
+    });
+    expect(wires.calls).toEqual([
+      { path: '/repo/a', remote: null, readId: 41 },
+      { path: '/repo/a', remote: 'upstream', readId: 42 },
+    ]);
+    // The newer read answers and lands; the retired callback contributed nothing.
+    await act(async () => {
+      second.resolve(MISSING_WIRE(FACTS_B));
+    });
+    await waitFor(() => expect(field('Repository URL').value).toBe(FACTS_B.repoUrl));
+  });
+
+  test('a callback outliving the mount re-reads nothing', async () => {
+    const wires = wireHarness();
+    wires.answerWith(41, MISSING_WIRE(FACTS_A));
+    const { onGenerate, fired } = entryCapturing();
+    const { user, unmount } = renderWizard(wires.inspect, { onGenerate });
+    await goLocal(user);
+    await chooseFolder(user, '/repo/a');
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Generate the manifest' })).toBeDefined(),
+    );
+    await user.click(screen.getByRole('button', { name: 'Generate the manifest' }));
+    unmount();
+    // The late confirmed write arrives to a gone form: no read, no dispatch of any kind.
+    await act(async () => {
+      fired[0]?.();
+    });
+    expect(wires.calls).toEqual([{ path: '/repo/a', remote: null, readId: 41 }]);
+  });
+
+  test('a frame held still (busy) refuses the one call; a spent callback stays spent', async () => {
+    const wires = wireHarness();
+    wires.answerWith(41, MISSING_WIRE(FACTS_A));
+    const { onGenerate, fired } = entryCapturing();
+    const onReview = mock();
+    const onClose = mock();
+    const wizard = (busy: boolean) => (
+      <AddAppWizard
+        target="fixture-prod"
+        inspect={wires.inspect}
+        onGenerate={onGenerate}
+        onReview={onReview}
+        busy={busy}
+        onClose={onClose}
+      />
+    );
+    const { rerender } = render(wizard(false));
+    const user = userEvent.setup();
+    await goLocal(user);
+    await chooseFolder(user, '/repo/a');
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Generate the manifest' })).toBeDefined(),
+    );
+    await user.click(screen.getByRole('button', { name: 'Generate the manifest' }));
+    expect(wires.calls).toEqual([{ path: '/repo/a', remote: null, readId: 41 }]);
+    // The review's work holds the frame: the one call lands nowhere…
+    rerender(wizard(true));
+    await act(async () => {
+      fired[0]?.();
+    });
+    expect(wires.calls).toEqual([{ path: '/repo/a', remote: null, readId: 41 }]);
+    // …and the callback stays spent once the frame moves again.
+    rerender(wizard(false));
+    await act(async () => {
+      fired[0]?.();
+    });
+    expect(wires.calls).toEqual([{ path: '/repo/a', remote: null, readId: 41 }]);
   });
 });

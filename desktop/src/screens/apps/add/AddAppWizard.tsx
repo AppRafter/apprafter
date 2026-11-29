@@ -15,12 +15,18 @@
 // (`state.ts`), so an answer that arrives after — the cancelled native read's
 // rejection included — lands nowhere. A read never blocks the form, and the form's
 // text is never transport state — the review's arguments are built at the press, once.
-// The optional `onGenerate` is the owner's actual native generator: the wizard exposes
-// it only on a genuinely `missing` manifest verdict and invents no fallback of its own.
+// The optional `onGenerate` is the owner's actual native generator entry: the wizard
+// exposes it only on a genuinely `missing` manifest verdict and invents no fallback of
+// its own. With the folder it hands a ONE-USE reinspection callback bound to that exact
+// selection, so a confirmed write (the generator's own verdict) can ask the form's one
+// port for a fresh read of the same folder and remote — through the existing inspect
+// path, under the same generations; a retired selection, a gone mount or a frame held
+// still re-reads nothing (WI-1092). Nothing here writes or registers by itself.
 import { useEffect, useReducer, useRef } from 'react';
 import { Wizard } from '../../../components/Wizard';
 import {
   type AddAppReviewArgs,
+  type GenerateEntry,
   repoUrlProblem,
   reviewArgsOf,
   revisionProblem,
@@ -40,12 +46,14 @@ export interface AddAppWizardProps {
   /** The owner's checkout read (the real client's, or a test's); the wizard's only capability. */
   readonly inspect: SourceInspect;
   /**
-   * The owner's actual native generator, when one exists: asked with THIS wizard's
-   * exact currently selected folder, and offered ONLY on a genuinely `missing`
-   * manifest verdict — never on an unreadable manifest, a failed read or a present
-   * package. Absent, the wizard shows no Generate at all.
+   * The owner's actual native generator entry, when one exists: asked with THIS wizard's
+   * exact currently selected folder and the ONE-USE reinspection callback bound to that
+   * selection (a confirmed write asks the form's existing port for one fresh read of the
+   * same folder and remote) — and offered ONLY on a genuinely `missing` manifest verdict
+   * — never on an unreadable manifest, a failed read or a present package. Absent, the
+   * wizard shows no Generate at all.
    */
-  readonly onGenerate?: ((path: string) => void) | undefined;
+  readonly onGenerate?: GenerateEntry | undefined;
   /** Asked on each Review press with exactly the editable arguments; never by anything else. */
   readonly onReview: (args: AddAppReviewArgs) => void;
   /**
@@ -92,6 +100,13 @@ export function AddAppWizard({
       if (live !== null) live.cancel();
     };
   }, []);
+  // The frame-held-still mirror (`busy`): while the owner's review work runs, nothing —
+  // a late generate result included — starts a read behind the review's back. The effect
+  // keeps the mirror true to the latest prop the one-use callback below can see.
+  const busyRef = useRef(busy);
+  useEffect(() => {
+    busyRef.current = busy;
+  }, [busy]);
 
   /** Ask the port once; the answer's generation decides whether it lands. */
   const runInspect = (path: string) => {
@@ -123,6 +138,29 @@ export function AddAppWizard({
         dispatch({ type: 'inspectFailed', path: asked, generation: gen });
       },
     );
+  };
+
+  /**
+   * The ONE-USE reinspection callback a Generate press hands its owner: a confirmed
+   * write (the generator's own verdict — a partial result included) may call it once to
+   * ask this form's existing port for one fresh read of the exact folder and remote the
+   * live read answered for. The call is bound to the selection of its press — the
+   * generation is captured here and checked at the call — so a retired selection (the
+   * folder or the named remote edited, A→B→A included, a source switch, a newer read),
+   * a mount that went away, or a frame held still makes the one call land nowhere: no
+   * re-read, no stale facts, and only ever this one call that could ask. The read goes
+   * through `runInspect` — the same owned ask path as every other read, its answer
+   * landing under the generations it raises; nothing advances, nothing registers.
+   */
+  const makeReinspect = (folder: string): (() => void) => {
+    const armedAt = generation.current;
+    let spent = false;
+    return () => {
+      if (spent) return;
+      spent = true;
+      if (!alive.current || busyRef.current || generation.current !== armedAt) return;
+      runInspect(folder);
+    };
   };
 
   const onKind = (kind: SourceKind) => {
@@ -240,10 +278,12 @@ export function AddAppWizard({
           onLeaveLocalPath={onLeaveLocalPath}
           onRetryInspect={() => runInspect(draft.localPath)}
           onProbe={(value) => dispatch({ type: 'gitProbe', value })}
-          // The folder rides with the ask: the owner receives THIS wizard's exact
-          // selection, never an unbound action — the step calls it with the path the
-          // live read answered for (retirement guarantees it is the current one).
-          onGenerate={onGenerate}
+          // The folder rides with the ask, and so does the ONE-USE reinspection callback
+          // minted at THIS press: the owner receives THIS wizard's exact selection and a
+          // callback bound to it — never an unbound action.
+          onGenerate={
+            onGenerate === undefined ? undefined : (path) => onGenerate(path, makeReinspect(path))
+          }
         />
       ) : (
         <RegistrationStep

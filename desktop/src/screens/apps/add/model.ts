@@ -177,6 +177,20 @@ export interface SourceInspectAsk {
  */
 export type SourceInspect = (path: string, remote: string | null) => SourceInspectAsk;
 
+/**
+ * The owner's actual native generator entry (WI-1089/WI-1091 own the generator's modal,
+ * consent and results — this type is only the form's way in, not those DTOs): asked with
+ * THIS wizard's exact currently selected folder and a ONE-USE reinspection callback bound
+ * to that exact form selection. When the generator actually wrote a file (a partial
+ * result included), it may call the callback ONCE to ask the form's existing inspection
+ * port for a fresh read of the same folder and remote; a dismissal with no write calls
+ * nothing. The callback is no new capability — no additional command or permission, only
+ * today's owned `addSourceInspect` — and it answers only while its selection still is:
+ * a retired selection (folder or named remote edited — A→B→A included —, a source
+ * switch, a newer read), a gone mount or a frame held still re-reads nothing.
+ */
+export type GenerateEntry = (path: string, reinspect: () => void) => void;
+
 /** What a wizard field remembers about its text: the value, and who last set it. */
 export interface FieldDraft {
   readonly text: string;
