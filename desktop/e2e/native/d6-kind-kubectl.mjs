@@ -137,29 +137,222 @@ export function deploymentFacts(item) {
   };
 }
 
+/** Two COMPLETE subject@sha256:<64hex> references are the same image when their CANONICAL
+    SUBJECTS match — the full registry host AND repository path, not just the digest (an
+    unrelated repo serving the same bytes must never pass). The ONLY normalization is the
+    known Docker Hub host alias: docker.io and index.docker.io name ONE registry. Anything
+    incomplete is never "the same image". */
+const DOCKER_HUB_HOSTS = new Set(['docker.io', 'index.docker.io']);
+export const canonicalImageRef = (ref) => {
+  if (typeof ref !== 'string') return null;
+  const m = /^([^@\s]+)@(sha256:[0-9a-f]{64})$/.exec(ref);
+  if (m === null) return null;
+  const subject = m[1];
+  const digest = m[2];
+  // A registry host is the FIRST path segment when it looks like one (contains a dot or a
+  // port); the repository path is everything after it, kept verbatim.
+  const firstSlash = subject.indexOf('/');
+  const firstSegment = firstSlash === -1 ? '' : subject.slice(0, firstSlash);
+  const hasHost = firstSlash !== -1 && (firstSegment.includes('.') || firstSegment.includes(':'));
+  const host = hasHost ? firstSegment : null;
+  const path = hasHost ? subject.slice(firstSlash + 1) : subject;
+  const canonicalHost = host !== null && DOCKER_HUB_HOSTS.has(host) ? 'index.docker.io' : host;
+  return canonicalHost === null ? `${path}@${digest}` : `${canonicalHost}/${path}@${digest}`;
+};
+export const sameImageRef = (a, b) => {
+  const ca = canonicalImageRef(a);
+  return ca !== null && ca === canonicalImageRef(b);
+};
+
+/** The EXPECTED COMPLETE pin reference: the declaration's own repository carrying the pin
+    digest (the product pins the workload's image repository at the asked digest). Null
+    unless both parts are complete. Compare through sameImageRef (alias-normalized). */
+export const pinRefOf = (declarationImage, pinDigest) => {
+  if (
+    typeof declarationImage !== 'string' ||
+    !/^[^@\s]+@sha256:[0-9a-f]{64}$/.test(declarationImage) ||
+    typeof pinDigest !== 'string' ||
+    !/^sha256:[0-9a-f]{64}$/.test(pinDigest)
+  ) {
+    return null;
+  }
+  return `${declarationImage.replace(/@[^@]+$/, '')}@${pinDigest}`;
+};
+
+/** The CR.spec EFFECTIVE declaration image (ApplicationSpec): the CR's own environment
+    override arm when it carries one, else the base image — overrides win per key. Null
+    when neither names an image. */
+export const crEffectiveDeclarationImage = (cr) => {
+  const spec = cr?.spec ?? {};
+  const env =
+    typeof spec.environment === 'string' && spec.environment !== ''
+      ? spec.environments?.[spec.environment]
+      : undefined;
+  const overrideImage = typeof env?.image === 'string' && env.image !== '' ? env.image : null;
+  const baseImage =
+    typeof spec.base?.image === 'string' && spec.base.image !== '' ? spec.base.image : null;
+  return overrideImage ?? baseImage;
+};
+
 /** The pin annotations' facts off a named per-workload apprafter Application CR: the pin
     reference (complete subject@sha256:digest), its stamp, and the SSA Apply entry that
-    carries it (manager / subresource / apiVersion recorded, never the credential bytes). */
+    carries it. The owning entry is selected EXACTLY — manager apprafter-cli-pin, operation
+    Apply, the PRIMARY resource (no subresource), and the pin annotation's OWN key present
+    at fieldsV1['f:metadata']['f:annotations']['f:apprafter.io/image-pin']: a
+    stringified-substring match would also answer for f:apprafter.io/image-pinned-at, a
+    stray similarly-prefixed key, an exact key under a wrong parent, or an earlier
+    unrelated entry masking the true one. When no entry satisfies the full ownership, the
+    ownership facts are null and a NEAR-MISS (an Apply touching the exact pin path without
+    the exact ownership) is recorded instead — honest absence, never a dressed-up owner. */
 export function pinFacts(item) {
   if (!item || typeof item !== 'object') return null;
   const annotations = item.metadata?.annotations ?? {};
   const pin = annotations['apprafter.io/image-pin'] ?? null;
   const stamp = annotations['apprafter.io/image-pinned-at'] ?? null;
-  const applyEntries = (item.metadata?.managedFields ?? []).filter((m) => m.operation === 'Apply');
-  const annotationApply = applyEntries.find((m) =>
-    JSON.stringify(m.fieldsV1 ?? {}).includes('apprafter.io/image-pin'),
+  const pinKeyIn = (fieldsV1) => {
+    if (fieldsV1 === null || typeof fieldsV1 !== 'object') return false;
+    const metadataField = fieldsV1['f:metadata'];
+    if (metadataField === null || typeof metadataField !== 'object') return false;
+    const annotationsField = metadataField['f:annotations'];
+    if (annotationsField === null || typeof annotationsField !== 'object') return false;
+    return Object.hasOwn(annotationsField, 'f:apprafter.io/image-pin');
+  };
+  const managed = item.metadata?.managedFields ?? [];
+  const owning = managed.find(
+    (m) =>
+      m?.operation === 'Apply' &&
+      m?.manager === 'apprafter-cli-pin' &&
+      (m?.subresource ?? '') === '' &&
+      pinKeyIn(m?.fieldsV1),
   );
+  const unowned =
+    owning === undefined
+      ? (managed.find(
+          (m) =>
+            m?.operation === 'Apply' &&
+            pinKeyIn(m?.fieldsV1) &&
+            !(m?.manager === 'apprafter-cli-pin' && (m?.subresource ?? '') === ''),
+        ) ?? null)
+      : null;
   return {
     uid: item.metadata?.uid ?? null,
     resourceVersion: item.metadata?.resourceVersion ?? null,
     pin,
     pinnedAt: stamp,
     completeSubjectDigest: typeof pin === 'string' && /^[^@\s]+@sha256:[0-9a-f]{64}$/.test(pin),
-    applyManager: annotationApply?.manager ?? null,
-    // '' is the main resource (an annotation apply carries no subresource): recorded, never
-    // required non-empty — the field coverage is what the Apply entry must show.
-    applySubresource: annotationApply?.subresource ?? '',
-    applyApiVersion: annotationApply?.apiVersion ?? null,
-    applyFields: annotationApply?.fieldsV1 ?? null,
+    applyOperation: owning?.operation ?? null,
+    applyManager: owning?.manager ?? null,
+    // The selected owner's subresource, '' when the entry omits the key (main resource);
+    // null ONLY when no owning entry exists — the gate reads that absence as a failure.
+    applySubresource: owning === undefined ? null : (owning.subresource ?? ''),
+    applyApiVersion: owning?.apiVersion ?? null,
+    applyFields: owning?.fieldsV1 ?? null,
+    pinFieldPathPresent: owning !== undefined,
+    unownedPinPathApply:
+      unowned === null
+        ? null
+        : { manager: unowned.manager ?? null, subresource: unowned.subresource ?? null },
+  };
+}
+
+/** The pin-survives-reconcile verdict from RAW reads — pure, so the false-green shapes are
+    regression-testable. Everything required is OBSERVED, never echoed from inputs:
+    - the SAME Argo Application UID as the AFTER-PIN baseline, and a strictly LATER parsed
+      reconciledAt than BOTH that baseline AND the pin's own pinnedAt — resourceVersion is
+      NEVER an alternative (it moves for reasons that are not a reconcile);
+    - the named CR still carries the EXACT expected pin subject@digest (repository kept,
+      only the Docker Hub host alias normalized) with the SAME CR uid;
+    - the named Deployment still serves the expected complete pin subject with the SAME uid;
+    - the CR.spec EFFECTIVE declaration (override arm, else base) OBSERVED equal to the
+      supplied declaration image — and thus still different from the pin.
+    Returns { held: true, ...observed } | { held: false, pending: true, why } (the real
+    resync has not happened yet — keep waiting within the bound) | { held: false,
+    failed: true, why } (the reconcile ran and a required fact broke — definitive). */
+export function pinHoldVerdict({
+  argo,
+  argoBaseline,
+  cr,
+  deployment,
+  declarationImage,
+  pinDigest,
+  pinnedAt,
+  crUid,
+  depUid,
+}) {
+  const fail = (why) => ({ held: false, failed: true, why });
+  const argoUid = argo?.metadata?.uid ?? null;
+  if (argoUid === null || argoUid !== argoBaseline?.uid) {
+    return fail(
+      `the Argo Application uid changed or is missing (${argoUid} vs baseline ${argoBaseline?.uid ?? null})`,
+    );
+  }
+  const reconciledAt =
+    typeof argo?.status?.reconciledAt === 'string' ? argo.status.reconciledAt : null;
+  const baselineAt =
+    typeof argoBaseline?.reconciledAt === 'string' ? argoBaseline.reconciledAt : null;
+  const pinnedMs = typeof pinnedAt === 'string' ? Date.parse(pinnedAt) : Number.NaN;
+  const baselineMs = typeof baselineAt === 'string' ? Date.parse(baselineAt) : Number.NaN;
+  const reconciledMs = typeof reconciledAt === 'string' ? Date.parse(reconciledAt) : Number.NaN;
+  if (
+    !Number.isFinite(pinnedMs) ||
+    !Number.isFinite(baselineMs) ||
+    !Number.isFinite(reconciledMs)
+  ) {
+    return fail(
+      `unparsable clocks (reconciledAt=${reconciledAt}, baseline=${baselineAt}, pinnedAt=${pinnedAt})`,
+    );
+  }
+  const reconciled = reconciledMs > baselineMs && reconciledMs > pinnedMs;
+  const expectedPinRef = pinRefOf(declarationImage, pinDigest);
+  const facts = pinFacts(cr);
+  const depFacts = deploymentFacts(deployment);
+  const declaration = crEffectiveDeclarationImage(cr);
+  const declarationOk = sameImageRef(declaration, declarationImage);
+  const pinOk =
+    facts?.pin !== null &&
+    facts?.pin !== undefined &&
+    facts.completeSubjectDigest === true &&
+    sameImageRef(facts.pin, expectedPinRef);
+  const crUidOk = facts?.uid !== null && facts?.uid !== undefined && facts.uid === crUid;
+  const depOk =
+    depFacts?.image !== null &&
+    depFacts?.image !== undefined &&
+    sameImageRef(depFacts.image, expectedPinRef) &&
+    depFacts.uid === depUid;
+  if (!reconciled) {
+    return {
+      held: false,
+      pending: true,
+      why: `no reconcile past the baseline and the pin yet (reconciledAt=${reconciledAt}, baseline=${baselineAt}, pinnedAt=${pinnedAt})`,
+    };
+  }
+  if (!declarationOk) {
+    return fail(
+      `the CR.spec effective declaration is not the declaration image (observed: ${declaration ?? 'null'})`,
+    );
+  }
+  if (!pinOk) {
+    return fail(
+      `the CR no longer carries the expected pin subject@digest (observed: ${facts?.pin ?? 'null'}, expected: ${expectedPinRef ?? 'null'})`,
+    );
+  }
+  if (!crUidOk) {
+    return fail(`the pinned CR uid changed (${facts?.uid} vs ${crUid})`);
+  }
+  if (!depOk) {
+    return fail(
+      `the Deployment does not serve the expected pin subject with the same uid (image: ${depFacts?.image ?? 'null'}, uid: ${depFacts?.uid} vs ${depUid})`,
+    );
+  }
+  return {
+    held: true,
+    reconciledAt,
+    baselineReconciledAt: baselineAt,
+    pinnedAt,
+    pin: facts.pin,
+    image: depFacts.image,
+    declaration,
+    uids: { argo: argoUid, cr: facts.uid, deployment: depFacts.uid },
+    applyManager: facts.applyManager,
   };
 }

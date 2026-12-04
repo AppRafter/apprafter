@@ -9,7 +9,15 @@
 // content, never key/cert bytes. Imported standalone it does nothing.
 import fs from 'node:fs';
 import path from 'node:path';
-import { deploymentFacts, isLoopbackServer, kubectlRead } from './d6-kind-kubectl.mjs';
+import {
+  deploymentFacts,
+  getNamedApprafterApplication,
+  getNamedDeployment,
+  isLoopbackServer,
+  kubectlRead,
+  listArgoApplications,
+  sameImageRef,
+} from './d6-kind-kubectl.mjs';
 import { onPath } from './native-session.mjs';
 
 const HERE = import.meta.dirname;
@@ -557,9 +565,8 @@ export async function preflight(inputs, results) {
   const selectedFacts = selected.ok ? deploymentFacts(selected.value) : null;
   const selectedOk =
     selected.ok &&
-    selectedFacts !== null &&
-    selectedFacts.image === inputs.declarationImage &&
-    selectedFacts.completeSubjectDigest;
+    selectedFacts?.completeSubjectDigest === true &&
+    sameImageRef(selectedFacts?.image ?? null, inputs.declarationImage);
   results.fixtureChecks.push({
     name: `primary selected workload ${inputs.workload} serves the declaration image`,
     ok: selectedOk,

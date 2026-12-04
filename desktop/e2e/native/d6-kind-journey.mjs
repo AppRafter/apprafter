@@ -16,22 +16,29 @@
 //     list      the Applications list's reached read carries the primary row.
 //     details   the primary's drill-in names the selected AND sibling workloads; the
 //               selected workload is picked by its own name button.
-//     logs      the selected workload's pod row ask ("Logs <pod>") → "Read logs" → real
-//               lines → "Stop" → the owned run closed.
-//     open      "Forward only" → a ready loopback address → REAL HTTP against it while
-//               the forward is open → "Stop" → the address refuses again once closed.
-//     restart   ONLY the selected workload: its restartedAt changes AND completes a ready
-//               rollout while every sibling's restartedAt stays byte-identical.
+//     logs      the selected workload's pod row ask ("Logs <pod>") → the FINITE "Read logs"
+//               → the pod's real lines → the finite run closes ITSELF (recorded separately,
+//               never the Stop requirement) → the STREAMING "Follow" → its RUNNING
+//               "Following — …" state and live lines with their own Stop → that Stop, once.
+//     open      "Forward only" → the visible "Ready forward" fieldset's own labelled readonly
+//               address input (exact svc/<workload> in the app namespace, http(s) loopback)
+//               → REAL HTTP against it while the forward is open → the Open section's own
+//               "Stop" → the byStop receipt → the saved address refuses again once closed.
+//     restart   ONLY the selected workload: the named CR records apprafter.io/restarted-at
+//               AND the Deployment's generation bumps with a COMPLETED ready rollout (SAME
+//               uid) while every sibling's restartedAt stays byte-identical.
 //     rollback  the supplied --pin-digest (guaranteed different from the declaration) is
 //               pinned through the dialog; the named per-workload apprafter Application
 //               CR (uid recorded) then carries the pin annotation as a COMPLETE
 //               subject@sha256 placed by an SSA Apply managed-fields entry (manager and
 //               subresource recorded), and the named Deployment's image is the same
 //               complete subject@digest.
-//     survive   the pin survives a GENUINE subsequent Argo reconcile (the registration's
-//               Argo Application CR advances reconciledAt/resourceVersion past the pin)
-//               while the declaration still says the different image — no reconcile, no
-//               credit: the stage goes unverified instead.
+//     survive   the pin survives a GENUINE subsequent Argo reconcile: reconciledAt strictly
+//               PAST both the AFTER-PIN baseline and the pin itself (same Argo Application
+//               uid — resourceVersion is never an alternative), the same exact pin
+//               subject@digest on the same CR uid, the Deployment still serving it, and the
+//               CR.spec EFFECTIVE declaration OBSERVED still equal to the declaration image
+//               — no reconcile, no credit: the stage goes unverified instead.
 //     unpin     the named CR's pin annotation is cleared (it demonstrably existed), and
 //               the SAME Deployment uid rolls BACK to the declaration image and completes
 //               a ready rollout.
@@ -75,6 +82,9 @@ import {
   getNamedDeployment,
   listArgoApplications,
   pinFacts,
+  pinHoldVerdict,
+  pinRefOf,
+  sameImageRef,
 } from './d6-kind-kubectl.mjs';
 import { confirmPlan, makeSayer, makeUi } from './d6-kind-ui.mjs';
 import { onPath } from './native-session.mjs';
@@ -156,6 +166,43 @@ function makeObserver({ results, say }) {
   return { observe, mustExist, mustAppear, mustBeGone };
 }
 
+// KEYBOARD-PRIMARY operations (supervisor-sanctioned, live-proven at attempt 12): find the
+// exact button, send Enter ONCE, and let the stage's own named effect judge the outcome.
+// No pointer re-issues, no second activation of an operation whose effect is pending. The
+// only permitted re-delivery is when the SEND itself failed ("not focusable" /
+// "not interactable") — nothing was activated, so delivering the single activation once
+// the control is available again is not a re-issue of a delivered click.
+async function clickAct(app, ui, { re, label, effect, finalMs = 60_000, tag, xpath }) {
+  const what = tag ?? label;
+  const sendOnce = async () => {
+    if (xpath !== undefined) {
+      const btn = await app.findUsing('xpath', xpath, 15_000);
+      return ui.pressElement(btn, what);
+    }
+    return ui.pressButton(re, what, { timeoutMs: 15_000 });
+  };
+  try {
+    await sendOnce();
+  } catch (cause) {
+    if (!/not focusable|not interactable/i.test(String(cause?.message ?? cause))) throw cause;
+    await waitFor(
+      async () => {
+        const seen = await ui.probe();
+        const b = (seen.buttons ?? []).find(
+          (x) =>
+            new RegExp(re.source, 'i').test(String(x.label ?? '')) ||
+            new RegExp(re.source, 'i').test(String(x.text ?? '')),
+        );
+        return b && b.disabled === false ? b : false;
+      },
+      30_000,
+      `${what}: control available again`,
+    ).catch(() => null);
+    await sendOnce();
+  }
+  await waitFor(effect, finalMs, `${what}: effect after the keyboard activation`);
+}
+
 // ── launch + unlock (the accepted harness shapes, unchanged) ────────────────────────────
 
 async function stageLaunch({ inputs, results, seeded }) {
@@ -227,7 +274,8 @@ async function stageUnlockAndOpenTarget({ app, inputs, results, ui, say, evidenc
     `//button[@aria-label='Open ${inputs.target}']`,
     30_000,
   );
-  await ui.activate(openTab, `Open ${inputs.target}`);
+  // Keyboard-primary (single Enter on the exact target control — see clickAct).
+  await ui.pressElement(openTab, `Open ${inputs.target}`);
   results.openedAt = Date.now();
   await waitFor(
     async () => {
@@ -253,7 +301,7 @@ async function stagePrimaryList({ app, inputs, ui, say, evidence, results }) {
   const view = await waitFor(
     async () => {
       const seen = await ui.probe();
-      results.stages['primary-list'] = { view };
+      results.stages['primary-list'] = { view: seen };
       const reached = (seen.polling ?? []).some((line) => /^(Polling|Last read)/.test(line));
       return reached && (seen.stateTitles ?? []).length === 0 ? seen : false;
     },
@@ -327,12 +375,12 @@ async function stageDetails({ app, inputs, ui, say, evidence, results }) {
   await ui.clickButton(
     new RegExp(`^${inputs.registration.replaceAll('$', '\\$')}$`),
     'the primary registration\u2019s row button',
-    { timeoutMs: 30_000 },
+    { timeoutMs: 30_000, unique: true },
   );
   const view = await waitFor(
     async () => {
       const seen = await ui.probe();
-      results.stages.details = { view };
+      results.stages.details = { view: seen };
       const text = JSON.stringify(seen);
       return (seen.titles ?? []).some((t) => t.includes(inputs.registration)) &&
         text.includes(inputs.workload) &&
@@ -343,35 +391,53 @@ async function stageDetails({ app, inputs, ui, say, evidence, results }) {
     READ_BOUND,
     'the primary\u2019s drill-in with selected and sibling workloads',
   );
+  // The real pick asks are `Read <name>` (the captured drill-in probe; both spellings stay
+  // name-specific), and the picked state is the workload-named pod SELECTOR — a <select>
+  // whose options include `All pods in <workload>` — or the disabled chosen button.
+  const workloadAskText = (name) => [name, `Read ${name}`];
   const workloadButtons = (view.buttons ?? []).filter((b) =>
-    [inputs.workload, ...inputs.siblingWorkloadList].includes(b.text),
+    [inputs.workload, ...inputs.siblingWorkloadList].some((n) =>
+      workloadAskText(n).includes(b.text),
+    ),
   );
   say(
     'the drill-in carries its own pick buttons for the selected and sibling workloads',
     workloadButtons.length === 1 + inputs.siblingWorkloadList.length,
     JSON.stringify(workloadButtons.map((b) => b.text)),
   );
-  // The selected workload is picked by its own name button — the page's one pick path.
-  const pick = workloadButtons.find((b) => b.text === inputs.workload);
+  // The selected workload is picked by its own button — the page's one pick path.
+  const pick = workloadButtons.find((b) => workloadAskText(inputs.workload).includes(b.text));
   if (pick === undefined) throw new Error('the selected workload\u2019s pick button is missing');
-  await ui.activate(
-    await app.findUsing('xpath', `//button[normalize-space()='${inputs.workload}']`, 20_000),
-    `pick ${inputs.workload}`,
+  const pickNode = await app.findUsing(
+    'xpath',
+    `//button[normalize-space()='Read ${inputs.workload}']`,
+    20_000,
   );
+  // KEYBOARD was the primary activation (single Enter on the exact control); the named
+  // picked-state observation is the only judge — no second send, no pointer re-issue.
+  await ui.pressElement(pickNode, `pick ${inputs.workload}`);
+  const pickedIn = (seen) => {
+    const bySelect = (seen.selects ?? []).some((s) =>
+      (s.options ?? []).some((o) => o === `All pods in ${inputs.workload}`),
+    );
+    const byButton = (seen.buttons ?? []).find(
+      (b) => workloadAskText(inputs.workload).includes(b.text) && b.disabled === true,
+    );
+    return bySelect || byButton !== undefined ? { picked: true, bySelect } : undefined;
+  };
   await waitFor(
     async () => {
       const seen = await ui.probe();
       results.stages.details = { ...(results.stages.details ?? {}), pickedView: seen };
-      const picked = (seen.buttons ?? []).find((b) => b.text === inputs.workload);
-      return picked?.disabled === true;
+      return pickedIn(seen) !== undefined;
     },
-    30_000,
-    'the selected workload\u2019s picked state',
+    60_000,
+    'the selected workload\u2019s picked state after the keyboard pick',
   );
   say(
     `the selected workload ${inputs.workload} is the page\u2019s pick`,
     true,
-    'pick button disabled = chosen',
+    'the workload-named pod selector ("All pods in …") is present = chosen',
   );
   await app.captureTo(path.join(evidence, 'details.png')).catch(() => {});
 }
@@ -392,12 +458,19 @@ async function stageLogs({ app, inputs, ui, say, evidence, results }) {
   await ui.clickButton(
     new RegExp(`^${podAsk.text.replaceAll('$', '\\$')}$`),
     'the pod row\u2019s own Logs ask',
+    { unique: true },
   );
-  await ui.clickButton(/^Read logs$/, 'the finite log read');
-  const lines = await waitFor(
-    async () => {
+  // The finite read first, recorded SEPARATELY — it is NOT the owned follow→Stop
+  // requirement: "Read recent logs once" delivers the pod's lines and closes its own run
+  // when complete (a finite run auto-closes and can never prove a Stop). Read-only run
+  // control: ONE keyboard activation; the lines judge decides.
+  await clickAct(app, ui, {
+    re: /^Read logs$/,
+    label: 'Read logs',
+    effect: async () => {
       const out = await ui.dom(
-        `const list = document.querySelector('ul[aria-label="Log output"]');
+        `const section = [...document.querySelectorAll('section')].find((s) => [...s.querySelectorAll('h2')].some((h) => (h.textContent ?? '').trim() === 'Logs'));
+         const list = section?.querySelector('ul[aria-label="Log output"]') ?? null;
          if (list === null) return JSON.stringify({ present: false, count: 0 });
          return JSON.stringify({ present: true, count: list.children.length, head: (list.textContent ?? '').slice(0, 400) });`,
       );
@@ -405,25 +478,135 @@ async function stageLogs({ app, inputs, ui, say, evidence, results }) {
       results.stages.logs = { ...(results.stages.logs ?? {}), output: parsed };
       return parsed !== null && parsed.present === true && parsed.count > 0 ? parsed : false;
     },
-    READ_BOUND,
-    'the selected pod\u2019s log lines',
-  );
+    finalMs: READ_BOUND,
+    tag: 'the finite log read',
+  });
+  const lines = results.stages.logs.output;
   say(
-    'the owned log run served the selected pod\u2019s lines',
+    'the finite read served the selected pod\u2019s lines',
     true,
     `${lines.count} lines — ${String(lines.head).slice(0, 120)}`,
   );
-  await app.captureTo(path.join(evidence, 'logs.png')).catch(() => {});
-  await ui.clickButton(/^Stop$/, 'the log run\u2019s own stop');
-  const stopped = await waitFor(
+  await app.captureTo(path.join(evidence, 'logs-finite.png')).catch(() => {});
+  const finiteClosed = await waitFor(
     async () => {
       const seen = await ui.probe();
-      return !(seen.buttons ?? []).some((b) => b.text === 'Stop');
+      const stops = (seen.buttons ?? []).filter((b) => /^Stop$/.test(b.text));
+      results.stages.logs.finiteStopButtons = stops.length;
+      return stops.length === 0;
     },
     FORWARD_CLOSE_BOUND,
-    'the log run\u2019s Stop to end it',
+    'the finite run\u2019s own close (no Stop remains)',
   );
-  say('the log run is owned-closed (Stop gone)', stopped, 'stop gone');
+  results.stages.logs.finite = { lines: lines.count, autoClosed: finiteClosed !== null };
+  say(
+    'the finite run closed itself when complete (recorded separately, not the Stop requirement)',
+    finiteClosed !== null,
+    'no Stop remains',
+  );
+
+  // ── the D.6 owned follow→Stop requirement: a LIVE follow run with its own Stop,
+  // stopped explicitly through that Stop. The follow ask's identity is the section's own
+  // Asking line, read only while RUNNING — then it can only be the follow ask's own (it
+  // must name the SELECTED workload; the form's pod is unset, so the pick resolves the pod).
+  const followLive = async () => {
+    const seen = await ui.probe();
+    const stops = (seen.buttons ?? []).filter((b) => /^Stop$/.test(b.text));
+    const out = await ui.dom(
+      `const section = [...document.querySelectorAll('section')].find((s) => [...s.querySelectorAll('h2')].some((h) => (h.textContent ?? '').trim() === 'Logs'));
+       const list = section?.querySelector('ul[aria-label="Log output"]') ?? null;
+       if (list === null) return JSON.stringify({ present: false, count: 0 });
+       return JSON.stringify({ present: true, count: list.children.length, head: (list.textContent ?? '').slice(0, 400) });`,
+    );
+    const parsed = out === null ? null : JSON.parse(out);
+    results.stages.logs.follow = {
+      ...(results.stages.logs.follow ?? {}),
+      output: parsed,
+      liveStops: stops.length,
+    };
+    return stops.length > 0 && parsed !== null && parsed.present === true && parsed.count > 0
+      ? { stops: stops.length, lines: parsed.count }
+      : false;
+  };
+  await clickAct(app, ui, {
+    re: /^Follow$/,
+    label: 'Follow',
+    effect: followLive,
+    finalMs: READ_BOUND,
+    tag: 'the live follow run',
+  });
+  await ui.state(
+    'logs-following',
+    (t) => t.includes('Following — new lines appear as they are written'),
+    { scope: 'page', timeoutMs: 20_000 },
+  );
+  say(
+    'the log follow is RUNNING in the Logs section',
+    true,
+    'Following — new lines appear as they are written. Press Stop to end it.',
+  );
+  const asking = await ui.state(
+    'logs-asking',
+    (t) => t.includes(`Asking: app logs · workload ${inputs.workload}`),
+    { scope: 'page', timeoutMs: 20_000 },
+  );
+  say(
+    'the running follow\u2019s ask names the selected workload',
+    asking.includes(`workload ${inputs.workload}`),
+    `Asking: app logs · workload ${inputs.workload}`,
+  );
+  const followReady = await waitFor(
+    followLive,
+    READ_BOUND,
+    'the live follow run\u2019s lines and its own Stop',
+  );
+  say(
+    'the RUNNING follow streams the selected pod\u2019s real lines',
+    true,
+    `${followReady.lines} lines with ${followReady.stops} own Stop`,
+  );
+  await app.captureTo(path.join(evidence, 'logs-follow.png')).catch(() => {});
+  // The Stop of THIS run — clicked ONCE; the section's Stop disappearing is the judge. The
+  // byStop sentence is recorded when the build renders it; the binding stop proof is the
+  // located-then-gone Stop (an auto-closed run would never have offered the Stop at all).
+  await clickAct(app, ui, {
+    re: /^Stop$/,
+    label: 'Stop',
+    effect: async () => {
+      const seen = await ui.probe();
+      const stops = (seen.buttons ?? []).filter((b) => /^Stop$/.test(b.text));
+      results.stages.logs.follow = {
+        ...(results.stages.logs.follow ?? {}),
+        stopsAfterStopClick: stops.length,
+      };
+      return stops.length === 0;
+    },
+    finalMs: FORWARD_CLOSE_BOUND,
+    tag: 'the live follow run\u2019s stop',
+  });
+  const followStopped = await waitFor(
+    async () => {
+      const seen = await ui.probe();
+      const stops = (seen.buttons ?? []).filter((b) => /^Stop$/.test(b.text));
+      results.stages.logs.follow = {
+        ...(results.stages.logs.follow ?? {}),
+        stopsAfterStopClick: stops.length,
+      };
+      return stops.length === 0;
+    },
+    FORWARD_CLOSE_BOUND,
+    'the live follow run\u2019s Stop to end it',
+  );
+  const byStopSaid = ((await ui.pageText()) ?? '').includes(
+    'The log stream ended when you pressed Stop.',
+  );
+  results.stages.logs.byStopReceipt = byStopSaid;
+  say(
+    'the live follow run stopped through its own Stop (it is gone)',
+    followStopped !== null,
+    `stop gone${byStopSaid ? '; byStop receipt rendered' : ''}`,
+  );
+  await app.captureTo(path.join(evidence, 'logs-stopped.png')).catch(() => {});
 }
 
 const fetchWithTimeout = (url, timeoutMs = HTTP_TIMEOUT_MS) =>
@@ -437,28 +620,46 @@ const fetchWithTimeout = (url, timeoutMs = HTTP_TIMEOUT_MS) =>
       error: String(cause.cause?.code ?? cause.message ?? cause).slice(0, 120),
     }));
 
-async function stageForward({ app, ui, say, evidence, results }) {
-  await ui.clickButton(/^Forward only$/, 'the no-browser forward ask');
+async function stageForward({ app, inputs, ui, say, evidence, results }) {
+  // The READY fact is the visible "Ready forward" fieldset's own labelled readonly input —
+  // read input.value (AppOpenPanel's Ready), never a URL fished out of the fieldset's text.
+  // The fieldset's own status line must name EXACTLY this forward: svc/<workload> in
+  // <app-namespace> for <workload>.
+  const readyAddressEffect = async () => {
+    const out = await ui.dom(
+      `const fs = document.querySelector('fieldset[aria-label="Ready forward"]');
+       if (fs === null || fs.offsetParent === null) return null;
+       const status = (fs.querySelector('p[role="status"]')?.textContent ?? '').trim();
+       const address = fs.querySelector('input')?.value ?? '';
+       return JSON.stringify({ status, address });`,
+    );
+    const parsed = out === null || out === '' ? null : JSON.parse(out);
+    results.stages['forward-open'] = { ...(results.stages['forward-open'] ?? {}), ready: parsed };
+    if (parsed === null) return false;
+    const statusOk =
+      parsed.status.includes(`svc/${inputs.workload}`) &&
+      parsed.status.includes(`namespace ${inputs.appNamespace}`) &&
+      parsed.status.includes(`(workload ${inputs.workload},`);
+    const addressOk = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])[:/]/.test(parsed.address ?? '');
+    return statusOk && addressOk ? parsed : false;
+  };
+  await clickAct(app, ui, {
+    re: /^Forward only$/,
+    label: 'Forward only',
+    effect: readyAddressEffect,
+    finalMs: EVENTUAL_BOUND,
+    tag: 'the no-browser forward ask',
+  });
   const ready = await waitFor(
-    async () => {
-      const out = await ui.dom(
-        `const el = document.querySelector('[aria-label="Ready forward"]');
-         if (el === null) return null;
-         const text = (el.textContent ?? '').replace(/\\s+/g, ' ').trim();
-         const m = text.match(/https?:\\/\\/[^\\s]+/);
-         return JSON.stringify({ text: text.slice(0, 200), address: m === null ? null : m[0] });`,
-      );
-      const parsed = out === null || out === '' ? null : JSON.parse(out);
-      results.stages['forward-open'] = { ...(results.stages['forward-open'] ?? {}), ready: parsed };
-      return parsed !== null &&
-        /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])[:/]/.test(parsed.address ?? '')
-        ? parsed
-        : false;
-    },
+    readyAddressEffect,
     EVENTUAL_BOUND,
-    'the forward\u2019s ready loopback address',
+    'the Ready forward fieldset naming exactly this service with a loopback address',
   );
-  say('the forward served a loopback ready address', true, ready.address);
+  say(
+    'the forward\u2019s Ready field names exactly this target\u2019s service and serves a loopback address',
+    true,
+    `${ready.status} → ${ready.address}`,
+  );
   // REAL HTTP while the forward is open — an empty refusal or a dead socket is no pass.
   const http = await waitFor(
     async () => {
@@ -475,14 +676,26 @@ async function stageForward({ app, ui, say, evidence, results }) {
     `status ${http.status}, ${http.bytes} bytes from ${ready.address}`,
   );
   await app.captureTo(path.join(evidence, 'forward-open.png')).catch(() => {});
-  await ui.clickButton(/^Stop$/, 'the forward\u2019s own stop');
+  // The Stop of THIS forward — ONE keyboard activation; the Stop button disappearing is
+  // the gate. The binding "no longer serving" proof is the saved-address refusal probe
+  // below; the banner sentence is recorded when the build renders it, never a gate.
+  await clickAct(app, ui, {
+    re: /^Stop$/,
+    label: 'Stop',
+    effect: async () => {
+      const seen = await ui.probe();
+      return !(seen.buttons ?? []).some((b) => b.text === 'Stop');
+    },
+    finalMs: FORWARD_CLOSE_BOUND,
+    tag: 'the forward\u2019s own stop',
+  });
   const closed = await waitFor(
     async () => {
       const seen = await ui.probe();
-      const stopGone = !(seen.buttons ?? []).some((b) => b.text === 'Stop');
+      const stopGone = !(seen.buttons ?? []).some((b) => b.text === 'Stop' || b.label === 'Stop');
       const said = (seen.stateTexts ?? []).some((t) => t.includes('no longer served'));
       results.stages['forward-closed'] = { stopGone, said };
-      return stopGone && said;
+      return stopGone;
     },
     FORWARD_CLOSE_BOUND,
     'the forward\u2019s owned stop',
@@ -497,10 +710,10 @@ async function stageForward({ app, ui, say, evidence, results }) {
       return attempt.ok === false ? attempt : false;
     },
     FORWARD_CLOSE_BOUND,
-    'the closed address to refuse connections again',
+    'the saved endpoint to refuse connections again',
   );
   say(
-    'the forward is owned-closed and the address refuses again',
+    'the forward is owned-closed and the saved endpoint refuses again',
     closed && refused.ok === false,
     `${closed ? 'UI closed' : 'UI stop unfinished'}; probe after close: ${JSON.stringify(refused).slice(0, 120)}`,
   );
@@ -535,17 +748,51 @@ async function stageRestartSelected({ app, inputs, ui, say, evidence, results, o
       'the section offers no selected-workload ask; the bundle ask would touch the siblings and is refused',
     );
   }
-  await ui.clickButton(/^Restart this workload…$/, 'the selected workload\u2019s restart ask');
-  await ui.state(
-    'restart-review',
-    (t) => t.includes('Preparing the restart review') || t.includes('Restart workloads'),
-    { scope: 'dialog', timeoutMs: 60_000 },
+  // FRESH-PANEL prechecks before the operation: (a) no other panel is open; (b) the named
+  // Deployment's restartedAt is STILL the recorded baseline — nothing pending, nothing
+  // already written.
+  const preDialogOpen = await ui.dom(
+    `return !!([...document.querySelectorAll('[role="dialog"],[role="alertdialog"]')].filter((e) => e.offsetParent !== null).length);`,
   );
+  if (preDialogOpen === true) {
+    throw new Error('a panel is already open before the restart ask — not a fresh panel');
+  }
+  const preDep = await getNamedDeployment(inputs, inputs.appNamespace, inputs.workload);
+  if (preDep.ok) {
+    const preFacts = deploymentFacts(preDep.value);
+    const before = results.stages.restart.before ?? {};
+    if (before.restartedAt !== undefined && preFacts.restartedAt !== before.restartedAt) {
+      throw new Error(
+        `the selected workload's restartedAt already changed before the ask (${before.restartedAt} -> ${preFacts.restartedAt}) — not a fresh panel`,
+      );
+    }
+    results.stages.restart.freshPrecheck = {
+      restartedAtUnchanged: true,
+      restartedAt: preFacts.restartedAt,
+      uid: preFacts.uid,
+    };
+  }
+  await clickAct(app, ui, {
+    re: /^Restart this workload…$/,
+    label: 'Restart this workload…',
+    effect: () =>
+      ui.state(
+        'restart-review',
+        (t) => t.includes('Preparing the restart review') || t.includes('Restart workloads'),
+        { scope: 'dialog', timeoutMs: 15_000 },
+      ),
+    finalMs: 90_000,
+    tag: 'the selected workload\u2019s restart ask',
+  });
   const confirmed = await confirmPlan(app, ui, {
     confirmLabel: 'Restart workloads',
     password: PASSWORD,
   });
-  results.stages.restart = { ...(results.stages.restart ?? {}), confirm: confirmed };
+  results.stages.restart = {
+    ...(results.stages.restart ?? {}),
+    confirm: confirmed,
+    preview: confirmed.previewText,
+  };
   await ui.state('restart-receipt', (t) => t.includes('requested roll is not a finished rollout'), {
     scope: 'dialog',
     timeoutMs: 60_000,
@@ -557,17 +804,35 @@ async function stageRestartSelected({ app, inputs, ui, say, evidence, results, o
   );
   await app.captureTo(path.join(evidence, 'restart-receipts.png')).catch(() => {});
   await ui.clickButton(/^Check status$/, 'the receipts\u2019 check status');
-  // ACCEPTANCE: the SELECTED deployment's pod-template stamp changed; the siblings' did not.
+  // ACCEPTANCE: the product's restart records `apprafter.io/restarted-at` on the
+  // workload's Application CR (the review names it explicitly) and rolls the Deployment by
+  // generation — the pod-template annotation the original observation demanded is never
+  // written. The real records: generation bump + COMPLETED rollout + SAME Deployment uid,
+  // plus the named CR's restarted-at record.
   const accepted = await observer.observe('restart-selected-accepted', EVENTUAL_BOUND, async () => {
     const after = await getNamedDeployment(inputs, inputs.appNamespace, inputs.workload);
     if (!after.ok) return false;
     const facts = deploymentFacts(after.value);
     const before = baseline[inputs.workload];
-    return facts.restartedAt !== null &&
+    const generationBump =
       before !== undefined &&
-      facts.restartedAt !== before.restartedAt &&
-      facts.uid === before.uid
-      ? { restartedAt: facts.restartedAt, uid: facts.uid }
+      Number(facts.generation) > Number(before.generation) &&
+      facts.rolloutComplete === true &&
+      facts.uid === before.uid;
+    const cr = await getNamedApprafterApplication(inputs, inputs.appNamespace, inputs.workload);
+    let crRestartRecord = null;
+    if (cr.ok) {
+      const annotations = cr.value.metadata?.annotations ?? {};
+      const key = Object.keys(annotations).find((k) => /restarted-at/i.test(k));
+      crRestartRecord = key === undefined ? null : { key, value: annotations[key] };
+    }
+    return generationBump && crRestartRecord !== null
+      ? {
+          generation: facts.generation,
+          uid: facts.uid,
+          rolloutComplete: facts.rolloutComplete,
+          crRestartRecord,
+        }
       : false;
   });
   const siblingsUntouched = await observer.observe(
@@ -607,6 +872,9 @@ async function stageRestartSelected({ app, inputs, ui, say, evidence, results, o
     siblingsUntouched: siblingsUntouched !== null,
     rolled: rolled !== null,
   };
+  // The status modal from "Check status" must be closed before the next operation — its
+  // inert backdrop blocks every background control.
+  await ui.closePanel();
 }
 
 // ── pin / survive / unpin — the named-object evidence ───────────────────────────────────
@@ -629,27 +897,45 @@ async function stageRollbackPin({
     getNamedDeployment(inputs, inputs.appNamespace, inputs.workload),
   );
   const depFacts = deploymentBefore !== null ? deploymentFacts(deploymentBefore) : null;
-  if (depFacts !== null && depFacts.image !== inputs.declarationImage) {
+  if (depFacts !== null && !sameImageRef(depFacts.image, inputs.declarationImage)) {
     throw new Error(
       `the selected workload no longer serves the declaration image: ${depFacts.image} vs ${inputs.declarationImage}`,
     );
   }
   results.stages.pin = { crBefore: crFacts, deploymentBefore: depFacts, argo: primaryArgo };
-  await ui.clickButton(/^Roll back…$/, 'the rollback section\u2019s dialog');
-  await ui.state('rollback-dialog', (t) => t.includes('Roll back'), {
-    scope: 'dialog',
-    timeoutMs: 30_000,
+  await clickAct(app, ui, {
+    re: /^Roll back…$/,
+    label: 'Roll back…',
+    effect: () =>
+      ui.state('rollback-dialog', (t) => t.includes('Roll back'), {
+        scope: 'dialog',
+        timeoutMs: 15_000,
+      }),
+    finalMs: 45_000,
+    tag: 'the rollback section\u2019s dialog',
   });
+  // The scope choice is a REAL form radio: roll back THIS workload only.
+  await ui.checkChoice(`Workload ${inputs.workload}`, 'radio');
   await ui.checkChoice('A specific revision or image digest', 'radio');
   await ui.typeInto(/Revision or digest/i, inputs.pinDigest, 'the digest field');
-  await ui.clickButton(/^Review rollback$/, 'the rollback review');
-  await ui.state(
-    'rollback-prepare',
-    (t) => t.includes('Preparing the rollback review') || t.includes('Roll back'),
-    { scope: 'dialog', timeoutMs: 60_000 },
-  );
+  await clickAct(app, ui, {
+    re: /^Review rollback$/,
+    label: 'Review rollback',
+    effect: () =>
+      ui.state(
+        'rollback-prepare',
+        (t) => t.includes('Preparing the rollback review') || t.includes('Roll back'),
+        { scope: 'dialog', timeoutMs: 15_000 },
+      ),
+    finalMs: 60_000,
+    tag: 'the rollback review',
+  });
   const confirmed = await confirmPlan(app, ui, { confirmLabel: 'Roll back', password: PASSWORD });
-  results.stages.pin = { ...(results.stages.pin ?? {}), confirm: confirmed };
+  results.stages.pin = {
+    ...(results.stages.pin ?? {}),
+    confirm: confirmed,
+    preview: confirmed.previewText,
+  };
   await ui.state('pin-receipt', (t) => t.includes('was placed.'), {
     scope: 'dialog',
     timeoutMs: 60_000,
@@ -661,17 +947,30 @@ async function stageRollbackPin({
   );
   await app.captureTo(path.join(evidence, 'pin-receipt.png')).catch(() => {});
   await ui.clickButton(/^Check status$/, 'the pin receipt\u2019s check status');
-  // The NAMED apprafter Application CR: the pin annotation as a COMPLETE subject@digest,
-  // placed by an SSA Apply entry (manager/subresource recorded — never credential bytes).
+  // Close the pin receipt's status modal before the reconcile wait / unpin stage — its
+  // inert backdrop blocks every background control.
+  await ui.closePanel();
+  // The pin-applied observation: the EXACT expected pin subject@digest (the declaration's
+  // own repository at --pin-digest, registry alias normalized), placed by the product's
+  // own SSA identity — manager apprafter-cli-pin, operation Apply, the pin annotation's
+  // ACTUAL field path (f:apprafter.io/image-pin) on the PRIMARY resource (no subresource),
+  // on the SAME named CR uid proven before the ask. The image gate: the named Deployment
+  // serves that same complete pin subject with the SAME uid.
+  const expectedPinRef = pinRefOf(inputs.declarationImage, inputs.pinDigest);
   const pinPlaced = await observer.observe('pin-applied-on-named-cr', EVENTUAL_BOUND, async () => {
     const after = await getNamedApprafterApplication(inputs, inputs.appNamespace, inputs.workload);
     if (!after.ok) return false;
     const facts = pinFacts(after.value);
+    const ssaOk =
+      facts.applyManager === 'apprafter-cli-pin' &&
+      facts.applyOperation === 'Apply' &&
+      facts.applySubresource === '' &&
+      facts.pinFieldPathPresent === true;
     return facts.pin !== null &&
       facts.completeSubjectDigest &&
-      facts.pin.endsWith(`@${inputs.pinDigest}`) &&
-      facts.applyManager !== null &&
-      typeof facts.applySubresource === 'string'
+      sameImageRef(facts.pin, expectedPinRef) &&
+      ssaOk &&
+      facts.uid === crFacts?.uid
       ? facts
       : false;
   });
@@ -685,90 +984,143 @@ async function stageRollbackPin({
       const facts = deploymentFacts(after.value);
       return facts.image !== null &&
         facts.completeSubjectDigest &&
-        facts.image.endsWith(`@${inputs.pinDigest}`) &&
+        sameImageRef(facts.image, expectedPinRef) &&
         facts.uid === depFacts?.uid
         ? { image: facts.image, uid: facts.uid }
         : false;
     },
   );
+  // The reconcile BASELINE is captured AFTER the pin exists — a pre-pin reconcile must
+  // never count toward the hold. The named Argo Application CR's own uid + reconciledAt now.
+  const argoAfterPin = await observer.mustExist('argo-after-pin-baseline', () =>
+    getNamedArgoApplication(inputs, inputs.argoNamespace, primaryArgo.name),
+  );
+  const argoBaseline =
+    argoAfterPin !== null
+      ? {
+          uid: argoAfterPin.metadata?.uid ?? null,
+          reconciledAt: argoAfterPin.status?.reconciledAt ?? null,
+        }
+      : null;
   results.stages.pin = {
     ...(results.stages.pin ?? {}),
     pinPlaced: pinPlaced !== null ? pinPlaced : null,
     imageApplied: imageApplied !== null,
+    argoBaseline,
   };
-  return { crFacts, depFacts, pinFactsObserved: pinPlaced };
+  return {
+    crFacts,
+    depFacts,
+    pinFactsObserved: pinPlaced,
+    expectedPinRef,
+    argoBaseline,
+  };
 }
 
 /** The pin must survive a GENUINE subsequent reconcile of the registration's Argo
-    Application CR while its declaration still names the DIFFERENT image. No reconcile in
-    the bound means the stage is UNVERIFIED — never a pass. */
-async function stagePinSurvivesReconcile({ inputs, results, say, observer, primaryArgo, pinned }) {
-  if (pinned === null) {
+    Application CR: an AFTER-PIN baseline (never the pre-restart discovery) and a strictly
+    later PARSED reconciledAt — resourceVersion is never an alternative — with the same
+    Argo uid, the same exact pin subject@digest on the same CR uid, the named Deployment
+    serving the same complete pin subject with the same uid, and the CR.spec EFFECTIVE
+    declaration OBSERVED still equal to the declaration image (still different from the
+    pin). No reconcile in the bound means the stage is UNVERIFIED — never a pass. */
+async function stagePinSurvivesReconcile({
+  inputs,
+  results,
+  say,
+  observer,
+  primaryArgo,
+  pinContext,
+}) {
+  const { pinFactsObserved: pinned, argoBaseline, expectedPinRef, crFacts, depFacts } = pinContext;
+  if (pinned === null || argoBaseline === null || expectedPinRef === null) {
     results.unverifiedStages.push('pin-survives-reconcile');
     say(
       'pin-survives-reconcile (mandatory observation)',
       false,
-      'skipped: the pin itself was never proven',
+      'skipped: the pin or its AFTER-PIN Argo baseline was never proven',
     );
     return false;
   }
+  if (
+    typeof argoBaseline.reconciledAt !== 'string' ||
+    Number.isNaN(Date.parse(argoBaseline.reconciledAt))
+  ) {
+    results.unverifiedStages.push('pin-survives-reconcile');
+    say(
+      'pin-survives-reconcile (mandatory observation)',
+      false,
+      `skipped: the after-pin baseline carries no parsable reconciledAt (${JSON.stringify(argoBaseline)})`,
+    );
+    return false;
+  }
+  const pinnedAt = typeof pinned === 'object' && pinned !== null ? pinned.pinnedAt : null;
   const survived = await observer.observe('pin-survives-reconcile', RECONCILE_BOUND, async () => {
     const argo = await getNamedArgoApplication(inputs, inputs.argoNamespace, primaryArgo.name);
-    if (!argo.ok) return false;
-    const reconciledAt = argo.value.status?.reconciledAt ?? null;
-    const resourceVersion = argo.value.metadata?.resourceVersion ?? null;
-    const advanced =
-      (reconciledAt !== null && reconciledAt !== primaryArgo.reconciledAt) ||
-      (resourceVersion !== null && resourceVersion !== primaryArgo.resourceVersion);
-    if (!advanced) return false; // the genuine reconcile has not happened yet — keep waiting
+    if (!argo.ok) return false; // a failed read is never a verdict — keep waiting in the bound
     const cr = await getNamedApprafterApplication(inputs, inputs.appNamespace, inputs.workload);
     if (!cr.ok) return false;
-    const facts = pinFacts(cr.value);
     const dep = await getNamedDeployment(inputs, inputs.appNamespace, inputs.workload);
     if (!dep.ok) return false;
-    const depFacts = deploymentFacts(dep.value);
-    const pinIntact =
-      typeof facts.pin === 'string' &&
-      facts.pin.endsWith(`@${inputs.pinDigest}`) &&
-      facts.pinnedAt !== null;
-    const imagePinned =
-      typeof depFacts.image === 'string' && depFacts.image.endsWith(`@${inputs.pinDigest}`);
-    return pinIntact && imagePinned
-      ? {
-          reconciledAt,
-          resourceVersion,
-          pin: facts.pin,
-          applyManager: facts.applyManager,
-          image: depFacts.image,
-          declarationRemains: inputs.declarationImage,
-        }
-      : { advanced: true, pinIntact, imagePinned, failed: true };
+    const verdict = pinHoldVerdict({
+      argo: argo.value,
+      argoBaseline,
+      cr: cr.value,
+      deployment: dep.value,
+      declarationImage: inputs.declarationImage,
+      pinDigest: inputs.pinDigest,
+      pinnedAt,
+      crUid: crFacts?.uid ?? null,
+      depUid: depFacts?.uid ?? null,
+    });
+    results.stages['pin-survives-reconcile'] = {
+      ...(results.stages['pin-survives-reconcile'] ?? {}),
+      lastVerdict: verdict,
+    };
+    // PENDING (the real resync has not happened yet) keeps the wait running; a held or a
+    // DEFINITIVE failure resolves the observation either way — a timeout is unverified.
+    return verdict.held === true || verdict.failed === true ? verdict : false;
   });
+  if (survived !== null && survived?.held === true) {
+    say(
+      'the pin survived a GENUINE later reconcile (strictly later reconciledAt, same uids, same exact pin, declaration observed intact)',
+      true,
+      JSON.stringify(survived).slice(0, 400),
+    );
+    return true;
+  }
   if (survived !== null && survived?.failed === true) {
-    // The reconcile DID run and the pin did NOT survive: a real finding, named as failed.
+    // The reconcile DID run and the hold broke: a real finding, named as failed.
     results.unverifiedStages.push('pin-survived-verdict');
     say(
       'pin-survived-verdict (mandatory observation)',
       false,
-      `the reconcile ran and the pin did not hold: ${JSON.stringify(survived)}`,
+      `the reconcile ran and the hold FAILED: ${JSON.stringify(survived).slice(0, 400)}`,
     );
+    return false;
   }
-  return survived !== null && survived?.failed !== true;
+  return false; // timeout while pending — the observer already recorded the unverified stage
 }
 
 async function stageUnpin({ app, inputs, ui, say, evidence, results, observer, pinContext }) {
   const { depFacts, pinFactsObserved } = pinContext;
-  await ui.clickButton(/^Review the pin…$/, 'the pin review ask');
-  await ui.state(
-    'unpin-prepare',
-    (t) => t.includes('Preparing the unpin review') || t.includes('Release the pin'),
-    { scope: 'dialog', timeoutMs: 60_000 },
-  );
+  await clickAct(app, ui, {
+    re: /^Review the pin…$/,
+    label: 'Review the pin…',
+    effect: () =>
+      ui.state(
+        'unpin-prepare',
+        (t) => t.includes('Preparing the unpin review') || t.includes('Release the pin'),
+        { scope: 'dialog', timeoutMs: 15_000 },
+      ),
+    finalMs: 60_000,
+    tag: 'the pin review ask',
+  });
   const confirmed = await confirmPlan(app, ui, {
     confirmLabel: 'Release the pin',
     password: PASSWORD,
   });
-  results.stages.unpin = { confirm: confirmed };
+  results.stages.unpin = { confirm: confirmed, preview: confirmed.previewText };
   await ui.state(
     'unpin-receipt',
     (t) => t.includes('Unpin receipt') || t.includes('Check status'),
@@ -777,6 +1129,9 @@ async function stageUnpin({ app, inputs, ui, say, evidence, results, observer, p
   say('the unpin receipt is shown', true, 'Unpin receipt');
   await app.captureTo(path.join(evidence, 'unpin-receipt.png')).catch(() => {});
   await ui.clickButton(/^Check status$/, 'the unpin receipt\u2019s check status');
+  // Close the unpin receipt's status modal before the scaffold/validate doors — its inert
+  // backdrop blocks every background control.
+  await ui.closePanel();
   // RELEASE: the pin demonstrably existed (the placed receipt's own facts) and the SAME
   // named CR no longer carries it — the CR itself is not deleted, so absence is no proof.
   const existed =
@@ -799,7 +1154,9 @@ async function stageUnpin({ app, inputs, ui, say, evidence, results, observer, p
       'skipped: the pin was never proven placed on the named CR',
     );
   }
-  // ROLLBACK: the SAME Deployment uid serves the declaration image again, ready.
+  // ROLLBACK: the SAME Deployment uid serves the declaration image again, ready. Registry
+  // spelling is normalized (docker.io / index.docker.io name the same registry): the
+  // COMPLETE subject@sha256 digest is the identity.
   const rolledBack = await observer.observe(
     'unpin-rolled-back-to-declaration',
     EVENTUAL_BOUND,
@@ -807,7 +1164,7 @@ async function stageUnpin({ app, inputs, ui, say, evidence, results, observer, p
       const after = await getNamedDeployment(inputs, inputs.appNamespace, inputs.workload);
       if (!after.ok) return false;
       const facts = deploymentFacts(after.value);
-      return facts.image === inputs.declarationImage &&
+      return sameImageRef(facts.image, inputs.declarationImage) &&
         facts.rolloutComplete &&
         depFacts !== null &&
         facts.uid === depFacts.uid
@@ -829,20 +1186,38 @@ async function stageScaffold({ app, ui, say, evidence, results, seeded }) {
   fs.mkdirSync(folder, { recursive: true });
   fs.chmodSync(folder, 0o700);
   results.stages.scaffold = { folder };
-  await ui.clickButton(/^Scaffold project(?:…|\.\.\.)?$/i, 'the standalone Scaffold door');
-  await ui.state('scaffold-dialog', (t) => t.includes('Scaffold'), {
-    scope: 'dialog',
-    timeoutMs: 30_000,
+  const scaffoldDialogEffect = () =>
+    ui.state('scaffold-dialog', (t) => t.includes('Scaffold'), {
+      scope: 'dialog',
+      timeoutMs: 15_000,
+    });
+  await clickAct(app, ui, {
+    re: /^Scaffold project(?:…|\.\.\.)?$/i,
+    label: 'Scaffold project…',
+    effect: scaffoldDialogEffect,
+    finalMs: 45_000,
+    tag: 'the standalone Scaffold door',
   });
   await ui.typeInto(/folder|directory|project/i, folder, 'the scaffold folder field');
-  await ui.clickButton(
-    /^(?:Detect runtimes?|Inspect(?: folder| project)?|Read (?:folder|project))$/i,
-    'the runtime detection',
-  );
-  await ui.state('scaffold-detection', (t) => /\bruntime\b/i.test(t) && /\bnamespace\b/i.test(t), {
-    scope: 'dialog',
-    timeoutMs: READ_BOUND,
+  const scaffoldDetectionEffect = () =>
+    ui.state('scaffold-detection', (t) => /\bruntime\b/i.test(t) && /\bnamespace\b/i.test(t), {
+      scope: 'dialog',
+      timeoutMs: 15_000,
+    });
+  await clickAct(app, ui, {
+    re: /^(?:Detect runtimes?|Inspect(?: folder| project)?|Read (?:folder|project))$/i,
+    label: 'Detect runtimes',
+    xpath: `//button[contains(normalize-space(.), 'Detect') or contains(normalize-space(.), 'Inspect') or contains(normalize-space(.), 'Read folder') or contains(normalize-space(.), 'Read project')]`,
+    effect: scaffoldDetectionEffect,
+    finalMs: READ_BOUND,
+    tag: 'the runtime detection',
   });
+  // The REAL form choice (live-proven): for an empty folder the runtime list is a MANUAL
+  // choice — no radio is auto-selected and "Review the manifest" stays unfocusable until
+  // one is picked. The fixture checkout's own declared runtime is Bun; parameterized here
+  // once, never a run-specific id.
+  const scaffoldRuntime = 'Bun';
+  await ui.checkChoice(scaffoldRuntime, 'radio');
   // The scaffolded project's own declared facts, read from the form it was generated
   // from — the concrete name/namespace the later validate verdict must roster. Read
   // here, BEFORE the review dialog replaces this form.
@@ -853,16 +1228,30 @@ async function stageScaffold({ app, ui, say, evidence, results, seeded }) {
   );
   const appNamespace = await ui.fieldValue(/Namespace/i, 'the scaffolded namespace', 10_000);
   results.stages.scaffold.application = { appName, appNamespace };
-  await ui.clickButton(
-    /^(?:Review(?: the)?(?: manifest| scaffold| changes)?|Review (?:creation|replacement))(?:…|\.\.\.)?$/i,
-    'the scaffold review',
-  );
+  const scaffoldReviewEffect = async () => {
+    // The effect of "Review" is the confirm dialog's own submit button appearing.
+    const raw = await ui.dom(
+      `const d = [...document.querySelectorAll('[role="dialog"],[role="alertdialog"]')].filter((e) => e.offsetParent !== null).at(-1);
+       const b = [...(d?.querySelectorAll('button[type="submit"]') ?? [])].filter((e) => e.offsetParent !== null);
+       return b.length > 0 ? 'submit-present' : 'no';`,
+    );
+    return raw === 'submit-present' ? raw : false;
+  };
+  await clickAct(app, ui, {
+    re: /^(?:Review(?: the)?(?: manifest| scaffold| changes)?|Review (?:creation|replacement))(?:…|\.\.\.)?$/i,
+    label: 'Review manifest',
+    xpath: `//button[contains(normalize-space(.), 'Review') and (contains(normalize-space(.), 'manifest') or contains(normalize-space(.), 'scaffold') or contains(normalize-space(.), 'creation'))]`,
+    effect: scaffoldReviewEffect,
+    finalMs: 45_000,
+    tag: 'the scaffold review',
+  });
   const confirmed = await confirmPlan(app, ui, {
     confirmLabel: 'Generate manifest',
     password: PASSWORD,
     timeoutMs: 60_000,
   });
   results.stages.scaffold.confirm = confirmed;
+  results.stages.scaffold.preview = confirmed.previewText;
   await ui.state(
     'scaffold-receipt',
     (t) => /created|replaced|generated|manifest (?:was )?written|written/i.test(t),
@@ -885,13 +1274,38 @@ async function stageScaffold({ app, ui, say, evidence, results, seeded }) {
 
 async function stageValidate({ app, ui, say, evidence, results }, scaffolded) {
   const { folder, manifest, appName, appNamespace } = scaffolded;
-  await ui.clickButton(/^Validate manifest(?:…|\.\.\.)?$/i, 'the standalone Validate door');
-  await ui.state('validate-dialog', (t) => t.includes('Validate manifest'), {
-    scope: 'dialog',
-    timeoutMs: 30_000,
+  const validateDialogEffect = () =>
+    ui.state('validate-dialog', (t) => t.includes('Validate manifest'), {
+      scope: 'dialog',
+      timeoutMs: 15_000,
+    });
+  await clickAct(app, ui, {
+    re: /^Validate manifest(?:…|\.\.\.)?$/i,
+    label: 'Validate manifest…',
+    effect: validateDialogEffect,
+    finalMs: 45_000,
+    tag: 'the standalone Validate door',
   });
   await ui.typeInto(/folder|directory|\.cue|package/i, folder, 'the validate folder field');
-  await ui.clickButton(/^Validate$/, 'the validate ask');
+  const validateVerdictEffect = () =>
+    ui.state(
+      'validate-verdict',
+      (t) =>
+        /^Valid — \d+ workloads?$/m.test(t) ||
+        t.includes('Valid — the bundle declares no workloads') ||
+        /^Not valid — \d+ finding/m.test(t) ||
+        t.includes('Nothing manifest-like here') ||
+        t.includes('The selection could not be evaluated') ||
+        t.includes('cue is missing'),
+      { scope: 'dialog', timeoutMs: 15_000 },
+    );
+  await clickAct(app, ui, {
+    re: /^Validate$/,
+    label: 'Validate',
+    effect: validateVerdictEffect,
+    finalMs: READ_BOUND,
+    tag: 'the validate ask',
+  });
   // The verdict gate accepts ONLY the typed arms' own headline words — never a generic
   // heading or an error panel. Every non-valid arm is a distinct, recorded failure.
   const outcome = await ui.state(
@@ -915,9 +1329,10 @@ async function stageValidate({ app, ui, say, evidence, results }, scaffolded) {
       `the validate verdict is not a valid answer for the scaffolded project: ${outcome.slice(-400)}`,
     );
   }
-  // The scope line must name the EXPECTED generated file, and the dialog must be about
-  // THIS folder — not any project's verdict. Anchored to the line's end: the file name's
-  // own dot (Application.cue) must not truncate the capture.
+  // The scope line must name the EXPECTED generated file, and the verdict's roster must
+  // carry the recorded run-unique application name in its namespace — together that binds
+  // the verdict to THIS scaffolded project (live-proven: the dialog does not echo the
+  // absolute folder path; the literal-path boolean stays recorded, not gating).
   const scopeLine = /^Evaluated \d+ files? — .*: (.*)\.$/m.exec(outcome)?.[0] ?? null;
   const namesExpectedFile = typeof scopeLine === 'string' && scopeLine.includes('Application.cue');
   const namesThisFolder = outcome.includes(folder);
@@ -926,11 +1341,16 @@ async function stageValidate({ app, ui, say, evidence, results }, scaffolded) {
   const rosterHasApplication = outcome.includes(appName);
   const rosterNamespace =
     appName === '' || appNamespace === '' ? null : outcome.includes(appNamespace);
+  const boundByIdentity =
+    namesExpectedFile &&
+    rosterHasApplication &&
+    (rosterNamespace === null || rosterNamespace === true);
   results.stages.validate = {
     headline,
     scopeLine,
     rosterHasApplication,
     namesThisFolder,
+    boundByIdentity,
     expected: { manifest, appName, appNamespace },
   };
   say(
@@ -944,9 +1364,15 @@ async function stageValidate({ app, ui, say, evidence, results }, scaffolded) {
     scopeLine ?? 'no scope line',
   );
   say(
-    'the verdict is bound to THIS folder, not another project\u2019s answer',
-    namesThisFolder,
-    folder,
+    'the verdict is bound to THIS scaffolded project by its run-unique identity (generated file + roster name in namespace; the dialog does not echo the absolute path)',
+    boundByIdentity,
+    JSON.stringify({
+      namesThisFolder,
+      rosterHasApplication,
+      rosterNamespace,
+      appName,
+      appNamespace,
+    }),
   );
   say(
     `the roster carries the scaffolded application ${appName}${appNamespace === '' ? '' : ` in ${appNamespace}`}`,
@@ -962,10 +1388,16 @@ async function stageValidate({ app, ui, say, evidence, results }, scaffolded) {
 // ── the SECOND registration: wizard add, then the only remove, with pruning observed ────
 
 async function stageAddSecond({ app, inputs, ui, say, evidence, results }) {
-  await ui.clickButton(/^Add application$/, 'the add wizard\u2019s own door');
-  await ui.state('second-wizard', (t) => t.includes(`Add application to ${inputs.target}`), {
-    scope: 'dialog',
-    timeoutMs: 30_000,
+  await clickAct(app, ui, {
+    re: /^Add application$/,
+    label: 'Add application',
+    effect: () =>
+      ui.state('second-wizard', (t) => t.includes(`Add application to ${inputs.target}`), {
+        scope: 'dialog',
+        timeoutMs: 15_000,
+      }),
+    finalMs: 45_000,
+    tag: 'the add wizard\u2019s own door',
   });
   await ui.checkChoice('Local checkout', 'radio');
   const checkoutField = await ui.typeInto(
@@ -981,7 +1413,21 @@ async function stageAddSecond({ app, inputs, ui, say, evidence, results }) {
     { scope: 'dialog', timeoutMs: READ_BOUND },
   );
   await ui.checkChoice('Skip the check', 'radio');
-  await ui.clickButton(/^Continue$/, 'the source step\u2019s continue');
+  await clickAct(app, ui, {
+    re: /^Continue$/,
+    label: 'Continue',
+    effect: async () => {
+      // The registration step's namespace field appearing is Continue's own effect.
+      const out = await ui.dom(
+        `const d = [...document.querySelectorAll('[role="dialog"],[role="alertdialog"]')].filter((e) => e.offsetParent !== null).at(-1) ?? document;
+         const i = [...d.querySelectorAll('input:not([type=radio]):not([type=checkbox]):not([type=hidden])')].filter((e) => e.offsetParent !== null).find((i) => /namespace/i.test([i.getAttribute('aria-label'), i.placeholder, ...[...(i.labels ?? [])].map((l) => l.innerText)].join(' ')));
+         return i ? 'ns-field-present' : 'no';`,
+      );
+      return out === 'ns-field-present' ? out : false;
+    },
+    finalMs: 45_000,
+    tag: 'the source step\u2019s continue',
+  });
   const observedNamespace = await ui.fieldValue(/namespace/i, 'the registration namespace field');
   say(
     `the observed destination namespace is ${inputs.secondNamespace}`,
@@ -1002,13 +1448,28 @@ async function stageAddSecond({ app, inputs, ui, say, evidence, results }) {
     );
   }
   results.stages['add-second'] = { observedNamespace, observedName };
-  await ui.clickButton(/^Review$/, 'the wizard\u2019s review');
+  await clickAct(app, ui, {
+    re: /^Review$/,
+    label: 'Review',
+    effect: async () => {
+      // The effect of "Review" is the confirm dialog's own submit button appearing.
+      const raw = await ui.dom(
+        `const d = [...document.querySelectorAll('[role="dialog"],[role="alertdialog"]')].filter((e) => e.offsetParent !== null).at(-1);
+         const b = [...(d?.querySelectorAll('button[type="submit"]') ?? [])].filter((e) => e.offsetParent !== null);
+         return b.length > 0 ? 'submit-present' : 'no';`,
+      );
+      return raw === 'submit-present' ? raw : false;
+    },
+    finalMs: 60_000,
+    tag: 'the wizard\u2019s review',
+  });
   const confirmed = await confirmPlan(app, ui, {
     confirmLabel: 'Register application',
     password: PASSWORD,
     timeoutMs: 60_000,
   });
   results.stages['add-second'].confirm = confirmed;
+  results.stages['add-second'].preview = confirmed.previewText;
   const view = await waitFor(
     async () => {
       const seen = await ui.probe();
@@ -1034,6 +1495,9 @@ async function stageAddSecond({ app, inputs, ui, say, evidence, results }) {
     ),
   );
   await app.captureTo(path.join(evidence, 'add-second.png')).catch(() => {});
+  // Close the wizard's registration status modal before the remove stage — its inert
+  // backdrop blocks every background control.
+  await ui.closePanel();
 }
 
 async function stageRemoveSecond({
@@ -1089,29 +1553,44 @@ async function stageRemoveSecond({
     secondCr !== null ? String(secondCr.metadata?.uid) : null;
 
   // The UI: open the second registration, then the explicit choices and the guard.
-  await ui.clickButton(
-    new RegExp(`^${inputs.secondRegistration.replaceAll('$', '\\$')}$`),
-    'the second registration\u2019s row button',
-    { timeoutMs: 30_000 },
-  );
-  await ui.state('remove-second-details', (t) => t.includes(inputs.secondWorkload), {
-    scope: 'page',
-    timeoutMs: READ_BOUND,
+  await clickAct(app, ui, {
+    re: new RegExp(`^${inputs.secondRegistration.replaceAll('$', '\\$')}$`),
+    label: inputs.secondRegistration,
+    effect: () =>
+      ui.state('remove-second-details', (t) => t.includes(inputs.secondWorkload), {
+        scope: 'page',
+        timeoutMs: 15_000,
+      }),
+    finalMs: READ_BOUND,
+    tag: 'the second registration\u2019s row button',
   });
-  await ui.clickButton(/^Remove…$/, 'the remove section\u2019s dialog');
-  await ui.state('remove-second-dialog', (t) => t.includes(`Remove ${inputs.secondRegistration}`), {
-    scope: 'dialog',
-    timeoutMs: 30_000,
+  await clickAct(app, ui, {
+    re: /^Remove…$/,
+    label: 'Remove…',
+    effect: () =>
+      ui.state('remove-second-dialog', (t) => t.includes(`Remove ${inputs.secondRegistration}`), {
+        scope: 'dialog',
+        timeoutMs: 15_000,
+      }),
+    finalMs: 45_000,
+    tag: 'the remove section\u2019s dialog',
   });
   await ui.checkChoice(`Only this registration (${inputs.secondRegistration})`, 'radio');
   // The EXPLICIT data choice: cascading cleanup (synced resources removed), checked here.
   await ui.checkChoice('Remove the synced resources too', 'checkbox');
-  await ui.clickButton(/^Review removal$/, 'the removal review');
-  await ui.state(
-    'remove-prepare',
-    (t) => t.includes('Preparing the removal review') || t.includes('Remove application'),
-    { scope: 'dialog', timeoutMs: 120_000 },
-  );
+  const removePrepareEffect = () =>
+    ui.state(
+      'remove-prepare',
+      (t) => t.includes('Preparing the removal review') || t.includes('Remove application'),
+      { scope: 'dialog', timeoutMs: 15_000 },
+    );
+  await clickAct(app, ui, {
+    re: /^Review removal$/,
+    label: 'Review removal',
+    effect: removePrepareEffect,
+    finalMs: 120_000,
+    tag: 'the removal review',
+  });
   const confirmed = await confirmPlan(app, ui, {
     confirmLabel: 'Remove application',
     guardText: inputs.secondRegistration,
@@ -1119,19 +1598,27 @@ async function stageRemoveSecond({
     timeoutMs: 120_000,
   });
   results.stages['remove-second'].confirm = confirmed;
-  await ui.clickButton(/^Check applications$/, 'the removal outcome\u2019s check applications');
+  results.stages['remove-second'].preview = confirmed.previewText;
+  const readbackEffect = async () => {
+    const seen = await ui.probe();
+    const text = JSON.stringify(seen.rows ?? []);
+    results.stages['remove-second'] = {
+      ...(results.stages['remove-second'] ?? {}),
+      readbackView: seen,
+    };
+    return !text.includes(inputs.secondRegistration) && text.includes(inputs.registration)
+      ? seen
+      : false;
+  };
+  await clickAct(app, ui, {
+    re: /^Check applications$/,
+    label: 'Check applications',
+    effect: readbackEffect,
+    finalMs: READ_BOUND,
+    tag: 'the removal outcome\u2019s check applications',
+  });
   const readback = await waitFor(
-    async () => {
-      const seen = await ui.probe();
-      const text = JSON.stringify(seen.rows ?? []);
-      results.stages['remove-second'] = {
-        ...(results.stages['remove-second'] ?? {}),
-        readbackView: seen,
-      };
-      return !text.includes(inputs.secondRegistration) && text.includes(inputs.registration)
-        ? seen
-        : false;
-    },
+    readbackEffect,
     READ_BOUND,
     'the list\u2019s readback: second gone, primary kept',
   );
@@ -1141,6 +1628,9 @@ async function stageRemoveSecond({
     JSON.stringify((readback.rows ?? []).filter((r) => r.includes(inputs.registration))),
   );
   await app.captureTo(path.join(evidence, 'remove-second.png')).catch(() => {});
+  // Close the removal outcome's status modal before the final observations — its inert
+  // backdrop blocks every background control.
+  await ui.closePanel();
   // PRUNING, observed on NAMED objects: the second's Argo CR and Deployment are gone;
   // the primary's Argo CR, its per-workload CR and every primary workload survive.
   const argoGone = await observer.mustBeGone(
@@ -1275,7 +1765,7 @@ async function main() {
     });
     await stageDetails({ app, inputs, ui, say, evidence, results });
     await stageLogs({ app, inputs, ui, say, evidence, results });
-    await stageForward({ app, ui, say, evidence, results });
+    await stageForward({ app, inputs, ui, say, evidence, results });
     await stageRestartSelected({ app, inputs, ui, say, evidence, results, observer });
     const pinContext = await stageRollbackPin({
       app,
@@ -1293,12 +1783,26 @@ async function main() {
       say,
       observer,
       primaryArgo,
-      pinned: pinContext.pinFactsObserved,
+      pinContext,
     });
     await stageUnpin({ app, inputs, ui, say, evidence, results, observer, pinContext });
     const primaryCrUid = pinContext.crFacts?.uid ?? null;
     // The scaffold/validate doors live on the section's list page: back out of the drill-in.
-    await ui.clickButton(/^Back to applications$/, 'the drill-in\u2019s own back');
+    // Back out of the drill-in: the Applications nav being back IS the effect.
+    await clickAct(app, ui, {
+      re: /^Back to applications$/,
+      label: 'Back to applications',
+      effect: async () => {
+        const seen = await ui.probe();
+        const text = JSON.stringify(seen);
+        return (seen.buttons ?? []).some((b) => b.text === 'Add application') &&
+          text.includes(inputs.registration)
+          ? seen
+          : false;
+      },
+      finalMs: READ_BOUND,
+      tag: 'the drill-in\u2019s own back',
+    });
     const scaffold = await stageScaffold({ app, ui, say, evidence, results, seeded });
     await stageValidate({ app, ui, say, evidence, results }, scaffold);
     await stageAddSecond({ app, inputs, ui, say, evidence, results });

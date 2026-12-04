@@ -22,6 +22,18 @@ const buttons = [...document.querySelectorAll('button')]
 const rows = [...document.querySelectorAll('[role="row"], table tbody tr, .data-table tbody tr')]
   .filter(visible)
   .map((r) => (r.textContent ?? '').replace(/\\s+/g, ' ').trim());
+const choices = [...document.querySelectorAll('input[type="radio"],input[type="checkbox"]')]
+  .filter(visible)
+  .map((x) => ({
+    type: x.type,
+    value: x.value ?? '',
+    checked: x.checked === true,
+    label: x.getAttribute('aria-label') ?? '',
+    text: [...(x.labels ?? [])].map((l) => (l.innerText ?? '').replace(/\\s+/g, ' ').trim()).join(' | ').slice(0, 140),
+  }));
+const selects = [...document.querySelectorAll('select')]
+  .filter(visible)
+  .map((s) => ({ value: s.value, options: [...s.options].map((o) => o.textContent.trim()).slice(0, 12) }));
 return JSON.stringify({
   titles: texts('h1, h2, h3'),
   stateTitles: texts('.state-title'),
@@ -29,6 +41,8 @@ return JSON.stringify({
   polling: texts('.read-tab-preview-polling'),
   buttons,
   rows: rows.slice(0, 40),
+  choices: choices.slice(0, 24),
+  selects,
 });`;
 
 /** Every verdict of the walk: said once into results.json and the console. */
@@ -49,8 +63,16 @@ export async function makeUi(app, { results } = {}) {
   const pageText = () => dom('return document.body.innerText;');
   const dialogText = () => dom(`return (${DIALOGS}).at(-1)?.innerText ?? '';`);
   const elementOf = (node) => {
+    // Both shapes the walk legitimately holds: the decoded native element id string
+    // (approval-bus/session.findUsing resolves to elementId — a bare string) and the
+    // WebDriver serialized element object (W3C or legacy key). Anything else is refused —
+    // never guessed into a control.
+    if (typeof node === 'string') {
+      if (node === '') throw new Error('missing control');
+      return node;
+    }
     const id = node?.[W3C_ELEMENT] ?? node?.ELEMENT;
-    if (id === undefined) throw new Error('missing control');
+    if (id === undefined || typeof id !== 'string' || id === '') throw new Error('missing control');
     return id;
   };
   // Activation with the accepted receipt: the click listener must see the click, or the
@@ -67,6 +89,24 @@ export async function makeUi(app, { results } = {}) {
       await app.query('POST', `/element/${id}/value`, { text: ENTER });
     }
     return id;
+  };
+  // KEYBOARD-PRIMARY activation (supervisor-sanctioned, live-proven at attempt 12): this
+  // app's action buttons ignore synthesized W3C pointer clicks (BUTTON exactly at the
+  // click point, still no effect) while their keyboard activation works. Focus the exact
+  // element, send Enter ONCE, and record the focus receipt — never a second send on an
+  // operation whose effect is still pending; the stage's own named judge decides.
+  const pressElement = async (node, what) => {
+    const id = elementOf(node);
+    await app.query('POST', `/element/${id}/value`, { text: ENTER });
+    const focus = await dom(
+      `const a = document.activeElement;
+       return a ? JSON.stringify({ tag: a.tagName, label: (a.getAttribute('aria-label') ?? a.innerText ?? '').trim().slice(0, 80) }) : null;`,
+    );
+    return { id, focus, what };
+  };
+  const pressButton = async (re, what, { scope = 'global', timeoutMs = 20_000 } = {}) => {
+    const node = await waitButton(re, what ?? `button ${re}`, { scope, timeoutMs });
+    return pressElement(node, what ?? `button ${re}`);
   };
   const waitNode = (script, what, timeoutMs = 20_000) =>
     waitFor(
@@ -91,16 +131,38 @@ export async function makeUi(app, { results } = {}) {
       what,
     );
   // A button (global, or scoped to the topmost dialog) by accessible-text regex; disabled
-  // buttons are never activated.
-  const buttonScript = (re, scope) => {
-    const source = scope === 'global' ? 'document' : `(${DIALOGS}).at(-1) ?? document`;
-    return `return [...${source}.querySelectorAll('button')].filter((e) => e.offsetParent !== null && !e.closest('[inert]')).find((b) => !b.disabled && (${re}).test((b.getAttribute('aria-label') ?? b.innerText).trim())) ?? false;`;
+  // buttons are never activated. The dialog root is parenthesized BEFORE .querySelectorAll
+  // (unparenthesized, `??` spreads the dialog element itself — never iterable), a
+  // dialog-scoped search NEVER falls back to background document controls, and the found
+  // control is scrolled into view so a W3C activation lands on it. `unique` is the
+  // identity-bound pick: exactly one visible candidate may match — zero or several keeps
+  // the wait failing (a timeout is never a pass), so a generic regex can never silently
+  // ride the first look-alike (e.g. an "Open in new tab").
+  const buttonScript = (re, scope, { unique = false } = {}) => {
+    const rootExpr = scope === 'global' ? 'document' : `((${DIALOGS}).at(-1) ?? null)`;
+    const pick = unique
+      ? `const m = [...root.querySelectorAll('button')].filter((e) => e.offsetParent !== null && !e.closest('[inert]')).filter((b) => !b.disabled && (${re}).test((b.getAttribute('aria-label') ?? b.innerText).trim()));
+         if (m.length !== 1) return false;
+         m[0].scrollIntoView({ block: 'center', behavior: 'instant' });
+         return m[0];`
+      : `const b = [...root.querySelectorAll('button')].filter((e) => e.offsetParent !== null && !e.closest('[inert]')).filter((b) => !b.disabled && (${re}).test((b.getAttribute('aria-label') ?? b.innerText).trim()))[0] ?? false;
+         if (b !== false) b.scrollIntoView({ block: 'center', behavior: 'instant' });
+         return b;`;
+    return `const root = ${rootExpr};
+      if (root === null) return false;
+      ${pick}`;
   };
-  const waitButton = async (re, what, { scope = 'global', timeoutMs = 20_000 } = {}) =>
-    waitNode(buttonScript(String(re), scope), what ?? `button ${re}`, timeoutMs);
+  const waitButton = async (
+    re,
+    what,
+    { scope = 'global', timeoutMs = 20_000, unique = false } = {},
+  ) => waitNode(buttonScript(String(re), scope, { unique }), what ?? `button ${re}`, timeoutMs);
   const clickButton = async (re, what, options) => {
+    // Keyboard is the PRIMARY modality everywhere (see pressElement): find the exact
+    // control, Enter ONCE, and let the caller's own gates judge. Never click+Enter.
     const node = await waitButton(re, what ?? `button ${re}`, options);
-    return activate(node, what ?? `button ${re}`);
+    const pressed = await pressElement(node, what ?? `button ${re}`);
+    return pressed.id;
   };
   const buttonPresent = async (re, { scope = 'global' } = {}) => {
     const raw = await dom(buttonScript(String(re), scope));
@@ -110,12 +172,39 @@ export async function makeUi(app, { results } = {}) {
   // cleared before typing, exactly as the accepted walks did.
   const typeInto = async (re, value, what, timeoutMs = 20_000) => {
     const script = `const d = (${DIALOGS}).at(-1) ?? document;
-      const i = [...d.querySelectorAll('input:not([type=radio]):not([type=checkbox]):not([type=hidden])')].filter((e) => e.offsetParent !== null).find((i) => (${re}).test([i.getAttribute('aria-label'), i.placeholder, ...[...(i.labels ?? [])].map((l) => l.innerText)].join(' '))) ?? false;
-      return i;`;
+      const i = [...d.querySelectorAll('input:not([type=radio]):not([type=checkbox]):not([type=hidden])')].filter((e) => e.offsetParent !== null).find((i) => (${re}).test([i.getAttribute('aria-label'), i.placeholder, ...[...(i.labels ?? [])].map((l) => l.innerText)].join(' ')));
+      if (i !== false && i) i.scrollIntoView({ block: 'center', behavior: 'instant' });
+      return i ?? false;`;
     const node = await waitNode(script, what ?? `input ${re}`, timeoutMs);
     const id = elementOf(node);
-    await app.query('POST', `/element/${id}/clear`, {});
-    await app.typeText(id, value);
+    // Live-proven: long values were typed INCOMPLETELY (the digest field lost its first
+    // characters to a clear/re-render race). Read the field's value back and retype ONCE
+    // when it does not match; the retry is recorded. This is a verified delivery of text,
+    // never a re-issue of an operation.
+    const accepted = [value, value.replace(/^sha256:/, '')];
+    const readBack = `const d = (${DIALOGS}).at(-1) ?? document;
+      const i = [...d.querySelectorAll('input:not([type=radio]):not([type=checkbox]):not([type=hidden])')].filter((e) => e.offsetParent !== null).find((i) => (${re}).test([i.getAttribute('aria-label'), i.placeholder, ...[...(i.labels ?? [])].map((l) => l.innerText)].join(' ')));
+      return i ? JSON.stringify({ v: String(i.value ?? '') }) : JSON.stringify({ v: null });`;
+    let typed = '';
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      await app.query('POST', `/element/${id}/clear`, {});
+      await app.typeText(id, value);
+      const raw = await app
+        .query('POST', '/execute/sync', { script: readBack, args: [] })
+        .catch(() => '{"v":null}');
+      try {
+        typed = String(JSON.parse(raw ?? '{}').v ?? '');
+      } catch {
+        typed = '';
+      }
+      if (accepted.includes(typed)) break;
+      if (results !== undefined && results.stages !== undefined) {
+        results.stages._typing = {
+          ...(results.stages._typing ?? {}),
+          [String(what)]: { attempt, typedLength: typed.length, expectedLength: value.length },
+        };
+      }
+    }
     return id;
   };
   const fieldValue = async (re, what, timeoutMs = 15_000) => {
@@ -140,14 +229,14 @@ export async function makeUi(app, { results } = {}) {
     return String(raw?.value ?? '');
   };
   // A radio/checkbox through its label, Space as the fallback (the accepted checkedChoice).
+  // `find` is a single EXPRESSION (its dialog root inside): the consumers interpolate it
+  // both as a bare expression (`return (${find});`) and as a `const` initializer — a
+  // leading statement there serialized as `const i = const d = …` and never compiled.
   const choiceScript = (arg, kind) => {
-    const find = `const d = (${DIALOGS}).at(-1) ?? document;
-      [...d.querySelectorAll('input[type="${kind}"]')].find((x) => [x.value, x.getAttribute('aria-label'), ...[...(x.labels ?? [])].map((l) => l.innerText.trim().split('\\n')[0])].some((v) => v?.toLowerCase() === ${arg}.toLowerCase())) ?? false`;
-    const labelled = `const d = (${DIALOGS}).at(-1) ?? document;
-      const i = ${find};
+    const find = `([...((${DIALOGS}).at(-1) ?? document).querySelectorAll('input[type="${kind}"]')].find((x) => [x.value, x.getAttribute('aria-label'), ...[...(x.labels ?? [])].map((l) => l.innerText.trim().split('\\n')[0])].some((v) => v?.toLowerCase() === ${arg}.toLowerCase())) ?? false)`;
+    const labelled = `const i = ${find};
       return i === false ? false : (i.labels?.[0] ?? i) ?? false;`;
-    const state = `const d = (${DIALOGS}).at(-1) ?? document;
-      const i = ${find};
+    const state = `const i = ${find};
       return i === false ? 'missing' : String(i.checked);`;
     return { find, labelled, state };
   };
@@ -157,13 +246,16 @@ export async function makeUi(app, { results } = {}) {
     const node = await waitNode(`return (${find});`, `${kind} ${label}`, timeoutMs);
     const id = elementOf(node);
     if ((await dom(state)) === 'true') return id;
-    const labelNode = await dom(labelled);
-    await activate(
-      labelNode === false || labelNode === null ? node : labelNode,
-      `${kind} ${label}`,
-    );
+    // Keyboard-primary (single delivery, live-proven): Space toggles the focused input
+    // once; the labelled pointer path stays as the ordinary alternative if Space didn't
+    // take. Never a second send once the state reads checked.
+    await app.query('POST', `/element/${id}/value`, { text: SPACE });
     if ((await dom(state)) !== 'true') {
-      await app.query('POST', `/element/${id}/value`, { text: SPACE });
+      const labelNode = await dom(labelled);
+      await activate(
+        labelNode === false || labelNode === null ? node : labelNode,
+        `${kind} ${label}`,
+      );
     }
     await waitFor(async () => (await dom(state)) === 'true', 5_000, `checked ${label}`);
     return id;
@@ -190,14 +282,25 @@ export async function makeUi(app, { results } = {}) {
       });
     }
   };
-  const probe = async () =>
-    JSON.parse(
-      (await app
-        .query('POST', '/execute/sync', { script: PROBE_SCRIPT, args: [] })
-        .catch(() => '{}')) ?? '{}',
-    );
+  const probe = async () => {
+    // Live-proven: when the WebView answer is not the expected JSON string, surface a
+    // bounded raw tail on the thrown error so the next wait records WHAT came back
+    // instead of an opaque engine message.
+    const raw = await app
+      .query('POST', '/execute/sync', { script: PROBE_SCRIPT, args: [] })
+      .catch(() => '{}');
+    try {
+      return JSON.parse(raw ?? '{}');
+    } catch (cause) {
+      throw new Error(
+        `probe parse failed: ${cause.message} — raw[${String(raw).length}]=${String(raw).slice(0, 240)}`,
+      );
+    }
+  };
   return {
     activate,
+    pressElement,
+    pressButton,
     waitButton,
     clickButton,
     buttonPresent,
@@ -226,7 +329,8 @@ export async function confirmPlan(
   const labelRe = new RegExp(`^${confirmLabel.replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`);
   const submitScript =
     () => `const d = [...document.querySelectorAll('[role="dialog"],[role="alertdialog"]')].filter((e) => e.offsetParent !== null).at(-1);
-    const b = [...(d?.querySelectorAll('button[type="submit"]') ?? [])].filter((e) => e.offsetParent !== null).find((b) => (${labelRe}).test(b.innerText.trim())) ?? false;
+    const b = [...(d?.querySelectorAll('button') ?? [])].filter((e) => e.offsetParent !== null).find((b) => (${labelRe}).test(b.innerText.trim())) ?? false;
+    if (b !== false) b.scrollIntoView({ block: 'center', behavior: 'instant' });
     return b;`;
   let dialog = true;
   let submit = false;
@@ -235,7 +339,9 @@ export async function confirmPlan(
   } catch {
     dialog = false; // no dialog: the plan ran directly (the caller's receipt gate decides)
   }
-  if (!dialog) return { dialog, passwordTyped: false };
+  if (!dialog) return { dialog, passwordTyped: false, previewText: '' };
+  // The plan preview is recorded BEFORE any activation (identity-check material).
+  const previewText = String((await ui.dialogText()) ?? '').slice(0, 2000);
   if (guardText !== undefined) {
     const guard =
       await ui.dom(`const d = [...document.querySelectorAll('[role="dialog"]')].filter((e) => e.offsetParent !== null).at(-1);
@@ -254,7 +360,10 @@ export async function confirmPlan(
     await app.query('POST', `/element/${id}/value`, { text: password });
     passwordTyped = true;
   }
-  await ui.activate(submit, `confirm ${confirmLabel}`);
+  // KEYBOARD-PRIMARY submit: the exact dialog control, Enter ONCE, then the settle judge
+  // (the submit button gone) is the only verdict — never re-activate an operation whose
+  // effect is still pending.
+  await ui.pressElement(submit, `confirm ${confirmLabel}`);
   await waitFor(
     async () => {
       // Only a definitive `false` (the button is gone) settles the wait; a failed query is
@@ -267,5 +376,5 @@ export async function confirmPlan(
     180_000,
     `the "${confirmLabel}" confirm to settle`,
   );
-  return { dialog, passwordTyped };
+  return { dialog, passwordTyped, previewText };
 }
