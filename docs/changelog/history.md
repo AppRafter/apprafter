@@ -26,6 +26,21 @@ patch of each phase.
   application. Creating a new file and replacing an existing one require distinct reviews;
   the result reports the manifest write, legacy module cleanup and `.gitignore` change.
 
+### Walked
+
+- **All eleven Applications actions passed together against a real disposable kind
+  cluster.** In one Linux Desktop session — a real WebView build, with Argo CD and the
+  platform's operator in the path — add, list, status, logs, open, remove, restart,
+  rollback, unpin, scaffold and validate completed 28 fixture checks with 47 of 47
+  assertions green. Cascading cleanup, accepted explicitly, removed one registration
+  together with its workload's custom resource and Deployment, while the primary
+  registration and both of its workloads survived; an image pin held through the next
+  reconcile. The walk verified the pin on the workload spec and the sync that followed,
+  not distinct running container content — two compared OCI references resolved to the
+  same runtime manifest — and a corrected fixture is in progress. Recorded for Linux
+  only: the CLI-output parity suite is Unix-only (on Windows it compiles zero tests),
+  and no native macOS or Windows walk has been recorded yet.
+
 ## Phase 2 — Platform-services core closed 2026-06-10 (milestone M2, plan gate 2.1–2.12)
 
 ## cli v0.2.76 / platform-stack 0.2.78 — a backup carries the streams now, and an older snapshot still says it does not (2.6d-6, unreleased)

@@ -309,6 +309,15 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > existing manifest, select **Replace** and review its path and size, the new contents, the
 > `.gitignore` change and any legacy `apprafter/cue.mod` paths to remove. If cleanup stops
 > after the manifest is written, the result identifies what was removed and what remains.
+> These eleven Application actions have also been walked together in one Linux Desktop
+> session against a disposable kind cluster, with Argo CD and the platform's operator in
+> the path: cascading cleanup, accepted explicitly, removed one registration together
+> with its workload's custom resource and Deployment, while the primary registration and
+> its two workloads were left untouched, and a pinned workload kept its pin through the
+> next reconcile. The walk verified the pin on the workload spec and the sync that
+> followed, but did not observe distinct running container content — two compared image
+> references resolved to the same runtime manifest; a corrected fixture is in progress.
+> Recorded for Linux only; a native macOS or Windows walk has not been recorded yet.
 > Each Target page also has a Notifications switch backed by its saved native preference;
 > native handler and mounted Shell tests cover saving and reading it back. Each target's pulse
 > is shown natively too: a status dot on the target's card and beside its tab, plus a badge
