@@ -83,6 +83,7 @@ import {
   getNamedApprafterApplication,
   getNamedArgoApplication,
   getNamedDeployment,
+  kubectlRead,
   listArgoApplications,
   pinFacts,
   pinHoldVerdict,
@@ -90,6 +91,11 @@ import {
   sameImageRef,
 } from './d6-kind-kubectl.mjs';
 import { classifyRemovalOutcome, receiptRowsOf } from './d6-kind-remove-capture.mjs';
+import {
+  runtimeContentOf as readRuntimeContentOf,
+  recordRuntimeContent as recordContentEntry,
+  runtimeContentTrail,
+} from './d6-kind-runtime-content.mjs';
 import { confirmPlan, makeSayer, makeUi } from './d6-kind-ui.mjs';
 import { onPath } from './native-session.mjs';
 
@@ -209,6 +215,65 @@ async function clickAct(app, ui, { re, label, effect, finalMs = 60_000, tag, xpa
     await sendOnce();
   }
   await waitFor(effect, finalMs, `${what}: effect after the keyboard activation`);
+}
+
+// ── WI-1150 runtime-content checkpoints: the CRI-reported imageID of the READY,
+// non-terminating pod of the named workload must equal the independently verified OCI
+// manifest/config digest of the expected image — proving different RUNNING content across
+// advance → pin → unpin (B→A→B), not just matching spec strings. The pure logic lives in
+// d6-kind-runtime-content.mjs so the offline regression binds the exact production bytes.
+
+/** The walk-bound content read: the named Deployment's own selector drives a real
+    `kubectl get pods --selector` ask inside the caller's namespace. */
+function runtimeContentOf(inputs, workload, ns) {
+  return readRuntimeContentOf(
+    {
+      getDeployment: (n, w) => getNamedDeployment(inputs, n, w),
+      listPods: (n, selector) =>
+        kubectlRead(inputs, [
+          'get',
+          'pods',
+          '--namespace',
+          n,
+          '--selector',
+          selector,
+          '--output',
+          'json',
+        ]),
+    },
+    workload,
+    ns,
+  );
+}
+
+async function recordRuntimeContent({
+  inputs,
+  results,
+  observer,
+  expectedManifest,
+  expectedConfig,
+  tag,
+  workload = inputs.workload,
+  ns = inputs.appNamespace,
+}) {
+  // PRECONDITION (documented honestly): the expected digests come from the independently
+  // verified OCI identities (target/wi1150-inputs/expected-nginx-image-identities.json —
+  // manifest and config blob bytes verified in each retained OCI archive), supplied as the
+  // WI1141_EXPECTED_* environment at invocation. They are never re-derived from spec
+  // strings, and a missing or wrong value can only fail (the observation never matches),
+  // never pass. The runtime-reported imageID carries the digest the kubelet resolved
+  // (containerd: the manifest digest as named); either the verified MANIFEST or CONFIG
+  // digest is accepted and WHICH identity matched is recorded — anything else stays
+  // ambiguous and unproven.
+  const entry = await recordContentEntry({
+    observe: (name, fn) => observer.observe(name, EVENTUAL_BOUND, fn),
+    readRuntime: () => runtimeContentOf(inputs, workload, ns),
+    expectedManifest,
+    expectedConfig,
+    tag,
+  });
+  results.stages.runtimeContent = [...(results.stages.runtimeContent ?? []), entry];
+  return entry.observed;
 }
 
 // ── launch + unlock (the accepted harness shapes, unchanged) ────────────────────────────
@@ -911,6 +976,26 @@ async function stageRollbackPin({
     );
   }
   results.stages.pin = { crBefore: crFacts, deploymentBefore: depFacts, argo: primaryArgo };
+  // WI-1150 runtime-content checkpoints (BEFORE the rollback): the selected workload must
+  // be RUNNING the declaration's OCI content, and the sibling the old content — judged by
+  // the CRI-reported imageID, not spec strings.
+  await recordRuntimeContent({
+    inputs,
+    results,
+    observer,
+    tag: 'before-rollback-declaration',
+    expectedManifest: process.env.WI1141_EXPECTED_MANIFEST_DECLARATION,
+    expectedConfig: process.env.WI1141_EXPECTED_CONFIG_DECLARATION,
+  });
+  await recordRuntimeContent({
+    inputs,
+    results,
+    observer,
+    tag: 'before-rollback-sibling-old',
+    expectedManifest: process.env.WI1141_EXPECTED_MANIFEST_PIN,
+    expectedConfig: process.env.WI1141_EXPECTED_CONFIG_PIN,
+    workload: inputs.siblingWorkloadList[0],
+  });
   await clickAct(app, ui, {
     re: /^Roll back…$/,
     label: 'Roll back…',
@@ -1112,6 +1197,16 @@ async function stagePinSurvivesReconcile({
 
 async function stageUnpin({ app, inputs, ui, say, evidence, results, observer, pinContext }) {
   const { depFacts, pinFactsObserved } = pinContext;
+  // WI-1150 runtime-content checkpoint (AFTER pin + the verified later reconcile): the
+  // selected workload must now be RUNNING the pinned OCI content.
+  await recordRuntimeContent({
+    inputs,
+    results,
+    observer,
+    tag: 'pinned-running',
+    expectedManifest: process.env.WI1141_EXPECTED_MANIFEST_PIN,
+    expectedConfig: process.env.WI1141_EXPECTED_CONFIG_PIN,
+  });
   await clickAct(app, ui, {
     re: /^Review the pin…$/,
     label: 'Review the pin…',
@@ -1185,6 +1280,49 @@ async function stageUnpin({ app, inputs, ui, say, evidence, results, observer, p
     released: released !== null && released !== false,
     rolledBack: rolledBack !== null,
   };
+  // WI-1150 runtime-content checkpoints (AFTER unpin): back on the declaration's content;
+  // the sibling unchanged on the old content. The trail then proves B→A→B: different
+  // RUNNING content across advance → pin → unpin, judged by CRI imageID.
+  await recordRuntimeContent({
+    inputs,
+    results,
+    observer,
+    tag: 'after-unpin-declaration',
+    expectedManifest: process.env.WI1141_EXPECTED_MANIFEST_DECLARATION,
+    expectedConfig: process.env.WI1141_EXPECTED_CONFIG_DECLARATION,
+  });
+  await recordRuntimeContent({
+    inputs,
+    results,
+    observer,
+    tag: 'after-unpin-sibling-old',
+    expectedManifest: process.env.WI1141_EXPECTED_MANIFEST_PIN,
+    expectedConfig: process.env.WI1141_EXPECTED_CONFIG_PIN,
+    workload: inputs.siblingWorkloadList[0],
+  });
+  {
+    const verdicts = runtimeContentTrail(results.stages.runtimeContent ?? []);
+    results.stages.runtimeContentBA_B = {
+      before: verdicts.before,
+      pinned: verdicts.pinned,
+      after: verdicts.after,
+      bToAToB: verdicts.bToAToB,
+    };
+    say(
+      'the runtime content moved B\u2192A\u2192B (declaration \u2192 pin \u2192 declaration), judged by CRI imageID',
+      verdicts.bToAToB,
+      JSON.stringify({
+        before: verdicts.before,
+        pinned: verdicts.pinned,
+        after: verdicts.after,
+      }),
+    );
+    say(
+      'the sibling runtime content stayed on the old content across the whole flow',
+      verdicts.siblingStable,
+      JSON.stringify({ before: verdicts.siblingBefore, after: verdicts.siblingAfter }),
+    );
+  }
 }
 
 // ── scaffold / validate — the local doors ───────────────────────────────────────────────
