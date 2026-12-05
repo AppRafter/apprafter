@@ -48,9 +48,12 @@
 //     add (2nd) the wizard registers a SECOND, independent registration (--second-*)
 //               from its own checkout fixture; the list then carries BOTH rows.
 //     remove    ONLY the second registration, with the explicit cascading-data choice:
-//               its Argo Application CR and its workload Deployment are observed gone
-//               (both demonstrably existed first) while the primary's registration, its
-//               named Application CRs and every primary workload survive untouched.
+//               its shown outcome (the receipts/refusal/failure dialog — WI-1143's
+//               capture, classified and recorded with the named receipt rows BEFORE any
+//               navigation) is evidence in its own right; then its Argo Application CR
+//               and its workload Deployment are observed gone (both demonstrably existed
+//               first) while the primary's registration, its named Application CRs and
+//               every primary workload survive untouched.
 //
 // Every UI stage stops at its first gap (screenshot + results.json); every mandatory
 // cluster observation is bounded and SEPARATELY recorded — a timeout, a skip, or an empty
@@ -86,6 +89,7 @@ import {
   pinRefOf,
   sameImageRef,
 } from './d6-kind-kubectl.mjs';
+import { classifyRemovalOutcome, receiptRowsOf } from './d6-kind-remove-capture.mjs';
 import { confirmPlan, makeSayer, makeUi } from './d6-kind-ui.mjs';
 import { onPath } from './native-session.mjs';
 
@@ -1500,6 +1504,62 @@ async function stageAddSecond({ app, inputs, ui, say, evidence, results }) {
   await ui.closePanel();
 }
 
+// WI-1143 — the removal-outcome capture: after the confirm settles (its submit button
+// gone — the run has ENDED one way or the other), wait bounded for the shown result
+// dialog — the applied/stopped receipts modal, a refused modal, or a failure modal —
+// classify it with the shared pure vocabulary (d6-kind-remove-capture.mjs), record the
+// variant, the dialog text and any receipt rows naming the registration, screenshot the
+// modal, and only then let the stage proceed to Check applications. The unchanged cluster
+// object alone cannot distinguish a stale-identity refusal, an uncertain write, a UI/focus
+// loss, or a product bug — only the SHOWN outcome can, so it is captured BEFORE any
+// navigation and never folded into a later observation. A `none` (no result dialog within
+// the bound) is itself recorded as a FAILED assertion — that is the UI arm of the
+// diagnosis, never a pass — while the stage continues: the readback and the pruning
+// observations stay the one-shot fixture's most valuable remaining evidence, and the walk's
+// exit still reports the failed assertion honestly. Nothing here re-executes, retries,
+// re-reviews, or navigates.
+async function captureRemovalOutcome({ app, ui, say, evidence, results, registration }) {
+  const classify = async () => {
+    const text = String((await ui.dialogText()) ?? '');
+    return { text, variant: classifyRemovalOutcome(text) };
+  };
+  let seen = { text: '', variant: 'none' };
+  try {
+    seen = await waitFor(
+      async () => {
+        const got = await classify();
+        return got.variant === 'none' ? false : got;
+      },
+      20_000,
+      'the removal result dialog',
+    );
+  } catch {
+    // The bound expired with no typed signature: record whatever dialog (if any) is up
+    // now — an unclassified dialog is failure_other, no dialog at all is none.
+    seen = await classify();
+  }
+  const seenProbe = await ui.probe().catch(() => ({}));
+  const receipts = receiptRowsOf(seenProbe?.rows ?? [], registration);
+  const outcome = {
+    variant: seen.variant,
+    dialogText: seen.text.slice(0, 4000),
+    receipts,
+  };
+  results.stages['remove-second'] = {
+    ...(results.stages['remove-second'] ?? {}),
+    outcome,
+  };
+  await app.captureTo(path.join(evidence, 'remove-second-outcome.png')).catch(() => {});
+  say(
+    'removal outcome captured before check applications',
+    seen.variant !== 'none',
+    `${seen.variant}${
+      receipts.length > 0 ? ` receipts=${JSON.stringify(receipts).slice(0, 500)}` : ''
+    }`,
+  );
+  return outcome;
+}
+
 async function stageRemoveSecond({
   app,
   inputs,
@@ -1599,6 +1659,18 @@ async function stageRemoveSecond({
   });
   results.stages['remove-second'].confirm = confirmed;
   results.stages['remove-second'].preview = confirmed.previewText;
+  // WI-1143: the SHOWN outcome (receipts / refusal / failure) is captured here — BEFORE
+  // any navigation — so the fixture's results distinguish a stale/refused/uncertain end
+  // from a product bug; see captureRemovalOutcome above.
+  const removalOutcome = await captureRemovalOutcome({
+    app,
+    ui,
+    say,
+    evidence,
+    results,
+    registration: inputs.secondRegistration,
+  });
+  results.stages['remove-second'].outcomeVariant = removalOutcome.variant;
   const readbackEffect = async () => {
     const seen = await ui.probe();
     const text = JSON.stringify(seen.rows ?? []);
