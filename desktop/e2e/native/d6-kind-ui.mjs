@@ -12,6 +12,19 @@ import { waitFor } from './smoke-process.mjs';
 const W3C_ELEMENT = 'element-6066-11e4-a52e-4f735466cecf';
 const ENTER = '\uE007';
 const SPACE = '\uE00D';
+// The topmost visible dialog/alertdialog — the search root the accepted walks used.
+const DIALOGS = `[...document.querySelectorAll('[role="dialog"],[role="alertdialog"]')].filter((e) => e.offsetParent !== null && !e.closest('[inert]'))`;
+
+/** The radio/checkbox finder as ONE serializable expression (its dialog root inside): the
+    consumers interpolate it both as a bare expression (`return (${find});`) and as a
+    `const` initializer — a leading statement there serialized as `const i = const d = …`
+    and never compiled. Matching accepts the caller's unambiguous PREFIX as well as exact
+    equality: the UI renders option labels truncated (title and description join on one
+    line, ellipsis included), live-proven on the Remove dialog's data-choice radio pair
+    (WI-1137 passing driver, reconciled as WI-1145) — exact-only matching could never see
+    it. Exported pure so the walk's local checks can evaluate it against a fake DOM. */
+export const choiceFindSource = (kind, arg) =>
+  `([...((${DIALOGS}).at(-1) ?? document).querySelectorAll('input[type="${kind}"]')].find((x) => [x.value, x.getAttribute('aria-label'), ...[...(x.labels ?? [])].map((l) => l.innerText.trim().split('\\n')[0])].some((v) => { const t = (v ?? '').toLowerCase(); const a = ${arg}.toLowerCase(); return t === a || t.startsWith(a); })) ?? false)`;
 
 /** The visible DOM of the one WebView, as one bounded JSON view (the accepted probe). */
 const PROBE_SCRIPT = `const visible = (el) => !!(el && el.offsetParent !== null);
@@ -56,8 +69,6 @@ export function makeSayer(assertions) {
 }
 
 export async function makeUi(app, { results } = {}) {
-  // The topmost visible dialog/alertdialog — the search root the accepted walks used.
-  const DIALOGS = `[...document.querySelectorAll('[role="dialog"],[role="alertdialog"]')].filter((e) => e.offsetParent !== null && !e.closest('[inert]'))`;
   const dom = (script) =>
     app.query('POST', '/execute/sync', { script, args: [] }).catch(() => null);
   const pageText = () => dom('return document.body.innerText;');
@@ -228,12 +239,9 @@ export async function makeUi(app, { results } = {}) {
     );
     return String(raw?.value ?? '');
   };
-  // A radio/checkbox through its label, Space as the fallback (the accepted checkedChoice).
-  // `find` is a single EXPRESSION (its dialog root inside): the consumers interpolate it
-  // both as a bare expression (`return (${find});`) and as a `const` initializer — a
-  // leading statement there serialized as `const i = const d = …` and never compiled.
+  // A radio/checkbox through its label, Space as the fallback (the accepted checkChoice).
   const choiceScript = (arg, kind) => {
-    const find = `([...((${DIALOGS}).at(-1) ?? document).querySelectorAll('input[type="${kind}"]')].find((x) => [x.value, x.getAttribute('aria-label'), ...[...(x.labels ?? [])].map((l) => l.innerText.trim().split('\\n')[0])].some((v) => v?.toLowerCase() === ${arg}.toLowerCase())) ?? false)`;
+    const find = choiceFindSource(kind, arg);
     const labelled = `const i = ${find};
       return i === false ? false : (i.labels?.[0] ?? i) ?? false;`;
     const state = `const i = ${find};
@@ -339,16 +347,30 @@ export async function confirmPlan(
   } catch {
     dialog = false; // no dialog: the plan ran directly (the caller's receipt gate decides)
   }
-  if (!dialog) return { dialog, passwordTyped: false, previewText: '' };
+  if (!dialog) return { dialog, passwordTyped: false, previewText: '', guardValue: null };
   // The plan preview is recorded BEFORE any activation (identity-check material).
   const previewText = String((await ui.dialogText()) ?? '').slice(0, 2000);
+  let guardValue = null;
   if (guardText !== undefined) {
     const guard =
       await ui.dom(`const d = [...document.querySelectorAll('[role="dialog"]')].filter((e) => e.offsetParent !== null).at(-1);
       return d?.querySelector('.confirm-require input') ?? false;`);
     if (guard !== false && guard !== null) {
-      const id = guard['element-6066-11e4-a52e-4f735466cecf'] ?? guard.ELEMENT;
-      await app.query('POST', `/element/${id}/value`, { text: guardText });
+      const gid = guard['element-6066-11e4-a52e-4f735466cecf'] ?? guard.ELEMENT;
+      await app.query('POST', `/element/${gid}/value`, { text: guardText });
+      // Typed-guard readiness: read the field back — what the guard ACTUALLY holds after
+      // typing, asserted by the caller before the mutation's outcome is judged. The guard
+      // value is the registration NAME (never secret); the password is typed but never
+      // recorded anywhere.
+      const val = await app
+        .query('POST', '/execute/sync', {
+          script: `const d = [...document.querySelectorAll('[role="dialog"]')].filter((e) => e.offsetParent !== null).at(-1);
+            const i = d?.querySelector('.confirm-require input');
+            return i ? String(i.value ?? '') : '';`,
+          args: [],
+        })
+        .catch(() => '');
+      guardValue = String(val ?? '');
     }
   }
   let passwordTyped = false;
@@ -376,5 +398,5 @@ export async function confirmPlan(
     180_000,
     `the "${confirmLabel}" confirm to settle`,
   );
-  return { dialog, passwordTyped, previewText };
+  return { dialog, passwordTyped, previewText, guardValue };
 }

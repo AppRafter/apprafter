@@ -100,6 +100,10 @@ const ADDRESS_BOUND = 15_000;
 const COLD_START_BOUND = 90_000; // the first WebKitGTK paint under a fresh Xvfb
 const READ_BOUND = 120_000; // one live read of a REAL cluster (discovery included)
 const EVENTUAL_BOUND = 120_000; // one controller's bounded eventual-state observation
+// The post-removal list readback: the live-proven bound (WI-1137 pass) — the cascade spans
+// Argo's own cleanup and the list rebuild is slower than any ordinary read. Widening only
+// avoids a false failure; the assertion itself still demands second MISSING, primary kept.
+const REMOVE_READBACK_BOUND = 420_000;
 const RECONCILE_BOUND = 300_000; // Argo's own reconcile cycle (default ~3 min)
 const FORWARD_CLOSE_BOUND = 45_000;
 const HTTP_TIMEOUT_MS = 5_000;
@@ -1611,6 +1615,58 @@ async function stageRemoveSecond({
       : null;
   results.stages['remove-second'].crBefore =
     secondCr !== null ? String(secondCr.metadata?.uid) : null;
+  // FRESH registration health + named baselines (live-proven ordering, reconciled WI-1145
+  // from the WI-1137 pass): the second registration settles Synced/Healthy and its named
+  // Deployment reaches a COMPLETE rollout BEFORE any remove ask, and the exact
+  // UIDs/resourceVersions are recorded so the later pruning observations prove the removal
+  // of THESE settled objects — never of maybe-not-yet-created ones.
+  await waitFor(
+    async () => {
+      const named = await getNamedArgoApplication(inputs, inputs.argoNamespace, secondArgoName);
+      if (!named.ok) return false;
+      return named.value.status?.sync?.status === 'Synced' &&
+        named.value.status?.health?.status === 'Healthy'
+        ? named.value
+        : false;
+    },
+    180_000,
+    'the second registration to settle Synced+Healthy before the remove',
+  );
+  const secondDepReady = await waitFor(
+    async () => {
+      const named = await getNamedDeployment(inputs, inputs.secondNamespace, inputs.secondWorkload);
+      if (!named.ok) return false;
+      const facts = deploymentFacts(named.value);
+      return facts.rolloutComplete && facts.uid ? facts : false;
+    },
+    180_000,
+    'the second workload\u2019s Deployment ready before the remove',
+  );
+  const crNamed = await getNamedApprafterApplication(
+    inputs,
+    inputs.secondNamespace,
+    inputs.secondWorkload,
+  );
+  const argoNamed = await getNamedArgoApplication(inputs, inputs.argoNamespace, secondArgoName);
+  results.stages['remove-second'].baselines = {
+    argo: argoNamed.ok
+      ? {
+          uid: argoNamed.value.metadata?.uid ?? null,
+          resourceVersion: argoNamed.value.metadata?.resourceVersion ?? null,
+          syncStatus: argoNamed.value.status?.sync?.status ?? null,
+          healthStatus: argoNamed.value.status?.health?.status ?? null,
+        }
+      : null,
+    cr: crNamed.ok
+      ? {
+          uid: crNamed.value.metadata?.uid ?? null,
+          resourceVersion: crNamed.value.metadata?.resourceVersion ?? null,
+        }
+      : null,
+    deployment: secondDepReady
+      ? { uid: secondDepReady.uid ?? null, generation: secondDepReady.generation ?? null }
+      : null,
+  };
 
   // The UI: open the second registration, then the explicit choices and the guard.
   await clickAct(app, ui, {
@@ -1637,7 +1693,11 @@ async function stageRemoveSecond({
   });
   await ui.checkChoice(`Only this registration (${inputs.secondRegistration})`, 'radio');
   // The EXPLICIT data choice: cascading cleanup (synced resources removed), checked here.
-  await ui.checkChoice('Remove the synced resources too', 'checkbox');
+  // Live-proven DOM (WI-1137 pass, reconciled WI-1145): the dialog exposes it as a RADIO
+  // pair whose label text is itself truncated with an ellipsis ("Remove the synced
+  // resou…"), so the match must use the unambiguous PREFIX and the radio kind — the pair
+  // defaults to Remove, and checkChoice only activates when the state is not checked yet.
+  await ui.checkChoice('Remove the synced res', 'radio');
   const removePrepareEffect = () =>
     ui.state(
       'remove-prepare',
@@ -1671,6 +1731,15 @@ async function stageRemoveSecond({
     registration: inputs.secondRegistration,
   });
   results.stages['remove-second'].outcomeVariant = removalOutcome.variant;
+  // The typed guard's ACTUAL field value, read back by confirmPlan before the submit: the
+  // named identity the mutation was authorized with is recorded, never assumed. A mismatch
+  // is an honest FAIL (exit 1) — the stage continues so the readback and pruning stay the
+  // one-shot fixture's remaining evidence.
+  say(
+    'the typed guard readiness is recorded',
+    confirmed.guardValue === inputs.secondRegistration,
+    `guard field value: ${JSON.stringify(confirmed.guardValue)}`,
+  );
   const readbackEffect = async () => {
     const seen = await ui.probe();
     const text = JSON.stringify(seen.rows ?? []);
@@ -1686,12 +1755,12 @@ async function stageRemoveSecond({
     re: /^Check applications$/,
     label: 'Check applications',
     effect: readbackEffect,
-    finalMs: READ_BOUND,
+    finalMs: REMOVE_READBACK_BOUND,
     tag: 'the removal outcome\u2019s check applications',
   });
   const readback = await waitFor(
     readbackEffect,
-    READ_BOUND,
+    REMOVE_READBACK_BOUND,
     'the list\u2019s readback: second gone, primary kept',
   );
   say(
