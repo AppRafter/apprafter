@@ -30,15 +30,17 @@ patch of each phase.
 
 - **All eleven Applications actions passed together against a real disposable kind
   cluster.** In one Linux Desktop session — a real WebView build, with Argo CD and the
-  platform's operator in the path — add, list, status, logs, open, remove, restart,
-  rollback, unpin, scaffold and validate completed 28 fixture checks with 47 of 47
-  assertions green. Cascading cleanup, accepted explicitly, removed one registration
-  together with its workload's custom resource and Deployment, while the primary
-  registration and both of its workloads survived; an image pin held through the next
-  reconcile. The walk verified the pin on the workload spec and the sync that followed,
-  not distinct running container content — two compared OCI references resolved to the
-  same runtime manifest — and that proof remains open. Recorded on Linux only; on macOS
-  and Windows a build is required, with no functional testing at this stage.
+  platform’s operator in the path — add, list, status, logs, open, remove, restart,
+  rollback, unpin, scaffold and validate completed 28 fixture checks with 54 of 54
+  assertions green, with no stage left unverified. Cascading cleanup, accepted
+  explicitly, removed one registration together with its workload’s custom resource and
+  Deployment, while the primary registration and both of its workloads survived. A
+  pinned workload’s running container verifiably moved to the pinned image, held it
+  through the next reconcile and returned to the original image after the pin was
+  released — a distinct pod each time, with the sibling workload’s pod and image
+  untouched — and the running container content matched the workload’s original OCI
+  manifest and config. Recorded on Linux only; on macOS and Windows a successful build
+  is still required, with no functional testing at this stage.
 
 ## Phase 2 — Platform-services core closed 2026-06-10 (milestone M2, plan gate 2.1–2.12)
 

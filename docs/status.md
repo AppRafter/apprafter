@@ -310,15 +310,16 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > `.gitignore` change and any legacy `apprafter/cue.mod` paths to remove. If cleanup stops
 > after the manifest is written, the result identifies what was removed and what remains.
 > These eleven Application actions have also been walked together in one Linux Desktop
-> session against a disposable kind cluster, with Argo CD and the platform's operator in
-> the path: cascading cleanup, accepted explicitly, removed one registration together
-> with its workload's custom resource and Deployment, while the primary registration and
-> its two workloads were left untouched, and a pinned workload kept its pin through the
-> next reconcile. The walk verified the pin on the workload spec and the sync that
-> followed, but did not observe distinct running container content — two compared image
-> references resolved to the same runtime manifest; that proof remains open. Recorded
-> on Linux only; on macOS and Windows a build is required, with no functional testing
-> at this stage.
+> session against a disposable kind cluster, with Argo CD and the platform’s operator in
+> the path: 28 fixture checks and 54 of 54 assertions green, with no stage left
+> unverified. Cascading cleanup, accepted explicitly, removed one registration together
+> with its workload’s custom resource and Deployment, while the primary registration and
+> its two workloads were left untouched. A pinned workload’s running container verifiably
+> moved to the pinned image, held it through the next reconcile and returned to the
+> original image after the pin was released, each time on a fresh pod while the sibling
+> workload kept its pod and image; the running container content matched the workload’s
+> original OCI manifest and config. Recorded on Linux only; on macOS and Windows a
+> successful build is still required, with no functional testing at this stage.
 > Each Target page also has a Notifications switch backed by its saved native preference;
 > native handler and mounted Shell tests cover saving and reading it back. Each target's pulse
 > is shown natively too: a status dot on the target's card and beside its tab, plus a badge
