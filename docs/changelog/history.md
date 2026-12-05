@@ -37,9 +37,8 @@ patch of each phase.
   registration and both of its workloads survived; an image pin held through the next
   reconcile. The walk verified the pin on the workload spec and the sync that followed,
   not distinct running container content — two compared OCI references resolved to the
-  same runtime manifest — and a corrected fixture is in progress. Recorded for Linux
-  only: the CLI-output parity suite is Unix-only (on Windows it compiles zero tests),
-  and no native macOS or Windows walk has been recorded yet.
+  same runtime manifest — and that proof remains open. Recorded on Linux only; on macOS
+  and Windows a build is required, with no functional testing at this stage.
 
 ## Phase 2 — Platform-services core closed 2026-06-10 (milestone M2, plan gate 2.1–2.12)
 

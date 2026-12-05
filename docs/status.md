@@ -316,8 +316,9 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > its two workloads were left untouched, and a pinned workload kept its pin through the
 > next reconcile. The walk verified the pin on the workload spec and the sync that
 > followed, but did not observe distinct running container content — two compared image
-> references resolved to the same runtime manifest; a corrected fixture is in progress.
-> Recorded for Linux only; a native macOS or Windows walk has not been recorded yet.
+> references resolved to the same runtime manifest; that proof remains open. Recorded
+> on Linux only; on macOS and Windows a build is required, with no functional testing
+> at this stage.
 > Each Target page also has a Notifications switch backed by its saved native preference;
 > native handler and mounted Shell tests cover saving and reading it back. Each target's pulse
 > is shown natively too: a status dot on the target's card and beside its tab, plus a badge
