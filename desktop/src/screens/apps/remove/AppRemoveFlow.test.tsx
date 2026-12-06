@@ -4,7 +4,8 @@
 // and the selected registration only — the group label has no field to arrive in), a held
 // destructive review cancelled before its confirm is discarded and refuses `op_execute`
 // forever (no write), a confirmed run shows the receipts exactly as they answer (an accepted
-// request is never worded as gone; a confirmed disappearance says so), a stopped run names the
+// request is never worded as gone; a confirmed disappearance says so; WI-1172: an AMBIGUOUS
+// delete keeps its own `no verdict` fact, never a disappearance claim), a stopped run names the
 // partial finalizer change beside the denied delete and the untouched tail, and the one way on
 // — Check applications — is read-only: the host's callback, never a re-execute.
 import { afterEach, beforeEach, expect, mock, test } from 'bun:test';
@@ -258,6 +259,54 @@ test('a stopped run keeps every stage its own fact with its exact scope, and the
   expect(within(outcome).getByText(/Never attempted: web-stage/)).toBeDefined();
   await user.click(within(outcome).getByRole('button', { name: 'Check applications' }));
   expect(onCheckApplications).toHaveBeenCalledTimes(1);
+});
+
+test('an ambiguous delete keeps its own fact: no verdict is worded, never a disappearance, and the way on stays read-only', async () => {
+  // The dedicated UI regression for the AMBIGUOUS delete receipt (the run answered, but
+  // this delete's outcome did not): its own wording stands — `no verdict` — never folded
+  // into `already gone` or `removal requested`, and the plan is spent once with the
+  // host's read-only Check applications as the one way on.
+  const inner = heldRemovePlan({
+    removed: 'applied',
+    receipts: [
+      {
+        registration: 'web-prod',
+        target: 'prod-eu',
+        namespace: 'argocd',
+        finalizers: null,
+        delete: { outcome: 'unknown' },
+      },
+    ],
+  } as unknown as JsonValue);
+  const { user, onCheckApplications, onClose } = renderFlow({ prepare: readyPrepare(inner) });
+  const confirm = await screen.findByRole('dialog', {
+    name: "Remove Argo CD Application 'web-prod'",
+  });
+  await user.type(within(confirm).getByLabelText(/Type web-prod to confirm/), 'web-prod');
+  await user.click(within(confirm).getByRole('button', { name: 'Remove application' }));
+  // The run answered definitively as a run — the receipt's own answer is the ambiguous one.
+  await screen.findByText(/Every reviewed registration answered definitively/);
+  const outcome = screen.getByRole('dialog', {
+    name: "Remove Argo CD Application 'web-prod'",
+  });
+  // The ambiguous delete says exactly its own words: whether the delete landed is not
+  // known, and the list is the way to learn — never a gone claim, never a requested claim.
+  expect(
+    within(outcome).getByText(
+      'no verdict — whether the delete landed is not known; read the list to learn',
+    ),
+  ).toBeDefined();
+  expect(within(outcome).queryByText(/already gone/)).toBeNull();
+  expect(within(outcome).queryByText(/removal requested/)).toBeNull();
+  expect(within(outcome).queryByText(/the server confirms nothing answers/)).toBeNull();
+  // No retry: the plan is spent once; the acknowledged way on is the host's read-only
+  // list action, and the overlay (with the ambiguous receipt above the row) stays up.
+  await user.click(within(outcome).getByRole('button', { name: 'Check applications' }));
+  expect(onCheckApplications).toHaveBeenCalledTimes(1);
+  expect(onClose).not.toHaveBeenCalled();
+  await settleIpc();
+  const refused = await api.opExecute(inner.opId, new Channel()).catch((e: unknown) => e);
+  expect((refused as api.IpcError).error.code).toBe(DESKTOP_ERROR_CODES.PLAN_NOT_FOUND);
 });
 
 test('a run that ends failed keeps the failure up past the confirm’s own settled close', async () => {

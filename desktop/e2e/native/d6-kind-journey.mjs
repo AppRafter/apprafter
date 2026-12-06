@@ -46,7 +46,14 @@
 //               folder; the folder's own files are verified on disk.
 //     validate  the standalone Validate panel answers about that same folder.
 //     add (2nd) the wizard registers a SECOND, independent registration (--second-*)
-//               from its own checkout fixture; the list then carries BOTH rows.
+//               from its own checkout fixture, with the declared-env choice the wizard
+//               itself requires made explicit (the picker's own Base card — the fixture's
+//               expected name is derived exactly, never a suffix guess); the created
+//               registration's OWN detail page is then verified (identity and AppProject
+//               from the rendered facts of the exact read — never the toast; an optional
+//               coverage receipt, only when positively identified, is acknowledged
+//               first), the walk returns through the page's own back control, and the
+//               list carries BOTH registrations as DISTINCT rows.
 //     remove    ONLY the second registration, with the explicit cascading-data choice:
 //               its shown outcome (the receipts/refusal/failure dialog — WI-1143's
 //               capture, classified and recorded with the named receipt rows BEFORE any
@@ -77,6 +84,13 @@ import {
   waitFor,
   writeBusConf,
 } from './approval-bus/session.mjs';
+import {
+  classifyCreatedReceipt,
+  declaredEnvDecision,
+  detailReadbackVerdict,
+  distinctRowsVerdict,
+  proposedRegistrationMatches,
+} from './d6-kind-add-readback.mjs';
 import { parseArgs, preflight, usage } from './d6-kind-contract.mjs';
 import {
   deploymentFacts,
@@ -1593,7 +1607,106 @@ async function stageAddSecond({ app, inputs, ui, say, evidence, results }) {
       'the registration name field',
     );
   }
-  results.stages['add-second'] = { observedNamespace, observedName };
+  // WI-1172 — the explicit declared-env choice (WI-1162 semantics, walked): the
+  // 'Declared environments' fieldset renders whenever the manifest read answered —
+  // INCLUDING the base-only case, where the product states the positive fact ("The
+  // manifest declares no environments — a base-only deploy.") with ZERO radios. The
+  // probe reads the fieldset's real facts (option count, the positive note, the explicit
+  // Base card) and the pure decision proceeds on the note-as-stated, REQUIRES the
+  // explicit Base pick when options stand, and refuses everything else (an empty
+  // fieldset without the note, options without a Base card, options beside the note) —
+  // the derived registration keeps the fixture's real expected name exactly, never a
+  // suffix guessed from it.
+  const pickerSeen = String(
+    await ui.dom(
+      `const d = [...document.querySelectorAll('[role="dialog"],[role="alertdialog"]')].filter((e) => e.offsetParent !== null).at(-1) ?? document;
+       const fs = [...d.querySelectorAll('fieldset.choice-cards')].filter((f) => f.offsetParent !== null).find((f) => (f.querySelector('legend')?.innerText ?? '').trim() === 'Declared environments');
+       if (!fs) return 'absent';
+       const radios = [...fs.querySelectorAll('input[type="radio"]')];
+       const note = (fs.textContent ?? '').includes('The manifest declares no environments');
+       const base = radios.some((x) => [...(x.labels ?? [])].some((l) => (l.innerText ?? '').includes('Base (no environment)')));
+       return 'r' + radios.length + ' n' + (note ? 1 : 0) + ' b' + (base ? 1 : 0);`,
+    ),
+  );
+  const envFacts = (() => {
+    if (pickerSeen === 'absent') {
+      return { fieldsetPresent: false, radioCount: 0, saysBaseOnly: false, baseCardPresent: false };
+    }
+    const m = /^r(\d+) n([01]) b([01])$/.exec(pickerSeen);
+    if (m === null) {
+      return {
+        fieldsetPresent: true,
+        radioCount: -1,
+        saysBaseOnly: false,
+        baseCardPresent: false,
+      }; // an unintelligible answer is the decision's refused arm, never a guess
+    }
+    return {
+      fieldsetPresent: true,
+      radioCount: Number(m[1]),
+      saysBaseOnly: m[2] === '1',
+      baseCardPresent: m[3] === '1',
+    };
+  })();
+  const envDecision = declaredEnvDecision(envFacts);
+  if (envDecision.action === 'refuse') {
+    throw new Error(`the second registration's env choice is unmakeable: ${envDecision.why}`);
+  }
+  if (envDecision.action === 'pick-base') {
+    await ui.checkChoice('Base (no environment)', 'radio');
+  }
+  // The wizard's own derivation fact: the step's hint names the exact Argo CD
+  // registration the native prepare will derive — it must be exactly the fixture's
+  // expected registration, said by the UI, not assumed by the walk.
+  const proposed = await ui.state(
+    'second-proposed-name',
+    (t) => t.includes('Argo CD will register'),
+    { scope: 'dialog', timeoutMs: 30_000 },
+  );
+  const proposedOk = proposedRegistrationMatches(proposed, inputs.secondRegistration);
+  say(
+    `the wizard derives exactly the fixture's expected registration ${inputs.secondRegistration}`,
+    proposedOk,
+    proposedOk ? 'the registration step\u2019s own hint' : String(proposed ?? '').slice(-300),
+  );
+  if (!proposedOk) {
+    throw new Error(
+      `the wizard's derived registration is not the fixture's ${inputs.secondRegistration}: ${String(proposed ?? '').slice(-300)}`,
+    );
+  }
+  // The AppProject stands at the wizard's own default 'apps' — the walk never moves it:
+  // a normal Remove (the stage below) needs an apps registration.
+  const checkedProject = String(
+    await ui.dom(
+      `const d = [...document.querySelectorAll('[role="dialog"],[role="alertdialog"]')].filter((e) => e.offsetParent !== null).at(-1) ?? document;
+       const fs = [...d.querySelectorAll('fieldset.choice-cards')].filter((f) => f.offsetParent !== null).find((f) => (f.querySelector('legend')?.innerText ?? '').trim() === 'AppProject');
+       if (!fs) return 'missing-picker';
+       const checked = fs.querySelector('input[type="radio"]:checked');
+       if (!checked) return 'none-checked';
+       return [...(checked.labels ?? [])].map((l) => (l.innerText ?? '').trim()).join(' ');`,
+    ),
+  );
+  say(
+    'the AppProject stands at apps (a normal Remove needs an apps registration)',
+    checkedProject === 'apps',
+    checkedProject,
+  );
+  if (checkedProject !== 'apps') {
+    throw new Error(
+      `the wizard's AppProject is ${checkedProject}, not apps — the walk leaves the second registration in apps`,
+    );
+  }
+  results.stages['add-second'] = {
+    observedNamespace,
+    observedName,
+    envChoice: {
+      decision: envDecision.action,
+      why: envDecision.why,
+      fieldsetFacts: envFacts,
+      probeAnswer: pickerSeen,
+    },
+    appProject: checkedProject,
+  };
   await clickAct(app, ui, {
     re: /^Review$/,
     label: 'Review',
@@ -1616,34 +1729,159 @@ async function stageAddSecond({ app, inputs, ui, say, evidence, results }) {
   });
   results.stages['add-second'].confirm = confirmed;
   results.stages['add-second'].preview = confirmed.previewText;
-  const view = await waitFor(
+  // ── WI-1172: the accepted post-Add behavior (372c721b beside 0fa24a7a) ─────────────
+  // The old wait — both registrations in list rows immediately after the confirm — is
+  // REPLACED, not weakened. The created write's own sequence is: the toast (and, only
+  // when the coverage notice fired, the persistent receipt modal) ride over the EXACT
+  // readback — the flow closes itself and the host opens the created registration's OWN
+  // detail page in the reviewed AppProject's scope. The walk:
+  //   1. acknowledges ONLY a positively identified coverage receipt — its headline names
+  //      the created registration and the honest gap is shown; an unclassified dialog
+  //      fails the stage and is never clicked, dismissed or navigated past (no
+  //      additional write: the spent plan cannot run again, and nothing retries);
+  //   2. verifies the DETAIL page's own rendered readback — the identity and AppProject
+  //      rows of the exact read's facts table — never the toast or a cached string;
+  //   3. navigates back through the page's own back control;
+  //   4. only then asserts BOTH registrations in DISTINCT list rows, independently.
+  let landing;
+  try {
+    landing = await waitFor(
+      async () => {
+        const dlg = String((await ui.dialogText()) ?? '');
+        const receipt = classifyCreatedReceipt(dlg, inputs.secondRegistration);
+        const seen = await ui.probe();
+        results.stages['add-second'] = {
+          ...(results.stages['add-second'] ?? {}),
+          landed: { receipt, standingDialog: dlg.slice(0, 400) },
+          landedView: seen,
+        };
+        if (receipt === 'identified') return { kind: 'receipt', text: dlg };
+        return detailReadbackVerdict(seen, {
+          registration: inputs.secondRegistration,
+          project: 'apps',
+        }).ok
+          ? { kind: 'detail' }
+          : false;
+      },
+      READ_BOUND,
+      'the created registration\u2019s own readback (or its positively identified coverage receipt)',
+    );
+  } catch (cause) {
+    // The bound expired: name WHAT stood. An unclassified modal is the failure itself —
+    // the walk never dismisses it blind to get on.
+    const dlg = String((await ui.dialogText()) ?? '');
+    if (classifyCreatedReceipt(dlg, inputs.secondRegistration) === 'foreign') {
+      throw new Error(
+        `an unclassified dialog stands after the created confirm — never clicked blind: ${dlg.slice(0, 300)}`,
+      );
+    }
+    throw cause;
+  }
+  const pageOnLanding = String((await ui.pageText()) ?? '');
+  results.stages['add-second'].toastObserved = {
+    namedCreated: pageOnLanding.includes(`Registered ${inputs.secondRegistration}`),
+    note: 'recorded only — never readback evidence',
+  };
+  if (landing.kind === 'receipt') {
+    say(
+      `the created registration's coverage receipt stands, positively identified for ${inputs.secondRegistration}`,
+      true,
+      'its own headline plus the no-credential gap',
+    );
+    await app.captureTo(path.join(evidence, 'add-second-receipt.png')).catch(() => {});
+    // The one acknowledged way on: the receipt's own Done — the receipt's identification
+    // above is what made THIS dialog clickable, and the effect is its own disappearance.
+    await clickAct(app, ui, {
+      re: /^Done$/,
+      label: 'Done',
+      effect: async () => {
+        const dlg = String((await ui.dialogText()) ?? '');
+        return classifyCreatedReceipt(dlg, inputs.secondRegistration) === 'identified'
+          ? false
+          : 'receipt-acknowledged';
+      },
+      finalMs: 45_000,
+      tag: 'the coverage receipt\u2019s own Done',
+    });
+  }
+  // The exact readback (372c721b): the detail page's own facts — the identity and
+  // AppProject rows of the exact read — name the created registration. The toast and the
+  // navigation argument are never evidence here; the rows are what the read ANSWERED.
+  const detail = await waitFor(
     async () => {
       const seen = await ui.probe();
       results.stages['add-second'] = {
         ...(results.stages['add-second'] ?? {}),
-        readbackView: seen,
+        detailView: seen,
       };
-      const text = JSON.stringify(seen.rows ?? []);
-      return text.includes(inputs.secondRegistration) && text.includes(inputs.registration)
-        ? seen
-        : false;
+      const verdict = detailReadbackVerdict(seen, {
+        registration: inputs.secondRegistration,
+        project: 'apps',
+      });
+      return verdict.ok ? verdict : false;
     },
     READ_BOUND,
-    'the list\u2019s readback with BOTH registrations',
+    'the exact created registration\u2019s own detail readback (identity and AppProject from the rendered facts)',
   );
   say(
-    'the list reads back the second AND the primary registration',
+    `the exact readback names ${inputs.secondRegistration} in AppProject apps`,
     true,
-    JSON.stringify(
-      (view.rows ?? []).filter(
-        (r) => r.includes(inputs.secondRegistration) || r.includes(inputs.registration),
-      ),
-    ),
+    JSON.stringify({
+      titled: detail.titled,
+      identityRow: detail.identityRow,
+      projectRow: detail.projectRow,
+    }),
+  );
+  await app.captureTo(path.join(evidence, 'add-second-detail.png')).catch(() => {});
+  // Back through the page's OWN control — the detail page's real back button, activated
+  // like every other control — never a synthetic navigation.
+  await clickAct(app, ui, {
+    re: /^Back to applications$/,
+    label: 'Back to applications',
+    effect: async () => {
+      const seen = await ui.probe();
+      results.stages['add-second'] = {
+        ...(results.stages['add-second'] ?? {}),
+        backView: seen,
+      };
+      return (seen.buttons ?? []).some((b) => b.text === 'Add application') ? seen : false;
+    },
+    finalMs: READ_BOUND,
+    tag: 'the detail page\u2019s own back',
+  });
+  // The INDEPENDENT list readback: BOTH registrations, each in exactly one DISTINCT row —
+  // the old both-present assertion, made stricter. The rows come from the list's own
+  // reached read, never from the add's toast or a cached string.
+  const readback = await waitFor(
+    async () => {
+      const seen = await ui.probe();
+      results.stages['add-second'] = {
+        ...(results.stages['add-second'] ?? {}),
+        listReadbackView: seen,
+      };
+      const reached = (seen.polling ?? []).some((line) => /^(Polling|Last read)/.test(line));
+      const verdict = distinctRowsVerdict(seen.rows, {
+        primary: inputs.registration,
+        second: inputs.secondRegistration,
+      });
+      return reached && verdict.ok ? { seen, verdict } : false;
+    },
+    READ_BOUND,
+    'the list\u2019s independent readback with BOTH registrations in DISTINCT rows',
+  );
+  say(
+    'the list reads back the second AND the primary registration as two DISTINCT rows',
+    true,
+    JSON.stringify({
+      primaryRow: readback.verdict.primaryRow,
+      secondRow: readback.verdict.secondRow,
+    }),
   );
   await app.captureTo(path.join(evidence, 'add-second.png')).catch(() => {});
-  // Close the wizard's registration status modal before the remove stage — its inert
-  // backdrop blocks every background control.
-  await ui.closePanel();
+  // No blanket panel-closing here (the old closePanel): the flow closed itself through
+  // the exact readback, and the only modal that could stand — the identified coverage
+  // receipt — was acknowledged through its own Done above. Nothing is dismissed blind
+  // before the remove stage.
 }
 
 // WI-1143 — the removal-outcome capture: after the confirm settles (its submit button
