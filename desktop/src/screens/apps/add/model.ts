@@ -20,9 +20,15 @@
 // about the checkout or the manifest. None of this is app validation: a namespace
 // read is the pickers' preselect, never a 'manifest validated' claim.
 
-/** The AppProjects a registration may land in — the CLI wizard's three choices. */
+/**
+ * The AppProject a registration lands in (`spec.project`): the CLI wizard's three
+ * presets (`APP_PROJECTS`) beside any custom, CLI-compatible name the operator
+ * types — validated as a Kubernetes identifier (a DNS-1123 label) before the
+ * review may start, the same rule the form's other identities and the native gate
+ * hold. A plain string, not a closed union: an AppProject is the operator's own.
+ */
 export const APP_PROJECTS = ['apps', 'platform', 'platform-providers'] as const;
-export type AppProject = (typeof APP_PROJECTS)[number];
+export type AppProject = string;
 
 /** The credential-coverage gate (WI-1077): advisory `present`, strict `confirmed`. */
 export const COVERAGE_GATES = ['present', 'confirmed'] as const;
@@ -61,7 +67,10 @@ export interface AddAppReviewArgs {
   readonly sourcePath: string;
   /** The logical application name, stamped as the `apprafter.io/application` label. */
   readonly logicalName: string;
-  /** The AppProject the registration lands in (`spec.project`). */
+  /**
+   * The AppProject the registration lands in (`spec.project`): a preset or a
+   * custom, Kubernetes-identifier-shaped name the operator typed.
+   */
   readonly project: AppProject;
   /** The destination namespace (`spec.destination.namespace`). */
   readonly namespace: string;
@@ -232,6 +241,55 @@ export function dnsNameMessage(problem: DnsNameProblem | null): string | null {
   }
 }
 
+/** A Kubernetes object name bound (an AppProject): 253 characters in all. */
+const DNS_SUBDOMAIN_MAX = 253;
+
+/**
+ * Why an AppProject name is unusable — the Kubernetes OBJECT name rule the native
+ * gate holds `spec.project` to (the core's `apps::is_dns_subdomain`, mirrored): an
+ * RFC 1123 subdomain of dot-separated DNS-1123 labels, 253 characters in all. Not
+ * the label rule — dots are part of the actual shape, and refusing them here would
+ * be an extra restriction the cluster does not have.
+ */
+export type ProjectNameProblem =
+  | 'empty'
+  | 'too_long'
+  | 'segment_too_long'
+  | 'edge_dot'
+  | 'edge_dash'
+  | 'invalid_char';
+
+export function projectNameProblem(value: string): ProjectNameProblem | null {
+  if (value === '') return 'empty';
+  if (value.length > DNS_SUBDOMAIN_MAX) return 'too_long';
+  for (const segment of value.split('.')) {
+    if (segment === '') return 'edge_dot';
+    if (segment.length > DNS_LABEL_MAX) return 'segment_too_long';
+    if (segment.startsWith('-') || segment.endsWith('-')) return 'edge_dash';
+    if (!DNS_LABEL.test(segment)) return 'invalid_char';
+  }
+  return null;
+}
+
+export function projectNameMessage(problem: ProjectNameProblem | null): string | null {
+  switch (problem) {
+    case null:
+      return null;
+    case 'empty':
+      return 'Enter a name.';
+    case 'too_long':
+      return `At most ${DNS_SUBDOMAIN_MAX} characters.`;
+    case 'segment_too_long':
+      return `Each part between dots is at most ${DNS_LABEL_MAX} characters.`;
+    case 'edge_dot':
+      return 'No dot at the start or the end, and none doubled.';
+    case 'edge_dash':
+      return 'No dash at the start or the end.';
+    case 'invalid_char':
+      return 'Lowercase letters, digits, dashes and dots only.';
+  }
+}
+
 /** A repository URL is the review's and core's to judge; here only emptiness blocks Next. */
 export const repoUrlProblem = (value: string): 'empty' | null => (value === '' ? 'empty' : null);
 /** A revision (branch, tag or SHA) must be named; the core resolves it. */
@@ -280,6 +338,22 @@ export function registrationNameOf(logicalName: string, env: string | null): str
 }
 
 /**
+ * The exact registration a confirmed review would make (WI-1164): the selected target,
+ * the derived Argo CD Application name (`registrationNameOf`) and the reviewed
+ * AppProject — the three facts an exact readback in that scope needs, carried through
+ * the created toast and the uncertain verdict's Check Applications alike. Plain data:
+ * the flow builds it once at the review, and the host reads with it, never re-derives.
+ */
+export interface RegistrationReadback {
+  /** The selected target the registration was prepared against. */
+  readonly target: string;
+  /** The derived Argo CD Application name (`<name>` / `<name>-<env>`). */
+  readonly registration: string;
+  /** The reviewed AppProject the registration lands in. */
+  readonly project: string;
+}
+
+/**
  * The review request the draft builds, or `null` while any required field is wrong. The
  * ONE place draft text becomes transport values: trimmed, a blank environment folded to
  * `null` (base deploy), the source path kept as typed (the core normalises `/` and
@@ -292,6 +366,7 @@ export function reviewArgsOf(draft: {
   readonly logicalName: FieldDraft;
   readonly namespace: FieldDraft;
   readonly env: FieldDraft;
+  /** The effective AppProject: a preset, or the custom name as typed. */
   readonly project: AppProject;
   readonly gate: CoverageGate;
   readonly gitProbe: GitProbeChoice;
@@ -303,11 +378,13 @@ export function reviewArgsOf(draft: {
   const revision = draft.revision.text.trim();
   const logicalName = draft.logicalName.text.trim();
   const namespace = draft.namespace.text.trim();
+  const project = draft.project.trim();
   if (
     repoUrlProblem(repoUrl) !== null ||
     revisionProblem(revision) !== null ||
     dnsNameProblem(logicalName) !== null ||
-    dnsNameProblem(namespace) !== null
+    dnsNameProblem(namespace) !== null ||
+    projectNameProblem(project) !== null
   ) {
     return null;
   }
@@ -321,7 +398,7 @@ export function reviewArgsOf(draft: {
     logicalName,
     namespace,
     env: env === '' ? null : env,
-    project: draft.project,
+    project,
     gate: draft.gate,
     gitProbe: draft.gitProbe,
     // The exact selection, as the route will validate it: the folder and the named

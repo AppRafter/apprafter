@@ -19,6 +19,7 @@
 
 use std::sync::Arc;
 
+use apprafter_core::apps::add_hints::AddHints;
 use apprafter_core::apps::validate::SelectedValidation;
 use apprafter_core::apps::{AppListRow, AppListScope, NamedRegistration, UnhealthyAck};
 use apprafter_core::platform::PlatformReport;
@@ -705,6 +706,24 @@ pub async fn app_validate(
 ) -> Result<SelectedValidation, UiError> {
     on_shell_ui(&shell, move |shell| {
         read_commands::app_validate(shell, path, read_id)
+    })
+    .await
+}
+
+/// The Add form's one target-hints read (D.6, WI-1163), owned by the page's
+/// `readId`: the named target selects the read, the typed answer moves back
+/// whole — each half its own honest arm (declared/unset/denied/unknown), an
+/// unavailable half part of the answer and never the command's error. The
+/// hints ride beside the Add prepare — the form edits freely with no hints
+/// at all, and nothing here is a prerequisite of registering.
+#[tauri::command]
+pub async fn app_add_hints(
+    shell: ShellState<'_>,
+    target: String,
+    read_id: ReadId,
+) -> Result<AddHints, UiError> {
+    on_shell_ui(&shell, move |shell| {
+        read_commands::app_add_hints(shell, target, read_id)
     })
     .await
 }

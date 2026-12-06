@@ -5,14 +5,18 @@
 // user-editable form), a ready answer's bounded review is HELD on this overlay's scope and
 // confirmed ONCE through the generic PlanConfirm, and the run's typed result
 // (`RegistrationApplied`) is decoded here: `created` is the ONE success (toast, read-only
-// list refresh, close — WI-1165: when the coverage notice fired, its concrete remedy is
-// a PERSISTENT receipt instead of the toast alone, and the close waits for its
-// dismissal); `already_exists`, `unknown` and `refused` are verdicts, never
+// list refresh, the exact readback beside it — WI-1164 —, close; WI-1165: when the
+// coverage notice fired, its concrete remedy is a PERSISTENT receipt instead of the toast
+// alone, and the exact readback waits for that receipt's acknowledgement — the notice is
+// shown first, the drill-in only after it); `already_exists`, `unknown` and `refused` are
+// verdicts, never
 // successes and never retries — they show in their own words and leave the wizard open, so
 // an occupied name can be corrected and reviewed again, and an UNKNOWN outcome's dialog
 // offers the one read-only way on: Check Applications, which closes the stale form and
-// reads the selected target's list — nothing re-executes. The readback for known-enough
-// verdicts is the read-only list refresh: the host's own query re-reads, nothing is resent.
+// hands the host the EXACT derived registration — target, Argo CD name, reviewed
+// AppProject (WI-1164) — so its scoped query reads that exact object in that exact
+// project's scope; nothing re-executes. The readback for known-enough verdicts is the
+// read-only list refresh: the host's own query re-reads, nothing is resent.
 //
 // A selected checkout is re-read freshly through the SAME owned port just before the
 // prepare (`localRefusalOf`): a manifest that now reads missing or no-workload is never
@@ -44,11 +48,13 @@ import { Modal } from '../../../components/Modal';
 import { PlanConfirm } from '../../../components/PlanConfirm';
 import { useToast } from '../../../components/Toast';
 import { opDiscard, opStartAppAddPrepare } from '../../../ipc/api';
+import type { AddHints } from '../../../ipc/generated/AddHints';
 import type { AppAddForm } from '../../../ipc/generated/AppAddForm';
 import type { AppAddPrepared } from '../../../ipc/generated/AppAddPrepared';
 import { CORE_ERROR_CODES } from '../../../ipc/generated/core-errors';
 import type { OpId } from '../../../ipc/generated/OpId';
 import type { PlanView } from '../../../ipc/generated/PlanView';
+import type { RegistrationApplied } from '../../../ipc/generated/RegistrationApplied';
 import type { RegistrationNotice } from '../../../ipc/generated/RegistrationNotice';
 import type { JsonValue } from '../../../ipc/generated/serde_json/JsonValue';
 import type { UiError } from '../../../ipc/generated/UiError';
@@ -60,15 +66,17 @@ import { useScope } from '../../../state/scope';
 import { useShownFailure } from '../../../state/shownFailure';
 import { AddAppWizard } from './AddAppWizard';
 import { GenerateManifest } from './GenerateManifest';
+import type { AddHintsAsk, AddHintsInspect } from './hints';
 import type {
   AddAppReviewArgs,
-  AppProject,
   ManifestUnavailableWhy,
   ManifestUnreadableWhy,
+  RegistrationReadback,
   SourceInspect,
   SourceInspectAsk,
   SourceRead,
 } from './model';
+import { registrationNameOf } from './model';
 import type { ScaffoldWires } from './scaffold';
 import type { NoticeReceiptWords } from './words';
 import {
@@ -94,6 +102,24 @@ export interface AddAppFlowProps {
    */
   readonly refreshList: () => void;
   /**
+   * The exact readback on the ONE success (WI-1164): the created registration's
+   * facts — target, derived Argo CD name, reviewed AppProject — handed to the host,
+   * which reads that exact registration in that exact project's scope beside the
+   * toast. When the coverage notice fired (WI-1165), the persistent receipt stands
+   * FIRST and this runs only on its acknowledgement — never past an unread receipt.
+   * Unwired, the flow closes on its own (the plain accepted end).
+   */
+  readonly onRegistered?: ((readback: RegistrationReadback) => void) | undefined;
+  /**
+   * The uncertain verdict's acknowledged way on (WI-1164): Check Applications hands the
+   * host the EXACT registration the review derived — target, derived Argo CD name and
+   * reviewed AppProject — so the host reads that exact registration in that exact
+   * project's scope (its own scoped query, never a resend; the spent plan cannot run
+   * again). Unwired, the button keeps the plain fallback: close the stale form and let
+   * the list read again.
+   */
+  readonly onCheckApplications?: ((readback: RegistrationReadback) => void) | undefined;
+  /**
    * The prepare read's one wire method, as `api.opStartAppAddPrepare` implements it;
    * the host passes the real client, a test its own.
    */
@@ -109,6 +135,17 @@ export interface AddAppFlowProps {
    * remote. Absent, the wizard shows no Generate at all — never a stand-in.
    */
   readonly generate?: ScaffoldWires | undefined;
+  /**
+   * The form's best-effort target hints (WI-1163): the owner's port over the real
+   * `app_add_hints` — asked ONCE per mount with this route's target, retired (the
+   * ask's own cancel) when the mount goes. The typed answer's halves ride the
+   * wizard as plain facts (namespace suggestions beside the free field; the
+   * PlatformStack's default environment as a suggestion only); a refusal or an
+   * unavailable half is no error and no claim — absent hints block nothing, and
+   * the hints ride beside the prepare, never as its prerequisite. Unwired, the
+   * form shows no hints at all — never a stand-in (the plain accepted end).
+   */
+  readonly hints?: AddHintsInspect | undefined;
   readonly onClose: () => void;
 }
 
@@ -209,8 +246,11 @@ export function AddAppFlow({
   target,
   inspect,
   refreshList,
+  onRegistered,
+  onCheckApplications,
   prepare,
   generate,
+  hints,
   onClose,
 }: AddAppFlowProps): ReactNode {
   const scope = useScope();
@@ -226,9 +266,11 @@ export function AddAppFlow({
   const [manifestAsk, setManifestAsk] = useState<{
     readonly args: AddAppReviewArgs;
   } | null>(null);
-  // The AppProject of the form THIS held plan was prepared from: the created toast names
-  // it, so a registration outside 'apps' is never silently missing from the list.
-  const reviewedProject = useRef<AppProject>('apps');
+  // The exact registration THIS held plan was prepared from (WI-1164): the created
+  // toast names its target/name/project, and the uncertain verdict's Check Applications
+  // hands exactly these facts to the host's scoped readback — never a re-derive from a
+  // form that may since have changed, never a guess at a sibling.
+  const reviewed = useRef<RegistrationReadback | null>(null);
   // WI-1165: the coverage notice's persistent receipt — a created write whose present-mode
   // rule fired keeps its concrete remedy on screen until the operator dismisses it; the
   // wizard (and the close) wait for that dismissal, so the guidance cannot scroll away
@@ -263,6 +305,33 @@ export function AddAppFlow({
     reviewAsk.current = null;
     live?.cancel();
   };
+
+  // The form's own hints ask (WI-1163): ONE ask per mount, this route's target,
+  // retired with the mount (the ask's own cancel gives the native read's id up).
+  // The typed answer rides as plain facts; a refusal — the page's own cancel, a
+  // lock, a closed world — is the best-effort end it is: no hints, no error, no
+  // claim, and nothing below blocks on them.
+  const [targetHints, setTargetHints] = useState<AddHints | null>(null);
+  const hintsAsk = useRef<AddHintsAsk | null>(null);
+  useEffect(() => {
+    if (hints === undefined) return;
+    const ask = hints(target);
+    hintsAsk.current = ask;
+    let live = true;
+    ask.answer.then(
+      (answer) => {
+        if (live && hintsAsk.current === ask) setTargetHints(answer);
+      },
+      () => {
+        // The best-effort end: absent hints block nothing and claim nothing.
+      },
+    );
+    return () => {
+      live = false;
+      if (hintsAsk.current === ask) hintsAsk.current = null;
+      ask.cancel();
+    };
+  }, [hints, target]);
 
   // The prepare read's ends that are not an answer: a failure or a cancel of the read
   // itself — nothing ran, nothing was prepared (an answer's own refusals show where the
@@ -346,7 +415,11 @@ export function AddAppFlow({
         return;
       }
       holdPlan(scope, prepared.plan.opId);
-      reviewedProject.current = args.project;
+      reviewed.current = {
+        target,
+        registration: registrationNameOf(args.logicalName, args.env),
+        project: args.project,
+      };
       setPlan(prepared.plan);
       return;
     }
@@ -394,26 +467,48 @@ export function AddAppFlow({
     void startReview(args);
   };
 
+  /**
+   * The created write's acknowledged end (WI-1164, over WI-1165's receipt): the toast
+   * names the exact reviewed registration — derived name, selected target, reviewed
+   * AppProject — and the exact readback opens beside it when the host wired it, ONLY
+   * while the readback still names this flow's selected target (the binding is
+   * re-guarded at the drill-in's moment, the acknowledgement's — the host guards its
+   * own side too). No second registration: the spent plan cannot run again, and
+   * nothing but this read-only navigation is asked.
+   */
+  const completeCreated = (verdict: Extract<RegistrationApplied, { applied: 'created' }>): void => {
+    toast({
+      message: appliedToastMessage(verdict, reviewed.current?.project ?? 'apps', target),
+      end: 'done',
+    });
+    const readback = reviewed.current;
+    if (onRegistered !== undefined && readback !== null && readback.target === target) {
+      // The host owns the navigation (and the overlay's close through it); the flow
+      // adds nothing of its own past the toast and the read-only list refresh.
+      onRegistered(readback);
+      return;
+    }
+    onClose();
+  };
+
   /** The confirmed run's end, decoded: the raw result is never shown as success or failure. */
   const applied = (result: JsonValue, ran: PlanView): void => {
     setPlan(null);
     setCheckNext(false);
     const verdict = appliedOf(result);
-    // The one success: the toast names THIS reviewed form's AppProject, and a project
-    // other than apps says plainly that the Applications list will not list it. The
-    // advisory notice rides the toast as what it is — no coverage claim.
+    // The one success: the toast names THIS reviewed registration — the exact derived
+    // name, the selected target and the reviewed AppProject — and the exact readback
+    // opens beside it when the host wired it (WI-1164): never a toast asking the
+    // operator to go set a filter. The advisory notice rides as what it is — no
+    // coverage claim — and stands FIRST (WI-1165): its persistent receipt shows before
+    // any drill-in, and only its acknowledgement completes below.
     if (verdict !== null && verdict.applied === 'created') {
       refreshList();
-      // WI-1165: a notice is not a toast alone — the concrete remedy (the
-      // provider-specific credential setup, or the docs-pointed shape) is a
-      // PERSISTENT receipt that stands until the operator has acted on it; only
-      // then does the wizard close. The write itself already succeeded.
       if (verdict.notice !== null) {
         setNoticeReceipt({ name: verdict.name, notice: verdict.notice });
         return;
       }
-      toast({ message: appliedToastMessage(verdict, reviewedProject.current), end: 'done' });
-      onClose();
+      completeCreated(verdict);
       return;
     }
     // A definitive refusal at the write's door changed nothing on this target: no
@@ -432,8 +527,9 @@ export function AddAppFlow({
     }
     // Unknown, or a completed result that is not the typed answer: nothing is claimed and
     // nothing refreshes on its own — the verdict dialog's read-only Check Applications is
-    // the acknowledged way on. It closes this stale form and reads the selected target's
-    // list once; the plan is spent, and nothing re-executes.
+    // the acknowledged way on. It closes this stale form and reads the EXACT derived
+    // registration in the EXACT reviewed AppProject's scope; the plan is spent, and
+    // nothing re-executes.
     setCheckNext(true);
     showFailure(
       plainError(verdict === null ? RESULT_UNREADABLE : appliedFailureLine(verdict)),
@@ -465,6 +561,7 @@ export function AddAppFlow({
       <AddAppWizard
         target={target}
         inspect={inspect}
+        hints={targetHints}
         onGenerate={onGenerate}
         busy={busy}
         onReview={onReview}
@@ -502,8 +599,15 @@ export function AddAppFlow({
           footer={
             <Button
               onClick={() => {
+                // The receipt's acknowledgement (WI-1165): only now does the exact
+                // readback drill in (WI-1164) — the notice was shown first, and the
+                // target binding is re-guarded inside at this very moment.
                 setNoticeReceipt(null);
-                onClose();
+                completeCreated({
+                  applied: 'created',
+                  name: noticeReceipt.name,
+                  notice: noticeReceipt.notice,
+                });
               }}
             >
               Done
@@ -558,11 +662,24 @@ export function AddAppFlow({
             <>
               {checkNext && (
                 // The read-only way on from an unknown: the form — whose facts may be
-                // stale — closes, the selected target's list reads again, and nothing
-                // is re-executed or resent. The plan is spent; this asks no plan.
+                // stale — closes, and the exact registration the review derived reads
+                // in the exact reviewed AppProject's scope (the host's own scoped
+                // query, WI-1164). Nothing is re-executed or resent; the plan is spent,
+                // and this asks no plan. Unwired — or the readback no longer naming
+                // this flow's selected target — the plain fallback stands: the list
+                // reads again.
                 <Button
                   onClick={() => {
                     showFailure(null);
+                    const readback = reviewed.current;
+                    if (
+                      onCheckApplications !== undefined &&
+                      readback !== null &&
+                      readback.target === target
+                    ) {
+                      onCheckApplications(readback);
+                      return;
+                    }
                     onClose();
                     refreshList();
                   }}

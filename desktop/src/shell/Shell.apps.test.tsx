@@ -1855,3 +1855,520 @@ describe('the standalone Scaffold route in the actual App (WI-1135)', () => {
     expect(count('app_list')).toBe(1);
   });
 });
+
+/** The exact-readback stories of the Add route (WI-1164): the confirmed creation and the
+ *  uncertain verdict both read the EXACT derived registration in the EXACT reviewed
+ *  AppProject's scope through the section's own drill-in query; a denied read and a
+ *  missing one stay distinct and neither implies the create did not happen nor retries
+ *  it; a lock or a target change before Check never opens the original name anywhere.
+ *  The production path is the real shell, the real prepare and the real single-use plan;
+ *  the found/missing/403/late answers are safe injected responses at the invoke boundary
+ *  (the demo mock itself is untouched — its state resets per install and no target table
+ *  is shared). */
+describe('the Add route — exact readback, and the guards around Check (WI-1164)', () => {
+  /** The injected `found` answer for `checkout` in project `checkout-dev`: an
+   *  apprafter-managed registration a custom AppProject holds, nothing synced yet, so
+   *  the answer's own eligibility fact reads read-only (outside `apps`). */
+  const FOUND_CHECKOUT = {
+    reach: { status: 'reached' },
+    report: {
+      registration: 'found',
+      status: {
+        row: {
+          name: 'checkout',
+          env: null,
+          destinationNamespace: 'apprafter',
+          workloads: null,
+          repo: 'git.example/acme/checkout',
+          sync: null,
+          health: { source: 'registration', status: null },
+        },
+        application: 'checkout',
+        workloads: [],
+        operationsEligible: false,
+        siblings: { siblings: 'listed', rows: [] },
+        selected: { selected: 'not_asked', why: { why: 'not_synced' } },
+      },
+    },
+    at: 1_700_000_000_000,
+  };
+
+  /** The injected denied read — a 403 on the named registration's GET, at its REAL
+   *  wire shape (offline Rust evidence, `cluster.rs` + `error.rs`): the read's GET
+   *  error is the CLI's classified kubectl child failure, `kube_error_kind` reads it
+   *  `Forbidden`, and `ClusterReach::from_error` maps a 403 to `Failed` — never
+   *  `Unauthorized` (that is a 401's own reach) — with the code, the whole stderr
+   *  sentence and empty fields the `UiError` projection carries for it, no report. */
+  const DENIED_CHECKOUT = {
+    reach: {
+      status: 'failed',
+      error: {
+        code: 'apprafter::cluster::kubectl_failed',
+        message:
+          'kubectl get application.argoproj.io failed (exit Some(1)): Error from server (Forbidden): applications.argoproj.io "checkout" is forbidden: User "system:serviceaccount:apprafter:apprafter" cannot get resource "applications.argoproj.io" in the namespace "argocd"',
+        help: null,
+        causes: [],
+        fields: {},
+      },
+    },
+    report: null,
+    at: 1_700_000_000_000,
+  };
+
+  /**
+   * Answers every `app_status` for the named registration with `answer` (a typed
+   * LiveRead<NamedRegistration> shape), recording each ask's selectors; every other
+   * command rides the real stack underneath. Installed at the invoke boundary — the
+   * production path is untouched.
+   */
+  function injectAppStatus(registration: string, answer: unknown): void {
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__: {
+          invoke: (cmd: string, args?: unknown, options?: unknown) => unknown;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    const invoke = internals.invoke;
+    internals.invoke = (cmd: string, args?: unknown, options?: unknown) => {
+      if (
+        cmd === 'app_status' &&
+        (args as { registration?: string } | null)?.registration === registration
+      ) {
+        // Recorded like the boundary recorder records, so the exact selectors the
+        // section asked are asserted on the same log as every other command's.
+        calls.push({
+          cmd,
+          args:
+            typeof args === 'object' && args !== null ? (args as Record<string, unknown>) : null,
+        });
+        return Promise.resolve(answer);
+      }
+      return invoke(cmd, args, options);
+    };
+  }
+
+  /** Rewrites the ONE finished execute outcome whose typed result says `created` into
+   *  the late/unknown verdict — after a REAL prepare and a REAL one-shot dispatch, the
+   *  answer the page decodes is injected, as a lost response reads. */
+  function injectUnknownOutcome(): void {
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__: {
+          runCallback?: (id: number, data: { index: number; message: unknown }) => void;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    const runCallback = internals.runCallback;
+    if (runCallback === undefined) throw new Error('no runCallback');
+    internals.runCallback = (id, data) => {
+      const message = data.message as {
+        kind?: string;
+        outcome?: { status?: string; result?: { applied?: string; name?: string } | null };
+      };
+      if (
+        message.kind === 'finished' &&
+        message.outcome?.status === 'completed' &&
+        message.outcome.result?.applied === 'created'
+      ) {
+        data.message = {
+          kind: 'finished',
+          outcome: {
+            status: 'completed',
+            result: { applied: 'unknown', name: message.outcome.result.name },
+          },
+        };
+      }
+      return runCallback(id, data);
+    };
+  }
+
+  /** Rewrites the ONE finished execute outcome whose typed result says plain `created`
+   *  into the SAME create carrying the advisory coverage notice — after a REAL prepare
+   *  and a REAL one-shot dispatch, so the receipt's journey is the production one and
+   *  only the answer's payload carries the notice a present-mode confirmation missed. */
+  function injectNoticeOutcome(): void {
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__: {
+          runCallback?: (id: number, data: { index: number; message: unknown }) => void;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    const runCallback = internals.runCallback;
+    if (runCallback === undefined) throw new Error('no runCallback');
+    internals.runCallback = (id, data) => {
+      const message = data.message as {
+        kind?: string;
+        outcome?: { status?: string; result?: { applied?: string; name?: string } | null };
+      };
+      if (
+        message.kind === 'finished' &&
+        message.outcome?.status === 'completed' &&
+        message.outcome.result?.applied === 'created'
+      ) {
+        data.message = {
+          kind: 'finished',
+          outcome: {
+            status: 'completed',
+            result: {
+              applied: 'created',
+              name: message.outcome.result.name,
+              notice: {
+                notice: 'no_matching_creds',
+                repo: 'git.example/acme/checkout',
+                setup: {
+                  suggestedName: 'github-acme',
+                  urlPrefix: 'https://git.example/acme',
+                  patCreationUrl: 'https://git.example/settings/tokens/new',
+                  readScopes: ['repo', 'read:packages'],
+                },
+              },
+            },
+          },
+        };
+      }
+      return runCallback(id, data);
+    };
+  }
+
+  /** The remote custom-project journey through the REAL wizard to its confirm button:
+   *  checkout, base deploy, AppProject `checkout-dev` typed on the Custom card. */
+  async function driveToConfirm(user: ReturnType<typeof userEvent.setup>): Promise<void> {
+    await user.click(screen.getByRole('button', { name: 'Add application' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Add application to prod-eu' });
+    await user.type(
+      within(dialog).getByLabelText('Repository URL'),
+      'https://git.example/acme/checkout',
+    );
+    await user.click(within(dialog).getByRole('button', { name: 'Continue' }));
+    const nameField = within(dialog).getByLabelText('Application name');
+    await user.clear(nameField);
+    await user.type(nameField, 'checkout');
+    await user.click(within(dialog).getByRole('radio', { name: 'Custom' }));
+    await user.type(within(dialog).getByLabelText('Custom AppProject'), 'checkout-dev');
+    await user.click(within(dialog).getByRole('button', { name: 'Review' }));
+    await until('the prepare rode the wire', () => count('op_start_app_add_prepare') === 1);
+    await screen.findByRole('dialog', { name: "Register Argo CD Application 'checkout'" });
+    // The review alone never wrote: still exactly one prepare, zero executes.
+    expect(count('op_execute')).toBe(0);
+  }
+
+  /** The executed plan's opId, from the recorded calls. */
+  const executedPlanId = (): number => {
+    const id = calls.find((entry) => entry.cmd === 'op_execute')?.args?.opId;
+    if (typeof id !== 'number') throw new Error('no execute recorded');
+    return id;
+  };
+
+  test('a confirmed creation reads the exact registration in the exact project scope', async () => {
+    injectAppStatus('checkout', FOUND_CHECKOUT);
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await user.click(screen.getByRole('button', { name: 'Applications' }));
+    await screen.findByRole('table', { name: 'Applications' });
+    await driveToConfirm(user);
+    await user.click(screen.getByRole('button', { name: 'Register application' }));
+    // The one success, said whole: the exact derived name, the target, the project.
+    expect(
+      await screen.findByText('Registered checkout on target prod-eu in AppProject checkout-dev.'),
+    ).toBeDefined();
+    // The exact readback: the section's own drill-in opened on the derived name, and
+    // its scoped query named the exact registration in the reviewed AppProject.
+    await until('the exact readback rode the wire', () => count('app_status') === 1);
+    expect(calls.find((entry) => entry.cmd === 'app_status')?.args).toMatchObject({
+      target: 'prod-eu',
+      registration: 'checkout',
+      project: 'checkout-dev',
+    });
+    // The wizard is gone; the drill-in shows the injected facts and, the registration
+    // being outside `apps`, its read-only state — never a write section.
+    expect(screen.queryByRole('dialog', { name: 'Add application to prod-eu' })).toBeNull();
+    expect(await screen.findByText(/Read-only: this registration is outside/)).toBeDefined();
+    expect(screen.queryByRole('button', { name: 'Remove application' })).toBeNull();
+    // No second create: one dispatch, and the spent plan is gone.
+    expect(count('op_execute')).toBe(1);
+    await settleIpc();
+    const refused = await api.opExecute(executedPlanId(), new Channel()).catch((e: unknown) => e);
+    expect((refused as api.IpcError).error.code).toBe(DESKTOP_ERROR_CODES.PLAN_NOT_FOUND);
+  });
+
+  test('a coverage notice stands first; only its acknowledgement drills into the exact registration', async () => {
+    injectNoticeOutcome();
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await user.click(screen.getByRole('button', { name: 'Applications' }));
+    await screen.findByRole('table', { name: 'Applications' });
+    await driveToConfirm(user);
+    await user.click(screen.getByRole('button', { name: 'Register application' }));
+    // The receipt, not the toast and not the drill-in: the write succeeded, but the
+    // advisory stands FIRST — no success line, no exact read anywhere, the overlay
+    // not closed, and the receipt's own remedy is the whole remedy.
+    expect(await screen.findByText(/git\.example\/settings\/tokens\/new/)).toBeDefined();
+    expect(screen.queryByText(/Registered checkout on target prod-eu/)).toBeNull();
+    expect(count('app_status')).toBe(0);
+    // The acknowledgement is the drill-in's moment: the toast says the whole created
+    // fact, and the exact registration reads in the exact reviewed AppProject's scope.
+    await user.click(screen.getByRole('button', { name: 'Done' }));
+    // The acknowledgement's toast: the created fact — and the notice rides it as what
+    // it is (no coverage claim) — while the exact readback opens beside it.
+    expect(
+      await screen.findByText(
+        'Registered checkout on target prod-eu in AppProject checkout-dev. No credential covering git.example/acme/checkout was found — the registration carries no confirmed coverage.',
+      ),
+    ).toBeDefined();
+    await until('the exact readback rode the wire', () => count('app_status') === 1);
+    expect(calls.find((entry) => entry.cmd === 'app_status')?.args).toMatchObject({
+      target: 'prod-eu',
+      registration: 'checkout',
+      project: 'checkout-dev',
+    });
+    expect(screen.queryByRole('dialog', { name: 'Add application to prod-eu' })).toBeNull();
+    // No second create: one dispatch, and the spent plan is gone.
+    expect(count('op_execute')).toBe(1);
+    await settleIpc();
+    const refused = await api.opExecute(executedPlanId(), new Channel()).catch((e: unknown) => e);
+    expect((refused as api.IpcError).error.code).toBe(DESKTOP_ERROR_CODES.PLAN_NOT_FOUND);
+  });
+
+  /** The injected LOCAL checkout answer (WI-1163's journey): Git facts for
+   *  `checkout` beside a manifest declaring `[dev, prod]` in namespace `web` —
+   *  the real wire shape at the invoke boundary, the production inspect untouched. */
+  const LOCAL_CHECKOUT = {
+    git: {
+      suggestion: {
+        repoUrl: 'https://git.example/acme/checkout',
+        name: 'checkout',
+        revision: 'main',
+        detachedHead: false,
+        relativePath: '/',
+      },
+    },
+    manifest: { read: { kind: 'facts', namespace: 'web', environments: ['dev', 'prod'] } },
+  };
+
+  /** Answers every `add_source_inspect` for the named folder with `answer`. */
+  function injectAddSource(path: string, answer: unknown): void {
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__: {
+          invoke: (cmd: string, args?: unknown, options?: unknown) => unknown;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    const invoke = internals.invoke;
+    internals.invoke = (cmd: string, args?: unknown, options?: unknown) => {
+      if (cmd === 'add_source_inspect' && (args as { path?: string } | null)?.path === path) {
+        calls.push({
+          cmd,
+          args:
+            typeof args === 'object' && args !== null ? (args as Record<string, unknown>) : null,
+        });
+        return Promise.resolve(answer);
+      }
+      return invoke(cmd, args, options);
+    };
+  }
+
+  /** The LOCAL journey to its confirm button: checkout from the injected folder,
+   *  dev picked explicitly (never a silent base), AppProject `team.checkout` typed
+   *  on the Custom card — the derived registration `checkout-dev` in a DIFFERENT
+   *  project than the suffix suggests, shown before anything confirms. */
+  async function driveLocalToConfirm(user: ReturnType<typeof userEvent.setup>): Promise<void> {
+    await user.click(screen.getByRole('button', { name: 'Add application' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Add application to prod-eu' });
+    await user.click(within(dialog).getByRole('radio', { name: /Local checkout/ }));
+    await user.type(within(dialog).getByLabelText('Checkout directory'), '/repo/checkout');
+    await user.tab();
+    // The local read's facts land: the suggested name, the declared envs.
+    await within(dialog).findByText(/The manifest was read: namespace web/);
+    await user.click(within(dialog).getByRole('button', { name: 'Continue' }));
+    // The Registration step: the git-suggested name stands; dev is an EXPLICIT pick.
+    expect((within(dialog).getByLabelText('Application name') as HTMLInputElement).value).toBe(
+      'checkout',
+    );
+    await user.click(within(dialog).getByRole('radio', { name: 'dev' }));
+    // The hints rode the real wire and never blocked: the picker names the demo
+    // cluster's namespaces beside the editable field (the manifest's `web` stays).
+    expect(
+      within(dialog).getByLabelText(
+        'Existing namespaces on target prod-eu (3) — pick one, or type a new one in the field',
+      ),
+    ).toBeDefined();
+    expect((within(dialog).getByLabelText('Destination namespace') as HTMLInputElement).value).toBe(
+      'web',
+    );
+    await user.click(within(dialog).getByRole('radio', { name: 'Custom' }));
+    await user.type(within(dialog).getByLabelText('Custom AppProject'), 'team.checkout');
+    await user.click(within(dialog).getByRole('button', { name: 'Review' }));
+    await until('the prepare rode the wire', () => count('op_start_app_add_prepare') === 1);
+    await screen.findByRole('dialog', { name: "Register Argo CD Application 'checkout-dev'" });
+    // The review alone never wrote: still exactly one prepare, zero executes.
+    expect(count('op_execute')).toBe(0);
+  }
+
+  test('the acknowledged advisory then the exact read: checkout-dev in team.checkout (local journey)', async () => {
+    injectAddSource('/repo/checkout', LOCAL_CHECKOUT);
+    injectNoticeOutcome();
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await user.click(screen.getByRole('button', { name: 'Applications' }));
+    await screen.findByRole('table', { name: 'Applications' });
+    await driveLocalToConfirm(user);
+    await user.click(screen.getByRole('button', { name: 'Register application' }));
+    // The advisory stands FIRST: the receipt, not the toast, not the drill-in.
+    expect(await screen.findByText(/git\.example\/settings\/tokens\/new/)).toBeDefined();
+    expect(screen.queryByText(/Registered checkout-dev on target prod-eu/)).toBeNull();
+    expect(count('app_status')).toBe(0);
+    // The acknowledgement is the drill-in's moment: the whole created fact in the
+    // toast, and the EXACT derived registration reads in the EXACT reviewed
+    // AppProject's scope — `checkout-dev` in `team.checkout`, never a sibling.
+    await user.click(screen.getByRole('button', { name: 'Done' }));
+    expect(
+      await screen.findByText(
+        'Registered checkout-dev on target prod-eu in AppProject team.checkout. No credential covering git.example/acme/checkout was found — the registration carries no confirmed coverage.',
+      ),
+    ).toBeDefined();
+    await until('the exact readback rode the wire', () => count('app_status') === 1);
+    expect(calls.find((entry) => entry.cmd === 'app_status')?.args).toMatchObject({
+      target: 'prod-eu',
+      registration: 'checkout-dev',
+      project: 'team.checkout',
+    });
+    expect(screen.queryByRole('dialog', { name: 'Add application to prod-eu' })).toBeNull();
+    // No second create: one dispatch, and the spent plan is gone.
+    expect(count('op_execute')).toBe(1);
+    await settleIpc();
+    const refused = await api.opExecute(executedPlanId(), new Channel()).catch((e: unknown) => e);
+    expect((refused as api.IpcError).error.code).toBe(DESKTOP_ERROR_CODES.PLAN_NOT_FOUND);
+  });
+
+  test('a late write reads the exact registration and answers missing — said, never retried', async () => {
+    injectUnknownOutcome();
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await user.click(screen.getByRole('button', { name: 'Applications' }));
+    await screen.findByRole('table', { name: 'Applications' });
+    await driveToConfirm(user);
+    await user.click(screen.getByRole('button', { name: 'Register application' }));
+    // The lost response is the typed verdict, never a success.
+    expect(await screen.findByText(/outcome is unknown/)).toBeDefined();
+    expect(screen.queryByText(/Registered checkout/)).toBeNull();
+    // The acknowledged way on: the exact registration reads in the exact scope.
+    await user.click(screen.getByRole('button', { name: 'Check Applications' }));
+    await until('the exact readback rode the wire', () => count('app_status') === 1);
+    expect(calls.find((entry) => entry.cmd === 'app_status')?.args).toMatchObject({
+      target: 'prod-eu',
+      registration: 'checkout',
+      project: 'checkout-dev',
+    });
+    // Missing is ITS OWN answer — a reached no-match that infers nothing about the
+    // create and offers no retry.
+    expect(await screen.findByText(/Nothing answers for “checkout”/)).toBeDefined();
+    expect(
+      await screen.findByText(/may have been removed or renamed, or it is not a registration/),
+    ).toBeDefined();
+    expect(count('op_execute')).toBe(1);
+    await settleIpc();
+    const refused = await api.opExecute(executedPlanId(), new Channel()).catch((e: unknown) => e);
+    expect((refused as api.IpcError).error.code).toBe(DESKTOP_ERROR_CODES.PLAN_NOT_FOUND);
+  });
+
+  test('a denied (403) read is its own failed state — the read refused, nothing implied', async () => {
+    injectUnknownOutcome();
+    injectAppStatus('checkout', DENIED_CHECKOUT);
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await user.click(screen.getByRole('button', { name: 'Applications' }));
+    await screen.findByRole('table', { name: 'Applications' });
+    await driveToConfirm(user);
+    await user.click(screen.getByRole('button', { name: 'Register application' }));
+    await screen.findByText(/outcome is unknown/);
+    await user.click(screen.getByRole('button', { name: 'Check Applications' }));
+    await until('the exact readback rode the wire', () => count('app_status') === 1);
+    expect(calls.find((entry) => entry.cmd === 'app_status')?.args).toMatchObject({
+      target: 'prod-eu',
+      registration: 'checkout',
+      project: 'checkout-dev',
+    });
+    // The 403 is the FAILED read state, in the read's own words: the exact
+    // registration's GET was refused — denied/not allowed — and it is NOT the 401
+    // credentials heading, NOT the missing answer, and no verdict about the create.
+    expect(await screen.findByText('Couldn’t read prod-eu')).toBeDefined();
+    expect(await screen.findByText(/Error from server \(Forbidden\)/)).toBeDefined();
+    expect(
+      await screen.findByText(
+        /cannot get resource "applications.argoproj.io" in the namespace "argocd"/,
+      ),
+    ).toBeDefined();
+    expect(screen.queryByText(/refused this computer/)).toBeNull();
+    expect(screen.queryByText(/Nothing answers for “checkout”/)).toBeNull();
+    // The refused read asks for no second create: one dispatch, nothing retried.
+    expect(count('op_execute')).toBe(1);
+  });
+
+  test('a lock before Check takes the verdict and never opens the name; an unlock brings the list back', async () => {
+    injectUnknownOutcome();
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await user.click(screen.getByRole('button', { name: 'Applications' }));
+    await screen.findByRole('table', { name: 'Applications' });
+    await driveToConfirm(user);
+    await user.click(screen.getByRole('button', { name: 'Register application' }));
+    await screen.findByText(/outcome is unknown/);
+    // The lock before Check: the overlay — verdict included — goes with its scope.
+    await act(async () => {
+      await api.lockNow();
+    });
+    await screen.findByRole('heading', { name: 'AppRafter is locked' });
+    expect(screen.queryByRole('button', { name: 'Check Applications' })).toBeNull();
+    await act(async () => {
+      await api.unlock();
+    });
+    await screen.findByRole('button', { name: 'Open prod-eu' });
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await user.click(screen.getByRole('button', { name: 'Applications' }));
+    // The section is the LIST again — no drill-in opened, no exact read ever rode.
+    expect(await screen.findByRole('table', { name: 'Applications' })).toBeDefined();
+    expect(count('app_status')).toBe(0);
+    expect(screen.queryByText(/Nothing answers for “checkout”/)).toBeNull();
+  });
+
+  test('a target change before Check opens nothing anywhere; Check stays bound to its own target', async () => {
+    injectUnknownOutcome();
+    const user = await boot();
+    await openTab(user, 'prod-eu');
+    await setVisible(true);
+    await user.click(screen.getByRole('button', { name: 'Applications' }));
+    await screen.findByRole('table', { name: 'Applications' });
+    await driveToConfirm(user);
+    await user.click(screen.getByRole('button', { name: 'Register application' }));
+    await screen.findByText(/outcome is unknown/);
+    // Another target while the verdict stands: through the Targets dispatch, its view
+    // opens, and the verdict's read follows nowhere — no exact read on staging, none on
+    // prod-eu either.
+    await user.click(screen.getByRole('button', { name: /^Targets/ }));
+    await user.click(await screen.findByRole('button', { name: 'Open staging' }));
+    await screen.findByRole('heading', { level: 1, name: 'Overview' });
+    await settleIpc();
+    expect(count('app_status')).toBe(0);
+    // Back on prod-eu the acknowledged check is still this target's own: the readback
+    // names prod-eu, the derived name and the reviewed project — never staging.
+    await user.click(screen.getByRole('tab', { name: 'prod-eu' }));
+    await user.click(screen.getByRole('button', { name: 'Check Applications' }));
+    await until('the exact readback rode the wire', () => count('app_status') === 1);
+    expect(calls.find((entry) => entry.cmd === 'app_status')?.args).toMatchObject({
+      target: 'prod-eu',
+      registration: 'checkout',
+      project: 'checkout-dev',
+    });
+    expect(await screen.findByText(/Nothing answers for “checkout”/)).toBeDefined();
+  });
+});

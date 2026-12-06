@@ -11,7 +11,10 @@ import { afterEach, describe, expect, mock, test } from 'bun:test';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { StrictMode } from 'react';
+import type { AddHints } from '../../../ipc/generated/AddHints';
 import type { AddSourceRead } from '../../../ipc/generated/AddSourceRead';
+import type { DefaultEnvironmentHint } from '../../../ipc/generated/DefaultEnvironmentHint';
+import type { NamespaceHint } from '../../../ipc/generated/NamespaceHint';
 import { AddAppWizard } from './AddAppWizard';
 import { sourceInspectOf } from './adapter';
 import type {
@@ -145,7 +148,10 @@ const PARTIAL_WIRE = (facts: CheckoutFacts): AddSourceRead => ({
   manifest: { unavailable: { kind: 'no_cue' } },
 });
 
-const renderWizard = (inspect: SourceInspect, over: { onGenerate?: GenerateEntry } = {}) => {
+const renderWizard = (
+  inspect: SourceInspect,
+  over: { onGenerate?: GenerateEntry; hints?: AddHints | null } = {},
+) => {
   const onReview = mock();
   const onClose = mock();
   const { unmount } = render(
@@ -153,6 +159,7 @@ const renderWizard = (inspect: SourceInspect, over: { onGenerate?: GenerateEntry
       target="fixture-prod"
       inspect={inspect}
       onGenerate={over.onGenerate}
+      hints={over.hints}
       onReview={onReview}
       onClose={onClose}
     />,
@@ -269,6 +276,214 @@ describe('the remote path — defaults, the Git-check choice, review args', () =
     expect(screen.queryByRole('button', { name: /browse|pick folder|recent/i })).toBeNull();
     expect(screen.queryByText(/credential|recent project/i)).toBeNull();
     expect(screen.queryByRole('button', { name: /generate/i })).toBeNull();
+  });
+});
+
+describe('the AppProject picker — the presets beside a Custom card (WI-1164)', () => {
+  test('a custom object name rides to the review; a preset click returns to the preset', async () => {
+    const { user, onReview } = renderWizard(settledPort(GIT_NO_GIT, MANIFEST_NO_CUE));
+    await user.type(field('Repository URL'), 'https://git.example.com/acme/app.git');
+    await user.click(screen.getByRole('button', { name: 'Continue' }));
+    // The Custom card reveals a BLANK typed name — never a preset silently carried
+    // into a typed name — and the review waits for it.
+    await user.click(screen.getByRole('radio', { name: 'Custom' }));
+    const custom = field('Custom AppProject');
+    expect(custom.value).toBe('');
+    await user.clear(custom);
+    await user.type(custom, 'team.checkout');
+    await user.click(screen.getByRole('button', { name: 'Review' }));
+    expect(onReview).toHaveBeenCalledTimes(1);
+    expect(onReview.mock.calls[0]?.[0]).toMatchObject({ project: 'team.checkout' });
+    // Back to a preset: the field goes away and the preset is the project again.
+    await user.click(screen.getByRole('radio', { name: 'platform' }));
+    expect(screen.queryByLabelText('Custom AppProject')).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Review' }));
+    expect(onReview.mock.calls[1]?.[0]).toMatchObject({ project: 'platform' });
+  });
+
+  test('an invalid custom name holds the review with the rule said on the field', async () => {
+    const { user, onReview } = renderWizard(settledPort(GIT_NO_GIT, MANIFEST_NO_CUE));
+    await user.type(field('Repository URL'), 'https://git.example.com/acme/app.git');
+    await user.click(screen.getByRole('button', { name: 'Continue' }));
+    await user.click(screen.getByRole('radio', { name: 'Custom' }));
+    await user.clear(field('Custom AppProject'));
+    await user.type(field('Custom AppProject'), 'Team_Checkout');
+    expect((screen.getByRole('button', { name: 'Review' }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect(screen.getByText('Lowercase letters, digits, dashes and dots only.')).toBeDefined();
+    // The object name's actual shape passes — dots are legal, and the review goes on.
+    await user.clear(field('Custom AppProject'));
+    await user.type(field('Custom AppProject'), 'team.checkout');
+    expect((screen.getByRole('button', { name: 'Review' }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    await user.click(screen.getByRole('button', { name: 'Review' }));
+    expect(onReview.mock.calls[0]?.[0]).toMatchObject({ project: 'team.checkout' });
+  });
+});
+
+describe('the target hints — suggestions beside the free fields, never gates (WI-1163)', () => {
+  const hints = (
+    defaultEnvironment: DefaultEnvironmentHint,
+    namespaces: NamespaceHint,
+  ): AddHints => ({ defaultEnvironment, namespaces });
+
+  const remoteToRegistration = async (user: ReturnType<typeof userEvent.setup>) => {
+    await user.type(field('Repository URL'), 'https://git.example.com/acme/app.git');
+    await user.click(screen.getByRole('button', { name: 'Continue' }));
+  };
+
+  /** The local path's hand entry: Git is unavailable in this fixture, so the
+   * source step's own gates (URL and revision) are typed by hand before Continue,
+   * and the application name belongs to the Registration step after it. */
+  const localToRegistration = async (user: ReturnType<typeof userEvent.setup>) => {
+    await goLocal(user);
+    await chooseFolder(user, '/repo/landing');
+    await waitFor(() =>
+      expect(screen.getByText(/The manifest was read: namespace team-x/)).toBeDefined(),
+    );
+    await user.type(field('Repository URL'), 'https://git.example.com/acme/checkout.git');
+    await user.clear(field('Revision'));
+    await user.type(field('Revision'), 'main');
+    await user.click(screen.getByRole('button', { name: 'Continue' }));
+    await user.type(field('Application name'), 'checkout');
+  };
+
+  test('listed namespaces are choices beside the free field; typing still wins', async () => {
+    const { user } = renderWizard(settledPort(GIT_NO_GIT, MANIFEST_NO_CUE), {
+      hints: hints(
+        { defaultEnvironment: 'unset' },
+        { namespaces: 'listed', names: ['apprafter', 'web', 'team-x'] },
+      ),
+    });
+    await remoteToRegistration(user);
+    // ONE accessible select over EVERY name the target listed — full discovery,
+    // no cap — and the field above stays the editable source of truth.
+    const picker = screen.getByLabelText(
+      'Existing namespaces on target fixture-prod (3) — pick one, or type a new one in the field',
+    ) as HTMLSelectElement;
+    expect(picker.options.length).toBe(4);
+    await user.selectOptions(picker, 'web');
+    expect(field('Destination namespace').value).toBe('web');
+    // Typing over it still works: the choices suggest, they never gate.
+    await user.clear(field('Destination namespace'));
+    await user.type(field('Destination namespace'), 'team-y');
+    expect(field('Destination namespace').value).toBe('team-y');
+  });
+
+  test('the select carries EVERY name — no cap, no "N more", no hidden rest', async () => {
+    const names = Array.from({ length: 14 }, (_, i) => `ns-${i}`);
+    const { user } = renderWizard(settledPort(GIT_NO_GIT, MANIFEST_NO_CUE), {
+      hints: hints({ defaultEnvironment: 'unset' }, { namespaces: 'listed', names }),
+    });
+    await remoteToRegistration(user);
+    const picker = screen.getByLabelText(
+      'Existing namespaces on target fixture-prod (14) — pick one, or type a new one in the field',
+    ) as HTMLSelectElement;
+    // All fourteen ride the picker (the placeholder makes fifteen options).
+    expect(picker.options.length).toBe(15);
+    expect(Array.from(picker.options).map((o) => o.value)).toContain('ns-13');
+    expect(screen.queryByText(/more on the cluster/)).toBeNull();
+  });
+
+  test('an answered EMPTY list is said as such, never folded into unknown', async () => {
+    const { user } = renderWizard(settledPort(GIT_NO_GIT, MANIFEST_NO_CUE), {
+      hints: hints({ defaultEnvironment: 'unset' }, { namespaces: 'listed', names: [] }),
+    });
+    await remoteToRegistration(user);
+    expect(screen.getByText(/Target fixture-prod answers: it lists no namespaces/)).toBeDefined();
+    expect(screen.queryByLabelText(/Existing namespaces on target/)).toBeNull();
+  });
+
+  test('a denied list names the refusal and keeps the free field', async () => {
+    const { user } = renderWizard(settledPort(GIT_NO_GIT, MANIFEST_NO_CUE), {
+      hints: hints({ defaultEnvironment: 'unset' }, { namespaces: 'denied', kind: 'forbidden' }),
+    });
+    await remoteToRegistration(user);
+    expect(
+      screen.getByText(
+        /The cluster refused the namespace list on target fixture-prod \(forbidden\)/,
+      ),
+    ).toBeDefined();
+  });
+
+  test('an unknown list claims nothing — no suggestions and no emptiness', async () => {
+    const { user } = renderWizard(settledPort(GIT_NO_GIT, MANIFEST_NO_CUE), {
+      hints: hints({ defaultEnvironment: 'unset' }, { namespaces: 'unknown' }),
+    });
+    await remoteToRegistration(user);
+    expect(screen.getByText(/No namespace suggestions right now/)).toBeDefined();
+  });
+
+  test('the declared default annotates its card and never picks by itself', async () => {
+    const { user, onReview } = renderWizard(settledPort(GIT_NO_GIT, MANIFEST_NS), {
+      hints: hints(
+        { defaultEnvironment: 'declared', env: 'staging' },
+        { namespaces: 'listed', names: ['apprafter'] },
+      ),
+    });
+    await localToRegistration(user);
+    // The manifest's namespace still preselects — the hints never overwrite it.
+    expect(field('Destination namespace').value).toBe('team-x');
+    // The cluster default is named on its card and in the words — a suggestion only.
+    expect(screen.getByText("the cluster's default")).toBeDefined();
+    expect(
+      screen.getByText(/staging is the cluster's default — the choice stays yours/),
+    ).toBeDefined();
+    // The review is STILL gated: no implicit pick, the blank never a silent base.
+    const review = screen.getByRole('button', { name: 'Review' }) as HTMLButtonElement;
+    expect(review.disabled).toBe(true);
+    // An explicit pick is the operator's; the hint words never chose.
+    await user.click(screen.getByRole('radio', { name: /^staging/ }));
+    expect((screen.getByRole('button', { name: 'Review' }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    await user.click(screen.getByRole('button', { name: 'Review' }));
+    expect(onReview.mock.calls[0]?.[0]).toMatchObject({ env: 'staging' });
+  });
+
+  test('the Base choice names what it does not carry — the default never rides it silently', async () => {
+    const { user, onReview } = renderWizard(settledPort(GIT_NO_GIT, MANIFEST_NS), {
+      hints: hints({ defaultEnvironment: 'declared', env: 'staging' }, { namespaces: 'unknown' }),
+    });
+    await localToRegistration(user);
+    await user.click(screen.getByRole('radio', { name: /Base \(no environment\)/ }));
+    expect(
+      screen.getByText(
+        /This registration is Base — the cluster's default environment \(staging\) does not ride it/,
+      ),
+    ).toBeDefined();
+    // A deliberate Base reviews as base: env null.
+    await user.click(screen.getByRole('button', { name: 'Review' }));
+    expect(onReview.mock.calls[0]?.[0]).toMatchObject({ env: null });
+  });
+
+  test('a default the manifest does not declare is said, never annotated onto a card', async () => {
+    const { user } = renderWizard(settledPort(GIT_NO_GIT, MANIFEST_NS), {
+      hints: hints({ defaultEnvironment: 'declared', env: 'dev' }, { namespaces: 'unknown' }),
+    });
+    await localToRegistration(user);
+    expect(
+      screen.getByText(
+        /The cluster's default environment is dev, which this manifest does not declare/,
+      ),
+    ).toBeDefined();
+    expect(screen.queryByText("the cluster's default")).toBeNull();
+  });
+
+  test('an unset or unknown default says nothing; absent hints render nothing at all', async () => {
+    const unset = renderWizard(settledPort(GIT_NO_GIT, MANIFEST_NO_CUE), {
+      hints: hints({ defaultEnvironment: 'unset' }, { namespaces: 'unknown' }),
+    });
+    await remoteToRegistration(unset.user);
+    expect(screen.queryByText(/cluster's default/)).toBeNull();
+    cleanup();
+    const old = renderWizard(settledPort(GIT_NO_GIT, MANIFEST_NO_CUE));
+    await remoteToRegistration(old.user);
+    expect(screen.queryByLabelText(/Existing namespaces on target/)).toBeNull();
+    expect(screen.queryByText(/No namespace suggestions/)).toBeNull();
+    expect(screen.queryByText(/cluster's default/)).toBeNull();
   });
 });
 

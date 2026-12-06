@@ -53,6 +53,7 @@ use apprafter_core::apps::scaffold::{
     NoLocalManifest, NoStandaloneScaffold, ReplacedManifest, StandaloneScaffoldGenerated,
     StandaloneScaffoldOutcome, StandaloneScaffoldReview,
 };
+use apprafter_core::apps::add_hints::{AddHints, DefaultEnvironmentHint, NamespaceHint};
 use apprafter_core::apps::{
     AppListRow, AppLogs, AppOpen, NamedRegistration, RegistrationApplied, UnhealthyAck,
 };
@@ -252,7 +253,9 @@ fn preview_d5_bindings_manifest() {
     // command — 72 / 13. The Validate door's one local read (WI-1131) adds
     // one more unlocked-only command — 73 / 13. The STANDALONE scaffold's
     // one prepare (WI-1134) adds one more unlocked-only command — 74 / 13.
-    assert_eq!(COMMANDS.len(), 74);
+    // The Add form's one target-hints read (WI-1163) adds one more
+    // unlocked-only command — 75 / 13.
+    assert_eq!(COMMANDS.len(), 75);
     assert_eq!(ALLOWED_WHILE_LOCKED.len(), 13);
     assert!(COMMANDS.contains(&"app_list") && !ALLOWED_WHILE_LOCKED.contains(&"app_list"));
     assert!(COMMANDS.contains(&"app_status") && !ALLOWED_WHILE_LOCKED.contains(&"app_status"));
@@ -369,6 +372,11 @@ fn preview_d5_bindings_manifest() {
         // (safe PAT page, read scopes, suggested name and org-level prefix)
         // riding the post-write coverage notice.
         "RegistrationCoverageSetup.ts",
+        // WI-1163: the Add form's two best-effort target hints — the typed
+        // answer and its two halves with their honest arms.
+        "AddHints.ts",
+        "DefaultEnvironmentHint.ts",
+        "NamespaceHint.ts",
         // WI-1099: the Remove wire — the four-choice form, the scope choice,
         // the prepare answer and its dependency closure (the core review's
         // typed refusals and the missing identity fact), and the confirmed
@@ -1092,7 +1100,7 @@ fn export_tray_commands_selective() {
 
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only.
-    assert_eq!(COMMANDS.len(), 74, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 75, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -1333,7 +1341,7 @@ fn export_notice_readiness_selective() {
 
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only.
-    assert_eq!(COMMANDS.len(), 74, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 75, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -2339,6 +2347,12 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         // carries RegistrationNotice) each into their own file.
         AddSourceRead, AddSourceManifest,
         AppAddForm, AppAddFormRefusal, AppAddPrepared, RegistrationApplied,
+        // WI-1163 roots the Add form's two best-effort target hints beside them:
+        // the typed answer whose two halves (default environment, namespaces)
+        // render into their own files, each with its honest
+        // declared/unset/denied/unknown arms — an unobserved default is
+        // `unknown`, never a claimed unset.
+        AddHints, DefaultEnvironmentHint, NamespaceHint,
         // WI-1099 roots the Remove wire beside them: the four-choice form
         // (explicit retention, unknown fields refused), the scope choice, the
         // prepare answer's dependency closure (the core review's typed

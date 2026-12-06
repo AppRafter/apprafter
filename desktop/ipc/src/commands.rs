@@ -67,6 +67,14 @@ pub const COMMANDS: &[&str] = &[
     // path: page-owned id, reservation at dispatch, Git and manifest
     // answers side by side, never a cluster question.
     "add_source_inspect",
+    // D.6 (WI-1163): the Add form's two best-effort TARGET hints — the
+    // PlatformStack's default environment and the existing namespace
+    // names — one named-target read over the same live-read path:
+    // page-owned id, reservation at dispatch. Each half answers its own
+    // honest arm (declared/unset/denied/unknown), and an unavailable half
+    // never blocks the form: the hints ride beside the prepare, never as
+    // its prerequisite.
+    "app_add_hints",
     // D.6 (WI-1085): the Add wizard's registration prepare — the exact
     // user-editable form rides the arguments, the native gate refuses a
     // malformed or unsupported one before any Git or cluster action, and

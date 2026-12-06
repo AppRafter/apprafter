@@ -3848,6 +3848,14 @@ pub enum ForwardEnd {
 pub mod manifest_source;
 pub mod register;
 
+// D.6 Add hints (WI-1163): the Add form's two best-effort TARGET facts — the
+// PlatformStack's default environment and the existing namespace names — one typed
+// read over the shared Kube seam, each half independently observed
+// (declared/unset/denied/unknown), beside the local manifest inspection and never a
+// prerequisite of the prepare. Kept as its own hunk so it reviews and merges
+// separately.
+pub mod add_hints;
+
 // D.6 Validate (WI-1128): the selected-source LOCAL validation door —
 // folder vs explicit single `.cue` scope, the CLI's vet/export argv and
 // diagnostics over the shared recipe, the shared four consistency checks
@@ -3880,6 +3888,9 @@ pub use register::prepare::{NoRegistration, RegistrationPlanPayload, Registratio
 /// one anonymous advert probe through [`register::probe`] — the endpoint, the bound and
 /// the 200-means-public verdict as the one shared copy.
 pub use register::execute::{RegistrationApplied, RegistrationNotice};
+
+#[cfg(test)]
+mod add_hints_tests;
 
 #[cfg(test)]
 mod logs_tests;

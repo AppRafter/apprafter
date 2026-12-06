@@ -23,6 +23,7 @@
 use std::sync::Arc;
 
 use apprafter_core::apps::validate::SelectedValidation;
+use apprafter_core::apps::add_hints::AddHints;
 use apprafter_core::apps::{AppListRow, AppListScope, NamedRegistration};
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::error::CoreError;
@@ -208,6 +209,11 @@ fn read_proves_contact(answer: &ReadAnswer) -> bool {
         // vet/export over the chosen folder or file in owned scratch — the
         // cluster is never asked, so it never counts as contacted.
         ReadAnswer::Validate(_) => false,
+        // The Add form's hints answer ABOUT the target's cluster (WI-1163) but
+        // never prove it was reached: an unreachable run's answer carries
+        // unknown halves — the same answer type whether the cluster answered
+        // or not, so it records no contact either way.
+        ReadAnswer::AddHints(_) => false,
     }
 }
 
@@ -443,6 +449,35 @@ pub(crate) fn app_validate(
         read_id,
         validate_envelope,
     )
+}
+
+/// The Add form's hints envelope (D.6, WI-1163): the whole typed answer moves —
+/// each half its own honest arm (declared/unset/denied/unknown) — and there is no
+/// reach to classify: an unreachable run's answer carries unknown halves, so the
+/// shared failure is the command's error whole (a cancel the cancelled error),
+/// never an invented reach and never an invented hint.
+fn add_hints_envelope(answer: ReadOutcome, _at: u64) -> Result<AddHints, UiError> {
+    match answer {
+        Ok(ReadAnswer::AddHints(hints)) => Ok(hints),
+        Ok(_) => Err(internal("the read answered another kind than it ran")),
+        Err(shared) => Err(UiError::from(shared.as_ref())),
+    }
+}
+
+/// The Add form's one target-hints read (D.6, WI-1163), owned by the page's
+/// `read_id`: the NAMED TARGET is the read's whole identity — two consumers of one
+/// target share one run — cancelled with the page's own id, closed by a lock or a
+/// quit. The typed answer carries each half independently (the PlatformStack's
+/// default environment; the existing namespace names): an unavailable half is part
+/// of the answer, never the command's error, and the hints ride BESIDE the Add
+/// prepare — the form edits freely with no hints at all, and nothing here is a
+/// prerequisite of registering.
+pub(crate) fn app_add_hints(
+    shell: &Shell,
+    target: String,
+    read_id: ReadId,
+) -> Result<AddHints, UiError> {
+    live_read(shell, &target, ReadKind::AddHints, read_id, add_hints_envelope)
 }
 
 /// Cancel one of the page's own reads by its id. An ended or unknown id is no

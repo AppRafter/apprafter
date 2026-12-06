@@ -26,7 +26,6 @@ import type { RegistrationCoverageSetup } from '../../../ipc/generated/Registrat
 import type { RegistrationNotice } from '../../../ipc/generated/RegistrationNotice';
 import type { JsonValue } from '../../../ipc/generated/serde_json/JsonValue';
 import type { UiError } from '../../../ipc/generated/UiError';
-import type { AppProject } from './model';
 
 /** A codeless message, as the ErrorPanel and the failure keeper show one. */
 export const plainError = (message: string): UiError => ({
@@ -199,18 +198,19 @@ export function appliedOf(result: JsonValue): RegistrationApplied | null {
   }
 }
 
-/** The one success's toast: created, said for the AppProject this exact reviewed form chose —
- * the Applications list shows only 'apps', so another project's registration is told apart
- * from that list, never silently missing from it. The advisory notice, when it fired, rides
- * as what it is — no coverage claim. */
+/** The one success's toast: created, said for the exact registration name, the selected
+ *  target and the AppProject this exact reviewed form chose (WI-1164) — the exact
+ *  readback opens beside it, so nothing here asks the operator to go looking. The
+ *  advisory notice, when it fired, rides as what it is — no coverage claim. */
 export function appliedToastMessage(
   applied: Extract<RegistrationApplied, { applied: 'created' }>,
-  project: AppProject,
+  project: string,
+  target: string,
 ): string {
   const head =
     project === 'apps'
-      ? `Registered ${applied.name}.`
-      : `Registered ${applied.name} in AppProject ${project}. The Applications list shows only AppProject 'apps' — this registration will not appear there.`;
+      ? `Registered ${applied.name} on target ${target}.`
+      : `Registered ${applied.name} on target ${target} in AppProject ${project}.`;
   const notice =
     applied.notice === null
       ? ''

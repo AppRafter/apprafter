@@ -28,6 +28,7 @@
 // still re-reads nothing (WI-1092). Nothing here writes or registers by itself.
 import { useEffect, useReducer, useRef } from 'react';
 import { Wizard } from '../../../components/Wizard';
+import type { AddHints } from '../../../ipc/generated/AddHints';
 import {
   type AddAppReviewArgs,
   type GenerateEntry,
@@ -66,6 +67,14 @@ export interface AddAppWizardProps {
    * wait — without the frame knowing what the work is. Absent, the frame is never busy.
    */
   readonly busy?: boolean;
+  /**
+   * The route's best-effort target hints (WI-1163), handed through as plain facts —
+   * the namespace suggestions beside the free field, the PlatformStack's default
+   * environment as a suggestion only. `null` is "no answer yet" or "no answer
+   * possible"; both show the same thing: nothing, and the form edits as before.
+   * The hints never write the draft and never gate the review.
+   */
+  readonly hints?: AddHints | null | undefined;
   readonly onClose: () => void;
 }
 
@@ -75,6 +84,7 @@ export function AddAppWizard({
   onGenerate,
   onReview,
   busy = false,
+  hints = null,
   onClose,
 }: AddAppWizardProps) {
   const [draft, dispatch] = useReducer(wizardReducer, undefined, initialAddAppDraft);
@@ -256,7 +266,7 @@ export function AddAppWizard({
           disabled: args === null || envChoiceMissing,
           hint:
             args === null
-              ? 'Name and namespace: lowercase letters, digits and dashes.'
+              ? 'Name, namespace and AppProject: what Kubernetes could have.'
               : envChoiceMissing
                 ? 'Pick the deploy environment — or Base — before the review: the manifest declares environments, so a blank field is never a silent base deploy.'
                 : `Registers on target ${target}; nothing writes before the review runs.`,
@@ -303,10 +313,14 @@ export function AddAppWizard({
         />
       ) : (
         <RegistrationStep
+          target={target}
+          hints={hints}
           draft={draft}
           onText={onText}
           onDeploy={(value) => dispatch({ type: 'deploy', value })}
           onProject={(value) => dispatch({ type: 'project', value })}
+          onProjectCustom={() => dispatch({ type: 'projectCustom' })}
+          onProjectText={(value) => dispatch({ type: 'projectText', value })}
           onGate={(value) => dispatch({ type: 'gate', value })}
         />
       )}

@@ -174,18 +174,19 @@ describe('appliedOf — the whole typed answer or nothing', () => {
 });
 
 describe('the words never dress a non-success up as one', () => {
-  test('the created toast says registered, and the notice is no coverage claim', () => {
-    expect(appliedToastMessage({ applied: 'created', name: 'web', notice: null }, 'apps')).toBe(
-      'Registered web.',
-    );
-    // A project other than apps names itself and the list that will not show it.
-    const elsewhere = appliedToastMessage(
-      { applied: 'created', name: 'web', notice: null },
-      'platform-providers',
-    );
-    expect(elsewhere).toContain('in AppProject platform-providers');
-    expect(elsewhere).toContain("only AppProject 'apps'");
-    expect(elsewhere).toContain('will not appear there');
+  test('the created toast says registered — name, target and project — and the notice is no coverage claim', () => {
+    expect(
+      appliedToastMessage({ applied: 'created', name: 'web', notice: null }, 'apps', 'prod-eu'),
+    ).toBe('Registered web on target prod-eu.');
+    // A project other than apps names itself beside the target: the exact readback
+    // opens beside the toast, so nothing asks the operator to go set a filter.
+    expect(
+      appliedToastMessage(
+        { applied: 'created', name: 'web', notice: null },
+        'platform-providers',
+        'prod-eu',
+      ),
+    ).toBe('Registered web on target prod-eu in AppProject platform-providers.');
     const withNotice = appliedToastMessage(
       {
         applied: 'created',
@@ -193,8 +194,9 @@ describe('the words never dress a non-success up as one', () => {
         notice: { notice: 'no_matching_creds', repo: 'git.example/acme/web', setup: null },
       },
       'apps',
+      'prod-eu',
     );
-    expect(withNotice).toContain('Registered web.');
+    expect(withNotice).toContain('Registered web on target prod-eu.');
     expect(withNotice).toContain('No credential covering git.example/acme/web was found');
     expect(withNotice).toContain('no confirmed coverage');
   });

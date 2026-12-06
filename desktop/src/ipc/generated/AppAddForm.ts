@@ -39,7 +39,9 @@ directory: string,
  */
 logicalName: string, 
 /**
- * The Argo CD AppProject (`spec.project`).
+ * The Argo CD AppProject (`spec.project`) — a Kubernetes object name
+ * (an RFC 1123 subdomain, the core's own object-name rule), not a
+ * label: the native gate refuses anything else before any read.
  */
 project: string, 
 /**

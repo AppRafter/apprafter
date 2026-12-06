@@ -21,6 +21,7 @@
 // state — pulses that have never been read say so (null reach, null times, unknown health), the
 // inbox starts with its two demo entries, and marks and toggles really persist for the session.
 import { emit } from '@tauri-apps/api/event';
+import type { AddHints } from '../generated/AddHints';
 import type { AddSourceRead } from '../generated/AddSourceRead';
 import type { AppListRow } from '../generated/AppListRow';
 import type { AppRestartScope } from '../generated/AppRestartScope';
@@ -131,6 +132,7 @@ export interface MockD5 {
       | 'apps'
       | 'app-status'
       | 'add-source'
+      | 'add-hints'
       | 'validate'
       | 'add-scaffold-suggest'
       | 'add-scaffold-prepare'
@@ -149,7 +151,7 @@ export interface MockD5 {
   }[];
   /** Which read kinds wait for the harness instead of answering on their macrotask. */
   readonly holdReads: ReadonlySet<
-    'status' | 'top' | 'platform' | 'apps' | 'app-status' | 'add-source' | 'validate'
+    'status' | 'top' | 'platform' | 'apps' | 'app-status' | 'add-source' | 'add-hints' | 'validate'
   >;
   /** The harness's per-target case override; genuine pack answers, routed, never rebuilt. */
   readonly cases: Map<string, Cases>;
@@ -912,6 +914,39 @@ const addSourceAnswer = (path: string): AddSourceRead => {
         };
   return { git, manifest };
 };
+
+/**
+ * The hints read's arguments as Rust reads them (WI-1163): the named target
+ * is REQUIRED — a shape without one, or with a mistyped target or id, is
+ * refused as its arguments, before any read exists (no trace entry, no
+ * pending id — the native dispatch reserves the same shape). The read id is
+ * a JS-safe non-negative integer.
+ */
+const hintsArgsOf = (args: unknown): { target: string; readId: number } | { invalid: string } => {
+  const { target, readId } = (args ?? {}) as { target?: unknown; readId?: unknown };
+  if (typeof target !== 'string' || target.length === 0) {
+    return { invalid: 'invalid args "target": a named target is required' };
+  }
+  if (typeof readId !== 'number' || !Number.isSafeInteger(readId) || readId < 0) {
+    return { invalid: 'invalid args "readId": a JS-safe non-negative integer is required' };
+  }
+  return { target, readId };
+};
+
+/**
+ * The demo cluster's hints answer (WI-1163), as Rust's real read answers: the
+ * namespaces the demo cluster lists (the Overview's own cluster namespaces),
+ * beside the PlatformStack's honest unset default — the demo stack declares
+ * none, so nothing is suggested for the environment. Best-effort facts only:
+ * the form edits and reviews exactly as before with or without them.
+ */
+const hintsAnswer = (target: string): AddHints => ({
+  defaultEnvironment: { defaultEnvironment: 'unset' },
+  namespaces: {
+    namespaces: 'listed',
+    names: target === '' ? [] : ['apprafter', 'default', 'skunkworks'],
+  },
+});
 
 /**
  * The Validate read's arguments as Rust reads them (WI-1131): the selected
@@ -1954,6 +1989,57 @@ export function d5Handlers(
     // the whole typed verdict: scope and roster beside the exact findings.
     // It answers about a folder, never a cluster: no reach, no receipt on
     // the wire.
+    // The D.6 Add-form hints read (WI-1163) rides the same held live-read
+    // machinery — the page's read id, the duplicate refusal, `read_cancel`,
+    // and the lock/quit cancellation — with the NAMED TARGET as the whole
+    // identity. A shape without the target, or with a mistyped id, refuses as
+    // its arguments (no trace, no pending id). The answer is the demo
+    // cluster's own typed hints: the namespace names it lists beside the
+    // PlatformStack's honest unset default — best-effort facts, never a
+    // prepare prerequisite and never a claim about an unobserved default.
+    app_add_hints: (args) => {
+      const parsed = hintsArgsOf(args);
+      if ('invalid' in parsed) return Promise.reject(parsed.invalid);
+      const { target, readId } = parsed;
+      d5.trace.push({ kind: 'add-hints', id: String(readId) });
+      return new Promise((resolve, reject) => {
+        if (d5.pendingReads.has(readId)) {
+          // A duplicate active id: refused without replacing the original (B20).
+          reject({
+            code: DESKTOP_ERROR_CODES.INTERNAL,
+            message: `read ${readId} is already running: cancel it first, or pick another id`,
+            help: null,
+            causes: [],
+            fields: {},
+          });
+          return;
+        }
+        const trip = () => {
+          if (d5.pendingReads.get(readId)?.trip === trip) d5.pendingReads.delete(readId);
+          reject(cancelled());
+        };
+        const pending: PendingRead = {
+          trip,
+          settle: (outcome) => {
+            if (d5.pendingReads.get(readId)?.trip !== trip) return;
+            d5.pendingReads.delete(readId);
+            if (outcome.kind === 'cancel') {
+              reject(cancelled());
+            } else if (outcome.kind === 'refusal') {
+              reject({ code: null, message: outcome.reason, help: null, causes: [], fields: {} });
+            } else {
+              resolve(hintsAnswer(target));
+            }
+          },
+        };
+        d5.pendingReads.set(readId, pending);
+        if (!d5.holdReads.has('add-hints')) {
+          // A macrotask, so a `read_cancel` that arrives first genuinely trips
+          // the read.
+          setTimeout(() => pending.settle({ kind: 'value' }), 0);
+        }
+      });
+    },
     app_validate: (args) => {
       const parsed = validateArgsOf(args);
       if ('invalid' in parsed) return Promise.reject(parsed.invalid);

@@ -7,11 +7,14 @@
 // selected target's list, and leaves nothing to re-execute. The fresh local re-read's
 // gate (`localRefusalOf`) is tested pure, beside the flow that runs it.
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { QueryClientProvider } from '@tanstack/react-query';
 import { Channel } from '@tauri-apps/api/core';
 import { clearMocks } from '@tauri-apps/api/mocks';
-import { cleanup, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import type { UserEvent } from '@testing-library/user-event';
+import { ToastProvider } from '../../../components/Toast';
 import * as api from '../../../ipc/api';
+import type { AddHints } from '../../../ipc/generated/AddHints';
 import type { AppAddForm } from '../../../ipc/generated/AppAddForm';
 import { DESKTOP_ERROR_CODES } from '../../../ipc/generated/errors';
 import type { JsonValue } from '../../../ipc/generated/serde_json/JsonValue';
@@ -19,12 +22,16 @@ import { resetHeldPlans } from '../../../ipc/heldPlans';
 import { resetLifecycle } from '../../../ipc/lifecycle';
 import { installMockIpc, mockOps } from '../../../ipc/mock';
 import { resetOperations } from '../../../ipc/operations';
+import { PlatformContext } from '../../../state/platform';
+import { createQueryClient } from '../../../state/queryClient';
+import { appInfo } from '../../../test/fixtures';
 import { renderScreen } from '../../../test/screens';
 import { settleIpc } from '../../../test/settle';
 import { tabHost } from '../../../test/tab';
 import { AddAppFlow, localRefusalOf } from './AddAppFlow';
 import { sourceInspectOf } from './adapter';
-import type { AddAppReviewArgs, SourceInspect, SourceRead } from './model';
+import type { AddHintsInspect } from './hints';
+import type { AddAppReviewArgs, RegistrationReadback, SourceInspect, SourceRead } from './model';
 
 let nextReadId = 500;
 /** The owner's port as the host builds it: the real client, this test's ids. */
@@ -49,14 +56,60 @@ afterEach(async () => {
 });
 
 const renderFlow = (
-  over: { readonly refreshList?: () => void; readonly onClose?: () => void } = {},
+  over: {
+    readonly refreshList?: () => void;
+    readonly onClose?: () => void;
+    readonly onRegistered?: (readback: RegistrationReadback) => void;
+    readonly onCheckApplications?: (readback: RegistrationReadback) => void;
+    readonly hints?: AddHintsInspect;
+  } = {},
 ) => {
   const refreshList = over.refreshList ?? mock();
   const onClose = over.onClose ?? mock();
   const user = renderScreen(
-    <AddAppFlow target="prod-eu" inspect={inspect} refreshList={refreshList} onClose={onClose} />,
+    <AddAppFlow
+      target="prod-eu"
+      inspect={inspect}
+      refreshList={refreshList}
+      onRegistered={over.onRegistered}
+      onCheckApplications={over.onCheckApplications}
+      hints={over.hints}
+      onClose={onClose}
+    />,
   );
   return { user, refreshList, onClose };
+};
+
+/** A hints port whose ONE ask waits for the test: the asks and their cancels kept. */
+const deferredHintsPort = (): {
+  readonly port: AddHintsInspect;
+  readonly asks: {
+    target: string;
+    resolve: (h: AddHints) => void;
+    cancel: ReturnType<typeof mock>;
+  }[];
+} => {
+  const asks: {
+    target: string;
+    resolve: (h: AddHints) => void;
+    cancel: ReturnType<typeof mock>;
+  }[] = [];
+  const port: AddHintsInspect = (target) => {
+    let resolve!: (h: AddHints) => void;
+    const answer = new Promise<AddHints>((given) => {
+      resolve = given;
+    });
+    const ask: { target: string; resolve: (h: AddHints) => void; cancel: ReturnType<typeof mock> } =
+      { target, resolve, cancel: mock() };
+    asks.push(ask);
+    return { answer, cancel: () => ask.cancel() };
+  };
+  return { port, asks };
+};
+
+const LISTED: AddHints = {
+  defaultEnvironment: { defaultEnvironment: 'unset' },
+  namespaces: { namespaces: 'listed', names: ['apprafter', 'web'] },
 };
 
 /** The remote form filled through the wizard's own controls, to its Review press. */
@@ -84,22 +137,90 @@ test('remote happy path: review confirms the held plan once — created, readbac
   const confirm = await waitFor(() => screen.getByRole('button', { name: 'Register application' }));
   await user.click(confirm);
   await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
-  // The one success, said; the readback is the host's read-only list refresh; and the
-  // verdict dialog never showed, because nothing here was a verdict.
-  expect(screen.getByText(/Registered web\./)).toBeDefined();
+  // The one success, said (the exact name, the target); the readback is the host's
+  // read-only list refresh; and the verdict dialog never showed, because nothing here
+  // was a verdict.
+  expect(screen.getByText('Registered web on target prod-eu.')).toBeDefined();
   expect(refreshList).toHaveBeenCalledTimes(1);
   expect(screen.queryByText(/outcome is unknown/)).toBeNull();
 });
 
-test('a created registration outside apps names its AppProject and the list that will not show it', async () => {
+test('a created registration outside apps is said whole, and its exact readback is asked', async () => {
+  const onRegistered = mock();
+  const { user, refreshList } = renderFlow({ onRegistered });
+  await reviewRemote(user, 'web', 'platform');
+  await user.click(
+    await waitFor(() => screen.getByRole('button', { name: 'Register application' })),
+  );
+  // The toast names the exact derived name, the target and the AppProject; the exact
+  // readback carries the same three facts to the host — which owns the close, so the
+  // flow closes through it and adds nothing of its own.
+  await waitFor(() =>
+    expect(
+      screen.getByText('Registered web on target prod-eu in AppProject platform.'),
+    ).toBeDefined(),
+  );
+  await waitFor(() => expect(onRegistered).toHaveBeenCalledTimes(1));
+  expect(onRegistered.mock.calls[0]?.[0]).toEqual({
+    target: 'prod-eu',
+    registration: 'web',
+    project: 'platform',
+  });
+  expect(refreshList).toHaveBeenCalledTimes(1);
+});
+
+test('a custom AppProject outside the presets rides to the prepare and the created readback', async () => {
+  const { forms, prepare } = recordingPrepare();
+  const refreshList = mock();
+  const onRegistered = mock();
+  const user = renderScreen(
+    <AddAppFlow
+      target="prod-eu"
+      inspect={inspect}
+      refreshList={refreshList}
+      onRegistered={onRegistered}
+      prepare={prepare}
+      onClose={mock()}
+    />,
+  );
+  // The ordinary controls, a custom project: the wizard's picker takes the Custom card
+  // and the typed name — not one of the three presets — and everything else is the
+  // ordinary remote path.
+  await user.type(screen.getByLabelText('Repository URL'), 'https://git.example/acme/checkout');
+  await user.click(screen.getByRole('button', { name: 'Continue' }));
+  const nameField = screen.getByLabelText('Application name');
+  await user.clear(nameField);
+  await user.type(nameField, 'checkout');
+  await user.click(screen.getByRole('radio', { name: 'Custom' }));
+  await user.type(screen.getByLabelText('Custom AppProject'), 'checkout-dev');
+  await user.click(screen.getByRole('button', { name: 'Review' }));
+  await waitFor(() => screen.getByRole('button', { name: 'Register application' }));
+  expect(forms[0]?.project).toBe('checkout-dev');
+  await user.click(screen.getByRole('button', { name: 'Register application' }));
+  await waitFor(() =>
+    expect(
+      screen.getByText('Registered checkout on target prod-eu in AppProject checkout-dev.'),
+    ).toBeDefined(),
+  );
+  await waitFor(() => expect(onRegistered).toHaveBeenCalledTimes(1));
+  expect(onRegistered.mock.calls[0]?.[0]).toEqual({
+    target: 'prod-eu',
+    registration: 'checkout',
+    project: 'checkout-dev',
+  });
+  expect(refreshList).toHaveBeenCalledTimes(1);
+});
+
+test('a created registration with no wired readback still closes the accepted way', async () => {
   const { user, refreshList, onClose } = renderFlow();
   await reviewRemote(user, 'web', 'platform');
   await user.click(
     await waitFor(() => screen.getByRole('button', { name: 'Register application' })),
   );
   await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
-  expect(screen.getByText(/Registered web in AppProject platform/)).toBeDefined();
-  expect(screen.getByText(/only AppProject 'apps'/)).toBeDefined();
+  expect(
+    screen.getByText(/Registered web on target prod-eu in AppProject platform\./),
+  ).toBeDefined();
   expect(refreshList).toHaveBeenCalledTimes(1);
 });
 
@@ -326,6 +447,62 @@ test('an unknown outcome is never a success: verdict, Check Applications, nothin
   );
   const refreshList = mock();
   const onClose = mock();
+  const onCheckApplications = mock();
+  const user = renderScreen(
+    <AddAppFlow
+      target="prod-eu"
+      inspect={inspect}
+      refreshList={refreshList}
+      onCheckApplications={onCheckApplications}
+      prepare={prepare}
+      onClose={onClose}
+    />,
+  );
+  await reviewRemote(user, 'web');
+  await user.click(
+    await waitFor(() => screen.getByRole('button', { name: 'Register application' })),
+  );
+  // The completed run is NOT a success toast: the verdict says what is not known.
+  await waitFor(() => expect(screen.getByText(/outcome is unknown/)).toBeDefined());
+  expect(screen.queryByText(/Registered web/)).toBeNull();
+  expect(screen.queryByText(/done\./)).toBeNull();
+  // The read-only way on: the stale form hands the host the EXACT registration the
+  // review derived — the host owns the navigation and the close, the flow adds
+  // nothing. Nothing re-executes: the plan was spent by the one confirm.
+  await user.click(screen.getByRole('button', { name: 'Check Applications' }));
+  await waitFor(() => expect(onCheckApplications).toHaveBeenCalledTimes(1));
+  expect(onCheckApplications.mock.calls[0]?.[0]).toEqual({
+    target: 'prod-eu',
+    registration: 'web',
+    project: 'apps',
+  });
+  expect(onClose).not.toHaveBeenCalled();
+  expect(refreshList).not.toHaveBeenCalled();
+  await settleIpc();
+  const refused = await api.opExecute(inner.opId, new Channel()).catch((e: unknown) => e);
+  expect((refused as api.IpcError).error.code).toBe(DESKTOP_ERROR_CODES.PLAN_NOT_FOUND);
+});
+
+test('an unknown outcome with no wired readback keeps the plain fallback: close, list reads again', async () => {
+  const inner = mockOps().registerPlan(
+    {
+      class: 'bounded',
+      title: "Register Argo CD Application 'web'",
+      changes: [],
+      target: 'prod-eu',
+    },
+    { end: () => ({ result: { applied: 'unknown', name: 'web' } as unknown as JsonValue }) },
+  );
+  const prepare = mock(
+    (): Promise<number> =>
+      Promise.resolve(
+        mockOps().startRead('Add application · web', 'prod-eu', {
+          end: () => ({ result: { prepare: 'ready', plan: inner } as unknown as JsonValue }),
+        }),
+      ),
+  );
+  const refreshList = mock();
+  const onClose = mock();
   const user = renderScreen(
     <AddAppFlow
       target="prod-eu"
@@ -339,16 +516,10 @@ test('an unknown outcome is never a success: verdict, Check Applications, nothin
   await user.click(
     await waitFor(() => screen.getByRole('button', { name: 'Register application' })),
   );
-  // The completed run is NOT a success toast: the verdict says what is not known.
   await waitFor(() => expect(screen.getByText(/outcome is unknown/)).toBeDefined());
-  expect(screen.queryByText(/Registered web/)).toBeNull();
-  expect(screen.queryByText(/done\./)).toBeNull();
-  // The read-only way on: the stale form closes, the selected target's list reads again
-  // — once, by the acknowledged ask, not by the verdict.
   await user.click(screen.getByRole('button', { name: 'Check Applications' }));
   expect(onClose).toHaveBeenCalledTimes(1);
   expect(refreshList).toHaveBeenCalledTimes(1);
-  // No re-execute: the plan was spent by the one confirm, and nothing kept a second.
   await settleIpc();
   const refused = await api.opExecute(inner.opId, new Channel()).catch((e: unknown) => e);
   expect((refused as api.IpcError).error.code).toBe(DESKTOP_ERROR_CODES.PLAN_NOT_FOUND);
@@ -508,7 +679,9 @@ test('[dev,prod] read before the choice: explicit dev reviews and registers chec
   expect(onClose).not.toHaveBeenCalled();
   await user.click(confirm);
   // The mock's native path derives the SAME name: created 'checkout-dev', read back once.
-  await waitFor(() => expect(screen.getByText('Registered checkout-dev.')).toBeDefined());
+  await waitFor(() =>
+    expect(screen.getByText('Registered checkout-dev on target prod-eu.')).toBeDefined(),
+  );
   expect(refreshList).toHaveBeenCalledTimes(1);
   expect(onClose).toHaveBeenCalledTimes(1);
 });
@@ -543,4 +716,100 @@ test('a deliberate base reviews checkout with env null — and nothing registers
   expect(refreshList).not.toHaveBeenCalled();
   expect(onClose).not.toHaveBeenCalled();
   expect(screen.queryByText(/Registered /)).toBeNull();
+});
+
+// --- The target hints (WI-1163): ONE ask per mount, the route's own target, retired
+// --- with the overlay; a late or refused answer is the best-effort end it is — the
+// --- hints never overwrite typed values and never gate anything.
+
+test('the hints ask rides once per mount, with the route target, and the wizard shows the answer', async () => {
+  const deferred = deferredHintsPort();
+  const { user } = renderFlow({ hints: deferred.port });
+  // Exactly one ask, named for THIS route's target — never per keystroke.
+  await waitFor(() => expect(deferred.asks.length).toBe(1));
+  expect(deferred.asks[0]?.target).toBe('prod-eu');
+  // The answer lands as plain facts: the namespace picker beside the free field.
+  deferred.asks[0]?.resolve(LISTED);
+  await user.type(screen.getByLabelText('Repository URL'), 'https://git.example/acme/web');
+  await user.click(screen.getByRole('button', { name: 'Continue' }));
+  const picker = await screen.findByLabelText(
+    'Existing namespaces on target prod-eu (2) — pick one, or type a new one in the field',
+  );
+  expect((picker as HTMLSelectElement).options.length).toBe(3);
+});
+
+test('a LATE hint answer never overwrites typed values and never picks an environment', async () => {
+  const deferred = deferredHintsPort();
+  const { user } = renderFlow({ hints: deferred.port });
+  await waitFor(() => expect(deferred.asks.length).toBe(1));
+  await user.type(screen.getByLabelText('Repository URL'), 'https://git.example/acme/web');
+  await user.click(screen.getByRole('button', { name: 'Continue' }));
+  // The operator types their own namespace while the read is still out.
+  await user.clear(screen.getByLabelText('Destination namespace'));
+  await user.type(screen.getByLabelText('Destination namespace'), 'team-y');
+  // The late answer arrives: listed names AND a declared default environment —
+  // neither writes the draft, the typed namespace stands, no env is picked.
+  deferred.asks[0]?.resolve({
+    defaultEnvironment: { defaultEnvironment: 'declared', env: 'dev' },
+    namespaces: { namespaces: 'listed', names: ['apprafter'] },
+  });
+  await waitFor(() =>
+    expect(
+      screen.getByLabelText(
+        'Existing namespaces on target prod-eu (1) — pick one, or type a new one in the field',
+      ),
+    ).toBeDefined(),
+  );
+  expect((screen.getByLabelText('Destination namespace') as HTMLInputElement).value).toBe('team-y');
+  const review = screen.getByRole('button', { name: 'Review' }) as HTMLButtonElement;
+  // With no manifest read (a remote review), the env gate is absent — but nothing
+  // typed an environment either: the env field is still blank.
+  expect((screen.getByLabelText('Environment') as HTMLInputElement).value).toBe('');
+  expect(review.disabled).toBe(false);
+});
+
+test('a refused hints ask is the best-effort end: no hints, no error, the form reviews on', async () => {
+  const deferred = deferredHintsPort();
+  const { user, onClose } = renderFlow({ hints: deferred.port });
+  await waitFor(() => expect(deferred.asks.length).toBe(1));
+  // The read refuses (a cancel, a lock, a closed world — whatever the wire said).
+  deferred.asks[0]?.cancel();
+  const { user: _unused } = { user };
+  await reviewRemote(user, 'web');
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: 'Register application' })).toBeDefined(),
+  );
+  expect(screen.queryByLabelText(/Existing namespaces on target/)).toBeNull();
+  expect(onClose).not.toHaveBeenCalled();
+});
+
+test('unmounting retires the hints ask through its own cancel', async () => {
+  const deferred = deferredHintsPort();
+  const { unmount } = render(
+    <QueryClientProvider client={createQueryClient()}>
+      <PlatformContext value={appInfo()}>
+        <ToastProvider>
+          <AddAppFlow
+            target="prod-eu"
+            inspect={inspect}
+            refreshList={mock()}
+            hints={deferred.port}
+            onClose={mock()}
+          />
+        </ToastProvider>
+      </PlatformContext>
+    </QueryClientProvider>,
+  );
+  await waitFor(() => expect(deferred.asks.length).toBe(1));
+  unmount();
+  expect(deferred.asks[0]?.cancel).toHaveBeenCalledTimes(1);
+  await settleIpc();
+});
+
+test('unwired hints keep the plain accepted end: no ask, no hint UI', async () => {
+  const { user } = renderFlow();
+  await user.type(screen.getByLabelText('Repository URL'), 'https://git.example/acme/web');
+  await user.click(screen.getByRole('button', { name: 'Continue' }));
+  expect(screen.queryByLabelText(/Existing namespaces on target/)).toBeNull();
+  expect(screen.queryByText(/No namespace suggestions/)).toBeNull();
 });

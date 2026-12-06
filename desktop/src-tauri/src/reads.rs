@@ -113,6 +113,16 @@ pub enum ReadKind {
         /// or `.cue` file. Exactly this selection, nothing beside it.
         path: String,
     },
+    /// The Add form's ONE target-hints read (D.6, WI-1163): the PlatformStack's
+    /// default environment and the existing namespace names, over the SAME
+    /// live-read lifecycle as every cluster kind — the NAMED TARGET is the
+    /// coalescing key's kind half (no payload: two consumers of one target share
+    /// one run), the page-owned id cancels it, a lock or a quit closes it, and
+    /// Core's typed answer carries each half's honest arm
+    /// (declared/unset/denied/unknown) whole. Best-effort BY SHAPE: an
+    /// unavailable half is part of the answer, never the command's error, and
+    /// the hints ride beside the Add prepare — never as its prerequisite.
+    AddHints,
 }
 
 /// One read's typed answer: Core's own report, carried whole — the types the frozen
@@ -155,6 +165,12 @@ pub enum ReadAnswer {
     /// `invalid` with the exact diagnostics, carried verbatim; a cancelled run
     /// or a missing `cue` is never a verdict and never reaches this arm.
     Validate(apprafter_core::apps::validate::SelectedValidation),
+    /// The Add form's whole typed hints answer (D.6, WI-1163): Core's own
+    /// [`apprafter_core::apps::add_hints::AddHints`] — each half its own
+    /// honest arm (declared/unset/denied/unknown), an unavailable half part
+    /// of the answer, never the command's error. A cancelled run reaches no
+    /// arm: it is the command's cancelled error.
+    AddHints(apprafter_core::apps::add_hints::AddHints),
 }
 
 /// The dispatch seam the read registry runs reads through: one target's read of one
@@ -407,6 +423,17 @@ impl Dispatcher for CoreReads {
                 let lease = self.shared_access(target.name(), cancel)?;
                 apprafter_core::platform::read_with(lease.kube(), cancel)
                     .map(|report| ReadAnswer::Platform(Box::new(report)))
+                    .map_err(Arc::new)
+            }
+            // The Add form's hints (WI-1163): the same borrowed-kube order as `top`
+            // and `platform` — one named-target guard, one shared access, Core's one
+            // typed read whose answer carries each half's honest arm whole. A cluster
+            // that cannot be read is IN the answer (`unknown`/`denied` halves), never
+            // this arm's error; only a cancel is.
+            ReadKind::AddHints => {
+                let lease = self.shared_access(target.name(), cancel)?;
+                apprafter_core::apps::add_hints::read_with(lease.kube(), cancel)
+                    .map(ReadAnswer::AddHints)
                     .map_err(Arc::new)
             }
             ReadKind::Apps { scope } => {

@@ -79,7 +79,15 @@ export interface AddAppDraft {
    * silent base deploy. A typed environment is `env`; the Base card is `base`.
    */
   readonly deployPick: 'undecided' | 'base' | 'env';
+  /**
+   * The effective AppProject: a preset name while `projectCustom` is false, the
+   * custom typed name (as left in the field) while it is true. A plain string —
+   * beyond the presets the name must be a Kubernetes identifier, judged at the
+   * review (`model.ts`'s `reviewArgsOf`) and shown on the field itself.
+   */
   readonly project: AppProject;
+  /** Whether the AppProject picker's Custom card is the chosen one. */
+  readonly projectCustom: boolean;
   readonly gate: CoverageGate;
   /** The Git reachability choice the review carries; the CLI's default is the probe. */
   readonly gitProbe: GitProbeChoice;
@@ -113,6 +121,15 @@ export type AddAppAction =
       readonly value: string | null;
     }
   | { readonly type: 'project'; readonly value: AppProject }
+  | {
+      /** The AppProject picker's Custom card: the typed name becomes the project. */
+      readonly type: 'projectCustom';
+    }
+  | {
+      /** The custom AppProject field's text, as typed: it IS the project, as left. */
+      readonly type: 'projectText';
+      readonly value: string;
+    }
   | { readonly type: 'gate'; readonly value: CoverageGate }
   | { readonly type: 'gitProbe'; readonly value: GitProbeChoice }
   | { readonly type: 'localPath'; readonly value: string; readonly generation: number }
@@ -154,6 +171,7 @@ export function initialAddAppDraft(): AddAppDraft {
     env: blank,
     deployPick: 'undecided',
     project: 'apps',
+    projectCustom: false,
     gate: 'present',
     gitProbe: 'probe',
     localPath: '',
@@ -304,7 +322,21 @@ export function wizardReducer(state: AddAppDraft, action: AddAppAction): AddAppD
         ? { ...state, env: { text: '', origin: 'operator' }, deployPick: 'base' }
         : { ...state, env: { text: action.value, origin: 'operator' }, deployPick: 'env' };
     case 'project':
-      return { ...state, project: action.value };
+      // A preset card: the exact preset is the project, and the custom field goes away.
+      return { ...state, project: action.value, projectCustom: false };
+    case 'projectCustom':
+      // The Custom card: a custom word of the operator's stands; arriving from a
+      // preset (or fresh) starts the field BLANK — never a preset silently carried
+      // into a typed name (an 'apps…' concatenation is nobody's project), and the
+      // review waits for the name, exactly the explicit-choice rule the deploy uses.
+      return {
+        ...state,
+        projectCustom: true,
+        project: state.projectCustom ? state.project : '',
+      };
+    case 'projectText':
+      // The custom name, as typed — it IS the project until a preset card replaces it.
+      return { ...state, project: action.value, projectCustom: true };
     case 'gate':
       return { ...state, gate: action.value };
     case 'gitProbe':

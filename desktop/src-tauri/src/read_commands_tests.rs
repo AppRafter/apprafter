@@ -42,8 +42,8 @@ use crate::reads::{Dispatcher, ReadAnswer, ReadKind};
 use crate::settings::SettingsStore;
 
 use super::{
-    add_source_inspect, app_list, app_status, app_validate, cluster_status, platform_show,
-    read_cancel,
+    add_source_inspect, app_add_hints, app_list, app_status, app_validate, cluster_status,
+    platform_show, read_cancel,
 };
 
 #[cfg(test)]
@@ -75,6 +75,9 @@ struct Scripted {
     /// The Validate door's typed answer (WI-1131): the whole verdict, or the
     /// one shared error — same shape as `apps`.
     validate: Mutex<Result<apprafter_core::apps::validate::SelectedValidation, Arc<CoreError>>>,
+    /// The Add-form hints read's typed answer (WI-1163): both halves whole,
+    /// or the one shared error — same shape as `apps`.
+    add_hints: Mutex<Result<apprafter_core::apps::add_hints::AddHints, Arc<CoreError>>>,
     /// The last (target, kind) this dispatcher was asked for: the identity
     /// proof the Add-source tests read.
     last: Mutex<Option<(String, ReadKind)>>,
@@ -90,6 +93,7 @@ impl Scripted {
             app_status: Mutex::new(Ok(NamedRegistration::Missing)),
             add_source: Mutex::new(Ok(add_source_read())),
             validate: Mutex::new(Ok(validation_answer())),
+            add_hints: Mutex::new(Ok(hints_answer())),
             last: Mutex::new(None),
         }
     }
@@ -112,6 +116,17 @@ impl Scripted {
     fn set_add_source(&self, answer: Result<AddSourceRead, Arc<CoreError>>) {
         *self
             .add_source
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = answer;
+    }
+
+    /// The Add-form hints read answers `answer`.
+    fn set_add_hints(
+        &self,
+        answer: Result<apprafter_core::apps::add_hints::AddHints, Arc<CoreError>>,
+    ) {
+        *self
+            .add_hints
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = answer;
     }
@@ -195,6 +210,14 @@ impl Dispatcher for Scripted {
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone();
                 Ok(ReadAnswer::Validate(answer?))
+            }
+            ReadKind::AddHints => {
+                let answer = self
+                    .add_hints
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                Ok(ReadAnswer::AddHints(answer?))
             }
         }
     }
@@ -1078,6 +1101,164 @@ fn d6_command_an_unowned_validate_id_is_refused_and_runs_nothing() {
     let rig = rig(1_000);
     let id = ReadId(92);
     let answer = app_validate(&rig.shell, "/picked/landing".into(), id);
+    let Err(ui) = answer else {
+        panic!("an unowned id answered {answer:?}");
+    };
+    assert_eq!(
+        ui.code.as_deref(),
+        Some(apprafter_desktop_ipc::errors::INTERNAL),
+        "{ui:?}"
+    );
+    assert!(ui.message.contains("not an owned read"), "{ui:?}");
+    assert_eq!(
+        rig.scripted.reads.load(SeqCst),
+        0,
+        "an unowned id never started a read"
+    );
+}
+
+// The D.6 Add-form hints (WI-1163): the NAMED TARGET is the read's whole
+// identity, each half's honest arm moves whole, an unavailable half is part of
+// the answer and never the command's error, and a cancel, a lock or a stale
+// capture retires it — the same live-read lifecycle as every cluster kind,
+// beside the prepare and never its prerequisite.
+
+/// The fixture's hints answer (WI-1163): one whole typed answer — the default
+/// environment declared, the namespaces listed — exactly what the read carries,
+/// never a reach or a receipt beside it.
+fn hints_answer() -> apprafter_core::apps::add_hints::AddHints {
+    apprafter_core::apps::add_hints::AddHints {
+        default_environment: apprafter_core::apps::add_hints::DefaultEnvironmentHint::Declared {
+            env: "dev".into(),
+        },
+        namespaces: apprafter_core::apps::add_hints::NamespaceHint::Listed {
+            names: vec!["apprafter".into(), "default".into()],
+        },
+    }
+}
+
+#[test]
+fn d6_command_app_add_hints_moves_the_whole_answer_and_the_target_is_the_kind() {
+    let rig = rig(1_000);
+    let id = ReadId(93);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || app_add_hints(&shell, "prod".into(), id)
+    });
+    entered(&rig);
+    rig.scripted.release();
+    let Ok(hints) = page.recv_timeout(LONG).expect("the read finished") else {
+        panic!("the hints read refused");
+    };
+    assert_eq!(hints, hints_answer(), "{hints:?}");
+    // The named target IS the kind: the read ran on exactly that target, and
+    // two consumers of one target share one run.
+    let last = rig
+        .scripted
+        .last
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        .expect("the read ran");
+    assert_eq!(last.0, "prod");
+    assert_eq!(last.1, ReadKind::AddHints);
+}
+
+#[test]
+fn d6_command_an_unavailable_half_is_part_of_the_answer_whole() {
+    // The scripted dispatcher answers BOTH halves unavailable — the honest shape
+    // an unreachable target's read carries — and the command still moves it
+    // whole: no hint is invented, and the command refuses nothing.
+    let rig = rig(1_000);
+    rig.scripted.set_add_hints(Ok(apprafter_core::apps::add_hints::AddHints {
+        default_environment: apprafter_core::apps::add_hints::DefaultEnvironmentHint::Unknown,
+        namespaces: apprafter_core::apps::add_hints::NamespaceHint::Unknown,
+    }));
+    let id = ReadId(94);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || app_add_hints(&shell, "prod".into(), id)
+    });
+    entered(&rig);
+    rig.scripted.release();
+    let Ok(hints) = page.recv_timeout(LONG).expect("the read finished") else {
+        panic!("an unavailable-halves answer is the answer, never a refusal");
+    };
+    assert_eq!(
+        hints.default_environment,
+        apprafter_core::apps::add_hints::DefaultEnvironmentHint::Unknown
+    );
+    assert_eq!(
+        hints.namespaces,
+        apprafter_core::apps::add_hints::NamespaceHint::Unknown
+    );
+}
+
+#[test]
+fn d6_command_a_queued_cancel_ends_the_hints_before_the_registry_sees_it() {
+    let rig = rig(1_000);
+    let id = ReadId(95);
+    reserve_at_dispatch(&rig, id);
+    rig.shell.page_reads.cancel(id);
+    let answer = within("the queued hints read", {
+        let shell = Arc::clone(&rig.shell);
+        move || app_add_hints(&shell, "prod".into(), id)
+    });
+    let Err(ui) = answer else {
+        panic!("a cancelled hints read answered {answer:?}");
+    };
+    assert_eq!(ui.code.as_deref(), Some(cancelled_code()), "{ui:?}");
+    assert_eq!(
+        rig.scripted.reads.load(SeqCst),
+        0,
+        "the queued cancel never started a read"
+    );
+}
+
+#[test]
+fn d6_command_read_cancel_trips_the_hints_in_flight() {
+    let rig = rig(1_000);
+    let id = ReadId(96);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || app_add_hints(&shell, "prod".into(), id)
+    });
+    entered(&rig);
+    rig.shell.page_reads.cancel(id);
+    let Err(ui) = page.recv_timeout(LONG).expect("the read finished") else {
+        panic!("a cancelled hints read answered");
+    };
+    assert_eq!(ui.code.as_deref(), Some(cancelled_code()), "{ui:?}");
+    rig.scripted.release();
+}
+
+#[test]
+fn d6_command_a_lock_mid_read_cancels_the_hints_and_never_shows_an_answer() {
+    let rig = rig(1_000);
+    let id = ReadId(97);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || app_add_hints(&shell, "prod".into(), id)
+    });
+    entered(&rig);
+    // The hook's files-lock act: the foreground class closes, the interest goes.
+    rig.shell.reads.close_foreground();
+    let Err(ui) = page.recv_timeout(LONG).expect("the read finished") else {
+        panic!("a closed world answered with hints");
+    };
+    assert_eq!(ui.code.as_deref(), Some(cancelled_code()), "{ui:?}");
+    rig.scripted.release();
+}
+
+#[test]
+fn d6_command_an_unowned_hints_id_is_refused_and_runs_nothing() {
+    let rig = rig(1_000);
+    let id = ReadId(98);
+    let answer = app_add_hints(&rig.shell, "prod".into(), id);
     let Err(ui) = answer else {
         panic!("an unowned id answered {answer:?}");
     };

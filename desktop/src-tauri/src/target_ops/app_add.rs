@@ -51,7 +51,7 @@
 use std::sync::Arc;
 
 use apprafter_core::apps::register::{
-    argo_application_name, normalise_argocd_source_path, RegistrationProposal,
+    argo_application_name, is_dns_subdomain, normalise_argocd_source_path, RegistrationProposal,
 };
 use apprafter_core::apps::source::{
     self, normalise_git_url, presentable_repo_url, probe_reachable, GitProbe,
@@ -90,9 +90,11 @@ const MANIFEST_FILE_SUFFIXES: [&str; 4] = ["cue", "yaml", "yml", "json"];
 /// A DNS-1123 label — the rule the core's `apps::is_dns_label` (itself the
 /// CLI's `validate_dns_1123`) holds registration identities and namespaces
 /// to. Mirrored byte-for-byte here because the core keeps it crate-internal
-/// and no public re-export exists; the logical name and env are re-judged
-/// by WI-1077's prepare (`InvalidName`) regardless, so this gate can only
-/// ever refuse earlier what the core refuses too.
+/// (`pub(crate)`, no public re-export is possible) and the logical name and
+/// env are re-judged by WI-1077's prepare (`InvalidName`) regardless, so this
+/// gate can only ever refuse earlier what the core refuses too. The object
+/// NAME rule beside it needs NO mirror: [`is_dns_subdomain`] is the core's
+/// own predicate, re-exported through the register module.
 fn is_dns_1123_label(name: &str) -> bool {
     !name.contains('.')
         && !name.is_empty()
@@ -120,6 +122,18 @@ fn field_text(field: &'static str, raw: &str) -> Result<String, AppAddFormRefusa
 fn identity_field(field: &'static str, raw: &str) -> Result<String, AppAddFormRefusal> {
     let value = field_text(field, raw)?;
     if !is_dns_1123_label(&value) {
+        return Err(AppAddFormRefusal::InvalidIdentity { field, name: value });
+    }
+    Ok(value)
+}
+
+/// An object-name field: [`field_text`] plus the Kubernetes object-name shape
+/// ([`is_dns_subdomain`], the core's own rule) — the AppProject's rule
+/// (`spec.project` names an AppProject CR, so the shape is the object name's,
+/// not the label's).
+fn object_name_field(field: &'static str, raw: &str) -> Result<String, AppAddFormRefusal> {
+    let value = field_text(field, raw)?;
+    if !is_dns_subdomain(&value) {
         return Err(AppAddFormRefusal::InvalidIdentity { field, name: value });
     }
     Ok(value)
@@ -261,7 +275,7 @@ fn build_proposal(form: &AppAddForm) -> Result<RegistrationProposal, AppAddFormR
     let revision = field_text("revision", &form.revision)?;
     let directory = directory_field("directory", &form.directory)?;
     let logical_name = identity_field("name", &form.logical_name)?;
-    let project = field_text("project", &form.project)?;
+    let project = object_name_field("project", &form.project)?;
     let namespace = identity_field("namespace", &form.namespace)?;
     let env = match &form.env {
         Some(raw) => Some(identity_field("environment", raw)?),
@@ -756,6 +770,88 @@ mod form_gates {
             build_proposal(&form),
             Err(AppAddFormRefusal::OptionShaped {
                 field: "environment"
+            })
+        );
+    }
+
+    /// The AppProject is a Kubernetes OBJECT name (an RFC 1123 subdomain — the
+    /// core's own object-name rule), not a label: dotted projects are exactly as
+    /// legal as hyphenated ones, and the gate refuses only what no apiserver
+    /// could have given an object. Nothing beyond the actual shape — no extra
+    /// restriction the CLI's `--project` and Argo CD would not have.
+    #[test]
+    fn the_app_project_is_an_object_name_whose_actual_shape_passes() {
+        // The presets, a hyphenated custom project, and a dotted one all ride whole.
+        for project in [
+            "apps",
+            "platform-providers",
+            "checkout-dev",
+            "team.checkout",
+            "a",
+        ] {
+            let mut form = good();
+            form.project = format!(" {project} ").into();
+            assert_eq!(build_proposal(&form).unwrap().project, project, "{project}");
+        }
+        // The object-name boundary itself passes: 63-char segments (the label bound
+        // per segment), dots between them, 253 characters in all.
+        let long = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61),
+        );
+        assert_eq!(long.len(), 253);
+        let mut form = good();
+        form.project = long.into();
+        assert!(build_proposal(&form).is_ok());
+        // A 64-char segment is over the label bound — refused whatever the total.
+        let mut form = good();
+        form.project = format!("{}.web", "a".repeat(64)).into();
+        assert_eq!(
+            build_proposal(&form),
+            Err(AppAddFormRefusal::InvalidIdentity {
+                field: "project",
+                name: format!("{}.web", "a".repeat(64)),
+            })
+        );
+        // What Kubernetes could never have named an object: refused typed, naming
+        // the field, echoing the rejected value it holds. (`-proj` never gets that
+        // far — the option-shape gate refuses it first.)
+        let mut form = good();
+        form.project = "-proj".into();
+        assert_eq!(
+            build_proposal(&form),
+            Err(AppAddFormRefusal::OptionShaped { field: "project" })
+        );
+        for bad in [
+            "Prod",
+            "checkout_dev",
+            "proj-",
+            ".apps",
+            "apps.",
+            "team..checkout",
+            "team.Checkout",
+        ] {
+            let mut form = good();
+            form.project = bad.into();
+            assert_eq!(
+                build_proposal(&form),
+                Err(AppAddFormRefusal::InvalidIdentity {
+                    field: "project",
+                    name: bad.to_string(),
+                }),
+                "{bad}"
+            );
+        }
+        let mut form = good();
+        form.project = "a".repeat(254).into();
+        assert_eq!(
+            build_proposal(&form),
+            Err(AppAddFormRefusal::InvalidIdentity {
+                field: "project",
+                name: "a".repeat(254),
             })
         );
     }

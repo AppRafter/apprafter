@@ -80,6 +80,18 @@ pub mod remedy;
 /// child cleanup.
 pub const ARGOCD_CASCADE_FINALIZER: &str = "resources-finalizer.argocd.argoproj.io/background";
 
+/// The Kubernetes object-name rule — the ONE copy lives in
+/// [`crate::apps::is_dns_subdomain`] (private there; `apps.rs` owns it), and this
+/// pass-through makes it reachable as the registration surface's name gate WITHOUT a
+/// second validator: an AppProject IS such an object name (`spec.project` names an
+/// AppProject CR), so a client gates its custom projects with exactly the predicate
+/// the drill-in reads hold every identifier to — never a re-spelling that could drift
+/// into allowing a name the apiserver would refuse.
+#[must_use]
+pub fn is_dns_subdomain(name: &str) -> bool {
+    crate::apps::is_dns_subdomain(name)
+}
+
 /// The annotation stamped with [`RegistrationProposal::origin`] — which client
 /// proposed the registration (`cli` today; a Desktop twin would stamp its own).
 pub const SOURCE_ANNOTATION: &str = "apprafter.io/source";

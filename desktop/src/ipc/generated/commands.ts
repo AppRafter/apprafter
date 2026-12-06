@@ -7,6 +7,7 @@ export const COMMANDS = [
   'add_scaffold_prepare',
   'add_scaffold_suggest',
   'add_source_inspect',
+  'app_add_hints',
   'app_info',
   'app_list',
   'app_status',

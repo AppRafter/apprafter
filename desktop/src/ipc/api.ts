@@ -4,6 +4,7 @@
 // authentication refusal is also heard by onAuthRefusal, whichever command it came from.
 import { type Channel, type InvokeArgs, invoke } from '@tauri-apps/api/core';
 import type { AppLogsArgs, AppOpenArgs } from './d6-contracts';
+import type { AddHints } from './generated/AddHints';
 import type { AddSourceRead } from './generated/AddSourceRead';
 import type { AppAddForm } from './generated/AppAddForm';
 import type { AppInfo } from './generated/AppInfo';
@@ -116,6 +117,10 @@ export const API_COMMANDS = [
   // folder (and its optional remote) over the same live-read path, Git beside
   // manifest, answered about no cluster.
   'add_source_inspect',
+  // D.6 (WI-1163): the Add form's one target-hints read — the named target over
+  // the same live-read path, the typed answer whole (each half its own honest
+  // arm), best-effort beside the prepare and never its prerequisite.
+  'app_add_hints',
   // D.6 (WI-1131): the Validate door's one local read — the explicitly
   // selected folder or `.cue` file over the same live-read path, the typed
   // verdict whole, answered about no cluster.
@@ -496,6 +501,19 @@ export const addSourceInspect = (path: string, remote: string | null, readId: Re
  */
 export const appValidate = (path: string, readId: ReadId) =>
   call<SelectedValidation>('app_validate', { path, readId });
+/**
+ * The Add form's one target-hints read (D.6, WI-1163), owned by the page's
+ * `readId`: the named target is the whole ask, and the typed answer moves back
+ * whole — each half its own honest arm (the PlatformStack's default environment
+ * declared/unset/denied/unknown; the existing namespace names listed/denied/
+ * unknown). An unavailable half is part of the answer, never a rejection; the
+ * hints ride beside the Add prepare — the form edits freely with no hints at
+ * all, and nothing here is a prerequisite of registering. Only a command
+ * refusal is a rejection: the lock, a quitting app, the startup fence, an
+ * unowned read id, or a cancel — which is the cancelled error.
+ */
+export const appAddHints = (target: string, readId: ReadId) =>
+  call<AddHints>('app_add_hints', { target, readId });
 /** Cancel one of the page's own reads by its id; an ended or unknown id is no error. */
 export const readCancel = (readId: ReadId) => call<void>('read_cancel', { readId });
 /** Start `node status` on one named target; follow the OpId through `opSubscribe`. */

@@ -1978,6 +1978,13 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         // dispatch reservation and registry interest as the reads beside it,
         // answered about no cluster at all.
         commands::app_validate,
+        // D.6 (WI-1163): the Add form's one target-hints read — the named
+        // target riding the arguments, the same dispatch reservation and
+        // registry interest as the reads beside it; its typed answer carries
+        // each half's honest arm (declared/unset/denied/unknown), and an
+        // unavailable half is part of the answer — never the command's error
+        // and never a prerequisite of the Add prepare.
+        commands::app_add_hints,
         commands::read_cancel,
         // D.5 node, notifier and inbox (WI-813): the existing operation lifecycle
         // for the node read; the one exclusive service for the notifier's.

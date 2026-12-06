@@ -44,6 +44,7 @@ import {
   addScaffoldPrepare as addScaffoldPrepareWire,
   addScaffoldSuggest as addScaffoldSuggestWire,
   addSourceInspect as addSourceInspectWire,
+  appAddHints as appAddHintsWire,
   appList as appListWire,
   appStatus as appStatusWire,
   appValidate as appValidateWire,
@@ -62,7 +63,12 @@ import { useOverlay } from '../../shell/ViewFrame';
 import { relativeAge } from '../../state/ages';
 import { type AppLogsCleanupFailure, createAppLogsPort, useAppLogs } from '../../state/appLogs';
 import { type AppOpenCleanupFailure, createAppOpenPort, useAppOpen } from '../../state/appOpen';
-import { DEFAULT_APP_LIST_SCOPE, useAppStatusRead, useAppsListRead, type AppListScope } from '../../state/apps';
+import {
+  type AppListScope,
+  DEFAULT_APP_LIST_SCOPE,
+  useAppStatusRead,
+  useAppsListRead,
+} from '../../state/apps';
 import { NOTIFIER_INFO_KEY } from '../../state/inbox';
 import { isLivePolling } from '../../state/live';
 import { usePlatform } from '../../state/platform';
@@ -78,6 +84,8 @@ import { AppStatusScreen } from './AppStatusScreen';
 import { AppsScreen } from './AppsScreen';
 import { AddAppFlow } from './add/AddAppFlow';
 import { sourceInspectOf } from './add/adapter';
+import { addHintsOf } from './add/hints';
+import type { RegistrationReadback } from './add/model';
 import type { AppRemoveAsk, AppRemoveWiring } from './remove/AppRemove';
 import { AppRemoveFlow } from './remove/AppRemoveFlow';
 import type { AppRestartAsk, AppRestartWiring } from './restart/AppRestart';
@@ -650,6 +658,29 @@ export function AppsScreenHost({
     onSecurity,
   };
 
+  // The section's own navigation state: the list, or the one registration + pick open now.
+  // The host is keyed by the target (ShellTab), so a tab's mount never answers for another
+  // target, and a new mount starts at the list. The READ scope (WI-1158) is the section's
+  // own state too — the list's controls set it and the drill-in inherits it, so back and
+  // forth never re-scopes a read; a new mount starts at the default (the CLI's own default
+  // read). The Add flow's Check Applications (WI-1164) sets it too, deliberately: the exact
+  // registration the review derived reads in the exact reviewed AppProject's scope. The
+  // Remove overlay's state lives above this navigation (WI-1100): it is THIS host's
+  // overlay, so the result stays visible past the confirm's close, past the detail page's
+  // refresh, and past the row reading back missing.
+  const [open, setOpen] = useState<OpenRegistration | null>(null);
+  const [listScope, setListScope] = useState<SectionScope>(DEFAULT_APP_LIST_SCOPE);
+  // The drill-in's own query re-read (read-only, never a resend), keyed by its identity —
+  // shared by every flow that hands a navigation to the section.
+  const refreshStatus = useCallback(
+    (registration: string, workload: string | null) => {
+      void client.invalidateQueries({
+        queryKey: ['live', owner.target, 'app-status', registration, workload],
+      });
+    },
+    [client, owner.target],
+  );
+
   // The Add-application mount (WI-1086): the list's one write-shaped entry, as a view
   // overlay of this section — it hides with its tab, and its overlay scope is what holds
   // a review plan and cancels its reads (the wizard's inspections and the flow's fresh
@@ -680,23 +711,65 @@ export function AppsScreenHost({
     }),
     [owner.readApi.readCancel, owner.nextReadId, owner.onCancelError],
   );
+  // The Add form's target-hints port (WI-1163): the real `app_add_hints` over the
+  // SAME owner ids and cancel path as every read here — the flow asks it once per
+  // mount with this route's target and retires it with the overlay. Best-effort by
+  // shape: absent or refused hints block nothing and are never the prepare's
+  // prerequisite.
+  const hints = useMemo(
+    () =>
+      addHintsOf({
+        appAddHints: appAddHintsWire,
+        readCancel: owner.readApi.readCancel,
+        nextReadId: owner.nextReadId,
+        onCancelError: owner.onCancelError,
+      }),
+    [owner.readApi.readCancel, owner.nextReadId, owner.onCancelError],
+  );
   const refreshList = useCallback(() => {
     void client.invalidateQueries({ queryKey: ['live', owner.target, 'apps'] });
   }, [client, owner.target]);
   const openAdd = useCallback(() => {
     runCommand(() =>
-      showOverlay((close) => (
-        <AddAppFlow
-          target={owner.target}
-          inspect={inspect}
-          prepare={opStartAppAddPrepare}
-          generate={generate}
-          refreshList={refreshList}
-          onClose={close}
-        />
-      )),
+      showOverlay((close) => {
+        // The exact readback (WI-1164), on the confirmed creation and the uncertain
+        // verdict alike: the EXACT registration the review derived reads in the EXACT
+        // reviewed AppProject's scope — this section's own drill-in query under that
+        // scope (the same read the list's scope control selects, WI-1158), never a
+        // resend and never a second create: the spent plan cannot run again, and
+        // nothing but this read is asked.
+        //
+        // The owner's own scope/target guards: an ended owner (a lock, a quit, the
+        // section's end) navigates nowhere, and a readback naming any other target is
+        // refused whole — changing the target before Check never opens the original
+        // name on a different target (or at all).
+        const exactReadback = (readback: RegistrationReadback): void => {
+          if (owner.scope.gone() || readback.target !== owner.target) return;
+          close();
+          setOpen({ registration: readback.registration, workload: null });
+          setListScope({
+            project: readback.project,
+            allProjects: false,
+            allManaged: false,
+          });
+          refreshStatus(readback.registration, null);
+        };
+        return (
+          <AddAppFlow
+            target={owner.target}
+            inspect={inspect}
+            prepare={opStartAppAddPrepare}
+            generate={generate}
+            hints={hints}
+            refreshList={refreshList}
+            onRegistered={exactReadback}
+            onCheckApplications={exactReadback}
+            onClose={close}
+          />
+        );
+      }),
     );
-  }, [runCommand, showOverlay, owner.target, inspect, generate, refreshList]);
+  }, [runCommand, showOverlay, owner, inspect, generate, hints, refreshList, refreshStatus]);
 
   // The standalone Validate mount (WI-1132): the section's one route to the Validate
   // panel, ABOVE the read's states — validating needs neither a workload pick nor a
@@ -749,17 +822,6 @@ export function AppsScreenHost({
     );
   }, [runCommand, showOverlay, scaffold, info.auth]);
 
-  // The section's own navigation state: the list, or the one registration + pick open now.
-  // The host is keyed by the target (ShellTab), so a tab's mount never answers for another
-  // target, and a new mount starts at the list. The READ scope (WI-1158) is the section's
-  // own state too — the list's controls set it and the drill-in inherits it, so back and
-  // forth never re-scopes a read; a new mount starts at the default (the CLI's own default
-  // read). The Remove overlay's state lives above this navigation (WI-1100): it is THIS
-  // host's overlay, so the result stays visible past the confirm's close, past the detail
-  // page's refresh, and past the row reading back missing.
-  const [open, setOpen] = useState<OpenRegistration | null>(null);
-  const [listScope, setListScope] = useState<SectionScope>(DEFAULT_APP_LIST_SCOPE);
-
   // The actual Remove mount (WI-1100): the detail ask becomes this host's overlay — the flow
   // prepares against THIS route's explicit target with the selected registration, holds the
   // destructive review on the overlay's scope, and keeps the per-registration result above
@@ -796,14 +858,6 @@ export function AppsScreenHost({
   // pick), and triggers that page's own query to read again — read-only, never a resend. No
   // second manager anywhere: one overlay scope per ask, the owner's ids and cancel path
   // underneath.
-  const refreshStatus = useCallback(
-    (registration: string, workload: string | null) => {
-      void client.invalidateQueries({
-        queryKey: ['live', owner.target, 'app-status', registration, workload],
-      });
-    },
-    [client, owner.target],
-  );
   const openRestart = useCallback(
     (ask: AppRestartAsk) => {
       runCommand(() => {

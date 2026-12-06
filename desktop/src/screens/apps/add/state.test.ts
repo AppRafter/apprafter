@@ -380,6 +380,56 @@ describe('steps and choices never touch the fields', () => {
     expect(after.gitProbe).toBe('skip');
     expect(after.repoUrl.text).toBe(FACTS_A.repoUrl);
   });
+
+  test('the custom AppProject card and its text are choices of their own (WI-1164)', () => {
+    // The Custom card: arriving from a preset starts the field BLANK — never a preset
+    // silently carried into a typed name — and the typed text IS the project.
+    const afterCustom = run(initialAddAppDraft(), { type: 'projectCustom' });
+    expect(afterCustom.projectCustom).toBe(true);
+    expect(afterCustom.project).toBe('');
+    const afterText = run(afterCustom, { type: 'projectText', value: 'team.checkout' });
+    expect(afterText.project).toBe('team.checkout');
+    expect(afterText.projectCustom).toBe(true);
+    // A preset card replaces the custom choice whole.
+    const afterPreset = run(afterText, { type: 'project', value: 'platform' });
+    expect(afterPreset.project).toBe('platform');
+    expect(afterPreset.projectCustom).toBe(false);
+    // Re-entering Custom after a preset starts blank again; a preset click in between
+    // replaced the custom word.
+    expect(run(afterPreset, { type: 'projectCustom' }).project).toBe('');
+  });
+});
+
+describe('the AppProject rides as a Kubernetes object name (WI-1164)', () => {
+  const draft = (over: Partial<AddAppDraft> = {}): AddAppDraft => ({
+    ...initialAddAppDraft(),
+    repoUrl: { text: 'https://git.example.com/a.git', origin: 'operator' },
+    revision: { text: 'main', origin: 'operator' },
+    logicalName: { text: 'web', origin: 'operator' },
+    namespace: { text: 'apprafter', origin: 'operator' },
+    ...over,
+  });
+
+  test('a custom project rides trimmed; the presets are unaffected', () => {
+    expect(reviewArgsOf(draft({ project: ' team.checkout ', projectCustom: true }))?.project).toBe(
+      'team.checkout',
+    );
+    expect(reviewArgsOf(draft({ project: 'checkout-dev' }))?.project).toBe('checkout-dev');
+    expect(reviewArgsOf(draft())?.project).toBe('apps');
+  });
+
+  test('a name Kubernetes could never have given an object holds the review form', () => {
+    for (const bad of [
+      'Team_Checkout',
+      'Team_Checkout.io',
+      'a..b',
+      '.apps',
+      'apps.',
+      'a'.repeat(254),
+    ]) {
+      expect(reviewArgsOf(draft({ project: bad, projectCustom: true }))).toBeNull();
+    }
+  });
 });
 
 describe('reviewArgsOf — the draft’s one transport form', () => {

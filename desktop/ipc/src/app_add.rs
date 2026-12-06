@@ -41,7 +41,9 @@ pub struct AppAddForm {
     pub directory: String,
     /// The logical application name (the `apprafter.io/application` label).
     pub logical_name: String,
-    /// The Argo CD AppProject (`spec.project`).
+    /// The Argo CD AppProject (`spec.project`) — a Kubernetes object name
+    /// (an RFC 1123 subdomain, the core's own object-name rule), not a
+    /// label: the native gate refuses anything else before any read.
     pub project: String,
     /// The destination namespace (`spec.destination.namespace`) — the exact
     /// caller value is kept, never derived from the name.
@@ -129,8 +131,10 @@ pub enum AppAddFormRefusal {
     },
     /// An identity that is clearly not a Kubernetes name: the namespace
     /// (and, as a fast pre-check agreeing with the core prepare's own
-    /// authority, the logical name and env) is not a DNS-1123 label. The
-    /// exact typed refusal for those two remains the core prepare's
+    /// authority, the logical name and env) is not a DNS-1123 label, or the
+    /// AppProject is not a Kubernetes object name (an RFC 1123 subdomain —
+    /// the core's `apps::is_dns_subdomain` rule, dots included). The exact
+    /// typed refusal for the first two remains the core prepare's
     /// `InvalidName` — this gate only refuses what no read is needed to
     /// see.
     InvalidIdentity {

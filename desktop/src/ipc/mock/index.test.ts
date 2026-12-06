@@ -92,8 +92,10 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
     cluster_top: () => api.clusterTop('prod-eu', 302),
     platform_show: () => api.platformShow('prod-eu', 303),
     app_list: () => api.appList('prod-eu', undefined, undefined, undefined, 304),
-    app_status: () => api.appStatus('prod-eu', 'web-prod', null, undefined, undefined, undefined, 305),
+    app_status: () =>
+      api.appStatus('prod-eu', 'web-prod', null, undefined, undefined, undefined, 305),
     add_source_inspect: () => api.addSourceInspect('/picked/landing', 'origin', 306),
+    app_add_hints: () => api.appAddHints('prod-eu', 312),
     app_validate: () => api.appValidate('/picked/landing', 313),
     read_cancel: () => api.readCancel(7),
     op_start_node_status: () => api.opStartNodeStatus('prod-eu'),
