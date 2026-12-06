@@ -23,7 +23,7 @@
 use std::sync::Arc;
 
 use apprafter_core::apps::validate::SelectedValidation;
-use apprafter_core::apps::{AppListRow, NamedRegistration};
+use apprafter_core::apps::{AppListRow, AppListScope, NamedRegistration};
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::error::CoreError;
 use apprafter_core::platform::PlatformReport;
@@ -324,29 +324,39 @@ pub(crate) fn platform_show(
     )
 }
 
-/// One target's whole `app list` read (D.6, WI-1053), owned by the page's
-/// `read_id`: the fixed managed-`apps` registration rows, coalesced with every
-/// other consumer of the same target×kind, cancelled with the page's own id,
-/// closed by a lock or a quit — never a fabricated answer (§4.12).
+/// One target's whole `app list` read (D.6, WI-1053; WI-1158), owned by the page's
+/// `read_id`: the registration rows the CANONICAL scope answers, coalesced only with
+/// consumers of the same target×kind×scope, cancelled with the page's own id, closed
+/// by a lock or a quit — never a fabricated answer (§4.12). A wider scope is a
+/// different run, never a shared answer; a scope switch mid-flight is a different key
+/// by construction.
 pub(crate) fn app_list(
     shell: &Shell,
     target: String,
+    scope: AppListScope,
     read_id: ReadId,
 ) -> Result<LiveRead<Vec<AppListRow>>, UiError> {
-    live_read(shell, &target, ReadKind::Apps, read_id, apps_envelope)
+    live_read(
+        shell,
+        &target,
+        ReadKind::Apps { scope },
+        read_id,
+        apps_envelope,
+    )
 }
 
-/// One target's status read of one exact named registration (D.6, WI-1057),
-/// owned by the page's `read_id`: the registration and its optional workload
-/// pick ARE the read's identity — the same selectors coalesce onto one run,
-/// different registrations or picks never share one — cancelled with the
-/// page's own id, closed by a lock or a quit, the whole typed answer carried
-/// (`Missing` included), never a fabricated answer (§4.12).
+/// One target's status read of one exact named registration (D.6, WI-1057; WI-1158),
+/// owned by the page's `read_id`: the registration, its optional workload pick AND the
+/// list scope the row was surfaced under ARE the read's identity — the same selectors
+/// coalesce onto one run, different registrations, picks or scopes never share one —
+/// cancelled with the page's own id, closed by a lock or a quit, the whole typed
+/// answer carried (`Missing` included), never a fabricated answer (§4.12).
 pub(crate) fn app_status(
     shell: &Shell,
     target: String,
     registration: String,
     workload: Option<String>,
+    scope: AppListScope,
     read_id: ReadId,
 ) -> Result<LiveRead<NamedRegistration>, UiError> {
     live_read(
@@ -355,6 +365,7 @@ pub(crate) fn app_status(
         ReadKind::AppStatus {
             registration,
             workload,
+            scope,
         },
         read_id,
         app_status_envelope,

@@ -397,6 +397,75 @@ const APP_ROWS: Record<string, AppListRow[]> = {
 const appRows = (target: string): AppListRow[] => structuredClone(APP_ROWS[target] ?? []);
 
 /**
+ * The demo cluster's wider-scope registrations (WI-1158): the rows only a non-default
+ * READ scope surfaces, each with the visibility it asks for. `ops-prod` is managed but
+ * lives in ANOTHER AppProject — all-projects (or project `ops`) territory; `helm-web`
+ * is a raw, unlabelled YAML app — include-unmanaged territory. Both read as their own
+ * READ-ONLY details: `operationsEligible` is false, because the existing operations
+ * verify the default visibility (managed, AppProject `apps`) and neither row sits
+ * inside it — a wider list scope never widens a write.
+ */
+const WIDER_ROWS: ReadonlyArray<{
+  readonly row: AppListRow;
+  readonly project: string;
+  readonly managed: boolean;
+}> = [
+  {
+    row: {
+      name: 'ops-prod',
+      env: 'production',
+      destinationNamespace: 'ops',
+      workloads: 1,
+      repo: 'git.example/acme/ops',
+      sync: 'Synced',
+      health: {
+        source: 'bundle',
+        fold: { worst: 'Progressing', worstCount: 1, total: 1, pinned: 0 },
+      },
+    },
+    project: 'ops',
+    managed: true,
+  },
+  {
+    row: {
+      name: 'helm-web',
+      env: 'production',
+      destinationNamespace: 'web-helm',
+      workloads: null,
+      repo: 'https://git.example/acme/helm-web',
+      sync: 'Synced',
+      health: { source: 'registration', status: 'Healthy' },
+    },
+    project: 'apps',
+    managed: false,
+  },
+];
+
+/**
+ * The demo target's rows under the requested READ scope (WI-1158): the base demo rows
+ * are managed `apps` registrations — visible under the default scope and
+ * every-projects, filtered OUT of a custom project's answer, exactly Rust's
+ * allow-list filter — and each wider row only under the scope that surfaces it:
+ * `ops-prod` under all-projects or project `ops`, `helm-web` only when the label
+ * filter is dropped AND the project scope admits it. Same order rule as Rust's: the
+ * order the demo cluster listed them in.
+ */
+const appRowsFor = (
+  target: string,
+  scope: { project: string; allProjects: boolean; allManaged: boolean },
+): AppListRow[] => {
+  const baseVisible = scope.allProjects || scope.project === 'apps';
+  const rows = baseVisible ? appRows(target) : [];
+  if (target !== 'prod-eu') return rows;
+  for (const extra of WIDER_ROWS) {
+    const inProject = scope.allProjects || scope.project === extra.project;
+    const visible = extra.project === 'apps' ? scope.allManaged && inProject : inProject;
+    if (visible) rows.push(structuredClone(extra.row));
+  }
+  return rows;
+};
+
+/**
  * The demo cluster's per-registration facts (D.6, WI-1057): what one `app_status`
  * read answers for a row the list rendered — the application label, the workloads
  * the registration deploys (namespace resolved), and the sibling scope, exactly as
@@ -561,11 +630,40 @@ const registrationAnswer = (
   target: string,
   registration: string,
   workload: string | null,
+  scope: { project: string; allProjects: boolean; allManaged: boolean },
   pins: Map<string, ImagePin>,
 ): NamedRegistration => {
   const demo = REGISTRATIONS[target]?.[registration];
   const demoRow = APP_ROWS[target]?.find((candidate) => candidate.name === registration);
-  if (demo === undefined || demoRow === undefined) return { registration: 'missing' };
+  if (demo === undefined || demoRow === undefined) {
+    // WI-1158: a wider-scope row the scope surfaces answers its own read-only
+    // details — the typed facts, `operationsEligible` false, no child reads, and an
+    // unlabelled raw app has no sibling scope at all. Outside the scope's
+    // visibility: the typed `missing`, never another scope's rows.
+    const extra =
+      target === 'prod-eu' ? WIDER_ROWS.find((e) => e.row.name === registration) : undefined;
+    const inProject = extra !== undefined && (scope.allProjects || scope.project === extra.project);
+    const visible = extra !== undefined && (extra.project === 'apps' ? scope.allManaged && inProject : inProject);
+    if (extra === undefined || !visible) return { registration: 'missing' };
+    const application =
+      extra.managed && extra.row.name !== null ? extra.row.name.replace(/-prod$/, '') : null;
+    return {
+      registration: 'found',
+      status: {
+        row: structuredClone(extra.row),
+        application,
+        workloads: [],
+        operationsEligible: false,
+        siblings:
+          application === null ? { siblings: 'unlabelled' } : { siblings: 'listed', rows: [] },
+        selected: { selected: 'not_asked', why: { why: 'not_synced' } },
+      },
+    };
+  }
+  // The base demo registrations are managed `apps` rows: visible under the default
+  // scope and every-projects, invisible to a custom project's drill-in — the same
+  // allow-list the list walks.
+  if (!(scope.allProjects || scope.project === 'apps')) return { registration: 'missing' };
   const names = demo.workloads.map((ref) => ref.name);
   const solo = names.length === 1 ? names[0] : undefined;
   const picked = workload ?? solo ?? null;
@@ -591,6 +689,10 @@ const registrationAnswer = (
       row: structuredClone(demoRow),
       application: demo.application,
       workloads: structuredClone(demo.workloads),
+      // WI-1158: a managed `apps` registration answers to the default visibility —
+      // the row's eligibility to use the existing operations, whatever read scope
+      // surfaced it.
+      operationsEligible: true,
       siblings: structuredClone(demo.siblings),
       // The WI-1120 readback's revision facts, carried only where the demo records them —
       // the registrations without keep the exact old answer shape.
@@ -624,6 +726,43 @@ const appStatusSelectors = (
     return { invalid: 'invalid args "workload": a workload name or null is required' };
   }
   return { registration, workload: typeof workload === 'string' ? workload : null };
+};
+
+/**
+ * The Applications reads' READ scope as Rust reads it (WI-1158): every selector is
+ * OPTIONAL — an omitted one is Rust's default, exactly the old wire shape — and a
+ * present one is typed (`project` a name, `allProjects`/`allManaged` booleans). The
+ * canonical form mirrors Rust's `AppListScope::new`: the project is trimmed, a blank
+ * project is the default `apps`, and while `allProjects` drops the filter the project
+ * it ignores is pinned to the default — one spelling per visibility, one coalescing
+ * identity, never a cached answer crossing scopes.
+ */
+const appListScopeOf = (
+  args: unknown,
+): { project: string; allProjects: boolean; allManaged: boolean } | { invalid: string } => {
+  const { project, allProjects, allManaged } = (args ?? {}) as {
+    project?: unknown;
+    allProjects?: unknown;
+    allManaged?: unknown;
+  };
+  if (project !== undefined && typeof project !== 'string') {
+    return { invalid: 'invalid args "project": an AppProject name or nothing is required' };
+  }
+  if (allProjects !== undefined && typeof allProjects !== 'boolean') {
+    return { invalid: 'invalid args "allProjects": an all-projects flag or nothing is required' };
+  }
+  if (allManaged !== undefined && typeof allManaged !== 'boolean') {
+    return {
+      invalid: 'invalid args "allManaged": an include-unmanaged flag or nothing is required',
+    };
+  }
+  const allProjectsOn = allProjects ?? false;
+  const trimmed = typeof project === 'string' ? project.trim() : '';
+  return {
+    project: allProjectsOn || trimmed === '' ? 'apps' : trimmed,
+    allProjects: allProjectsOn,
+    allManaged: allManaged ?? false,
+  };
 };
 
 /**
@@ -1623,35 +1762,51 @@ export function d5Handlers(
     // read id, the duplicate refusal, `read_cancel`, and the lock/quit
     // cancellation are all the liveRead discipline the other three reads use.
     // Its rows do not come from the generated per-kind fixture ids; the demo
-    // table above answers as the envelope's report, at the pack's receipt epoch,
-    // and an unknown target refuses as itself.
-    app_list: (args) =>
-      liveRead(
-        d5,
-        store,
-        args,
-        (_cases, target) => ({
-          reach: { status: 'reached' },
-          report: appRows(target),
-          at: D5_FIXTURES.at,
-        }),
-        'apps',
-      ),
-    // The D.6 app status (WI-1057) rides the same held live-read machinery — the
-    // page's read id, the duplicate refusal, `read_cancel`, and the lock/quit
-    // cancellation — with the selectors the command runs by: a shape without the
-    // registration, or with a mistyped pick, refuses as its arguments (no trace,
-    // no pending id), and the answer is the registration's whole typed facts.
-    app_status: (args) => {
-      const selectors = appStatusSelectors(args);
-      if ('invalid' in selectors) return Promise.reject(selectors.invalid);
+    // The D.6 app list (WI-1053; WI-1158) rides the same shared machinery: the page's
+    // read id, the duplicate refusal, `read_cancel`, and the lock/quit cancellation
+    // are all the liveRead discipline the other three reads use. The READ scope — the
+    // optional project/allProjects/allManaged selectors, defaulted like Rust's — is
+    // the read's identity: the rows it answers are the scope's own, and a mistyped
+    // selector refuses as its arguments (no trace, no pending id, nothing reserved).
+    app_list: (args) => {
+      const scope = appListScopeOf(args);
+      if ('invalid' in scope) return Promise.reject(scope.invalid);
       return liveRead(
         d5,
         store,
         args,
         (_cases, target) => ({
           reach: { status: 'reached' },
-          report: registrationAnswer(target, selectors.registration, selectors.workload, d5.pins),
+          report: appRowsFor(target, scope),
+          at: D5_FIXTURES.at,
+        }),
+        'apps',
+      );
+    },
+    // The D.6 app status (WI-1057; WI-1158) rides the same held live-read machinery —
+    // the page's read id, the duplicate refusal, `read_cancel`, and the lock/quit
+    // cancellation — with the selectors the command runs by: a shape without the
+    // registration, or with a mistyped pick or scope selector, refuses as its
+    // arguments (no trace, no pending id), and the answer is the registration's whole
+    // typed facts under the SAME visibility the row's list was read under.
+    app_status: (args) => {
+      const selectors = appStatusSelectors(args);
+      if ('invalid' in selectors) return Promise.reject(selectors.invalid);
+      const scope = appListScopeOf(args);
+      if ('invalid' in scope) return Promise.reject(scope.invalid);
+      return liveRead(
+        d5,
+        store,
+        args,
+        (_cases, target) => ({
+          reach: { status: 'reached' },
+          report: registrationAnswer(
+            target,
+            selectors.registration,
+            selectors.workload,
+            scope,
+            d5.pins,
+          ),
           at: D5_FIXTURES.at,
         }),
         'app-status',

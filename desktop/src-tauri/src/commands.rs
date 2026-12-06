@@ -19,8 +19,8 @@
 
 use std::sync::Arc;
 
-use apprafter_core::apps::{AppListRow, NamedRegistration, UnhealthyAck};
 use apprafter_core::apps::validate::SelectedValidation;
+use apprafter_core::apps::{AppListRow, AppListScope, NamedRegistration, UnhealthyAck};
 use apprafter_core::platform::PlatformReport;
 use apprafter_core::session::WhoamiReport;
 use apprafter_core::ssh::{SshKeyCandidate, SshKeyInfo};
@@ -612,38 +612,62 @@ pub async fn platform_show(
     .await
 }
 
-/// One target's whole `app list` read (D.6, WI-1053), owned by the page's
-/// `readId`: the fixed managed-`apps` registration rows, whole and in cluster
-/// list order — an empty list is `[]`, never null; a failed read is its
+/// One target's whole `app list` read (D.6, WI-1053; WI-1158), owned by the page's
+/// `readId`: the registration rows the named READ scope answers — the AppProject
+/// allow-list (`project`, the CLI's `apps` default when omitted), the all-projects
+/// drop (`allProjects`) and the managed-label drop (`allManaged`) — whole and in
+/// cluster list order, an empty list `[]` never null; a failed read is its
 /// Core-classified reach with no report, never an empty table; a cancel is the
-/// cancelled error.
+/// cancelled error. The selectors are canonicalised Rust-side
+/// ([`AppListScope::new`]) and ride the read identity: only an identical scope
+/// coalesces, a different scope is a different run. Every selector is optional with
+/// the old default — a caller omitting them reads exactly what it always did.
 #[tauri::command]
 pub async fn app_list(
     shell: ShellState<'_>,
     target: String,
+    project: Option<String>,
+    all_projects: Option<bool>,
+    all_managed: Option<bool>,
     read_id: ReadId,
 ) -> Result<LiveRead<Vec<AppListRow>>, UiError> {
+    let scope = AppListScope::new(
+        &project.unwrap_or_default(),
+        all_projects.unwrap_or(false),
+        all_managed.unwrap_or(false),
+    );
     on_shell_ui(&shell, move |shell| {
-        read_commands::app_list(shell, target, read_id)
+        read_commands::app_list(shell, target, scope, read_id)
     })
     .await
 }
 
-/// One target's status read of one exact named registration (D.6, WI-1057),
-/// owned by the page's `readId`: the registration and its optional workload
-/// pick select the read, the whole typed answer moves back (`Missing` is a
-/// reached answer carried as the report); a failed read is its Core-classified
-/// reach with no report; a cancel is the cancelled error.
+/// One target's status read of one exact named registration (D.6, WI-1057; WI-1158),
+/// owned by the page's `readId`: the registration and its optional workload pick
+/// select the read under the SAME visibility the row's list was read under — the
+/// optional scope selectors (`project`/`allProjects`/`allManaged`, Rust's defaults
+/// when omitted, canonicalised Rust-side) ride the identity, the whole typed answer
+/// moves back (`Missing` is a reached answer carried as the report); a failed read is
+/// its Core-classified reach with no report; a cancel is the cancelled error. A wider
+/// read scope never widens a write: the operations keep their own exact checks.
 #[tauri::command]
 pub async fn app_status(
     shell: ShellState<'_>,
     target: String,
     registration: String,
     workload: Option<String>,
+    project: Option<String>,
+    all_projects: Option<bool>,
+    all_managed: Option<bool>,
     read_id: ReadId,
 ) -> Result<LiveRead<NamedRegistration>, UiError> {
+    let scope = AppListScope::new(
+        &project.unwrap_or_default(),
+        all_projects.unwrap_or(false),
+        all_managed.unwrap_or(false),
+    );
     on_shell_ui(&shell, move |shell| {
-        read_commands::app_status(shell, target, registration, workload, read_id)
+        read_commands::app_status(shell, target, registration, workload, scope, read_id)
     })
     .await
 }

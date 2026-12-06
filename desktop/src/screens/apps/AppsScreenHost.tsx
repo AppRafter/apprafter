@@ -62,7 +62,7 @@ import { useOverlay } from '../../shell/ViewFrame';
 import { relativeAge } from '../../state/ages';
 import { type AppLogsCleanupFailure, createAppLogsPort, useAppLogs } from '../../state/appLogs';
 import { type AppOpenCleanupFailure, createAppOpenPort, useAppOpen } from '../../state/appOpen';
-import { useAppStatusRead, useAppsListRead } from '../../state/apps';
+import { DEFAULT_APP_LIST_SCOPE, useAppStatusRead, useAppsListRead, type AppListScope } from '../../state/apps';
 import { NOTIFIER_INFO_KEY } from '../../state/inbox';
 import { isLivePolling } from '../../state/live';
 import { usePlatform } from '../../state/platform';
@@ -121,6 +121,11 @@ interface OpenRegistration {
   readonly registration: string;
   readonly workload: string | null;
 }
+
+/** The section's READ scope (WI-1158): the list's visibility choices, lifted to the
+ *  section so a drill-in keeps the SAME scope its row was surfaced under — back and
+ *  forth never re-scopes, and a wider browse never leaks into another page's reads. */
+type SectionScope = AppListScope;
 
 /** Facts every page of this section shares: the owner, the gates, the clocks, the Shell's
  *  handlers and the section's guarded commands. Plain data — no behaviour of its own. */
@@ -263,16 +268,23 @@ function useAppsReadChrome<T>(
   return { controls, actions, polling, fetching, lastReadAt, refreshOpen };
 }
 
-/** The Applications list: its own read, keyed ['live', target, 'apps'], mounted only while
- *  no registration is open — its hiding (the drill-in's open) cancels its in-flight read. */
+/** The Applications list: its own read, keyed ['live', target, 'apps', …scope], mounted only while
+ *  no registration is open — its hiding (the drill-in's open) cancels its in-flight read. The
+ *  scope controls are the page's own (WI-1158): changing them changes the query's identity, so
+ *  the new scope reads anew and the old key's in-flight read is given up — never a cached or
+ *  coalesced answer crossing scopes. */
 function AppsListView({
   facts,
+  scope,
+  onScopeChange,
   onOpenRegistration,
   onAddApplication,
   onValidateManifest,
   onScaffoldProject,
 }: {
   facts: SectionFacts;
+  scope: SectionScope;
+  onScopeChange: (scope: SectionScope) => void;
   onOpenRegistration: (registration: string) => void;
   onAddApplication: () => void;
   onValidateManifest: () => void;
@@ -281,6 +293,7 @@ function AppsListView({
   const { owner } = facts;
   const query = useAppsListRead({
     target: owner.target,
+    scope,
     appList: appListWire,
     nextReadId: owner.nextReadId,
     readCancel: owner.readApi.readCancel,
@@ -302,6 +315,8 @@ function AppsListView({
       polling={chrome.polling}
       lastReadAt={chrome.lastReadAt}
       refreshOpen={chrome.refreshOpen}
+      scope={scope}
+      onScopeChange={onScopeChange}
       onOpenRegistration={onOpenRegistration}
       onAddApplication={onAddApplication}
       onValidateManifest={onValidateManifest}
@@ -311,11 +326,17 @@ function AppsListView({
   );
 }
 
-/** The drill-in: its own read keyed ['live', target, 'app-status', registration, pick],
+/** The drill-in: its own read keyed ['live', target, 'app-status', registration, pick, …scope],
  *  mounted only while this exact identity is open — going back (or the section's end)
- *  unmounts it and cancels its in-flight read exactly. */
+ *  unmounts it and cancels its in-flight read exactly. The read runs under the SAME scope the
+ *  list surfaced the row with (WI-1158), and the row's eligibility to use the existing
+ *  operations is the ANSWER's own fact — never the list scope: an actionable `apps` row stays
+ *  actionable while its list is browsed wider, and a row outside the default visibility reads
+ *  as its own explicit read-only details (no write or stream section advertised at all, the
+ *  truthful state said where the facts are). */
 function AppStatusView({
   facts,
+  scope,
   open,
   onBack,
   onChooseWorkload,
@@ -325,6 +346,7 @@ function AppStatusView({
   onUnpinAsk,
 }: {
   facts: SectionFacts;
+  scope: SectionScope;
   open: OpenRegistration;
   onBack: () => void;
   onChooseWorkload: (workload: string | null) => void;
@@ -338,6 +360,7 @@ function AppStatusView({
     target: owner.target,
     registration: open.registration,
     workload: open.workload,
+    scope,
     appStatus: appStatusWire,
     nextReadId: owner.nextReadId,
     readCancel: owner.readApi.readCancel,
@@ -348,6 +371,19 @@ function AppStatusView({
     pauseHidden: facts.pauseHidden,
   });
   const chrome = useAppsReadChrome(query, facts);
+  const read = readView(query, owner);
+  // The write/stream sections answer ONLY where the read itself found the registration
+  // inside the default visibility the operations verify (WI-1158): anything else — the
+  // read still pending, a refusal, another scope's row, an unmanaged or wrong-project
+  // registration — is the explicit read-only state, with no control advertised that the
+  // operations' own exact checks would refuse.
+  const operationsEligible =
+    read.status === 'ready' &&
+    read.value.reach.status === 'reached' &&
+    read.value.report !== null &&
+    read.value.report.registration === 'found' &&
+    read.value.report.status.operationsEligible;
+  const readOnly = !operationsEligible;
   // An overlay, a hidden tab or an ended owner leaves the page's own commands inert too.
   const inert = facts.blocked || facts.closed || owner.scope.gone();
   // The Logs section's port and lifetime (WI-1063): the real `op_start_app_logs`, the owner's
@@ -467,11 +503,12 @@ function AppStatusView({
       lastContact={facts.lastContact}
       now={facts.now}
       actions={chrome.actions}
-      read={readView(query, owner)}
+      read={read}
       fetching={chrome.fetching}
       polling={chrome.polling}
       lastReadAt={chrome.lastReadAt}
       refreshOpen={chrome.refreshOpen}
+      readOnly={readOnly}
       onBack={() => {
         if (!inert) onBack();
       }}
@@ -714,10 +751,14 @@ export function AppsScreenHost({
 
   // The section's own navigation state: the list, or the one registration + pick open now.
   // The host is keyed by the target (ShellTab), so a tab's mount never answers for another
-  // target, and a new mount starts at the list. The Remove overlay's state lives above this
-  // navigation (WI-1100): it is THIS host's overlay, so the result stays visible past the
-  // confirm's close, past the detail page's refresh, and past the row reading back missing.
+  // target, and a new mount starts at the list. The READ scope (WI-1158) is the section's
+  // own state too — the list's controls set it and the drill-in inherits it, so back and
+  // forth never re-scopes a read; a new mount starts at the default (the CLI's own default
+  // read). The Remove overlay's state lives above this navigation (WI-1100): it is THIS
+  // host's overlay, so the result stays visible past the confirm's close, past the detail
+  // page's refresh, and past the row reading back missing.
   const [open, setOpen] = useState<OpenRegistration | null>(null);
+  const [listScope, setListScope] = useState<SectionScope>(DEFAULT_APP_LIST_SCOPE);
 
   // The actual Remove mount (WI-1100): the detail ask becomes this host's overlay — the flow
   // prepares against THIS route's explicit target with the selected registration, holds the
@@ -849,6 +890,8 @@ export function AppsScreenHost({
     <AppsListView
       key={owner.target}
       facts={facts}
+      scope={listScope}
+      onScopeChange={setListScope}
       onOpenRegistration={(registration) => setOpen({ registration, workload: null })}
       onAddApplication={openAdd}
       onValidateManifest={openValidate}
@@ -858,6 +901,7 @@ export function AppsScreenHost({
     <AppStatusView
       key={`${owner.target}/${open.registration}`}
       facts={facts}
+      scope={listScope}
       open={open}
       onBack={() => setOpen(null)}
       onChooseWorkload={(workload) => setOpen({ ...open, workload })}

@@ -178,9 +178,9 @@ describe('each function sends its command with camelCase arguments', () => {
       'platform_show',
       { target: 'prod-eu', readId: 9 },
     ],
-    appList: [() => api.appList('prod-eu', 10), 'app_list', { target: 'prod-eu', readId: 10 }],
+    appList: [() => api.appList('prod-eu', undefined, undefined, undefined, 10), 'app_list', { target: 'prod-eu', readId: 10 }],
     appStatus: [
-      () => api.appStatus('prod-eu', 'web-prod', 'web', 11),
+      () => api.appStatus('prod-eu', 'web-prod', 'web', undefined, undefined, undefined, 11),
       'app_status',
       { target: 'prod-eu', registration: 'web-prod', workload: 'web', readId: 11 },
     ],

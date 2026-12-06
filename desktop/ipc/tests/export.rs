@@ -314,6 +314,12 @@ fn preview_d5_bindings_manifest() {
         // WI-1057: the named registration's whole answer and its dependency closure.
         "NamedRegistration.ts",
         "RegistrationStatus.ts",
+        // WI-1157: the registration's own diagnostics ride the same answer — each
+        // condition/history/resource fact renders into its own file through the closure.
+        "RegistrationCondition.ts",
+        "RegistrationConditions.ts",
+        "RegistrationHistoryEntry.ts",
+        "TrackedResourceRow.ts",
         "WorkloadRef.ts",
         "WorkloadDetail.ts",
         "CrFacts.ts",

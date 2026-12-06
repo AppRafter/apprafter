@@ -16,7 +16,9 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use apprafter_core::apps::{AppListRow, BundleHealth, Health as AppListHealth, NamedRegistration};
+use apprafter_core::apps::{
+    AppListRow, AppListScope, BundleHealth, Health as AppListHealth, NamedRegistration,
+};
 use apprafter_core::cancel::CancellationToken;
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::error::CoreError;
@@ -40,7 +42,8 @@ use crate::reads::{Dispatcher, ReadAnswer, ReadKind};
 use crate::settings::SettingsStore;
 
 use super::{
-    add_source_inspect, app_list, app_validate, cluster_status, platform_show, read_cancel,
+    add_source_inspect, app_list, app_status, app_validate, cluster_status, platform_show,
+    read_cancel,
 };
 
 #[cfg(test)]
@@ -149,10 +152,8 @@ impl Dispatcher for Scripted {
         _cancel: &CancellationToken,
     ) -> Result<ReadAnswer, Arc<CoreError>> {
         self.reads.fetch_add(1, SeqCst);
-        *self
-            .last
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some((_target.to_string(), kind.clone()));
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((_target.to_string(), kind.clone()));
         self.hold();
         match kind {
             ReadKind::Status => Ok(ReadAnswer::Status {
@@ -163,7 +164,7 @@ impl Dispatcher for Scripted {
             ReadKind::Platform => Ok(ReadAnswer::Platform(Box::new(PlatformReport {
                 stack: None,
             }))),
-            ReadKind::Apps => {
+            ReadKind::Apps { scope: _ } => {
                 let answer = self
                     .apps
                     .lock()
@@ -331,6 +332,40 @@ fn entered(rig: &Rig) {
         assert!(
             std::time::Instant::now() < deadline,
             "the read never started"
+        );
+        thread::yield_now();
+    }
+}
+
+/// The fixture's dispatcher has entered its Nth read (overlapped runs included).
+fn entered_runs(rig: &Rig, n: usize) {
+    let deadline = std::time::Instant::now() + LONG;
+    while rig.scripted.reads.load(SeqCst) < n {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the reads never started"
+        );
+        thread::yield_now();
+    }
+}
+
+/// The fixture's dispatcher has run the asked kind (WI-1158): the entry counter and
+/// the recorded kind are two stores, so the kind has its own event wait.
+fn awaited_last_kind(rig: &Rig, want: ReadKind) {
+    let deadline = std::time::Instant::now() + LONG;
+    loop {
+        let last = rig
+            .scripted
+            .last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if last.as_ref().is_some_and(|(_, kind)| *kind == want) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the dispatcher never ran the asked kind"
         );
         thread::yield_now();
     }
@@ -624,7 +659,7 @@ fn d6_command_app_list_moves_the_rows_whole_and_an_empty_list_is_an_empty_list()
     reserve_at_dispatch(&rig, id);
     let page = run({
         let shell = Arc::clone(&rig.shell);
-        move || app_list(&shell, "prod".into(), id)
+        move || app_list(&shell, "prod".into(), AppListScope::default(), id)
     });
     entered(&rig);
     rig.scripted.release();
@@ -645,7 +680,7 @@ fn d6_command_app_list_moves_the_rows_whole_and_an_empty_list_is_an_empty_list()
     reserve_at_dispatch(&rig, id);
     let page = run({
         let shell = Arc::clone(&rig.shell);
-        move || app_list(&shell, "prod".into(), id)
+        move || app_list(&shell, "prod".into(), AppListScope::default(), id)
     });
     entered(&rig);
     rig.scripted.release();
@@ -676,7 +711,7 @@ fn d6_command_a_failed_app_list_read_is_classified_and_never_an_empty_table() {
     reserve_at_dispatch(&rig, id);
     let page = run({
         let shell = Arc::clone(&rig.shell);
-        move || app_list(&shell, "prod".into(), id)
+        move || app_list(&shell, "prod".into(), AppListScope::default(), id)
     });
     entered(&rig);
     rig.scripted.release();
@@ -703,7 +738,7 @@ fn d6_command_a_queued_cancel_ends_the_app_list_before_the_registry_sees_it() {
     rig.shell.page_reads.cancel(id);
     let answer = within("the queued app list", {
         let shell = Arc::clone(&rig.shell);
-        move || app_list(&shell, "prod".into(), id)
+        move || app_list(&shell, "prod".into(), AppListScope::default(), id)
     });
     let Err(ui) = answer else {
         panic!("a queued-cancelled app list answered {answer:?}");
@@ -725,7 +760,7 @@ fn d6_command_read_cancel_trips_an_app_list_in_flight() {
     reserve_at_dispatch(&rig, id);
     let page = run({
         let shell = Arc::clone(&rig.shell);
-        move || app_list(&shell, "prod".into(), id)
+        move || app_list(&shell, "prod".into(), AppListScope::default(), id)
     });
     entered(&rig);
     // The page's own cancel, mid-read: the interest goes, the wait answers the
@@ -746,7 +781,7 @@ fn d6_command_a_lock_mid_read_cancels_the_app_list_and_never_shows_an_answer() {
     reserve_at_dispatch(&rig, id);
     let page = run({
         let shell = Arc::clone(&rig.shell);
-        move || app_list(&shell, "prod".into(), id)
+        move || app_list(&shell, "prod".into(), AppListScope::default(), id)
     });
     entered(&rig);
     // The hook's files-lock act: the foreground class closes, the interest goes.
@@ -898,11 +933,12 @@ fn d6_command_an_unowned_add_source_id_is_refused_and_runs_nothing() {
     let Err(ui) = answer else {
         panic!("an unowned id answered {answer:?}");
     };
-    assert_eq!(ui.code.as_deref(), Some(apprafter_desktop_ipc::errors::INTERNAL), "{ui:?}");
-    assert!(
-        ui.message.contains("not an owned read"),
+    assert_eq!(
+        ui.code.as_deref(),
+        Some(apprafter_desktop_ipc::errors::INTERNAL),
         "{ui:?}"
     );
+    assert!(ui.message.contains("not an owned read"), "{ui:?}");
     assert_eq!(
         rig.scripted.reads.load(SeqCst),
         0,
@@ -1045,7 +1081,11 @@ fn d6_command_an_unowned_validate_id_is_refused_and_runs_nothing() {
     let Err(ui) = answer else {
         panic!("an unowned id answered {answer:?}");
     };
-    assert_eq!(ui.code.as_deref(), Some(apprafter_desktop_ipc::errors::INTERNAL), "{ui:?}");
+    assert_eq!(
+        ui.code.as_deref(),
+        Some(apprafter_desktop_ipc::errors::INTERNAL),
+        "{ui:?}"
+    );
     assert!(ui.message.contains("not an owned read"), "{ui:?}");
     assert_eq!(
         rig.scripted.reads.load(SeqCst),
@@ -1851,4 +1891,127 @@ fn d5_command_b24_a_queued_cancelled_read_records_no_contact() {
             .is_none(),
         "a queued-cancelled read records nothing"
     );
+}
+
+#[test]
+fn d6_command_two_app_list_commands_of_one_scope_share_one_run_and_its_answer() {
+    // WI-1158: the scope rode in the kind, so an identical scope on one target is the
+    // SAME coalescing identity as before — one underlying read, one answer for both
+    // consumers, and one dispatcher entry the second command joins mid-flight.
+    let rig = rig(1_000);
+    rig.scripted.set_apps(Ok(vec![app_row("web")]));
+    let first = ReadId(80);
+    reserve_at_dispatch(&rig, first);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || app_list(&shell, "prod".into(), AppListScope::default(), first)
+    });
+    entered(&rig);
+    let second = ReadId(81);
+    reserve_at_dispatch(&rig, second);
+    let joined = run({
+        let shell = Arc::clone(&rig.shell);
+        move || app_list(&shell, "prod".into(), AppListScope::default(), second)
+    });
+    // The join waits on the SAME held run: no second dispatcher entry, no second read.
+    assert_eq!(
+        rig.scripted.reads.load(SeqCst),
+        1,
+        "one run for an identical scope"
+    );
+    rig.scripted.release();
+    for page in [page, joined] {
+        let Ok(envelope) = page.recv_timeout(LONG).expect("the read finished") else {
+            panic!("a shared app list answered cancelled");
+        };
+        assert_eq!(envelope.report.as_ref().map(Vec::len), Some(1));
+    }
+}
+
+#[test]
+fn d6_command_a_different_app_list_scope_is_a_different_run_never_its_answer() {
+    // WI-1158: the scope IS the identity — a wider browse of the same target, while
+    // the default read is still in flight, is its own run: a second dispatcher entry
+    // carrying the WIDER scope's kind, whose answer can never be served to the
+    // narrower read or the reverse.
+    let rig = rig(1_000);
+    rig.scripted.set_apps(Ok(vec![app_row("web")]));
+    let first = ReadId(82);
+    reserve_at_dispatch(&rig, first);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || app_list(&shell, "prod".into(), AppListScope::default(), first)
+    });
+    entered(&rig);
+    let second = ReadId(83);
+    reserve_at_dispatch(&rig, second);
+    let wider = run({
+        let shell = Arc::clone(&rig.shell);
+        move || {
+            app_list(
+                &shell,
+                "prod".into(),
+                AppListScope::new("ops", true, false),
+                second,
+            )
+        }
+    });
+    entered_runs(&rig, 2);
+    assert_eq!(
+        rig.scripted.reads.load(SeqCst),
+        2,
+        "two scopes are two runs, even overlapped"
+    );
+    // The wider run's dispatcher call carried the wider scope's kind: the identity is
+    // the payload, never a mutable last-selected scope.
+    awaited_last_kind(
+        &rig,
+        ReadKind::Apps {
+            scope: AppListScope::new("ops", true, false),
+        },
+    );
+    rig.scripted.release();
+    for page in [page, wider] {
+        let Ok(envelope) = page.recv_timeout(LONG).expect("the read finished") else {
+            panic!("a scoped app list answered cancelled");
+        };
+        assert_eq!(envelope.report.as_ref().map(Vec::len), Some(1));
+    }
+}
+
+#[test]
+fn d6_command_an_app_status_command_carries_its_scope_to_the_dispatcher() {
+    // WI-1158: the drill-in runs under the visibility its row was surfaced with — the
+    // command builds the canonical scope and the dispatcher's kind carries it beside
+    // the registration and the pick.
+    let rig = rig(1_000);
+    let id = ReadId(84);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || {
+            app_status(
+                &shell,
+                "prod".into(),
+                "web-prod".into(),
+                None,
+                AppListScope::new("apps", false, true),
+                id,
+            )
+        }
+    });
+    entered_runs(&rig, 1);
+    awaited_last_kind(
+        &rig,
+        ReadKind::AppStatus {
+            registration: "web-prod".into(),
+            workload: None,
+            scope: AppListScope::new("apps", false, true),
+        },
+    );
+    rig.scripted.release();
+    let Ok(envelope) = page.recv_timeout(LONG).expect("the read finished") else {
+        panic!("a scoped app status answered cancelled");
+    };
+    assert_eq!(envelope.reach, ClusterReach::Reached, "{envelope:?}");
 }

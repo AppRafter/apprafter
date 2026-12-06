@@ -39,6 +39,7 @@ import type { AppListRow } from '../../ipc/generated/AppListRow';
 import type { BundleHealth } from '../../ipc/generated/BundleHealth';
 import type { LiveRead } from '../../ipc/generated/LiveRead';
 import type { UiError } from '../../ipc/generated/UiError';
+import type { AppListScope } from '../../state/apps';
 import { type AccessActions, AccessState, ReadErrorState } from '../access/AccessState';
 
 export interface AppsScreenProps {
@@ -66,8 +67,20 @@ export interface AppsScreenProps {
    * retains it, and `null` is never shown as 0 or "just now".
    */
   readonly lastReadAt: number | null;
-  /** The manual Refresh can actually start a read now (gates open, owner alive, unblocked). */
+  /**
+   * The manual Refresh can actually start a read now (gates open, owner alive, unblocked).
+   */
   readonly refreshOpen: boolean;
+  /**
+   * The list's READ scope (WI-1158): the AppProject allow-list, the all-projects drop
+   * and the include-unmanaged drop. The controls below set it; the host owns the state
+   * so the drill-in keeps the SAME scope its row was surfaced under. It selects what
+   * the reads ask — it never widens a write: the operations keep their own default
+   * visibility, and a row outside it answers read-only on its own page.
+   */
+  readonly scope: AppListScope;
+  /** Ask the host for this scope: a new read identity, never a filtered table. */
+  readonly onScopeChange: (scope: AppListScope) => void;
   /**
    * The row's one affordance (WI-1058): the host's open of a registration's own status page.
    * Wired, each named row's name cell is a real button carrying the registration's name;
@@ -210,6 +223,16 @@ function columnsFor(
       cell: (row) => row.destinationNamespace ?? '?',
     },
     {
+      // The row's repo URL as the projection already displayed it (WI-1158): the
+      // scheme-stripped, userinfo-free display fact — the only repo fact the read
+      // carries, so the cell renders it and nothing else. A registration with no
+      // recorded repo URL is the honest `?`, never an invented address.
+      id: 'repo',
+      header: 'Repo',
+      sortValue: (row) => row.repo,
+      cell: (row) => row.repo ?? '?',
+    },
+    {
       id: 'workloads',
       header: 'Workloads',
       align: 'end',
@@ -311,13 +334,18 @@ function Table({
   );
 }
 
-/** The reached read's body: the honest empty, or the filters and the table. */
+/** The reached read's body: the honest empty, or the filters and the table. The empty's
+ *  words are the scope's own (WI-1158) — what the read asked is what emptiness means:
+ *  the default words stay byte-for-byte, a custom project names itself, all-projects
+ *  says so, and a dropped label filter says the emptiness is EVERY registration's. */
 function Rows({
   rows,
+  scope,
   onOpen,
   onAdd,
 }: {
   rows: AppListRow[];
+  scope: AppListScope;
   onOpen: ((registration: string) => void) | undefined;
   onAdd: (() => void) | undefined;
 }) {
@@ -325,10 +353,13 @@ function Rows({
     // The healthy empty list — the read's own `[]`, never a filtered table and never a
     // stand-in for an access failure or an unmeasured count. The host-wired Add is the
     // one way on from here; without it the empty advertises nothing.
+    const where = scope.allProjects
+      ? 'in any AppProject'
+      : `in AppProject '${scope.project.trim() === '' ? 'apps' : scope.project.trim()}'`;
     return (
       <StatePanel
         tone="neutral"
-        title="No apprafter-managed Applications in AppProject 'apps'"
+        title={`${scope.allManaged ? 'No Applications' : 'No apprafter-managed Applications'} ${where}`}
         text="The cluster was reached and answered an empty list — nothing failed and nothing is filtered out."
         {...(onAdd !== undefined && {
           actions: <Button onClick={onAdd}>Add application</Button>,
@@ -392,18 +423,77 @@ function Body(props: AppsScreenProps) {
     );
   }
   return (
-    <Rows rows={value.report} onOpen={props.onOpenRegistration} onAdd={props.onAddApplication} />
+    <Rows rows={value.report} scope={props.scope} onOpen={props.onOpenRegistration} onAdd={props.onAddApplication} />
+  );
+}
+
+/** The scope controls (WI-1158): the AppProject the reads ask for, the all-projects
+ *  drop, and the include-unmanaged drop. These are the READS' own selectors — the page
+ *  makes no call here, the host re-scopes and the identity changes; the note says what
+ *  the scope is and is not (a read scope, never a write authority). */
+function ScopeControls({
+  scope,
+  onScopeChange,
+}: {
+  scope: AppListScope;
+  onScopeChange: (scope: AppListScope) => void;
+}): ReactNode {
+  const allProjectsId = useId();
+  const allManagedId = useId();
+  return (
+    <div
+      role="group"
+      aria-label="List scope"
+      style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12 }}
+    >
+      <TextField
+        label="AppProject"
+        value={scope.allProjects ? '' : scope.project}
+        onChange={(project) => onScopeChange({ ...scope, project })}
+        disabled={scope.allProjects}
+        background="surface"
+        style={{ width: 180 }}
+      />
+      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+        <Switch
+          id={allProjectsId}
+          checked={scope.allProjects}
+          onChange={(allProjects) => onScopeChange({ ...scope, allProjects })}
+          label="List every AppProject"
+        />
+        <label htmlFor={allProjectsId}>All projects</label>
+      </span>
+      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+        <Switch
+          id={allManagedId}
+          checked={scope.allManaged}
+          onChange={(allManaged) => onScopeChange({ ...scope, allManaged })}
+          label="Include unmanaged Applications"
+        />
+        <label htmlFor={allManagedId}>Include unmanaged</label>
+      </span>
+      <span style={{ color: 'var(--fg-faint)', fontSize: 12 }}>
+        What the list and a row's details read — never what a write may touch.
+      </span>
+    </div>
   );
 }
 
 export function AppsScreen(props: AppsScreenProps): ReactNode {
-  const { onAddApplication, onValidateManifest, onScaffoldProject, liveControl } = props;
+  const { onAddApplication, onValidateManifest, onScaffoldProject, liveControl, scope } = props;
+  // The header's own words are the scope's (WI-1158): the default words stay exactly
+  // as they were, the other visibilities name themselves.
+  const project = scope.project.trim() === '' ? 'apps' : scope.project.trim();
+  const scopeWords = scope.allProjects ? 'in every AppProject' : `in AppProject '${project}'`;
+  const sub = `The registrations Argo CD runs ${scopeWords}${
+    scope.allManaged ? ', unmanaged Applications included' : ''
+  } — one row per registration, its bundle's size, its sync and Argo CD's own verdict.`;
   return (
     <div className="page">
       <PageHeader
         title="Applications"
         size={22}
-        sub="The registrations Argo CD runs in AppProject 'apps' — one row per registration, its bundle's size, its sync and Argo CD's own verdict."
+        sub={sub}
         actions={
           onAddApplication === undefined &&
           onValidateManifest === undefined &&
@@ -424,6 +514,7 @@ export function AppsScreen(props: AppsScreenProps): ReactNode {
           )
         }
       />
+      <ScopeControls scope={props.scope} onScopeChange={props.onScopeChange} />
       <Body {...props} />
     </div>
   );

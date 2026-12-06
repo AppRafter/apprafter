@@ -424,29 +424,51 @@ export const clusterTop = (target: string, readId: ReadId) =>
 export const platformShow = (target: string, readId: ReadId) =>
   call<LiveRead<PlatformReport>>('platform_show', { target, readId });
 /**
- * One target's whole `app list` read (D.6), owned by the page's `readId`: the fixed
- * managed-`apps` registration rows, in the order the cluster listed them. A healthy
- * empty list is `[]`; a failed read is an ANSWER — its Core-classified reach with no
- * report, never an empty table. Only a command refusal is a rejection: the lock, a
- * quitting app, the startup fence, an unowned read id, or a cancel.
+ * One target's whole `app list` read (D.6; WI-1158), owned by the page's `readId`:
+ * the registration rows the named READ scope answers — the AppProject allow-list
+ * (`project`, Rust's `apps` default when omitted), the all-projects drop
+ * (`allProjects`) and the managed-label drop (`allManaged`) — whole and in cluster
+ * list order. An empty list is `[]`, never null; a failed read is an ANSWER — its
+ * Core-classified reach with no report, never an empty table. Only a command refusal
+ * is a rejection: the lock, a quitting app, the startup fence, an unowned read id,
+ * or a cancel.
  */
-export const appList = (target: string, readId: ReadId) =>
-  call<LiveRead<AppListRow[]>>('app_list', { target, readId });
+export const appList = (
+  target: string,
+  project: string | undefined,
+  allProjects: boolean | undefined,
+  allManaged: boolean | undefined,
+  readId: ReadId,
+) => call<LiveRead<AppListRow[]>>('app_list', { target, project, allProjects, allManaged, readId });
 /**
- * One target's status read of one exact named registration (D.6, WI-1057), owned by
- * the page's `readId`: the registration's whole typed answer — `missing` is a reached
- * answer (the exact get answered and found nothing, never an error), and a partial
- * child read rides inside the report. `workload` is `null` when the screen asks for
- * the registration alone. A failed read is an ANSWER — its Core-classified reach with
- * no report; only a command refusal is a rejection: the lock, a quitting app, the
- * startup fence, an unowned read id, or a cancel.
+ * One target's status read of one exact named registration (D.6, WI-1057; WI-1158),
+ * owned by the page's `readId`: the registration's whole typed answer — `missing` is
+ * a reached answer (the exact get answered and found nothing, never an error), and a
+ * partial child read rides inside the report. `workload` is `null` when the screen
+ * asks for the registration alone, and the optional scope arguments name the
+ * visibility the row's list was read under — the drill-in runs under the SAME
+ * filters, never another scope's. A failed read is an ANSWER — its Core-classified
+ * reach with no report; only a command refusal is a rejection: the lock, a quitting
+ * app, the startup fence, an unowned read id, or a cancel.
  */
 export const appStatus = (
   target: string,
   registration: string,
   workload: string | null,
+  project: string | undefined,
+  allProjects: boolean | undefined,
+  allManaged: boolean | undefined,
   readId: ReadId,
-) => call<LiveRead<NamedRegistration>>('app_status', { target, registration, workload, readId });
+) =>
+  call<LiveRead<NamedRegistration>>('app_status', {
+    target,
+    registration,
+    workload,
+    project,
+    allProjects,
+    allManaged,
+    readId,
+  });
 /**
  * The Add wizard's one local source inspection (D.6, WI-1081), owned by the
  * page's `readId`: the chosen folder and its optional remote select the read

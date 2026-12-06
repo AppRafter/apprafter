@@ -69,20 +69,34 @@ export interface AppOpenArgs {
 /** The D.6 methods, signatures only (WI-1053, WI-1057, WI-1065, WI-1070): `api.ts` implements this. */
 export interface D6Api {
   /**
-   * One target's whole `app list` read: the fixed managed-`apps` registration rows,
-   * in the order the cluster listed them. A healthy empty list is `[]`; a failed
-   * read answers its Core-classified reach with no report.
+   * One target's whole `app list` read (WI-1158): the registration rows the named
+   * READ scope answers — the AppProject allow-list (`project`, default `apps` when
+   * omitted), the all-projects drop (`allProjects`), and the managed-label drop
+   * (`allManaged`) — in the order the cluster listed them. The scope is READ ONLY:
+   * it selects the rows, never a write. A healthy empty list is `[]`; a failed read
+   * answers its Core-classified reach with no report.
    */
-  appList(target: string, readId: ReadId): Promise<LiveRead<AppListRow[]>>;
+  appList(
+    target: string,
+    project: string | undefined,
+    allProjects: boolean | undefined,
+    allManaged: boolean | undefined,
+    readId: ReadId,
+  ): Promise<LiveRead<AppListRow[]>>;
   /**
-   * One exact named registration's whole status (WI-1057): the whole typed answer,
-   * `missing` a reached answer and a partial child read riding the report. The
-   * workload pick is `null` when the screen asks for the registration alone.
+   * One exact named registration's whole status (WI-1057; WI-1158): the whole typed
+   * answer, `missing` a reached answer and a partial child read riding the report.
+   * The workload pick is `null` when the screen asks for the registration alone, and
+   * the optional scope arguments are the visibility the row's list was read under —
+   * the drill-in runs under the SAME filters (default `apps`/managed when omitted).
    */
   appStatus(
     target: string,
     registration: string,
     workload: string | null,
+    project: string | undefined,
+    allProjects: boolean | undefined,
+    allManaged: boolean | undefined,
     readId: ReadId,
   ): Promise<LiveRead<NamedRegistration>>;
   /**
@@ -210,16 +224,33 @@ export type D6ApiHasExactlyTheTwoReadsAndTheThreeStarts = Expect<
     | 'scaffoldPrepare'
   >
 >;
-export type AppListTakesTargetAndReadId = Expect<
-  Equal<Parameters<D6Api['appList']>, [target: string, readId: ReadId]>
+export type AppListTakesTargetItsScopeAndReadId = Expect<
+  Equal<
+    Parameters<D6Api['appList']>,
+    [
+      target: string,
+      project: string | undefined,
+      allProjects: boolean | undefined,
+      allManaged: boolean | undefined,
+      readId: ReadId,
+    ]
+  >
 >;
 export type AppListAnswersTheRowList = Expect<
   Equal<ReturnType<D6Api['appList']>, Promise<LiveRead<AppListRow[]>>>
 >;
-export type AppStatusTakesItsSelectorsTargetRegistrationWorkloadAndReadId = Expect<
+export type AppStatusTakesItsSelectorsScopeAndReadId = Expect<
   Equal<
     Parameters<D6Api['appStatus']>,
-    [target: string, registration: string, workload: string | null, readId: ReadId]
+    [
+      target: string,
+      registration: string,
+      workload: string | null,
+      project: string | undefined,
+      allProjects: boolean | undefined,
+      allManaged: boolean | undefined,
+      readId: ReadId,
+    ]
   >
 >;
 export type AppStatusAnswersTheWholeRegistration = Expect<

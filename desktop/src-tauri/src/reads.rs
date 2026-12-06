@@ -32,7 +32,8 @@ use std::sync::Arc;
 
 use chrono::DateTime;
 
-use apprafter_core::apps::{AppListRow, NamedRegistration};
+use apprafter_core::apps::validate::SelectedValidation;
+use apprafter_core::apps::{AppListRow, AppListScope, NamedRegistration};
 use apprafter_core::cancel::CancellationToken;
 use apprafter_core::context::Context;
 use apprafter_core::error::{CoreError, CoreResult};
@@ -40,7 +41,6 @@ use apprafter_core::platform::PlatformReport;
 use apprafter_core::status::StatusReport;
 use apprafter_core::target_ref::TargetRef;
 use apprafter_core::top::TopRead;
-use apprafter_core::apps::validate::SelectedValidation;
 use apprafter_desktop_ipc::{AddSourceManifest, AddSourceRead, ManifestReadUnavailable};
 
 use crate::access_cell::BorrowError;
@@ -59,23 +59,34 @@ pub enum ReadKind {
     Top,
     /// Core's `platform status` report for the target.
     Platform,
-    /// Core's `app list` registration rows for the target (D.6, WI-1053), under
-    /// the ONE fixed query of [`APPS_PROJECT`]: the CLI's default `apps`
-    /// AppProject, managed registrations only. Never a caller-selectable filter —
-    /// the registry coalesces target×kind, so an option would coalesce
-    /// incompatible queries unless it joined the read identity first (WI-1053).
-    Apps,
-    /// Core's status read of ONE exact named registration (D.6, WI-1057): the
-    /// selected list row's `/metadata/name` and the optional workload pick, carried
-    /// in the kind itself as the structured data the dispatcher runs with — the
-    /// identity is the payload, never a mutable last-selected name and never a
-    /// lossy joined string. Different registrations (and different workload picks)
-    /// are different reads; only identical selectors coalesce.
+    /// Core's `app list` registration rows for the target (D.6, WI-1053; WI-1158):
+    /// the read's [`AppListScope`] — the AppProject allow-list, the all-projects drop
+    /// and the managed-label drop — carried in the kind itself, the identity is the
+    /// payload. Only an IDENTICAL scope coalesces onto one run, so a wider browse's
+    /// answer can never be served, cached or coalesced into a narrower scope's read
+    /// (or the reverse), and an in-flight run for one scope is a different key from a
+    /// scope switch's next read. The default scope is the CLI's own default read
+    /// (managed registrations in AppProject `apps`) — a caller omitting the scope
+    /// selectors reads exactly what it always did.
+    Apps {
+        /// The canonical list scope this run answers.
+        scope: AppListScope,
+    },
+    /// Core's status read of ONE exact named registration (D.6, WI-1057; WI-1158):
+    /// the selected list row's `/metadata/name`, the optional workload pick, AND the
+    /// list scope the row was surfaced under, carried in the kind itself as the
+    /// structured data the dispatcher runs with — the identity is the payload, never
+    /// a mutable last-selected name and never a lossy joined string. Different
+    /// registrations, picks or scopes are different reads; only identical selectors
+    /// coalesce, and a drill-in always runs under the same visibility its list did.
     AppStatus {
         /// The exact registration name, addressed as the list row carried it.
         registration: String,
         /// The optional workload drill-in pick.
         workload: Option<String>,
+        /// The canonical scope the row was surfaced under — the drill-in's own
+        /// exact-name/project/label checks and its sibling list run with it.
+        scope: AppListScope,
     },
     /// The Add wizard's ONE local source inspection (D.6, WI-1081): the explicitly
     /// chosen folder and its remote name, carried in the kind itself — the identity
@@ -103,11 +114,6 @@ pub enum ReadKind {
         path: String,
     },
 }
-
-/// The one `app list` query this desktop reads (D.6, WI-1053): the CLI's own
-/// default (`apprafter app list` — project `apps`, managed registrations, no
-/// `--all-projects`), fixed at the kind so the coalescing key stays unambiguous.
-const APPS_PROJECT: &str = "apps";
 
 /// One read's typed answer: Core's own report, carried whole — the types the frozen
 /// IPC contracts project, never a desktop-side rebuild of them. The two large reports
@@ -201,7 +207,14 @@ impl CoreReads {
     /// this form, and its Add-source inspection honestly answers every tool as
     /// unavailable rather than touching the process environment.
     pub fn new(ctx: Context, now: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
-        CoreReads::with_tools(ctx, now, crate::env::ToolSearchPath::known(Default::default(), apprafter_core::PathSource::Explicit))
+        CoreReads::with_tools(
+            ctx,
+            now,
+            crate::env::ToolSearchPath::known(
+                Default::default(),
+                apprafter_core::PathSource::Explicit,
+            ),
+        )
     }
 
     /// [`Self::new`], with the shell's tool search path — the production
@@ -312,15 +325,15 @@ fn manifest_half(
     match result {
         Ok(read) => Ok(AddSourceManifest::Read(read)),
         Err(CoreError::Cancelled) => Err(CoreError::Cancelled),
-        Err(CoreError::Cli(cli_core::CliError::CueNotFound)) => Ok(
-            AddSourceManifest::Unavailable(ManifestReadUnavailable::NoCue),
-        ),
-        Err(CoreError::Cli(cli_core::CliError::Io(_))) => Ok(
-            AddSourceManifest::Unavailable(ManifestReadUnavailable::UnreadableFolder),
-        ),
-        Err(CoreError::Cli(cli_core::CliError::Other(_))) => Ok(
-            AddSourceManifest::Unavailable(ManifestReadUnavailable::InvalidSelection),
-        ),
+        Err(CoreError::Cli(cli_core::CliError::CueNotFound)) => Ok(AddSourceManifest::Unavailable(
+            ManifestReadUnavailable::NoCue,
+        )),
+        Err(CoreError::Cli(cli_core::CliError::Io(_))) => Ok(AddSourceManifest::Unavailable(
+            ManifestReadUnavailable::UnreadableFolder,
+        )),
+        Err(CoreError::Cli(cli_core::CliError::Other(_))) => Ok(AddSourceManifest::Unavailable(
+            ManifestReadUnavailable::InvalidSelection,
+        )),
         Err(other) => Err(other),
     }
 }
@@ -396,45 +409,41 @@ impl Dispatcher for CoreReads {
                     .map(|report| ReadAnswer::Platform(Box::new(report)))
                     .map_err(Arc::new)
             }
-            ReadKind::Apps => {
+            ReadKind::Apps { scope } => {
                 let lease = self.shared_access(target.name(), cancel)?;
-                // The fixed D.6 query (WI-1053): [`APPS_PROJECT`]'s managed
-                // registrations over this read's shared access — the same
-                // borrowed-kube order as `top` and `platform`, no second read,
-                // nothing but this list.
-                apprafter_core::apps::read_with(lease.kube(), APPS_PROJECT, false, false, cancel)
+                // The scope's own query (WI-1158): [`AppListScope::read`] asks exactly
+                // the list the scope's selectors name — the same borrowed-kube order
+                // as `top` and `platform`, no second read, nothing but this list. The
+                // scope rode in the kind, so this run's identity is exactly it.
+                scope
+                    .read(lease.kube(), cancel)
                     .map(ReadAnswer::Apps)
                     .map_err(Arc::new)
             }
             ReadKind::AppStatus {
                 registration,
                 workload,
+                scope,
             } => {
-                // The selectors rode in the kind (WI-1057): this run's identity is
-                // exactly them, so Core is asked for the registration the
-                // coalesced consumers agreed on — the same borrowed-kube order,
-                // the whole typed answer (`Missing` included).
+                // The selectors rode in the kind (WI-1057; WI-1158): this run's identity
+                // is exactly them, so Core is asked for the registration under the SAME
+                // visibility its list was read with — the same borrowed-kube order, the
+                // whole typed answer (`Missing` included).
                 let lease = self.shared_access(target.name(), cancel)?;
-                apprafter_core::apps::registration_status_with(
-                    lease.kube(),
-                    &registration,
-                    workload.as_deref(),
-                    APPS_PROJECT,
-                    false,
-                    cancel,
-                )
-                .map(ReadAnswer::AppStatus)
-                .map_err(Arc::new)
+                scope
+                    .registration_status(lease.kube(), &registration, workload.as_deref(), cancel)
+                    .map(ReadAnswer::AppStatus)
+                    .map_err(Arc::new)
             }
             // Unreachable: the Add-source inspection (WI-1081) and the Validate
             // door (WI-1131) answered above, wholly local, before any cluster
             // access. The arms keep the match total without inventing an answer
             // or opening anything.
-            ReadKind::AddSource { .. } | ReadKind::Validate { .. } => Err(Arc::new(
-                CoreError::from(cli_core::CliError::Other(
+            ReadKind::AddSource { .. } | ReadKind::Validate { .. } => {
+                Err(Arc::new(CoreError::from(cli_core::CliError::Other(
                     "the local source inspection never reaches the cluster dispatcher".into(),
-                ),
-            ))),
+                ))))
+            }
         }
     }
 

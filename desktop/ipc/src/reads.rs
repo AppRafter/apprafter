@@ -219,8 +219,8 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use apprafter_core::apps::{
-        CrFacts, PodFacts, RegistrationStatus, SelectedWorkload, SiblingFacts, WorkloadDetail,
-        WorkloadRef,
+        CrFacts, PodFacts, RegistrationCondition, RegistrationConditions, RegistrationStatus,
+        SelectedWorkload, SiblingFacts, TrackedResourceRow, WorkloadDetail, WorkloadRef,
     };
     use apprafter_core::cluster::NoClusterWhy;
     use apprafter_core::kube::KubeErrorKind;
@@ -579,11 +579,23 @@ mod tests {
                     namespace: Some("web".into()),
                     name: "web".into(),
                 }],
+                // The demo registration is a managed `apps` row: the default
+                // visibility's eligibility fact answers true (WI-1158).
+                operations_eligible: true,
                 siblings: SiblingFacts::Unlabelled,
                 // WI-1120 literals: the echo's answer predates the revision/pin facts —
                 // absent, unavailable, and serialized exactly as the old bytes.
                 target_revision: None,
                 sync_revision: None,
+                // WI-1157: the same honest absence for the registration's own
+                // diagnostics — an old answer carries none of them, and `None` is
+                // absent/unknown, never a measured-empty standing in for it.
+                project: None,
+                source_path: None,
+                argo_health: None,
+                conditions: None,
+                history: None,
+                resources: None,
                 selected: SelectedWorkload::Read {
                     detail: WorkloadDetail {
                         workload: WorkloadRef {
@@ -646,6 +658,94 @@ mod tests {
             "{v}"
         );
         assert_eq!(selected["detail"]["pods"]["kind"], json!("failed"), "{v}");
+    }
+
+    /// One registration answer carrying the WI-1157 diagnostics at full shape: the
+    /// measured facts (some empty, some populated) beside the populated ones, exactly
+    /// what a reached report moves whole.
+    fn registration_with_diagnostics() -> NamedRegistration {
+        NamedRegistration::Found {
+            status: Box::new(RegistrationStatus {
+                row: app_row("web-prod"),
+                application: Some("web".into()),
+                workloads: Vec::new(),
+                siblings: SiblingFacts::Unlabelled,
+                target_revision: None,
+                sync_revision: None,
+                project: Some("apps".into()),
+                source_path: Some("deploy/prod".into()),
+                argo_health: Some("Progressing".into()),
+                conditions: Some(RegistrationConditions {
+                    items: vec![RegistrationCondition {
+                        type_: "ComparisonError".into(),
+                        // The shape the core projection produces AFTER redaction: the
+                        // markers crossed; the secrets they replaced never exist here.
+                        lines: vec![
+                            "::cue-cmp:: bundle_refuse: clone of https://[redacted]@git.example/acme/web?[redacted] failed".into(),
+                            "probe sent Authorization: [redacted]".into(),
+                            String::new(),
+                            "Remedy: align spec.environment, then re-sync.".into(),
+                        ],
+                        truncated: false,
+                    }],
+                    dropped: 0,
+                }),
+                // Measured-empty rides as `[]` — distinct from an absent fact, which
+                // stays `None` and serializes as nothing.
+                history: Some(Vec::new()),
+                resources: Some(vec![TrackedResourceRow {
+                    kind: Some("Service".into()),
+                    name: "web-svc".into(),
+                    namespace: Some("web".into()),
+                    status: Some("Synced".into()),
+                    health: None,
+                }]),
+                selected: SelectedWorkload::NotRequested,
+            }),
+        }
+    }
+
+    #[test]
+    fn an_app_status_read_moves_the_registration_diagnostics_whole() {
+        let at = 1_759_000_000_000;
+        let answer = registration_with_diagnostics();
+        let envelope =
+            LiveRead::<NamedRegistration>::from_app_status(Ok(answer.clone()), at).unwrap();
+        assert_eq!(envelope.reach, ClusterReach::Reached, "{envelope:?}");
+        assert_eq!(envelope.report.as_ref(), Some(&answer), "{envelope:?}");
+        let v = serde_json::to_value(&envelope).unwrap();
+        let status = &v["report"]["status"];
+        assert_eq!(status["project"], json!("apps"), "{v}");
+        assert_eq!(status["sourcePath"], json!("deploy/prod"), "{v}");
+        assert_eq!(status["argoHealth"], json!("Progressing"), "{v}");
+        // The condition rides with its folded lines — first line, the redacted
+        // credentials as the markers the projection produced, the interior blank and
+        // the remedy — the cut flag it did not trip, and the set's zero dropped: the
+        // whole reported set is on the wire.
+        let cond = &status["conditions"]["items"][0];
+        assert_eq!(cond["type"], json!("ComparisonError"), "{v}");
+        assert_eq!(cond["truncated"], json!(false), "{v}");
+        assert_eq!(
+            status["conditions"]["dropped"],
+            json!(0),
+            "no condition dropped whole: {v}"
+        );
+        assert_eq!(cond["lines"][0], json!("::cue-cmp:: bundle_refuse: clone of https://[redacted]@git.example/acme/web?[redacted] failed"), "{v}");
+        // And NO secret shape anywhere in the SERIALIZED envelope bytes the screen
+        // receives — the markers are what crosses, never what they replaced.
+        let bytes = serde_json::to_string(&envelope).unwrap();
+        for secret in ["sekret", "hunter2", "Bearer eyJ", "BEGIN PRIVATE KEY"] {
+            assert!(!bytes.contains(secret), "{secret} crossed the wire: {bytes}");
+        }
+        // Measured-empty is `[]` on the wire; an absent fact serializes as nothing.
+        assert_eq!(status["history"], json!([]), "{v}");
+        assert!(status.get("targetRevision").is_none(), "{v}");
+        // The tracked Service row, its un-health-checked verdict absent, never "Unknown".
+        assert_eq!(
+            status["resources"],
+            json!([{ "kind": "Service", "name": "web-svc", "namespace": "web", "status": "Synced" }]),
+            "{v}"
+        );
     }
 
     #[test]
@@ -903,7 +1003,11 @@ mod tests {
             ),
         );
         let v = serde_json::to_value(&read).unwrap();
-        assert_eq!(v["git"], json!({ "unavailable": { "kind": "no_git" } }), "{v}");
+        assert_eq!(
+            v["git"],
+            json!({ "unavailable": { "kind": "no_git" } }),
+            "{v}"
+        );
         // EMPTY IS BASE-ONLY: no environments declared is a successful read.
         assert_eq!(
             v["manifest"],
@@ -1046,7 +1150,10 @@ mod tests {
         // fields, not a reach — no ClusterReach slot is invented for a local read.
         let add_source = AddSourceRead::decl(&cfg);
         assert!(add_source.contains("git: CheckoutSource"), "{add_source}");
-        assert!(add_source.contains("manifest: AddSourceManifest"), "{add_source}");
+        assert!(
+            add_source.contains("manifest: AddSourceManifest"),
+            "{add_source}"
+        );
         assert!(!add_source.contains("reach"), "{add_source}");
         // The manifest half keeps its two arms: a verdict, or an unavailable why.
         let manifest_half = AddSourceManifest::decl(&cfg);

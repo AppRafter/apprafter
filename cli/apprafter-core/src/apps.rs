@@ -966,6 +966,16 @@ pub struct RegistrationStatus {
     /// Every workload the registration deploys, namespaces resolved
     /// ([`workload_refs`]).
     pub workloads: Vec<WorkloadRef>,
+    /// Whether this registration answers to the DEFAULT visibility every existing
+    /// write and stream operation verifies — the apprafter-managed label AND
+    /// AppProject `apps` ([`list_scope::DEFAULT_PROJECT`]). This is a DIFFERENT fact
+    /// from the read scope that surfaced the row (WI-1158): a registration a wider
+    /// list scope revealed is still read-only unless it sits inside this visibility,
+    /// and one that does stays actionable whatever scope the list was read under. A
+    /// client advertises its write sections only where this is true; `false` is the
+    /// truthful read-only state, never an error, and no write check is widened or
+    /// skipped because of it — the operations' own exact checks still run.
+    pub operations_eligible: bool,
     /// The application's OTHER per-environment registrations, as the scoped sibling list
     /// answered ([`SiblingFacts`]): listed rows (possibly none), an unavailable scope
     /// (the primary's facts retained), or no addressable siblings at all (the legacy,
@@ -989,6 +999,384 @@ pub struct RegistrationStatus {
     /// ([`SelectedWorkload`]). [`registration_with`] — the primary-and-siblings read —
     /// reports [`SelectedWorkload::NotRequested`] here: it was not asked to drill in.
     pub selected: SelectedWorkload,
+    /// `spec.project` — the AppProject this registration lives in, the visibility scope
+    /// the exact read enforces (WI-1157). `None` is genuinely unwritten, or an answer
+    /// that predates the fact: unavailable, never a made-up default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub project: Option<String>,
+    /// `spec.source.path` — the directory in the repo Argo CD renders this registration
+    /// from (WI-1157). `None` where the registration writes no path: Argo CD's implicit
+    /// repo root is ITS default, not a fact the cluster wrote, and an answer predating
+    /// the fact stays absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub source_path: Option<String>,
+    /// The registration's OWN Argo CD health verdict (`status.health.status`), held
+    /// BESIDE the row's workload fold ([`AppListRow::health`]) (WI-1157): the
+    /// registration's aggregate and the children's roll-up are two different facts that
+    /// can disagree — a bundle mid-rollout is `Progressing` under a parent Argo CD has
+    /// not re-checked, and vice versa — and neither stands in for the other. `None` is a
+    /// registration Argo CD has not health-checked at all (or an answer predating the
+    /// fact).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub argo_health: Option<String>,
+    /// The registration's Argo CD conditions (`status.conditions[]`), every message's
+    /// line structure kept ([`RegistrationCondition`]) (WI-1157): a manifest-generation
+    /// refusal's remedy and its failing-workload table ride whole, exactly as
+    /// `app status` prints them — redacted and bounded before the wire. `None` is the
+    /// honest absent: the object the get answered wrote no `status.conditions` at all
+    /// (or the answer predates the fact) — never conflated with a present set, which is
+    /// Argo CD reporting the set and finding none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub conditions: Option<RegistrationConditions>,
+    /// The last three deployments out of `status.history`, NEWEST first (WI-1157) —
+    /// Argo CD appends, so the newest entry is last and the CLI's same reversal applies:
+    /// id, revision and deployed time, the cluster's own words. `None` is the object
+    /// writing no history (or an answer predating the fact); `Some(empty)` is Argo CD
+    /// reporting the list and finding no deployments — three different facts, kept
+    /// three.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub history: Option<Vec<RegistrationHistoryEntry>>,
+    /// The tracked `status.resources[]` rows (the CLI's `--resources` table, WI-1157),
+    /// every entry the cluster listed — the bundle's AppRafter workloads beside any raw
+    /// tracked kind — each field the cluster's own answer. `None` is `status.resources`
+    /// unsynced-absent (or an answer predating the fact); `Some(empty)` is measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub resources: Option<Vec<TrackedResourceRow>>,
+}
+
+/// One Argo CD condition of the selected registration (WI-1157): the condition's own
+/// `type` — the name a reader looks up (`ComparisonError`, `SyncError`, …) — and the
+/// message's own lines, folded exactly as `app status` folds them. Nothing is dropped
+/// and nothing is counted: the remedy and the failing-workload table live in the detail
+/// lines, and a "(+N more lines)" summary would re-create the trip to the Argo CD UI
+/// this projection exists to remove.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct RegistrationCondition {
+    /// `status.conditions[].type`, verbatim — `Unknown` where the cluster wrote none,
+    /// the CLI's same default.
+    #[serde(rename = "type")]
+    pub type_: String,
+    /// The message's own folded lines ([`fold_condition_message`]), redacted and
+    /// bounded ([`argo_conditions`]). The first line rides the type when a client
+    /// renders `<Type>: <first line>`; an empty vec is a condition with no message,
+    /// which a client still names — the type alone says which surface to look at.
+    pub lines: Vec<String>,
+    /// Whether the wire bounds cut this message: `true` means `lines` are a PREFIX of
+    /// the cluster's text, not the whole, and a client says so in its own words — the
+    /// full text stays in the cluster, and `app status` still prints it unbounded.
+    pub truncated: bool,
+}
+
+/// The registration's conditions as one bounded set (WI-1157): the items Argo CD
+/// reported, in the cluster's order, redacted and line-bounded per condition — and the
+/// count of further conditions the set bound dropped WHOLE, so a client can say a cut
+/// happened instead of rendering a silently shortened list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct RegistrationConditions {
+    /// The kept conditions, cluster order.
+    pub items: Vec<RegistrationCondition>,
+    /// How many further conditions the set bound dropped whole (`0` is nothing
+    /// dropped — the whole reported set is here). A dropped condition's facts are
+    /// nowhere on the wire; `app status` still prints it.
+    pub dropped: u32,
+}
+
+/// One deployment out of the registration's `status.history` (WI-1157), the facts the
+/// CLI's `Recent revisions` tail renders: the deployment's own id, the Git revision it
+/// synced and when Argo CD deployed it, each the cluster's own words — the timestamp
+/// verbatim machine form, and a revision never echoed through anything URL- or
+/// credential-shaped ([`honest_ref`], the two readback revisions' rule).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct RegistrationHistoryEntry {
+    /// The deployment's own id, as Argo CD numbers them; `None` where the entry
+    /// carries none — a made-up 0 would read as a real first deployment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub id: Option<u64>,
+    /// The Git revision the deployment synced, verbatim; `None` where absent or not
+    /// a plain reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub revision: Option<String>,
+    /// `deployedAt`, the cluster's own timestamp verbatim — a client formats or
+    /// passes through, never invents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub deployed_at: Option<String>,
+}
+
+/// One tracked resource row out of the registration's `status.resources[]` (WI-1157) —
+/// the CLI's `--resources` table's facts, every entry the cluster listed: the bundle's
+/// AppRafter workloads beside any raw tracked kind (`Service`, `ConfigMap`, …). Each
+/// field is the cluster's own answer; absent is absent, never a stand-in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct TrackedResourceRow {
+    /// The resource's kind, verbatim; `None` where the entry carries none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub kind: Option<String>,
+    /// The resource's name, verbatim. An entry with no name at all is not projected —
+    /// a nameless row names nothing a reader can act on (the CLI's same drop).
+    pub name: String,
+    /// The resource's namespace, verbatim; `None` is a cluster-scoped object (or an
+    /// entry Argo CD wrote without one) — never the registration's destination guessed in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub namespace: Option<String>,
+    /// The resource's sync status, verbatim; `None` where Argo CD wrote none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub status: Option<String>,
+    /// The resource's own health verdict, verbatim; `None` is a resource Argo CD has
+    /// not health-checked — the list fold's same Unknown, carried as absence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub health: Option<String>,
+}
+
+// -------------------------------------------------------------------------------------------
+// The registration's own Argo CD diagnostics, beside the workload fold (WI-1157)
+//
+// The same exact GET that projects the row and the two revisions (WI-1120) also answers
+// the registration's own diagnostics: its `status.health.status`, `status.conditions[]`,
+// the last three `status.history[]` deployments and the tracked `status.resources[]`
+// rows. Every helper below is pure over the object already in hand — no added cluster
+// request — and the condition fold is the CLI's rule moved beside the read, so the CLI
+// and Desktop say exactly what the cluster said, never two paraphrases of it.
+//
+// The marker `argocd-cue-cmp/entrypoint.sh` opens every one of its own stderr lines
+// with. Ours, not Argo CD's — which is the whole reason [`strip_transport_prefix`] is
+// safe.
+pub const CUE_CMP_SENTINEL: &str = "::cue-cmp::";
+
+/// Drop whatever precedes the first [`CUE_CMP_SENTINEL`] in a condition message; return
+/// the message untouched when there is none. Pure.
+///
+/// Argo CD delivers a CMP failure as a Go error chain with our sidecar's stderr appended
+/// to the end of it, so the rendered first line would otherwise open with ~180
+/// characters of transport framing before the one sentence `bundle_refuse` wrote to BE
+/// the whole finding. This deliberately does not parse Argo CD's wrapper: it searches for
+/// a marker WE emit, so Argo CD may reshape, translate or extend its error chain freely
+/// and this keeps working. A condition Argo CD raises on its own (`SyncError`,
+/// `OrphanedResourceWarning`, `InvalidSpecError`, …) carries no sentinel and falls
+/// through byte-for-byte, which is the behaviour that must not regress. The cut is the
+/// FIRST occurrence in the whole message, because the sidecar can write several sentinel
+/// lines before the fatal one and every one of them is content worth keeping. The
+/// sentinel stays in the output: it names which layer refused, and it is greppable in a
+/// pasted scrollback.
+pub fn strip_transport_prefix(message: &str) -> &str {
+    match message.find(CUE_CMP_SENTINEL) {
+        Some(at) => &message[at..],
+        None => message,
+    }
+}
+
+/// The line-level half of the condition fold ([`argo_conditions`]): trailing whitespace
+/// stripped, leading and trailing blank lines dropped, runs of interior blanks collapsed
+/// to one. Returns the message's own lines, un-indented — the caller owns the indent.
+/// Pure.
+pub fn fold_condition_message(message: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in message.lines().map(str::trim_end) {
+        let blank = line.is_empty();
+        // Leading blanks never open the block; a run never widens it.
+        if blank && out.last().is_none_or(String::is_empty) {
+            continue;
+        }
+        out.push(line.to_string());
+    }
+    while out.last().is_some_and(String::is_empty) {
+        out.pop();
+    }
+    out
+}
+
+/// The IPC answer's generous bounds on one condition's text (WI-1157). A CMP refusal can
+/// embed arbitrarily much of a repository's stderr on the cluster's side; the typed
+/// answer a screen renders must not carry it unbounded — and the bounds are set far
+/// above anything a real `bundle_refuse` writes (its failing-workload table plus remedy
+/// sits in the tens of lines), so the useful messages survive whole and the
+/// pathological is capped. A bound that CUTS is visible
+/// ([`RegistrationCondition::truncated`]), never silent. The INPUT bound is applied
+/// FIRST, before any copy: the redactor and the fold then only ever copy a bounded
+/// string, never the diagnostic's full unbounded size.
+struct ConditionBounds {
+    /// Conditions projected per registration, of the set Argo CD reported.
+    max_conditions: usize,
+    /// Bytes of the raw message kept before redaction (char-boundary safe) — the
+    /// input's own bound, so nothing downstream copies more than this.
+    max_input_bytes: usize,
+    /// Folded lines kept per condition.
+    max_lines: usize,
+    /// Characters kept per line.
+    max_line_chars: usize,
+    /// Characters kept per condition message in all.
+    max_total_chars: usize,
+}
+
+const CONDITION_BOUNDS: ConditionBounds = ConditionBounds {
+    max_conditions: 10,
+    max_input_bytes: 8 * 1024,
+    max_lines: 48,
+    max_line_chars: 400,
+    max_total_chars: 6_000,
+};
+
+/// The raw message's bounded prefix, cut on a char boundary, with whether the bound
+/// cut. Nothing downstream ever copies more than the bounded string.
+fn bounded_message(raw: &str) -> (&str, bool) {
+    let max = CONDITION_BOUNDS.max_input_bytes;
+    if raw.len() <= max {
+        return (raw, false);
+    }
+    let mut at = max;
+    while !raw.is_char_boundary(at) {
+        at -= 1;
+    }
+    (&raw[..at], true)
+}
+
+/// The selected registration's Argo CD conditions (`status.conditions[]`), every message
+/// folded by the CLI's rule: the transport framing ahead of our cue-cmp sentinel dropped,
+/// the message never re-wrapped (a column-aligned failing-workload table would not
+/// survive it), interior blank lines kept. `None` is the object writing no
+/// `status.conditions` at all — honest absence, never an empty set standing in for it;
+/// a present empty array is `Some` with no items, Argo CD reporting the set and finding
+/// none.
+///
+/// Before anything crosses to a screen, the WHOLE diagnostic is made SAFE for the IPC
+/// answer by the ONE shared redactor (`crate::redact::redact_diagnostic`, the notifier's
+/// fail-closed policy plus the signed-query cut): redaction runs on the ENTIRE message
+/// as one scan BEFORE folding or truncating, so a multiline credential field keeps its
+/// state across lines — a bare sensitive value consumes the rest, fail-closed, exactly
+/// the notifier's documented rule — and a benign multiline remedy with no credential
+/// shape anywhere in it rides through byte-intact, lines and all. A per-line pass would
+/// reset that state and leak a secret's continuation lines; it is deliberately not
+/// used. The INPUT bound is applied first ([`bounded_message`]), so the redactor and
+/// the fold only ever copy a bounded string. Then the generous [`CONDITION_BOUNDS`]
+/// hold on the folded lines, and a bound that CUTS says so
+/// ([`RegistrationCondition::truncated`], and [`RegistrationConditions::dropped`] for
+/// whole conditions over the set bound), never silently. The CLI keeps its own
+/// unbounded terminal rendering — these bounds are the IPC answer's, not the
+/// terminal's. Pure.
+pub fn argo_conditions(app: &Value) -> Option<RegistrationConditions> {
+    let arr = app
+        .pointer("/status/conditions")
+        .and_then(Value::as_array)?;
+    let mut items = Vec::new();
+    for cond in arr.iter().take(CONDITION_BOUNDS.max_conditions) {
+        let type_ = cond
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("Unknown")
+            .to_string();
+        // The input's own bound FIRST (a char-boundary prefix, no deep copy), then the
+        // CLI's transport cut, then the ONE whole-input redaction, then the fold.
+        let (raw, pre_cut) =
+            bounded_message(cond.get("message").and_then(Value::as_str).unwrap_or(""));
+        let safe = crate::redact::redact_diagnostic(strip_transport_prefix(raw));
+        let folded = fold_condition_message(&safe);
+        let folded_len = folded.len();
+        let mut lines = Vec::new();
+        let mut truncated = pre_cut;
+        let mut total = 0usize;
+        for line in folded.into_iter().take(CONDITION_BOUNDS.max_lines) {
+            let line = match line.char_indices().nth(CONDITION_BOUNDS.max_line_chars) {
+                Some((at, _)) => {
+                    truncated = true;
+                    line[..at].to_string()
+                }
+                None => line,
+            };
+            total += line.chars().count();
+            if total > CONDITION_BOUNDS.max_total_chars {
+                truncated = true;
+                break;
+            }
+            lines.push(line);
+        }
+        // Fewer lines than the fold produced means a lines bound cut; a bounds break
+        // above already said so.
+        truncated = truncated || folded_len > lines.len();
+        items.push(RegistrationCondition {
+            type_,
+            lines,
+            truncated,
+        });
+    }
+    let dropped = arr.len().saturating_sub(items.len());
+    Some(RegistrationConditions {
+        items,
+        dropped: u32::try_from(dropped).unwrap_or(u32::MAX),
+    })
+}
+
+/// The last three deployments out of `status.history`, newest first (WI-1157). Argo CD
+/// appends, so the newest entry is LAST: the CLI's same reversal and cap, as typed facts
+/// instead of lines. `None` is the object writing no history at all — honest absence,
+/// never an empty set standing in for it; a present empty array is `Some(empty)`, Argo
+/// CD reporting the list and finding no deployments. Pure.
+pub fn registration_history(app: &Value) -> Option<Vec<RegistrationHistoryEntry>> {
+    let revs = app.pointer("/status/history").and_then(Value::as_array)?;
+    Some(
+        revs.iter()
+            .rev()
+            .take(3)
+            .map(|rev| RegistrationHistoryEntry {
+                id: rev.get("id").and_then(Value::as_u64),
+                revision: rev
+                    .get("revision")
+                    .and_then(Value::as_str)
+                    .and_then(honest_ref),
+                deployed_at: rev
+                    .get("deployedAt")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+            })
+            .collect(),
+    )
+}
+
+/// Every tracked `status.resources[]` row (WI-1157) — the CLI's `--resources` table's
+/// extraction, as typed facts: every entry the cluster listed, the bundle's AppRafter
+/// workloads beside any raw tracked kind, each field the cluster's own answer and absent
+/// where the cluster wrote none. An entry with no name names nothing a reader can act on
+/// and is skipped (the CLI's same drop). `None` is `status.resources` absent — a
+/// registration Argo CD has not synced yet; a present empty array is `Some(empty)`,
+/// measured. Pure.
+pub fn tracked_resource_rows(app: &Value) -> Option<Vec<TrackedResourceRow>> {
+    let arr = app.pointer("/status/resources").and_then(Value::as_array)?;
+    Some(
+        arr.iter()
+            .filter_map(|r| {
+                let name = r.get("name").and_then(Value::as_str)?.to_string();
+                Some(TrackedResourceRow {
+                    kind: r.get("kind").and_then(Value::as_str).map(String::from),
+                    name,
+                    namespace: r.get("namespace").and_then(Value::as_str).map(String::from),
+                    status: r.get("status").and_then(Value::as_str).map(String::from),
+                    health: r
+                        .pointer("/health/status")
+                        .and_then(Value::as_str)
+                        .map(String::from),
+                })
+            })
+            .collect(),
+    )
 }
 
 /// The exact named managed registration in the requested visibility, or `None` — the
@@ -1002,11 +1390,36 @@ pub struct RegistrationStatus {
 /// SAME allow-list [`filter`] applies to the list). A legacy registration may lack the
 /// logical application label; managed and project it may not lack. On ANY no-match there
 /// is `None`: no facts, no follow-up, no unfiltered fallback that could dig out a lookalike.
+///
+/// The STRICT form every write path and stream is verified by (WI-1158): the managed
+/// label is always demanded here, whatever a read scope says. The scope-aware check is
+/// [`named_visible_registration`]; this wrapper pins the label demand to it, so the
+/// reads that must never widen keep one implementation.
 pub(crate) fn named_managed_registration(
     kube: &dyn Kube,
     name: &str,
     project: &str,
     all_projects: bool,
+    cancel: &CancellationToken,
+) -> CoreResult<Option<Value>> {
+    named_visible_registration(kube, name, project, all_projects, false, cancel)
+}
+
+/// [`named_managed_registration`]'s scope-aware body (WI-1158): the same exact-name
+/// GET and the same project allow-list, but the LABEL demand follows the requested
+/// read scope — with `all_managed` set (the CLI's `--all-managed`, the list scope
+/// that surfaces raw apps), a registration without the apprafter-managed label is as
+/// visible as one with it, and READS as its own read-only details: an unlabelled row
+/// the list answered is never a `Missing`, and never silently upgraded to managed.
+/// With `all_managed` clear the demand is unchanged — the default read stays strict.
+/// The AppProject allow-list and the object-name checks are identical in both modes;
+/// nothing here touches a write (every write keeps [`named_managed_registration`]).
+pub(crate) fn named_visible_registration(
+    kube: &dyn Kube,
+    name: &str,
+    project: &str,
+    all_projects: bool,
+    all_managed: bool,
     cancel: &CancellationToken,
 ) -> CoreResult<Option<Value>> {
     let name = name.trim();
@@ -1024,9 +1437,10 @@ pub(crate) fn named_managed_registration(
     let Some(app) = app else {
         return Ok(None);
     };
+    let managed = string_at(&app, "/metadata/labels/apprafter.io~1managed-by").as_deref()
+        == Some(MANAGED_LABEL_VALUE);
     if string_at(&app, "/metadata/name").as_deref() != Some(name)
-        || string_at(&app, "/metadata/labels/apprafter.io~1managed-by").as_deref()
-            != Some(MANAGED_LABEL_VALUE)
+        || (!all_managed && !managed)
         || filter(std::slice::from_ref(&app), project, all_projects).is_empty()
     {
         return Ok(None);
@@ -1039,26 +1453,13 @@ pub(crate) fn named_managed_registration(
 /// never a suffix split off a hyphenated name, and never re-asked as an unfiltered list
 /// when the exact object is not there.
 ///
-/// The caller's name is canonicalised (trimmed) and validated BEFORE the cluster is asked:
-/// a blank name is no registration, and neither is a name that cannot be a Kubernetes
-/// object name ([`is_dns_subdomain`]) — neither issues any read at all. The answer becomes
-/// [`NamedRegistration::Found`] only when the object the get answered IS the requested
-/// VISIBLE registration — its own `metadata.name`, the apprafter-managed label the visible
-/// rows are scoped by, and an AppProject inside the requested visibility, the SAME
-/// allow-list [`filter`] applies to the list. A legacy registration may lack the logical
-/// application label; managed and project it may not lack. On ANY no-match the read
-/// reveals no facts and issues no follow-up: [`NamedRegistration::Missing`], no sibling
-/// list, no unfiltered fallback that could dig out a lookalike.
-///
-/// When the primary IS valid and carries a logical application label, ONE scoped sibling
-/// read follows ([`REGISTRATIONS_MANAGED`] + [`filter`], matched by the label, the
-/// selected registration excluded by name). A refused or unanswerable sibling list does
-/// NOT discard the primary: [`SiblingFacts::Unavailable`] carries the classified kind,
-/// distinct from a listed-but-empty scope. A CANCELLED sibling list is still the read's
-/// error — cancellation propagates, never into a made-up fact. No mutation, no third
-/// kind: two reads at most. This read does NOT descend into a workload — its answer's
-/// `selected` is [`SelectedWorkload::NotRequested`]; the composed drill-in is
-/// [`registration_status_with`].
+/// The strict read the default scope runs (WI-1158): the caller's name is canonicalised
+/// (trimmed) and validated BEFORE the cluster is asked ([`is_dns_subdomain`]), and the
+/// answer becomes [`NamedRegistration::Found`] only when the object the get answered IS
+/// the requested VISIBLE registration — its own `metadata.name`, the apprafter-managed
+/// label, and an AppProject inside the requested visibility (the SAME allow-list
+/// [`filter`] applies to the list). Delegates to [`registration_with_scope`] with the
+/// managed-label demand pinned on; see there for the rest.
 pub fn registration_with(
     kube: &dyn Kube,
     name: &str,
@@ -1066,18 +1467,77 @@ pub fn registration_with(
     all_projects: bool,
     cancel: &CancellationToken,
 ) -> CoreResult<NamedRegistration> {
-    let Some(app) = named_managed_registration(kube, name, project, all_projects, cancel)? else {
+    registration_with_scope(
+        kube,
+        name,
+        &AppListScope::new(project, all_projects, false),
+        cancel,
+    )
+}
+
+/// The scope's selected-registration read (WI-1158): the drill-in a list row opens,
+/// under the SAME visibility the list was read with — the exact object check and the
+/// sibling list both follow the scope's project filter and label scope, so a page can
+/// never answer for another scope's rows.
+///
+/// The caller's name is canonicalised and validated BEFORE the cluster is asked
+/// ([`is_dns_subdomain`]); the exact object in Argo CD's namespace is GET'd, and it
+/// becomes [`NamedRegistration::Found`] only when the object the get answered IS the
+/// requested VISIBLE registration — its own `metadata.name`, an AppProject inside the
+/// scope's allow-list ([`filter`]), and the label the scope demands:
+/// [`named_visible_registration`] requires the apprafter-managed label UNLESS the
+/// scope dropped it (`all_managed`) — a raw app the wider list answered READS as its
+/// own read-only details, never a `Missing` merely for lacking the label, and never
+/// silently upgraded to managed. On ANY no-match the read reveals no facts and issues
+/// no follow-up: [`NamedRegistration::Missing`], no sibling list, no unfiltered
+/// fallback that could dig out a lookalike.
+///
+/// When the primary IS valid and carries a logical application label, ONE scoped
+/// sibling read follows — the scope's OWN registration list ([`registrations`], managed
+/// or all-managed as the list the rows came from) + [`filter`], matched by the label,
+/// the selected registration excluded by name: exact name/project/label filtering for
+/// siblings, exactly the list's rule. A refused or unanswerable sibling list does NOT
+/// discard the primary: [`SiblingFacts::Unavailable`] carries the classified kind. A
+/// CANCELLED sibling list is still the read's error. No mutation, no third kind: two
+/// reads at most. The answer also carries [`RegistrationStatus::operations_eligible`] —
+/// whether THIS registration answers to the default visibility every existing write
+/// verifies — computed from the read object, never from the scope. This read does NOT
+/// descend into a workload; the composed drill-in is [`registration_status_with_scope`].
+pub fn registration_with_scope(
+    kube: &dyn Kube,
+    name: &str,
+    scope: &AppListScope,
+    cancel: &CancellationToken,
+) -> CoreResult<NamedRegistration> {
+    let Some(app) = named_visible_registration(
+        kube,
+        name,
+        &scope.project,
+        scope.all_projects,
+        scope.all_managed,
+        cancel,
+    )?
+    else {
         return Ok(NamedRegistration::Missing);
     };
     let application = string_at(&app, "/metadata/labels/apprafter.io~1application");
+    // The row's eligibility to use the existing operations (WI-1158), straight off the
+    // read object: the apprafter-managed label AND the default AppProject — the exact
+    // visibility every write path verifies. A wider read scope never widens this, and
+    // a narrower-looking row (a raw app) is read-only, not refused.
+    let operations_eligible = string_at(&app, "/metadata/labels/apprafter.io~1managed-by")
+        .as_deref()
+        == Some(MANAGED_LABEL_VALUE)
+        && !filter(std::slice::from_ref(&app), DEFAULT_PROJECT, false).is_empty();
     let siblings = match &application {
-        // The OTHER registrations of the same logical application, from the same managed,
-        // project-scoped list the rows the reader picked from were rendered from. The
+        // The OTHER registrations of the same logical application, from the SAME list
+        // scope the rows the reader picked from were rendered from — the scope's own
+        // managed-or-all list and project filter, never a different visibility's. The
         // selected registration is already `row`; its exact name is its identity here,
         // as it is everywhere in this read.
-        Some(label) => match kube.list(&REGISTRATIONS_MANAGED, cancel) {
+        Some(label) => match kube.list(registrations(scope.all_managed), cancel) {
             Ok(items) => SiblingFacts::Listed {
-                rows: filter(&items, project, all_projects)
+                rows: filter(&items, &scope.project, scope.all_projects)
                     .into_iter()
                     .filter(|sibling| {
                         string_at(sibling, "/metadata/labels/apprafter.io~1application").as_deref()
@@ -1103,6 +1563,7 @@ pub fn registration_with(
             row: row(&app),
             application,
             workloads: workload_refs(&app),
+            operations_eligible,
             siblings,
             // The same GET's two revisions, projected as the two distinct facts they are
             // (WI-1120): what the registration requests, and what Argo CD last synced —
@@ -1112,6 +1573,18 @@ pub fn registration_with(
                 .and_then(|rev| honest_ref(&rev)),
             sync_revision: string_at(&app, "/status/sync/revision")
                 .and_then(|rev| honest_ref(&rev)),
+            // The same GET's own diagnostics (WI-1157), projected beside the fold — the
+            // registration's project and source directory, its own Argo CD health
+            // (distinct from the row's workload verdict above), its conditions with the
+            // messages' line structure kept, its last three deployments newest-first and
+            // its tracked resource rows. No added read: all of it was in the object the
+            // exact get already answered, and absent stays absent.
+            project: string_at(&app, "/spec/project"),
+            source_path: string_at(&app, "/spec/source/path"),
+            argo_health: string_at(&app, "/status/health/status"),
+            conditions: argo_conditions(&app),
+            history: registration_history(&app),
+            resources: tracked_resource_rows(&app),
             selected: SelectedWorkload::NotRequested,
         }),
     })
@@ -1334,13 +1807,15 @@ pub fn workload_pods_with(
 /// workload pick; the namespaces and refs are always the cluster's own answers, never the
 /// UI's.
 ///
-/// Which workload the child reads descend into is [`selected_child`]'s decision: the
-/// picked name, else the bundle's unique workload — and a CHOOSER or an unknown/
-/// unusable identity triggers NO child read at all. When a workload IS selected, two
-/// INDEPENDENT reads run: the exact inner `application.apprafter.io` CR
-/// ([`CrFacts`]) and its pods ([`PodFacts`]) — a failure of either keeps the other's
-/// facts (partial facts), and only a CANCELLATION aborts the whole read, never a partial
-/// success.
+/// The strict, default-scope form (WI-1158): the managed-label demand stays on and the
+/// sibling list stays the managed one — delegating to [`registration_status_with_scope`]
+/// with the label demand pinned off. Which workload the child reads descend into is
+/// [`selected_child`]'s decision: the picked name, else the bundle's unique workload —
+/// and a CHOOSER or an unknown/unusable identity triggers NO child read at all. When a
+/// workload IS selected, two INDEPENDENT reads run: the exact inner
+/// `application.apprafter.io` CR ([`CrFacts`]) and its pods ([`PodFacts`]) — a failure
+/// of either keeps the other's facts (partial facts), and only a CANCELLATION aborts
+/// the whole read, never a partial success.
 pub fn registration_status_with(
     kube: &dyn Kube,
     name: &str,
@@ -1349,8 +1824,32 @@ pub fn registration_status_with(
     all_projects: bool,
     cancel: &CancellationToken,
 ) -> CoreResult<NamedRegistration> {
+    registration_status_with_scope(
+        kube,
+        name,
+        workload,
+        &AppListScope::new(project, all_projects, false),
+        cancel,
+    )
+}
+
+/// [`registration_status_with`]'s scope-aware body (WI-1158): the whole composed
+/// drill-in — primary, siblings, child reads — under the read scope the list answered
+/// with ([`registration_with_scope`]: the exact object check and the sibling list both
+/// follow the scope's project filter and label scope), with the child-read descent
+/// unchanged. An unmanaged row the `all_managed` list answered drills into its own
+/// read-only details here; the answer's [`RegistrationStatus::operations_eligible`]
+/// says whether the existing operations apply, and nothing about the child reads (a
+/// CR read and a pod list, both reads) depends on it.
+pub fn registration_status_with_scope(
+    kube: &dyn Kube,
+    name: &str,
+    workload: Option<&str>,
+    scope: &AppListScope,
+    cancel: &CancellationToken,
+) -> CoreResult<NamedRegistration> {
     let NamedRegistration::Found { mut status } =
-        registration_with(kube, name, project, all_projects, cancel)?
+        registration_with_scope(kube, name, scope, cancel)?
     else {
         return Ok(NamedRegistration::Missing);
     };
@@ -2413,6 +2912,15 @@ pub mod register;
 // own hunk beside `manifest_source` so it reviews and merges separately.
 pub mod validate;
 
+// D.6 (WI-1158): the Applications list's READ scope — the typed
+// project/all-projects/managed-label visibility both clients carry, canonical
+// (one spelling per visibility), with the one list read and one drill-in
+// status read the scope names. Read scope only: no write path re-scopes.
+// Kept as its own hunk so it reviews and merges separately.
+pub mod list_scope;
+
+pub use list_scope::{AppListScope, DEFAULT_PROJECT};
+
 /// The registration's second slice (WI-1077): the prepare-only check — the collision
 /// GET and the confirmed-mode credential coverage — beside the proposal it checks, and
 /// the shared coverage predicates the CLI's `repo creds` policy moved here for. The
@@ -2447,6 +2955,10 @@ mod register_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "apps/list_scope_tests.rs"]
+mod list_scope_tests;
 
 // D.6 Add-source (WI-1076): the selected-checkout facts behind the Add
 // wizard's source/revision/path suggestions — the CLI's and Desktop's one

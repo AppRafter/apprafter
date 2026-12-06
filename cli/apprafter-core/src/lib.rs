@@ -59,6 +59,11 @@ pub mod op;
 pub mod platform;
 pub mod process;
 pub mod provider;
+// The ONE bounded fail-closed secret-redaction primitive (WI-1157): moved here from the
+// notifier's crate-private module so the notifier's message heads and the registration
+// diagnostics crossing IPC are redacted by the same code. Base `redact` keeps the
+// notifier's frozen pipeline; `redact_diagnostic` adds the signed-query cut.
+pub mod redact;
 pub mod report;
 pub mod rollup;
 pub mod runtime;

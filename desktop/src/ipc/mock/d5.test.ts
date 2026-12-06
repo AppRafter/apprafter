@@ -137,7 +137,7 @@ describe('the app list (D.6, WI-1053)', () => {
   test('answers the demo registrations per target, and a managed-nothing target an empty list', async () => {
     installMockIpc({ opDelayMs: 0 });
     await api.unlock();
-    const rows = await api.appList('prod-eu', 21);
+    const rows = await api.appList('prod-eu', undefined, undefined, undefined, 21);
     expect(rows.reach).toEqual({ status: 'reached' });
     expect(rows.report).toHaveLength(3);
     // An agreeing bundle: the fold says so, word for word the cluster's own.
@@ -172,10 +172,10 @@ describe('the app list (D.6, WI-1053)', () => {
     expect(rows.at).toBe(1_700_000_000_000);
     // A target the demo cluster manages no registrations for: the healthy empty
     // list is [], never null standing in for it.
-    expect(await api.appList('staging', 22)).toMatchObject({ report: [] });
+    expect(await api.appList('staging', undefined, undefined, undefined, 22)).toMatchObject({ report: [] });
     // A second read is the table cloned, not the mock's own rows: mutating an
     // answer cannot corrupt the next one.
-    const again = await api.appList('prod-eu', 23);
+    const again = await api.appList('prod-eu', undefined, undefined, undefined, 23);
     expect(again.report).toHaveLength(3);
     expect(again.report).not.toBe(rows.report);
   });
@@ -183,7 +183,7 @@ describe('the app list (D.6, WI-1053)', () => {
   test('an unknown target answers the store refusal as a FAILED read, never a rejection', async () => {
     installMockIpc({ opDelayMs: 0 });
     await api.unlock();
-    const envelope = await api.appList('ghost', 24);
+    const envelope = await api.appList('ghost', undefined, undefined, undefined, 24);
     expect(envelope.report).toBeNull();
     expect(envelope.reach).toMatchObject({
       status: 'failed',
@@ -194,7 +194,7 @@ describe('the app list (D.6, WI-1053)', () => {
   test('read_cancel trips the page read while it is in flight, with Rust’s cancelled error', async () => {
     installMockIpc({ opDelayMs: 0, holdReads: ['apps'] });
     await api.unlock();
-    const pending = api.appList('prod-eu', 25);
+    const pending = api.appList('prod-eu', undefined, undefined, undefined, 25);
     await api.readCancel(25);
     const error = await refused(() => pending);
     expect(error.error.code).toBe('apprafter::op::cancelled');
@@ -205,20 +205,20 @@ describe('the app list (D.6, WI-1053)', () => {
     installMockIpc({ opDelayMs: 0 });
     await api.unlock();
     // Same tick: the first read still owns id 26 when the second asks for it.
-    const first = api.appList('prod-eu', 26);
-    const second = refused(() => api.appList('staging', 26));
+    const first = api.appList('prod-eu', undefined, undefined, undefined, 26);
+    const second = refused(() => api.appList('staging', undefined, undefined, undefined, 26));
     expect(await first).toMatchObject({ reach: { status: 'reached' }, report: expect.any(Array) });
     const error = await second;
     expect(error.error.code).toBe('apprafter::desktop::internal');
     expect(error.error.message).toContain('read 26 is already running');
     // The ended read freed its id: a fresh one owns it now.
-    expect(await api.appList('staging', 26)).toMatchObject({ report: [] });
+    expect(await api.appList('staging', undefined, undefined, undefined, 26)).toMatchObject({ report: [] });
   });
 
   test('the shell’s lock cancels the page’s reads, the app list included', async () => {
     installMockIpc({ opDelayMs: 0, holdReads: ['apps'] });
     await api.unlock();
-    const pending = api.appList('prod-eu', 27);
+    const pending = api.appList('prod-eu', undefined, undefined, undefined, 27);
     await api.lockNow();
     const error = await refused(() => pending);
     expect(error.error.code).toBe('apprafter::op::cancelled');
@@ -226,11 +226,85 @@ describe('the app list (D.6, WI-1053)', () => {
   });
 });
 
+describe('the app list scope (WI-1158)', () => {
+  test('the default scope answers the base rows; each wider scope answers only its own extras', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    // The default: exactly what the page always read.
+    const base = await api.appList('prod-eu', undefined, undefined, undefined, 61);
+    expect(base.report?.map((row) => row.name)).toEqual(['web-prod', 'api-prod', 'docs-prod']);
+    // Include unmanaged: the raw app arrives (and only through this scope).
+    const unmanaged = await api.appList('prod-eu', undefined, undefined, true, 62);
+    expect(unmanaged.report?.map((row) => row.name)).toEqual([
+      'web-prod',
+      'api-prod',
+      'docs-prod',
+      'helm-web',
+    ]);
+    // All-projects: the managed other-project row arrives (and only through a scope
+    // that drops the project filter or names its project).
+    const all = await api.appList('prod-eu', undefined, true, undefined, 63);
+    expect(all.report?.map((row) => row.name)).toEqual([
+      'web-prod',
+      'api-prod',
+      'docs-prod',
+      'ops-prod',
+    ]);
+    const ops = await api.appList('prod-eu', 'ops', undefined, undefined, 64);
+    expect(ops.report?.map((row) => row.name)).toEqual(['ops-prod']);
+  });
+
+  test('a mistyped scope selector refuses as its arguments, before any read exists', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    await expect(
+      api.appList('prod-eu', undefined, 'yes' as unknown as boolean, undefined, 65),
+    ).rejects.toMatchObject({
+      error: {
+        code: null,
+        message: 'invalid args "allProjects": an all-projects flag or nothing is required',
+      },
+    });
+  });
+
+  test('the drill-in follows the scope: wider rows read read-only, invisible ones are missing', async () => {
+    installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
+    // An unmanaged row is NOT visible to the strict scope's drill-in…
+    expect(await api.appStatus('prod-eu', 'helm-web', null, undefined, undefined, undefined, 66))
+      .toMatchObject({ report: { registration: 'missing' } });
+    // …but under the scope that surfaced it, it READS as its own read-only details:
+    // no label, no sibling scope, and `operationsEligible` false — never an upgrade.
+    expect(
+      await api.appStatus('prod-eu', 'helm-web', null, undefined, undefined, true, 67),
+    ).toMatchObject({
+      report: {
+        registration: 'found',
+        status: {
+          application: null,
+          operationsEligible: false,
+          siblings: { siblings: 'unlabelled' },
+        },
+      },
+    });
+    // A managed other-project row reads whole under its own project, still not
+    // operation-eligible; the actionable `apps` row stays eligible under the wider scope.
+    expect(await api.appStatus('prod-eu', 'ops-prod', null, 'ops', undefined, undefined, 68))
+      .toMatchObject({
+        report: { registration: 'found', status: { operationsEligible: false } },
+      });
+    expect(await api.appStatus('prod-eu', 'web-prod', null, undefined, undefined, true, 69))
+      .toMatchObject({
+        report: { registration: 'found', status: { operationsEligible: true } },
+      });
+  });
+});
+
 describe('the app status (D.6, WI-1057)', () => {
   test('answers a list row opened whole, and no pick on two workloads a chooser', async () => {
     installMockIpc({ opDelayMs: 0 });
     await api.unlock();
-    const envelope = await api.appStatus('prod-eu', 'web-prod', null, 41);
+    const envelope = await api.appStatus('prod-eu', 'web-prod', null, undefined, undefined, undefined, 41);
     expect(envelope.reach).toEqual({ status: 'reached' });
     expect(envelope.at).toBe(1_700_000_000_000);
     const report = foundReport(envelope);
@@ -263,7 +337,7 @@ describe('the app status (D.6, WI-1057)', () => {
   test('descends into the picked workload, and the empty pod list is a fact', async () => {
     installMockIpc({ opDelayMs: 0 });
     await api.unlock();
-    const web = await api.appStatus('prod-eu', 'web-prod', 'web', 42);
+    const web = await api.appStatus('prod-eu', 'web-prod', 'web', undefined, undefined, undefined, 42);
     expect(foundReport(web).status.selected).toEqual({
       selected: 'read',
       detail: {
@@ -294,7 +368,7 @@ describe('the app status (D.6, WI-1057)', () => {
     });
     // The worker's selector matched nothing in its namespace: the honest EMPTY
     // list is a fact, never a failure and never a fabricated pod.
-    const worker = await api.appStatus('prod-eu', 'web-prod', 'web-worker', 43);
+    const worker = await api.appStatus('prod-eu', 'web-prod', 'web-worker', undefined, undefined, undefined, 43);
     expect(foundReport(worker).status.selected).toEqual({
       selected: 'read',
       detail: {
@@ -304,7 +378,7 @@ describe('the app status (D.6, WI-1057)', () => {
       },
     });
     // The api bundle's crash-looping container, the kubelet's own words.
-    const apiRead = await api.appStatus('prod-eu', 'api-prod', 'api', 44);
+    const apiRead = await api.appStatus('prod-eu', 'api-prod', 'api', undefined, undefined, undefined, 44);
     expect(foundReport(apiRead).status.selected).toMatchObject({
       selected: 'read',
       detail: {
@@ -332,7 +406,7 @@ describe('the app status (D.6, WI-1057)', () => {
     await api.unlock();
     // The legacy unlabelled registration, nothing synced: no child read, no
     // sibling scope, the application label absent.
-    const docs = await api.appStatus('prod-eu', 'docs-prod', null, 45);
+    const docs = await api.appStatus('prod-eu', 'docs-prod', null, undefined, undefined, undefined, 45);
     expect(docs.report).toEqual({
       registration: 'found',
       status: {
@@ -347,13 +421,14 @@ describe('the app status (D.6, WI-1057)', () => {
         },
         application: null,
         workloads: [],
+        operationsEligible: true,
         siblings: { siblings: 'unlabelled' },
         selected: { selected: 'not_asked', why: { why: 'not_synced' } },
       },
     });
     // A pick the registration does not deploy: the typed unknown, carrying what
     // it DOES deploy.
-    const typos = await api.appStatus('prod-eu', 'web-prod', 'typo-workload', 46);
+    const typos = await api.appStatus('prod-eu', 'web-prod', 'typo-workload', undefined, undefined, undefined, 46);
     expect(foundReport(typos).status.selected).toEqual({
       selected: 'not_asked',
       why: {
@@ -367,12 +442,12 @@ describe('the app status (D.6, WI-1057)', () => {
   test('a registration the target does not hold answers missing as a reached report', async () => {
     installMockIpc({ opDelayMs: 0 });
     await api.unlock();
-    const envelope = await api.appStatus('prod-eu', 'ghost-app', null, 47);
+    const envelope = await api.appStatus('prod-eu', 'ghost-app', null, undefined, undefined, undefined, 47);
     expect(envelope.reach).toEqual({ status: 'reached' });
     expect(envelope.report).toEqual({ registration: 'missing' });
     expect(envelope.at).toBe(1_700_000_000_000);
     // An unknown target is the store's own refusal, as for every read.
-    const ghost = await api.appStatus('ghost', 'web-prod', null, 48);
+    const ghost = await api.appStatus('ghost', 'web-prod', null, undefined, undefined, undefined, 48);
     expect(ghost.report).toBeNull();
     expect(ghost.reach).toMatchObject({
       status: 'failed',
@@ -387,12 +462,12 @@ describe('the app status (D.6, WI-1057)', () => {
     // arguments, before any read exists — no trace entry, no pending id, nothing
     // reserved.
     await expect(
-      api.appStatus('prod-eu', 'web-prod', 7 as unknown as string, 49),
+      api.appStatus('prod-eu', 'web-prod', 7 as unknown as string, undefined, undefined, undefined, 49),
     ).rejects.toMatchObject({ command: 'app_status' });
     expect(mockD5State().trace.filter((entry) => entry.kind === 'app-status')).toEqual([]);
     expect(mockD5State().pendingReads.size).toBe(0);
     // The well-formed read with the same id works — nothing was reserved.
-    const envelope = await api.appStatus('prod-eu', 'web-prod', null, 49);
+    const envelope = await api.appStatus('prod-eu', 'web-prod', null, undefined, undefined, undefined, 49);
     expect(envelope.report?.registration).toBe('found');
     expect(mockD5State().trace).toContainEqual({ kind: 'app-status', id: '49' });
   });
@@ -400,7 +475,7 @@ describe('the app status (D.6, WI-1057)', () => {
   test('a blank name is a shape the command runs: Core’s typed missing, reached', async () => {
     installMockIpc({ opDelayMs: 0 });
     await api.unlock();
-    const blank = await api.appStatus('prod-eu', '', null, 52);
+    const blank = await api.appStatus('prod-eu', '', null, undefined, undefined, undefined, 52);
     expect(blank).toEqual({
       reach: { status: 'reached' },
       report: { registration: 'missing' },
@@ -411,13 +486,13 @@ describe('the app status (D.6, WI-1057)', () => {
   test('read_cancel trips the held app status read, and the lock cancels it too', async () => {
     installMockIpc({ opDelayMs: 0, holdReads: ['app-status'] });
     await api.unlock();
-    const pending = api.appStatus('prod-eu', 'web-prod', 'web', 50);
+    const pending = api.appStatus('prod-eu', 'web-prod', 'web', undefined, undefined, undefined, 50);
     await api.readCancel(50);
     const error = await refused(() => pending);
     expect(error.error.code).toBe('apprafter::op::cancelled');
     expect(mockD5State().pendingReads.has(50)).toBe(false);
     // The lock's sweep is the same machinery: every in-flight read goes.
-    const held = api.appStatus('prod-eu', 'web-prod', 'web', 51);
+    const held = api.appStatus('prod-eu', 'web-prod', 'web', undefined, undefined, undefined, 51);
     await api.lockNow();
     const locked = await refused(() => held);
     expect(locked.error.code).toBe('apprafter::op::cancelled');
@@ -2218,7 +2293,7 @@ describe('the application unpin prepare (D.6, WI-1123)', () => {
 
   /** The WI-1120 readback of the demo workload's CR facts. */
   const crFacts = async () => {
-    const envelope = await api.appStatus('prod-eu', 'api-prod', 'api', 901);
+    const envelope = await api.appStatus('prod-eu', 'api-prod', 'api', undefined, undefined, undefined, 901);
     const { report } = envelope;
     if (report?.registration !== 'found')
       throw new Error(`expected the found registration: ${JSON.stringify(report)}`);
@@ -2282,7 +2357,7 @@ describe('the application unpin prepare (D.6, WI-1123)', () => {
     });
     // The OTHER children were never touched: the measured-unpinned
     // `api-worker` keeps its own fact.
-    const worker = await api.appStatus('prod-eu', 'api-prod', 'api-worker', 902);
+    const worker = await api.appStatus('prod-eu', 'api-prod', 'api-worker', undefined, undefined, undefined, 902);
     const workerReport = foundReport(worker);
     if (workerReport.status.selected.selected !== 'read') {
       throw new Error(
@@ -2482,7 +2557,7 @@ describe('the application unpin prepare (D.6, WI-1123)', () => {
       reference: 'ghcr.io/apprafter-demo/api@sha256:5f8a1c4e7b0d3f6a9c2e5b18d4f7a0c3e6b9d2f5',
     });
     // And the neighbour child never moved: measured-unpinned throughout.
-    const worker = await api.appStatus('prod-eu', 'api-prod', 'api-worker', 903);
+    const worker = await api.appStatus('prod-eu', 'api-prod', 'api-worker', undefined, undefined, undefined, 903);
     const workerReport = foundReport(worker);
     if (workerReport.status.selected.selected !== 'read') {
       throw new Error(

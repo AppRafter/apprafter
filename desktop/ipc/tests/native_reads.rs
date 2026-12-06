@@ -43,7 +43,9 @@ use std::thread;
 use std::time::Duration;
 
 use apprafter_core::apps::source::{CheckoutSource, SourceUnavailable};
-use apprafter_core::apps::{AppListRow, Health, NamedRegistration, RegistrationStatus};
+use apprafter_core::apps::{
+    AppListRow, AppListScope, Health, NamedRegistration, RegistrationStatus,
+};
 use apprafter_core::cancel::CancellationToken;
 use apprafter_core::context::Context;
 use apprafter_core::error::CoreError;
@@ -126,7 +128,7 @@ fn answer_of(kind: ReadKind) -> ReadAnswer {
         ReadKind::Platform => ReadAnswer::Platform(Box::new(
             fixture_report::platform(PlatformCase::Stack, fixed_now()).expect("a fixture report"),
         )),
-        ReadKind::Apps => ReadAnswer::Apps(Vec::new()),
+        ReadKind::Apps { scope: _ } => ReadAnswer::Apps(Vec::new()),
         // A Missing answer IS a reached answer (WI-1057): the exact get answered,
         // nothing there. The selectors' own echo lives in the dedicated tests'
         // fixture; this shared one only needs one honest answer per call.
@@ -413,12 +415,24 @@ fn echo_status(registration: &str) -> RegistrationStatus {
             health: Health::Registration { status: None },
         },
         application: Some(registration.to_string()),
+        // WI-1158: the echo's row answers to the default visibility — a found echo is
+        // the eligible fact unless a test overrides it, and the field is part of the
+        // answer's identity.
+        operations_eligible: true,
         workloads: Vec::new(),
         siblings: apprafter_core::apps::SiblingFacts::Unlabelled,
         // The echo carries none of the WI-1120 readback facts — the literals stay the
         // old answer's shape, absent facts unavailable.
         target_revision: None,
         sync_revision: None,
+        // WI-1157: the registration's own diagnostics ride only where a read carries
+        // them — this echo predates them, so they stay absent, never measured-empty.
+        project: None,
+        source_path: None,
+        argo_health: None,
+        conditions: None,
+        history: None,
+        resources: None,
         selected: apprafter_core::apps::SelectedWorkload::NotRequested,
     }
 }
@@ -692,6 +706,7 @@ fn an_app_status_s_identical_selectors_share_one_read_and_its_answer() {
     let kind = || ReadKind::AppStatus {
         registration: "web-prod".into(),
         workload: Some("web".into()),
+        scope: AppListScope::default(),
     };
     let a = registry.join("prod", kind()).expect("admission is open");
     let b = registry.join("prod", kind()).expect("admission is open");
@@ -724,6 +739,7 @@ fn two_registrations_on_one_target_never_share_a_read_or_its_answer() {
             ReadKind::AppStatus {
                 registration: "web-prod".into(),
                 workload: None,
+                scope: AppListScope::default(),
             },
         )
         .expect("admission is open");
@@ -733,6 +749,7 @@ fn two_registrations_on_one_target_never_share_a_read_or_its_answer() {
             ReadKind::AppStatus {
                 registration: "api-prod".into(),
                 workload: None,
+                scope: AppListScope::default(),
             },
         )
         .expect("admission is open");
@@ -781,6 +798,7 @@ fn two_workload_picks_on_one_registration_never_share_a_read_or_its_answer() {
                     ReadKind::AppStatus {
                         registration: "web-prod".into(),
                         workload: Some(workload.to_string()),
+                        scope: AppListScope::default(),
                     },
                 )
                 .expect("admission is open"),
@@ -813,6 +831,7 @@ fn cancelling_one_consumer_of_a_shared_app_status_leaves_the_other_alive() {
     let kind = ReadKind::AppStatus {
         registration: "web-prod".into(),
         workload: None,
+        scope: AppListScope::default(),
     };
     let a = registry
         .join("prod", kind.clone())
@@ -830,6 +849,109 @@ fn cancelling_one_consumer_of_a_shared_app_status_leaves_the_other_alive() {
     assert_eq!(echoed_registration(&answer), "web-prod", "{answer:?}");
     assert_eq!(script.count(), 1, "one underlying read throughout");
     drop(b);
+}
+
+// WI-1158: the Applications reads' READ scope is part of the coalescing key — identical
+// scopes share one run and its one answer; different scopes on one target never share a
+// run, and a consumer only ever receives its own scope's answer.
+
+#[test]
+fn two_app_list_consumers_of_one_scope_share_one_read() {
+    let script = Arc::new(Script::default());
+    let (dispatcher, gate) = gated(script.clone());
+    let registry = Registry::new(dispatcher);
+    let kind = || ReadKind::Apps {
+        scope: AppListScope::default(),
+    };
+    let a = registry.join("prod", kind()).expect("admission is open");
+    let b = registry.join("prod", kind()).expect("admission is open");
+    script.await_calls(1);
+    assert_eq!(script.count(), 1, "one underlying read for both consumers");
+    gate.open();
+    let (Answer::Made(Outcome::Made(Ok(left))), Answer::Made(Outcome::Made(Ok(right)))) =
+        (a.wait(), b.wait())
+    else {
+        panic!("both consumers receive the read's own answer");
+    };
+    assert_eq!(left, right, "one answer, shared");
+    drop(a);
+    drop(b);
+}
+
+#[test]
+fn two_app_list_scopes_on_one_target_never_share_a_read_or_its_answer() {
+    let script = Arc::new(Script::default());
+    let (dispatcher, gate) = gated(script.clone());
+    let registry = Registry::new(dispatcher);
+    // The scopes differ ONLY in the visibility — same target — and every scope that
+    // changes the answer changes the read: overlapping, never coalesced, never
+    // exchanged.
+    let scopes = [
+        AppListScope::default(),
+        AppListScope::new("apps", false, true),
+        AppListScope::new("ops", true, false),
+    ];
+    let mut interests = Vec::new();
+    for scope in scopes.iter().cloned() {
+        interests.push(
+            registry
+                .join("prod", ReadKind::Apps { scope })
+                .expect("admission is open"),
+        );
+    }
+    script.await_calls(scopes.len());
+    assert_eq!(
+        script.count(),
+        scopes.len(),
+        "different scopes are different reads, even overlapped"
+    );
+    gate.open();
+    for interest in &interests {
+        let Answer::Made(Outcome::Made(Ok(ReadAnswer::Apps(rows)))) = interest.wait() else {
+            panic!("the scope's read answers");
+        };
+        assert!(
+            rows.is_empty(),
+            "this fixture answers the one honest empty list per scope"
+        );
+    }
+    drop(interests);
+}
+
+#[test]
+fn two_app_status_scopes_on_one_registration_never_share_a_read() {
+    let script = Arc::new(Script::default());
+    let (dispatcher, gate) = echo(script.clone());
+    let registry = Registry::new(dispatcher);
+    let strict = ReadKind::AppStatus {
+        registration: "web-prod".into(),
+        workload: None,
+        scope: AppListScope::default(),
+    };
+    let wider = ReadKind::AppStatus {
+        registration: "web-prod".into(),
+        workload: None,
+        scope: AppListScope::new("apps", false, true),
+    };
+    let a = registry.join("prod", strict).expect("admission is open");
+    let b = registry.join("prod", wider).expect("admission is open");
+    script.await_calls(2);
+    assert_eq!(
+        script.count(),
+        2,
+        "different scopes of one registration are different reads, even overlapped"
+    );
+    gate.open();
+    for interest in [a, b] {
+        let Answer::Made(Outcome::Made(Ok(answer))) = interest.wait() else {
+            panic!("the scope's drill-in answers");
+        };
+        assert_eq!(
+            echoed_registration(&answer),
+            "web-prod",
+            "every scope reads the asked registration"
+        );
+    }
 }
 
 #[test]

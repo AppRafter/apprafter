@@ -10,6 +10,14 @@
 // when reported, and the pods in the kubelet's own words (name, readiness out of its own
 // denominator, the waiting reason, the restart count).
 //
+// The registration's own Argo CD diagnostics (WI-1157) render beside those facts: the
+// AppProject and source directory, the registration's OWN health verdict beside the
+// child-health roll-up (two facts that can disagree, neither stands in for the other),
+// the conditions with every message's line structure kept (bounded and login-redacted
+// before the wire; a cut says so), the last three deployments newest-first, and the
+// tracked `status.resources[]` rows. Absent and measured-empty are two different facts
+// in all of them, and an answer predating a fact says so — nothing is invented.
+//
 // The read gates everything, as the list page does (B78): pending, rejected, the whole
 // ClusterReach, a reached `missing` (a no-match answer — never an error, never another
 // registration), a reached read with no report. Partial child facts stay partial: a refused
@@ -41,8 +49,11 @@ import type { NamedRegistration } from '../../ipc/generated/NamedRegistration';
 import type { NoPodRead } from '../../ipc/generated/NoPodRead';
 import type { PodFact } from '../../ipc/generated/PodFact';
 import type { PodFacts } from '../../ipc/generated/PodFacts';
+import type { RegistrationConditions } from '../../ipc/generated/RegistrationConditions';
+import type { RegistrationHistoryEntry } from '../../ipc/generated/RegistrationHistoryEntry';
 import type { RegistrationStatus } from '../../ipc/generated/RegistrationStatus';
 import type { SiblingFacts } from '../../ipc/generated/SiblingFacts';
+import type { TrackedResourceRow } from '../../ipc/generated/TrackedResourceRow';
 import type { UiError } from '../../ipc/generated/UiError';
 import type { WorkloadDetail } from '../../ipc/generated/WorkloadDetail';
 import type { WorkloadRef } from '../../ipc/generated/WorkloadRef';
@@ -141,6 +152,15 @@ export interface AppStatusScreenProps {
    * section exists at all: no dead action is advertised.
    */
   readonly unpin?: AppUnpinWiring;
+  /**
+   * The page is in the explicit read-only state (WI-1158): the registration's own
+   * answer says it sits outside the default visibility every existing write and stream
+   * operation verifies (an unmanaged or wrong-AppProject row the wider list scope
+   * surfaced). No write or stream section is advertised, and the page says so — the
+   * truthful state, never a dead control. The read itself (the facts, the workload
+   * drill-in, the siblings) is unaffected.
+   */
+  readonly readOnly?: boolean;
 }
 
 /** The CLI's classified why, as one honest phrase — no reclassification, no invention. */
@@ -234,6 +254,16 @@ const SIBLING_COLUMNS: readonly DataColumn<AppListRow>[] = [
   { id: 'env', header: 'Environment', cell: (row) => envCell(row) },
 ];
 
+/** The health WORD's one tone — the same mapping the list's `healthTone` draws from the
+ *  typed verdict, applied to the registration's own `status.health.status` word. A word
+ *  this build does not chart is neutral, never guessed. */
+function healthWordTone(word: string): Tone {
+  if (word === 'Healthy') return 'ok';
+  if (word === 'Degraded' || word === 'Missing') return 'err';
+  if (word === 'Progressing' || word === 'Suspended') return 'warn';
+  return 'neutral';
+}
+
 /** The typed `missing` answer: a reached no-match — said as such, nothing invented. */
 function Missing({ registration }: { registration: string }): ReactNode {
   return (
@@ -287,6 +317,156 @@ function Siblings({ siblings }: { siblings: SiblingFacts }): ReactNode {
         empty="The scope named no rows."
       />
     </>
+  );
+}
+
+/** The registration's OWN Argo CD conditions (WI-1157), line structure kept: the first
+ *  folded line rides the `<Type>:` line and the rest render as the block they are — the
+ *  failing-workload table, an interior blank and the remedy stay lines, never a folded
+ *  paragraph. The text was redacted and bounded before the wire, so a cut says so, and
+ *  a login or token in a quoted clone failure reads `[redacted]` — the secret never
+ *  crossed. Absent (`undefined`) is an answer that carried no conditions facts at all;
+ *  a present empty set is Argo CD reporting the set and finding none. Whole conditions
+ *  the set bound dropped are counted, and counted here — never silently shortened. */
+function Conditions({ conditions }: { conditions: RegistrationConditions | undefined }) {
+  if (conditions === undefined) {
+    return (
+      <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
+        This read carried no Argo CD conditions facts, so nothing is claimed here.
+      </p>
+    );
+  }
+  if (conditions.items.length === 0) {
+    return (
+      <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
+        Argo CD reported no conditions for this registration.
+      </p>
+    );
+  }
+  return (
+    <div style={{ display: 'grid', gap: 10 }}>
+      {conditions.items.map((cond) => (
+        <div
+          // A condition's identity: its own type and its own text. Two conditions with
+          // byte-identical text render twice either way — React accepts the repeated
+          // key, and no array index leaks into the identity.
+          key={`${cond.type}/${cond.lines.join('\u0000')}/${cond.truncated ? 't' : 'w'}`}
+          style={{ display: 'grid', gap: 4 }}
+        >
+          <p style={{ margin: 0 }} role="note">
+            {`${cond.type}: ${cond.lines[0] ?? ''}`}
+          </p>
+          {cond.lines.length > 1 && (
+            <pre
+              style={{
+                margin: 0,
+                whiteSpace: 'pre-wrap',
+                font: 'inherit',
+                color: 'var(--fg-faint)',
+                fontSize: 12,
+              }}
+            >
+              {cond.lines.slice(1).join('\n')}
+            </pre>
+          )}
+          {cond.truncated && (
+            <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
+              This condition was bounded before it crossed to the screen — the lines above are a
+              prefix. The full text stays in the cluster; `app status` prints it whole.
+            </p>
+          )}
+        </div>
+      ))}
+      {conditions.dropped > 0 && (
+        <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
+          {`${conditions.dropped} further condition${
+            conditions.dropped === 1 ? ' was' : 's were'
+          } dropped by the wire bound and ${conditions.dropped === 1 ? 'is' : 'are'} not shown here; \`app status\` prints the whole set.`}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/** The last three deployments, newest first (WI-1157) — the CLI's `Recent revisions` tail
+ *  as a table, each id/revision/deployed time the cluster's own words. Absent is an
+ *  answer that carried no history facts; an empty array is Argo CD reporting the list and
+ *  finding no deployments. */
+function RecentRevisions({ history }: { history: RegistrationHistoryEntry[] | undefined }) {
+  if (history === undefined) {
+    return (
+      <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
+        This read carried no sync-history facts, so nothing is claimed here.
+      </p>
+    );
+  }
+  if (history.length === 0) {
+    return (
+      <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
+        Argo CD reported no deployments in this registration’s sync history.
+      </p>
+    );
+  }
+  return (
+    <>
+      <DataTable<RegistrationHistoryEntry>
+        label="Recent revisions"
+        columns={[
+          { id: 'id', header: 'Id', cell: (e) => (e.id === undefined ? UNMEASURED : `#${e.id}`) },
+          { id: 'revision', header: 'Revision', cell: (e) => e.revision ?? UNMEASURED },
+          { id: 'deployed', header: 'Deployed', cell: (e) => e.deployedAt ?? UNMEASURED },
+        ]}
+        rows={history}
+        rowKey={(e) => `${e.id ?? '?'}/${e.revision ?? ''}/${e.deployedAt ?? ''}`}
+        sort={NO_SORT}
+        onSort={keepSort}
+        empty="The read named no deployments."
+      />
+      <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
+        Newest first, at most three. The revision is what that deployment synced — a past row is not
+        a rollback offer; the Rollback section owns that ask.
+      </p>
+    </>
+  );
+}
+
+/** The tracked `status.resources[]` rows (WI-1157) — the rows `app status --resources`
+ *  prints, as the cluster listed them: the bundle's AppRafter workloads beside any raw
+ *  tracked kind, each cell the cluster's own answer. Absent is an unsynced (or
+ *  predating-the-fact) answer; an empty array is measured-none. An entry Argo CD has not
+ *  health-checked shows the unmeasured marker, never an invented verdict. */
+function TrackedResources({ resources }: { resources: TrackedResourceRow[] | undefined }) {
+  if (resources === undefined) {
+    return (
+      <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
+        This read carried no tracked-resource facts — Argo CD has not reported `status.resources[]`
+        here.
+      </p>
+    );
+  }
+  if (resources.length === 0) {
+    return (
+      <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
+        Argo CD reported no tracked resources for this registration.
+      </p>
+    );
+  }
+  return (
+    <DataTable<TrackedResourceRow>
+      label="Tracked resources"
+      columns={[
+        { id: 'kind', header: 'Kind', cell: (r) => r.kind ?? UNMEASURED },
+        { id: 'name', header: 'Name', cell: (r) => r.name },
+        { id: 'namespace', header: 'Namespace', cell: (r) => r.namespace ?? UNMEASURED },
+        { id: 'status', header: 'Status', cell: (r) => r.status ?? UNMEASURED },
+        { id: 'health', header: 'Health', cell: (r) => r.health ?? UNMEASURED },
+      ]}
+      rows={resources}
+      rowKey={(r) => `${r.kind ?? '?'}/${r.name}/${r.namespace ?? ''}`}
+      sort={NO_SORT}
+      onSort={keepSort}
+      empty="The read named no tracked resources."
+    />
   );
 }
 
@@ -552,6 +732,11 @@ function Selected({
   }
 }
 
+/** Where a workload roll-up could exist and does not: the registration tracks no
+ *  AppRafter workload (or has not synced once), so there is no child verdict to fold —
+ *  said as the structural fact it is, never as an invented health word. */
+const NO_ROLLUP_WORDS = 'none — no tracked workload roll-up';
+
 /** The registration's whole typed answer: its facts, its siblings, its workloads, and the
  *  carried child read — each partial fact in its own place. The Logs section renders here
  *  alone: the registration was found, so `app logs` is usable (WI-1063). */
@@ -577,6 +762,13 @@ function Found({
   unpin: AppUnpinWiring | undefined;
 }): ReactNode {
   const { row, application, workloads, siblings, selected } = answer;
+  // The registration's own Argo CD verdict, with the one honest fallback: on a
+  // Health::Registration row the fold DID fall back to `status.health.status`, so for an
+  // answer predating `argoHealth` that field is the same fact — carried forward, never
+  // re-derived from a bundle that does not exist.
+  const argoHealth =
+    answer.argoHealth ??
+    (row.health.source === 'registration' ? (row.health.status ?? null) : null);
   const podNames =
     selected.selected === 'read' && selected.detail.pods.kind === 'listed'
       ? selected.detail.pods.pods
@@ -587,6 +779,11 @@ function Found({
     { fact: 'Registration', value: row.name ?? '?' },
     { fact: 'Environment', value: envCell(row) },
     { fact: 'Namespace', value: row.destinationNamespace ?? '?' },
+    // WI-1157: the AppProject the exact read enforced and the source directory Argo CD
+    // renders from — both from the same GET, both absent-able (an old answer or an
+    // unwritten spec field is the unmeasured marker, never a made-up default).
+    { fact: 'Project', value: answer.project ?? UNMEASURED },
+    { fact: 'Source path', value: answer.sourcePath ?? UNMEASURED },
     { fact: 'Workloads', value: row.workloads === null ? UNMEASURED : String(row.workloads) },
     { fact: 'Repo', value: row.repo ?? UNMEASURED },
     { fact: 'Sync', value: row.sync ?? 'Unknown' },
@@ -596,9 +793,23 @@ function Found({
     { fact: 'Requested Git revision', value: answer.targetRevision ?? UNMEASURED },
     { fact: 'Synced revision', value: answer.syncRevision ?? UNMEASURED },
     {
-      fact: 'Health',
-      value: healthWords(row.health),
-      tone: healthTone(row.health),
+      // WI-1157: the registration's OWN Argo CD verdict (`status.health.status`), held
+      // beside the workload fold below. An answer predating the fact, or a registration
+      // Argo CD has not health-checked, shows UNMEASURED — except on a Health::Registration
+      // row, where the old single fact IS the registration's own verdict by construction
+      // (the fold fell back to it), so it stays visible rather than going dark.
+      fact: 'Argo CD health',
+      value: argoHealth ?? UNMEASURED,
+      ...(argoHealth !== null && { tone: healthWordTone(argoHealth) }),
+    },
+    {
+      // WI-1157: the child-health roll-up, named as its own row. Where the bundle fold
+      // answered, its words are the list's own projection; where no fold exists (no
+      // tracked AppRafter workload), that structural fact is said — never folded into
+      // the Argo CD row above.
+      fact: 'Workload health',
+      value: row.health.source === 'bundle' ? healthWords(row.health) : NO_ROLLUP_WORDS,
+      ...(row.health.source === 'bundle' && { tone: healthTone(row.health) }),
     },
     {
       fact: 'Application label',
@@ -620,6 +831,22 @@ function Found({
         The requested Git revision is what this registration asks for; the synced revision is what
         Argo CD last applied. Neither proves the other.
       </p>
+      {/* WI-1157: the registration's own Argo CD diagnostics, each in its own section —
+          conditions keep their line structure (the remedy is lines, not a paragraph), the
+          history is the newest three, and the tracked resources are the rows `--resources`
+          prints. Absent and measured-empty stay two different facts in all three. */}
+      <section style={{ display: 'grid', gap: 8 }}>
+        <h2 style={{ margin: 0, fontSize: 16 }}>Argo CD conditions</h2>
+        <Conditions conditions={answer.conditions} />
+      </section>
+      <section style={{ display: 'grid', gap: 8 }}>
+        <h2 style={{ margin: 0, fontSize: 16 }}>Recent revisions</h2>
+        <RecentRevisions history={answer.history} />
+      </section>
+      <section style={{ display: 'grid', gap: 8 }}>
+        <h2 style={{ margin: 0, fontSize: 16 }}>Tracked resources</h2>
+        <TrackedResources resources={answer.resources} />
+      </section>
       <section style={{ display: 'grid', gap: 8 }}>
         <h2 style={{ margin: 0, fontSize: 16 }}>Workloads of this registration</h2>
         <Workloads workloads={workloads} picked={picked} onChooseWorkload={onChooseWorkload} />
@@ -761,17 +988,20 @@ function Body(props: AppStatusScreenProps): ReactNode {
   if (answer.registration === 'missing') {
     return <Missing registration={registration} />;
   }
+  // The read-only page declines every wiring (WI-1158): no section the operations'
+  // exact checks would refuse, whatever the host passed.
+  const readOnly = props.readOnly ?? false;
   return (
     <Found
       answer={answer.status}
       picked={props.workload}
       onChooseWorkload={props.onChooseWorkload}
-      logs={props.logs}
-      open={props.open}
-      remove={props.remove}
-      restart={props.restart}
-      rollback={props.rollback}
-      unpin={props.unpin}
+      logs={readOnly ? undefined : props.logs}
+      open={readOnly ? undefined : props.open}
+      remove={readOnly ? undefined : props.remove}
+      restart={readOnly ? undefined : props.restart}
+      rollback={readOnly ? undefined : props.rollback}
+      unpin={readOnly ? undefined : props.unpin}
     />
   );
 }
@@ -815,6 +1045,21 @@ export function AppStatusScreen(props: AppStatusScreenProps): ReactNode {
     props.read.value.reach.status === 'reached' &&
     props.read.value.report !== null &&
     props.read.value.report.registration !== 'missing';
+  // The explicit read-only state (WI-1158): the answer's own eligibility fact said this
+  // registration is outside the default visibility the operations verify, so no write
+  // or stream section is advertised — even if a wiring arrived, the page declines it.
+  const readOnly = props.readOnly ?? false;
+  const note = readOnly ? (
+    <p
+      role="note"
+      style={{ margin: '12px 0 0', color: 'var(--fg-faint)', fontSize: 12 }}
+    >
+      Read-only: this registration is outside the default visibility the existing
+      operations verify (apprafter-managed, AppProject 'apps'), so it has no Logs, Open,
+      Remove, Restart, Rollback or Unpin sections here. The facts below are still this
+      registration's own read, exactly as the cluster answered.
+    </p>
+  ) : undefined;
   return (
     <div className="page">
       {/* The visible back action is the page's own: it returns to the list on the same target. */}
@@ -829,6 +1074,7 @@ export function AppStatusScreen(props: AppStatusScreenProps): ReactNode {
         sub="One registration's own status — the read `app status` answers for exactly this name and workload pick."
         actions={props.liveControl}
       />
+      {note}
       {!foundShown && props.open !== undefined && <ActiveForward open={props.open} />}
       <Body {...props} />
     </div>

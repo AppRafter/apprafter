@@ -6,8 +6,7 @@
 // a filtered-out table is never the honest empty, and no action menu or clickable detail
 // is advertised (WI-1051 owns it). No IPC anywhere: the screen takes its read as a prop.
 import { describe, expect, mock, test } from 'bun:test';
-import { render, screen, within } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
+import { fireEvent, render, screen, within } from '@testing-library/react';import userEvent from '@testing-library/user-event';
 import type { AppListRow } from '../../ipc/generated/AppListRow';
 import type { ClusterReach } from '../../ipc/generated/ClusterReach';
 import { H1_ACCESS_FIXTURES } from '../../ipc/generated/fixtures/h1-access';
@@ -61,6 +60,11 @@ const ROWS: AppListRow[] = [
 
 const reachOf = (id: keyof typeof pack.reaches): ClusterReach => pack.reaches[id];
 
+/** The default read scope (WI-1158) the pages render under unless a test changes it. */
+const SCOPE = { project: 'apps', allProjects: false, allManaged: false } as const;
+/** The scope changes a test asks for, recorded where the test needs it. */
+const noScopeChange = (): void => undefined;
+
 function readOf(report: AppListRow[] | null, reach: ClusterReach = reachOf('reached')) {
   const value: LiveRead<AppListRow[]> = { reach, report, at: pack.at };
   return { status: 'ready', value } as const satisfies AppsScreenProps['read'];
@@ -69,6 +73,8 @@ function readOf(report: AppListRow[] | null, reach: ClusterReach = reachOf('reac
 function renderApps(read: AppsScreenProps['read'], acts: AccessActions = actions()) {
   return render(
     <AppsScreen
+      scope={SCOPE}
+      onScopeChange={noScopeChange}
       target="prod-eu"
       lastContact={CONTACT}
       now={NOW}
@@ -88,6 +94,8 @@ describe('AppsScreen — the read gates the body (B78)', () => {
   test('a pending read that is fetching is the reading panel, not a table', () => {
     render(
       <AppsScreen
+      scope={SCOPE}
+      onScopeChange={noScopeChange}
         target="prod-eu"
         lastContact={CONTACT}
         now={NOW}
@@ -106,6 +114,8 @@ describe('AppsScreen — the read gates the body (B78)', () => {
   test('truly idle and never read invites the Refresh by name, and claims no read', () => {
     render(
       <AppsScreen
+      scope={SCOPE}
+      onScopeChange={noScopeChange}
         target="prod-eu"
         lastContact={CONTACT}
         now={NOW}
@@ -128,6 +138,8 @@ describe('AppsScreen — the read gates the body (B78)', () => {
     const error: UiError = pack.fence;
     render(
       <AppsScreen
+      scope={SCOPE}
+      onScopeChange={noScopeChange}
         target="prod-eu"
         lastContact={CONTACT}
         now={NOW}
@@ -187,6 +199,8 @@ describe('AppsScreen — the header entries are the host’s, advertised only wh
   ) =>
     render(
       <AppsScreen
+      scope={SCOPE}
+      onScopeChange={noScopeChange}
         target="prod-eu"
         lastContact={CONTACT}
         now={NOW}
@@ -265,8 +279,10 @@ describe('AppsScreen — the rows, in the CLI’s own cell words', () => {
   test('the wired open affordance (WI-1058): each named row is a real button carrying its name; a nameless row navigates nowhere', async () => {
     const onOpen = mock();
     const user = userEvent.setup();
-    render(
+    const openPage = render(
       <AppsScreen
+      scope={SCOPE}
+      onScopeChange={noScopeChange}
         target="prod-eu"
         lastContact={CONTACT}
         now={NOW}
@@ -282,10 +298,13 @@ describe('AppsScreen — the rows, in the CLI’s own cell words', () => {
     await user.click(screen.getByRole('button', { name: 'web-prod' }));
     expect(onOpen).toHaveBeenCalledWith('web-prod');
     expect(onOpen).toHaveBeenCalledTimes(1);
+    openPage.unmount();
     // Still no action menu: the name button is the row's only control, and a null name is
     // the honest `?` — no navigation is advertised for it.
     render(
       <AppsScreen
+        scope={SCOPE}
+        onScopeChange={noScopeChange}
         target="prod-eu"
         lastContact={CONTACT}
         now={NOW}
@@ -309,7 +328,12 @@ describe('AppsScreen — the rows, in the CLI’s own cell words', () => {
       />,
     );
     expect(screen.queryByRole('button', { name: '?' })).toBeNull();
-    expect(screen.getByRole('cell', { name: '?' })).toBeDefined();
+    // The nameless row's cells stay the honest `?` — the name's, and (WI-1158's REPO
+    // column) the repo's: this row records no repo URL either.
+    const cells = within(theTable())
+      .getAllByRole('cell')
+      .map((cell) => cell.textContent);
+    expect(cells.filter((text) => text === '?')).toHaveLength(2);
     expect(screen.queryByRole('button', { name: 'Actions' })).toBeNull();
   });
 });
@@ -368,3 +392,78 @@ describe('AppsScreen — the local filters are facts over the answered rows', ()
 type RejectionShape = ReadErrorStateProps['error'];
 const _rejectionShape: RejectionShape | undefined = undefined;
 void _rejectionShape;
+
+describe('AppsScreen — the read scope (WI-1158)', () => {
+  test('the REPO column is visible on the list, each cell the row’s own display fact', () => {
+    renderApps(readOf(ROWS));
+    expect(screen.getByRole('columnheader', { name: 'Repo' })).toBeDefined();
+    expect(within(theTable()).getByText('git.example/acme/web')).toBeDefined();
+    expect(within(theTable()).getByText('ssh://git.example/acme/api')).toBeDefined();
+    // A row with no recorded repo URL is the honest `?`, never an invented address.
+    expect(within(theTable()).getAllByText('?').length).toBeGreaterThan(0);
+  });
+
+  test('the scope controls ask the host for exactly the scope they name', async () => {
+    const user = userEvent.setup();
+    const onScopeChange = mock();
+    render(
+      <AppsScreen
+        scope={SCOPE}
+        onScopeChange={onScopeChange}
+        target="prod-eu"
+        lastContact={CONTACT}
+        now={NOW}
+        actions={actions()}
+        read={readOf(ROWS)}
+        fetching={false}
+        polling={false}
+        lastReadAt={pack.at}
+        refreshOpen={false}
+      />,
+    );
+    await user.click(screen.getByRole('switch', { name: 'List every AppProject' }));
+    expect(onScopeChange).toHaveBeenCalledWith({
+      project: 'apps',
+      allProjects: true,
+      allManaged: false,
+    });
+    await user.click(screen.getByRole('switch', { name: 'Include unmanaged Applications' }));
+    expect(onScopeChange).toHaveBeenCalledWith({
+      project: 'apps',
+      allProjects: false,
+      allManaged: true,
+    });
+    // A custom AppProject is the field's own edit — the host re-scopes, the identity
+    // changes, and the page itself makes no call.
+    fireEvent.change(screen.getByLabelText('AppProject'), { target: { value: 'ops' } });
+    expect(onScopeChange).toHaveBeenLastCalledWith({
+      project: 'ops',
+      allProjects: false,
+      allManaged: false,
+    });
+  });
+
+  test('the empty state names the scope it asked for; the default words stay byte-for-byte', () => {
+    const { unmount: first } = renderApps(readOf([]));
+    expect(
+      screen.getByText("No apprafter-managed Applications in AppProject 'apps'"),
+    ).toBeDefined();
+    first();
+    render(
+      <AppsScreen
+        scope={{ project: 'apps', allProjects: true, allManaged: true }}
+        onScopeChange={noScopeChange}
+        target="prod-eu"
+        lastContact={CONTACT}
+        now={NOW}
+        actions={actions()}
+        read={readOf([])}
+        fetching={false}
+        polling={false}
+        lastReadAt={pack.at}
+        refreshOpen={false}
+      />,
+    );
+    expect(screen.getByText('No Applications in any AppProject')).toBeDefined();
+  });
+});

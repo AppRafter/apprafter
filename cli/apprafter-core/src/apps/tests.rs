@@ -2140,7 +2140,15 @@ fn the_new_facts_omit_url_and_credential_shaped_values_never_echoing_them() {
             single_workload_primary(),
             annotated_inner_cr(annotations, None),
         );
-        let out = registration_status_with(&broken, "shop-prod", Some("web"), "apps", false, &CancellationToken::new()).expect("the read");
+        let out = registration_status_with(
+            &broken,
+            "shop-prod",
+            Some("web"),
+            "apps",
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("the read");
         let NamedRegistration::Found { status } = out else {
             panic!("the registration is there")
         };
@@ -2169,7 +2177,15 @@ fn the_new_facts_omit_url_and_credential_shaped_values_never_echoing_them() {
             single_workload_primary(),
             annotated_inner_cr(json!({ "apprafter.io/image-pin": reference }), None),
         );
-        let out = registration_status_with(&shaped, "shop-prod", Some("web"), "apps", false, &CancellationToken::new()).expect("the read");
+        let out = registration_status_with(
+            &shaped,
+            "shop-prod",
+            Some("web"),
+            "apps",
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("the read");
         let NamedRegistration::Found { status } = out else {
             panic!("the registration is there")
         };
@@ -2197,7 +2213,15 @@ fn the_new_facts_omit_url_and_credential_shaped_values_never_echoing_them() {
             single_workload_primary(),
             annotated_inner_cr(json!({ "apprafter.io/image-pin": reference }), None),
         );
-        let out = registration_status_with(&carried, "shop-prod", Some("web"), "apps", false, &CancellationToken::new()).expect("the read");
+        let out = registration_status_with(
+            &carried,
+            "shop-prod",
+            Some("web"),
+            "apps",
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("the read");
         let NamedRegistration::Found { status } = out else {
             panic!("the registration is there")
         };
@@ -2221,9 +2245,20 @@ fn the_new_facts_omit_url_and_credential_shaped_values_never_echoing_them() {
     // unreported, never the raw echo.
     let url_tag = drill_replies(
         single_workload_primary(),
-        annotated_inner_cr(json!({}), Some(json!({ "tag": "https://ghcr.io/x?token=1" }))),
+        annotated_inner_cr(
+            json!({}),
+            Some(json!({ "tag": "https://ghcr.io/x?token=1" })),
+        ),
     );
-    let out = registration_status_with(&url_tag, "shop-prod", Some("web"), "apps", false, &CancellationToken::new()).expect("the read");
+    let out = registration_status_with(
+        &url_tag,
+        "shop-prod",
+        Some("web"),
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
     let NamedRegistration::Found { status } = out else {
         panic!("the registration is there")
     };
@@ -2249,7 +2284,15 @@ fn the_new_facts_omit_url_and_credential_shaped_values_never_echoing_them() {
         revisions_primary(Some("https://user:pass@example/acme/shop"), Some("abc123")),
         inner_cr(Some("Ready")),
     );
-    let out = registration_status_with(&url_target, "shop-prod", Some("web"), "apps", false, &CancellationToken::new()).expect("the read");
+    let out = registration_status_with(
+        &url_target,
+        "shop-prod",
+        Some("web"),
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
     let NamedRegistration::Found { status } = out else {
         panic!("the registration is there")
     };
@@ -2272,6 +2315,500 @@ fn an_answer_without_these_facts_serializes_as_the_old_bytes() {
         serde_json::to_string(&cr).unwrap(),
         r#"{"cr":"found","phase":"Ready"}"#
     );
+}
+
+// --- the registration's own Argo CD diagnostics (WI-1157) --------------------------------------
+// (`super::*` already carries the new pure projections, the sentinel and the types.)
+
+/// The WI-1157 condition fixture: a real-shaped `ComparisonError` whose message opens
+/// with the CMP transport framing and carries the failing-workload table, an interior
+/// blank and the remedy — the structure the fold must keep.
+fn comparison_error_app() -> Value {
+    let mut app = drill_in_registration(
+        "shop-prod",
+        Some("shop"),
+        Some("prod"),
+        "shop",
+        &[("web", Some("team"))],
+    );
+    app["status"]["conditions"] = json!([
+        {
+            "type": "ComparisonError",
+            "message": concat!(
+                "Failed to load target state: failed to generate manifest for source 1 of 1: ",
+                "rpc error: code = Unknown desc = … exit status 1: ",
+                "::cue-cmp:: bundle_refuse: 2 workloads disagree on spec.environment\n",
+                "  web   declares: production\n",
+                "  cms   declares: staging\n",
+                "\n",
+                "Remedy: give every workload the same spec.environment, then re-sync."
+            )
+        }
+    ]);
+    app
+}
+
+#[test]
+fn conditions_carry_the_folded_multiline_remedy_of_a_comparison_error() {
+    // The BENIGN multiline sentinel regression under whole-input redaction: the CLI's
+    // fold, as typed facts, with NO credential shape anywhere in the message — the
+    // transport framing ahead of OUR sentinel is dropped, the first line names the
+    // refusal, the failing-workload table and the remedy keep their lines, and the
+    // interior blank is kept (collapsed to one). The whole-message scan must leave such
+    // a remedy byte-intact. A summary or a "(+N more lines)" count would re-create the
+    // Argo CD UI trip.
+    let conditions = argo_conditions(&comparison_error_app()).expect("the set is present");
+    assert_eq!(conditions.dropped, 0);
+    assert_eq!(conditions.items.len(), 1);
+    let cond = &conditions.items[0];
+    assert_eq!(cond.type_, "ComparisonError");
+    assert!(!cond.truncated);
+    assert_eq!(
+        cond.lines,
+        vec![
+            "::cue-cmp:: bundle_refuse: 2 workloads disagree on spec.environment".to_string(),
+            "  web   declares: production".to_string(),
+            "  cms   declares: staging".to_string(),
+            String::new(),
+            "Remedy: give every workload the same spec.environment, then re-sync.".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn conditions_absent_and_measured_empty_are_two_facts_not_one() {
+    // `status.conditions` unwritten is None — honest absence; a present empty array is
+    // Some with no items — Argo CD reporting the set and finding none. The wire keeps both.
+    let mut app = drill_in_registration(
+        "shop-prod",
+        Some("shop"),
+        Some("prod"),
+        "shop",
+        &[("web", Some("team"))],
+    );
+    assert_eq!(argo_conditions(&app), None);
+    app["status"]["conditions"] = json!([]);
+    assert_eq!(
+        argo_conditions(&app),
+        Some(RegistrationConditions {
+            items: Vec::new(),
+            dropped: 0,
+        })
+    );
+}
+
+#[test]
+fn condition_text_is_bounded_and_login_shaped_urls_are_masked_before_the_wire() {
+    // A pathological refusal: every line past the bound is cut and the condition says
+    // so (`truncated`), and a quoted clone URL's login never crosses — scheme and host
+    // stay, the credential does not.
+    let mut app = drill_in_registration(
+        "shop-prod",
+        Some("shop"),
+        Some("prod"),
+        "shop",
+        &[("web", Some("team"))],
+    );
+    let many_lines: Vec<String> = (0..80).map(|i| format!("line {i}")).collect();
+    let long_line = "x".repeat(600);
+    app["status"]["conditions"] = json!([
+        { "type": "ComparisonError",
+          "message": format!("failed to clone https://deploy:sekret@git.example/acme/web\n{long_line}\n{}", many_lines.join("\n")) }
+    ]);
+    let conditions = argo_conditions(&app).expect("the set is present");
+    assert_eq!(conditions.dropped, 0);
+    let cond = &conditions.items[0];
+    assert!(cond.truncated, "{:?}", cond.lines.len());
+    assert!(
+        cond.lines.len() <= 48,
+        "the lines bound held: {}",
+        cond.lines.len()
+    );
+    assert_eq!(
+        cond.lines[0], "failed to clone https://[redacted]@git.example/acme/web",
+        "{:?}",
+        cond.lines[0]
+    );
+    let total: usize = cond.lines.iter().map(|l| l.chars().count()).sum();
+    assert!(total <= 6_000 + 400, "the total bound held: {total}");
+}
+
+#[test]
+fn diagnostic_text_is_redacted_by_the_existing_policy_before_the_wire() {
+    // The realistic refusal the redaction exists for: one `ComparisonError` whose CMP
+    // message quotes a signed-query clone URL, a bare stale bearer token, an operator's
+    // private key, an env-style secret LAST (a bare sensitive value consumes the rest
+    // of the input, so it rides after the remedy), and — the part that must survive ALL
+    // of that — the multiline remedy. The WHOLE diagnostic is one redaction scan before
+    // folding, so none of the shapes can leak across a line boundary.
+    let mut app = drill_in_registration(
+        "shop-prod",
+        Some("shop"),
+        Some("prod"),
+        "shop",
+        &[("web", Some("team"))],
+    );
+    app["status"]["conditions"] = json!([
+        {
+            "type": "ComparisonError",
+            "message": concat!(
+                "::cue-cmp:: bundle_refuse: 2 workloads disagree on spec.environment\n",
+                "  web   declares: production\n",
+                "  cms   declares: staging\n",
+                "clone of https://deploy:sekret@git.example/acme/web?token=hunter2 failed\n",
+                "stale rollout still holding Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1In0.x\n",
+                "operator key:\n",
+                "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END PRIVATE KEY-----\n",
+                "\n",
+                "Remedy: give every workload the same spec.environment, then re-sync.\n",
+                "the deploy env also carried DATABASE_PASSWORD=swordfish"
+            )
+        }
+    ]);
+    let conditions = argo_conditions(&app).expect("the set is present");
+    assert_eq!(conditions.dropped, 0);
+    let cond = &conditions.items[0];
+    assert_eq!(cond.type_, "ComparisonError");
+    let text = cond.lines.join("\n");
+    // No secret shape survives, in the projection…
+    assert!(!text.contains("sekret"), "{text}");
+    assert!(!text.contains("hunter2"), "{text}");
+    assert!(!text.contains("eyJ"), "{text}");
+    assert!(!text.contains("swordfish"), "{text}");
+    assert!(!text.contains("MIIEvQ"), "{text}");
+    assert!(
+        !text.contains("BEGIN PRIVATE KEY"),
+        "the key block goes whole: {text}"
+    );
+    // …nor in the SERIALIZED IPC bytes the screen will receive.
+    let wire = serde_json::to_string(&conditions).unwrap();
+    for secret in ["sekret", "hunter2", "eyJ", "swordfish", "MIIEvQ"] {
+        assert!(!wire.contains(secret), "{secret} crossed the wire: {wire}");
+    }
+    // The unaffected multiline remedy rides whole, its lines intact — the blank
+    // separating it from the table kept, the fail-closed secret sitting AFTER it.
+    assert!(
+        text.contains("  web   declares: production\n  cms   declares: staging"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Remedy: give every workload the same spec.environment, then re-sync."),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_multiline_credential_field_consumes_the_rest_fail_closed() {
+    // The notifier's established rule, now spanning lines correctly: a YAML block-scalar
+    // credential field (`secret: |`) has no trustworthy terminator in free text, so the
+    // whole diagnostic fails closed to the marker — the continuation lines can never
+    // leak. Documented over-redaction, not a bug.
+    let mut app = drill_in_registration(
+        "shop-prod",
+        Some("shop"),
+        Some("prod"),
+        "shop",
+        &[("web", Some("team"))],
+    );
+    app["status"]["conditions"] = json!([
+        {
+            "type": "ComparisonError",
+            "message": "::cue-cmp:: bundle_refuse: paste follows\nsecret: |\n  hunter2-part-a\n  hunter2-part-b\nRemedy: align spec.environment."
+        }
+    ]);
+    let conditions = argo_conditions(&app).expect("the set is present");
+    let cond = &conditions.items[0];
+    assert_eq!(
+        cond.lines,
+        vec!["[redacted]".to_string()],
+        "{:?}",
+        cond.lines
+    );
+    let wire = serde_json::to_string(&conditions).unwrap();
+    assert!(!wire.contains("hunter2"), "{wire}");
+}
+
+#[test]
+fn the_condition_set_bound_says_how_many_whole_conditions_were_dropped() {
+    // More conditions than the set bound: the first ten ride, and the count of dropped
+    // WHOLE conditions is the answer's own fact — never a silently shortened list.
+    let mut app = drill_in_registration(
+        "shop-prod",
+        Some("shop"),
+        Some("prod"),
+        "shop",
+        &[("web", Some("team"))],
+    );
+    let twelve: Vec<Value> = (0..12)
+        .map(|i| {
+            json!({
+                "type": if i == 0 { "ComparisonError" } else { "OrphanedResourceWarning" },
+                "message": format!("condition {i}: the resources it names")
+            })
+        })
+        .collect();
+    app["status"]["conditions"] = Value::Array(twelve);
+    let conditions = argo_conditions(&app).expect("the set is present");
+    assert_eq!(conditions.items.len(), 10, "the set bound held");
+    assert_eq!(conditions.dropped, 2);
+    assert_eq!(conditions.items[0].type_, "ComparisonError");
+    assert_eq!(
+        conditions.items[0].lines,
+        vec!["condition 0: the resources it names".to_string()],
+        "{:?}",
+        conditions.items[0]
+    );
+}
+
+#[test]
+fn the_condition_fold_is_the_clis_rule_moved_whole() {
+    // The exact fold the CLI's golden blocks pin: trailing whitespace gone, leading and
+    // trailing blanks dropped, interior blank RUNS collapsed to one — nothing else.
+    assert_eq!(
+        fold_condition_message("\n\n  a  \n\n\n\nb\n  \n\n"),
+        vec!["  a".to_string(), String::new(), "b".to_string()]
+    );
+    assert!(fold_condition_message("").is_empty());
+    assert!(fold_condition_message("\n  \n\n").is_empty());
+    // The transport prefix cut is ours: everything ahead of the FIRST sentinel is
+    // framing, the sentinel and after is content.
+    let message = "rpc error: exit 1: ::cue-cmp:: one\n::cue-cmp:: two";
+    assert_eq!(
+        strip_transport_prefix(message),
+        "::cue-cmp:: one\n::cue-cmp:: two"
+    );
+    assert_eq!(
+        strip_transport_prefix("no sentinel here"),
+        "no sentinel here"
+    );
+    assert_eq!(CUE_CMP_SENTINEL, "::cue-cmp::");
+}
+
+/// The WI-1157 history fixture: five dated deployments, oldest first, as Argo CD
+/// appends them — plus a URL-shaped `revision` on the newest entry to prove the
+/// readback's echo rule.
+fn history_app(history: Value) -> Value {
+    let mut app = drill_in_registration(
+        "shop-prod",
+        Some("shop"),
+        Some("prod"),
+        "shop",
+        &[("web", Some("team"))],
+    );
+    app["status"]["history"] = history;
+    app
+}
+
+#[test]
+fn history_keeps_the_last_three_deployments_newest_first() {
+    let history = json!([
+        { "id": 1, "revision": "rev-1", "deployedAt": "2026-01-01T10:00:00Z" },
+        { "id": 2, "revision": "rev-2", "deployedAt": "2026-01-02T10:00:00Z" },
+        { "id": 3, "revision": "rev-3", "deployedAt": "2026-01-03T10:00:00Z" },
+        { "id": 4, "revision": "rev-4", "deployedAt": "2026-01-04T10:00:00Z" },
+        { "id": 5, "revision": "rev-5", "deployedAt": "2026-01-05T10:00:00Z" }
+    ]);
+    let entries = registration_history(&history_app(history)).expect("the list is present");
+    assert_eq!(entries.len(), 3, "the CLI's same cap of three");
+    assert_eq!(entries[0].id, Some(5), "newest first");
+    assert_eq!(entries[0].revision.as_deref(), Some("rev-5"));
+    assert_eq!(
+        entries[0].deployed_at.as_deref(),
+        Some("2026-01-05T10:00:00Z"),
+        "the cluster's own timestamp, verbatim"
+    );
+    assert_eq!(entries[2].id, Some(3));
+    assert_eq!(entries[2].revision.as_deref(), Some("rev-3"));
+}
+
+#[test]
+fn history_absent_measured_empty_and_a_url_shaped_revision_stay_honest() {
+    // No history field at all: None, never a made-up empty list.
+    let mut app = drill_in_registration(
+        "shop-prod",
+        Some("shop"),
+        Some("prod"),
+        "shop",
+        &[("web", Some("team"))],
+    );
+    assert_eq!(registration_history(&app), None);
+    // A present empty array: measured-empty, Some and distinct from absence.
+    app["status"]["history"] = json!([]);
+    assert_eq!(registration_history(&app), Some(Vec::new()));
+    // A revision that is not a plain reference is omitted, never echoed — the two
+    // readback revisions' rule.
+    let history = json!([{ "id": 9, "revision": "https://user:tok@host/r", "deployedAt": "2026-02-01T10:00:00Z" }]);
+    let entries = registration_history(&history_app(history)).expect("the list is present");
+    assert_eq!(entries[0].id, Some(9));
+    assert_eq!(entries[0].revision, None);
+    assert_eq!(
+        entries[0].deployed_at.as_deref(),
+        Some("2026-02-01T10:00:00Z")
+    );
+}
+
+#[test]
+fn tracked_resources_carry_a_raw_service_beside_the_workloads() {
+    // The `--resources` table's rows as facts: the bundle's AppRafter workload beside a
+    // raw tracked Service, each field the cluster's own answer — the Service Argo CD
+    // has not health-checked keeps its health ABSENT, never "Unknown" invented.
+    let mut app = drill_in_registration(
+        "shop-prod",
+        Some("shop"),
+        Some("prod"),
+        "shop",
+        &[("web", Some("team"))],
+    );
+    app["status"]["resources"][0]["health"] = json!({ "status": "Healthy" });
+    app["status"]["resources"][0]["status"] = json!("Synced");
+    let service = json!({
+        "group": "",
+        "kind": "Service",
+        "name": "web-svc",
+        "namespace": "team",
+        "status": "Synced"
+    });
+    let nameless = json!({ "group": "", "kind": "Secret", "status": "Synced" });
+    if let Some(arr) = app
+        .pointer_mut("/status/resources")
+        .and_then(Value::as_array_mut)
+    {
+        arr.push(service);
+        arr.push(nameless);
+    }
+    let rows = tracked_resource_rows(&app).expect("the list is present");
+    assert_eq!(rows.len(), 2, "the nameless Secret is dropped, not shown");
+    assert_eq!(rows[0].kind.as_deref(), Some("Application"));
+    assert_eq!(rows[0].name, "web");
+    assert_eq!(rows[0].namespace.as_deref(), Some("team"));
+    assert_eq!(rows[0].status.as_deref(), Some("Synced"));
+    assert_eq!(rows[0].health.as_deref(), Some("Healthy"));
+    assert_eq!(rows[1].kind.as_deref(), Some("Service"));
+    assert_eq!(rows[1].name, "web-svc");
+    assert_eq!(rows[1].namespace.as_deref(), Some("team"));
+    assert_eq!(rows[1].status.as_deref(), Some("Synced"));
+    assert_eq!(rows[1].health, None, "absent stays absent");
+    // And `status.resources` unwritten is None, never a made-up empty list.
+    let mut unsynced = drill_in_registration(
+        "shop-prod",
+        Some("shop"),
+        Some("prod"),
+        "shop",
+        &[("web", Some("team"))],
+    );
+    unsynced["status"]
+        .as_object_mut()
+        .unwrap()
+        .remove("resources");
+    assert_eq!(tracked_resource_rows(&unsynced), None);
+    unsynced["status"]["resources"] = json!([]);
+    assert_eq!(tracked_resource_rows(&unsynced), Some(Vec::new()));
+}
+
+#[test]
+fn the_read_carries_project_source_and_argo_health_beside_the_bundle_fold() {
+    // The drill-in's two health facts from one GET: the registration's OWN
+    // `status.health.status` (`Healthy`), and the workload fold over the bundle
+    // (`Degraded`) — they can disagree, and neither stands in for the other. Project
+    // and source directory ride from the same spec.
+    let mut app = drill_in_registration(
+        "shop-prod",
+        Some("shop"),
+        Some("prod"),
+        "shop",
+        &[("web", Some("team"))],
+    );
+    // `drill_in_registration` writes the sentinel "REGISTRATION-LEVEL" verdict and no
+    // workload health: make the disagreement real.
+    app["status"]["health"]["status"] = json!("Healthy");
+    app["status"]["resources"][0]["health"] = json!({ "status": "Degraded" });
+    app["spec"]["source"]["path"] = json!("deploy/prod");
+    let kube = FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&app).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        );
+    let out = registration_with(&kube, "shop-prod", "apps", false, &CancellationToken::new())
+        .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    assert_eq!(status.argo_health.as_deref(), Some("Healthy"));
+    assert_eq!(
+        status.row.health,
+        Health::Bundle {
+            fold: BundleHealth {
+                worst: "Degraded".into(),
+                worst_count: 1,
+                total: 1,
+                pinned: 0,
+            }
+        },
+        "the fold answers from the workload, the verdict beside it"
+    );
+    assert_eq!(status.project.as_deref(), Some("apps"));
+    assert_eq!(status.source_path.as_deref(), Some("deploy/prod"));
+    assert_eq!(status.conditions, None, "the fixture writes no conditions");
+    assert_eq!(status.history, None, "the fixture writes no history");
+    assert_eq!(
+        status.resources.as_ref().map(Vec::len),
+        Some(1),
+        "{status:?}"
+    );
+    kube.assert_all_answered();
+}
+
+#[test]
+fn an_answer_without_the_diagnostic_facts_serializes_without_them() {
+    // A readback-shaped answer with every WI-1157 fact absent serializes to the old
+    // key set: recorded answers keep their bytes, and a client sees absence — never a
+    // fabricated empty set.
+    let status = RegistrationStatus {
+        row: row(&drill_in_registration(
+            "shop-prod",
+            Some("shop"),
+            Some("prod"),
+            "shop",
+            &[("web", Some("team"))],
+        )),
+        application: Some("shop".into()),
+        workloads: workload_refs(&drill_in_registration(
+            "shop-prod",
+            Some("shop"),
+            Some("prod"),
+            "shop",
+            &[("web", Some("team"))],
+        )),
+        siblings: SiblingFacts::Unlabelled,
+        // WI-1158's eligibility is part of every answer's shape now; this old-shape
+        // fixture carries the default's eligible fact — the assertions below bind only
+        // the WI-1157 diagnostics keys' absence.
+        operations_eligible: true,
+        target_revision: None,
+        sync_revision: None,
+        project: None,
+        source_path: None,
+        argo_health: None,
+        conditions: None,
+        history: None,
+        resources: None,
+        selected: SelectedWorkload::NotRequested,
+    };
+    let v = serde_json::to_value(&status).unwrap();
+    for key in [
+        "project",
+        "sourcePath",
+        "argoHealth",
+        "conditions",
+        "history",
+        "resources",
+    ] {
+        assert!(v.get(key).is_none(), "{key} must be absent: {v}");
+    }
 }
 
 #[test]
@@ -3399,5 +3936,163 @@ fn an_override_needs_no_service_ports_but_no_override_has_no_answer() {
     assert_eq!(
         resolve_container_port(None, &headless),
         PortResolution::NoPorts
+    );
+}
+
+// -------------------------------------------------------------------------------------------
+// WI-1171 cross-feature regression — the combined registration GET with BOTH accepted
+// sources on one tree: a registration OUTSIDE the default AppProject, read through the
+// visibility that names it, yields its own multiline ComparisonError, its project,
+// source path, health and history; it stays read-only (`operations_eligible` false —
+// the default visibility every write verifies is not the one it answers to); a sibling
+// outside the read's own project visibility is still filtered out (the scope's rule
+// survives beside the diagnostics); and every fact the reads DID answer — the primary's
+// own diagnostics and the CR's phase — survives a DENIED subordinate (pods) read, the
+// refusal carried as the typed fact, never discarding the page.
+#[test]
+fn an_out_of_project_registration_reads_its_own_diagnostics_read_only_through_a_denied_pod_read() {
+    // The accepted diagnostics fixture (the benign multiline ComparisonError), moved
+    // outside the default AppProject and given its own source directory, health and
+    // deployment history — all facts of the ONE exact get this read makes.
+    let mut app = comparison_error_app();
+    app["spec"]["project"] = json!("shop");
+    app["spec"]["source"]["path"] = json!("charts/shop");
+    app["status"]["health"]["status"] = json!("Healthy");
+    app["status"]["history"] = json!([
+        { "id": 4, "revision": "rev-4", "deployedAt": "2026-11-28T10:00:00Z" },
+        { "id": 5, "revision": "rev-5", "deployedAt": "2026-11-29T10:00:00Z" },
+        { "id": 6, "revision": "rev-6", "deployedAt": "2026-11-30T10:00:00Z" },
+        { "id": 7, "revision": "rev-7", "deployedAt": "2026-12-01T10:00:00Z" }
+    ]);
+
+    // One sibling of the same logical application in ANOTHER project: inside no
+    // requested filter, outside THIS read's "shop" visibility — the scope's own
+    // allow-list must still drop it beside everything else this answer carries.
+    let sibling = json!({
+        "apiVersion": "argoproj.io/v1alpha1",
+        "kind": "Application",
+        "metadata": {
+            "name": "shop-stage",
+            "namespace": "argocd",
+            "labels": {
+                "apprafter.io/managed-by": "apprafter",
+                "apprafter.io/application": "shop"
+            }
+        },
+        "spec": { "project": "ops" }
+    });
+
+    let kube = FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&app).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(serde_json::to_string(&json!({ "items": [sibling] })).unwrap()),
+        )
+        .on_get(
+            &cr_get("web", "team"),
+            FakeReply::Out(serde_json::to_string(&inner_cr(Some("Ready"))).unwrap()),
+        )
+        .on_list(
+            &pods_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Fail {
+                exit: 1,
+                stderr: "Error from server (Forbidden): pods is forbidden: User \"golden\" \
+                         cannot list resource \"pods\" in the namespace \"team\""
+                    .to_string(),
+            },
+        );
+
+    // The visibility that NAMES the registration (`--project shop`): the drill-in is
+    // the scope's own composed read — primary, siblings, child reads, one shape.
+    let out = registration_status_with_scope(
+        &kube,
+        "shop-prod",
+        Some("web"),
+        &AppListScope::new("shop", false, false),
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is visible to its own project's scope")
+    };
+
+    // Read-only: the registration answers outside the default project, so the
+    // operations' exact visibility never applies — the wider read never widens it.
+    assert!(
+        !status.operations_eligible,
+        "outside the default project the registration reads read-only"
+    );
+
+    // The registration's own diagnostics, off the SAME exact get: project, source
+    // directory, health, the folded multiline ComparisonError, the history.
+    assert_eq!(status.project.as_deref(), Some("shop"));
+    assert_eq!(status.source_path.as_deref(), Some("charts/shop"));
+    assert_eq!(status.argo_health.as_deref(), Some("Healthy"));
+    let conditions = status.conditions.as_ref().expect("the condition set rides");
+    assert_eq!(conditions.dropped, 0);
+    assert_eq!(conditions.items.len(), 1);
+    assert_eq!(conditions.items[0].type_, "ComparisonError");
+    assert!(!conditions.items[0].truncated);
+    assert_eq!(
+        conditions.items[0].lines,
+        vec![
+            "::cue-cmp:: bundle_refuse: 2 workloads disagree on spec.environment".to_string(),
+            "  web   declares: production".to_string(),
+            "  cms   declares: staging".to_string(),
+            String::new(),
+            "Remedy: give every workload the same spec.environment, then re-sync.".to_string(),
+        ],
+        "the failing table and the remedy keep their line structure"
+    );
+    let history = status.history.as_ref().expect("the history rides");
+    assert_eq!(history.len(), 3, "the CLI's same cap of three");
+    assert_eq!(history[0].id, Some(7), "newest first");
+    assert_eq!(history[0].revision.as_deref(), Some("rev-7"));
+    assert_eq!(
+        history[0].deployed_at.as_deref(),
+        Some("2026-12-01T10:00:00Z"),
+        "the cluster's own timestamp, verbatim"
+    );
+
+    // The scope's sibling rule survives beside the diagnostics: the same-label sibling
+    // in `ops` is outside this read's project visibility and is not surfaced.
+    assert_eq!(
+        status.siblings,
+        SiblingFacts::Listed { rows: Vec::new() },
+        "a sibling outside the read's own visibility is filtered out"
+    );
+
+    // The known data survives the DENIED subordinate read: the CR answered, the pods'
+    // refusal is the typed fact, and the registration facts above all stand.
+    let SelectedWorkload::Read { detail } = &status.selected else {
+        panic!("the picked workload was descended into")
+    };
+    assert_eq!(detail.workload.name, "web");
+    assert_eq!(
+        detail.cr,
+        CrFacts::Found {
+            phase: Some("Ready".into()),
+            pin: Some(ImagePin::NotPinned),
+            image: None,
+        },
+        "the CR's own answer survives the pods' denial"
+    );
+    assert_eq!(
+        detail.pods,
+        PodFacts::Failed {
+            reason: KubeErrorKind::Forbidden
+        },
+        "the denied pod list is the typed refusal, never a discard"
+    );
+    kube.assert_all_answered();
+
+    // The wire keeps the multiline remedy whole — no summary line stands in for it.
+    let wire = serde_json::to_string(&status).unwrap();
+    assert!(
+        wire.contains("Remedy: give every workload the same spec.environment, then re-sync."),
+        "{wire}"
     );
 }

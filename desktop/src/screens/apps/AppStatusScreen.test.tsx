@@ -58,7 +58,10 @@ const WORKLOADS: WorkloadRef[] = [
 /** A found answer: the registration facts, the label, the bundle, and the carried child.
  *  `application` is honoured as given — `null` is the legacy unlabelled case, `undefined`
  *  falls back to the labelled default. The WI-1120 revision facts ride only where given:
- *  an override left out keeps the old answer's shape (the fact is absent, unavailable). */
+ *  an override left out keeps the old answer's shape (the fact is absent, unavailable).
+ *  `operationsEligible` defaults true — the demo facts' rows are managed `apps`
+ *  registrations, the eligible default — and can be overridden for WI-1158's read-only
+ *  rows. The WI-1157 diagnostics follow the same rule — left out, the answer predates them. */
 function found(
   selected: RegistrationStatus['selected'],
   overrides: Partial<{
@@ -68,6 +71,13 @@ function found(
     siblings: RegistrationStatus['siblings'];
     targetRevision: string;
     syncRevision: string;
+    operationsEligible: boolean;
+    project: string;
+    sourcePath: string;
+    argoHealth: string;
+    conditions: RegistrationStatus['conditions'];
+    history: RegistrationStatus['history'];
+    resources: RegistrationStatus['resources'];
   }> = {},
 ): NamedRegistration {
   return {
@@ -76,11 +86,18 @@ function found(
       row: overrides.row ?? ROW,
       application: 'application' in overrides ? (overrides.application as string | null) : 'web',
       workloads: overrides.workloads ?? WORKLOADS,
+      operationsEligible: overrides.operationsEligible ?? true,
       siblings: overrides.siblings ?? { siblings: 'listed', rows: [] },
       ...(overrides.targetRevision !== undefined && {
         targetRevision: overrides.targetRevision,
       }),
       ...(overrides.syncRevision !== undefined && { syncRevision: overrides.syncRevision }),
+      ...(overrides.project !== undefined && { project: overrides.project }),
+      ...(overrides.sourcePath !== undefined && { sourcePath: overrides.sourcePath }),
+      ...(overrides.argoHealth !== undefined && { argoHealth: overrides.argoHealth }),
+      ...(overrides.conditions !== undefined && { conditions: overrides.conditions }),
+      ...(overrides.history !== undefined && { history: overrides.history }),
+      ...(overrides.resources !== undefined && { resources: overrides.resources }),
       selected,
     },
   };
@@ -210,6 +227,7 @@ describe('AppStatusScreen — the found answer’s own facts', () => {
             siblings: 'listed',
             rows: [{ ...ROW, name: 'web-staging', env: 'staging' }],
           },
+          operationsEligible: true,
           selected: { selected: 'not_asked', why: { why: 'not_synced' } },
         },
       }),
@@ -228,6 +246,7 @@ describe('AppStatusScreen — the found answer’s own facts', () => {
           application: 'web',
           workloads: WORKLOADS,
           siblings: { siblings: 'unavailable', reason: 'forbidden' },
+          operationsEligible: true,
           selected: { selected: 'not_asked', why: { why: 'not_synced' } },
         },
       }),
@@ -1849,5 +1868,409 @@ describe('AppStatusScreen — the Logs section under a denied pod listing (WI-11
     expect(made.follow).toBe(false);
     expect(made.pod).toBeUndefined();
     expect(made.form.pod).toBe('web-7f9a1');
+  });
+});
+
+describe('AppStatusScreen — the explicit read-only state (WI-1158)', () => {
+  test('a row outside the default visibility says read-only and advertises no write or stream section', () => {
+    // The answer's own eligibility fact: an unmanaged or wrong-AppProject row the
+    // wider list scope surfaced. The host passes no wirings and the screen says why.
+    renderStatus(
+      readOf(
+        found(
+          { selected: 'not_asked', why: { why: 'not_synced' } },
+          { operationsEligible: false },
+        ),
+      ),
+      { readOnly: true },
+    );
+    expect(screen.getByText(/Read-only:/)).toBeDefined();
+    expect(screen.queryByRole('heading', { name: 'Logs' })).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'Open' })).toBeNull();
+    // The read itself is unaffected: the registration's own facts table stands.
+    expect(screen.getByRole('table', { name: 'Registration facts of web-prod' })).toBeDefined();
+  });
+
+  test('an eligible registration shows no read-only note — the default page is unchanged', () => {
+    renderStatus(readOf(found({ selected: 'not_asked', why: { why: 'not_synced' } })));
+    expect(screen.queryByText(/Read-only:/)).toBeNull();
+    expect(screen.getByRole('heading', { name: 'Workloads of this registration' })).toBeDefined();
+  });
+
+  test('one nondefault-project registration reads whole and read-only: its own ComparisonError, source facts and history stand beside no write sections', () => {
+    // The realistic combined case (WI-1171): ONE answer the scoped native read would
+    // return for a registration outside the default AppProject — the host derives
+    // `readOnly` from that answer's own `operationsEligible: false` (AppsScreenHost's
+    // rule), and the page must keep EVERY diagnostics fact it answered (the folded
+    // multiline ComparisonError, the project/source facts, the health, the history)
+    // while advertising no Logs/Open sections. Not three toggles in three cases: one
+    // fixture, the whole page at once.
+    const facts = renderStatus(
+      readOf(
+        found(
+          { selected: 'not_asked', why: { why: 'not_synced' } },
+          {
+            operationsEligible: false,
+            project: 'shop',
+            sourcePath: 'charts/shop',
+            argoHealth: 'Progressing',
+            conditions: {
+              items: [
+                {
+                  type: 'ComparisonError',
+                  truncated: false,
+                  lines: [
+                    '::cue-cmp:: bundle_refuse: 2 workloads disagree on spec.environment',
+                    '  web   declares: production',
+                    '  cms   declares: staging',
+                    '',
+                    'Remedy: give every workload the same spec.environment, then re-sync.',
+                  ],
+                },
+              ],
+              dropped: 0,
+            },
+            history: [
+              { id: 7, revision: 'rev-7', deployedAt: '2026-12-01T10:00:00Z' },
+              { id: 6, revision: 'rev-6', deployedAt: '2026-11-30T10:00:00Z' },
+              { id: 5, revision: 'rev-5', deployedAt: '2026-11-29T10:00:00Z' },
+            ],
+          },
+        ),
+      ),
+      // What AppsScreenHost passes: readOnly = !operationsEligible, straight from the
+      // answer — never a separate screen-level toggle.
+      { readOnly: true },
+    );
+
+    // Read-only: the note says why, and no write or stream section is advertised.
+    expect(facts.getByText(/Read-only:/)).toBeDefined();
+    expect(screen.queryByRole('heading', { name: 'Logs' })).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'Open' })).toBeNull();
+
+    // The registration's own facts stand in the same page: project, source, health.
+    const factsTable = screen.getByRole('table', { name: 'Registration facts of web-prod' });
+    expect(within(factsTable).getByText('shop')).toBeDefined();
+    expect(within(factsTable).getByText('charts/shop')).toBeDefined();
+    expect(within(factsTable).getByText('Progressing')).toBeDefined();
+
+    // The multiline ComparisonError keeps its line structure beside the read-only note.
+    expect(screen.getByRole('heading', { name: 'Argo CD conditions' })).toBeDefined();
+    expect(
+      screen.getByText(
+        'ComparisonError: ::cue-cmp:: bundle_refuse: 2 workloads disagree on spec.environment',
+      ),
+    ).toBeDefined();
+    const block = screen.getByText(/Remedy: give every workload/);
+    expect(block.textContent).toBe(
+      '  web   declares: production\n  cms   declares: staging\n\nRemedy: give every workload the same spec.environment, then re-sync.',
+    );
+
+    // The history rides too — newest first, at most three.
+    expect(screen.getByText('#7')).toBeDefined();
+    expect(screen.getByText('rev-7')).toBeDefined();
+    expect(screen.getByText('2026-12-01T10:00:00Z')).toBeDefined();
+    expect(screen.queryByText('#4')).toBeNull();
+  });
+});
+
+describe('AppStatusScreen — the registration’s own Argo CD diagnostics (WI-1157)', () => {
+  test('a ComparisonError keeps its line structure: the failing table and the remedy are lines', () => {
+    renderStatus(
+      readOf(
+        found(
+          { selected: 'not_asked', why: { why: 'not_synced' } },
+          {
+            conditions: {
+              items: [
+                {
+                  type: 'ComparisonError',
+                  truncated: false,
+                  lines: [
+                    '::cue-cmp:: bundle_refuse: 2 workloads disagree on spec.environment',
+                    '  web   declares: production',
+                    '  cms   declares: staging',
+                    '',
+                    'Remedy: give every workload the same spec.environment, then re-sync.',
+                  ],
+                },
+              ],
+              dropped: 0,
+            },
+          },
+        ),
+      ),
+    );
+    const heading = screen.getByRole('heading', { name: 'Argo CD conditions' });
+    expect(heading).toBeDefined();
+    // The first folded line rides the `<Type>:` line; the block below keeps the table
+    // and the remedy as LINES — the raw text carries the newlines, not a folded sentence.
+    expect(
+      screen.getByText(
+        'ComparisonError: ::cue-cmp:: bundle_refuse: 2 workloads disagree on spec.environment',
+      ),
+    ).toBeDefined();
+    const block = screen.getByText(/Remedy: give every workload/);
+    expect(block.textContent).toBe(
+      '  web   declares: production\n  cms   declares: staging\n\nRemedy: give every workload the same spec.environment, then re-sync.',
+    );
+    expect(screen.queryByText(/bounded before it crossed/)).toBeNull();
+    expect(screen.queryByText(/dropped by the wire bound/)).toBeNull();
+  });
+
+  test('credentials in a quoted failure read redacted; the remedy in the same block is intact', () => {
+    // The redaction ran before the wire: what the screen receives already carries the
+    // markers, so nothing secret is ever in the DOM — and the lines around the
+    // redactions keep their structure and their actionable words.
+    renderStatus(
+      readOf(
+        found(
+          { selected: 'not_asked', why: { why: 'not_synced' } },
+          {
+            conditions: {
+              items: [
+                {
+                  type: 'ComparisonError',
+                  truncated: false,
+                  lines: [
+                    '::cue-cmp:: bundle_refuse: clone of https://[redacted]@git.example/acme/web?[redacted] failed',
+                    'probe sent Authorization: [redacted]',
+                    'operator key: [redacted]',
+                    '  web   declares: production',
+                    'Remedy: align spec.environment, then re-sync.',
+                  ],
+                },
+              ],
+              dropped: 0,
+            },
+          },
+        ),
+      ),
+    );
+    expect(screen.getByText(/clone of https:\/\/\[redacted\]@git\.example/)).toBeDefined();
+    // The remaining lines render as one block; its RAW text carries the redactions
+    // line by line — and nothing secret-shaped anywhere in the rendered body.
+    const block = screen.getByText(/Remedy: align/);
+    expect(block.textContent).toBe(
+      'probe sent Authorization: [redacted]\noperator key: [redacted]\n  web   declares: production\nRemedy: align spec.environment, then re-sync.',
+    );
+    expect(document.body.textContent).not.toContain('sekret');
+    expect(document.body.textContent).not.toContain('Bearer eyJ');
+    expect(document.body.textContent).not.toContain('BEGIN');
+  });
+
+  test('a bound that cut the text before the wire is said in its own place', () => {
+    renderStatus(
+      readOf(
+        found(
+          { selected: 'not_asked', why: { why: 'not_synced' } },
+          {
+            conditions: {
+              items: [
+                {
+                  type: 'ComparisonError',
+                  truncated: true,
+                  lines: ['::cue-cmp:: bundle_refuse: …'],
+                },
+              ],
+              dropped: 0,
+            },
+          },
+        ),
+      ),
+    );
+    expect(screen.getByText(/bounded before it crossed to the screen/)).toBeDefined();
+    expect(screen.getByText(/`app status` prints it whole/)).toBeDefined();
+  });
+
+  test('whole conditions dropped by the set bound are counted, never silently shortened', () => {
+    renderStatus(
+      readOf(
+        found(
+          { selected: 'not_asked', why: { why: 'not_synced' } },
+          {
+            conditions: {
+              items: [{ type: 'ComparisonError', truncated: false, lines: ['refused'] }],
+              dropped: 2,
+            },
+          },
+        ),
+      ),
+    );
+    expect(screen.getByText('ComparisonError: refused')).toBeDefined();
+    expect(
+      screen.getByText(
+        '2 further conditions were dropped by the wire bound and are not shown here; `app status` prints the whole set.',
+      ),
+    ).toBeDefined();
+  });
+
+  test('the registration’s own health and the child roll-up are two distinct rows', () => {
+    renderStatus(
+      readOf(
+        found(
+          { selected: 'not_asked', why: { why: 'not_synced' } },
+          {
+            argoHealth: 'Progressing',
+            row: {
+              ...ROW,
+              health: {
+                source: 'bundle',
+                fold: { worst: 'Degraded', worstCount: 1, total: 2, pinned: 0 },
+              },
+            },
+          },
+        ),
+      ),
+    );
+    const facts = screen.getByRole('table', { name: 'Registration facts of web-prod' });
+    expect(within(facts).getByText('Argo CD health')).toBeDefined();
+    expect(within(facts).getByText('Workload health')).toBeDefined();
+    expect(within(facts).getByText('Progressing')).toBeDefined();
+    expect(within(facts).getByText('Degraded 1/2')).toBeDefined();
+  });
+
+  test('project and source directory are visible facts of the same read', () => {
+    renderStatus(
+      readOf(
+        found(
+          { selected: 'not_asked', why: { why: 'not_synced' } },
+          {
+            project: 'apps',
+            sourcePath: 'deploy/prod',
+          },
+        ),
+      ),
+    );
+    const facts = screen.getByRole('table', { name: 'Registration facts of web-prod' });
+    expect(within(facts).getByText('Project')).toBeDefined();
+    expect(within(facts).getByText('apps')).toBeDefined();
+    expect(within(facts).getByText('Source path')).toBeDefined();
+    expect(within(facts).getByText('deploy/prod')).toBeDefined();
+  });
+
+  test('the history table renders the carried deployments newest-first, dropping nothing', () => {
+    // The typed answer carries AT MOST three (the projection caps — pinned in core, where
+    // five dated deployments fold to the newest three). The screen re-derives nothing: it
+    // renders the carried rows in the carried order, so five here would have to stay five.
+    const entry = (id: number) => ({
+      id,
+      revision: `rev-${id}`,
+      deployedAt: `2026-01-0${id}T10:00:00Z`,
+    });
+    renderStatus(
+      readOf(
+        found(
+          { selected: 'not_asked', why: { why: 'not_synced' } },
+          {
+            history: [entry(5), entry(4), entry(3)],
+          },
+        ),
+      ),
+    );
+    const revisions = screen.getByRole('table', { name: 'Recent revisions' });
+    expect(within(revisions).getByText('#5')).toBeDefined();
+    expect(within(revisions).getByText('rev-5')).toBeDefined();
+    expect(within(revisions).getByText('2026-01-05T10:00:00Z')).toBeDefined();
+    expect(within(revisions).getByText('#3')).toBeDefined();
+    expect(screen.getByText(/Newest first, at most three/)).toBeDefined();
+    // The carried order is the render order: the newest deployment is the first body row.
+    const cells = Array.from(revisions.querySelectorAll('tbody td')).map((td) => td.textContent);
+    expect(cells.indexOf('#5')).toBeLessThan(cells.indexOf('#3'));
+  });
+
+  test('a raw tracked Service renders beside the workload, its unhealth-checked verdict unmeasured', () => {
+    renderStatus(
+      readOf(
+        found(
+          { selected: 'not_asked', why: { why: 'not_synced' } },
+          {
+            resources: [
+              {
+                kind: 'Application',
+                name: 'web',
+                namespace: 'team',
+                status: 'Synced',
+                health: 'Healthy',
+              },
+              { kind: 'Service', name: 'web-svc', namespace: 'team', status: 'Synced' },
+            ],
+          },
+        ),
+      ),
+    );
+    const resources = screen.getByRole('table', { name: 'Tracked resources' });
+    expect(within(resources).getByText('Service')).toBeDefined();
+    expect(within(resources).getByText('web-svc')).toBeDefined();
+    expect(within(resources).getByText('Application')).toBeDefined();
+    expect(within(resources).getByText('Healthy')).toBeDefined();
+    // The Service Argo CD has not health-checked shows the unmeasured marker, never an
+    // invented verdict. The row's own cells carry no '—' twice, so the marker count is exact.
+    expect(within(resources).getAllByText('—').length).toBe(1);
+  });
+
+  test('an old answer without the diagnostics stays honest: absence is said, never measured-empty', () => {
+    // No WI-1157 fields at all — the shape an answer recorded before this slice has.
+    renderStatus(readOf(found({ selected: 'not_asked', why: { why: 'not_synced' } })));
+    const facts = screen.getByRole('table', { name: 'Registration facts of web-prod' });
+    // Project, source path and the two revisions are all unmeasured on this old shape —
+    // the marker, never a made-up default or a zero.
+    expect(within(facts).getAllByText('—').length).toBeGreaterThanOrEqual(2);
+    expect(
+      screen.getByText(
+        'This read carried no Argo CD conditions facts, so nothing is claimed here.',
+      ),
+    ).toBeDefined();
+    expect(
+      screen.getByText('This read carried no sync-history facts, so nothing is claimed here.'),
+    ).toBeDefined();
+    expect(
+      screen.getByText(
+        'This read carried no tracked-resource facts — Argo CD has not reported `status.resources[]` here.',
+      ),
+    ).toBeDefined();
+  });
+
+  test('measured-empty is its own honest fact, distinct from absence', () => {
+    renderStatus(
+      readOf(
+        found(
+          { selected: 'not_asked', why: { why: 'not_synced' } },
+          {
+            conditions: { items: [], dropped: 0 },
+            history: [],
+            resources: [],
+          },
+        ),
+      ),
+    );
+    expect(screen.getByText('Argo CD reported no conditions for this registration.')).toBeDefined();
+    expect(
+      screen.getByText('Argo CD reported no deployments in this registration’s sync history.'),
+    ).toBeDefined();
+    expect(
+      screen.getByText('Argo CD reported no tracked resources for this registration.'),
+    ).toBeDefined();
+    // And absence's "carried no facts" wording is not on the screen beside it.
+    expect(screen.queryByText(/carried no Argo CD conditions facts/)).toBeNull();
+  });
+
+  test('a registration-arm fallback keeps the old answer’s verdict visible as the Argo CD row', () => {
+    // Health::Registration means the fold FELL BACK to `status.health.status`: for an
+    // answer predating `argoHealth`, that one field is the registration's own verdict by
+    // construction — carried forward, never dropped, and the roll-up row says there is none.
+    renderStatus(
+      readOf(
+        found(
+          { selected: 'not_asked', why: { why: 'not_synced' } },
+          {
+            row: { ...ROW, health: { source: 'registration', status: 'Healthy' } },
+          },
+        ),
+      ),
+    );
+    const facts = screen.getByRole('table', { name: 'Registration facts of web-prod' });
+    expect(within(facts).getByText('Healthy')).toBeDefined();
+    expect(within(facts).getByText('none — no tracked workload roll-up')).toBeDefined();
   });
 });
