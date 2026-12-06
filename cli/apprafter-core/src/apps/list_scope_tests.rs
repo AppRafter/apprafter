@@ -92,7 +92,8 @@ fn demo_kube() -> FakeKube {
     }
     // The managed bundles' child reads: the inner CR is absent (a plain answer the
     // facts survive), the pod list is an honest empty, and the WI-1160 Services and
-    // claims lists are honest empties too.
+    // claims lists are honest empties too. (Single-workload drills are the Detail
+    // plan — the overview's bulk lists never run here, WI-1161.)
     for name in ["web-prod", "api-prod", "ops-prod"] {
         let namespace = format!("{name}-ns");
         kube = kube
@@ -410,6 +411,66 @@ fn the_unlabelled_demand_stays_on_without_the_flag() {
         .expect("the strict drill-in");
     assert_eq!(answer, NamedRegistration::Missing);
     assert_eq!(kube.calls(), vec![named_get_argv("helm-web")]);
+}
+
+#[test]
+fn a_sibling_row_keeps_its_own_argo_health_beside_the_child_rollup() {
+    // WI-1161: the per-environment facts name the REGISTRATION's own verdict
+    // (`status.health.status`) beside the workload fold — two facts that can disagree.
+    // The sibling here is mid-rollout: its children fold `Progressing` while the parent
+    // Argo CD has not re-checked and still reads `Healthy`. The row carries BOTH, the
+    // own verdict derived from the SAME listed object — no extra GET, no wider read.
+    let mut staging = registration("api-staging", "apps", true);
+    staging["metadata"]["labels"]["apprafter.io/application"] = json!("api");
+    staging["metadata"]["labels"]["apprafter.io/environment"] = json!("staging");
+    staging["status"]["health"]["status"] = json!("Healthy");
+    staging["status"]["resources"][0]["health"]["status"] = json!("Progressing");
+    let mut primary = registration("api-prod", "apps", true);
+    primary["metadata"]["labels"]["apprafter.io/application"] = json!("api");
+    // The sibling scope is the point: with the primary's resources stripped the drill-in
+    // stops at NotSynced and issues no child read.
+    primary["status"]
+        .as_object_mut()
+        .unwrap()
+        .remove("resources");
+    let body = serde_json::to_string(&json!({ "items": [primary.clone(), staging] })).unwrap();
+    let kube = FakeKube::new()
+        .on_get(
+            &named_get("api-prod"),
+            FakeReply::Out(serde_json::to_string(&primary).unwrap()),
+        )
+        .on_list(&REGISTRATIONS_MANAGED, FakeReply::Out(body));
+    let answer = AppListScope::default()
+        .registration_status(&kube, "api-prod", None, &CancellationToken::new())
+        .expect("the sibling read");
+    let NamedRegistration::Found { status } = answer else {
+        panic!("the primary is visible")
+    };
+    let super::SiblingFacts::Listed { rows } = &status.siblings else {
+        panic!("the sibling scope answered: {:?}", status.siblings)
+    };
+    let [sibling] = rows.as_slice() else {
+        panic!("one sibling: {rows:?}")
+    };
+    assert_eq!(sibling.name.as_deref(), Some("api-staging"));
+    assert_eq!(
+        sibling.argo_health,
+        Some("Healthy".into()),
+        "the sibling's OWN Argo verdict, not the roll-up arm"
+    );
+    assert_eq!(
+        sibling.health,
+        Health::Bundle {
+            fold: super::BundleHealth {
+                worst: "Progressing".into(),
+                worst_count: 1,
+                total: 1,
+                pinned: 0,
+            }
+        },
+        "the child roll-up stays its own typed fact beside it"
+    );
+    kube.assert_all_answered();
 }
 
 #[test]

@@ -8,7 +8,7 @@
 // workload picker is the host's wired ask — the buttons name the exact pick they would ask
 // with. No IPC anywhere: the screen takes its read as a prop.
 import { describe, expect, mock, test } from 'bun:test';
-import { render, screen, within } from '@testing-library/react';
+import { cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
 import type { AppListRow } from '../../ipc/generated/AppListRow';
@@ -78,6 +78,8 @@ function found(
     conditions: RegistrationStatus['conditions'];
     history: RegistrationStatus['history'];
     resources: RegistrationStatus['resources'];
+    /** The bundle overview (WI-1161); left out, the answer predates the fact. */
+    bundle: RegistrationStatus['bundle'];
   }> = {},
 ): NamedRegistration {
   return {
@@ -98,6 +100,7 @@ function found(
       ...(overrides.conditions !== undefined && { conditions: overrides.conditions }),
       ...(overrides.history !== undefined && { history: overrides.history }),
       ...(overrides.resources !== undefined && { resources: overrides.resources }),
+      ...(overrides.bundle !== undefined && { bundle: overrides.bundle }),
       selected,
     },
   };
@@ -130,6 +133,7 @@ function renderStatus(
       refreshOpen={false}
       onBack={mock()}
       onChooseWorkload={mock()}
+      onOpenRegistration={mock()}
       {...props}
     />,
   );
@@ -482,6 +486,7 @@ describe('AppStatusScreen — the found answer’s own facts', () => {
         refreshOpen={false}
         onBack={mock()}
         onChooseWorkload={mock()}
+        onOpenRegistration={mock()}
       />,
     );
     expect(unsynced.getByRole('heading', { name: 'No workload to read yet' })).toBeDefined();
@@ -513,6 +518,7 @@ describe('AppStatusScreen — the found answer’s own facts', () => {
         refreshOpen={false}
         onBack={mock()}
         onChooseWorkload={mock()}
+        onOpenRegistration={mock()}
       />,
     );
     expect(
@@ -540,6 +546,7 @@ describe('AppStatusScreen — the found answer’s own facts', () => {
         refreshOpen={false}
         onBack={mock()}
         onChooseWorkload={mock()}
+        onOpenRegistration={mock()}
       />,
     );
     expect(
@@ -569,6 +576,7 @@ describe('AppStatusScreen — the found answer’s own facts', () => {
         refreshOpen={false}
         onBack={mock()}
         onChooseWorkload={mock()}
+        onOpenRegistration={mock()}
       />,
     );
     expect(
@@ -773,6 +781,7 @@ describe('AppStatusScreen — the Remove choices before the review (WI-1098)', (
         refreshOpen={false}
         onBack={mock()}
         onChooseWorkload={mock()}
+        onOpenRegistration={mock()}
         remove={wired}
       />,
     );
@@ -793,6 +802,7 @@ describe('AppStatusScreen — the Remove choices before the review (WI-1098)', (
         refreshOpen={false}
         onBack={mock()}
         onChooseWorkload={mock()}
+        onOpenRegistration={mock()}
         remove={wired}
       />,
     );
@@ -984,6 +994,7 @@ describe('AppStatusScreen — the Restart choices before the review (WI-1107)', 
           refreshOpen={false}
           onBack={mock()}
           onChooseWorkload={mock()}
+          onOpenRegistration={mock()}
           restart={wired}
         />,
       );
@@ -1176,6 +1187,7 @@ describe('AppStatusScreen — the Rollback choices before the review (WI-1113)',
           refreshOpen={false}
           onBack={mock()}
           onChooseWorkload={mock()}
+          onOpenRegistration={mock()}
           rollback={wired}
         />,
       );
@@ -1398,6 +1410,7 @@ describe('AppStatusScreen — the Rollback choices before the review (WI-1113)',
         refreshOpen={false}
         onBack={mock()}
         onChooseWorkload={mock()}
+        onOpenRegistration={mock()}
         rollback={{ onReview }}
       />,
     );
@@ -1545,6 +1558,7 @@ describe('AppStatusScreen — the Unpin entry point (WI-1122)', () => {
           refreshOpen={false}
           onBack={mock()}
           onChooseWorkload={mock()}
+          onOpenRegistration={mock()}
           unpin={wired}
         />,
       );
@@ -1835,6 +1849,7 @@ describe('AppStatusScreen — the Logs section under a denied pod listing (WI-11
         refreshOpen={false}
         onBack={mock()}
         onChooseWorkload={mock()}
+        onOpenRegistration={mock()}
         logs={logs}
       />
     );
@@ -1877,10 +1892,7 @@ describe('AppStatusScreen — the explicit read-only state (WI-1158)', () => {
     // wider list scope surfaced. The host passes no wirings and the screen says why.
     renderStatus(
       readOf(
-        found(
-          { selected: 'not_asked', why: { why: 'not_synced' } },
-          { operationsEligible: false },
-        ),
+        found({ selected: 'not_asked', why: { why: 'not_synced' } }, { operationsEligible: false }),
       ),
       { readOnly: true },
     );
@@ -2272,5 +2284,246 @@ describe('AppStatusScreen — the registration’s own Argo CD diagnostics (WI-1
     const facts = screen.getByRole('table', { name: 'Registration facts of web-prod' });
     expect(within(facts).getByText('Healthy')).toBeDefined();
     expect(within(facts).getByText('none — no tracked workload roll-up')).toBeDefined();
+  });
+});
+
+describe('AppStatusScreen — the bundle overview (WI-1161)', () => {
+  /** The demo overview: a whole-bundle ask that both bulk reads answered. */
+  const READ_BUNDLE: RegistrationStatus['bundle'] = {
+    bundle: 'read',
+    namespace: 'web',
+    crs: { read: 'listed' },
+    pods: { read: 'listed' },
+    rows: [
+      {
+        name: 'web',
+        phase: 'Ready',
+        image: 'ghcr.io/acme/web:1.9',
+        pods: { ready: 2, total: 2 },
+      },
+      {
+        // A CR writing no phase and reporting no image; a pod bucket that matched
+        // nothing: measured absences and a MEASURED zero — never invented words.
+        name: 'web-worker',
+        pods: { ready: 0, total: 0 },
+      },
+    ],
+  };
+
+  test('the read overview: phase, effective image, ready/total — 0/0 stays a zero', () => {
+    renderStatus(
+      readOf(found({ selected: 'not_asked', why: { why: 'not_synced' } }, { bundle: READ_BUNDLE })),
+    );
+    const table = screen.getByRole('table', { name: 'Workload overview (namespace web)' });
+    expect(within(table).getByText('Ready')).toBeDefined();
+    expect(within(table).getByText('ghcr.io/acme/web:1.9')).toBeDefined();
+    expect(within(table).getByText('2/2')).toBeDefined();
+    // The measured zero is the zero it is — never the unmeasured marker.
+    expect(within(table).getByText('0/0')).toBeDefined();
+    // The measured-absent cells of the second workload.
+    const dashes = within(table).getAllByText('—');
+    expect(dashes.length).toBe(2);
+  });
+
+  test('an overview row is the exact drill-in ask', async () => {
+    const onChooseWorkload = mock();
+    const user = userEvent.setup();
+    renderStatus(
+      readOf(found({ selected: 'not_asked', why: { why: 'not_synced' } }, { bundle: READ_BUNDLE })),
+      { onChooseWorkload },
+    );
+    await user.click(
+      within(screen.getByRole('table', { name: 'Workload overview (namespace web)' })).getByRole(
+        'button',
+        { name: 'web-worker' },
+      ),
+    );
+    expect(onChooseWorkload).toHaveBeenCalledWith('web-worker');
+  });
+
+  test('a refused CR list leaves phase and image unmeasured beside the pod counts', () => {
+    renderStatus(
+      readOf(
+        found(
+          { selected: 'not_asked', why: { why: 'not_synced' } },
+          {
+            bundle: {
+              bundle: 'read',
+              namespace: 'web',
+              crs: { read: 'denied', reason: 'forbidden' },
+              pods: { read: 'listed' },
+              rows: [{ name: 'web', pods: { ready: 1, total: 2 } }],
+            },
+          },
+        ),
+      ),
+    );
+    const table = screen.getByRole('table', { name: 'Workload overview (namespace web)' });
+    expect(within(table).getByText('1/2')).toBeDefined();
+    const dashes = within(table).getAllByText('—');
+    expect(dashes.length).toBe(2);
+    expect(
+      screen.getByText(/The workload-CR list was refused — the account may not read it/),
+    ).toBeDefined();
+  });
+
+  test('a refused pod list leaves PODS unmeasured — never 0/0 — beside the CR facts', () => {
+    renderStatus(
+      readOf(
+        found(
+          { selected: 'not_asked', why: { why: 'not_synced' } },
+          {
+            bundle: {
+              bundle: 'read',
+              namespace: 'web',
+              crs: { read: 'listed' },
+              pods: { read: 'denied', reason: 'forbidden' },
+              rows: [{ name: 'web', phase: 'Ready', image: 'ghcr.io/acme/web:1.9' }],
+            },
+          },
+        ),
+      ),
+    );
+    const table = screen.getByRole('table', { name: 'Workload overview (namespace web)' });
+    expect(within(table).getByText('Ready')).toBeDefined();
+    expect(within(table).getByText('ghcr.io/acme/web:1.9')).toBeDefined();
+    expect(within(table).getByText('—')).toBeDefined();
+    expect(within(table).queryByText('0/0')).toBeNull();
+    expect(
+      screen.getByText(/The pod list was refused — the account may not read it/),
+    ).toBeDefined();
+    expect(screen.getByText(/PODS is unmeasured, never 0\/0/)).toBeDefined();
+  });
+
+  test('the shapes that are not a table say so, each in its own words', () => {
+    renderStatus(
+      readOf(
+        found(
+          { selected: 'not_asked', why: { why: 'not_synced' } },
+          { bundle: { bundle: 'not_requested' } },
+        ),
+      ),
+    );
+    expect(
+      screen.getByText(
+        /No bundle overview was read: this registration was read for ONE exact workload/,
+      ),
+    ).toBeDefined();
+    expect(screen.queryByRole('table', { name: /Workload overview/ })).toBeNull();
+
+    cleanup();
+    renderStatus(
+      readOf(
+        found(
+          { selected: 'not_asked', why: { why: 'not_synced' } },
+          { bundle: { bundle: 'no_workloads' } },
+        ),
+      ),
+    );
+    expect(
+      screen.getByText(
+        /No AppRafter workloads were reported for this registration, so there is no workload overview/,
+      ),
+    ).toBeDefined();
+
+    cleanup();
+    renderStatus(
+      readOf(
+        found(
+          { selected: 'not_asked', why: { why: 'not_synced' } },
+          { bundle: { bundle: 'mixed_namespaces' } },
+        ),
+      ),
+    );
+    expect(
+      screen.getByText(
+        /The workloads do not share one known namespace, so no namespace-scoped overview was read/,
+      ),
+    ).toBeDefined();
+    expect(screen.getByText(/none was guessed, and no all-namespaces search ran/)).toBeDefined();
+
+    // No bundle facts at all: an answer predating the overview says so — never an
+    // empty table and never a claim.
+    cleanup();
+    renderStatus(readOf(found({ selected: 'not_asked', why: { why: 'not_synced' } })));
+    expect(screen.getByText(/This read carried no bundle-overview facts/)).toBeDefined();
+    expect(screen.queryByRole('table', { name: /Workload overview/ })).toBeNull();
+  });
+});
+
+describe('AppStatusScreen — the sibling table (WI-1161)', () => {
+  /** Two siblings: one whose OWN Argo verdict disagrees with its child roll-up, and one
+   *  old-shape row with no own-health fact at all. */
+  const SIBLINGS: RegistrationStatus['siblings'] = {
+    siblings: 'listed',
+    rows: [
+      {
+        name: 'api-staging',
+        env: 'staging',
+        destinationNamespace: 'api-staging',
+        workloads: 1,
+        repo: 'git.example/acme/api',
+        sync: 'OutOfSync',
+        health: {
+          source: 'bundle',
+          fold: { worst: 'Progressing', worstCount: 1, total: 1, pinned: 0 },
+        },
+        argoHealth: 'Healthy',
+      },
+      {
+        name: 'api-legacy',
+        env: null,
+        destinationNamespace: null,
+        workloads: null,
+        repo: null,
+        sync: null,
+        health: { source: 'registration', status: 'Degraded' },
+      },
+    ],
+  };
+
+  test('HEALTH is the sibling’s OWN Argo verdict — the disagreeing roll-up is not shown as it', () => {
+    renderStatus(
+      readOf(
+        found(
+          { selected: 'not_asked', why: { why: 'not_synced' } },
+          {
+            row: { ...ROW, name: 'api-prod', application: undefined } as AppListRow,
+            siblings: SIBLINGS,
+          },
+        ),
+      ),
+    );
+    const table = screen.getByRole('table', { name: 'Sibling registrations' });
+    const stagingRow = within(table).getByRole('button', { name: 'api-staging' }).closest('tr');
+    expect(stagingRow).not.toBeNull();
+    // The OWN verdict renders — and the child roll-up word appears NOWHERE in that row.
+    expect(stagingRow && within(stagingRow as HTMLElement).getByText('Healthy')).toBeDefined();
+    expect(stagingRow && within(stagingRow as HTMLElement).queryByText('Progressing')).toBeNull();
+    // The whole-table sanity: the roll-up word is not a Health cell anywhere in it.
+    expect(within(table).queryByText('Progressing')).toBeNull();
+    // The environment, destination namespace and sync verdicts are the row's own facts.
+    expect(within(table).getByText('OutOfSync')).toBeDefined();
+    // The old-shape row: no own-health fact is the unmeasured marker, never the
+    // registration-arm verdict standing in; an absent sync is the CLI's own word.
+    const legacyRow = within(table).getByRole('button', { name: 'api-legacy' }).closest('tr');
+    expect(legacyRow && within(legacyRow as HTMLElement).getByText('Unknown')).toBeDefined();
+    // Namespace and Health are both absent facts here: the unmeasured marker, twice.
+    expect(legacyRow && within(legacyRow as HTMLElement).getAllByText('—').length).toBe(2);
+  });
+
+  test('a sibling row’s click opens that exact registration', async () => {
+    const onOpenRegistration = mock();
+    const user = userEvent.setup();
+    renderStatus(
+      readOf(found({ selected: 'not_asked', why: { why: 'not_synced' } }, { siblings: SIBLINGS })),
+      { onOpenRegistration },
+    );
+    await user.click(
+      within(screen.getByRole('table', { name: 'Sibling registrations' })).getByRole('button', {
+        name: 'api-staging',
+      }),
+    );
+    expect(onOpenRegistration).toHaveBeenCalledWith('api-staging');
   });
 });

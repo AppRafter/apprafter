@@ -25,6 +25,7 @@ import type { AddHints } from '../generated/AddHints';
 import type { AddSourceRead } from '../generated/AddSourceRead';
 import type { AppListRow } from '../generated/AppListRow';
 import type { AppRestartScope } from '../generated/AppRestartScope';
+import type { BundleSummary } from '../generated/BundleSummary';
 import type { ClaimFacts } from '../generated/ClaimFacts';
 import { CORE_ERROR_CODES } from '../generated/core-errors';
 import { DESKTOP_ERROR_CODES } from '../generated/errors';
@@ -373,6 +374,8 @@ const APP_ROWS: Record<string, AppListRow[]> = {
         source: 'bundle',
         fold: { worst: 'Healthy', worstCount: 2, total: 2, pinned: 0 },
       },
+      // The registration's OWN Argo verdict, beside the fold (WI-1161).
+      argoHealth: 'Healthy',
     },
     {
       name: 'api-prod',
@@ -385,6 +388,7 @@ const APP_ROWS: Record<string, AppListRow[]> = {
         source: 'bundle',
         fold: { worst: 'Degraded', worstCount: 1, total: 3, pinned: 1 },
       },
+      argoHealth: 'Degraded',
     },
     {
       name: 'docs-prod',
@@ -394,6 +398,7 @@ const APP_ROWS: Record<string, AppListRow[]> = {
       repo: null,
       sync: null,
       health: { source: 'registration', status: null },
+      // Nothing synced: Argo CD has not health-checked it — absent, never invented.
     },
   ],
 };
@@ -485,12 +490,96 @@ interface DemoRegistration {
   readonly workloads: WorkloadRef[];
   /** The application's other per-environment registrations, as the scope answered. */
   readonly siblings: SiblingFacts;
+  /**
+   * The bundle overview (WI-1161), exactly what Core's composed read carries: the two
+   * namespace-scoped bulk reads for a whole-bundle ask (no pick, more than one
+   * workload), `not_requested` for an exact pick or a single workload read exactly, and
+   * `no_workloads` for nothing reported. Absent is an answer predating the fact —
+   * never an overview that ran and found nothing.
+   */
+  readonly bundle?: BundleSummary;
+  /**
+   * The registration's own list row, ONLY for a demo registration the Applications
+   * list does not show (a per-environment sibling the demo reaches by its sibling row's
+   * exact click): the row the sibling table showed, so the drill-in answers the same
+   * facts the click promised. A listed registration's row comes from APP_ROWS.
+   */
+  readonly row?: AppListRow;
+  /**
+   * The AppProject the exact read enforces, when the demo records one — the facts
+   * table's Project row. Absent is an answer predating the fact (unmeasured).
+   */
+  readonly project?: string;
   /** The requested Git revision (`spec.source.targetRevision`), when the demo records one
    *  (WI-1120) — held beside, never folded into, `syncRevision`. */
   readonly targetRevision?: string;
   /** The observed sync revision (`status.sync.revision`), when the demo records one. */
   readonly syncRevision?: string;
 }
+
+/**
+ * The demo's per-environment SIBLING rows (WI-1161): the other registrations of one
+ * logical application, each an `AppListRow` with its real environment label, destination
+ * namespace, sync verdict and health. HEALTH is the registration's OWN Argo verdict
+ * (`argoHealth`) held beside the child roll-up (`health`) — and `api-staging` is the
+ * fixture where they DISAGREE: the parent still reads `Healthy` (Argo CD has not
+ * re-checked it) while its children fold `Progressing`. The table must show the OWN
+ * verdict, never present the roll-up as the registration's. IMMUTABLE SEED DATA: every
+ * registration's sibling list clones its rows, and the staging registrations carry the
+ * prod row back.
+ */
+const STAGING_SIBLINGS = {
+  'web-staging': {
+    name: 'web-staging',
+    env: 'staging',
+    destinationNamespace: 'web-staging',
+    workloads: 1,
+    repo: 'git.example/acme/web',
+    sync: 'Synced',
+    health: { source: 'bundle', fold: { worst: 'Healthy', worstCount: 1, total: 1, pinned: 0 } },
+    argoHealth: 'Healthy',
+  },
+  'api-staging': {
+    name: 'api-staging',
+    env: 'staging',
+    destinationNamespace: 'api-staging',
+    workloads: 1,
+    repo: 'git.example/acme/api',
+    sync: 'OutOfSync',
+    health: {
+      source: 'bundle',
+      fold: { worst: 'Progressing', worstCount: 1, total: 1, pinned: 0 },
+    },
+    // The disagreement (WI-1161): own `Healthy`, children `Progressing`.
+    argoHealth: 'Healthy',
+  },
+} satisfies Record<string, AppListRow>;
+
+const PROD_SIBLINGS = {
+  'web-prod': {
+    name: 'web-prod',
+    env: 'production',
+    destinationNamespace: 'web',
+    workloads: 2,
+    repo: 'git.example/acme/web',
+    sync: 'Synced',
+    health: { source: 'bundle', fold: { worst: 'Healthy', worstCount: 2, total: 2, pinned: 0 } },
+    argoHealth: 'Healthy',
+  },
+  'api-prod': {
+    name: 'api-prod',
+    env: 'production',
+    destinationNamespace: 'api',
+    workloads: 3,
+    repo: 'git.example/acme/api',
+    sync: 'Synced',
+    health: {
+      source: 'bundle',
+      fold: { worst: 'Degraded', worstCount: 1, total: 3, pinned: 0 },
+    },
+    argoHealth: 'Degraded',
+  },
+} satisfies Record<string, AppListRow>;
 
 const REGISTRATIONS: Record<string, Record<string, DemoRegistration>> = {
   'prod-eu': {
@@ -501,7 +590,37 @@ const REGISTRATIONS: Record<string, Record<string, DemoRegistration>> = {
         { namespace: 'web', name: 'web' },
         { namespace: 'web', name: 'web-worker' },
       ],
-      siblings: { siblings: 'listed', rows: [] },
+      siblings: {
+        siblings: 'listed',
+        // The staging deployment of the same application: a real row with its own
+        // environment, destination namespace, sync verdict and health — each cell the
+        // demo cluster's own answer (WI-1161's multi-env facts).
+        rows: [structuredClone(STAGING_SIBLINGS['web-staging'])],
+      },
+      // The whole-bundle overview (no pick, two workloads): both workloads share the
+      // `web` namespace, so two namespace-scoped bulk reads answer every row.
+      bundle: {
+        bundle: 'read',
+        namespace: 'web',
+        crs: { read: 'listed' },
+        pods: { read: 'listed' },
+        rows: [
+          {
+            name: 'web',
+            phase: 'Ready',
+            image: 'ghcr.io/apprafter-demo/web:1.4.2',
+            pods: { ready: 2, total: 2 },
+          },
+          {
+            // The listed pod bucket matched nothing for this workload: a MEASURED
+            // zero, never a denial (WI-1161's known-vs-denied line).
+            name: 'web-worker',
+            phase: 'Ready',
+            image: 'ghcr.io/apprafter-demo/web-worker:2.0.1',
+            pods: { ready: 0, total: 0 },
+          },
+        ],
+      },
     },
     // Three workloads, same rule; the pods show a crash-looping container. This
     // registration also carries the WI-1120 readback facts: the revision it requests
@@ -513,9 +632,37 @@ const REGISTRATIONS: Record<string, Record<string, DemoRegistration>> = {
         { namespace: 'api', name: 'api-worker' },
         { namespace: 'api', name: 'api-cron' },
       ],
-      siblings: { siblings: 'listed', rows: [] },
+      siblings: {
+        siblings: 'listed',
+        rows: [structuredClone(STAGING_SIBLINGS['api-staging'])],
+      },
       targetRevision: 'main',
       syncRevision: '1a2b3c4d5e6f70819a2b3c4d5e6f70819a2b3c4d',
+      // The overview answers with what the namespace really holds: the api workload's
+      // bucket is 1/2 (its second pod crash-loops), api-worker is scaled to nothing
+      // here, and api-cron's CR writes no phase and reports no image yet — measured
+      // absences, never invented words.
+      bundle: {
+        bundle: 'read',
+        namespace: 'api',
+        crs: { read: 'listed' },
+        pods: { read: 'listed' },
+        rows: [
+          {
+            name: 'api',
+            phase: 'Ready',
+            image: 'ghcr.io/apprafter-demo/api:live',
+            pods: { ready: 1, total: 2 },
+          },
+          {
+            name: 'api-worker',
+            phase: 'Ready',
+            image: 'ghcr.io/apprafter-demo/api-worker:5.1.0',
+            pods: { ready: 0, total: 0 },
+          },
+          { name: 'api-cron', pods: { ready: 0, total: 0 } },
+        ],
+      },
     },
     // The legacy unlabelled registration, nothing synced: the drill-in answers
     // `not_synced` and the siblings answer `unlabelled` — no scope asked.
@@ -523,21 +670,51 @@ const REGISTRATIONS: Record<string, Record<string, DemoRegistration>> = {
       application: null,
       workloads: [],
       siblings: { siblings: 'unlabelled' },
+      // Nothing reported: the overview has no subject, and that is NOT a sync verdict.
+      bundle: { bundle: 'no_workloads' },
+    },
+    // The staging deployments, reached by the sibling rows' exact clicks (they are not
+    // rows of the demo LIST; their `row` is the fact the sibling table showed).
+    'web-staging': {
+      application: 'web',
+      workloads: [{ namespace: 'web-staging', name: 'web' }],
+      siblings: {
+        siblings: 'listed',
+        rows: [structuredClone(PROD_SIBLINGS['web-prod'])],
+      },
+      row: STAGING_SIBLINGS['web-staging'],
+      project: 'apps',
+      bundle: { bundle: 'not_requested' },
+    },
+    'api-staging': {
+      application: 'api',
+      workloads: [{ namespace: 'api-staging', name: 'api' }],
+      siblings: {
+        siblings: 'listed',
+        rows: [structuredClone(PROD_SIBLINGS['api-prod'])],
+      },
+      row: STAGING_SIBLINGS['api-staging'],
+      project: 'apps',
+      // One workload, read exactly without a pick: the Detail plan — the overview is
+      // not_requested and the drill-in carries the exact facts.
+      bundle: { bundle: 'not_requested' },
     },
   },
 };
 
 /**
- * The demo pods per workload name (WI-1057): what the drill-in's pod read listed,
- * the kubelet's own words. A workload this table does not name answers the honest
- * EMPTY list — the selector matched nothing, a fact, never a failure.
+ * The demo pods per workload (WI-1057): what the drill-in's pod read listed, the
+ * kubelet's own words, keyed by the EXACT registration + namespace + workload a pod
+ * belongs to — so the staging deployments answer their own pods, never a prod
+ * neighbour's. A workload this table does not name answers the honest EMPTY list —
+ * the selector matched nothing, a fact, never a failure.
  */
 const PODS: Record<string, PodFact[]> = {
-  web: [
+  'prod-eu\u0000web\u0000web': [
     { name: 'web-7d9f', phase: 'Running', ready: 1, containers: 1, restarts: 0, waiting: null },
     { name: 'web-k2vm', phase: 'Running', ready: 1, containers: 1, restarts: 0, waiting: null },
   ],
-  api: [
+  'prod-eu\u0000api\u0000api': [
     { name: 'api-5xq1', phase: 'Running', ready: 2, containers: 2, restarts: 0, waiting: null },
     {
       name: 'api-9zr4',
@@ -548,19 +725,51 @@ const PODS: Record<string, PodFact[]> = {
       waiting: 'CrashLoopBackOff',
     },
   ],
+  'prod-eu\u0000api-staging\u0000api': [
+    { name: 'api-stg-9k2', phase: 'Running', ready: 1, containers: 1, restarts: 0, waiting: null },
+    {
+      name: 'api-stg-4tv8',
+      phase: 'Pending',
+      ready: 0,
+      containers: 1,
+      restarts: 0,
+      waiting: 'ContainerCreating',
+    },
+    {
+      name: 'api-stg-1mwr',
+      phase: 'Pending',
+      ready: 0,
+      containers: 1,
+      restarts: 0,
+      waiting: 'ContainerCreating',
+    },
+  ],
+};
+
+/**
+ * The drill-in's per-workload CR phases beyond the default (WI-1161's staging realism):
+ * the exact registration + namespace + workload a CR belongs to, and the phase the demo
+ * cluster wrote on it. A ref this table does not name answers the operator's usual
+ * `Ready`. IMMUTABLE SEED DATA.
+ */
+const CR_PHASES: Record<string, string> = {
+  'prod-eu\u0000api-staging\u0000api': 'Progressing',
+  'prod-eu\u0000web-staging\u0000web': 'Ready',
 };
 
 /**
  * The drill-in's per-workload CR facts beyond the phase (WI-1120): the image-pin
- * annotation and the observed image facts, only where the demo records them. A workload
- * this table does not name answers exactly the old CR shape — absent facts unavailable,
- * never "not pinned". IMMUTABLE SEED DATA: it is never mutated — the Unpin wire's
- * releases (WI-1123) live in each install's own `pins` state, seeded from this table by
- * exact target + namespace + workload, so a fresh install starts pinned again and the
- * unpin and the WI-1120 readback always read the same live facts.
+ * annotation and the observed image facts, only where the demo records them — keyed by
+ * the EXACT registration + namespace + workload the CR belongs to, so a staging
+ * neighbour never inherits a prod fact. A workload this table does not name answers
+ * exactly the old CR shape — absent facts unavailable, never "not pinned". IMMUTABLE
+ * SEED DATA: it is never mutated — the Unpin wire's releases (WI-1123) live in each
+ * install's own `pins` state, seeded from this table by exact target + namespace +
+ * workload, so a fresh install starts pinned again and the unpin and the WI-1120
+ * readback always read the same live facts.
  */
 const CR_FACTS: Partial<Record<string, { pin?: ImagePin; image?: ImageStatus }>> = {
-  api: {
+  'prod-eu\u0000api\u0000api': {
     pin: {
       pin: 'pinned',
       reference: 'ghcr.io/apprafter-demo/api@sha256:5f8a1c4e7b0d3f6a9c2e5b18d4f7a0c3e6b9d2f5',
@@ -573,7 +782,7 @@ const CR_FACTS: Partial<Record<string, { pin?: ImagePin; image?: ImageStatus }>>
   // The measured-unpinned case (WI-1123): the CR fact the demo records so a
   // no-pin answer is MEASURED — `already_unpinned`, no handle — while a
   // workload with NO recorded fact stays unmeasured (never proof of a no-pin).
-  'api-worker': {
+  'prod-eu\u0000api\u0000api-worker': {
     pin: { pin: 'not_pinned' },
   },
 };
@@ -593,7 +802,7 @@ const seedPins = (): Map<string, ImagePin> => {
     for (const registration of Object.values(registrations)) {
       for (const ref of registration.workloads) {
         if (ref.namespace === null) continue;
-        const facts = CR_FACTS[ref.name];
+        const facts = CR_FACTS[`${target}\u0000${ref.namespace}\u0000${ref.name}`];
         if (facts?.pin !== undefined) {
           pins.set(pinKey(target, ref.namespace, ref.name), structuredClone(facts.pin));
         }
@@ -680,18 +889,20 @@ const workloadDetail = (
   ref: WorkloadRef,
   pins: Map<string, ImagePin>,
 ): WorkloadDetail => {
-  const facts = CR_FACTS[ref.name] ?? {};
+  const facts = CR_FACTS[`${target}\u0000${ref.namespace ?? ''}\u0000${ref.name}`] ?? {};
   const pin =
     ref.namespace === null ? undefined : pins.get(pinKey(target, ref.namespace, ref.name));
   return {
     workload: structuredClone(ref),
     cr: {
       cr: 'found',
-      phase: 'Ready',
+      // The CR's own phase, per exact registration: the staging deployments are
+      // mid-rollout where their sibling rows say so — never a hardcoded verdict.
+      phase: CR_PHASES[`${target}\u0000${ref.namespace ?? ''}\u0000${ref.name}`] ?? 'Ready',
       ...(pin !== undefined && { pin }),
       ...(facts.image !== undefined && { image: facts.image }),
     },
-    pods: { kind: 'listed', pods: structuredClone(PODS[ref.name] ?? []) },
+    pods: { kind: 'listed', pods: structuredClone(PODS[podsKey(target, ref)] ?? []) },
     // An ordinary demo answer: measured rows (or the measured-empty fact), never the
     // OLDER answer's shape — the fields are what a live read carries now.
     services:
@@ -700,6 +911,10 @@ const workloadDetail = (
     secretRefs: WORKLOAD_SECRET_REFS[ref.name] ?? [],
   };
 };
+
+/** The pods table's exact address: the registration + namespace + workload a read named. */
+const podsKey = (target: string, ref: WorkloadRef): string =>
+  `${target}\u0000${ref.namespace ?? ''}\u0000${ref.name}`;
 
 /**
  * The read's whole typed answer for one selector triple (WI-1057): the pick is the
@@ -715,7 +930,8 @@ const registrationAnswer = (
   pins: Map<string, ImagePin>,
 ): NamedRegistration => {
   const demo = REGISTRATIONS[target]?.[registration];
-  const demoRow = APP_ROWS[target]?.find((candidate) => candidate.name === registration);
+  const demoRow =
+    APP_ROWS[target]?.find((candidate) => candidate.name === registration) ?? demo?.row;
   if (demo === undefined || demoRow === undefined) {
     // WI-1158: a wider-scope row the scope surfaces answers its own read-only
     // details — the typed facts, `operationsEligible` false, no child reads, and an
@@ -749,6 +965,18 @@ const registrationAnswer = (
   const names = demo.workloads.map((ref) => ref.name);
   const solo = names.length === 1 ? names[0] : undefined;
   const picked = workload ?? solo ?? null;
+  // The overview rides the SAME plan decision Core makes (WI-1161): the two namespace
+  // bulk reads answer a whole-bundle ask only (no pick, more than one workload); an
+  // exact pick or a single workload read exactly is `not_requested` — no bulk facts, no
+  // wider permission — and nothing reported is `no_workloads`, never a sync verdict.
+  const bundle: BundleSummary | undefined =
+    demo.bundle === undefined
+      ? undefined
+      : names.length === 0
+        ? { bundle: 'no_workloads' }
+        : workload !== null || names.length === 1
+          ? { bundle: 'not_requested' }
+          : structuredClone(demo.bundle);
   let selected: SelectedWorkload;
   if (picked === null) {
     selected =
@@ -780,6 +1008,11 @@ const registrationAnswer = (
       // the registrations without keep the exact old answer shape.
       ...(demo.targetRevision !== undefined && { targetRevision: demo.targetRevision }),
       ...(demo.syncRevision !== undefined && { syncRevision: demo.syncRevision }),
+      // The exact read's enforced AppProject (WI-1157), where the demo records one.
+      ...(demo.project !== undefined && { project: demo.project }),
+      // The overview (WI-1161), under the same plan gating Core runs — absent only on
+      // an answer predating the fact.
+      ...(bundle !== undefined && { bundle }),
       selected,
     },
   };
@@ -2662,7 +2895,7 @@ export function d5Handlers(
           measured: 'pinned',
           pin: {
             reference: fact.reference,
-            tag: CR_FACTS[workload]?.image?.tag ?? null,
+            tag: CR_FACTS[pinKey(target, namespace, workload)]?.image?.tag ?? null,
           },
         };
       };

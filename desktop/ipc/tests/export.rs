@@ -330,6 +330,12 @@ fn preview_d5_bindings_manifest() {
         "NoPodRead.ts",
         "SiblingFacts.ts",
         "SelectedWorkload.ts",
+        // WI-1161: the bundle overview rides the same answer — the overview state, the
+        // two bulk reads' state, and the per-workload row and pod-count facts.
+        "BundleSummary.ts",
+        "SummaryListRead.ts",
+        "WorkloadPodCounts.ts",
+        "WorkloadSummaryRow.ts",
         // WI-1065: the application-logs outcome and its dependency closure.
         "AppLogs.ts",
         "NoLogsRead.ts",
@@ -1510,12 +1516,14 @@ fn export_app_remove_wire_selective() {
     }
 }
 
-/// The selective committed writer for the status readback's widened facts (WI-1120) —
-/// the same safe seam as the writers above, never the unfiltered suite: it renders the
-/// whole surface into an owned tempdir and writes ONLY the four files the readback's
-/// projection touches — the two widened answers (`RegistrationStatus.ts`, `CrFacts.ts`)
-/// and the two new pin/image types their closure renders (`ImagePin.ts`,
-/// `ImageStatus.ts`) — over the committed tree, then verifies exactly those files
+/// The selective committed writer for the status readback's widened facts (WI-1120,
+/// extended by WI-1161) — the same safe seam as the writers above, never the unfiltered
+/// suite: it renders the whole surface into an owned tempdir and writes ONLY the files
+/// the readback's projection touches — the two widened answers (`RegistrationStatus.ts`,
+/// `CrFacts.ts`), the two pin/image types their closure renders (`ImagePin.ts`,
+/// `ImageStatus.ts`), and the bundle overview's four type files the composed read now
+/// carries (`BundleSummary.ts`, `SummaryListRead.ts`, `WorkloadPodCounts.ts`,
+/// `WorkloadSummaryRow.ts`) — over the committed tree, then verifies exactly those files
 /// against the render. No command registry file is approved: the readback adds no
 /// command, provider, read or query, so `commands.ts` must not move. Every written byte
 /// is a rendered byte; nothing is hand-authored, and no other working file is read for
@@ -1532,9 +1540,17 @@ fn export_app_status_wire_selective() {
         .join("src/ipc/generated");
     let approved: &[&Path] = &[
         Path::new("RegistrationStatus.ts"),
+        // WI-1161: the row projection gained the registration's OWN Argo verdict beside
+        // the fold — a status-answer fact (the primary's row) and the sibling rows'
+        // per-environment health, derived from the same listed objects.
+        Path::new("AppListRow.ts"),
         Path::new("CrFacts.ts"),
         Path::new("ImagePin.ts"),
         Path::new("ImageStatus.ts"),
+        Path::new("BundleSummary.ts"),
+        Path::new("SummaryListRead.ts"),
+        Path::new("WorkloadPodCounts.ts"),
+        Path::new("WorkloadSummaryRow.ts"),
     ];
     // The render carries every approved output.
     for output in approved {

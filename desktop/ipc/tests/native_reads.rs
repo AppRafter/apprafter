@@ -149,6 +149,16 @@ fn answer_of(kind: ReadKind) -> ReadAnswer {
         ReadKind::Validate { .. } => {
             ReadAnswer::Validate(apprafter_core::apps::validate::SelectedValidation::Missing)
         }
+        // The Add form's hints' honest no-fact answer (WI-1163): no cluster is
+        // reachable in this shared fixture, so neither half claims a fact — both
+        // `unknown`, always equal for the same kind, never a fabricated suggestion.
+        // The form's own behavior is the native shell's suite.
+        ReadKind::AddHints => ReadAnswer::AddHints(
+            apprafter_core::apps::add_hints::AddHints {
+                default_environment: apprafter_core::apps::add_hints::DefaultEnvironmentHint::Unknown,
+                namespaces: apprafter_core::apps::add_hints::NamespaceHint::Unknown,
+            },
+        ),
     }
 }
 
@@ -413,6 +423,7 @@ fn echo_status(registration: &str) -> RegistrationStatus {
             repo: None,
             sync: None,
             health: Health::Registration { status: None },
+            argo_health: None,
         },
         application: Some(registration.to_string()),
         // WI-1158: the echo's row answers to the default visibility — a found echo is
@@ -422,7 +433,9 @@ fn echo_status(registration: &str) -> RegistrationStatus {
         workloads: Vec::new(),
         siblings: apprafter_core::apps::SiblingFacts::Unlabelled,
         // The echo carries none of the WI-1120 readback facts — the literals stay the
-        // old answer's shape, absent facts unavailable.
+        // old answer's shape, absent facts unavailable. The bundle overview (WI-1161)
+        // is the same: absent, never a summary that ran and found nothing.
+        bundle: None,
         target_revision: None,
         sync_revision: None,
         // WI-1157: the registration's own diagnostics ride only where a read carries

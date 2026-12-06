@@ -96,6 +96,10 @@ fn a_row_carries_its_facts_and_nothing_else() {
                     pinned: 0,
                 }
             },
+            // The registration's OWN verdict, off the same object — the fixture writes
+            // `REGISTRATION-LEVEL`, a word no fold can produce, so this row proves the
+            // parent's verdict rides BESIDE the children's roll-up, never merged into it.
+            argo_health: Some("REGISTRATION-LEVEL".into()),
         }
     );
 }
@@ -851,6 +855,31 @@ fn events_list<'a>(namespace: &'a str) -> KubeList<'a> {
         selector: "",
         scope: KubeScope::Namespace(namespace),
     }
+}
+
+/// The bundle overview's first bulk read (WI-1161): every AppRafter CR in the workload
+/// namespace, no selector.
+fn overview_crs_list<'a>(namespace: &'a str) -> KubeList<'a> {
+    KubeList {
+        resource: "application.apprafter.io",
+        selector: "",
+        scope: KubeScope::Namespace(namespace),
+    }
+}
+
+/// The bundle overview's second bulk read (WI-1161): every operator-rendered pod in the
+/// namespace, bucketed per workload by the stamp.
+fn overview_pods_list<'a>(namespace: &'a str) -> KubeList<'a> {
+    KubeList {
+        resource: "pods",
+        selector: BUNDLE_POD_SELECTOR,
+        scope: KubeScope::Namespace(namespace),
+    }
+}
+
+/// An empty list answer: the read succeeded and matched nothing — a measured zero.
+fn empty_items() -> FakeReply {
+    FakeReply::Out(r#"{"items": []}"#.to_string())
 }
 
 #[test]
@@ -1823,6 +1852,10 @@ fn the_composed_read_drills_into_the_selected_workload_cr_and_pods() {
     };
     assert_eq!(status.row.name.as_deref(), Some("shop-prod"));
     assert_eq!(status.siblings, SiblingFacts::Listed { rows: Vec::new() });
+    // An exact pick is the Detail plan (WI-1161): the overview answers NotRequested —
+    // NO bulk namespace list ran, and the child reads are the only cluster reads beside
+    // the primary and siblings.
+    assert_eq!(status.bundle, Some(BundleSummary::NotRequested));
     assert_eq!(
         status.selected,
         SelectedWorkload::Read {
@@ -1932,6 +1965,173 @@ fn the_unique_workload_is_picked_by_default_and_a_phase_absent_cr_is_found_with_
             }
         }
     );
+    // A single-workload bundle with no pick is the CLI's Detail plan (WI-1161): read
+    // exactly, and the overview answers NotRequested — no bulk namespace lists ran.
+    assert_eq!(status.bundle, Some(BundleSummary::NotRequested));
+    // Six calls: the drill-in's own four reads, plus the WI-1160 Services and claims
+    // lists — and no overview bulk list beside them (WI-1161).
+    assert_eq!(kube.calls().len(), 6, "{:?}", kube.calls());
+    kube.assert_all_answered();
+}
+
+#[test]
+fn the_bundle_overview_runs_only_for_a_multi_workload_no_pick_ask() {
+    // The CLI's Summary plan (WI-1161): no pick and MORE THAN ONE workload — exactly the
+    // two namespace-scoped bulk reads answer the overview (between the sibling scope and
+    // the child reads, which answer nothing here: a multi-workload bundle with no pick is
+    // a chooser). A known detail — a pick, or a single workload read exactly — never
+    // runs them: no redundant requests, no namespace-LIST permission demanded of a
+    // detail read.
+    let primary = drill_in_registration(
+        "shop-prod",
+        Some("shop"),
+        Some("prod"),
+        "shop",
+        &[("web", Some("team")), ("worker", Some("team"))],
+    );
+    let kube = FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&primary).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        // The overview's two bulk reads: a CR that names no fields (measured-absent
+        // cells) and an honest empty pod list (a measured 0/0, never a denial).
+        .on_list(
+            &overview_crs_list("team"),
+            FakeReply::Out(
+                serde_json::to_string(&json!({ "items": [
+                { "metadata": { "name": "web" }, "status": { "phase": "Ready" } },
+            ] }))
+                .unwrap(),
+            ),
+        )
+        .on_list(&overview_pods_list("team"), empty_items());
+    let out = registration_status_with(
+        &kube,
+        "shop-prod",
+        None,
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    let BundleSummary::Read {
+        namespace,
+        crs,
+        pods,
+        rows,
+    } = status
+        .bundle
+        .expect("the overview rode the whole-bundle ask")
+    else {
+        panic!("the Summary plan's overview is the Read arm")
+    };
+    assert_eq!(namespace, "team");
+    assert_eq!(crs, SummaryListRead::Listed);
+    assert_eq!(pods, SummaryListRead::Listed);
+    assert_eq!(
+        rows,
+        vec![
+            WorkloadSummaryRow {
+                name: "web".into(),
+                phase: Some("Ready".into()),
+                image: None,
+                pods: Some(WorkloadPodCounts { ready: 0, total: 0 }),
+            },
+            WorkloadSummaryRow {
+                name: "worker".into(),
+                phase: None,
+                image: None,
+                pods: Some(WorkloadPodCounts { ready: 0, total: 0 }),
+            },
+        ],
+        "rows in ref order; a listed-nothing pod read is a measured zero"
+    );
+    // Exactly four reads: primary, siblings, the overview's two bulk lists — and no
+    // child read (a chooser asks, never reads).
+    assert_eq!(
+        kube.calls(),
+        vec![
+            named_get_argv("shop-prod"),
+            REGISTRATIONS_MANAGED.args(),
+            overview_crs_list("team").args(),
+            overview_pods_list("team").args(),
+        ]
+    );
+    kube.assert_all_answered();
+}
+
+#[test]
+fn a_picked_workload_on_a_multi_workload_bundle_reads_no_bulk_overview() {
+    // The Detail plan again, on a MULTI-workload bundle: the exact pick descends into
+    // its own CR and pods, the overview answers NotRequested, and NO namespace-wide
+    // list was asked — the exact facts never demand list permissions.
+    let primary = drill_in_registration(
+        "shop-prod",
+        Some("shop"),
+        Some("prod"),
+        "shop",
+        &[("web", Some("team")), ("worker", Some("team"))],
+    );
+    let kube = FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&primary).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_get(
+            &cr_get("web", "team"),
+            FakeReply::Out(serde_json::to_string(&inner_cr(Some("Ready"))).unwrap()),
+        )
+        .on_list(
+            &pods_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_list(
+            &services_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_list(
+            &claims_list("team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        );
+    let out = registration_status_with(
+        &kube,
+        "shop-prod",
+        Some("web"),
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    assert_eq!(status.bundle, Some(BundleSummary::NotRequested));
+    // Six calls: the exact drill-in's own four reads plus the WI-1160 Services and
+    // claims lists — and still no overview bulk list beside them (WI-1161).
+    assert_eq!(
+        kube.calls(),
+        vec![
+            named_get_argv("shop-prod"),
+            REGISTRATIONS_MANAGED.args(),
+            cr_get_argv("web", "team"),
+            pods_list("app.kubernetes.io/name=web", "team").args(),
+            services_list("app.kubernetes.io/name=web", "team").args(),
+            claims_list("team").args(),
+        ],
+        "no bulk namespace list beside the exact drill-in"
+    );
     kube.assert_all_answered();
 }
 
@@ -1963,7 +2163,9 @@ fn annotated_inner_cr(annotations: Value, image: Option<Value>) -> Value {
 }
 
 /// The drill-in's child reads, answered: the primary and CR given, an empty sibling
-/// scope, no pods, and the WI-1160 Services/claims lists measured-empty.
+/// scope, no pods, and the WI-1160 Services/claims lists measured-empty. (A
+/// single-workload read is the Detail plan — the overview's bulk lists never run
+/// here, WI-1161.)
 fn drill_replies(primary: Value, cr: Value) -> FakeKube {
     FakeKube::new()
         .on_get(
@@ -2019,7 +2221,8 @@ fn the_status_read_names_requested_and_synced_revisions_as_two_distinct_facts() 
     assert_eq!(wire["syncRevision"], json!("abc123"), "{wire}");
     // No additional kubectl calls: both revisions rode the primary's ONE get — and the
     // drill-in's own child reads asked nothing more of the cluster (the Services and
-    // claims lists of WI-1160 ride in `drill_replies` too).
+    // claims lists of WI-1160 ride in `drill_replies` too; a single workload read
+    // exactly — the overview is NotRequested, WI-1161).
     assert_eq!(kube.calls().len(), 6, "{:?}", kube.calls());
     kube.assert_all_answered();
 }
@@ -3087,6 +3290,7 @@ fn an_answer_without_the_diagnostic_facts_serializes_without_them() {
         conditions: None,
         history: None,
         resources: None,
+        bundle: None,
         selected: SelectedWorkload::NotRequested,
     };
     let v = serde_json::to_value(&status).unwrap();
@@ -3097,6 +3301,7 @@ fn an_answer_without_the_diagnostic_facts_serializes_without_them() {
         "conditions",
         "history",
         "resources",
+        "bundle",
     ] {
         assert!(v.get(key).is_none(), "{key} must be absent: {v}");
     }

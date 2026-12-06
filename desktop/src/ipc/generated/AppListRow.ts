@@ -54,4 +54,16 @@ sync: string | null,
  * when it tracks no AppRafter workload. Argo CD's verdict on the CRs — never pod
  * state; see the module docs.
  */
-health: AppListHealth, };
+health: AppListHealth, 
+/**
+ * The registration's OWN Argo CD verdict (`status.health.status`), held BESIDE
+ * [`Self::health`]'s fold (WI-1161): the parent's aggregate and the children's
+ * roll-up are two facts that can disagree — a mid-rollout bundle can be
+ * `Progressing` in its children while the parent has not been re-checked and still
+ * reads `Healthy` — and a per-environment table that shows only the fold would
+ * present the roll-up AS the registration's verdict. Derived from the SAME listed
+ * object every row already projects: no extra read, no wider permission. `None` is
+ * a registration Argo CD has not health-checked at all (or an answer predating the
+ * fact) — absent, never folded into either verdict.
+ */
+argoHealth?: string, };

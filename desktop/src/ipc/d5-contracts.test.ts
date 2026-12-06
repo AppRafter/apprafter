@@ -55,10 +55,9 @@ test('the four frozen D5 event names are exactly the generated frozen ones', () 
   ]);
 });
 
-// WI-1131's Validate read joined the surface: 73 registered, 13 allowed
-// while locked.
-test('the generated surface is 74 commands with 13 locked, and holds exactly the ten D5 commands — none answered while locked', () => {
-  expect(COMMANDS).toHaveLength(74);
+// Add's target hints, like the other target reads, require an unlocked store.
+test('the generated surface is 75 commands with 13 locked, and holds exactly the ten D5 commands — none answered while locked', () => {
+  expect(COMMANDS).toHaveLength(75);
   expect(ALLOWED_WHILE_LOCKED).toHaveLength(13);
   for (const command of D5_COMMANDS) {
     expect(COMMANDS, command).toContain(command);
@@ -71,6 +70,8 @@ test('the generated surface is 74 commands with 13 locked, and holds exactly the
   // and the registration's managed port-forward with its typed ready fact
   // (WI-1070, the same lifecycle) — registered beside the D.5 reads, never
   // answered while locked.
+  expect(COMMANDS).toContain('app_add_hints');
+  expect(ALLOWED_WHILE_LOCKED).not.toContain('app_add_hints');
   expect(COMMANDS, 'app_list').toContain('app_list');
   expect(ALLOWED_WHILE_LOCKED, 'app_list').not.toContain('app_list');
   expect(COMMANDS, 'app_status').toContain('app_status');

@@ -140,7 +140,8 @@ describe('the app list (D.6, WI-1053)', () => {
     const rows = await api.appList('prod-eu', undefined, undefined, undefined, 21);
     expect(rows.reach).toEqual({ status: 'reached' });
     expect(rows.report).toHaveLength(3);
-    // An agreeing bundle: the fold says so, word for word the cluster's own.
+    // An agreeing bundle: the fold says so, word for word the cluster's own. The
+    // registration's OWN Argo verdict rides beside the fold (WI-1161).
     expect(rows.report?.[0]).toEqual({
       name: 'web-prod',
       env: 'production',
@@ -152,6 +153,7 @@ describe('the app list (D.6, WI-1053)', () => {
         source: 'bundle',
         fold: { worst: 'Healthy', worstCount: 2, total: 2, pinned: 0 },
       },
+      argoHealth: 'Healthy',
     });
     // A fold with a degraded sibling masking a rollback pin, and a registration
     // Argo CD has not synced yet — unmeasured nulls, its own verdict absent.
@@ -323,7 +325,8 @@ describe('the app status (D.6, WI-1057)', () => {
     expect(envelope.reach).toEqual({ status: 'reached' });
     expect(envelope.at).toBe(1_700_000_000_000);
     const report = foundReport(envelope);
-    // The row is the SAME projection the list rendered, whole.
+    // The row is the SAME projection the list rendered, whole — the registration's OWN
+    // Argo verdict beside the fold included (WI-1161).
     expect(report.status.row).toEqual({
       name: 'web-prod',
       env: 'production',
@@ -335,13 +338,56 @@ describe('the app status (D.6, WI-1057)', () => {
         source: 'bundle',
         fold: { worst: 'Healthy', worstCount: 2, total: 2, pinned: 0 },
       },
+      argoHealth: 'Healthy',
     });
     expect(report.status.application).toBe('web');
     expect(report.status.workloads).toEqual([
       { namespace: 'web', name: 'web' },
       { namespace: 'web', name: 'web-worker' },
     ]);
-    expect(report.status.siblings).toEqual({ siblings: 'listed', rows: [] });
+    // The staging sibling, as the scoped sibling list answered (WI-1161): a real row
+    // with its own environment, namespace, sync verdict and its OWN Argo health.
+    expect(report.status.siblings).toEqual({
+      siblings: 'listed',
+      rows: [
+        {
+          name: 'web-staging',
+          env: 'staging',
+          destinationNamespace: 'web-staging',
+          workloads: 1,
+          repo: 'git.example/acme/web',
+          sync: 'Synced',
+          health: {
+            source: 'bundle',
+            fold: { worst: 'Healthy', worstCount: 1, total: 1, pinned: 0 },
+          },
+          argoHealth: 'Healthy',
+        },
+      ],
+    });
+    // The whole-bundle ask (no pick, two workloads): the overview rode the read —
+    // both bulk lists answered, rows in ref order, a listed-nothing pod bucket a
+    // measured 0/0 (WI-1161).
+    expect(report.status.bundle).toEqual({
+      bundle: 'read',
+      namespace: 'web',
+      crs: { read: 'listed' },
+      pods: { read: 'listed' },
+      rows: [
+        {
+          name: 'web',
+          phase: 'Ready',
+          image: 'ghcr.io/apprafter-demo/web:1.4.2',
+          pods: { ready: 2, total: 2 },
+        },
+        {
+          name: 'web-worker',
+          phase: 'Ready',
+          image: 'ghcr.io/apprafter-demo/web-worker:2.0.1',
+          pods: { ready: 0, total: 0 },
+        },
+      ],
+    });
     // Two workloads and no pick: a CHOOSER, not a read.
     expect(report.status.selected).toEqual({
       selected: 'not_asked',
@@ -426,6 +472,9 @@ describe('the app status (D.6, WI-1057)', () => {
       undefined,
       43,
     );
+    // An exact pick is the Detail plan (WI-1161): the overview answers not_requested —
+    // no bulk namespace facts, and the child read above is the only exact answer.
+    expect(foundReport(worker).status.bundle).toEqual({ bundle: 'not_requested' });
     expect(foundReport(worker).status.selected).toEqual({
       selected: 'read',
       detail: {
@@ -499,6 +548,8 @@ describe('the app status (D.6, WI-1057)', () => {
         workloads: [],
         operationsEligible: true,
         siblings: { siblings: 'unlabelled' },
+        // Nothing reported: the overview has no subject — NOT a sync verdict (WI-1161).
+        bundle: { bundle: 'no_workloads' },
         selected: { selected: 'not_asked', why: { why: 'not_synced' } },
       },
     });
@@ -1606,12 +1657,16 @@ describe('the application remove prepare (D.6, WI-1099)', () => {
       prepare: string;
       plan: { title: string; changes: { kind: string; object: string }[] };
     };
-    // The demo's `web` group is the selected row alone: one member, its data
-    // row, the cleanup last.
-    expect(prepared.plan.title).toBe("Remove application 'web' (1 registration)");
+    // The demo's `web` group is the label's whole membership: the prod row and its
+    // staging sibling (WI-1161's multi-env demo). The review lists every member's Argo
+    // Application, then every member's data consequence, then the selected row's
+    // cascading cleanup.
+    expect(prepared.plan.title).toBe("Remove application 'web' (2 registrations)");
     expect(prepared.plan.changes.map((row) => row.object)).toEqual([
       'web-prod',
+      'web-staging',
       'web-prod',
+      'web-staging',
       'web-prod',
     ]);
   });

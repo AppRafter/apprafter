@@ -505,6 +505,8 @@ mod tests {
                     pinned: 0,
                 },
             },
+            // The fixture pins no parent verdict: the old answer's shape.
+            argo_health: None,
         }
     }
 
@@ -597,6 +599,9 @@ mod tests {
                 conditions: None,
                 history: None,
                 resources: None,
+                // The overview is the COMPOSED read's fact (WI-1161): this literal is
+                // the old answer's shape — absent, never a summary that ran.
+                bundle: None,
                 selected: SelectedWorkload::Read {
                     detail: WorkloadDetail {
                         workload: WorkloadRef {
@@ -872,6 +877,12 @@ mod tests {
                     status: Some("Synced".into()),
                     health: None,
                 }]),
+                // The overview rides where a whole-bundle ask carried it (WI-1161);
+                // this diagnostics literal stays the old shape — absent, unavailable.
+                bundle: None,
+                // The eligibility fact is part of every answer's shape (WI-1158); the
+                // demo registration is a managed `apps` row, so the eligible default.
+                operations_eligible: true,
                 selected: SelectedWorkload::NotRequested,
             }),
         }

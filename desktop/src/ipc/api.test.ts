@@ -178,7 +178,11 @@ describe('each function sends its command with camelCase arguments', () => {
       'platform_show',
       { target: 'prod-eu', readId: 9 },
     ],
-    appList: [() => api.appList('prod-eu', undefined, undefined, undefined, 10), 'app_list', { target: 'prod-eu', readId: 10 }],
+    appList: [
+      () => api.appList('prod-eu', undefined, undefined, undefined, 10),
+      'app_list',
+      { target: 'prod-eu', readId: 10 },
+    ],
     appStatus: [
       () => api.appStatus('prod-eu', 'web-prod', 'web', undefined, undefined, undefined, 11),
       'app_status',
@@ -188,6 +192,11 @@ describe('each function sends its command with camelCase arguments', () => {
       () => api.addSourceInspect('/picked/repo', 'origin', 12),
       'add_source_inspect',
       { path: '/picked/repo', remote: 'origin', readId: 12 },
+    ],
+    appAddHints: [
+      () => api.appAddHints('prod-eu', 42),
+      'app_add_hints',
+      { target: 'prod-eu', readId: 42 },
     ],
     appValidate: [
       () => api.appValidate('/picked/landing', 13),

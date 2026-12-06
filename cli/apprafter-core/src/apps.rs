@@ -174,6 +174,18 @@ pub struct AppListRow {
     /// when it tracks no AppRafter workload. Argo CD's verdict on the CRs — never pod
     /// state; see the module docs.
     pub health: Health,
+    /// The registration's OWN Argo CD verdict (`status.health.status`), held BESIDE
+    /// [`Self::health`]'s fold (WI-1161): the parent's aggregate and the children's
+    /// roll-up are two facts that can disagree — a mid-rollout bundle can be
+    /// `Progressing` in its children while the parent has not been re-checked and still
+    /// reads `Healthy` — and a per-environment table that shows only the fold would
+    /// present the roll-up AS the registration's verdict. Derived from the SAME listed
+    /// object every row already projects: no extra read, no wider permission. `None` is
+    /// a registration Argo CD has not health-checked at all (or an answer predating the
+    /// fact) — absent, never folded into either verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub argo_health: Option<String>,
 }
 
 /// The health verdict one row carries (D.6: the distinction the CLI's HEALTH column draws
@@ -386,6 +398,9 @@ pub fn row(app: &Value) -> AppListRow {
             .map(display_repo_url),
         sync: string_at(app, "/status/sync/status"),
         health: health_of(app),
+        // The parent's own verdict, off the SAME object — held beside the fold, never
+        // merged into it (WI-1161).
+        argo_health: string_at(app, "/status/health/status"),
     }
 }
 
@@ -1327,6 +1342,18 @@ pub struct RegistrationStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub resources: Option<Vec<TrackedResourceRow>>,
+    /// The bundle overview (WI-1161) — the multi-workload summary the CLI prints
+    /// (`print_workload_summary`): every workload's phase, effective image and
+    /// ready/total pods, from at most two namespace-scoped bulk reads
+    /// ([`BundleSummary`]). The bulk reads run for the CLI's SUMMARY plan only (no
+    /// workload pick, more than one workload); a picked or single exact workload answers
+    /// [`BundleSummary::NotRequested`] — no bulk lists, no wider permission asked.
+    /// `None` is an answer that carried no overview facts at all (the
+    /// primary-and-siblings read, or an answer predating the fact) — never an overview
+    /// that ran and found nothing; the carried arm says that in its own words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub bundle: Option<BundleSummary>,
 }
 
 /// One Argo CD condition of the selected registration (WI-1157): the condition's own
@@ -1864,6 +1891,10 @@ pub fn registration_with_scope(
             conditions: argo_conditions(&app),
             history: registration_history(&app),
             resources: tracked_resource_rows(&app),
+            // The overview is the COMPOSED read's facts (WI-1161): this read was not
+            // asked to run it, and absence here says exactly that — never a summary
+            // that ran and found nothing.
+            bundle: None,
             selected: SelectedWorkload::NotRequested,
         }),
     })
@@ -2763,6 +2794,27 @@ pub fn registration_status_with_scope_at(
     else {
         return Ok(NamedRegistration::Missing);
     };
+    // The bundle overview (WI-1161), gated by the SAME pure plan decision the child
+    // reads below use ([`status_render_plan`] — the CLI's own rule): the two
+    // namespace-scoped bulk reads run ONLY for the Summary plan (no pick, more than one
+    // workload — the whole-bundle table `app status` prints). An exact pick or the
+    // single workload read exactly is the Detail plan: its child reads answer alone, no
+    // bulk namespace lists are issued, and nothing here asks a wider permission than the
+    // exact drill-in needs. A workload-less registration answers the structural
+    // no-workloads fact; only a cancellation aborts the whole status read.
+    let refs: Vec<CrRef> = status
+        .workloads
+        .iter()
+        .map(|w| CrRef {
+            namespace: w.namespace.clone(),
+            name: w.name.clone(),
+        })
+        .collect();
+    status.bundle = Some(match status_render_plan(&refs, workload) {
+        StatusPlan::Summary(_) => bundle_summary_with(kube, &status.workloads, cancel)?,
+        StatusPlan::NoWorkloads => BundleSummary::NoWorkloads,
+        StatusPlan::Detail(_) | StatusPlan::UnknownWorkload { .. } => BundleSummary::NotRequested,
+    });
     match selected_child(&status.workloads, workload) {
         ChildRead::NotAsked(why) => status.selected = SelectedWorkload::NotAsked { why },
         ChildRead::Detail {
@@ -3871,6 +3923,23 @@ pub mod validate;
 pub mod list_scope;
 
 pub use list_scope::{AppListScope, DEFAULT_PROJECT};
+
+// D.6 (WI-1161): the bundle overview — `app status`'s multi-workload summary (the CLI's
+// `print_workload_summary`) as typed facts on the composed read: at most two
+// namespace-scoped bulk reads (every workload CR's phase + effective image; every
+// operator-rendered pod bucketed per workload), refusals typed and never rendered as
+// zeros, a namespace-mixed bundle answered without any read. Kept as its own hunk so it
+// reviews and merges separately.
+pub mod bundle_summary;
+
+pub use bundle_summary::{
+    bucket_pod_readiness, bundle_namespace, bundle_summary_with, workload_effective_image,
+    BundleSummary, SummaryListRead, WorkloadPodCounts, WorkloadSummaryRow, BUNDLE_POD_SELECTOR,
+};
+
+#[cfg(test)]
+#[path = "apps/bundle_summary_tests.rs"]
+mod bundle_summary_tests;
 
 /// The registration's second slice (WI-1077): the prepare-only check — the collision
 /// GET and the confirmed-mode credential coverage — beside the proposal it checks, and

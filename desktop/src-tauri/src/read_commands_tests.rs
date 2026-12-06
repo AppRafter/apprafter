@@ -670,6 +670,7 @@ fn app_row(name: &str) -> AppListRow {
                 pinned: 0,
             },
         },
+        argo_health: None,
     }
 }
 
@@ -2195,4 +2196,115 @@ fn d6_command_an_app_status_command_carries_its_scope_to_the_dispatcher() {
         panic!("a scoped app status answered cancelled");
     };
     assert_eq!(envelope.reach, ClusterReach::Reached, "{envelope:?}");
+}
+
+#[test]
+fn d6_command_an_app_status_envelope_moves_the_whole_typed_answer_bundle_included() {
+    // WI-1161: the envelope is the typed answer's transport, never a desktop-side
+    // rebuild — the bundle overview (the two namespace-scoped bulk reads' typed facts,
+    // a denied pod list INCLUDED as the denial it is) and the rows' own Argo health
+    // beside the fold move back whole, exactly as Core answered them.
+    use apprafter_core::apps::{
+        BundleSummary, RegistrationStatus, SelectedWorkload, SiblingFacts, SummaryListRead,
+        WorkloadPodCounts, WorkloadSummaryRow,
+    };
+
+    let row = AppListRow {
+        argo_health: Some("Degraded".into()),
+        ..app_row("api-prod")
+    };
+    let mut sibling = app_row("api-staging");
+    sibling.argo_health = Some("Healthy".into());
+    sibling.health = AppListHealth::Bundle {
+        fold: BundleHealth {
+            worst: "Progressing".into(),
+            worst_count: 1,
+            total: 1,
+            pinned: 0,
+        },
+    };
+    let answer = NamedRegistration::Found {
+        status: Box::new(RegistrationStatus {
+            row,
+            application: Some("api".into()),
+            workloads: Vec::new(),
+            operations_eligible: true,
+            siblings: SiblingFacts::Listed {
+                rows: vec![sibling],
+            },
+            target_revision: None,
+            sync_revision: None,
+            project: None,
+            source_path: None,
+            argo_health: None,
+            conditions: None,
+            history: None,
+            resources: None,
+            // The overview with an INDEPENDENT pod denial: the CR facts answered, the
+            // pod list was refused — the denial rides typed, never folded into a zero.
+            bundle: Some(BundleSummary::Read {
+                namespace: "api".into(),
+                crs: SummaryListRead::Listed,
+                pods: SummaryListRead::Denied {
+                    reason: KubeErrorKind::Forbidden,
+                },
+                rows: vec![WorkloadSummaryRow {
+                    name: "api".into(),
+                    phase: Some("Ready".into()),
+                    image: Some("host.example/api:1.0".into()),
+                    pods: None,
+                }],
+            }),
+            selected: SelectedWorkload::NotRequested,
+        }),
+    };
+    let wire = serde_json::to_value(&answer).expect("the answer serializes");
+    assert_eq!(
+        wire["status"]["bundle"],
+        json!({
+            "bundle": "read",
+            "namespace": "api",
+            "crs": { "read": "listed" },
+            "pods": { "read": "denied", "reason": "forbidden" },
+            "rows": [{
+                "name": "api",
+                "phase": "Ready",
+                "image": "host.example/api:1.0",
+            }],
+        }),
+        "the overview's wire shape: the denial typed, the measured-absent pods absent"
+    );
+    assert_eq!(
+        wire["status"]["row"]["argoHealth"],
+        json!("Degraded"),
+        "the registration's OWN verdict rides the row beside the fold"
+    );
+
+    let rig = rig(1_000);
+    rig.scripted.set_app_status(Ok(answer.clone()));
+    let id = ReadId(85);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || {
+            app_status(
+                &shell,
+                "prod".into(),
+                "api-prod".into(),
+                None,
+                AppListScope::default(),
+                id,
+            )
+        }
+    });
+    entered_runs(&rig, 1);
+    rig.scripted.release();
+    let Ok(envelope) = page.recv_timeout(LONG).expect("the read finished") else {
+        panic!("a healthy app status answered cancelled");
+    };
+    assert_eq!(envelope.reach, ClusterReach::Reached, "{envelope:?}");
+    // The WHOLE answer, moved back whole: no desktop-side rebuild dropped or reshaped a
+    // fact — the overview and the row's own verdict arrive byte-for-byte as scripted.
+    assert_eq!(envelope.report, Some(answer), "{envelope:?}");
+    assert_eq!(envelope.at, T0, "the receipt is the shell's clock");
 }

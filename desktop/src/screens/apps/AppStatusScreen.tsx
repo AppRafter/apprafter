@@ -43,7 +43,6 @@ import { StatusPill } from '../../components/StatusPill';
 import type { Tone } from '../../components/tone';
 import type { AppListRow } from '../../ipc/generated/AppListRow';
 import type { CrFacts } from '../../ipc/generated/CrFacts';
-import type { KubeErrorKind } from '../../ipc/generated/KubeErrorKind';
 import type { LiveRead } from '../../ipc/generated/LiveRead';
 import type { NamedRegistration } from '../../ipc/generated/NamedRegistration';
 import type { NoPodRead } from '../../ipc/generated/NoPodRead';
@@ -66,6 +65,7 @@ import { envCell, healthTone, healthWords, UNMEASURED } from './AppsScreen';
 import { AppRemoveSection, type AppRemoveWiring } from './remove/AppRemove';
 import { AppRestartSection, type AppRestartWiring } from './restart/AppRestart';
 import { AppRollbackSection, type AppRollbackWiring } from './rollback/AppRollback';
+import { kubeWords } from './status/kubeWords';
 import {
   formatPodAge,
   freshnessWords,
@@ -73,8 +73,11 @@ import {
   StaleConfigNote,
   WorkloadDiagnostics,
 } from './status/WorkloadDiagnostics';
+import { WorkloadOverview } from './status/WorkloadOverview';
 import { WorkloadResources } from './status/WorkloadResources';
 import { AppUnpinSection, type AppUnpinWiring } from './unpin/AppUnpin';
+
+export { kubeWords } from './status/kubeWords';
 
 export interface AppStatusScreenProps {
   /** The read target's name, for the access panels' titles. */
@@ -111,6 +114,11 @@ export interface AppStatusScreenProps {
   readonly onBack: () => void;
   /** Ask the wire again with this exact workload pick (a new identity, a new read). */
   readonly onChooseWorkload: (name: string) => void;
+  /**
+   * Open one exact registration on this page — the sibling rows' per-row ask (WI-1161):
+   * a new read identity, the SAME target and scope the current page reads with.
+   */
+  readonly onOpenRegistration: (registration: string) => void;
   /** A header action slot the host injects; absent, it invents no Live state. */
   readonly liveControl?: ReactNode;
   /**
@@ -169,30 +177,6 @@ export interface AppStatusScreenProps {
    * drill-in, the siblings) is unaffected.
    */
   readonly readOnly?: boolean;
-}
-
-/** The CLI's classified why, as one honest phrase — no reclassification, no invention. */
-export function kubeWords(kind: KubeErrorKind): string {
-  switch (kind) {
-    case 'unreachable':
-      return 'the cluster did not answer';
-    case 'unauthorized':
-      return 'the credentials were refused';
-    case 'forbidden':
-      return 'the account may not read it';
-    case 'kind_not_served':
-      return 'the API does not serve this kind';
-    case 'object_not_found':
-      return 'the object is not there';
-    case 'other':
-      return 'the read failed';
-    default: {
-      // Exhaustive over the generated union: a new kind fails to compile, never quietly
-      // renders as a known one.
-      const rest: never = kind;
-      return rest;
-    }
-  }
 }
 
 /** A pod's readiness cell: the ready count out of the kubelet's own denominator; an absent
@@ -271,9 +255,51 @@ const FACT_COLUMNS: readonly DataColumn<FactRow>[] = [
   },
 ];
 
-const SIBLING_COLUMNS: readonly DataColumn<AppListRow>[] = [
-  { id: 'name', header: 'Registration', cell: (row) => row.name ?? '?' },
+/** The sibling table's columns, as the section's opener makes them (WI-1161): each named
+ *  row's registration cell is the exact ask that opens THAT registration on this page
+ *  (a new read identity, the same target and scope); a nameless row stays `?`. Namespace
+ *  and Sync are the row's own facts; HEALTH is the sibling's OWN Argo verdict
+ *  (`status.health.status`) — never the child roll-up, which can disagree and must not
+ *  be presented as the registration's verdict. Absent is the unmeasured marker. */
+const siblingColumns = (
+  onOpen: (registration: string) => void,
+): readonly DataColumn<AppListRow>[] => [
+  {
+    id: 'name',
+    header: 'Registration',
+    cell: (row) => {
+      // Named rows are individually reachable: the exact ask that opens THIS
+      // registration (a new read identity, the same target and scope). A nameless
+      // row has no address and stays `?`.
+      const name = row.name;
+      return name === null ? (
+        <span style={{ color: 'var(--fg-faint)', fontSize: 12 }}>?</span>
+      ) : (
+        <Button variant="ghost" onClick={() => onOpen(name)}>
+          {name}
+        </Button>
+      );
+    },
+  },
   { id: 'env', header: 'Environment', cell: (row) => envCell(row) },
+  {
+    id: 'namespace',
+    header: 'Namespace',
+    cell: (row) => row.destinationNamespace ?? UNMEASURED,
+  },
+  { id: 'sync', header: 'Sync', cell: (row) => row.sync ?? 'Unknown' },
+  {
+    id: 'health',
+    header: 'Health',
+    cell: (row) =>
+      row.argoHealth === undefined ? (
+        UNMEASURED
+      ) : (
+        <StatusPill tone={healthWordTone(row.argoHealth)} dot size={20}>
+          {row.argoHealth}
+        </StatusPill>
+      ),
+  },
 ];
 
 /** The health WORD's one tone — the same mapping the list's `healthTone` draws from the
@@ -298,8 +324,17 @@ function Missing({ registration }: { registration: string }): ReactNode {
 }
 
 /** The scoped sibling list's three answers, each in its own words — never folded into the
- *  primary's facts and never into each other. */
-function Siblings({ siblings }: { siblings: SiblingFacts }): ReactNode {
+ *  primary's facts and never into each other. A listed row is individually reachable: its
+ *  registration cell is the exact ask that opens it (WI-1161), and its per-environment
+ *  facts — environment, destination namespace, sync, its OWN Argo health — are the cells
+ *  the CLI's per-env summary prints. */
+function Siblings({
+  siblings,
+  onOpenRegistration,
+}: {
+  siblings: SiblingFacts;
+  onOpenRegistration: (registration: string) => void;
+}): ReactNode {
   if (siblings.siblings === 'unlabelled') {
     return (
       <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
@@ -327,11 +362,13 @@ function Siblings({ siblings }: { siblings: SiblingFacts }): ReactNode {
   return (
     <>
       <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }}>
-        This application's other registrations, as the scope answered:
+        This application's other registrations, as the scope answered. Health is each registration's
+        OWN Argo verdict — not the workload roll-up, which is a different fact and can disagree.
+        Each name opens that exact registration.
       </p>
       <DataTable
         label="Sibling registrations"
-        columns={SIBLING_COLUMNS}
+        columns={siblingColumns(onOpenRegistration)}
         rows={rows}
         rowKey={(row) => `${row.name ?? '?'}/${row.destinationNamespace ?? '?'}/${row.env ?? ''}`}
         sort={NO_SORT}
@@ -791,6 +828,7 @@ function Found({
   picked,
   now,
   onChooseWorkload,
+  onOpenRegistration,
   logs,
   open,
   remove,
@@ -802,6 +840,7 @@ function Found({
   picked: string | null;
   now: number;
   onChooseWorkload: (name: string) => void;
+  onOpenRegistration: (registration: string) => void;
   logs: AppLogsPanelWiring | undefined;
   open: AppOpenPanelWiring | undefined;
   remove: AppRemoveWiring | undefined;
@@ -810,12 +849,17 @@ function Found({
   unpin: AppUnpinWiring | undefined;
 }): ReactNode {
   const { row, application, workloads, siblings, selected } = answer;
-  // The registration's own Argo CD verdict, with the one honest fallback: on a
-  // Health::Registration row the fold DID fall back to `status.health.status`, so for an
-  // answer predating `argoHealth` that field is the same fact — carried forward, never
-  // re-derived from a bundle that does not exist.
+  // The registration's OWN Argo CD verdict, with honest fallbacks only, in order: the
+  // answer's own fact (WI-1157); then the ROW's own verdict (WI-1161 — the same listed
+  // fact, where an answer carried the row but predates the status field); then — and
+  // only for an answer predating BOTH — a Health::Registration row, where the old fold
+  // DID fall back to `status.health.status`, so that arm's value is the own verdict BY
+  // CONSTRUCTION and is safely distinguishable from a roll-up (a Bundle arm is never
+  // used: the children's fold is not the registration's verdict, and a mid-rollout
+  // bundle can disagree with its parent).
   const argoHealth =
     answer.argoHealth ??
+    row.argoHealth ??
     (row.health.source === 'registration' ? (row.health.status ?? null) : null);
   const podNames =
     selected.selected === 'read' && selected.detail.pods.kind === 'listed'
@@ -899,9 +943,20 @@ function Found({
         <h2 style={{ margin: 0, fontSize: 16 }}>Workloads of this registration</h2>
         <Workloads workloads={workloads} picked={picked} onChooseWorkload={onChooseWorkload} />
       </section>
+      {/* WI-1161: the bundle overview — the whole-bundle table `app status` prints, from
+          the read's own two namespace-scoped bulk reads (a whole-bundle ask only). Each
+          row's name is the exact drill-in ask; the picked workload's row says so. */}
+      <section style={{ display: 'grid', gap: 8 }}>
+        <h2 style={{ margin: 0, fontSize: 16 }}>Workload overview</h2>
+        <WorkloadOverview
+          bundle={answer.bundle}
+          picked={picked}
+          onChooseWorkload={onChooseWorkload}
+        />
+      </section>
       <section style={{ display: 'grid', gap: 8 }}>
         <h2 style={{ margin: 0, fontSize: 16 }}>Sibling registrations</h2>
-        <Siblings siblings={siblings} />
+        <Siblings siblings={siblings} onOpenRegistration={onOpenRegistration} />
       </section>
       <section style={{ display: 'grid', gap: 8 }}>
         <h2 style={{ margin: 0, fontSize: 16 }}>Workload read</h2>
@@ -1046,6 +1101,7 @@ function Body(props: AppStatusScreenProps): ReactNode {
       picked={props.workload}
       now={now}
       onChooseWorkload={props.onChooseWorkload}
+      onOpenRegistration={props.onOpenRegistration}
       logs={readOnly ? undefined : props.logs}
       open={readOnly ? undefined : props.open}
       remove={readOnly ? undefined : props.remove}

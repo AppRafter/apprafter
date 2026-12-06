@@ -91,6 +91,7 @@ function renderStatus(read: AppStatusScreenProps['read']) {
       refreshOpen={false}
       onBack={mock()}
       onChooseWorkload={mock()}
+      onOpenRegistration={mock()}
     />,
   );
 }
@@ -394,6 +395,7 @@ describe('WorkloadDiagnostics on the status screen — pod age and freshness (WI
         refreshOpen={false}
         onBack={mock()}
         onChooseWorkload={mock()}
+        onOpenRegistration={mock()}
       />,
     );
     expect(

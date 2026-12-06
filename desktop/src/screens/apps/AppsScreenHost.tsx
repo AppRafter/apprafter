@@ -348,6 +348,7 @@ function AppStatusView({
   open,
   onBack,
   onChooseWorkload,
+  onOpenRegistration,
   onRemoveAsk,
   onRestartAsk,
   onRollbackAsk,
@@ -358,6 +359,7 @@ function AppStatusView({
   open: OpenRegistration;
   onBack: () => void;
   onChooseWorkload: (workload: string | null) => void;
+  onOpenRegistration: (registration: string) => void;
   onRemoveAsk: (ask: AppRemoveAsk) => void;
   onRestartAsk: (ask: AppRestartAsk) => void;
   onRollbackAsk: (ask: AppRollbackAsk) => void;
@@ -522,6 +524,12 @@ function AppStatusView({
       }}
       onChooseWorkload={(name) => {
         if (!inert) onChooseWorkload(name);
+      }}
+      // The sibling rows' exact ask (WI-1161): the same open state change the list's row
+      // click makes — the SAME target (this host is keyed by it) and the SAME read scope
+      // (WI-1158) — so the drill-in that opens is exactly the sibling this page showed.
+      onOpenRegistration={(name) => {
+        if (!inert) onOpenRegistration(name);
       }}
       liveControl={chrome.controls}
       logs={logsWiring}
@@ -959,6 +967,9 @@ export function AppsScreenHost({
       open={open}
       onBack={() => setOpen(null)}
       onChooseWorkload={(workload) => setOpen({ ...open, workload })}
+      // A sibling's exact click (WI-1161): the same target and list scope — this host
+      // holds both — with the new read identity the clicked registration names.
+      onOpenRegistration={(registration) => setOpen({ registration, workload: null })}
       onRemoveAsk={openRemove}
       onRestartAsk={openRestart}
       onRollbackAsk={openRollback}
