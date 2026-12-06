@@ -168,6 +168,14 @@ test('the bounded confirm asks no typed name, and cancel before it discards the 
   expect(confirm.textContent).toContain('no Application found; no record will be written');
   expect(confirm.textContent).toContain('only where one exists');
   expect(confirm.textContent).not.toContain('two writes');
+  // WI-1167: the review says what the roll does to the pods it replaces — the env refresh
+  // on the unchanged template — and what it cannot repair, in the CLI's own words.
+  expect(confirm.textContent).toContain(
+    'The pod template does not change: the new pods start from the spec that is already applied, so they pick up Secret and ConfigMap values that changed since the old pods started.',
+  );
+  expect(confirm.textContent).toContain(
+    'It is not a remedy for failing probes — a pod that crashes on this template will crash again on it.',
+  );
   await user.click(within(confirm).getByRole('button', { name: 'Cancel' }));
   await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
   expect(screen.queryByText('Restart receipts')).toBeNull();

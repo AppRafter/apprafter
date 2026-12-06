@@ -135,6 +135,19 @@ export function rollWords(fact: RollFact): string {
   }
 }
 
+/**
+ * The review's two remediation facts, in the CLI's own words (WI-1167, ADR 0064's prompt):
+ * the roll re-applies the pod template that is ALREADY applied, so the new pods pick up
+ * Secret and ConfigMap values that changed since the old pods started — and a restart is
+ * not a remedy for failing probes, because a pod that crashes on this template crashes
+ * again on it. The flow (AppRestartFlow.tsx) shows both in the confirm, where a reader
+ * under pressure is already looking; this module only says them.
+ */
+export const restartTemplateFacts: readonly string[] = [
+  'The pod template does not change: the new pods start from the spec that is already applied, so they pick up Secret and ConfigMap values that changed since the old pods started.',
+  'It is not a remedy for failing probes — a pod that crashes on this template will crash again on it.',
+];
+
 /** One held workload's record apply, in words — held beside the roll's, so a requested roll
  *  whose record failed stays visible as the partial change it is. */
 export function recordWords(fact: RecordFact): string {

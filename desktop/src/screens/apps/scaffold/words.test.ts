@@ -6,12 +6,15 @@
 // without its verified fact and an unknown shape are all unreadable (null), never
 // guessed into a success.
 import { describe, expect, test } from 'bun:test';
+import type { ManifestDone } from '../../../ipc/generated/ManifestDone';
 import type { JsonValue } from '../../../ipc/generated/serde_json/JsonValue';
 import {
+  generatedImageRef,
   legacyCleanupDoneOf,
   legacyCleanupLine,
   manifestDoneOf,
   noStandaloneScaffoldLine,
+  scaffoldNextSteps,
   standaloneGeneratedHeadline,
   standaloneGeneratedLine,
   standaloneGeneratedOf,
@@ -259,5 +262,106 @@ describe('the validated decoders (WI-1135)', () => {
     expect(
       legacyCleanupDoneOf({ cleanup: 'partial', removed: ['a'], remained: ['b'], detail: 'd' }),
     ).not.toBeNull();
+  });
+});
+
+describe('scaffoldNextSteps — the verified receipt’s way on (WI-1167)', () => {
+  /** The template's own shape, tab-indented exactly as cli-core renders it. */
+  const bytes = (imageComment: string, imageLine: string): string =>
+    [
+      'package apprafter',
+      '',
+      'web: v1alpha1.#Application & {',
+      '\tmetadata: {',
+      '\t\tname: "web"',
+      '\t}',
+      '\tspec: base: {',
+      imageComment,
+      imageLine,
+      '\t\treplicas: 1',
+      '\t}',
+      '}',
+    ].join('\n');
+
+  const doneWith = (content: string): ManifestDone => ({
+    manifest: 'created',
+    path: '/p/apprafter/Application.cue',
+    content,
+  });
+
+  test('generatedImageRef reads the manifest’s own image field, and only it', () => {
+    const content = bytes(
+      '\t\t// Derived from your git origin — VERIFY before relying on it.',
+      '\t\timage: "ghcr.io/acme/web:latest"',
+    );
+    expect(generatedImageRef(content)).toBe('ghcr.io/acme/web:latest');
+    expect(generatedImageRef('package apprafter\n\nnothing: "here"')).toBeNull();
+  });
+
+  test('the placeholder receipt says to replace the placeholder in the image ref — that ref, that path', () => {
+    const steps = scaffoldNextSteps(
+      doneWith(
+        bytes(
+          '\t\t// TODO: replace `REPLACE-ME` with your registry owner / org and',
+          '\t\timage: "ghcr.io/REPLACE-ME/web:latest"',
+        ),
+      ),
+    );
+    expect(steps[0]).toContain('replace');
+    expect(steps[0]).toContain('REPLACE-ME');
+    expect(steps[0]).toContain('ghcr.io/REPLACE-ME/web:latest');
+    expect(steps[0]).toContain('/p/apprafter/Application.cue');
+    expect(steps[0]).toContain('tune the ports');
+    expect(steps[0]).not.toContain('derived');
+  });
+
+  test('the usable-image receipt says to verify the derived ref against what CI publishes', () => {
+    const steps = scaffoldNextSteps(
+      doneWith(
+        bytes(
+          '\t\t// Derived from your git origin — VERIFY before relying on it.',
+          '\t\timage: "ghcr.io/acme/web:latest"',
+        ),
+      ),
+    );
+    expect(steps[0]).toContain('Verify the derived image ref');
+    expect(steps[0]).toContain('ghcr.io/acme/web:latest');
+    expect(steps[0]).toContain('CI publishes');
+    expect(steps[0]).toContain('tune the ports');
+    expect(steps[0]).not.toContain('replace');
+  });
+
+  test('a REPLACE-ME said outside the image field never becomes the placeholder verdict', () => {
+    const steps = scaffoldNextSteps(
+      doneWith(
+        bytes(
+          '\t\t// the operator left a note about REPLACE-ME here',
+          '\t\timage: "registry.example/acme/web:latest"',
+        ),
+      ),
+    );
+    expect(steps[0]).toContain('Verify the derived image ref');
+    expect(steps[0]).toContain('registry.example/acme/web:latest');
+    expect(steps[0]).not.toContain('replace');
+  });
+
+  test('no image field at all claims neither derived nor placeholder', () => {
+    const steps = scaffoldNextSteps(doneWith('package apprafter\n\nweb: {}\n'));
+    expect(steps[0]).toContain('/p/apprafter/Application.cue');
+    expect(steps[0]).toContain('image ref');
+    expect(steps[0]).not.toContain('REPLACE-ME');
+    expect(steps[0]).not.toContain('derived');
+  });
+
+  test('the way on is validate, commit + push, register — each a door this app really has', () => {
+    const steps = scaffoldNextSteps(
+      doneWith(bytes('\t\t// c', '\t\timage: "ghcr.io/acme/web:latest"')),
+    );
+    expect(steps).toHaveLength(4);
+    expect(steps[1]).toContain('Validate');
+    expect(steps[2]).toContain('Commit and push');
+    expect(steps[2]).toContain('nothing here commits or pushes');
+    expect(steps[3]).toContain('Add application');
+    expect(steps.join('\n')).not.toContain('kubectl');
   });
 });

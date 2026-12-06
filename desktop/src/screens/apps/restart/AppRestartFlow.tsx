@@ -54,6 +54,7 @@ import {
   preparedRestartRefusalLine,
   type RestartReceiptRow,
   receiptRow,
+  restartTemplateFacts,
 } from './words';
 
 export interface AppRestartFlowProps {
@@ -367,6 +368,7 @@ export function AppRestartFlow({
                 Application only where one exists. This is not a finished rollout — the pods are
                 replaced by a controller afterwards.
               </p>
+              <p style={{ margin: 0 }}>{restartTemplateFacts.join(' ')}</p>
             </>
           }
           onDone={(result) => applied(result, plan)}

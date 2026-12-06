@@ -62,6 +62,7 @@ import { useScope } from '../../../state/scope';
 import { dnsNameMessage, dnsNameProblem, suggestedFolderNameOf } from '../add/model';
 import { type ScaffoldAsk, type ScaffoldWires, scaffoldPrepareOf, scaffoldSuggestOf } from './port';
 import {
+  scaffoldNextSteps,
   standaloneGeneratedHeadline,
   standaloneGeneratedLine,
   standaloneGeneratedOf,
@@ -668,9 +669,24 @@ function ResultPanel({
       </h3>
       <p className="field-hint">{standaloneGeneratedLine(generated)}</p>
       {done && (
-        <pre style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
-          {generated.outcome.manifest.content}
-        </pre>
+        <>
+          <pre style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+            {generated.outcome.manifest.content}
+          </pre>
+          {/* WI-1167: the CLI's "Next steps", from the receipt's own facts — the image
+              field's placeholder or derived ref decides step 1; the doors named are the
+              app's own (Validate manifest, Add application). */}
+          <div style={{ display: 'grid', gap: 4 }}>
+            <p className="eyebrow" style={{ margin: 0 }}>
+              Next steps
+            </p>
+            <ul style={{ margin: 0, paddingLeft: 18, display: 'grid', gap: 4 }}>
+              {scaffoldNextSteps(generated.outcome.manifest).map((step) => (
+                <li key={step}>{step}</li>
+              ))}
+            </ul>
+          </div>
+        </>
       )}
     </>
   );

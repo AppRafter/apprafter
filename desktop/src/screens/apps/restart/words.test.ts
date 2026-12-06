@@ -18,6 +18,7 @@ import {
   preparedRestartRefusalLine,
   receiptRow,
   recordWords,
+  restartTemplateFacts,
   rollWords,
 } from './words';
 
@@ -197,4 +198,18 @@ test('a NoRestartPlan line never claims a write happened', () => {
       line.includes('nothing was written') || line.includes('refused before anything was written'),
     ).toBe(true);
   }
+});
+
+describe('restartTemplateFacts — the review’s two remediation facts (WI-1167)', () => {
+  test('the env refresh is said on the current template, exactly the CLI’s words', () => {
+    expect(restartTemplateFacts[0]).toBe(
+      'The pod template does not change: the new pods start from the spec that is already applied, so they pick up Secret and ConfigMap values that changed since the old pods started.',
+    );
+  });
+
+  test('the failing-probe misuse is named, never promised a repair', () => {
+    expect(restartTemplateFacts[1]).toBe(
+      'It is not a remedy for failing probes — a pod that crashes on this template will crash again on it.',
+    );
+  });
 });

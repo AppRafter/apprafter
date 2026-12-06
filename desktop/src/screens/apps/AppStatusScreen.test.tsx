@@ -16,10 +16,12 @@ import type { CrFacts } from '../../ipc/generated/CrFacts';
 import { H1_ACCESS_FIXTURES } from '../../ipc/generated/fixtures/h1-access';
 import type { LiveRead } from '../../ipc/generated/LiveRead';
 import type { NamedRegistration } from '../../ipc/generated/NamedRegistration';
+import type { NoOpenRead } from '../../ipc/generated/NoOpenRead';
 import type { RegistrationStatus } from '../../ipc/generated/RegistrationStatus';
 import type { UiError } from '../../ipc/generated/UiError';
 import type { WorkloadRef } from '../../ipc/generated/WorkloadRef';
 import type { AccessActions } from '../access/AccessState';
+import type { AppOpenPanelWiring } from './AppOpenPanel';
 import { AppStatusScreen, type AppStatusScreenProps } from './AppStatusScreen';
 
 const pack = H1_ACCESS_FIXTURES;
@@ -1714,5 +1716,51 @@ describe('AppStatusScreen — the Unpin entry point (WI-1122)', () => {
     expect(screen.getByText(/resumes tag following after reconciliation/)).toBeDefined();
     expect(screen.getByText(/may roll this one workload forward/)).toBeDefined();
     expect(screen.getByText(/read-only review/)).toBeDefined();
+  });
+});
+
+describe('AppStatusScreen — the Open section’s no-Service explanations (WI-1167)', () => {
+  /** The Open section's wiring with one finished, refused run: the panel's own end banner. */
+  const openRefused = (why: NoOpenRead): AppOpenPanelWiring => ({
+    state: {
+      status: 'ended',
+      ask: { workload: null, containerPort: null, localPort: null, openBrowser: false },
+      opId: 7,
+      end: { kind: 'finished', facts: { open: 'refused', why } },
+    },
+    lines: [],
+    hasView: true,
+    form: { containerPort: '', localPort: '' },
+    onForm: () => {},
+    askOpen: true,
+    stopOpen: false,
+    stopping: false,
+    ready: null,
+    readyUrl: null,
+    onAsk: () => {},
+    onStop: () => {},
+    onContinue: null,
+  });
+
+  test('a registration with no AppRafter workload says its primary Service is unknown — never the no-match words', () => {
+    renderStatus(readOf(found({ selected: 'not_asked', why: { why: 'not_synced' } })), {
+      open: openRefused({ why: 'no_workloads' }),
+    });
+    expect(screen.getByRole('heading', { name: 'The primary Service is unknown' })).toBeDefined();
+    expect(screen.getByText(/renders raw Kubernetes resources/)).toBeDefined();
+    expect(screen.getByText(/none is guessed/)).toBeDefined();
+    // The two no-Service answers stay distinguishable on the page.
+    expect(screen.queryByRole('heading', { name: 'No Service to forward' })).toBeNull();
+  });
+
+  test('a known workload whose labels matched no Service names the three valid causes', () => {
+    renderStatus(readOf(found({ selected: 'not_asked', why: { why: 'not_synced' } })), {
+      open: openRefused({ why: 'no_service_match' }),
+    });
+    expect(screen.getByRole('heading', { name: 'No Service to forward' })).toBeDefined();
+    expect(screen.getByText(/has not rendered/)).toBeDefined();
+    expect(screen.getByText(/spec\.expose/)).toBeDefined();
+    expect(screen.getByText(/overrides the labels/)).toBeDefined();
+    expect(screen.queryByText('The primary Service is unknown')).toBeNull();
   });
 });

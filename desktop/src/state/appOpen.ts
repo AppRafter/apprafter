@@ -338,14 +338,14 @@ export function noOpenReadWords(why: NoOpenRead): {
       };
     case 'no_workloads':
       return {
-        title: 'Nothing to open',
-        text: 'No AppRafter workloads were reported for this registration, so there is no Service to forward.',
+        title: 'The primary Service is unknown',
+        text: 'This registration reports no AppRafter workload yet — the workload CR has not synced, or the manifest renders raw Kubernetes resources (Deployments and Services directly) — so the Open cannot tell which Service is primary, and none is guessed: no forward was started.',
         tone: 'neutral',
       };
     case 'no_service_match':
       return {
         title: 'No Service to forward',
-        text: 'The workload’s labels matched no Service where it lives, so no forward was started.',
+        text: 'The workload’s labels matched no Service where it lives, so no forward was started. The valid causes: the operator has not rendered the workload’s Service yet (check status again shortly); the workload’s manifest omits its spec.expose block, so no Service is rendered at all and a forward has no target; or the manifest overrides the labels, so the rendered Service no longer carries the selector this section lists by.',
         tone: 'warn',
       };
     case 'ambiguous_service':

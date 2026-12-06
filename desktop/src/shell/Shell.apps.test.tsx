@@ -884,7 +884,7 @@ describe('the application open in the actual App (WI-1068)', () => {
     expect(screen.queryByLabelText('Ready address')).toBeNull();
   });
 
-  test('the honest refusals: a bundle with no pick is the chooser, a legacy registration has nothing to open, and an empty-Service answer is its own words', async () => {
+  test('the honest refusals: a bundle with no pick is the chooser, a raw-YAML registration says its primary Service is unknown, and an empty-Service answer is its own words', async () => {
     const user = await boot();
     await openTab(user, 'prod-eu');
     await setVisible(true);
@@ -901,8 +901,14 @@ describe('the application open in the actual App (WI-1068)', () => {
     expect(await screen.findByRole('heading', { level: 1, name: 'docs-prod' })).toBeDefined();
     await user.click(screen.getByRole('button', { name: 'Forward only' }));
     await until('the legacy ask rides the wire', () => count('op_start_app_open') === 2);
-    expect(await screen.findByRole('heading', { name: 'Nothing to open' })).toBeDefined();
-    expect(screen.getByText(/so there is no Service to forward/)).toBeDefined();
+    // The raw-YAML answer names the unknown primary Service and the no-guess fact — it must
+    // never read as the workload-identified "no Service to forward" answer beside it.
+    expect(
+      await screen.findByRole('heading', { name: 'The primary Service is unknown' }),
+    ).toBeDefined();
+    expect(screen.getByText(/renders raw Kubernetes resources/)).toBeDefined();
+    expect(screen.getByText(/none is guessed/)).toBeDefined();
+    expect(screen.queryByRole('heading', { name: 'No Service to forward' })).toBeNull();
     // The empty-Service answer, intercepted: the matched Service declares no ports.
     const internals = (
       window as unknown as {

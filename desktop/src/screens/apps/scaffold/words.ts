@@ -276,3 +276,51 @@ export function standaloneGeneratedLine(generated: StandaloneScaffoldGenerated):
       return `${noStandaloneScaffoldLine(generated.why)} Nothing was registered, committed or pushed.`;
   }
 }
+
+// --- The verified receipt's way on (WI-1167): the CLI's "Next steps" (app_scaffold.rs),
+// said from the receipt's existing facts alone. The wire's typed receipt (generated/
+// ManifestDone) carries no image fact, so the fact used is the manifest's own generated
+// `image:` field, read out of the exact bytes the run verified — never an arbitrary
+// substring match over the file, and never a claim about git, credentials or CI.
+
+/** The fill-in literal the renderer bakes into the image ref when none could be derived
+ *  from the project's git origin (cli-core's own placeholder). */
+export const SCAFFOLD_IMAGE_PLACEHOLDER = 'REPLACE-ME';
+
+/**
+ * The generated manifest's `image: "…"` value, read from the exact verified bytes. Null
+ * when the bytes declare no image field at all: nothing is then claimed about the ref
+ * either way.
+ */
+export function generatedImageRef(content: string): string | null {
+  const match = content.match(/^[ \t]*image:[ \t]*"([^"]*)"/m);
+  return match === null ? null : (match[1] ?? null);
+}
+
+/** The image field's own placeholder test — decided from the field's value alone. */
+export const imageRefIsPlaceholder = (imageRef: string): boolean =>
+  imageRef.includes(SCAFFOLD_IMAGE_PLACEHOLDER);
+
+/**
+ * The successful scaffold's next steps, in the CLI's own order: step 1 distinguishes a
+ * still-placeholder image ref (edit and replace it) from a derived one (verify its host
+ * and name against what CI publishes), decided from the receipt's actual image field;
+ * then validate, commit + push, register — each naming the door this app really offers.
+ * No credentials are named, and no commit, push or registration is claimed: the panel's
+ * own receipt already says none of the three happened here.
+ */
+export function scaffoldNextSteps(done: ManifestDone): readonly string[] {
+  const imageRef = generatedImageRef(done.content);
+  const first =
+    imageRef === null
+      ? `1. Open ${done.path} and write the image ref your CI publishes; tune the ports.`
+      : imageRefIsPlaceholder(imageRef)
+        ? `1. Edit ${done.path} — replace the ${SCAFFOLD_IMAGE_PLACEHOLDER} placeholder in the image ref (it reads ${imageRef}); tune the ports.`
+        : `1. Verify the derived image ref (it reads ${imageRef}) in ${done.path} matches what your CI publishes (host and name); tune the ports.`;
+  return [
+    first,
+    '2. Validate it — the Validate manifest door beside this one renders and checks the same folder.',
+    '3. Commit and push the manifest with your own git tooling — nothing here commits or pushes.',
+    '4. Register it — Add application turns this manifest into an Argo CD registration.',
+  ];
+}
