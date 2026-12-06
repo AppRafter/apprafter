@@ -6,6 +6,13 @@
 // the typed answer's own words (finished / empty / refused / cancelled / failed), never a
 // reclassification. Every control is real: a disabled ask says its gate, and an idle section
 // claims nothing.
+//
+// The pod choice (WI-1166) is offered two ways at once, both writing the one `form.pod`: the
+// discovered names the status read listed, and a typed name — usable exactly when listing
+// was denied or listed nothing, where a pick-list would offer nothing but "all". A typed or
+// once-chosen pod is kept verbatim (echoed back in the select when it is not among the
+// discovered names) and is never silently dropped back to "all": the read either streams
+// that pod or refuses it by name — the native name check's own typed answer.
 import { type ReactNode, useId } from 'react';
 import { Button } from '../../components/Button';
 import { Eyebrow } from '../../components/Eyebrow';
@@ -129,6 +136,10 @@ export function AppLogsPanel({
   const podChoice = form.pod ?? '';
   const podId = useId();
   const wholeWords = workloadPick === null ? 'All workloads' : `All pods in ${workloadPick}`;
+  // A pod that is in the form but not among the discovered names — a typed one, or a
+  // once-listed name the last refresh dropped — stays the honest selection: it is echoed
+  // back as its own option rather than silently falling back to "all" (WI-1166).
+  const typedChoice = form.pod !== null && !pods.includes(form.pod);
   return (
     <section style={{ display: 'grid', gap: 10 }}>
       <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }}>
@@ -157,6 +168,7 @@ export function AppLogsPanel({
               }}
             >
               <option value="">{wholeWords}</option>
+              {typedChoice && <option value={podChoice}>{`${podChoice} (typed)`}</option>}
               {pods.map((pod) => (
                 <option key={pod} value={pod}>
                   {pod}
@@ -165,6 +177,12 @@ export function AppLogsPanel({
             </select>
           </div>
         </div>
+        <TextField
+          label="Pod name"
+          value={podChoice}
+          onChange={(name) => onForm({ ...form, pod: name === '' ? null : name })}
+          hint="Or type any pod name — used exactly as given, even when none were listed. The read refuses a name that cannot be a pod."
+        />
         <TextField
           label="Tail"
           value={form.tail}

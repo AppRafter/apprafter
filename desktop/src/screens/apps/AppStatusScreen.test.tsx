@@ -10,6 +10,7 @@
 import { describe, expect, mock, test } from 'bun:test';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { useState } from 'react';
 import type { AppListRow } from '../../ipc/generated/AppListRow';
 import type { ClusterReach } from '../../ipc/generated/ClusterReach';
 import type { CrFacts } from '../../ipc/generated/CrFacts';
@@ -20,7 +21,9 @@ import type { NoOpenRead } from '../../ipc/generated/NoOpenRead';
 import type { RegistrationStatus } from '../../ipc/generated/RegistrationStatus';
 import type { UiError } from '../../ipc/generated/UiError';
 import type { WorkloadRef } from '../../ipc/generated/WorkloadRef';
+import type { AppLogsForm } from '../../state/appLogs';
 import type { AccessActions } from '../access/AccessState';
+import type { AppLogsPanelWiring } from './AppLogsPanel';
 import type { AppOpenPanelWiring } from './AppOpenPanel';
 import { AppStatusScreen, type AppStatusScreenProps } from './AppStatusScreen';
 
@@ -1762,5 +1765,89 @@ describe('AppStatusScreen — the Open section’s no-Service explanations (WI-1
     expect(screen.getByText(/spec\.expose/)).toBeDefined();
     expect(screen.getByText(/overrides the labels/)).toBeDefined();
     expect(screen.queryByText('The primary Service is unknown')).toBeNull();
+  });
+});
+
+describe('AppStatusScreen — the Logs section under a denied pod listing (WI-1166)', () => {
+  /** One recorded ask: the follow flag, the explicit pod argument, and the form it went with. */
+  interface RecordedAsk {
+    readonly follow: boolean;
+    readonly pod: string | undefined;
+    readonly form: AppLogsForm;
+  }
+
+  /** The screen with a live Logs wiring: the form is component state exactly as the host's
+   *  hook owns it, and every ask is recorded with the form it carried. The carried child
+   *  read's pod listing is DENIED (partial RBAC): no pod rows, no per-pod asks. */
+  function StatusWithLogs({ asks }: { asks: RecordedAsk[] }) {
+    const [form, setForm] = useState<AppLogsForm>({ pod: null, tail: '', container: '' });
+    const logs: AppLogsPanelWiring = {
+      state: { status: 'idle' },
+      lines: [],
+      hasView: false,
+      form,
+      onForm: setForm,
+      askOpen: true,
+      stopOpen: false,
+      onAsk: (follow, pod) => asks.push({ follow, pod, form }),
+      onStop: () => {},
+    };
+    return (
+      <AppStatusScreen
+        target="prod-eu"
+        registration="web-prod"
+        workload="web"
+        lastContact={CONTACT}
+        now={NOW}
+        actions={actions()}
+        read={readOf(
+          found({
+            selected: 'read',
+            detail: {
+              workload: { namespace: 'web', name: 'web' },
+              cr: { cr: 'found', phase: 'Ready' },
+              pods: { kind: 'failed', reason: 'forbidden' },
+            },
+          }),
+        )}
+        fetching={false}
+        polling={false}
+        lastReadAt={pack.at}
+        refreshOpen={false}
+        onBack={mock()}
+        onChooseWorkload={mock()}
+        logs={logs}
+      />
+    );
+  }
+
+  test('a known pod name stays askable when the listing was denied, and the ask carries it', async () => {
+    const asks: RecordedAsk[] = [];
+    const user = userEvent.setup();
+    render(<StatusWithLogs asks={asks} />);
+    // The section is there (a found registration), the pod read's refusal is said in its
+    // own place, and the pod choice offers no discovered names — only the typed one.
+    expect(screen.getByRole('heading', { name: 'Logs' })).toBeDefined();
+    expect(
+      screen.getByText(
+        'The pod read was refused — the account may not read it. The CR’s facts above stand.',
+      ),
+    ).toBeDefined();
+    const select = screen.getByLabelText('Pod') as HTMLSelectElement;
+    expect(select.value).toBe('');
+    const options = within(select)
+      .getAllByRole('option')
+      .map((option) => option.textContent);
+    expect(options).toEqual(['All pods in web']);
+    // The typed name rides the ask exactly as given — a known pod stays readable.
+    await user.type(screen.getByLabelText('Pod name'), 'web-7f9a1');
+    await user.click(screen.getByRole('button', { name: 'Read logs' }));
+    if (asks.length !== 1 || asks[0] === undefined) {
+      throw new Error(`expected exactly one recorded ask, got ${asks.length}`);
+    }
+    const made = asks[0];
+    expect(made.follow).toBe(false);
+    expect(made.pod).toBeUndefined();
+    expect(made.form.pod).toBe('web-7f9a1');
   });
 });

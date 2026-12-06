@@ -46,7 +46,7 @@ use crate::kube::forward::{
 use crate::kube::{kube_error_kind, KubeErrorKind};
 use crate::kube::{Kube, KubectlKube};
 use crate::op::Plan;
-use crate::report::Reporter;
+use crate::report::{Event, Reporter};
 use crate::runtime::{materialise, MaterialisedKubeconfig};
 use crate::target_ref::TargetRef;
 use crate::tools::ToolId;
@@ -384,6 +384,16 @@ impl ClusterAccess {
     /// scopes the visibility exactly as the list does (unless `all_projects`); `workload`
     /// and `pod` are the shared resolution's overrides; `follow` makes `-f`, `tail` feeds
     /// `--tail=` (`< 0` omits it) and `container` feeds `-c`.
+    ///
+    /// The bundled read announces its roster (WI-1166): with more than one resolved
+    /// workload and no `--pod`, one [`Event::Notice`] carrying the ACTUAL resolved count
+    /// and workload names is reported before the child is spawned — the stream's first
+    /// lines are attributable to the read that produced them even before kubectl's own
+    /// `--prefix` output starts. It is a notice on the existing reporter, never fabricated
+    /// child output, and carries nothing but the already-resolved names: no secret, no
+    /// credential, no raw object. One workload needs no roster (the selector is that
+    /// workload alone), and a `--pod` read streams exactly the pod the ask named, so
+    /// neither announces.
     #[allow(clippy::too_many_arguments)]
     pub fn app_logs(
         &self,
@@ -412,6 +422,19 @@ impl ClusterAccess {
             Ok(launch) => launch,
             Err(why) => return Ok(AppLogs::Refused { why }),
         };
+        // The bundled read's roster (WI-1166): the resolved facts, said once on the
+        // existing notice path, BEFORE the child is spawned — never a made-up kubectl
+        // line, never anything but the names the resolution itself answered.
+        if pod.is_none() && launch.workloads.len() > 1 {
+            reporter.report(Event::Notice {
+                message: format!(
+                    "Bundled log read: streaming {} workloads in {} ({})",
+                    launch.workloads.len(),
+                    launch.namespace,
+                    launch.workloads.join(", ")
+                ),
+            });
+        }
         // The launch: the shared stream over THIS access's owned copy — through the
         // stream's exit; the copy is removed only when the access itself drops.
         let run = self.kube.stream(&launch.args, reporter, cancel)?;
@@ -787,6 +810,42 @@ mod logs_tests {
         "\n",
     );
 
+    /// The bundled variant: a TWO-workload registration (`web`, `api` in the same
+    /// destination) whose logs child dumps its argv, prints one line per stream and
+    /// exits 0 — the finite shape the roster tests need (no fifo, no follow).
+    const BUNDLE_SCRIPT: &str = concat!(
+        r#"if [ "$1" = "--kubeconfig" ]; then shift 2; fi"#,
+        "\n",
+        r#"case "$1" in --request-timeout=*) shift;; esac"#,
+        "\n",
+        r#"if [ "$1" = "logs" ]; then"#,
+        "\n",
+        r#"  for a in "$@"; do printf '%s\n' "$a"; done > "${0%/*}/logs-argv""#,
+        "\n",
+        r#"  printf 'bundle-stdout-line\n'"#,
+        "\n",
+        r#"  printf 'bundle-stderr-line\n' >&2"#,
+        "\n",
+        r#"  exit 0"#,
+        "\n",
+        r#"fi"#,
+        "\n",
+        r#"if [ "$1" = "get" ]; then"#,
+        "\n",
+        r#"  case "$3" in"#,
+        "\n",
+        r#"  bundle)"#,
+        "\n",
+        r#"    printf '%s' '{"metadata":{"name":"bundle","labels":{"apprafter.io/managed-by":"apprafter"}},"spec":{"project":"acme","destination":{"namespace":"demo-prod-ns"}},"status":{"resources":[{"group":"apprafter.io","kind":"Application","name":"web","namespace":"demo-prod-ns"},{"group":"apprafter.io","kind":"Application","name":"api","namespace":"demo-prod-ns"}]}}'"#,
+        "\n",
+        r#"    ;;"#,
+        "\n",
+        r#"  esac"#,
+        "\n",
+        r#"fi"#,
+        "\n",
+    );
+
     /// Target `prod` of a scratch store in files mode, with the fake `kubectl` in its only
     /// tool directory — the setup `tests` uses, duplicated here because `tests.rs` is
     /// outside this round's allowed paths. Returns the context, the target, the bin dir
@@ -1116,6 +1175,165 @@ mod logs_tests {
         let argv = dump(&bin, "logs-argv");
         assert!(!argv.iter().any(|a| a == "-f"), "{argv:?}");
         assert!(!argv.iter().any(|a| a.starts_with("--tail")), "{argv:?}");
+    }
+
+    /// WI-1166: a bundled read (two resolved workloads, no `--pod`) names its ACTUAL
+    /// roster before the child streams — one `Notice` first, with the resolved count and
+    /// both workload names, then the child's own output. The outcome stays the typed run:
+    /// both workloads, the child's own zero exit, the set-based selector over the bundle.
+    #[test]
+    fn a_bundled_read_names_its_roster_before_the_child_streams() {
+        let (_dir, ctx, _target, bin, access) = opened(BUNDLE_SCRIPT);
+        let heard = crate::report::CollectReporter::new();
+        let out = access
+            .app_logs(
+                "bundle",
+                "acme",
+                false,
+                None,
+                None,
+                false,
+                -1,
+                None,
+                &heard,
+                &CancellationToken::new(),
+            )
+            .expect("the bundled run failed");
+        let events = heard.take();
+        match events.first() {
+            Some(Event::Notice { message }) => {
+                assert!(
+                    message.contains("2 workloads"),
+                    "the roster did not carry the resolved count: {message:?}"
+                );
+                assert!(
+                    message.contains("demo-prod-ns"),
+                    "the roster did not carry the namespace: {message:?}"
+                );
+                assert!(
+                    message.contains("web") && message.contains("api"),
+                    "the roster did not carry the resolved names: {message:?}"
+                );
+            }
+            other => panic!("the first event was not the roster notice: {other:?}"),
+        }
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Output { stream: Stream::Stdout, .. })),
+            "no child output was relayed after the roster"
+        );
+        match out {
+            AppLogs::Ran {
+                namespace,
+                workloads,
+                end,
+            } => {
+                assert_eq!(namespace, "demo-prod-ns");
+                assert_eq!(workloads, ["web", "api"]);
+                match end {
+                    LogsEnd::Exited { exit, counts } => {
+                        assert_eq!(exit, Some(0));
+                        assert!(counts.stdout_events >= 1 && counts.stderr_events >= 1);
+                    }
+                    other => panic!("a finite bundle ended in a stop: {other:?}"),
+                }
+            }
+            other => panic!("a valid bundle was refused: {other:?}"),
+        }
+        let marker = ctx.marker_location().unwrap().path().display().to_string();
+        assert_eq!(
+            dump(&bin, "logs-argv"),
+            [
+                "logs",
+                "-l",
+                "app.kubernetes.io/name in (web,api)",
+                "-n",
+                "demo-prod-ns",
+                "--prefix=true",
+                "--max-log-requests=20",
+                "--cache-dir",
+                marker.as_str(),
+            ]
+        );
+    }
+
+    /// WI-1166: an explicit `--pod` read announces NO roster — it streams exactly the one
+    /// pod the ask named — and the argv is the positional pod over the bundle's namespace.
+    #[test]
+    fn an_explicit_pod_read_announces_no_roster() {
+        let (_dir, ctx, _target, bin, access) = opened(BUNDLE_SCRIPT);
+        let heard = crate::report::CollectReporter::new();
+        let out = access
+            .app_logs(
+                "bundle",
+                "acme",
+                false,
+                None,
+                Some("pod-xyz"),
+                false,
+                -1,
+                None,
+                &heard,
+                &CancellationToken::new(),
+            )
+            .expect("the explicit-pod run failed");
+        assert!(
+            !heard
+                .take()
+                .iter()
+                .any(|e| matches!(e, Event::Notice { .. })),
+            "a single-pod read announced a bundle roster"
+        );
+        match out {
+            AppLogs::Ran { workloads, .. } => assert_eq!(workloads, ["web", "api"]),
+            other => panic!("a valid pod read was refused: {other:?}"),
+        }
+        let marker = ctx.marker_location().unwrap().path().display().to_string();
+        assert_eq!(
+            dump(&bin, "logs-argv"),
+            [
+                "logs",
+                "pod-xyz",
+                "-n",
+                "demo-prod-ns",
+                "--cache-dir",
+                marker.as_str(),
+            ]
+        );
+    }
+
+    /// WI-1166: a one-workload read announces NO roster — the selector IS that workload,
+    /// there is nothing to multiplex.
+    #[test]
+    fn a_single_workload_read_announces_no_roster() {
+        let (_dir, _ctx, _target, _bin, access) = opened(FINITE_SCRIPT);
+        let heard = crate::report::CollectReporter::new();
+        let out = access
+            .app_logs(
+                "demo-prod",
+                "acme",
+                false,
+                None,
+                None,
+                false,
+                -1,
+                None,
+                &heard,
+                &CancellationToken::new(),
+            )
+            .expect("the single-workload run failed");
+        assert!(
+            !heard
+                .take()
+                .iter()
+                .any(|e| matches!(e, Event::Notice { .. })),
+            "a one-workload read announced a bundle roster"
+        );
+        match out {
+            AppLogs::Ran { workloads, .. } => assert_eq!(workloads, ["web"]),
+            other => panic!("a valid single-workload read was refused: {other:?}"),
+        }
     }
 
     /// Startup refuses before any child: a name that answers NotFound, an unmanaged
