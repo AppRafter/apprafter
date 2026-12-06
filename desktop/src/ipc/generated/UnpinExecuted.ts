@@ -14,6 +14,12 @@ export type UnpinExecuted = { "unpin": "released",
  */
 application: string, 
 /**
+ * The named target the run acted on — this access's own target,
+ * the same one the refusal arms name. Optional on the wire only
+ * for answers that predate the field; the execute always fills it.
+ */
+target?: string, 
+/**
  * The workload whose pin was released.
  */
 workload: string, 
@@ -29,6 +35,10 @@ release: UnpinReleaseFact, } | { "unpin": "already_unpinned",
  * The selected registration the workload belongs to.
  */
 application: string, 
+/**
+ * The named target the run acted on (WI-1168), as `Released`'s.
+ */
+target?: string, 
 /**
  * The workload whose CR was read.
  */

@@ -5,10 +5,13 @@ import type { RollFact } from "./RollFact";
 
 /**
  * One held workload's typed receipt (WI-1105): the workload's placed
- * identity and the two writes' facts, independently. A receipt carries
- * names and classified kinds only — no uid, no resourceVersion, no
- * manifest value, no server text — so putting one on the IPC puts
- * nothing identity-bearing on it.
+ * identity, the run's own target (WI-1168) and the two writes' facts,
+ * independently. A receipt carries names, target and classified kinds
+ * only — no uid, no resourceVersion, no manifest value, no server text —
+ * so putting one on the IPC puts nothing identity-bearing on it. The
+ * target is what a definitive refusal's words need (WI-1168): the fact's
+ * own arm is the operation, the receipt names the object and its
+ * namespace, and the target names the cluster the run acted on.
  */
 export type RestartReceipt = { 
 /**
@@ -20,6 +23,11 @@ workload: string,
  * The namespace the workload is placed in.
  */
 namespace: string, 
+/**
+ * The named target the run acted on — this access's own target, the
+ * same one the refusal arms name.
+ */
+target: string, 
 /**
  * The roll apply's fact.
  */

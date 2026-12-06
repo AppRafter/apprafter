@@ -213,7 +213,14 @@ const gitRows = (
   return [
     { fact: 'Registration', outcome: what.application },
     { fact: 'Revision change', outcome: `from ${what.from} → to ${what.to} (requested)` },
-    { fact: 'Patch', outcome: revisionPatchWords(patch) },
+    {
+      fact: 'Patch',
+      outcome: revisionPatchWords(patch, {
+        application: what.application,
+        namespace: what.namespace,
+        target: what.target,
+      }),
+    },
   ];
 };
 
@@ -223,7 +230,14 @@ const pinRows = (what: Extract<RollbackExecuted, { rollback: 'image_pin' }>): Re
     { fact: 'Registration', outcome: what.application },
     { fact: 'Workload', outcome: `${what.workload} (namespace ${what.namespace})` },
     { fact: 'Pin', outcome: `from ${what.current} → pinned ${what.reference}` },
-    { fact: 'Apply', outcome: pinApplyWords(pin) },
+    {
+      fact: 'Apply',
+      outcome: pinApplyWords(pin, {
+        workload: what.workload,
+        namespace: what.namespace,
+        target: what.target,
+      }),
+    },
   ];
 };
 

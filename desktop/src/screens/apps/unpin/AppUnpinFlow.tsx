@@ -185,7 +185,14 @@ const keepSort = (): void => undefined;
 const releaseRows = (what: Extract<UnpinExecuted, { unpin: 'released' }>): ReceiptFactRow[] => [
   { fact: 'Registration', outcome: what.application },
   { fact: 'Workload', outcome: `${what.workload} (namespace ${what.namespace})` },
-  { fact: 'Release', outcome: releaseWords(what.release) },
+  {
+    fact: 'Release',
+    outcome: releaseWords(what.release, {
+      workload: what.workload,
+      namespace: what.namespace,
+      target: what.target ?? null,
+    }),
+  },
 ];
 
 export function AppUnpinFlow({

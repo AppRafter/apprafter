@@ -20,7 +20,7 @@ import type { PinApplyFact } from '../../../ipc/generated/PinApplyFact';
 import type { RevisionPatchFact } from '../../../ipc/generated/RevisionPatchFact';
 import type { RollbackObject } from '../../../ipc/generated/RollbackObject';
 import type { WidenedBy } from '../../../ipc/generated/WidenedBy';
-import { kubeKindWords } from '../remove/words';
+import { writeRefusalLine } from '../writeRefusal';
 
 /** Which object an unholdable-identity refusal speaks of, as a word. */
 const rollbackObjectWords = (object: RollbackObject): string =>
@@ -133,15 +133,39 @@ export function preparedRollbackRefusalLine(prepared: AppRollbackPrepared): stri
   }
 }
 
-/** The ONE targetRevision patch, in words: a REQUESTED patch is never a finished sync. */
-export function revisionPatchWords(fact: RevisionPatchFact): string {
+/** The run's own scope the Git patch's words may name (WI-1168), all typed: the
+ *  registration the patch addresses, the namespace it addresses it in, and the target the
+ *  receipt carries — `null` where a receipt predating the scope fields (or a demo answer)
+ *  omits them, safely decoded as absent, never filled from the page's own selection. */
+export interface GitPatchAbout {
+  readonly application: string;
+  readonly namespace: string | null;
+  readonly target: string | null;
+}
+
+/** The same scope for the pin apply's words, about the workload's CR. */
+export interface PinApplyAbout {
+  readonly workload: string;
+  readonly namespace: string | null;
+  readonly target: string | null;
+}
+
+/** The ONE targetRevision patch, in words: a REQUESTED patch is never a finished sync. A
+ *  definitive refusal names the patch's own request and scope (WI-1168). */
+export function revisionPatchWords(fact: RevisionPatchFact, about: GitPatchAbout): string {
   switch (fact.patch) {
     case 'requested':
       return 'patch requested — the server accepted the targetRevision change; Argo CD re-renders in its own reconcile cycle afterwards, and this is not a completed sync';
     case 'conflict':
       return 'conflict — the registration no longer carries the reviewed revision; the patch was not applied';
     case 'refused':
-      return `refused (${kubeKindWords(fact.kind)}) — the patch was not accepted`;
+      return writeRefusalLine(fact.kind, {
+        action: 'revision patch',
+        object: `Argo CD Application '${about.application}'`,
+        namespace: about.namespace,
+        target: about.target,
+        needed: 'patch on applications.argoproj.io in that namespace',
+      });
     case 'unknown':
       return 'no verdict — whether the patch landed is not known; Check status reads the registration';
     case 'not_attempted':
@@ -153,15 +177,22 @@ export function revisionPatchWords(fact: RevisionPatchFact): string {
   }
 }
 
-/** The ONE pin server-side apply, in words: a PLACED pin is never a finished rollout. */
-export function pinApplyWords(fact: PinApplyFact): string {
+/** The ONE pin server-side apply, in words: a PLACED pin is never a finished rollout. A
+ *  definitive refusal names the apply's own request and scope (WI-1168). */
+export function pinApplyWords(fact: PinApplyFact, about: PinApplyAbout): string {
   switch (fact.pin) {
     case 'pinned':
       return 'pin placed — the server accepted the pin annotations; the workload’s image move is the operator’s reconcile work afterwards, and this is not a completed rollout';
     case 'conflict':
       return 'conflict — the workload’s CR no longer carries the reviewed identity; the pin was not applied';
     case 'refused':
-      return `refused (${kubeKindWords(fact.kind)}) — the pin was not accepted`;
+      return writeRefusalLine(fact.kind, {
+        action: 'pin apply',
+        object: `Application CR '${about.workload}'`,
+        namespace: about.namespace,
+        target: about.target,
+        needed: 'patch on applications.apprafter.io in that namespace',
+      });
     case 'unknown':
       return 'no verdict — whether the pin landed is not known; Check status reads the workload';
     case 'not_attempted':

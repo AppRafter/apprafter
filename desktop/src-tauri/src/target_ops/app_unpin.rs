@@ -205,7 +205,10 @@ fn start_app_unpin_prepare_with(
             // The measured no-op: nothing to release, nothing held, no op
             // id published — the checked workload and namespace are the
             // whole answer.
-            UnpinPrepared::AlreadyUnpinned { workload, namespace } => {
+            UnpinPrepared::AlreadyUnpinned {
+                workload,
+                namespace,
+            } => {
                 return completed(AppUnpinPrepared::AlreadyUnpinned {
                     workload,
                     namespace,
@@ -584,7 +587,13 @@ mod native_tests {
         assert_eq!(result["application"], json!("web-prod"), "{result}");
         assert_eq!(result["workload"], json!("web"), "{result}");
         assert_eq!(result["namespace"], json!("web-ns"), "{result}");
-        assert_eq!(result["release"], json!({ "release": "requested" }), "{result}");
+        // The receipt names the run's own target (WI-1168).
+        assert_eq!(result["target"], json!("prod"), "{result}");
+        assert_eq!(
+            result["release"],
+            json!({ "release": "requested" }),
+            "{result}"
+        );
         // NO owner gesture was asked: a bounded release confirms without one.
         assert!(fx.auth.asked().is_empty(), "a bounded confirm asks nobody");
         // The execute's own re-verification re-read the registration and the
@@ -638,6 +647,41 @@ mod native_tests {
             result["release"],
             json!({ "release": "unknown" }),
             "{result}: the lost reply stays the honest unknown"
+        );
+        // Dispatched once, no retry, no second write.
+        assert_eq!(fx.applies(), 1, "{runs:?}", runs = fx.runs());
+    }
+
+    /// A DEFINITIVE denied release apply (WI-1168): the apiserver's own 403
+    /// Status reason is the refused receipt — the classified kind alone,
+    /// beside the reviewed namespace — and the run never re-sends it.
+    #[test]
+    fn a_denied_release_answers_the_refused_receipt_with_its_scope() {
+        let fx = Fixture::with_script(
+            r#"case "$*" in
+              *get\ application.argoproj.io\ web-prod*) echo '{WEB_PROD}' ;;
+              *get\ application.apprafter.io*) echo '{WEB_CR}' ;;
+              *apply\ --server-side*)
+                echo 'Error from server (Forbidden): applications.apprafter.io "web" is forbidden: User "u" cannot patch resource "applications" in API group "apprafter.io" in the namespace "web-ns"' >&2
+                exit 1 ;;
+            esac"#,
+        );
+        let sink = Arc::new(Recorder::default());
+        let id = start_app_unpin_prepare(&fx.shell, form()).unwrap();
+        let view = prepared_view(&fx, id, &sink);
+        let op_id = op_id_of(&view);
+        let run_sink = Arc::new(Recorder::default());
+        fx.shell.execute(op_id, run_sink.clone()).unwrap();
+        let result = result_of(terminal(&fx.shell, op_id, &run_sink));
+        assert_eq!(result["unpin"], json!("released"), "{result}");
+        assert_eq!(result["workload"], json!("web"), "{result}");
+        assert_eq!(result["namespace"], json!("web-ns"), "{result}");
+        // The receipt names the run's own target (WI-1168).
+        assert_eq!(result["target"], json!("prod"), "{result}");
+        assert_eq!(
+            result["release"],
+            json!({ "release": "refused", "kind": "forbidden" }),
+            "{result}"
         );
         // Dispatched once, no retry, no second write.
         assert_eq!(fx.applies(), 1, "{runs:?}", runs = fx.runs());

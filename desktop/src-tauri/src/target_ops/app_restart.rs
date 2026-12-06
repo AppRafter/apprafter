@@ -685,6 +685,9 @@ esac"#;
         let receipts = result["receipts"].as_array().unwrap();
         assert_eq!(receipts.len(), 1, "{result}");
         assert_eq!(receipts[0]["workload"], json!("web"), "{result}");
+        assert_eq!(receipts[0]["namespace"], json!("web-ns"), "{result}");
+        // The receipt names the run's own target (WI-1168).
+        assert_eq!(receipts[0]["target"], json!("prod"), "{result}");
         assert_eq!(
             receipts[0]["roll"],
             json!({ "roll": "requested" }),

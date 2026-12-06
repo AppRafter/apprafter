@@ -534,11 +534,14 @@ mod native_tests {
         let result = result_of(terminal(&fx.shell, op_id, &run_sink));
         // The WI-1097 receipt, whole: one member, its conditional delete
         // accepted — an accepted request, never a claimed disappearance; no
-        // finalizer change was asked for (a plain remove).
+        // finalizer change was asked for (a plain remove). The receipt names
+        // the run's own scope (WI-1168): this target, Argo CD's namespace.
         assert_eq!(result["removed"], "applied", "{result}");
         let receipts = result["receipts"].as_array().unwrap();
         assert_eq!(receipts.len(), 1, "{result}");
         assert_eq!(receipts[0]["registration"], json!("web-prod"), "{result}");
+        assert_eq!(receipts[0]["target"], json!("prod"), "{result}");
+        assert_eq!(receipts[0]["namespace"], json!("argocd"), "{result}");
         assert_eq!(receipts[0]["finalizers"], Value::Null, "{result}");
         assert_eq!(
             receipts[0]["delete"],
@@ -706,6 +709,125 @@ mod native_tests {
         let runs = fx.runs();
         assert_eq!(runs.len(), 1, "{runs:?}");
         assert!(!fx.ran("delete --raw"), "{runs:?}");
+    }
+
+    /// A DEFINITIVE denied DELETE (WI-1168): the apiserver's own 403 Status
+    /// reason on the conditional delete is the refused receipt — the
+    /// classified kind alone, beside the receipt's own scope (the target,
+    /// Argo CD's namespace). The run stops: no retry, no second delete, no
+    /// patch, and the refused arm never claims a disappearance.
+    #[test]
+    fn a_denied_delete_answers_the_refused_receipt_with_its_scope() {
+        let fx = Fixture::with_script(
+            r#"case "$*" in
+              *get\ application.argoproj.io\ web-prod*) echo '{WEB_PROD}' ;;
+              *delete\ --raw*)
+                echo 'Error from server (Forbidden): applications.argoproj.io "web-prod" is forbidden: User "u" cannot delete resource "applications" in API group "argoproj.io" in the namespace "argocd"' >&2
+                exit 1 ;;
+              *patch*) exit 0 ;;
+            esac"#,
+        );
+        let sink = Arc::new(Recorder::default());
+        let id = start_app_remove_prepare(&fx.shell, form()).unwrap();
+        let op_id = op_id_of(&prepared_view(&fx, id, &sink));
+        let run_sink = Arc::new(Recorder::default());
+        fx.shell.execute(op_id, run_sink.clone()).unwrap();
+        let result = result_of(terminal(&fx.shell, op_id, &run_sink));
+        // The refused receipt: the classified kind alone, with the run's own
+        // scope — never the server's text, never a claimed disappearance.
+        assert_eq!(result["removed"], "stopped", "{result}");
+        let receipts = result["receipts"].as_array().unwrap();
+        assert_eq!(receipts.len(), 1, "{result}");
+        assert_eq!(receipts[0]["registration"], json!("web-prod"), "{result}");
+        assert_eq!(receipts[0]["target"], json!("prod"), "{result}");
+        assert_eq!(receipts[0]["namespace"], json!("argocd"), "{result}");
+        assert_eq!(receipts[0]["finalizers"], Value::Null, "{result}");
+        assert_eq!(
+            receipts[0]["delete"],
+            json!({ "outcome": "refused", "kind": "forbidden" }),
+            "{result}"
+        );
+        assert_eq!(result["notAttempted"], json!([]), "{result}");
+        // One delete, dispatched once: no retry, no name-only fallback, no
+        // patch. The two GETs are the review and the execute's own
+        // re-verification.
+        let runs = fx.runs();
+        assert_eq!(runs.len(), 3, "{runs:?}");
+        assert_eq!(
+            runs.iter().filter(|l| l.contains("delete --raw")).count(),
+            1,
+            "{runs:?}"
+        );
+        assert!(!fx.ran("patch"), "{runs:?}");
+    }
+
+    /// A PARTIAL multi-member run (WI-1168): ONE actually ACCEPTED delete,
+    /// THEN a denied one — the receipts keep both in held order (the
+    /// accepted request is never folded into the refusal), the untouched
+    /// third member is the named, never-attempted tail, and no write is
+    /// retried or re-sent.
+    #[test]
+    fn an_accepted_delete_beside_a_denied_one_is_the_partial_receipt() {
+        let web_dev = r#"{"metadata":{"name":"web-dev","namespace":"argocd","uid":"uid-web-dev","resourceVersion":"43","labels":{"apprafter.io/managed-by":"apprafter","apprafter.io/application":"web"},"finalizers":["resources-finalizer.argocd.argoproj.io"]},"spec":{"project":"apps","destination":{"namespace":"web-dev-ns"}},"status":{"resources":[{"group":"apps","kind":"Deployment","name":"web","namespace":"web-dev-ns"}]}}"#;
+        let web_stage = r#"{"metadata":{"name":"web-stage","namespace":"argocd","uid":"uid-web-stage","resourceVersion":"44","labels":{"apprafter.io/managed-by":"apprafter","apprafter.io/application":"web"},"finalizers":["resources-finalizer.argocd.argoproj.io"]},"spec":{"project":"apps","destination":{"namespace":"web-stage-ns"}},"status":{"resources":[{"group":"apps","kind":"Deployment","name":"web","namespace":"web-stage-ns"}]}}"#;
+        let script = format!(
+            r#"case "$*" in
+              *get\ application.argoproj.io\ web-prod*) echo '{WEB_PROD}' ;;
+              *"-l apprafter.io/application=web"*) echo '{{"items":[{WEB_PROD},{web_dev},{web_stage}]}}' ;;
+              *delete\ --raw\ *web-prod*) exit 0 ;;
+              *delete\ --raw\ *web-dev*)
+                echo 'Error from server (Forbidden): applications.argoproj.io "web-dev" is forbidden: User "u" cannot delete resource "applications" in API group "argoproj.io" in the namespace "argocd"' >&2
+                exit 1 ;;
+              *delete\ --raw*) echo 'never dispatched' >&2; exit 1 ;;
+            esac"#
+        );
+        let fx = Fixture::with_script(&script);
+        let mut group = form();
+        group.scope = AppRemoveScope::LogicalGroup;
+        let sink = Arc::new(Recorder::default());
+        let id = start_app_remove_prepare(&fx.shell, group).unwrap();
+        // The group review's own ready answer (its title and rows differ from
+        // the single-row review; only the held id is needed here).
+        let view = result_of(terminal(&fx.shell, id, &sink));
+        assert_eq!(view["prepare"], "ready", "{view}");
+        let op_id = op_id_of(&view);
+        let run_sink = Arc::new(Recorder::default());
+        fx.shell.execute(op_id, run_sink.clone()).unwrap();
+        let result = result_of(terminal(&fx.shell, op_id, &run_sink));
+        // The stopped run carries BOTH facts: the accepted delete (an actual
+        // write the server took) and the denied one beside it, each with the
+        // run's own scope — then the named, never-attempted tail.
+        assert_eq!(result["removed"], "stopped", "{result}");
+        let receipts = result["receipts"].as_array().unwrap();
+        assert_eq!(receipts.len(), 2, "{result}");
+        assert_eq!(receipts[0]["registration"], json!("web-prod"), "{result}");
+        assert_eq!(receipts[0]["target"], json!("prod"), "{result}");
+        assert_eq!(receipts[0]["namespace"], json!("argocd"), "{result}");
+        assert_eq!(
+            receipts[0]["delete"],
+            json!({ "outcome": "requested" }),
+            "{result}"
+        );
+        assert_eq!(receipts[1]["registration"], json!("web-dev"), "{result}");
+        assert_eq!(receipts[1]["target"], json!("prod"), "{result}");
+        assert_eq!(receipts[1]["namespace"], json!("argocd"), "{result}");
+        assert_eq!(
+            receipts[1]["delete"],
+            json!({ "outcome": "refused", "kind": "forbidden" }),
+            "{result}"
+        );
+        assert_eq!(result["notAttempted"], json!(["web-stage"]), "{result}");
+        // Exactly the two deletes: web-prod's accepted one, web-dev's denied
+        // one — web-stage was never dispatched, and neither delete ran twice.
+        let runs = fx.runs();
+        let deletes: Vec<&String> = runs.iter().filter(|l| l.contains("delete --raw")).collect();
+        assert_eq!(deletes.len(), 2, "{runs:?}");
+        assert!(
+            deletes
+                .iter()
+                .all(|l| l.contains("web-prod") || l.contains("web-dev")),
+            "{deletes:?}"
+        );
     }
 
     /// The group scope is derived from the ROW's actual label, listed by

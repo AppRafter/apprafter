@@ -17,6 +17,16 @@ export type RollbackExecuted = { "rollback": "git_revision",
  */
 application: string, 
 /**
+ * The named target the run acted on — this access's own target,
+ * the same one the refusal arms name.
+ */
+target: string, 
+/**
+ * The namespace the patch addresses: Argo CD's own namespace, the
+ * transport's fixed one.
+ */
+namespace: string, 
+/**
  * The registration's `spec.source.targetRevision` the fresh
  * re-verification read (`?` when absent) — the `from` the write
  * was confirmed against.
@@ -38,6 +48,11 @@ patch: RevisionPatchFact, } | { "rollback": "image_pin",
  * The selected registration the workload belongs to.
  */
 application: string, 
+/**
+ * The named target the run acted on — this access's own target,
+ * the same one the refusal arms name.
+ */
+target: string, 
 /**
  * The workload whose CR was pinned.
  */

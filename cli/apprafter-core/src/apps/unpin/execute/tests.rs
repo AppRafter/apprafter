@@ -376,11 +376,14 @@ fn a_confirmed_selected_workload_sends_exactly_one_freshly_guarded_release() {
     match outcome {
         UnpinExecuted::Released {
             application,
+            target,
             workload,
             namespace,
             release,
         } => {
             assert_eq!(application, "shop-prod");
+            // The receipt names the run's own target (WI-1168).
+            assert_eq!(target.as_deref(), Some("cluster-x"));
             assert_eq!(workload, "web");
             assert_eq!(namespace, "shop");
             assert_eq!(release, UnpinReleaseFact::Requested);
@@ -828,6 +831,7 @@ fn a_genuinely_absent_pin_is_already_unpinned_with_zero_writes() {
         outcome,
         UnpinExecuted::AlreadyUnpinned {
             application: "shop-prod".to_string(),
+            target: Some("cluster-x".to_string()),
             workload: "web".to_string(),
             namespace: "shop".to_string(),
         }
@@ -1038,6 +1042,7 @@ fn the_public_noop_shapes_are_unchanged_and_carry_no_identity() {
         outcome,
         UnpinExecuted::AlreadyUnpinned {
             application: "shop-prod".to_string(),
+            target: Some("cluster-x".to_string()),
             workload: "web".to_string(),
             namespace: "shop".to_string(),
         }
@@ -1077,10 +1082,12 @@ fn the_public_noop_shapes_are_unchanged_and_carry_no_identity() {
         serde_json::to_string(&public).unwrap(),
         r#"{"prepare":"already_unpinned","workload":"web","namespace":"shop"}"#
     );
-    // The PUBLIC execute arm, serialised: exactly the honest no-op.
+    // The PUBLIC execute arm, serialised: exactly the honest no-op, now
+    // with the run's own target (WI-1168) — a name and the access's target,
+    // still no identity fact.
     assert_eq!(
         serde_json::to_string(&outcome).unwrap(),
-        r#"{"unpin":"already_unpinned","application":"shop-prod","workload":"web","namespace":"shop"}"#
+        r#"{"unpin":"already_unpinned","application":"shop-prod","target":"cluster-x","workload":"web","namespace":"shop"}"#
     );
 }
 

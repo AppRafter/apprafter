@@ -160,17 +160,30 @@ pub enum DeleteFact {
     NotAttempted,
 }
 
-/// One held registration's typed receipt (WI-1097): the name, the finalizer
-/// change's fact when one was asked for, and the delete's fact. A receipt
-/// carries names and classified kinds only — no uid, no resourceVersion, no
-/// raw object, no server text — so putting one on the IPC puts nothing
-/// identity-bearing on it.
+/// One held registration's typed receipt (WI-1097): the name, the run's own
+/// scope — the target and the namespace the writes address (WI-1168) — the
+/// finalizer change's fact when one was asked for, and the delete's fact. A
+/// receipt carries names, target and classified kinds only — no uid, no
+/// resourceVersion, no raw object, no server text — so putting one on the
+/// IPC puts nothing identity-bearing or secret-bearing on it. The scope is
+/// what a definitive refusal's words need (WI-1168): WHICH operation (the
+/// fact's own arm), on WHICH object (the registration), in WHICH namespace,
+/// on WHICH target — and the words the receipt is rendered with derive the
+/// one right the request needs from the request itself, never from the
+/// server's answer, which is not carried.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct RemovalReceipt {
     /// The held registration's own `metadata.name`.
     pub registration: String,
+    /// The named target the run acted on — this access's own target, the
+    /// same one the refusal arms name.
+    pub target: String,
+    /// The namespace the writes address: Argo CD's own namespace, the
+    /// transport's fixed one — where the Application this receipt is about
+    /// lives, whatever the run answered.
+    pub namespace: String,
     /// The finalizer change's fact, when keep-data asked for one (a non-empty
     /// reviewed array); `None` exactly where no patch was ever asked (a plain
     /// remove, or a reviewed empty array).
@@ -333,7 +346,11 @@ pub(crate) fn execute_removal(
     // (5) The writes, in the HELD (displayed) order. A cancel that lands
     // between members stops the run: the receipts stand, the rest are never
     // attempted. A member without a definitive answer stops it the same way —
-    // no retry, no name-only fallback, no expansion.
+    // no retry, no name-only fallback, no expansion. Every receipt names the
+    // run's own scope (WI-1168): this access's target, and the transport's
+    // one fixed namespace the writes address.
+    let target = target.name();
+    let namespace = crate::rollup::ARGOCD_NAMESPACE;
     let mut receipts = Vec::with_capacity(payload.registrations.len());
     for (index, registration) in payload.registrations.iter().enumerate() {
         if cancel.check().is_err() {
@@ -342,7 +359,14 @@ pub(crate) fn execute_removal(
                 not_attempted: held_names(&payload.registrations[index..]),
             });
         }
-        let (receipt, complete) = remove_one(kube, registration, payload.keep_data, cancel);
+        let (receipt, complete) = remove_one(
+            kube,
+            registration,
+            target,
+            namespace,
+            payload.keep_data,
+            cancel,
+        );
         let stopped_here = !complete;
         receipts.push(receipt);
         if stopped_here {
@@ -471,12 +495,16 @@ fn canonical_display(items: &[DataRef]) -> Vec<DataRef> {
 fn remove_one(
     kube: &dyn KubeRemove,
     registration: &ReviewedRegistration,
+    target: &str,
+    namespace: &str,
     keep_data: bool,
     cancel: &CancellationToken,
 ) -> (RemovalReceipt, bool) {
     let identity = &registration.identity;
     let receipt_for = |finalizers: Option<FinalizersFact>, delete: DeleteFact| RemovalReceipt {
         registration: identity.name.clone(),
+        target: target.to_string(),
+        namespace: namespace.to_string(),
         finalizers,
         delete,
     };

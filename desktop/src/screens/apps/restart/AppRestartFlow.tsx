@@ -404,7 +404,7 @@ export function AppRestartFlow({
               <DataTable<RestartReceiptRow>
                 label="Restart receipts"
                 columns={RECEIPT_COLUMNS}
-                rows={outcome.receipts.map(receiptRow)}
+                rows={outcome.receipts.map((receipt) => receiptRow(receipt, receipt.target))}
                 rowKey={(row) => `${row.workload}/${row.namespace}`}
                 sort={NO_SORT}
                 onSort={keepSort}
@@ -416,7 +416,7 @@ export function AppRestartFlow({
                 <DataTable<RestartReceiptRow>
                   label="Restart receipts of the attempted workloads"
                   columns={RECEIPT_COLUMNS}
-                  rows={outcome.receipts.map(receiptRow)}
+                  rows={outcome.receipts.map((receipt) => receiptRow(receipt, receipt.target))}
                   rowKey={(row) => `${row.workload}/${row.namespace}`}
                   sort={NO_SORT}
                   onSort={keepSort}

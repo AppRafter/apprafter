@@ -79,21 +79,48 @@ describe('noRollbackPlanLine — the prepare typed ends', () => {
 });
 
 describe('receipt words — requested is not a sync, placed is not a rollout, unknown stays a fact', () => {
+  const gitAbout = { application: 'web-prod', namespace: 'argocd', target: 'prod-eu' };
+  const pinAbout = { workload: 'web', namespace: 'web-ns', target: 'prod-eu' };
   test('each patch fact says exactly what it is', () => {
-    expect(revisionPatchWords({ patch: 'requested' })).toContain('not a completed sync');
-    expect(revisionPatchWords({ patch: 'conflict' })).toContain('the patch was not applied');
-    expect(revisionPatchWords({ patch: 'refused', kind: 'forbidden' })).toContain('forbidden');
-    expect(revisionPatchWords({ patch: 'unknown' })).toContain('no verdict');
-    expect(revisionPatchWords({ patch: 'not_attempted' })).toContain('not attempted');
+    expect(revisionPatchWords({ patch: 'requested' }, gitAbout)).toContain('not a completed sync');
+    expect(revisionPatchWords({ patch: 'conflict' }, gitAbout)).toContain(
+      'the patch was not applied',
+    );
+    expect(revisionPatchWords({ patch: 'unknown' }, gitAbout)).toContain('no verdict');
+    expect(revisionPatchWords({ patch: 'not_attempted' }, gitAbout)).toContain('not attempted');
+  });
+
+  test('a definitive patch refusal names its own request and scope (WI-1168)', () => {
+    const line = revisionPatchWords({ patch: 'refused', kind: 'forbidden' }, gitAbout);
+    expect(line).toContain('refused (forbidden)');
+    expect(line).toContain("the revision patch on Argo CD Application 'web-prod'");
+    expect(line).toContain("in namespace 'argocd' on target 'prod-eu'");
+    expect(line).toContain(
+      '(this request needs patch on applications.argoproj.io in that namespace)',
+    );
+    expect(line).toContain('This revision patch did not go through');
+    expect(line).not.toContain('undefined');
   });
 
   test('each pin fact says exactly what it is, and the tag-living-on fact is said', () => {
-    expect(pinApplyWords({ pin: 'pinned' })).toContain('pin placed');
-    expect(pinApplyWords({ pin: 'pinned' })).toContain('not a completed rollout');
-    expect(pinApplyWords({ pin: 'conflict' })).toContain('the pin was not applied');
-    expect(pinApplyWords({ pin: 'refused', kind: 'unauthorized' })).toContain('unauthorized');
-    expect(pinApplyWords({ pin: 'unknown' })).toContain('no verdict');
-    expect(pinApplyWords({ pin: 'not_attempted' })).toContain('not attempted');
+    expect(pinApplyWords({ pin: 'pinned' }, pinAbout)).toContain('pin placed');
+    expect(pinApplyWords({ pin: 'pinned' }, pinAbout)).toContain('not a completed rollout');
+    expect(pinApplyWords({ pin: 'conflict' }, pinAbout)).toContain('the pin was not applied');
+    expect(pinApplyWords({ pin: 'unknown' }, pinAbout)).toContain('no verdict');
+    expect(pinApplyWords({ pin: 'not_attempted' }, pinAbout)).toContain('not attempted');
+  });
+
+  test('a definitive pin refusal distinguishes authentication from permission (WI-1168)', () => {
+    const authn = pinApplyWords({ pin: 'refused', kind: 'unauthorized' }, pinAbout);
+    expect(authn).toContain('refused (unauthorized)');
+    expect(authn).toContain("the pin apply on Application CR 'web'");
+    expect(authn).toContain("in namespace 'web-ns' on target 'prod-eu'");
+    expect(authn).toContain('the credential was not accepted — sign in again');
+    const permission = pinApplyWords({ pin: 'refused', kind: 'forbidden' }, pinAbout);
+    expect(permission).toContain('the account lacks that right');
+    expect(permission).toContain(
+      '(this request needs patch on applications.apprafter.io in that namespace)',
+    );
   });
 });
 

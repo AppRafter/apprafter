@@ -2730,12 +2730,15 @@ mod execute_wi1097 {
     }
 
     fn receipt(
+        target: &str,
         registration: &str,
         finalizers: Option<FinalizersFact>,
         delete: DeleteFact,
     ) -> RemovalReceipt {
         RemovalReceipt {
             registration: registration.to_string(),
+            target: target.to_string(),
+            namespace: crate::rollup::ARGOCD_NAMESPACE.to_string(),
             finalizers,
             delete,
         }
@@ -2958,7 +2961,12 @@ mod execute_wi1097 {
         let outcome = applied(rig.executed(&target, plan, &CancellationToken::new()));
         assert_eq!(
             receipts(&outcome),
-            [receipt("web-prod", None, DeleteFact::Requested)]
+            [receipt(
+                "cluster-x",
+                "web-prod",
+                None,
+                DeleteFact::Requested
+            )]
         );
         // The re-verification's two reads (GET + claim list), then the one
         // conditional delete — no patch, nothing unconditional.
@@ -3089,8 +3097,8 @@ mod execute_wi1097 {
         assert_eq!(
             receipts(&outcome),
             [
-                receipt("web-dev", None, DeleteFact::Requested),
-                receipt("web-prod", None, DeleteFact::AlreadyGone),
+                receipt("cluster-x", "web-dev", None, DeleteFact::Requested),
+                receipt("cluster-x", "web-prod", None, DeleteFact::AlreadyGone),
             ]
         );
         rig.reads.assert_all_answered();
@@ -3136,6 +3144,7 @@ mod execute_wi1097 {
         assert_eq!(
             receipts(&outcome),
             [receipt(
+                "cluster-x",
                 "web-prod",
                 Some(FinalizersFact::Acknowledged),
                 DeleteFact::Requested,
@@ -3166,7 +3175,12 @@ mod execute_wi1097 {
         assert_eq!(deletes[0].resource_version, "rv-web-prod");
         assert_eq!(
             receipts(&outcome),
-            [receipt("web-prod", None, DeleteFact::Requested)]
+            [receipt(
+                "cluster-x",
+                "web-prod",
+                None,
+                DeleteFact::Requested
+            )]
         );
         rig.reads.assert_all_answered();
     }
@@ -3191,6 +3205,7 @@ mod execute_wi1097 {
         assert_eq!(
             receipts(&outcome),
             [receipt(
+                "cluster-x",
                 "web-prod",
                 Some(FinalizersFact::AlreadyGone),
                 DeleteFact::AlreadyGone,
@@ -3227,8 +3242,8 @@ mod execute_wi1097 {
                 assert_eq!(
                     receipts,
                     [
-                        receipt("web-dev", None, DeleteFact::Requested),
-                        receipt("web-stage", None, DeleteFact::Conflict),
+                        receipt("cluster-x", "web-dev", None, DeleteFact::Requested),
+                        receipt("cluster-x", "web-stage", None, DeleteFact::Conflict),
                     ]
                 );
                 assert_eq!(not_attempted, ["web-prod"]);
@@ -3257,7 +3272,10 @@ mod execute_wi1097 {
                 receipts,
                 not_attempted,
             } => {
-                assert_eq!(receipts, [receipt("web-dev", None, DeleteFact::Unknown)]);
+                assert_eq!(
+                    receipts,
+                    [receipt("cluster-x", "web-dev", None, DeleteFact::Unknown)]
+                );
                 assert_eq!(not_attempted, ["web-prod"]);
             }
             other => panic!("expected a stop, got {other:?}"),
@@ -3291,6 +3309,7 @@ mod execute_wi1097 {
         assert_eq!(
             receipts(&outcome),
             [receipt(
+                "cluster-x",
                 "web-prod",
                 Some(FinalizersFact::Uncertain),
                 DeleteFact::NotAttempted,
@@ -3313,6 +3332,7 @@ mod execute_wi1097 {
         assert_eq!(
             receipts(&outcome),
             [receipt(
+                "cluster-x",
                 "web-prod",
                 Some(FinalizersFact::NotDone),
                 DeleteFact::NotAttempted,
@@ -3350,6 +3370,7 @@ mod execute_wi1097 {
                 assert_eq!(
                     receipts,
                     [receipt(
+                        "cluster-x",
                         "web-prod",
                         Some(FinalizersFact::Acknowledged),
                         DeleteFact::Refused {
@@ -3386,7 +3407,10 @@ mod execute_wi1097 {
                 receipts,
                 not_attempted,
             } => {
-                assert_eq!(receipts, [receipt("web-dev", None, DeleteFact::Requested)]);
+                assert_eq!(
+                    receipts,
+                    [receipt("cluster-x", "web-dev", None, DeleteFact::Requested)]
+                );
                 assert_eq!(not_attempted, ["web-stage", "web-prod"]);
             }
             other => panic!("expected a stop, got {other:?}"),
@@ -3407,11 +3431,13 @@ mod execute_wi1097 {
         let outcome = RemoveApplied::Stopped {
             receipts: vec![
                 receipt(
+                    "cluster-x",
                     "web-dev",
                     Some(FinalizersFact::Acknowledged),
                     DeleteFact::Requested,
                 ),
                 receipt(
+                    "cluster-x",
                     "web-prod",
                     None,
                     DeleteFact::Refused {
@@ -3438,6 +3464,10 @@ mod execute_wi1097 {
         let v: Value = serde_json::from_str(&s).unwrap();
         assert_eq!(v["removed"], "stopped");
         assert_eq!(v["receipts"][0]["registration"], "web-dev");
+        // The run's own scope rides the receipt (WI-1168): the target and the
+        // one fixed namespace, so the words can say which write, where.
+        assert_eq!(v["receipts"][0]["target"], "cluster-x");
+        assert_eq!(v["receipts"][0]["namespace"], "argocd");
         assert_eq!(v["receipts"][0]["finalizers"]["change"], "acknowledged");
         assert_eq!(v["receipts"][0]["delete"]["outcome"], "requested");
         assert_eq!(v["receipts"][1]["delete"]["outcome"], "refused");

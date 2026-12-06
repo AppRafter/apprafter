@@ -17,7 +17,7 @@ import type { NoUnpinExecution } from '../../../ipc/generated/NoUnpinExecution';
 import type { NoUnpinPlan } from '../../../ipc/generated/NoUnpinPlan';
 import type { RollbackObject } from '../../../ipc/generated/RollbackObject';
 import type { UnpinReleaseFact } from '../../../ipc/generated/UnpinReleaseFact';
-import { kubeKindWords } from '../remove/words';
+import { writeRefusalLine } from '../writeRefusal';
 
 /** Which object an unholdable-identity refusal speaks of, as a word. */
 const rollbackObjectWords = (object: RollbackObject): string =>
@@ -113,15 +113,28 @@ export function preparedUnpinRefusalLine(prepared: AppUnpinPrepared): string {
   }
 }
 
-/** The ONE release server-side apply, in words: a REQUESTED release is never a moved image. */
-export function releaseWords(fact: UnpinReleaseFact): string {
+/** The ONE release server-side apply, in words: a REQUESTED release is never a moved
+ *  image. A definitive refusal names the apply's own request and scope (WI-1168): the
+ *  receipt's own workload, namespace and run target — `target` optional on the wire for
+ *  answers that predate the field, safely decoded as absent, never claimed from the
+ *  page's current selection. */
+export function releaseWords(
+  fact: UnpinReleaseFact,
+  about: { readonly workload: string; readonly namespace: string; readonly target?: string | null },
+): string {
   switch (fact.release) {
     case 'requested':
       return 'release requested — the server accepted the pin-manager ownership change; what the workload runs next is its reconcile’s own answer, and this is not a completed rollout';
     case 'conflict':
       return 'conflict — the workload’s CR no longer carries the reviewed identity; the release was not applied';
     case 'refused':
-      return `refused (${kubeKindWords(fact.kind)}) — the release was not accepted`;
+      return writeRefusalLine(fact.kind, {
+        action: 'release apply',
+        object: `Application CR '${about.workload}'`,
+        namespace: about.namespace,
+        target: about.target ?? null,
+        needed: 'patch on applications.apprafter.io in that namespace',
+      });
     case 'unknown':
       return 'no verdict — whether the release landed is not known; Check status reads the workload';
     case 'not_attempted':

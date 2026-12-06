@@ -134,10 +134,18 @@ pub enum UnpinExecuted {
     /// The release apply ran: exactly ONE guarded sparse SSA was asked for,
     /// and its fact is the receipt. The pin's release is REQUESTED — what
     /// the workload runs next is the operator's reconcile to show; where
-    /// the truth is wanted, status is read.
+    /// the truth is wanted, status is read. The arm carries the run's own
+    /// target (WI-1168) so a definitive refusal's words can name the
+    /// cluster it acted on.
     Released {
         /// The selected registration the workload belongs to.
         application: String,
+        /// The named target the run acted on — this access's own target,
+        /// the same one the refusal arms name. Optional on the wire only
+        /// for answers that predate the field; the execute always fills it.
+        #[serde(default)]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        target: Option<String>,
         /// The workload whose pin was released.
         workload: String,
         /// The namespace the registration places it in.
@@ -147,10 +155,15 @@ pub enum UnpinExecuted {
     },
     /// The fresh re-verification read the CR and found NO pin annotation:
     /// there is nothing to release, and NOTHING was written — an answer,
-    /// never a successful release and never an error.
+    /// never a successful release and never an error. Same optional target
+    /// as [`UnpinExecuted::Released`].
     AlreadyUnpinned {
         /// The selected registration the workload belongs to.
         application: String,
+        /// The named target the run acted on (WI-1168), as `Released`'s.
+        #[serde(default)]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        target: Option<String>,
         /// The workload whose CR was read.
         workload: String,
         /// The namespace it was read in.
@@ -283,6 +296,7 @@ pub(crate) fn execute_unpin(
             }
             return Ok(UnpinExecuted::AlreadyUnpinned {
                 application: payload.selected,
+                target: Some(target.name().to_string()),
                 workload,
                 namespace,
             });
@@ -341,6 +355,7 @@ pub(crate) fn execute_unpin(
     };
     Ok(UnpinExecuted::Released {
         application: payload.selected.clone(),
+        target: Some(target.name().to_string()),
         workload: payload.workload.clone(),
         namespace: payload.namespace.clone(),
         release,

@@ -324,7 +324,7 @@ export function AppRemoveFlow({
               <DataTable<ReceiptRow>
                 label="Removal receipts"
                 columns={RECEIPT_COLUMNS}
-                rows={outcome.receipts.map(receiptRow)}
+                rows={outcome.receipts.map((receipt) => receiptRow(receipt, receipt.target))}
                 rowKey={(row) => row.registration}
                 sort={NO_SORT}
                 onSort={keepSort}
@@ -336,7 +336,7 @@ export function AppRemoveFlow({
                 <DataTable<ReceiptRow>
                   label="Removal receipts of the attempted registrations"
                   columns={RECEIPT_COLUMNS}
-                  rows={outcome.receipts.map(receiptRow)}
+                  rows={outcome.receipts.map((receipt) => receiptRow(receipt, receipt.target))}
                   rowKey={(row) => row.registration}
                   sort={NO_SORT}
                   onSort={keepSort}

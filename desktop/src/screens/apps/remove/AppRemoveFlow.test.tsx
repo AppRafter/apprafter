@@ -125,7 +125,15 @@ test('the ask maps to the wire exactly: the route target and the selected name o
 test('cancel before the confirm discards the held review: the execute refuses forever', async () => {
   const inner = heldRemovePlan({
     removed: 'applied',
-    receipts: [{ registration: 'web-prod', finalizers: null, delete: { outcome: 'requested' } }],
+    receipts: [
+      {
+        registration: 'web-prod',
+        target: 'prod-eu',
+        namespace: 'argocd',
+        finalizers: null,
+        delete: { outcome: 'requested' },
+      },
+    ],
   } as unknown as JsonValue);
   const { user, onClose } = renderFlow({ prepare: readyPrepare(inner) });
   const confirm = await screen.findByRole('dialog', {
@@ -146,8 +154,20 @@ test('confirmed: receipts answer exactly as asked for — requested is not gone,
   const inner = heldRemovePlan({
     removed: 'applied',
     receipts: [
-      { registration: 'web-prod', finalizers: null, delete: { outcome: 'requested' } },
-      { registration: 'docs-prod', finalizers: null, delete: { outcome: 'already_gone' } },
+      {
+        registration: 'web-prod',
+        target: 'prod-eu',
+        namespace: 'argocd',
+        finalizers: null,
+        delete: { outcome: 'requested' },
+      },
+      {
+        registration: 'docs-prod',
+        target: 'prod-eu',
+        namespace: 'argocd',
+        finalizers: null,
+        delete: { outcome: 'already_gone' },
+      },
     ],
   } as unknown as JsonValue);
   const { user, onCheckApplications, onClose } = renderFlow({ prepare: readyPrepare(inner) });
@@ -182,18 +202,29 @@ test('confirmed: receipts answer exactly as asked for — requested is not gone,
   expect((refused as api.IpcError).error.code).toBe(DESKTOP_ERROR_CODES.PLAN_NOT_FOUND);
 });
 
-test('a stopped run shows the partial change and the untouched tail, and nothing is retried', async () => {
+test('a stopped run keeps every stage its own fact with its exact scope, and the untouched tail is named — nothing is retried', async () => {
+  // The native partial fixture's shape (WI-1168): ONE actually ACCEPTED delete
+  // first, THEN a definitively denied one — each receipt names its own run
+  // scope — and the untouched third member is the named, never-attempted tail.
   const inner = heldRemovePlan({
     removed: 'stopped',
     receipts: [
       {
         registration: 'web-prod',
-        finalizers: { change: 'acknowledged' },
+        target: 'prod-eu',
+        namespace: 'argocd',
+        finalizers: null,
+        delete: { outcome: 'requested' },
+      },
+      {
+        registration: 'web-dev',
+        target: 'prod-eu',
+        namespace: 'argocd',
+        finalizers: null,
         delete: { outcome: 'refused', kind: 'forbidden' },
       },
-      { registration: 'web-stage', finalizers: null, delete: { outcome: 'unknown' } },
     ],
-    notAttempted: ['docs-prod'],
+    notAttempted: ['web-stage'],
   } as unknown as JsonValue);
   const { user, onCheckApplications } = renderFlow({ prepare: readyPrepare(inner) });
   const confirm = await screen.findByRole('dialog', {
@@ -201,25 +232,30 @@ test('a stopped run shows the partial change and the untouched tail, and nothing
   });
   await user.type(within(confirm).getByLabelText(/Type web-prod to confirm/), 'web-prod');
   await user.click(within(confirm).getByRole('button', { name: 'Remove application' }));
-  await screen.findByText(/Never attempted: docs-prod/);
+  await screen.findByText(/Never attempted: web-stage/);
   const outcome = screen.getByRole('dialog', {
     name: "Remove Argo CD Application 'web-prod'",
   });
-  // The keep-data patch's own receipt beside the denied delete: a partial change, never
-  // "nothing happened"; the ambiguous delete stays ambiguous; the tail is named, not retried.
+  // The accepted stage keeps its own fact: an accepted request, never folded
+  // into the refusal, never worded as gone.
+  expect(
+    within(outcome).getByText(
+      'removal requested — the server accepted the delete; this is not a confirmed disappearance',
+    ),
+  ).toBeDefined();
+  // The denied stage names its own request and scope: which operation, on
+  // which object, in which namespace, on which target, the right the request
+  // needs, the cause (permission, not authentication) and the next action —
+  // scoped to this one delete, never a cluster-wide claim, never a retry.
+  expect(
+    within(outcome).getByText(
+      "refused (forbidden) — the server denied the delete on Argo CD Application 'web-dev' in namespace 'argocd' on target 'prod-eu' (this request needs delete on applications.argoproj.io in that namespace): the account lacks that right — grant it or use an account that has it. This delete did not go through; nothing is re-sent here — ask for a new review.",
+    ),
+  ).toBeDefined();
   expect(
     within(outcome).getByText(/The run stopped before every reviewed registration/),
   ).toBeDefined();
-  expect(within(outcome).getByText('cleared — the server acknowledged the change')).toBeDefined();
-  expect(
-    within(outcome).getByText('refused (forbidden) — the delete was not accepted'),
-  ).toBeDefined();
-  expect(
-    within(outcome).getByText(
-      'no verdict — whether the delete landed is not known; read the list to learn',
-    ),
-  ).toBeDefined();
-  expect(within(outcome).getByText(/Never attempted: docs-prod/)).toBeDefined();
+  expect(within(outcome).getByText(/Never attempted: web-stage/)).toBeDefined();
   await user.click(within(outcome).getByRole('button', { name: 'Check applications' }));
   expect(onCheckApplications).toHaveBeenCalledTimes(1);
 });

@@ -77,28 +77,59 @@ describe('noRestartPlanLine — the prepare typed ends', () => {
 });
 
 describe('receipt words — requested is never a finished rollout, unknown stays a verdict-free fact', () => {
+  const about = { workload: 'web', namespace: 'web', target: 'prod-eu' };
   test('a requested roll and the record beside it', () => {
-    expect(rollWords({ roll: 'requested' })).toContain('not a finished rollout');
-    expect(recordWords({ record: 'recorded' })).toContain('record was written');
+    expect(rollWords({ roll: 'requested' }, about)).toContain('not a finished rollout');
+    expect(recordWords({ record: 'recorded' }, about)).toContain('record was written');
   });
 
-  test('an absent CR is its own fact beside the roll; a refused record keeps the roll visible', () => {
-    expect(recordWords({ record: 'absent' })).toContain('no record to write');
-    expect(recordWords({ record: 'refused', kind: 'forbidden' })).toContain('forbidden');
-    expect(recordWords({ record: 'refused', kind: 'forbidden' })).toContain(
-      'the roll above may still proceed',
+  test('an absent CR is its own fact beside the roll', () => {
+    expect(recordWords({ record: 'absent' }, about)).toContain('no record to write');
+  });
+
+  test('a definitive refusal names its own request and scope (WI-1168): permission vs authentication, the object, namespace and target, the needed right — and the outcome stays scoped to this apply', () => {
+    const refusedRecord = recordWords({ record: 'refused', kind: 'forbidden' }, about);
+    expect(refusedRecord).toContain('refused (forbidden)');
+    expect(refusedRecord).toContain("the record apply on Application CR 'web'");
+    expect(refusedRecord).toContain("in namespace 'web' on target 'prod-eu'");
+    expect(refusedRecord).toContain(
+      '(this request needs patch on applications.apprafter.io in that namespace)',
     );
+    expect(refusedRecord).toContain('the account lacks that right');
+    expect(refusedRecord).toContain('This record apply did not go through');
+    const refusedRoll = rollWords({ roll: 'refused', kind: 'unauthorized' }, about);
+    expect(refusedRoll).toContain('refused (unauthorized)');
+    expect(refusedRoll).toContain("the roll apply on Deployment 'web'");
+    expect(refusedRoll).toContain('(this request needs patch on deployments in that namespace)');
+    expect(refusedRoll).toContain('the credential was not accepted — sign in again');
+    // The refusal never claims a cluster-wide state, and never asks for a retry.
+    expect(refusedRecord).not.toContain('nothing changed');
+    expect(refusedRecord).toContain('nothing is re-sent here');
+  });
+
+  test('a receipt without the scope fields words them as absent, never as undefined (WI-1168)', () => {
+    const line = recordWords(
+      { record: 'refused', kind: 'forbidden' },
+      {
+        workload: 'web',
+        namespace: 'web',
+        target: null,
+      },
+    );
+    expect(line).not.toContain('undefined');
+    expect(line).not.toContain('on target');
+    expect(line).toContain("in namespace 'web'");
   });
 
   test('unknown and not_attempted never read as done', () => {
     const unknownRoll: RollFact = { roll: 'unknown' };
     const unknownRecord: RecordFact = { record: 'unknown' };
-    expect(rollWords(unknownRoll)).toContain('no verdict');
-    expect(recordWords(unknownRecord)).toContain('no verdict');
-    expect(rollWords({ roll: 'not_attempted' })).toContain('not attempted');
+    expect(rollWords(unknownRoll, about)).toContain('no verdict');
+    expect(recordWords(unknownRecord, about)).toContain('no verdict');
+    expect(rollWords({ roll: 'not_attempted' }, about)).toContain('not attempted');
   });
 
-  test('receiptRow holds roll and record as separate columns', () => {
+  test('receiptRow holds roll and record as separate columns, with the run target from the receipt', () => {
     const applied: RestartApplied = {
       restarted: 'applied',
       at: '2026-11-29T12:00:00Z',
@@ -106,23 +137,20 @@ describe('receipt words — requested is never a finished rollout, unknown stays
         {
           workload: 'web',
           namespace: 'web',
+          target: 'prod-eu',
           roll: { roll: 'requested' },
           record: { record: 'refused', kind: 'unauthorized' },
         },
       ],
     };
-    const row = receiptRow(
-      applied.receipts[0] ?? {
-        workload: 'web',
-        namespace: 'web',
-        roll: { roll: 'requested' },
-        record: { record: 'recorded' },
-      },
-    );
+    const receipt = applied.restarted === 'applied' ? applied.receipts[0] : undefined;
+    if (receipt === undefined) throw new Error('expected receipts');
+    const row = receiptRow(receipt, receipt.target);
     expect(row.workload).toBe('web');
     expect(row.namespace).toBe('web');
     expect(row.roll).toContain('roll requested');
     expect(row.record).toContain('unauthorized');
+    expect(row.record).toContain("on target 'prod-eu'");
   });
 });
 

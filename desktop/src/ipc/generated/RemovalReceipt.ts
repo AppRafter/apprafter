@@ -4,17 +4,34 @@ import type { DeleteFact } from "./DeleteFact";
 import type { FinalizersFact } from "./FinalizersFact";
 
 /**
- * One held registration's typed receipt (WI-1097): the name, the finalizer
- * change's fact when one was asked for, and the delete's fact. A receipt
- * carries names and classified kinds only — no uid, no resourceVersion, no
- * raw object, no server text — so putting one on the IPC puts nothing
- * identity-bearing on it.
+ * One held registration's typed receipt (WI-1097): the name, the run's own
+ * scope — the target and the namespace the writes address (WI-1168) — the
+ * finalizer change's fact when one was asked for, and the delete's fact. A
+ * receipt carries names, target and classified kinds only — no uid, no
+ * resourceVersion, no raw object, no server text — so putting one on the
+ * IPC puts nothing identity-bearing or secret-bearing on it. The scope is
+ * what a definitive refusal's words need (WI-1168): WHICH operation (the
+ * fact's own arm), on WHICH object (the registration), in WHICH namespace,
+ * on WHICH target — and the words the receipt is rendered with derive the
+ * one right the request needs from the request itself, never from the
+ * server's answer, which is not carried.
  */
 export type RemovalReceipt = { 
 /**
  * The held registration's own `metadata.name`.
  */
 registration: string, 
+/**
+ * The named target the run acted on — this access's own target, the
+ * same one the refusal arms name.
+ */
+target: string, 
+/**
+ * The namespace the writes address: Argo CD's own namespace, the
+ * transport's fixed one — where the Application this receipt is about
+ * lives, whatever the run answered.
+ */
+namespace: string, 
 /**
  * The finalizer change's fact, when keep-data asked for one (a non-empty
  * reviewed array); `None` exactly where no patch was ever asked (a plain

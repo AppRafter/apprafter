@@ -6,7 +6,9 @@
 // REQUEST (`requested`) is never worded as gone; a 409 conflict is a "re-review, never
 // re-delete"; an ambiguous end stays ambiguous; and the keep-data patch's receipt is held
 // beside the delete's so a confirmed patch beside a denied delete never reads as "nothing
-// happened".
+// happened". A definitive refusal names its request's own scope (WI-1168, writeRefusal):
+// which request, on which object, in which namespace, on which target, and which right it
+// needs — scoped to that one request, never a cluster-wide "nothing changed".
 //
 // Pure words: no IPC, no React, no state. The flow (AppRemoveFlow.tsx) decides where a
 // sentence shows; this module decides what it says.
@@ -14,33 +16,13 @@
 import type { AppRemovePrepared } from '../../../ipc/generated/AppRemovePrepared';
 import type { DeleteFact } from '../../../ipc/generated/DeleteFact';
 import type { FinalizersFact } from '../../../ipc/generated/FinalizersFact';
-import type { KubeErrorKind } from '../../../ipc/generated/KubeErrorKind';
 import type { MissingIdentity } from '../../../ipc/generated/MissingIdentity';
 import type { NoRemoveExecution } from '../../../ipc/generated/NoRemoveExecution';
 import type { NoRemovePlan } from '../../../ipc/generated/NoRemovePlan';
 import type { RemovalReceipt } from '../../../ipc/generated/RemovalReceipt';
+import { writeRefusalLine } from '../writeRefusal';
 
-/** The classified kube kind alone, as a word — no server text is ever carried. */
-export function kubeKindWords(kind: KubeErrorKind): string {
-  switch (kind) {
-    case 'unreachable':
-      return 'unreachable';
-    case 'unauthorized':
-      return 'unauthorized';
-    case 'forbidden':
-      return 'forbidden';
-    case 'kind_not_served':
-      return 'kind not served';
-    case 'object_not_found':
-      return 'object not found';
-    case 'other':
-      return 'unclassified';
-    default: {
-      const rest: never = kind;
-      return rest;
-    }
-  }
-}
+export { kubeKindWords } from '../writeRefusal';
 
 const missingIdentityWords = (missing: MissingIdentity): string =>
   ({
@@ -114,8 +96,19 @@ export function preparedRemoveRefusalLine(prepared: AppRemovePrepared): string {
   }
 }
 
-/** One finalizer change's fact, in words — kept beside the delete's, never folded into it. */
-export function finalizersWords(fact: FinalizersFact): string {
+/** The run's own scope a receipt's words may name (WI-1168), all typed: the
+ * registration the row is about, and the target and namespace the receipt carries.
+ * `target` is null where a receipt predating the wire's scope (or a demo answer) omits
+ * it — a missing fact is worded as absent, never filled from the page's own selection. */
+export interface RemoveWriteAbout {
+  readonly registration: string;
+  readonly target: string | null;
+  readonly namespace: string | null;
+}
+
+/** One finalizer change's fact, in words — kept beside the delete's, never folded into it.
+ *  A definitive refusal names the patch's own request and scope (WI-1168). */
+export function finalizersWords(fact: FinalizersFact, about: RemoveWriteAbout): string {
   switch (fact.change) {
     case 'acknowledged':
       return 'cleared — the server acknowledged the change';
@@ -126,7 +119,13 @@ export function finalizersWords(fact: FinalizersFact): string {
     case 'uncertain':
       return 'uncertain — the change was dispatched and no definitive verdict arrived; it may have landed, and no delete was chained onto it';
     case 'refused':
-      return `refused (${kubeKindWords(fact.kind)}) — the change was not accepted`;
+      return writeRefusalLine(fact.kind, {
+        action: 'finalizer patch',
+        object: `Argo CD Application '${about.registration}'`,
+        namespace: about.namespace,
+        target: about.target,
+        needed: 'patch on applications.argoproj.io in that namespace',
+      });
     case 'not_attempted':
       return 'not attempted';
     default: {
@@ -136,8 +135,10 @@ export function finalizersWords(fact: FinalizersFact): string {
   }
 }
 
-/** One conditional delete's fact, in words: what the apiserver DID, never more. */
-export function deleteWords(fact: DeleteFact): string {
+/** One conditional delete's fact, in words: what the apiserver DID, never more. A
+ *  definitive refusal names the delete's own request and scope (WI-1168) — the request's
+ *  outcome stays scoped to this delete, never a cluster-wide "nothing changed". */
+export function deleteWords(fact: DeleteFact, about: RemoveWriteAbout): string {
   switch (fact.outcome) {
     case 'requested':
       return 'removal requested — the server accepted the delete; this is not a confirmed disappearance';
@@ -146,7 +147,13 @@ export function deleteWords(fact: DeleteFact): string {
     case 'conflict':
       return 'conflict — the object under this name no longer carries the reviewed identity; nothing was deleted';
     case 'refused':
-      return `refused (${kubeKindWords(fact.kind)}) — the delete was not accepted`;
+      return writeRefusalLine(fact.kind, {
+        action: 'delete',
+        object: `Argo CD Application '${about.registration}'`,
+        namespace: about.namespace,
+        target: about.target,
+        needed: 'delete on applications.argoproj.io in that namespace',
+      });
     case 'unknown':
       return 'no verdict — whether the delete landed is not known; read the list to learn';
     case 'not_attempted':
@@ -158,18 +165,27 @@ export function deleteWords(fact: DeleteFact): string {
   }
 }
 
-/** One receipt as the result table's row: names and classified kinds only, never claims. */
+/** One receipt as the result table's row: names and classified kinds only, never claims.
+ *  `target` is the run's own target as the receipt carries it (WI-1168); the one caller
+ *  is the flow, passing `receipt.target`. */
 export interface ReceiptRow {
   readonly registration: string;
   readonly finalizers: string;
   readonly deletion: string;
 }
 
-export function receiptRow(receipt: RemovalReceipt): ReceiptRow {
+export function receiptRow(receipt: RemovalReceipt, target: string | null): ReceiptRow {
+  const about: RemoveWriteAbout = {
+    registration: receipt.registration,
+    target,
+    namespace: receipt.namespace,
+  };
   return {
     registration: receipt.registration,
     finalizers:
-      receipt.finalizers === null ? 'no patch was asked' : finalizersWords(receipt.finalizers),
-    deletion: deleteWords(receipt.delete),
+      receipt.finalizers === null
+        ? 'no patch was asked'
+        : finalizersWords(receipt.finalizers, about),
+    deletion: deleteWords(receipt.delete, about),
   };
 }

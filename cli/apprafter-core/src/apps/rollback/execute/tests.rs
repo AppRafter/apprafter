@@ -447,6 +447,8 @@ fn a_confirmed_git_rollback_sends_exactly_one_patch_with_the_fresh_identity() {
     match &outcome {
         RollbackExecuted::GitRevision {
             application,
+            target,
+            namespace,
             from,
             to,
             at,
@@ -456,6 +458,10 @@ fn a_confirmed_git_rollback_sends_exactly_one_patch_with_the_fresh_identity() {
                 (application.as_str(), from.as_str(), to.as_str()),
                 ("shop-prod", "main", "bbbbbbb")
             );
+            // The receipt names the run's own scope (WI-1168): the target it
+            // acted on, and the one fixed namespace the patch addresses.
+            assert_eq!(target.as_str(), "cluster-x");
+            assert_eq!(namespace.as_str(), "argocd");
             assert_eq!(patch, &RevisionPatchFact::Requested);
             let stamp = chrono::DateTime::parse_from_rfc3339(at).expect("the run timestamp parses");
             assert_eq!(stamp.offset().local_minus_utc(), 0, "the stamp is UTC");
@@ -508,6 +514,7 @@ fn a_confirmed_pin_rollback_sends_exactly_one_apply_with_the_fresh_identity() {
     let at = match &outcome {
         RollbackExecuted::ImagePin {
             application,
+            target,
             workload,
             namespace,
             current,
@@ -519,6 +526,8 @@ fn a_confirmed_pin_rollback_sends_exactly_one_apply_with_the_fresh_identity() {
                 (application.as_str(), workload.as_str(), namespace.as_str()),
                 ("shop-prod", "api", "shop")
             );
+            // The receipt names the run's own target (WI-1168).
+            assert_eq!(target.as_str(), "cluster-x");
             assert_eq!(current, "ghcr.io/acme/web:latest");
             assert_eq!(reference.as_str(), format!("ghcr.io/acme/web@sha256:{HEX}"));
             assert_eq!(pin, &PinApplyFact::Pinned);

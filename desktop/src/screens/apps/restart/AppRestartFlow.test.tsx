@@ -249,12 +249,14 @@ test('a stopped run shows the partial writes and the untouched tail, and nothing
       {
         workload: 'web',
         namespace: 'web',
+        target: 'prod-eu',
         roll: { roll: 'requested' },
         record: { record: 'refused', kind: 'forbidden' },
       },
       {
         workload: 'jobs',
         namespace: 'web',
+        target: 'prod-eu',
         roll: { roll: 'unknown' },
         record: { record: 'not_attempted' },
       },
@@ -275,9 +277,12 @@ test('a stopped run shows the partial writes and the untouched tail, and nothing
   expect(
     within(outcome).getByText(/The run stopped at the first workload that did not answer/),
   ).toBeDefined();
+  // The denied record names its own request and scope (WI-1168): the apply,
+  // the CR, its namespace, the run target, the needed right, and the cause —
+  // scoped to this one apply, with the requested roll's own row kept above it.
   expect(
     within(outcome).getByText(
-      'refused (forbidden) — the record was not accepted; the roll above may still proceed',
+      "refused (forbidden) — the server denied the record apply on Application CR 'web' in namespace 'web' on target 'prod-eu' (this request needs patch on applications.apprafter.io in that namespace): the account lacks that right — grant it or use an account that has it. This record apply did not go through; nothing is re-sent here — ask for a new review.",
     ),
   ).toBeDefined();
   expect(

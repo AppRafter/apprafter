@@ -195,10 +195,19 @@ pub enum RollbackExecuted {
     /// The Git-revision arm ran: exactly ONE conditional patch was asked
     /// for, and its fact is the receipt. `at` is the ONE RFC3339 UTC
     /// timestamp of this confirmed run (reported for the caller's own
-    /// wording; the patch carries no annotation).
+    /// wording; the patch carries no annotation). The arm names the run's
+    /// own scope — the target and the one fixed namespace the patch
+    /// addresses (WI-1168) — so a definitive refusal's words can say which
+    /// patch, on which registration, in which namespace, on which target.
     GitRevision {
         /// The selected registration.
         application: String,
+        /// The named target the run acted on — this access's own target,
+        /// the same one the refusal arms name.
+        target: String,
+        /// The namespace the patch addresses: Argo CD's own namespace, the
+        /// transport's fixed one.
+        namespace: String,
         /// The registration's `spec.source.targetRevision` the fresh
         /// re-verification read (`?` when absent) — the `from` the write
         /// was confirmed against.
@@ -211,10 +220,15 @@ pub enum RollbackExecuted {
         patch: RevisionPatchFact,
     },
     /// The image-pin arm ran: exactly ONE guarded pin apply was asked for,
-    /// and its fact is the receipt.
+    /// and its fact is the receipt. The arm names the run's own target
+    /// beside the workload's namespace (WI-1168), for the same words at a
+    /// definitive refusal.
     ImagePin {
         /// The selected registration the workload belongs to.
         application: String,
+        /// The named target the run acted on — this access's own target,
+        /// the same one the refusal arms name.
+        target: String,
         /// The workload whose CR was pinned.
         workload: String,
         /// The namespace the registration places it in.
@@ -461,6 +475,8 @@ pub(crate) fn execute_rollback(
             };
             Ok(RollbackExecuted::GitRevision {
                 application: payload.selected.clone(),
+                target: target.name().to_string(),
+                namespace: crate::rollup::ARGOCD_NAMESPACE.to_string(),
                 from: current.clone(),
                 to: revision.clone(),
                 at,
@@ -498,6 +514,7 @@ pub(crate) fn execute_rollback(
             };
             Ok(RollbackExecuted::ImagePin {
                 application: payload.selected.clone(),
+                target: target.name().to_string(),
                 workload: workload.clone(),
                 namespace: namespace.clone(),
                 current: current.clone(),

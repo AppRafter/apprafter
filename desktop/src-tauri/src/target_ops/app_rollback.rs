@@ -602,8 +602,12 @@ mod native_tests {
         let result = result_of(terminal(&fx.shell, op_id, &run_sink));
         // The WI-1114 receipt, whole: the Git arm's ONE write, its fact the
         // apiserver's own acceptance — REQUESTED, under the ONE timestamp.
+        // The receipt names the run's own scope (WI-1168): this target, and
+        // the one fixed namespace the patch addresses.
         assert_eq!(result["rollback"], json!("git_revision"), "{result}");
         assert_eq!(result["application"], json!("web-prod"), "{result}");
+        assert_eq!(result["target"], json!("prod"), "{result}");
+        assert_eq!(result["namespace"], json!("argocd"), "{result}");
         assert_eq!(result["from"], json!("v1.2.3"), "{result}");
         assert_eq!(result["to"], json!("v1.2.2"), "{result}");
         assert_eq!(result["patch"], json!({ "patch": "requested" }), "{result}");
@@ -680,6 +684,8 @@ mod native_tests {
         let result = result_of(terminal(&fx.shell, op_id, &run_sink));
         assert_eq!(result["rollback"], json!("image_pin"), "{result}");
         assert_eq!(result["application"], json!("web-prod"), "{result}");
+        // The receipt names the run's own target (WI-1168).
+        assert_eq!(result["target"], json!("prod"), "{result}");
         assert_eq!(result["workload"], json!("web"), "{result}");
         assert_eq!(result["namespace"], json!("web-ns"), "{result}");
         assert_eq!(
@@ -736,6 +742,39 @@ mod native_tests {
         let result = result_of(terminal(&fx.shell, op_id, &run_sink));
         assert_eq!(result["rollback"], json!("git_revision"), "{result}");
         assert_eq!(result["patch"], json!({ "patch": "unknown" }), "{result}");
+        // Dispatched once, no retry, no second write.
+        assert_eq!(fx.patches(), 1, "{runs:?}", runs = fx.runs());
+    }
+
+    /// A DEFINITIVE denied patch (WI-1168): the apiserver's own 403 Status
+    /// reason is the refused receipt — the classified kind alone, beside
+    /// the receipt's own scope (the target, Argo CD's namespace) — and the
+    /// run never re-sends it.
+    #[test]
+    fn a_denied_patch_answers_the_refused_receipt_with_its_scope() {
+        let fx = Fixture::with_script(
+            r#"case "$*" in
+              *get\ application.argoproj.io\ web-prod*) echo '{WEB_PROD}' ;;
+              *patch\ application.argoproj.io*)
+                echo 'Error from server (Forbidden): applications.argoproj.io "web-prod" is forbidden: User "u" cannot patch resource "applications" in API group "argoproj.io" in the namespace "argocd"' >&2
+                exit 1 ;;
+            esac"#,
+        );
+        let sink = Arc::new(Recorder::default());
+        let id = start_app_rollback_prepare(&fx.shell, form()).unwrap();
+        let view = prepared_view(&fx, id, &sink);
+        let op_id = op_id_of(&view);
+        let run_sink = Arc::new(Recorder::default());
+        fx.shell.execute(op_id, run_sink.clone()).unwrap();
+        let result = result_of(terminal(&fx.shell, op_id, &run_sink));
+        assert_eq!(result["rollback"], json!("git_revision"), "{result}");
+        assert_eq!(result["target"], json!("prod"), "{result}");
+        assert_eq!(result["namespace"], json!("argocd"), "{result}");
+        assert_eq!(
+            result["patch"],
+            json!({ "patch": "refused", "kind": "forbidden" }),
+            "{result}"
+        );
         // Dispatched once, no retry, no second write.
         assert_eq!(fx.patches(), 1, "{runs:?}", runs = fx.runs());
     }

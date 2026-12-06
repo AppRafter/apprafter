@@ -20,7 +20,7 @@ import type { RestartObject } from '../../../ipc/generated/RestartObject';
 import type { RestartReceipt } from '../../../ipc/generated/RestartReceipt';
 import type { RestartReview } from '../../../ipc/generated/RestartReview';
 import type { RollFact } from '../../../ipc/generated/RollFact';
-import { kubeKindWords } from '../remove/words';
+import { writeRefusalLine } from '../writeRefusal';
 
 /** Which object an unholdable-identity refusal speaks of, as a word. */
 const restartObjectWords = (object: RestartObject): string =>
@@ -115,15 +115,32 @@ export function preparedRestartRefusalLine(prepared: AppRestartPrepared): string
   }
 }
 
-/** One held workload's roll apply, in words: a REQUESTED roll is never a finished rollout. */
-export function rollWords(fact: RollFact): string {
+/** The run's own scope a restart receipt's words may name (WI-1168), all typed: the
+ *  workload the row is about, its namespace, and the target the receipt carries — `null`
+ *  where a receipt predating the wire's scope (or a demo answer) omits it, worded as
+ *  absent, never filled from the page's own selection. */
+export interface RestartWriteAbout {
+  readonly workload: string;
+  readonly namespace: string;
+  readonly target: string | null;
+}
+
+/** One held workload's roll apply, in words: a REQUESTED roll is never a finished rollout.
+ *  A definitive refusal names the apply's own request and scope (WI-1168). */
+export function rollWords(fact: RollFact, about: RestartWriteAbout): string {
   switch (fact.roll) {
     case 'requested':
       return 'roll requested — the server accepted the pod-template annotation; a controller replaces the pods afterwards, and this is not a finished rollout';
     case 'conflict':
       return 'conflict — the Deployment no longer carries the reviewed identity; the annotation was not applied';
     case 'refused':
-      return `refused (${kubeKindWords(fact.kind)}) — the roll was not accepted`;
+      return writeRefusalLine(fact.kind, {
+        action: 'roll apply',
+        object: `Deployment '${about.workload}'`,
+        namespace: about.namespace,
+        target: about.target,
+        needed: 'patch on deployments in that namespace',
+      });
     case 'unknown':
       return 'no verdict — whether the roll landed is not known; Check status reads the registration';
     case 'not_attempted':
@@ -149,8 +166,9 @@ export const restartTemplateFacts: readonly string[] = [
 ];
 
 /** One held workload's record apply, in words — held beside the roll's, so a requested roll
- *  whose record failed stays visible as the partial change it is. */
-export function recordWords(fact: RecordFact): string {
+ *  whose record failed stays visible as the partial change it is. A definitive refusal
+ *  names the apply's own request and scope (WI-1168). */
+export function recordWords(fact: RecordFact, about: RestartWriteAbout): string {
   switch (fact.record) {
     case 'recorded':
       return 'recorded — the restart record was written on the workload’s CR';
@@ -159,7 +177,13 @@ export function recordWords(fact: RecordFact): string {
     case 'conflict':
       return 'conflict — the CR no longer carries the reviewed identity; nothing was recorded';
     case 'refused':
-      return `refused (${kubeKindWords(fact.kind)}) — the record was not accepted; the roll above may still proceed`;
+      return writeRefusalLine(fact.kind, {
+        action: 'record apply',
+        object: `Application CR '${about.workload}'`,
+        namespace: about.namespace,
+        target: about.target,
+        needed: 'patch on applications.apprafter.io in that namespace',
+      });
     case 'unknown':
       return 'no verdict — whether the record landed is not known; Check status reads the registration';
     case 'not_attempted':
@@ -179,11 +203,16 @@ export interface RestartReceiptRow {
   readonly record: string;
 }
 
-export function receiptRow(receipt: RestartReceipt): RestartReceiptRow {
+export function receiptRow(receipt: RestartReceipt, target: string | null): RestartReceiptRow {
+  const about: RestartWriteAbout = {
+    workload: receipt.workload,
+    namespace: receipt.namespace,
+    target,
+  };
   return {
     workload: receipt.workload,
     namespace: receipt.namespace,
-    roll: rollWords(receipt.roll),
-    record: recordWords(receipt.record),
+    roll: rollWords(receipt.roll, about),
+    record: recordWords(receipt.record, about),
   };
 }
