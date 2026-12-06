@@ -365,6 +365,10 @@ fn preview_d5_bindings_manifest() {
         "ProbeUnavailable.ts",
         "RegistrationApplied.ts",
         "RegistrationNotice.ts",
+        // WI-1165: the notice's concrete provider-specific setup — the remedy
+        // (safe PAT page, read scopes, suggested name and org-level prefix)
+        // riding the post-write coverage notice.
+        "RegistrationCoverageSetup.ts",
         // WI-1099: the Remove wire — the four-choice form, the scope choice,
         // the prepare answer and its dependency closure (the core review's
         // typed refusals and the missing identity fact), and the confirmed

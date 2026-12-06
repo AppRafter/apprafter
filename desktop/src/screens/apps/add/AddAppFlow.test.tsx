@@ -169,6 +169,143 @@ test('a held id cannot outlive its form: the scope end discards it, execute is r
   expect((refused as api.IpcError).error.code).toBe(DESKTOP_ERROR_CODES.PLAN_NOT_FOUND);
 });
 
+// WI-1165: a created write whose coverage notice fired lands a PERSISTENT receipt — the
+// concrete remedy stands until the operator dismisses it, the list read back once, and
+// only the dismissal closes the wizard. The remedy's command never asks for a token and
+// says the same-target rule.
+test('a coverage notice is a persistent receipt, not a toast alone', async () => {
+  const inner = mockOps().registerPlan(
+    {
+      class: 'bounded',
+      title: "Register Argo CD Application 'web'",
+      changes: [],
+      target: 'prod-eu',
+    },
+    {
+      end: () => ({
+        result: {
+          applied: 'created',
+          name: 'web',
+          notice: {
+            notice: 'no_matching_creds',
+            repo: 'git.example/acme/web',
+            setup: {
+              suggestedName: 'github-acme',
+              urlPrefix: 'https://git.example/acme',
+              patCreationUrl: 'https://git.example/settings/tokens/new',
+              readScopes: ['repo', 'read:packages'],
+            },
+          },
+        } as unknown as JsonValue,
+      }),
+    },
+  );
+  const prepare = mock(
+    (): Promise<number> =>
+      Promise.resolve(
+        mockOps().startRead('Add application · web', 'prod-eu', {
+          end: () => ({ result: { prepare: 'ready', plan: inner } as unknown as JsonValue }),
+        }),
+      ),
+  );
+  const refreshList = mock();
+  const onClose = mock();
+  const user = renderScreen(
+    <AddAppFlow
+      target="prod-eu"
+      inspect={inspect}
+      refreshList={refreshList}
+      prepare={prepare}
+      onClose={onClose}
+    />,
+  );
+  await reviewRemote(user, 'web');
+  await user.click(
+    await waitFor(() => screen.getByRole('button', { name: 'Register application' })),
+  );
+  // The receipt, not a gone-by toast: the provider page, the access, the runnable
+  // command WITHOUT --token, the same-target rule, the docs.
+  await waitFor(() => expect(screen.getByText(/Registered web\./)).toBeDefined());
+  expect(screen.getByText(/git\.example\/settings\/tokens\/new/)).toBeDefined();
+  expect(screen.getByText(/required access: repo, read:packages/i)).toBeDefined();
+  const command = screen.getByText(/apprafter repo creds add github-acme/);
+  expect(command.textContent).toContain('--url-prefix https://git.example/acme');
+  expect(command.textContent).not.toContain('--token');
+  expect(screen.getByText(/same target as this Add/)).toBeDefined();
+  expect(screen.getByText(/apprafter target use prod-eu/)).toBeDefined();
+  expect(
+    screen.getByText(/docs\.apprafter\.dev\/dev-guide\/private-repos-and-registries/),
+  ).toBeDefined();
+  // The readback happened; the wizard has NOT closed — the receipt stands.
+  expect(refreshList).toHaveBeenCalledTimes(1);
+  expect(onClose).not.toHaveBeenCalled();
+  // The dismissal is the close.
+  await user.click(screen.getByRole('button', { name: 'Done' }));
+  expect(onClose).toHaveBeenCalledTimes(1);
+});
+
+// WI-1165 review: an execute-time coverage refusal (the plan WAS prepared; the write's
+// door re-checked coverage and definitively refused) is a verdict, never a success — and
+// its remedy names the SAME reviewed target, with the phase-accurate fact that nothing
+// was CREATED. The wizard stays; the spent plan cannot re-execute.
+test('an execute-time coverage refusal names its target and the one blocked write', async () => {
+  const inner = mockOps().registerPlan(
+    {
+      class: 'bounded',
+      title: "Register Argo CD Application 'web'",
+      changes: [],
+      target: 'prod-eu',
+    },
+    {
+      end: () => ({
+        result: {
+          applied: 'refused',
+          why: { why: 'coverage_uncovered', repo: 'git.example/acme/web' },
+        } as unknown as JsonValue,
+      }),
+    },
+  );
+  const prepare = mock(
+    (): Promise<number> =>
+      Promise.resolve(
+        mockOps().startRead('Add application · web', 'prod-eu', {
+          end: () => ({ result: { prepare: 'ready', plan: inner } as unknown as JsonValue }),
+        }),
+      ),
+  );
+  const refreshList = mock();
+  const onClose = mock();
+  const user = renderScreen(
+    <AddAppFlow
+      target="prod-eu"
+      inspect={inspect}
+      refreshList={refreshList}
+      prepare={prepare}
+      onClose={onClose}
+    />,
+  );
+  await reviewRemote(user, 'web');
+  await user.click(
+    await waitFor(() => screen.getByRole('button', { name: 'Register application' })),
+  );
+  // The verdict names the gap, the phase-accurate fact, and the remedy with the
+  // reviewed target — enterable commands, apprafter prefix included.
+  await waitFor(() =>
+    expect(screen.getByText(/No stored credential covers git\.example\/acme\/web/)).toBeDefined(),
+  );
+  expect(screen.getByText(/Nothing was created/)).toBeDefined();
+  expect(screen.queryByText(/Nothing was prepared/)).toBeNull();
+  expect(screen.getByText(/apprafter target use prod-eu/)).toBeDefined();
+  expect(screen.getByText(/repo creds add <name> --url-prefix <prefix>/)).toBeDefined();
+  // A refusal read nothing back and kept the wizard: an occupied name can be corrected.
+  expect(refreshList).not.toHaveBeenCalled();
+  expect(onClose).not.toHaveBeenCalled();
+  // One write, blocked: the spent plan cannot be executed again.
+  await settleIpc();
+  const refused = await api.opExecute(inner.opId, new Channel()).catch((e: unknown) => e);
+  expect((refused as api.IpcError).error.code).toBe(DESKTOP_ERROR_CODES.PLAN_NOT_FOUND);
+});
+
 test('an unknown outcome is never a success: verdict, Check Applications, nothing to re-execute', async () => {
   const inner = mockOps().registerPlan(
     {

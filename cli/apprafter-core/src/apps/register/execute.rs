@@ -81,6 +81,7 @@ use super::argo_application_name;
 use super::coverage::{self, CoverageGate};
 use super::prepare::{collision_get, creds_list, NoRegistration, RegistrationPlanPayload};
 use super::probe;
+use super::remedy::{self, RegistrationCoverageSetup};
 use super::{render_application_manifest, RegistrationProposal};
 
 /// The one anonymous request the notice may make (WI-1083): GET the given ADVERT
@@ -100,7 +101,12 @@ pub(crate) type AdvertProbe<'a> = dyn Fn(&str) -> Option<u16> + 'a;
 /// The one advisory fact the CLI's present-mode registration prints after a successful
 /// write, typed for the desktop twin. The repo is the display fact — host and protocol,
 /// never a login, query or fragment — exactly as [`NoRegistration`]'s coverage arms
-/// carry it. Absent on any failed or cancelled observation: a notice can never turn a
+/// carry it. The setup is the concrete, provider-specific remedy (WI-1165) derived from
+/// the SAME remote by the shared [`remedy::coverage_setup`]: where to create the read
+/// token, what it must read, and the name and org-level prefix to register it under —
+/// never a token, never the raw URL, and `None` when the remote's form yields no setup
+/// (the remedy still stands: the surface points at the docs and the supported command
+/// shape). Absent on any failed or cancelled observation: a notice can never turn a
 /// successful write into a failure.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -118,6 +124,9 @@ pub enum RegistrationNotice {
     NoMatchingCreds {
         /// The repo URL as displayed.
         repo: String,
+        /// The concrete provider-specific setup (WI-1165), or `None` when the remote's
+        /// form yields none — the remedy still names the docs and the command shape.
+        setup: Option<RegistrationCoverageSetup>,
     },
 }
 
@@ -334,6 +343,7 @@ pub(crate) fn present_notice(
         None => {
             return Some(RegistrationNotice::NoMatchingCreds {
                 repo: display_repo_url(&proposal.repo_url),
+                setup: remedy::coverage_setup(&proposal.repo_url),
             });
         }
     };
@@ -344,7 +354,12 @@ pub(crate) fn present_notice(
     if probe::anonymous_advert_is_public(status) {
         return None;
     }
+    // The concrete remedy rides the notice (WI-1165): the provider-specific setup
+    // derived from the same remote. A credential-bearing or otherwise unsafe form
+    // yields no setup — the notice still names the gap, and the surface points at
+    // the docs and the supported command shape.
     Some(RegistrationNotice::NoMatchingCreds {
         repo: display_repo_url(&proposal.repo_url),
+        setup: remedy::coverage_setup(&proposal.repo_url),
     })
 }

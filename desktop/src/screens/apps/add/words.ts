@@ -22,6 +22,8 @@ import type { NoLocalManifest } from '../../../ipc/generated/NoLocalManifest';
 import type { NoRegistration } from '../../../ipc/generated/NoRegistration';
 import type { ProbeUnavailable } from '../../../ipc/generated/ProbeUnavailable';
 import type { RegistrationApplied } from '../../../ipc/generated/RegistrationApplied';
+import type { RegistrationCoverageSetup } from '../../../ipc/generated/RegistrationCoverageSetup';
+import type { RegistrationNotice } from '../../../ipc/generated/RegistrationNotice';
 import type { JsonValue } from '../../../ipc/generated/serde_json/JsonValue';
 import type { UiError } from '../../../ipc/generated/UiError';
 import type { AppProject } from './model';
@@ -68,22 +70,37 @@ export function formRefusalLine(why: AppAddFormRefusal): string {
   }
 }
 
-/** Why no registration plan was prepared — every arm a typed, truthful end. */
-export function noRegistrationLine(why: NoRegistration): string {
+/** Why no registration plan was prepared — every arm a typed, truthful end. The two
+ * coverage arms carry the remedy's SHAPE (WI-1165): an existing-but-unverified
+ * credential is validated, not registered twice; nothing covering names the supported
+ * setup and the same-target rule. The words name the CLI's own commands — the wizard
+ * never asks for a token. `target` is the selected target the prepare ran on, when the
+ * caller has it. */
+export function noRegistrationLine(why: NoRegistration, target?: string): string {
   switch (why.why) {
     case 'invalid_name':
       return `The name "${why.name}" is not a valid registration name.`;
     case 'name_taken':
       return `An Application named ${why.name} already exists — nothing was prepared.`;
     case 'coverage_unverified':
-      return `The repository ${why.repo} has no verified credential coverage, and the confirmed gate asks for one. Nothing was prepared.`;
+      return `The repository ${why.repo} has no verified credential coverage, and the confirmed gate asks for one. Nothing was created. A credential already covers it but none reports GitValid=True — validate the one that is there, do not register a second: \`apprafter repo creds list\` names it, \`apprafter repo creds show <name>\` reads its verdict, \`apprafter repo creds rotate <name>\` re-seals a stale token.`;
     case 'coverage_uncovered':
-      return `No stored credential covers ${why.repo}. Nothing was prepared.`;
+      return `No stored credential covers ${why.repo}. Nothing was created. Register one from your terminal — \`${CREDS_ADD_SHAPE}\` prompts for the token, masked${targetLine(target)} — and the provider steps are in the private-repos guide: ${PRIVATE_REPO_DOCS}.`;
     case 'identity_mismatch':
       return `The registration's identity disagreed with itself (${why.name} against the derived ${why.derived}). Nothing was prepared.`;
     case 'wrong_target':
       return `The registration was prepared on ${why.carried}, but this view acts on ${why.expected}. Nothing was prepared.`;
   }
+}
+
+/** The same-target clause for a terminal remedy: how to make the Add's own target the
+ * CLI's active one. The target name is substituted into shown syntax only when it is
+ * plainly inert (an app-managed `[A-Za-z0-9-]` name); anything else is named, not run. */
+function targetLine(target: string | undefined): string {
+  if (target === undefined || target === '') return '';
+  return CONSERVATIVE_TARGET.test(target)
+    ? ` — run it against target ${target} (if another target is active, \`apprafter target use ${target}\` switches first)`
+    : ` — run it against target ${target} (switch the CLI's active target with \`apprafter target use\` first)`;
 }
 
 /** Why the reachability check could not be asked at all. */
@@ -101,13 +118,16 @@ export function probeUnavailableLine(why: ProbeUnavailable, repo: string): strin
 /**
  * A prepared answer that is not a plan: the typed end, in one sentence. The type excludes
  * the `ready` arm — a ready plan is never a refusal, and this function never sees one.
+ * `target` is the selected target the prepare ran on, when the caller has it — the
+ * coverage arms' terminal remedy says the same-target rule with it.
  */
 export function preparedRefusalLine(
   prepared: Exclude<AppAddPrepared, { prepare: 'ready' }>,
+  target?: string,
 ): string {
   switch (prepared.prepare) {
     case 'refused':
-      return noRegistrationLine(prepared.why);
+      return noRegistrationLine(prepared.why, target);
     case 'invalid':
       return formRefusalLine(prepared.why);
     case 'unreachable':
@@ -141,10 +161,15 @@ export function appliedOf(result: JsonValue): RegistrationApplied | null {
       if (typeof notice !== 'object' || notice === null) return null;
       const n = notice as Record<string, unknown>;
       if (n.notice !== 'no_matching_creds' || !isName(n.repo)) return null;
+      // The remedy setup (WI-1165): null or an absent key is the OLD payload's
+      // fact — the notice names the gap without the concrete setup — and a
+      // malformed setup makes the whole notice unreadable, never a guessed one.
+      const setup = coverageSetupOf(n.setup);
+      if (n.setup !== undefined && n.setup !== null && setup === null) return null;
       return {
         applied: 'created',
         name: record.name,
-        notice: { notice: 'no_matching_creds', repo: n.repo },
+        notice: { notice: 'no_matching_creds', repo: n.repo, setup },
       };
     }
     case 'already_exists':
@@ -193,9 +218,144 @@ export function appliedToastMessage(
   return `${head}${notice}`;
 }
 
-/** A completed execute that did not create: the verdict, never a success. */
+// --- The coverage notice's concrete remedy (WI-1165) -------------------------------------
+// --- the persistent receipt's words, over the shared typed setup. ------------------------
+
+/**
+ * The stable private-repos guide both surfaces point at (the core's
+ * `register::remedy::PRIVATE_REPO_DOCS`, verified in mkdocs.yml's nav): the per-provider
+ * token scopes, the classic-PAT rule and the verify/rotate walkthrough.
+ */
+export const PRIVATE_REPO_DOCS =
+  'https://docs.apprafter.dev/dev-guide/private-repos-and-registries/';
+
+/**
+ * A wire's `RegistrationCoverageSetup`-shaped value, validated arm by arm; `null` and an
+ * absent key are the same fact — no setup rides this notice (an older payload, or a
+ * remote whose form yields none) — and a malformed value returns null so the caller can
+ * refuse the whole notice rather than render a guessed remedy.
+ */
+export function coverageSetupOf(value: unknown): RegistrationCoverageSetup | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'object') return null;
+  const s = value as Record<string, unknown>;
+  if (!isText(s.suggestedName) || !isText(s.urlPrefix)) return null;
+  if (s.patCreationUrl !== null && !isText(s.patCreationUrl)) return null;
+  if (!Array.isArray(s.readScopes) || !s.readScopes.every(isText)) return null;
+  return {
+    suggestedName: s.suggestedName,
+    urlPrefix: s.urlPrefix,
+    patCreationUrl: s.patCreationUrl as string | null,
+    readScopes: s.readScopes as string[],
+  };
+}
+
+/**
+ * Conservative runnability (WI-1165): the setup's name and prefix are DERIVED FROM THE
+ * REPO's remote — untrusted input. They may be substituted into a command shown as
+ * runnable only when they are plainly inert: the name a DNS-1123 label, the prefix a
+ * bare `https://host/org` pair (letters, digits, dots, dashes, an optional port) with
+ * no userinfo, query, fragment, whitespace or shell metacharacter. Anything else —
+ * anything the remote could have smuggled a `$(`, a backtick, a quote, a `;` into —
+ * shows as plain labelled facts beside the trusted static command shape instead.
+ */
+export function conservativeSetup(setup: RegistrationCoverageSetup): boolean {
+  return CONSERVATIVE_NAME.test(setup.suggestedName) && CONSERVATIVE_PREFIX.test(setup.urlPrefix);
+}
+
+const CONSERVATIVE_NAME = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
+const CONSERVATIVE_PREFIX =
+  /^https:\/\/[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:\d{1,5})?\/[a-z0-9][a-z0-9._-]*$/i;
+const CONSERVATIVE_TARGET = /^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$/i;
+
+/** The trusted static command shape — placeholders only, never repo-derived values. */
+const CREDS_ADD_SHAPE = 'apprafter repo creds add <name> --url-prefix <prefix>';
+
+/** What the persistent receipt (WI-1165) says: the created fact, the honest gap, and
+ * the concrete remedy — the provider's safe PAT page, the read access the token needs,
+ * the suggested name and org-level prefix. The terminal remedy OMITS `--token` on
+ * purpose: `repo creds add` prompts for it in the operator's own terminal, masked, so
+ * no token is ever asked for or carried here. The receipt stands until the operator
+ * dismisses it — a useful persistent receipt, not a transient toast alone. */
+export interface NoticeReceiptWords {
+  /** The success fact, first: what was created. */
+  readonly headline: string;
+  /** The honest gap: no matching credential, said without a coverage claim. */
+  readonly gap: string;
+  /** The provider's own PAT-creation page, when known and safe to show as a fact. */
+  readonly patUrl: string | null;
+  /** The read access the token needs, in the provider's own scope names. */
+  readonly scopes: readonly string[];
+  /** The derived credential name — a labelled fact, shown even when not runnable. */
+  readonly suggestedName: string | null;
+  /** The derived org-level URL prefix — a labelled fact, shown even when not runnable. */
+  readonly urlPrefix: string | null;
+  /** The command shown as runnable: conservative name/prefix substituted, no `--token`. */
+  readonly command: string | null;
+  /** The trusted static command shape: placeholders, never repo-derived values. */
+  readonly commandShape: string;
+  /** The same-target sentence: the credential lands on the cluster the Add ran on. */
+  readonly targetLine: string;
+  /** The pointed documentation line. */
+  readonly docs: string;
+}
+
+/**
+ * The receipt's words for a created registration's notice, or `null` when no notice
+ * fired (nothing to say beyond the toast). The target is the Add's own selected
+ * target: the credential must be registered against the SAME cluster, and `repo creds
+ * add` acts on the CLI's active target.
+ */
+export function noticeReceiptWords(
+  notice: RegistrationNotice,
+  name: string,
+  target: string,
+): NoticeReceiptWords {
+  const gap = `No credential covering ${notice.repo} was found — the registration carries no confirmed coverage.`;
+  const targetLine = CONSERVATIVE_TARGET.test(target)
+    ? `Run it against the same target as this Add: if ${target} is not the CLI's active target, \`apprafter target use ${target}\` switches first.`
+    : `Run it against the same target as this Add (target ${target}): switch the CLI's active target with \`apprafter target use\` first.`;
+  const docs = `Provider token scopes and examples: ${PRIVATE_REPO_DOCS}`;
+  if (notice.setup === null) {
+    return {
+      headline: `Registered ${name}.`,
+      gap,
+      patUrl: null,
+      scopes: [],
+      suggestedName: null,
+      urlPrefix: null,
+      command: null,
+      commandShape: CREDS_ADD_SHAPE,
+      targetLine,
+      docs,
+    };
+  }
+  const setup = notice.setup;
+  const runnable = conservativeSetup(setup);
+  return {
+    headline: `Registered ${name}.`,
+    gap,
+    // The PAT page is a provider URL built from the remote's host; it is shown as
+    // a fact only with the rest of the conservative setup — never alone.
+    patUrl: runnable ? setup.patCreationUrl : null,
+    scopes: setup.readScopes,
+    suggestedName: setup.suggestedName,
+    urlPrefix: setup.urlPrefix,
+    command: runnable
+      ? `apprafter repo creds add ${setup.suggestedName} --url-prefix ${setup.urlPrefix}`
+      : null,
+    commandShape: CREDS_ADD_SHAPE,
+    targetLine,
+    docs,
+  };
+}
+
+/** A completed execute that did not create: the verdict, never a success. `target` is the
+ * selected target the plan was prepared and re-checked on — the refused arm's coverage
+ * remedies name it, exactly as the prepare-time ones do (WI-1165 review). */
 export function appliedFailureLine(
   applied: Exclude<RegistrationApplied, { applied: 'created' }>,
+  target?: string,
 ): string {
   switch (applied.applied) {
     case 'already_exists':
@@ -203,7 +363,7 @@ export function appliedFailureLine(
     case 'unknown':
       return `The outcome is unknown: the create was dispatched, but whether ${applied.name} now exists is not known. Nothing was retried — check the Applications list.`;
     case 'refused':
-      return noRegistrationLine(applied.why);
+      return noRegistrationLine(applied.why, target);
   }
 }
 

@@ -352,19 +352,35 @@ fn present_mode_creates_and_reports_the_coverage_notice_as_a_display_fact() {
             name: "web-prod".to_string(),
             notice: Some(RegistrationNotice::NoMatchingCreds {
                 repo: super::display_repo_url("https://github.com/foo/bar"),
+                setup: Some(github_foo_setup()),
             }),
         }
     );
     if let RegistrationApplied::Created {
         name: _,
-        notice: Some(RegistrationNotice::NoMatchingCreds { repo }),
+        notice: Some(RegistrationNotice::NoMatchingCreds { repo, setup }),
     } = &out
     {
         assert_eq!(repo, "github.com/foo/bar");
         assert!(!repo.contains("://"));
+        // WI-1165: the concrete remedy rides the notice — the provider-specific
+        // setup derived from the same remote, org level only: the repo path past
+        // the org appears nowhere in it.
+        let setup = setup.as_ref().expect("a github remote yields the setup");
+        assert_eq!(setup, &github_foo_setup());
+        assert!(!format!("{setup:?}").contains("/foo/bar"));
     } else {
         panic!("expected the notice, got {out:?}");
     }
+}
+
+/// The exact provider-specific setup the notice carries for the tests' `github.com/foo`
+/// remote (WI-1165): the org-level prefix, the kebab name, the provider's pre-filled
+/// PAT page and the read scopes the token needs — the same derivation the CLI's
+/// suggestion has always produced, now shared.
+fn github_foo_setup() -> super::register::remedy::RegistrationCoverageSetup {
+    super::register::remedy::coverage_setup("https://github.com/foo/bar")
+        .expect("a github remote yields the setup")
 }
 
 /// A 200 from the anonymous advert — an anonymously public repo, cloneable by a
@@ -438,13 +454,28 @@ fn an_unavailable_advert_keeps_the_notice_on_a_created_write() {
             name: "web-prod".to_string(),
             notice: Some(RegistrationNotice::NoMatchingCreds {
                 repo: "github.com/foo/bar".to_string(),
+                // The unavailable probe is not proof of privacy — and it changes
+                // nothing about the remedy: the setup rides as it would for a
+                // private repo (WI-1165).
+                setup: Some(github_foo_setup()),
             }),
         },
         "an unavailable repo was called private or dropped the notice"
     );
     assert_eq!(spy.asked().len(), 1, "a failed probe was retried");
-    let shown = format!("{out:?}");
-    assert!(!shown.contains("://"), "a raw URL leaked into {shown}");
+    // Nothing raw leaked: the display fact names the repo without its scheme, and
+    // the setup stops at the org level — the repo path past the org appears in
+    // neither the setup's fields nor any URL-shaped value (the whole outcome's
+    // exact shape is pinned by the assert above).
+    let setup_debug = format!("{:?}", github_foo_setup());
+    assert!(
+        !setup_debug.contains("/bar"),
+        "the setup carried the repo path: {setup_debug}"
+    );
+    assert!(
+        !setup_debug.contains("hush-token") && !setup_debug.contains('@'),
+        "a credential leaked into the setup: {setup_debug}"
+    );
 }
 
 /// A credential-bearing repo form SKIPS the anonymous probe entirely (WI-1083 review):
@@ -478,6 +509,10 @@ fn a_credential_bearing_repo_skips_the_probe_and_keeps_the_notice() {
             name: "web-prod".to_string(),
             notice: Some(RegistrationNotice::NoMatchingCreds {
                 repo: "github.com/foo/bar".to_string(),
+                // No setup: the remedy is never derived FROM a credential-bearing
+                // form, so no login can embed into the suggested name or prefix
+                // (WI-1165). The notice still names the gap.
+                setup: None,
             }),
         },
         "a skipped probe suppressed the notice or lost the write"
@@ -489,7 +524,6 @@ fn a_credential_bearing_repo_skips_the_probe_and_keeps_the_notice() {
         "a credential leaked into {shown}"
     );
     assert!(!shown.contains('@'), "a userinfo leaked into {shown}");
-    assert!(!shown.contains("://"), "a raw URL leaked into {shown}");
 }
 
 /// A failed POST-create observation is never a failed write: the notice list is

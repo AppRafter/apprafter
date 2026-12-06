@@ -5,7 +5,9 @@
 // user-editable form), a ready answer's bounded review is HELD on this overlay's scope and
 // confirmed ONCE through the generic PlanConfirm, and the run's typed result
 // (`RegistrationApplied`) is decoded here: `created` is the ONE success (toast, read-only
-// list refresh, close); `already_exists`, `unknown` and `refused` are verdicts, never
+// list refresh, close — WI-1165: when the coverage notice fired, its concrete remedy is
+// a PERSISTENT receipt instead of the toast alone, and the close waits for its
+// dismissal); `already_exists`, `unknown` and `refused` are verdicts, never
 // successes and never retries — they show in their own words and leave the wizard open, so
 // an occupied name can be corrected and reviewed again, and an UNKNOWN outcome's dialog
 // offers the one read-only way on: Check Applications, which closes the stale form and
@@ -47,6 +49,7 @@ import type { AppAddPrepared } from '../../../ipc/generated/AppAddPrepared';
 import { CORE_ERROR_CODES } from '../../../ipc/generated/core-errors';
 import type { OpId } from '../../../ipc/generated/OpId';
 import type { PlanView } from '../../../ipc/generated/PlanView';
+import type { RegistrationNotice } from '../../../ipc/generated/RegistrationNotice';
 import type { JsonValue } from '../../../ipc/generated/serde_json/JsonValue';
 import type { UiError } from '../../../ipc/generated/UiError';
 import { holdPlan } from '../../../ipc/heldPlans';
@@ -67,10 +70,12 @@ import type {
   SourceRead,
 } from './model';
 import type { ScaffoldWires } from './scaffold';
+import type { NoticeReceiptWords } from './words';
 import {
   appliedFailureLine,
   appliedOf,
   appliedToastMessage,
+  noticeReceiptWords,
   plainError,
   preparedRefusalLine,
 } from './words';
@@ -224,6 +229,14 @@ export function AddAppFlow({
   // The AppProject of the form THIS held plan was prepared from: the created toast names
   // it, so a registration outside 'apps' is never silently missing from the list.
   const reviewedProject = useRef<AppProject>('apps');
+  // WI-1165: the coverage notice's persistent receipt — a created write whose present-mode
+  // rule fired keeps its concrete remedy on screen until the operator dismisses it; the
+  // wizard (and the close) wait for that dismissal, so the guidance cannot scroll away
+  // with a toast.
+  const [noticeReceipt, setNoticeReceipt] = useState<{
+    readonly name: string;
+    readonly notice: RegistrationNotice;
+  } | null>(null);
   // The verdict dialog's read-only follow-up: an UNKNOWN outcome (or a result that could
   // not be decoded) may have written — the honest way on is the Applications list, not
   // the stale form and never a re-execute.
@@ -337,7 +350,7 @@ export function AddAppFlow({
       setPlan(prepared.plan);
       return;
     }
-    showFailure(plainError(preparedRefusalLine(prepared)));
+    showFailure(plainError(preparedRefusalLine(prepared, target)));
   };
 
   const onReview = (args: AddAppReviewArgs): void => {
@@ -391,13 +404,23 @@ export function AddAppFlow({
     // advisory notice rides the toast as what it is — no coverage claim.
     if (verdict !== null && verdict.applied === 'created') {
       refreshList();
+      // WI-1165: a notice is not a toast alone — the concrete remedy (the
+      // provider-specific credential setup, or the docs-pointed shape) is a
+      // PERSISTENT receipt that stands until the operator has acted on it; only
+      // then does the wizard close. The write itself already succeeded.
+      if (verdict.notice !== null) {
+        setNoticeReceipt({ name: verdict.name, notice: verdict.notice });
+        return;
+      }
       toast({ message: appliedToastMessage(verdict, reviewedProject.current), end: 'done' });
       onClose();
       return;
     }
-    // A definitive pre-commit refusal changed nothing: no readback, the wizard stands.
+    // A definitive refusal at the write's door changed nothing on this target: no
+    // readback, the wizard stands. The refused arm's coverage remedies name the SAME
+    // reviewed target, exactly as the prepare-time ones do (WI-1165 review).
     if (verdict !== null && verdict.applied === 'refused') {
-      showFailure(plainError(appliedFailureLine(verdict)), ran.title);
+      showFailure(plainError(appliedFailureLine(verdict, target)), ran.title);
       return;
     }
     // Already exists: the list reads again — read-only — and shows what is there; the
@@ -431,6 +454,12 @@ export function AddAppFlow({
   };
 
   const busy = checking || prepareState.status === 'running';
+  // The receipt's words, derived once for the render: the persistent notice's concrete
+  // remedy (WI-1165), while the operator has not dismissed it yet.
+  const receiptWords =
+    noticeReceipt === null
+      ? null
+      : noticeReceiptWords(noticeReceipt.notice, noticeReceipt.name, target);
   return (
     <>
       <AddAppWizard
@@ -462,6 +491,27 @@ export function AddAppFlow({
           onFailed={runFailed}
           onClose={() => setPlan(null)}
         />
+      )}
+      {noticeReceipt !== null && receiptWords !== null && (
+        <Modal
+          title={receiptWords.headline}
+          sub={receiptWords.gap}
+          width={640}
+          layer="form"
+          onClose={() => setNoticeReceipt(null)}
+          footer={
+            <Button
+              onClick={() => {
+                setNoticeReceipt(null);
+                onClose();
+              }}
+            >
+              Done
+            </Button>
+          }
+        >
+          <NoticeReceiptBody words={receiptWords} />
+        </Modal>
       )}
       {manifestAsk !== null && (
         <Modal
@@ -527,6 +577,53 @@ export function AddAppFlow({
           <ErrorPanel error={failure.error} />
         </Modal>
       )}
+    </>
+  );
+}
+
+/**
+ * The persistent receipt's body (WI-1165): the concrete remedy in the operator's own
+ * terms. A conservative setup renders as the numbered walkthrough with the runnable
+ * command — `--token` deliberately OMITTED, the terminal's masked prompt collects it —
+ * anything repo-derived that is not plainly inert renders as plain labelled facts beside
+ * the trusted static command shape, and the docs line always stands.
+ */
+function NoticeReceiptBody({ words }: { readonly words: NoticeReceiptWords }): ReactNode {
+  return (
+    <>
+      {words.patUrl !== null && (
+        <p className="field-hint">
+          1. Create the read token at the provider’s own page: <code>{words.patUrl}</code>
+          {words.scopes.length > 0 && <> (required access: {words.scopes.join(', ')}).</>}
+        </p>
+      )}
+      <p className="field-hint">
+        {words.patUrl !== null ? '2. ' : ''}
+        Register it with AppRafter from your terminal — the token is collected by a masked prompt,
+        never asked for here:
+      </p>
+      {words.command !== null ? (
+        <pre style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+          {words.command}
+        </pre>
+      ) : (
+        <>
+          <pre style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+            {words.commandShape}
+          </pre>
+          {words.suggestedName !== null && words.urlPrefix !== null && (
+            <p className="field-hint">
+              For this remote: credential name {words.suggestedName}, URL prefix {words.urlPrefix}.
+            </p>
+          )}
+        </>
+      )}
+      <p className="field-hint" role="note">
+        {words.targetLine}
+      </p>
+      <p className="field-hint" role="note">
+        {words.docs}
+      </p>
     </>
   );
 }

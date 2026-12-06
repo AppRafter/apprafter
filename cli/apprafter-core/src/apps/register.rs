@@ -65,6 +65,14 @@ pub mod execute;
 /// verdict ([`probe::anonymous_advert_is_public`]).
 pub mod probe;
 
+/// The concrete remedy for missing coverage (WI-1165): the provider-specific
+/// credential setup — the safe PAT-creation location, the read access it needs, the
+/// suggested name and org-level prefix, the pointed docs and the supported command —
+/// derived once from the repo URL, so the CLI's refusal and notice and the desktop's
+/// notice cannot drift. Never derives from a credential-bearing form; never carries
+/// a token.
+pub mod remedy;
+
 /// Argo CD's cascade-deletion finalizer (background variant). EXACT string per the
 /// Argo CD docs — note `resources-finalizer` (NOT `resources-finalization`); a typo
 /// makes Argo ignore it and the Application hangs in `Terminating` forever.
