@@ -821,6 +821,38 @@ fn pods_list<'a>(selector: &'a str, namespace: &'a str) -> KubeList<'a> {
     }
 }
 
+/// The exact Services LIST a drill-in makes (WI-1160): the workload's own label
+/// selector in its resolved namespace.
+fn services_list<'a>(selector: &'a str, namespace: &'a str) -> KubeList<'a> {
+    KubeList {
+        resource: "services",
+        selector,
+        scope: KubeScope::Namespace(namespace),
+    }
+}
+
+/// The exact ResourceClaims LIST a drill-in makes (WI-1160): the group-qualified
+/// resource (bare `resourceclaim` collides with k8s 1.32+ DRA), namespace-wide —
+/// the CLI's own addressing; the owner filter is client-side.
+fn claims_list<'a>(namespace: &'a str) -> KubeList<'a> {
+    KubeList {
+        resource: "resourceclaim.apprafter.io",
+        selector: "",
+        scope: KubeScope::Namespace(namespace),
+    }
+}
+
+/// The exact ReconcileTimedOut Events LIST a drill-in makes when claims exist
+/// (WI-1160): the Events resource, namespace-wide (the CLI asks a field selector;
+/// the seam narrows client-side in [`latest_reconcile_timeouts`]).
+fn events_list<'a>(namespace: &'a str) -> KubeList<'a> {
+    KubeList {
+        resource: "events.events.k8s.io",
+        selector: "",
+        scope: KubeScope::Namespace(namespace),
+    }
+}
+
 #[test]
 fn the_exact_named_registration_is_read_by_its_returned_name() {
     let selected = drill_in_registration(
@@ -1388,6 +1420,8 @@ fn the_selected_workload_pods_are_read_in_their_own_namespace_by_the_operator_se
             containers: Some(1),
             restarts: 2,
             waiting: None,
+            started_at: None,
+            config_freshness: None,
         }]
     );
     // Exactly one read: the namespaced selector list, in the workload's OWN namespace
@@ -1597,6 +1631,8 @@ fn pod_facts_are_the_objects_verbatim_without_an_invented_status_or_age() {
             containers: Some(1),
             restarts: 5,
             waiting: Some("CrashLoopBackOff".into()),
+            started_at: None,
+            config_freshness: None,
         }
     );
     // Not admitted yet: no container statuses — the denominator falls back to
@@ -1615,6 +1651,8 @@ fn pod_facts_are_the_objects_verbatim_without_an_invented_status_or_age() {
             containers: Some(2),
             restarts: 0,
             waiting: None,
+            started_at: None,
+            config_freshness: None,
         }
     );
     // And the pinned 0/0 trap: containerStatuses PRESENT but EMPTY is not a denominator
@@ -1634,6 +1672,8 @@ fn pod_facts_are_the_objects_verbatim_without_an_invented_status_or_age() {
             containers: Some(2),
             restarts: 0,
             waiting: None,
+            started_at: None,
+            config_freshness: None,
         }
     );
     // Neither statuses nor spec: the denominator is None — unknown, never a made-up 1;
@@ -1648,7 +1688,39 @@ fn pod_facts_are_the_objects_verbatim_without_an_invented_status_or_age() {
             containers: None,
             restarts: 0,
             waiting: None,
+            started_at: None,
+            config_freshness: None,
         }
+    );
+    // WI-1159: the pod's OWN start stamp rides verbatim — `status.startTime` when the
+    // kubelet wrote one (the moment it resolved its env from Secrets)…
+    let started = json!({
+        "metadata": { "name": "web-7d9", "creationTimestamp": "2026-09-03T01:18:29Z" },
+        "status": { "phase": "Running", "startTime": "2026-09-03T01:18:30Z",
+                    "containerStatuses": [{ "ready": true, "restartCount": 0 }] }
+    });
+    assert_eq!(
+        pod_fact(&started),
+        PodFact {
+            name: Some("web-7d9".into()),
+            phase: Some("Running".into()),
+            ready: 1,
+            containers: Some(1),
+            restarts: 0,
+            waiting: None,
+            started_at: Some("2026-09-03T01:18:30Z".into()),
+            config_freshness: None,
+        }
+    );
+    // …else the creation stamp, and a bare projection answers Unknown freshness: no
+    // change stamp to compare against, and unknown never reads as stale.
+    let created_only = json!({
+        "metadata": { "name": "web-new", "creationTimestamp": "2026-09-03T01:18:29Z" },
+        "status": { "phase": "Pending" }
+    });
+    assert_eq!(
+        pod_fact(&created_only).started_at.as_deref(),
+        Some("2026-09-03T01:18:29Z")
     );
     // The list projection keeps the cluster's order.
     let pods = pod_facts(&[running_pod(), pending]);
@@ -1728,6 +1800,14 @@ fn the_composed_read_drills_into_the_selected_workload_cr_and_pods() {
         .on_list(
             &pods_list("app.kubernetes.io/name=web", "team"),
             FakeReply::Out(serde_json::to_string(&json!({ "items": [running_pod()] })).unwrap()),
+        )
+        .on_list(
+            &services_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_list(
+            &claims_list("team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
         );
     let out = registration_status_with(
         &kube,
@@ -1755,15 +1835,25 @@ fn the_composed_read_drills_into_the_selected_workload_cr_and_pods() {
                     phase: Some("Ready".into()),
                     pin: Some(ImagePin::NotPinned),
                     image: None,
+                    diagnostics: Some(CrDiagnostics::default()),
                 },
                 pods: PodFacts::Listed {
-                    pods: vec![pod_fact(&running_pod())]
+                    pods: vec![PodFact {
+                        config_freshness: Some(ConfigFreshness::Unknown),
+                        ..pod_fact(&running_pod())
+                    }]
                 },
+                services: Some(ServiceFacts::Listed {
+                    services: Vec::new()
+                }),
+                claims: Some(ClaimFacts::Listed { claims: Vec::new() }),
+                // The bare fixture CR binds no secrets: measured-none, not absence.
+                secret_refs: Some(Vec::new()),
             }
         }
     );
-    // All four reads, in order: the exact registration, the sibling scope, the exact inner
-    // CR, the pods — one Kube, one cancellation.
+    // All six reads, in order: the exact registration, the sibling scope, the exact inner
+    // CR, the pods, the Services, the claims — one Kube, one cancellation.
     assert_eq!(
         kube.calls(),
         vec![
@@ -1771,6 +1861,8 @@ fn the_composed_read_drills_into_the_selected_workload_cr_and_pods() {
             REGISTRATIONS_MANAGED.args(),
             cr_get_argv("web", "team"),
             pods_list("app.kubernetes.io/name=web", "team").args(),
+            services_list("app.kubernetes.io/name=web", "team").args(),
+            claims_list("team").args(),
         ]
     );
     kube.assert_all_answered();
@@ -1795,6 +1887,14 @@ fn the_unique_workload_is_picked_by_default_and_a_phase_absent_cr_is_found_with_
         )
         .on_list(
             &pods_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_list(
+            &services_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_list(
+            &claims_list("team"),
             FakeReply::Out(r#"{"items": []}"#.to_string()),
         );
     let out = registration_status_with(
@@ -1821,8 +1921,14 @@ fn the_unique_workload_is_picked_by_default_and_a_phase_absent_cr_is_found_with_
                     phase: None,
                     pin: Some(ImagePin::NotPinned),
                     image: None,
+                    diagnostics: Some(CrDiagnostics::default()),
                 },
                 pods: PodFacts::Listed { pods: Vec::new() },
+                services: Some(ServiceFacts::Listed {
+                    services: Vec::new()
+                }),
+                claims: Some(ClaimFacts::Listed { claims: Vec::new() }),
+                secret_refs: Some(Vec::new()),
             }
         }
     );
@@ -1856,8 +1962,8 @@ fn annotated_inner_cr(annotations: Value, image: Option<Value>) -> Value {
     cr
 }
 
-/// The drill-in's four reads, answered: the primary and CR given, an empty sibling scope,
-/// no pods.
+/// The drill-in's child reads, answered: the primary and CR given, an empty sibling
+/// scope, no pods, and the WI-1160 Services/claims lists measured-empty.
 fn drill_replies(primary: Value, cr: Value) -> FakeKube {
     FakeKube::new()
         .on_get(
@@ -1874,6 +1980,14 @@ fn drill_replies(primary: Value, cr: Value) -> FakeKube {
         )
         .on_list(
             &pods_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_list(
+            &services_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_list(
+            &claims_list("team"),
             FakeReply::Out(r#"{"items": []}"#.to_string()),
         )
 }
@@ -1903,9 +2017,10 @@ fn the_status_read_names_requested_and_synced_revisions_as_two_distinct_facts() 
     let wire = serde_json::to_value(&status).unwrap();
     assert_eq!(wire["targetRevision"], json!("v1.2.3"), "{wire}");
     assert_eq!(wire["syncRevision"], json!("abc123"), "{wire}");
-    // No additional kubectl calls: both revisions rode the primary's ONE get — the
-    // drill-in's usual four reads, nothing more.
-    assert_eq!(kube.calls().len(), 4, "{:?}", kube.calls());
+    // No additional kubectl calls: both revisions rode the primary's ONE get — and the
+    // drill-in's own child reads asked nothing more of the cluster (the Services and
+    // claims lists of WI-1160 ride in `drill_replies` too).
+    assert_eq!(kube.calls().len(), 6, "{:?}", kube.calls());
     kube.assert_all_answered();
 }
 
@@ -1969,6 +2084,7 @@ fn the_cr_read_measures_the_pin_annotation_pinned_not_pinned_and_malformed() {
                 reference: "ghcr.io/acme/web@sha256:1234".into(),
             }),
             image: None,
+            diagnostics: Some(CrDiagnostics::default()),
         }
     );
     pinned.assert_all_answered();
@@ -1998,6 +2114,7 @@ fn the_cr_read_measures_the_pin_annotation_pinned_not_pinned_and_malformed() {
             phase: Some("Ready".into()),
             pin: Some(ImagePin::NotPinned),
             image: None,
+            diagnostics: Some(CrDiagnostics::default()),
         }
     );
     unpinned.assert_all_answered();
@@ -2029,6 +2146,7 @@ fn the_cr_read_measures_the_pin_annotation_pinned_not_pinned_and_malformed() {
             phase: Some("Ready".into()),
             pin: Some(ImagePin::Malformed),
             image: None,
+            diagnostics: Some(CrDiagnostics::default()),
         }
     );
     malformed.assert_all_answered();
@@ -2070,6 +2188,7 @@ fn the_cr_read_carries_tracked_tag_and_resolved_digest_when_reported() {
         Some(ImageStatus {
             tag: Some("ghcr.io/acme/web:live".into()),
             resolved: Some("ghcr.io/acme/web@sha256:abcd".into()),
+            resolved_at: None,
         })
     );
     reported.assert_all_answered();
@@ -2102,6 +2221,7 @@ fn the_cr_read_carries_tracked_tag_and_resolved_digest_when_reported() {
         Some(ImageStatus {
             tag: None,
             resolved: None,
+            resolved_at: None,
         })
     );
     bare.assert_all_answered();
@@ -2273,6 +2393,7 @@ fn the_new_facts_omit_url_and_credential_shaped_values_never_echoing_them() {
         Some(ImageStatus {
             tag: None,
             resolved: None,
+            resolved_at: None,
         }),
         "{image:?}"
     );
@@ -2310,6 +2431,9 @@ fn an_answer_without_these_facts_serializes_as_the_old_bytes() {
         phase: Some("Ready".into()),
         pin: None,
         image: None,
+        // The OLDER answer's shape: the diagnostics field absent on the wire —
+        // unavailable, never read as healthy or as anything else.
+        diagnostics: None,
     };
     assert_eq!(
         serde_json::to_string(&cr).unwrap(),
@@ -2762,6 +2886,173 @@ fn the_read_carries_project_source_and_argo_health_beside_the_bundle_fold() {
     kube.assert_all_answered();
 }
 
+// --- WI-1159: the drill-in's workload diagnostics and per-pod freshness ----------------------
+
+/// The inner CR carrying every diagnostic field, all synthetic: a held reconcile, an
+/// in-horizon and an out-of-horizon ledger entry, a VPA recommendation, a public expose,
+/// an effective-probe shape and the env-config rotation boundary.
+fn diagnostic_inner_cr() -> Value {
+    json!({
+        "apiVersion": "apprafter.io/v1",
+        "kind": "Application",
+        "metadata": { "name": "web", "namespace": "team" },
+        "spec": {"base": {"expose": {"network": "public", "hostname": "app.example.com",
+                                     "port": 8080}}},
+        "status": {
+            "phase": "EnvSecretMissing",
+            "conditions": [{"type": "Ready", "status": "False", "reason": "EnvSecretMissing",
+                            "message": "env STRIPE_KEY → secret \"appsecret/token\": no key"}],
+            "recentProblems": [
+                {"reason": "ReconcileFailed", "message": "render failed",
+                 "firstSeen": "2026-09-01T10:00:00Z", "lastSeen": "2026-09-01T10:05:00Z",
+                 "count": 3},
+                {"reason": "TooOld", "message": "outside the horizon",
+                 "firstSeen": "2026-08-01T10:00:00Z", "lastSeen": "2026-08-01T10:05:00Z",
+                 "count": 1}
+            ],
+            "recommendedResources": {"recommendation": {"target": {"memory": "512Mi"}}},
+            "envConfig": {"changedAt": "2026-09-03T01:20:00+00:00"}
+        }
+    })
+}
+
+/// The pods list fixture for the freshness facts: one pod started a minute BEFORE the
+/// rotation (old), one started in the change's own second (current — the truncated
+/// metav1.Time must not read as stale), and one the kubelet has not stamped yet
+/// (unknown).
+fn freshness_pods() -> Value {
+    json!({ "items": [
+        { "metadata": { "name": "web-old", "namespace": "team" },
+          "spec": { "containers": [{ "name": "web" }] },
+          "status": { "phase": "Running", "startTime": "2026-09-03T01:19:00Z",
+                      "containerStatuses": [{ "ready": true, "restartCount": 0 }] } },
+        { "metadata": { "name": "web-same", "namespace": "team" },
+          "spec": { "containers": [{ "name": "web" }] },
+          "status": { "phase": "Running", "startTime": "2026-09-03T01:20:00Z",
+                      "containerStatuses": [{ "ready": true, "restartCount": 0 }] } },
+        { "metadata": { "name": "web-new", "namespace": "team" },
+          "spec": { "containers": [{ "name": "web" }] },
+          "status": { "phase": "Pending" } }
+    ]})
+}
+
+#[test]
+fn the_drill_in_carries_the_workload_diagnostics_and_each_pods_freshness() {
+    // The four reads, with the CR answering every diagnostic field. The read runs at a
+    // pinned `now` — the ledger's horizon filter is the one clock-bearing projection
+    // (B62), and its seam is `registration_status_with_at`.
+    let kube = FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&single_workload_primary()).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_get(
+            &cr_get("web", "team"),
+            FakeReply::Out(serde_json::to_string(&diagnostic_inner_cr()).unwrap()),
+        )
+        .on_list(
+            &pods_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(serde_json::to_string(&freshness_pods()).unwrap()),
+        )
+        .on_list(
+            &services_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_list(
+            &claims_list("team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        );
+    let out = registration_status_with_at(
+        &kube,
+        "shop-prod",
+        Some("web"),
+        "apps",
+        false,
+        chrono::DateTime::parse_from_rfc3339("2026-09-01T10:06:00+00:00")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    let SelectedWorkload::Read { detail } = status.selected else {
+        panic!("the pick descends")
+    };
+    // The CR facts keep the drill-in's shape, and the diagnostics ride WHOLE: the hold
+    // names the reason and the operator's message; the ledger keeps the in-horizon
+    // entry and drops the month-old one; the recommendation, the public URL and the
+    // rotation boundary are the CR's own.
+    let CrFacts::Found {
+        diagnostics: Some(d),
+        ..
+    } = detail.cr
+    else {
+        panic!("the CR was found with diagnostics")
+    };
+    let hold = d.not_ready.expect("the CR is not Ready");
+    assert_eq!(hold.reason, "EnvSecretMissing");
+    assert!(
+        hold.message.contains("appsecret/token"),
+        "{:?}",
+        hold.message
+    );
+    assert_eq!(d.problems.len(), 1, "{:?}", d.problems);
+    assert_eq!(d.problems[0].reason, "ReconcileFailed");
+    assert_eq!(d.problems[0].count, 3);
+    let reco = d.recommendation.expect("a recommendation");
+    assert_eq!(reco.entries.len(), 1);
+    assert_eq!(reco.entries[0].display_key, "limits.memory");
+    assert_eq!(reco.entries[0].target, "512Mi");
+    assert_eq!(d.public_urls, vec!["https://app.example.com".to_string()]);
+    // The probes the pod actually gets: declared none, exposed 8080 — the readiness
+    // default and, with no liveness, nothing derived.
+    assert_eq!(d.probes.len(), 1, "{:?}", d.probes);
+    assert_eq!(d.probes[0].name, "readiness");
+    assert!(d.probes[0].platform_default);
+    assert_eq!(d.probes[0].port, Some(8080));
+    assert_eq!(
+        d.config_changed_at.as_deref(),
+        Some("2026-09-03T01:20:00+00:00")
+    );
+
+    // Each pod's freshness is the composed read's answer against the CR's own stamp:
+    // old predates the rotation; the same-second start does NOT (the apiserver
+    // truncation is applied to both sides); and the unstamped pod is unknown — never
+    // read as stale.
+    let PodFacts::Listed { pods } = detail.pods else {
+        panic!("the pods answered")
+    };
+    assert_eq!(
+        pods.iter()
+            .map(|p| (p.name.as_deref(), p.config_freshness))
+            .collect::<Vec<_>>(),
+        vec![
+            (Some("web-old"), Some(ConfigFreshness::Old)),
+            (Some("web-same"), Some(ConfigFreshness::Current)),
+            (Some("web-new"), Some(ConfigFreshness::Unknown)),
+        ],
+        "{pods:?}"
+    );
+    assert_eq!(
+        pods.iter()
+            .map(|p| p.started_at.as_deref())
+            .collect::<Vec<_>>(),
+        vec![
+            Some("2026-09-03T01:19:00Z"),
+            Some("2026-09-03T01:20:00Z"),
+            None,
+        ],
+        "each pod's own start stamp rides verbatim for the client's age clock"
+    );
+    kube.assert_all_answered();
+}
+
 #[test]
 fn an_answer_without_the_diagnostic_facts_serializes_without_them() {
     // A readback-shaped answer with every WI-1157 fact absent serializes to the old
@@ -2836,6 +3127,14 @@ fn a_missing_inner_cr_is_typed_missing_and_the_pods_still_answer() {
         .on_list(
             &pods_list("app.kubernetes.io/name=web", "team"),
             FakeReply::Out(serde_json::to_string(&json!({ "items": [running_pod()] })).unwrap()),
+        )
+        .on_list(
+            &services_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_list(
+            &claims_list("team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
         );
     let out = registration_status_with(
         &kube,
@@ -2859,8 +3158,18 @@ fn a_missing_inner_cr_is_typed_missing_and_the_pods_still_answer() {
                 },
                 cr: CrFacts::Missing,
                 pods: PodFacts::Listed {
-                    pods: vec![pod_fact(&running_pod())]
+                    pods: vec![PodFact {
+                        config_freshness: Some(ConfigFreshness::Unknown),
+                        ..pod_fact(&running_pod())
+                    }]
                 },
+                services: Some(ServiceFacts::Listed {
+                    services: Vec::new()
+                }),
+                claims: Some(ClaimFacts::Listed { claims: Vec::new() }),
+                // No CR was read: the bindings question is not asked of an answer that
+                // has no CR — unreported, never an empty list.
+                secret_refs: None,
             }
         }
     );
@@ -2892,6 +3201,14 @@ fn partial_child_facts_survive_a_refused_child_read_either_way() {
         .on_list(
             &pods_list("app.kubernetes.io/name=web", "team"),
             FakeReply::Out(serde_json::to_string(&json!({ "items": [running_pod()] })).unwrap()),
+        )
+        .on_list(
+            &services_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_list(
+            &claims_list("team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
         );
     let out = registration_status_with(
         &refused_cr,
@@ -2917,8 +3234,16 @@ fn partial_child_facts_survive_a_refused_child_read_either_way() {
                     reason: KubeErrorKind::Forbidden
                 },
                 pods: PodFacts::Listed {
-                    pods: vec![pod_fact(&running_pod())]
+                    pods: vec![PodFact {
+                        config_freshness: Some(ConfigFreshness::Unknown),
+                        ..pod_fact(&running_pod())
+                    }]
                 },
+                services: Some(ServiceFacts::Listed {
+                    services: Vec::new()
+                }),
+                claims: Some(ClaimFacts::Listed { claims: Vec::new() }),
+                secret_refs: None,
             }
         }
     );
@@ -2946,6 +3271,14 @@ fn partial_child_facts_survive_a_refused_child_read_either_way() {
                          cannot list resource \"pods\" in the namespace \"team\""
                     .to_string(),
             },
+        )
+        .on_list(
+            &services_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_list(
+            &claims_list("team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
         );
     let out = registration_status_with(
         &refused_pods,
@@ -2971,10 +3304,16 @@ fn partial_child_facts_survive_a_refused_child_read_either_way() {
                     phase: Some("Ready".into()),
                     pin: Some(ImagePin::NotPinned),
                     image: None,
+                    diagnostics: Some(CrDiagnostics::default()),
                 },
                 pods: PodFacts::Failed {
                     reason: KubeErrorKind::Forbidden
                 },
+                services: Some(ServiceFacts::Listed {
+                    services: Vec::new()
+                }),
+                claims: Some(ClaimFacts::Listed { claims: Vec::new() }),
+                secret_refs: Some(Vec::new()),
             }
         }
     );
@@ -3010,6 +3349,14 @@ fn the_drill_in_wire_tags_both_child_outcomes_and_leaks_no_cluster_text() {
         .on_list(
             &pods_list("app.kubernetes.io/name=web", "team"),
             FakeReply::Out(serde_json::to_string(&json!({ "items": [running_pod()] })).unwrap()),
+        )
+        .on_list(
+            &services_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_list(
+            &claims_list("team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
         );
     let out = registration_status_with(
         &kube,
@@ -4003,6 +4350,14 @@ fn an_out_of_project_registration_reads_its_own_diagnostics_read_only_through_a_
                          cannot list resource \"pods\" in the namespace \"team\""
                     .to_string(),
             },
+        )
+        .on_list(
+            &services_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_list(
+            &claims_list("team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
         );
 
     // The visibility that NAMES the registration (`--project shop`): the drill-in is
@@ -4077,6 +4432,10 @@ fn an_out_of_project_registration_reads_its_own_diagnostics_read_only_through_a_
             phase: Some("Ready".into()),
             pin: Some(ImagePin::NotPinned),
             image: None,
+            // The live CR read now always measures the CR's own diagnostics (WI-1159);
+            // this bare fixture writes none of them, so the measured answer is the
+            // all-absent default — not the OLDER answer's shape (None).
+            diagnostics: Some(CrDiagnostics::default()),
         },
         "the CR's own answer survives the pods' denial"
     );
@@ -4095,4 +4454,643 @@ fn an_out_of_project_registration_reads_its_own_diagnostics_read_only_through_a_
         wire.contains("Remedy: give every workload the same spec.environment, then re-sync."),
         "{wire}"
     );
+}
+
+// --- WI-1160: the selected workload's Services, ResourceClaims and secret refs ---------------
+
+/// A Services list payload: one fully-stated Service, one minimal (API defaults apply),
+/// one the list answered without a name (not a row).
+fn services_payload() -> Value {
+    json!({ "items": [
+        { "metadata": { "name": "web" },
+          "spec": { "type": "LoadBalancer", "clusterIP": "10.0.0.9",
+                    "ports": [ { "port": 8080, "protocol": "TCP" },
+                               { "port": 9090, "protocol": "UDP" } ] } },
+        { "metadata": { "name": "web-headless",
+                        "labels": { "app.kubernetes.io/name": "web" } },
+          "spec": {} },
+        { "spec": { "type": "ClusterIP" } }
+    ]})
+}
+
+/// A namespace-wide ResourceClaims payload: three claims THIS inner `web` Application
+/// owns (stated, minimal, and one holding its not-Ready why), a claim owned by another
+/// Application, and one whose owner is not an Application — the last two must not
+/// surface.
+fn claims_payload() -> Value {
+    json!({ "items": [
+        { "metadata": { "name": "web-db",
+                        "uid": "u-db-1",
+                        "ownerReferences": [ { "kind": "Application", "name": "web" } ] },
+          "status": { "provider": "pg", "ready": true,
+                      "conditions": [ { "type": "Scheduled", "status": "True" },
+                                      { "type": "Ready", "status": "True" } ],
+                      "connectionSecretRef": "web-db-conn",
+                      "capacity": { "usedBytes": 5_368_709_120i64, "capacityBytes": 10_737_418_240i64 } } },
+        { "metadata": { "name": "web-cache",
+                        "uid": "u-cache-2",
+                        "ownerReferences": [ { "kind": "Application", "name": "web" } ] },
+          "status": { "instance": "redis-0", "dbnum": 2,
+                      "connectionSecretRef": { "name": "web-cache-secret" } },
+          "spec": { "size": "1Gi" } },
+        { "metadata": { "name": "web-vol",
+                        "uid": "u-vol-3",
+                        "ownerReferences": [ { "kind": "Application", "name": "web" } ] },
+          "status": { "provider": "disk",
+                      "conditions": [ { "type": "Ready", "status": "False",
+                                        "reason": "CapacityBound",
+                                        "message": "waiting on vg capacity; retry token Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1In0.x withheld" },
+                                      { "type": "JetstreamBudget", "status": "True",
+                                        "message": "budget 80% used; reduce consumers" } ] } },
+        { "metadata": { "name": "other-db",
+                        "ownerReferences": [ { "kind": "Application", "name": "other" } ] },
+          "status": { "provider": "pg", "ready": true } },
+        { "metadata": { "name": "orphaned",
+                        "ownerReferences": [ { "kind": "Deployment", "name": "web" } ] },
+          "status": { "provider": "disk" } }
+    ]})
+}
+
+/// The inner CR declaring secret bindings: two in `spec.base/env`, one literal and one
+/// claim ref that are NOT Secret dependencies, one malformed ref, and one binding in a
+/// `prod` environment override.
+fn bindings_inner_cr() -> Value {
+    json!({
+        "apiVersion": "apprafter.io/v1",
+        "kind": "Application",
+        "metadata": { "name": "web", "namespace": "team" },
+        "status": {},
+        "spec": {
+            "base": { "env": {
+                "DATABASE_URL": { "secret": "web-db-conn/url", "value": "CANARY-PLAINTEXT-VALUE" },
+                "CACHE_KEY": { "secret": "web-cache-secret/redis-key" },
+                "PLAIN": "literal, not a secret",
+                "CLAIMED": { "claim": "web-db" },
+                "BROKEN": { "secret": "no-slash-escape" }
+            } },
+            "environments": { "prod": { "env": {
+                "STRIPE_KEY": { "secret": "stripe/secret_key" }
+            } } }
+        }
+    })
+}
+
+#[test]
+fn the_selected_workload_carries_typed_services_claims_and_secret_refs() {
+    let kube = FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&single_workload_primary()).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_get(
+            &cr_get("web", "team"),
+            FakeReply::Out(serde_json::to_string(&bindings_inner_cr()).unwrap()),
+        )
+        .on_list(
+            &pods_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_list(
+            &services_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(serde_json::to_string(&services_payload()).unwrap()),
+        )
+        .on_list(
+            &claims_list("team"),
+            FakeReply::Out(serde_json::to_string(&claims_payload()).unwrap()),
+        )
+        .on_list(
+            &events_list("team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        );
+    let out = registration_status_with(
+        &kube,
+        "shop-prod",
+        Some("web"),
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    let SelectedWorkload::Read { detail } = &status.selected else {
+        panic!("the pick descends")
+    };
+
+    // Services: the cells the CLI's table renders, with the API defaults the cell
+    // applies; the nameless row is dropped, never invented.
+    let ServiceFacts::Listed { services } = detail.services.as_ref().unwrap() else {
+        panic!("the services answered")
+    };
+    assert_eq!(
+        services,
+        &vec![
+            ServiceFact {
+                name: "web".into(),
+                type_: "LoadBalancer".into(),
+                cluster_ip: "10.0.0.9".into(),
+                ports: vec!["8080/TCP".into(), "9090/UDP".into()],
+            },
+            ServiceFact {
+                name: "web-headless".into(),
+                type_: "ClusterIP".into(),
+                cluster_ip: "-".into(),
+                ports: Vec::new(),
+            },
+        ],
+        "{services:?}"
+    );
+
+    // Claims: the namespace-wide list narrowed to the claims THIS Application owns,
+    // provider/ready/scheduled as separate facts, the connection Secret's NAME only,
+    // backing and size the CLI's cell rules moved whole.
+    let ClaimFacts::Listed { claims } = detail.claims.as_ref().unwrap() else {
+        panic!("the claims answered")
+    };
+    assert_eq!(
+        claims,
+        &vec![
+            ResourceClaimFact {
+                name: "web-db".into(),
+                provider: Some("pg".into()),
+                ready: Some(true),
+                scheduled: true,
+                not_ready: None,
+                advisories: Vec::new(),
+                // The Events read answered empty: no timeout facts, never a guess.
+                reconcile_timeout: None,
+                secret_ref: Some("web-db-conn".into()),
+                backing: None,
+                size: Some("5.0 GB / 10 GB (50%)".into()),
+            },
+            ResourceClaimFact {
+                name: "web-cache".into(),
+                provider: None,
+                // No `status.ready` written: UNAVAILABLE — never a measured false.
+                ready: None,
+                scheduled: false,
+                not_ready: None,
+                advisories: Vec::new(),
+                reconcile_timeout: None,
+                secret_ref: Some("web-cache-secret".into()),
+                backing: Some("redis-0 (db 2)".into()),
+                size: None,
+            },
+            ResourceClaimFact {
+                name: "web-vol".into(),
+                provider: Some("disk".into()),
+                ready: None,
+                scheduled: false,
+                // The CLI's richer why, redacted at this boundary — the token shape is
+                // consumed, the reason rides.
+                not_ready: Some(ClaimNotReady {
+                    reason: "CapacityBound".into(),
+                    message: "waiting on vg capacity; retry token Bearer [redacted] withheld"
+                        .into(),
+                }),
+                // The other FIRING condition rides as its own advisory, redacted.
+                advisories: vec![ClaimAdvisory {
+                    type_: "JetstreamBudget".into(),
+                    message: "budget 80% used; reduce consumers".into(),
+                }],
+                reconcile_timeout: None,
+                secret_ref: None,
+                backing: None,
+                size: None,
+            },
+        ],
+        "{claims:?}"
+    );
+
+    // Secret refs: names and scope from the ALREADY-READ CR, in the CLI parser's own
+    // order for one Application — the global (namespace, secret, app, env) sort
+    // resolves to (secret, env) here; the literal, the claim ref and the malformed ref
+    // are not Secret dependencies and do not appear.
+    assert_eq!(
+        detail.secret_refs.as_ref().unwrap(),
+        &vec![
+            SecretRefFact {
+                env: "STRIPE_KEY".into(),
+                secret: "stripe".into(),
+                key: "secret_key".into(),
+                scope: "prod".into(),
+            },
+            SecretRefFact {
+                env: "CACHE_KEY".into(),
+                secret: "web-cache-secret".into(),
+                key: "redis-key".into(),
+                scope: "base".into(),
+            },
+            SecretRefFact {
+                env: "DATABASE_URL".into(),
+                secret: "web-db-conn".into(),
+                key: "url".into(),
+                scope: "base".into(),
+            },
+        ],
+        "{:?}",
+        detail.secret_refs
+    );
+
+    // The names cross IPC, a VALUE never does: the fixture CR itself carries a literal
+    // value marker beside a binding (synthetic, admission-ignored), and the WHOLE
+    // answer's serialized bytes hold the names/key/scope but never that marker — the
+    // projection reads the `secret:` ref and nothing else. And no Secret is ever
+    // fetched: no argv of this read names the secrets resource at all.
+    let wire = serde_json::to_string(&status).unwrap();
+    assert!(wire.contains("\"secretRefs\""), "{wire}");
+    assert!(wire.contains("DATABASE_URL"), "{wire}");
+    assert!(wire.contains("web-db-conn"), "{wire}");
+    assert!(!wire.contains("CANARY-PLAINTEXT-VALUE"), "a value marker crossed: {wire}");
+    assert!(
+        !kube
+            .calls()
+            .iter()
+            .any(|argv| argv.iter().any(|arg| arg.to_lowercase().contains("secret"))),
+        "a Secret read was made: {:?}",
+        kube.calls()
+    );
+
+    // The Services read asked the workload's OWN selector, and the claims read asked the
+    // group-qualified resource namespace-wide, then — claims existing — the Events LIST
+    // once: the exact argv, no host probes, no Secret reads: seven reads in all.
+    assert_eq!(
+        kube.calls(),
+        vec![
+            named_get_argv("shop-prod"),
+            REGISTRATIONS_MANAGED.args(),
+            cr_get_argv("web", "team"),
+            pods_list("app.kubernetes.io/name=web", "team").args(),
+            services_list("app.kubernetes.io/name=web", "team").args(),
+            claims_list("team").args(),
+            events_list("team").args(),
+        ]
+    );
+    kube.assert_all_answered();
+}
+
+#[test]
+fn a_denied_services_or_claims_read_is_a_typed_child_failure_that_keeps_every_other_fact()
+{
+    // Both new reads are refused; the CR and the pods answer. Every fact stands: the
+    // registration's, the CR's (diagnostics), the pods', and the secret refs projected
+    // from the ALREADY-READ CR — the denials are the children's own typed arms, never
+    // an all-or-nothing discard.
+    let denied = FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&single_workload_primary()).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_get(
+            &cr_get("web", "team"),
+            FakeReply::Out(serde_json::to_string(&bindings_inner_cr()).unwrap()),
+        )
+        .on_list(
+            &pods_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_list(
+            &services_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Fail {
+                exit: 1,
+                stderr: "Error from server (Forbidden): services is forbidden: User \
+                         \"golden\" cannot list resource \"services\" in the namespace \
+                         \"team\""
+                    .to_string(),
+            },
+        )
+        .on_list(
+            &claims_list("team"),
+            FakeReply::Fail {
+                exit: 1,
+                stderr: "Error from server (Forbidden): resourceclaims.apprafter.io is \
+                         forbidden: User \"golden\" cannot list resource \
+                         \"resourceclaims\" in the namespace \"team\""
+                    .to_string(),
+            },
+        );
+    let out = registration_status_with(
+        &denied,
+        "shop-prod",
+        Some("web"),
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    let SelectedWorkload::Read { detail } = &status.selected else {
+        panic!("the pick descends")
+    };
+    assert_eq!(
+        detail.services,
+        Some(ServiceFacts::Failed {
+            reason: KubeErrorKind::Forbidden
+        }),
+        "the denied Services list is the typed refusal"
+    );
+    assert_eq!(
+        detail.claims,
+        Some(ClaimFacts::Failed {
+            reason: KubeErrorKind::Forbidden
+        }),
+        "the denied claims list is the typed refusal"
+    );
+    assert_eq!(
+        detail.pods,
+        PodFacts::Listed { pods: Vec::new() },
+        "the answered pods read rides"
+    );
+    assert!(
+        matches!(detail.cr, CrFacts::Found { .. }),
+        "the answered CR rides"
+    );
+    assert_eq!(
+        detail.secret_refs.as_ref().map(Vec::len),
+        Some(3),
+        "the CR's own bindings survive both denials"
+    );
+    // And none of the refusals' text crosses the wire.
+    let wire = serde_json::to_string(&status).unwrap();
+    assert!(!wire.contains("cannot list resource"), "{wire}");
+    assert!(!wire.contains("Error from server"), "{wire}");
+    denied.assert_all_answered();
+}
+
+#[test]
+fn claim_backing_and_size_cells_keep_the_clis_arms() {
+    // Backing: the PVC arm, the jetstream stream count (with its dynamic split), the
+    // measured `no streams`, and nothing when no backend is named.
+    assert_eq!(
+        claim_backing_cell(&json!({ "status": { "volumeClaimRef": "pvc-web-db" } })),
+        Some("pvc/pvc-web-db".into())
+    );
+    assert_eq!(
+        claim_backing_cell(&json!({ "status": {
+            "streams": { "declared": ["a", "b"], "dynamic": ["c"] } } })),
+        Some("3 streams (1 dynamic)".into())
+    );
+    assert_eq!(
+        claim_backing_cell(&json!({ "status": { "streams": {} } })),
+        Some("no streams".into()),
+        "the empty inventory is the MEASURED answer, not a dash"
+    );
+    assert_eq!(claim_backing_cell(&json!({ "status": {} })), None);
+    // Size: the host-disk label leads with the requested size; pg's bytes; redis's key
+    // count; unmeasured stays None.
+    assert_eq!(
+        claim_size_cell(&json!({
+            "spec": { "size": "1Gi" },
+            "status": { "capacity": { "usedBytes": 107_374_182,
+                                      "capacityBytes": 1_073_741_824,
+                                      "scope": "host" } } })),
+        Some("1Gi · host disk 10% full".into())
+    );
+    assert_eq!(
+        claim_size_cell(&json!({ "status": { "size": { "bytes": 2_147_483_648i64 } } })),
+        Some("2.0 GB".into())
+    );
+    assert_eq!(
+        claim_size_cell(&json!({ "status": { "size": { "keys": 42 } } })),
+        Some("42 keys".into())
+    );
+    assert_eq!(claim_size_cell(&json!({ "status": {} })), None);
+}
+
+#[test]
+fn the_owner_filter_drops_every_claim_this_application_does_not_own() {
+    // The namespace-wide list narrowed client-side: a foreign Application's claim and a
+    // non-Application owner are not this workload's claims, in the pure projection too.
+    let claims = resource_claim_facts(claims_payload().get("items").unwrap().as_array().unwrap(), "web");
+    assert_eq!(
+        claims.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        vec!["web-db", "web-cache", "web-vol"]
+    );
+    assert!(resource_claim_facts(&[], "web").is_empty());
+}
+
+#[test]
+fn a_workload_detail_without_the_resource_facts_serializes_as_the_old_bytes() {
+    // The OLDER answer's shape: no services, claims or secretRefs keys on the wire — a
+    // recorded answer predating WI-1160 keeps its bytes, and absence stays absence.
+    let detail = WorkloadDetail {
+        workload: WorkloadRef {
+            namespace: Some("team".into()),
+            name: "web".into(),
+        },
+        cr: CrFacts::Found {
+            phase: Some("Ready".into()),
+            pin: None,
+            image: None,
+            diagnostics: None,
+        },
+        pods: PodFacts::Listed { pods: Vec::new() },
+        services: None,
+        claims: None,
+        secret_refs: None,
+    };
+    let v = serde_json::to_value(&detail).unwrap();
+    for key in ["services", "claims", "secretRefs"] {
+        assert!(v.get(key).is_none(), "{key} must be absent: {v}");
+    }
+}
+
+#[test]
+fn the_claims_carry_the_clis_reconcile_verdicts_and_firing_advisories() {
+    // WI-400's `Reconcile:` line, typed: the ACTIVE timeout (shown; the operator's
+    // remedy), the RESOLVED one (the provisioner wrote the status after the Event —
+    // hidden by the CLI, its own arm here) and the STALE one (an earlier object of
+    // the same name — hidden too). The advisory is the other FIRING condition, its
+    // multiline "; " remedy kept whole for the client to split.
+    let events = json!({ "items": [
+        { "type": "Warning", "reason": "ReconcileTimedOut",
+          "regarding": { "kind": "ResourceClaim", "name": "web-db", "uid": "u-db-1",
+                         "apiVersion": "apprafter.io/v1" },
+          "reportingController": "apprafter-resourceclaim-provisioner",
+          "note": "Reconcile did not finish within 300s",
+          "eventTime": "2026-09-01T09:00:00Z" },
+        { "type": "Warning", "reason": "ReconcileTimedOut",
+          "regarding": { "kind": "ResourceClaim", "name": "web-cache", "uid": "u-cache-2",
+                         "apiVersion": "apprafter.io/v1" },
+          "reportingController": "apprafter-resourceclaim-provisioner",
+          "note": "Reconcile did not finish within 60s",
+          "eventTime": "2026-09-01T09:00:00Z" },
+        { "type": "Warning", "reason": "ReconcileTimedOut",
+          "regarding": { "kind": "ResourceClaim", "name": "web-vol", "uid": "u-OLD",
+                         "apiVersion": "apprafter.io/v1" },
+          "reportingController": "apprafter-resourceclaim-provisioner",
+          "eventTime": "2026-09-01T09:00:00Z" }
+    ]});
+    // The RESOLVED verdict is only claimable from an answer that CARRIED the claim's
+    // managedFields: web-cache's status write under the provisioner's own manager,
+    // whole seconds after the Event.
+    let mut payload = claims_payload();
+    if let Some(items) = payload.pointer_mut("/items").and_then(Value::as_array_mut) {
+        for item in items.iter_mut() {
+            if item.pointer("/metadata/name").and_then(Value::as_str) == Some("web-cache") {
+                item["metadata"]["managedFields"] = json!([
+                    { "manager": "resourceclaim-provisioner", "operation": "Update",
+                      "subresource": "status", "time": "2026-09-01T09:05:00Z" }
+                ]);
+            }
+        }
+    }
+    let kube = FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&single_workload_primary()).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_get(
+            &cr_get("web", "team"),
+            FakeReply::Out(serde_json::to_string(&inner_cr(Some("Ready"))).unwrap()),
+        )
+        .on_list(
+            &pods_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_list(
+            &services_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_list(
+            &claims_list("team"),
+            FakeReply::Out(serde_json::to_string(&payload).unwrap()),
+        )
+        .on_list(
+            &events_list("team"),
+            FakeReply::Out(serde_json::to_string(&events).unwrap()),
+        );
+    let out = registration_status_with(
+        &kube,
+        "shop-prod",
+        Some("web"),
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    let SelectedWorkload::Read { detail } = &status.selected else {
+        panic!("the pick descends")
+    };
+    let Some(ClaimFacts::Listed { claims }) = &detail.claims else {
+        panic!("the claims answered")
+    };
+    assert_eq!(
+        claims.iter().map(|c| (&c.name, &c.reconcile_timeout)).collect::<Vec<_>>(),
+        vec![
+            (
+                &"web-db".to_string(),
+                &Some(ReconcileTimeoutFact::Active {
+                    at: "2026-09-01T09:00:00+00:00".to_string(),
+                    deadline_secs: Some(300),
+                }),
+            ),
+            (
+                &"web-cache".to_string(),
+                &Some(ReconcileTimeoutFact::Resolved),
+            ),
+            (&"web-vol".to_string(), &Some(ReconcileTimeoutFact::Stale)),
+        ],
+        "the three verdicts, exactly the CLI's extraction: {claims:?}"
+    );
+    // The advisory's multiline remedy rides WHOLE (the client splits at "; ").
+    let web_vol = claims.iter().find(|c| c.name == "web-vol").unwrap();
+    assert_eq!(
+        web_vol.advisories,
+        vec![ClaimAdvisory {
+            type_: "JetstreamBudget".into(),
+            message: "budget 80% used; reduce consumers".into(),
+        }],
+        "{:?}",
+        web_vol.advisories
+    );
+    kube.assert_all_answered();
+}
+
+#[test]
+fn a_refused_events_read_is_no_timeout_facts_and_never_a_claims_failure() {
+    // The CLI's own tolerance: the Events read is context, and failing it must not
+    // cost the claims their facts (and must not warn). Every claim's timeout is
+    // simply absent — never read as resolved, never as active.
+    let kube = FakeKube::new()
+        .on_get(
+            &named_get("shop-prod"),
+            FakeReply::Out(serde_json::to_string(&single_workload_primary()).unwrap()),
+        )
+        .on_list(
+            &REGISTRATIONS_MANAGED,
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_get(
+            &cr_get("web", "team"),
+            FakeReply::Out(serde_json::to_string(&inner_cr(Some("Ready"))).unwrap()),
+        )
+        .on_list(
+            &pods_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_list(
+            &services_list("app.kubernetes.io/name=web", "team"),
+            FakeReply::Out(r#"{"items": []}"#.to_string()),
+        )
+        .on_list(
+            &claims_list("team"),
+            FakeReply::Out(serde_json::to_string(&claims_payload()).unwrap()),
+        )
+        .on_list(
+            &events_list("team"),
+            FakeReply::Fail {
+                exit: 1,
+                stderr: "Error from server (Forbidden): events.events.k8s.io is forbidden: \
+                         User \"golden\" cannot list resource \"events\" in the namespace \"team\""
+                    .to_string(),
+            },
+        );
+    let out = registration_status_with(
+        &kube,
+        "shop-prod",
+        Some("web"),
+        "apps",
+        false,
+        &CancellationToken::new(),
+    )
+    .expect("the read");
+    let NamedRegistration::Found { status } = out else {
+        panic!("the registration is there")
+    };
+    let SelectedWorkload::Read { detail } = &status.selected else {
+        panic!("the pick descends")
+    };
+    let Some(ClaimFacts::Listed { claims }) = &detail.claims else {
+        panic!("the claims answered")
+    };
+    assert_eq!(claims.len(), 3);
+    assert!(
+        claims
+            .iter()
+            .all(|c| c.reconcile_timeout.is_none()),
+        "no timeout facts: {claims:?}"
+    );
+    // The claims facts themselves all stand.
+    assert_eq!(claims[0].provider.as_deref(), Some("pg"));
+    assert_eq!(claims[0].secret_ref.as_deref(), Some("web-db-conn"));
+    kube.assert_all_answered();
 }

@@ -2241,75 +2241,20 @@ pub(crate) fn apprafter_cr_advisory_lines(
 /// them, because "where does this answer?" is what the reader came for and
 /// the advisories qualify a thing they must already be able to see.
 ///
-/// **Read from `status.lastAppliedSpec` first, falling back to `spec`.**
-/// The stamped baseline is the last spec the operator successfully
-/// rendered and applied, so during a gated migration it is what is
-/// actually serving while `spec` is what is waiting for approval.
-///
-/// It is the **raw** spec, not a flattened one — `with_stamped_baseline`
-/// stamps `app.spec` verbatim — so it carries `base` and `environments`
-/// and the per-environment override still has to be folded on here. An
-/// earlier version of this read `status.lastAppliedSpec.expose` as though
-/// the operator stamped an effective spec; that path never resolved, so an
-/// application whose environment overrides its hostname was shown the base
-/// one, and the test asserting otherwise was built on a shape that does
-/// not occur.
-///
-/// The fold mirrors `operator-rendering::merge_expose` (2.16c):
-/// subfield-level override-wins, with unset override fields inheriting
-/// base. Only `network` and `hostname` are read here, so only those two
-/// are folded — `port` and `tls` participate in the operator's merge but
-/// `tls` is read straight from the winning layer below.
-///
-/// `hostname` is `string | [...string]` in the schema (the 2.6b OneOrMany
-/// union), so both shapes are read. A `public` app with no hostname renders
-/// nothing: the operator does not emit an HTTPRoute for one either, and the
-/// admission webhook refuses it — inventing a URL for it would be the only
-/// place in the product claiming it is reachable.
+/// The projection is the core's ([`apprafter_core::apps::public_urls`], WI-1159) — the
+/// `status.lastAppliedSpec`-first read, the subfield override-wins expose fold
+/// (`operator-rendering::merge_expose`), the OneOrMany hostname shapes and the
+/// Gateway-default TLS scheme — moved beside the diagnostics so Desktop renders the
+/// same URLs; this CLI owns only the line's words. The history the projection keeps:
+/// an earlier version read `status.lastAppliedSpec.expose` as though the operator
+/// stamped an effective spec — that path never resolved, an application whose
+/// environment overrides its hostname was shown the base one, and the test asserting
+/// otherwise was built on a shape that does not occur.
 pub(crate) fn public_endpoint_line(cr: &Value) -> Option<String> {
-    let root = cr
-        .pointer("/status/lastAppliedSpec")
-        .filter(|v| v.is_object())
-        .or_else(|| cr.pointer("/spec"))?;
-    let base = root.pointer("/base/expose");
-    // The environment the operator selected, not one this command picks.
-    let env_expose = cr
-        .pointer("/status/environment")
-        .or_else(|| root.get("environment"))
-        .and_then(Value::as_str)
-        .and_then(|env| root.pointer(&format!("/environments/{env}/expose")));
-    // Subfield override-wins; an unset override field inherits base.
-    let pick = |key: &str| -> Option<Value> {
-        env_expose
-            .and_then(|e| e.get(key))
-            .or_else(|| base.and_then(|b| b.get(key)))
-            .cloned()
-    };
-    if base.is_none() && env_expose.is_none() {
+    let urls = apprafter_core::apps::public_urls(cr);
+    if urls.is_empty() {
         return None;
     }
-    if pick("network")?.as_str()? != "public" {
-        return None;
-    }
-    let raw = pick("hostname")?;
-    let raw = &raw;
-    let hosts: Vec<&str> = match raw {
-        Value::String(s) => vec![s.as_str()],
-        Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
-        _ => return None,
-    };
-    let hosts: Vec<&str> = hosts.into_iter().filter(|h| !h.is_empty()).collect();
-    if hosts.is_empty() {
-        return None;
-    }
-    // `tls` absent is not "no TLS": the platform terminates TLS on the
-    // Gateway by default, and printing `http://` for a site that answers on
-    // https would send the reader to a redirect and read as a misconfiguration.
-    let scheme = match pick("tls").as_ref().and_then(Value::as_bool) {
-        Some(false) => "http",
-        _ => "https",
-    };
-    let urls: Vec<String> = hosts.iter().map(|h| format!("{scheme}://{h}")).collect();
     Some(format!("Public URL:      {}", urls.join(", ")))
 }
 
@@ -2355,137 +2300,52 @@ fn humanize_seconds(total: i64) -> String {
 /// the TCP readiness probe an exposed workload gets when it declares none,
 /// and `(derived)` marks the startup probe a declared liveness produces.
 ///
+/// The resolution is the core's ([`apprafter_core::apps::probe_facts`], WI-1159) — the
+/// same `status.lastAppliedSpec`-first read, the same per-probe per-field merge the
+/// operator performs, the same renderer constants — moved beside the diagnostics so
+/// Desktop renders the same settings; this CLI owns only the line's words.
+///
 /// Reads `status.lastAppliedSpec` first and falls back to `spec`, for the
 /// same reason [`public_endpoint_line`] does: during a gated migration the
 /// stamped baseline is what is actually serving while `spec` is what is
 /// waiting for approval.
 pub(crate) fn format_probes_line(cr: &Value) -> Option<String> {
-    // MUST match `operator-rendering/src/probes.rs`. Pinned by
-    // `the_cli_probe_defaults_match_the_renderers` below — if that test
-    // fails, the operator moved and this did not.
-    const DEFAULT_PERIOD: i64 = 10;
-    const DERIVED_STARTUP_PERIOD: i64 = 5;
-    const DEFAULT_FAILURE_THRESHOLD: i64 = 3;
-    const DERIVED_STARTUP_FAILURE_THRESHOLD: i64 = 60;
-
-    let root = cr
-        .pointer("/status/lastAppliedSpec")
-        .filter(|v| v.is_object())
-        .or_else(|| cr.pointer("/spec"))?;
-    let base = root.pointer("/base");
-    // The environment the operator selected, not one this command picks.
-    let env_scope = cr
-        .pointer("/status/environment")
-        .or_else(|| root.get("environment"))
-        .and_then(Value::as_str)
-        .and_then(|env| root.pointer(&format!("/environments/{env}")));
-
-    let port = env_scope
-        .and_then(|s| s.pointer("/expose/port"))
-        .or_else(|| base.and_then(|b| b.pointer("/expose/port")))
-        .and_then(Value::as_i64);
-
-    // Per-probe, per-field override-wins — the same merge `merge_probes`
-    // performs in the operator. A wholesale pick would report a path the pod
-    // does not have whenever an environment tunes one number.
-    let merged = |name: &str| -> Option<Value> {
-        let b = base.and_then(|b| b.pointer(&format!("/probes/{name}")));
-        let o = env_scope.and_then(|s| s.pointer(&format!("/probes/{name}")));
-        match (b, o) {
-            (None, None) => None,
-            (Some(v), None) | (None, Some(v)) => Some(v.clone()),
-            (Some(b), Some(o)) => {
-                let mut m = b.as_object()?.clone();
-                for (k, v) in o.as_object()? {
-                    m.insert(k.clone(), v.clone());
-                }
-                Some(Value::Object(m))
+    // The CLI's failure-budget words: exact, never rounded — unlike
+    // `cli_core::timefmt::humanise_relative`, which exists to PLACE an event and
+    // happily calls 90 seconds "2 minutes". This number is a budget someone is about
+    // to compare against their own application's boot time, so `1m30s` has to mean
+    // ninety seconds.
+    let parts: Vec<String> = apprafter_core::apps::probe_facts(cr)
+        .into_iter()
+        .filter_map(|p| {
+            if p.disabled {
+                return Some(format!("{} disabled", p.name));
             }
-        }
-    };
-
-    // One segment for a probe that will render, given its resolved port.
-    //
-    // `forced` is `Some` ONLY for the derived startup probe, which takes the
-    // liveness probe's TARGET but neither of its two numbers — the renderer
-    // deliberately does not inherit them there (a liveness period answers how
-    // fast a hang is caught, not how long a start is tolerated), so reading
-    // them off the liveness probe here would report numbers the pod does not
-    // carry.
-    //
-    // The failure budget is shown only when it is NOT Kubernetes' universal
-    // 3, and that rule is the whole reason this renders at all. A derived
-    // startup probe is `5s × 60` — five minutes to boot — and printing only
-    // the period made the line read as five SECONDS of startup budget, which
-    // is how it was read on a real deployment. Three is the number a reader
-    // already assumes; sixty is the one nothing else in the system tells them.
-    let segment =
-        |name: &str, p: &Value, forced: Option<(i64, i64)>, suffix: &str| -> Option<String> {
-            let probe_port = p.get("port").and_then(Value::as_i64).or(port)?;
-            let target = match p.get("path").and_then(Value::as_str) {
+            let probe_port = p.port?;
+            let target = match p.http_path.as_deref() {
                 Some(path) => format!("http {path}:{probe_port}"),
                 None => format!("tcp :{probe_port}"),
             };
-            let (period, threshold) = match forced {
-                Some(pair) => pair,
-                None => (
-                    p.get("periodSeconds")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(DEFAULT_PERIOD),
-                    p.get("failureThreshold")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(DEFAULT_FAILURE_THRESHOLD),
-                ),
-            };
-            let budget = if threshold == DEFAULT_FAILURE_THRESHOLD {
+            let period = p.period_seconds?;
+            let threshold = p.failure_threshold?;
+            let budget = if threshold == apprafter_core::apps::PROBE_DEFAULT_FAILURE_THRESHOLD {
                 String::new()
             } else {
                 format!(", up to {}", humanize_seconds(period * threshold))
             };
-            Some(format!("{name} {target} every {period}s{budget}{suffix}"))
-        };
-    let enabled = |p: &Value| p.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-
-    let mut parts: Vec<String> = Vec::new();
-
-    let liveness = merged("liveness");
-    for (name, declared) in [
-        ("liveness", liveness.clone()),
-        ("readiness", merged("readiness")),
-    ] {
-        match declared {
-            Some(p) if !enabled(&p) => parts.push(format!("{name} disabled")),
-            Some(p) => parts.extend(segment(name, &p, None, "")),
-            // Only readiness has a platform default to fall back to.
-            None if name == "readiness" => {
-                if let Some(port) = port {
-                    parts.push(format!(
-                        "readiness tcp :{port} every {DEFAULT_PERIOD}s (default)"
-                    ));
-                }
-            }
-            None => {}
-        }
-    }
-
-    match merged("startup") {
-        Some(p) if !enabled(&p) => parts.push("startup disabled".to_string()),
-        Some(p) => parts.extend(segment("startup", &p, None, "")),
-        None => {
-            // Derived from a declared, ENABLED liveness — the same condition
-            // `resolve_probes` applies, so this line cannot claim a probe the
-            // pod does not carry.
-            if let Some(l) = liveness.filter(enabled) {
-                parts.extend(segment(
-                    "startup",
-                    &l,
-                    Some((DERIVED_STARTUP_PERIOD, DERIVED_STARTUP_FAILURE_THRESHOLD)),
-                    " (derived)",
-                ));
-            }
-        }
-    }
-
+            let suffix = if p.platform_default {
+                " (default)"
+            } else if p.derived {
+                " (derived)"
+            } else {
+                ""
+            };
+            Some(format!(
+                "{} {target} every {period}s{budget}{suffix}",
+                p.name
+            ))
+        })
+        .collect();
     if parts.is_empty() {
         return None;
     }
@@ -2798,59 +2658,11 @@ fn summarise_pod(pod: &Value, now: &chrono::DateTime<chrono::Utc>) -> PodSummary
     }
 }
 
-/// Whether a pod started BEFORE the application's resolved configuration
-/// last changed — i.e. it is running an older set of secret values
-/// (2.22c / D6).
-///
-/// This is the whole drift mechanism, and it needs no marker on the pod.
-/// An environment variable sourced from a Secret is resolved once when the
-/// kubelet starts the container and is never re-read, so "started before the
-/// config changed" is exactly "running the previous configuration".
-///
-/// Deliberately conservative: an unparseable or absent timestamp on either
-/// side reports NOT stale. A false "your pods are stale" teaches the reader
-/// to ignore the column, which costs more than the occasional miss.
-///
-/// # The two sides do not have the same resolution
-///
-/// COMPARED AT WHOLE SECONDS, ON PURPOSE. `pod.status.startTime` is a
-/// Kubernetes `metav1.Time`, which serialises RFC3339 TRUNCATED TO SECONDS —
-/// `2026-09-03T01:18:29Z`. The operator's `changedAt` is
-/// `Utc::now().to_rfc3339()`, which carries nanoseconds —
-/// `2026-09-03T01:18:29.943066898+00:00`. A plain `<` between them therefore
-/// says "the pod is older" for every pod that started in the SAME SECOND as
-/// the change, because the pod's fractional part was thrown away by the
-/// apiserver and reads as `.000000000`.
-///
-/// That is not a corner case. On a first deployment the operator applies the
-/// Deployment and stamps the digest in the same reconcile, so the pod is
-/// created in that same second — and every freshly deployed application
-/// displayed `← old config` and the "still serving the previous values" note
-/// immediately, having changed nothing. Measured: startTime
-/// `01:18:29Z` against changedAt `01:18:29.943066898+00:00`, on a pod seven
-/// seconds old.
-///
-/// Truncating both sides to the resolution the apiserver actually provides
-/// costs at most one second of sensitivity — a change and a pod start inside
-/// the same second read as not-stale — and that is the direction this function
-/// already commits to above.
-///
-/// Found by the negative control in `e2e/env-and-secrets-walk.sh`, which
-/// exists only because two independent reviewers refused to accept a
-/// positive-only assertion for this flag.
+/// The same rule the core carries ([`apprafter_core::apps::pod_predates_config_change`],
+/// moved verbatim beside the pod facts both clients project): the CLI renders its
+/// `← old config` flag from it, Desktop its typed freshness, one comparison.
 pub(crate) fn pod_is_stale(started_at: Option<&str>, changed_at: Option<&str>) -> bool {
-    let (Some(started), Some(changed)) = (started_at, changed_at) else {
-        return false;
-    };
-    let (Ok(started), Ok(changed)) = (
-        chrono::DateTime::parse_from_rfc3339(started),
-        chrono::DateTime::parse_from_rfc3339(changed),
-    ) else {
-        return false;
-    };
-    // `timestamp()` is whole seconds since the epoch — the truncation the
-    // apiserver has already applied to one side, applied to both.
-    started.timestamp() < changed.timestamp()
+    apprafter_core::apps::pod_predates_config_change(started_at, changed_at)
 }
 
 /// Pure helper — format a duration from `since` to `now` using
@@ -2858,35 +2670,12 @@ pub(crate) fn pod_is_stale(started_at: Option<&str>, changed_at: Option<&str>) -
 /// hour, `<h>h<m>m` under a day, `<d>d<h>h` beyond. Returns
 /// the original timestamp string when parsing fails (defensive
 /// against Argo CD shape drift).
+///
+/// The rule is the core's ([`apprafter_core::apps::format_pod_age`]), moved beside the
+/// pod facts so `app status`, the problem ledger's ages and Desktop's pod ages read one
+/// copy; the words and the parse-failure echo are unchanged.
 pub(crate) fn format_pod_age(timestamp: &str, now: &chrono::DateTime<chrono::Utc>) -> String {
-    let Ok(t) = chrono::DateTime::parse_from_rfc3339(timestamp) else {
-        return timestamp.to_string();
-    };
-    let secs = now
-        .signed_duration_since(t.with_timezone(&chrono::Utc))
-        .num_seconds()
-        .max(0);
-    if secs < 60 {
-        format!("{secs}s")
-    } else if secs < 3600 {
-        format!("{}m", secs / 60)
-    } else if secs < 86400 {
-        let h = secs / 3600;
-        let m = (secs % 3600) / 60;
-        if m == 0 {
-            format!("{h}h")
-        } else {
-            format!("{h}h{m}m")
-        }
-    } else {
-        let d = secs / 86400;
-        let h = (secs % 86400) / 3600;
-        if h == 0 {
-            format!("{d}d")
-        } else {
-            format!("{d}d{h}h")
-        }
-    }
+    apprafter_core::apps::format_pod_age(timestamp, now)
 }
 
 /// Pure helper — extract `status.resources[]` entries from the
@@ -6591,29 +6380,23 @@ const PROBLEM_LIVE_SECS: i64 = 20 * 60;
 /// operator sets carries a message written to be read, and a status command
 /// that shows a failure's NAME while withholding its EXPLANATION is the defect
 /// D7 describes, whatever the reason happens to be.
+///
+/// The fact is the roll-up's own hold projection
+/// ([`apprafter_core::rollup::held_reconcile`], WI-1159) — the same `Ready`-condition
+/// read `apprafter status` and Desktop render — so no surface can answer "is anything
+/// wrong" differently from another; the message-splitting below stays this CLI's words.
 pub(crate) fn format_not_ready_line(cr: &Value) -> Option<String> {
-    let conds = cr.pointer("/status/conditions")?.as_array()?;
-    let ready = conds
-        .iter()
-        .find(|c| c.get("type").and_then(Value::as_str) == Some("Ready"))?;
-    if ready.get("status").and_then(Value::as_str) == Some("True") {
-        return None;
-    }
-    let message = ready.get("message").and_then(Value::as_str)?;
-    if message.is_empty() {
+    let held = apprafter_core::rollup::held_reconcile(cr)?;
+    if held.message.is_empty() {
         return None;
     }
     // The operator joins per-ref diagnostics with "; " into one line, which is
     // unreadable at three refs. Split it back out, one per line, under a
     // heading that names the reason.
-    let reason = ready
-        .get("reason")
-        .and_then(Value::as_str)
-        .unwrap_or("NotReady");
-    let mut line = format!("  {reason}:");
-    let parts: Vec<&str> = message.split("; ").filter(|p| !p.is_empty()).collect();
+    let mut line = format!("  {}:", held.reason);
+    let parts: Vec<&str> = held.message.split("; ").filter(|p| !p.is_empty()).collect();
     if parts.len() <= 1 {
-        line.push_str(&format!(" {message}"));
+        line.push_str(&format!(" {}", held.message));
     } else {
         for p in parts {
             line.push_str(&format!("\n                   {p}"));
@@ -6697,29 +6480,6 @@ pub(crate) fn format_image_line(cr: &Value, now: &chrono::DateTime<chrono::Utc>)
     Some(line)
 }
 
-/// Render a resource quantity the way that resource is read: memory and
-/// storage in binary units, CPU in millicores or cores.
-///
-/// VPA writes its recommendation as a serialised `resource.Quantity`, and a
-/// computed value serialises WITHOUT a suffix — the reported line was
-/// `limits.memory: 183046954`, which asks the reader to divide by 1024
-/// twice before knowing whether it is large. A declared value like `512Mi`
-/// round-trips unchanged, so the two shapes stop looking like different
-/// kinds of number.
-///
-/// Anything that will not parse is returned verbatim: it is still the only
-/// record of what VPA actually said, and a placeholder would delete it.
-fn render_resource_quantity(resource: &str, raw: &str) -> String {
-    match resource {
-        "cpu" => cli_core::quantity::parse_millicores(raw)
-            .map(cli_core::quantity::humanise_millicores)
-            .unwrap_or_else(|| raw.to_string()),
-        _ => cli_core::quantity::parse_bytes(raw)
-            .map(cli_core::quantity::humanise_bytes)
-            .unwrap_or_else(|| raw.to_string()),
-    }
-}
-
 /// Pure helper — format the VPA recommendation line from
 /// `Application.status.recommendedResources` for display in `app status`.
 ///
@@ -6730,60 +6490,32 @@ fn render_resource_quantity(resource: &str, raw: &str) -> String {
 /// in effect), the line appends a `· uncapped <v> — raise limits.memory`
 /// hint. When `notApplied` is present (recommendation recorded but the
 /// updater was told not to apply it), the reason is appended.
+///
+/// The projection is the core's ([`apprafter_core::apps::recommendation_facts`],
+/// WI-1159) — the same per-resource rendering (`cli_core::quantity`, memory and
+/// storage in binary units, CPU in millicores or cores, unparseable verbatim) — moved
+/// beside the diagnostics so Desktop renders the same values; this CLI owns only the
+/// line's words.
 pub(crate) fn format_recommendation_line(cr: &Value) -> Option<String> {
-    let reco = cr.pointer("/status/recommendedResources")?;
-    let target = reco.pointer("/recommendation/target")?;
-
-    // Collect resource entries from the `target` object.
-    let target_obj = target.as_object()?;
-
-    let uncapped = reco.pointer("/recommendation/uncappedTarget");
-    let not_applied = reco.get("notApplied").and_then(Value::as_str);
-
+    let fact = apprafter_core::apps::recommendation_facts(cr)?;
     let mut parts: Vec<String> = Vec::new();
-    for (resource, value) in target_obj {
-        let target_val = value.as_str().unwrap_or("?");
-
-        // Build the base entry: "limits.memory: 512Mi"
-        let display_key = match resource.as_str() {
-            "memory" => "limits.memory".to_string(),
-            "cpu" => "limits.cpu".to_string(),
-            other => other.to_string(),
-        };
-        let mut entry = format!(
-            "{display_key}: {}",
-            render_resource_quantity(resource, target_val)
-        );
-
-        // Append uncapped hint when it differs from the capped target.
-        if let Some(uncapped_val) = uncapped
-            .and_then(|u| u.get(resource))
-            .and_then(Value::as_str)
-        {
-            if uncapped_val != target_val {
-                // Name THIS resource. The hint used to say
-                // `resources.limits.memory` for every entry, so a capped CPU
-                // recommendation told the reader to raise a memory limit.
-                entry.push_str(&format!(
-                    " · uncapped {} — raise `resources.{display_key}`",
-                    render_resource_quantity(resource, uncapped_val)
-                ));
-            }
+    for entry in &fact.entries {
+        let mut part = format!("{}: {}", entry.display_key, entry.target);
+        if let Some(uncapped) = &entry.uncapped {
+            // Name THIS resource. The hint used to say
+            // `resources.limits.memory` for every entry, so a capped CPU
+            // recommendation told the reader to raise a memory limit.
+            part.push_str(&format!(
+                " · uncapped {uncapped} — raise `resources.{}`",
+                entry.display_key
+            ));
         }
-
-        parts.push(entry);
+        parts.push(part);
     }
-
-    if parts.is_empty() {
-        return None;
-    }
-
     let mut line = format!("  VPA reco:      {}", parts.join(", "));
-
-    if let Some(reason) = not_applied {
+    if let Some(reason) = &fact.not_applied {
         line.push_str(&format!(" · not applied — {reason}"));
     }
-
     Some(line)
 }
 

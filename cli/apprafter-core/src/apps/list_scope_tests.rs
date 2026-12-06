@@ -91,7 +91,8 @@ fn demo_kube() -> FakeKube {
         );
     }
     // The managed bundles' child reads: the inner CR is absent (a plain answer the
-    // facts survive) and the pod list is an honest empty.
+    // facts survive), the pod list is an honest empty, and the WI-1160 Services and
+    // claims lists are honest empties too.
     for name in ["web-prod", "api-prod", "ops-prod"] {
         let namespace = format!("{name}-ns");
         kube = kube
@@ -107,6 +108,22 @@ fn demo_kube() -> FakeKube {
                 &crate::kube::KubeList {
                     resource: "pods",
                     selector: &format!("app.kubernetes.io/name={name}"),
+                    scope: KubeScope::Namespace(&namespace),
+                },
+                FakeReply::Out(empty.clone()),
+            )
+            .on_list(
+                &crate::kube::KubeList {
+                    resource: "services",
+                    selector: &format!("app.kubernetes.io/name={name}"),
+                    scope: KubeScope::Namespace(&namespace),
+                },
+                FakeReply::Out(empty.clone()),
+            )
+            .on_list(
+                &crate::kube::KubeList {
+                    resource: "resourceclaim.apprafter.io",
+                    selector: "",
                     scope: KubeScope::Namespace(&namespace),
                 },
                 FakeReply::Out(empty.clone()),

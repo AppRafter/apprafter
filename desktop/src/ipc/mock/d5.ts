@@ -24,6 +24,7 @@ import { emit } from '@tauri-apps/api/event';
 import type { AddSourceRead } from '../generated/AddSourceRead';
 import type { AppListRow } from '../generated/AppListRow';
 import type { AppRestartScope } from '../generated/AppRestartScope';
+import type { ClaimFacts } from '../generated/ClaimFacts';
 import { CORE_ERROR_CODES } from '../generated/core-errors';
 import { DESKTOP_ERROR_CODES } from '../generated/errors';
 import { INBOX_CHANGED, PULSE_CHANGED } from '../generated/events';
@@ -39,8 +40,10 @@ import type { NotifierInfo } from '../generated/NotifierInfo';
 import type { OpEvent } from '../generated/OpEvent';
 import type { PlanView } from '../generated/PlanView';
 import type { PodFact } from '../generated/PodFact';
+import type { SecretRefFact } from '../generated/SecretRefFact';
 import type { SelectedValidation } from '../generated/SelectedValidation';
 import type { SelectedWorkload } from '../generated/SelectedWorkload';
+import type { ServiceFacts } from '../generated/ServiceFacts';
 import type { SiblingFacts } from '../generated/SiblingFacts';
 import type { StandaloneScaffoldArgs } from '../generated/StandaloneScaffoldArgs';
 import type { JsonValue } from '../generated/serde_json/JsonValue';
@@ -598,8 +601,78 @@ const seedPins = (): Map<string, ImagePin> => {
   return pins;
 };
 
+/** The drill-in's WI-1160 demo facts, per workload name: the Services the operator
+ *  renders, the ResourceClaims the application itself owns, and the secret bindings its
+ *  CR declares — names only, no value anywhere (the demo never fetches a Secret). A
+ *  workload missing from a table answers the measured-empty fact, not absence. */
+const WORKLOAD_SERVICES: Record<string, ServiceFacts> = {
+  web: {
+    kind: 'listed',
+    services: [{ name: 'web', type: 'ClusterIP', clusterIp: '10.43.12.7', ports: ['8080/TCP'] }],
+  },
+  api: {
+    kind: 'listed',
+    services: [{ name: 'api', type: 'ClusterIP', clusterIp: '10.43.9.4', ports: ['9000/TCP'] }],
+  },
+};
+
+const WORKLOAD_CLAIMS: Record<string, ClaimFacts> = {
+  web: {
+    kind: 'listed',
+    claims: [
+      {
+        name: 'web-db',
+        provider: 'pg',
+        ready: true,
+        scheduled: true,
+        notReady: null,
+        advisories: [],
+        reconcileTimeout: null,
+        secretRef: 'web-db-conn',
+        backing: null,
+        size: '5.0 GB / 10 GB (50%)',
+      },
+    ],
+  },
+  api: {
+    kind: 'listed',
+    claims: [
+      {
+        name: 'api-cache',
+        provider: null,
+        ready: null,
+        scheduled: false,
+        notReady: null,
+        advisories: [
+          {
+            type: 'JetstreamBudget',
+            message: 'budget 80% used; reduce consumers',
+          },
+        ],
+        reconcileTimeout: {
+          state: 'active',
+          at: '2026-11-30T09:00:00Z',
+          deadline_secs: 300,
+        },
+        secretRef: null,
+        backing: null,
+        size: null,
+      },
+    ],
+  },
+};
+
+const WORKLOAD_SECRET_REFS: Record<string, SecretRefFact[]> = {
+  web: [{ env: 'DATABASE_URL', secret: 'web-db-conn', key: 'url', scope: 'base' }],
+  api: [
+    { env: 'CACHE_KEY', secret: 'api-cache-secret', key: 'redis-key', scope: 'base' },
+    { env: 'STRIPE_KEY', secret: 'stripe', key: 'secret_key', scope: 'prod' },
+  ],
+};
+
 /** The drill-in's two child reads for one known workload ref (WI-1056's shape). The
- * CR's pin fact is THIS install's live one (WI-1123), never the immutable seed. */
+ * CR's pin fact is THIS install's live one (WI-1123), never the immutable seed. The
+ * WI-1160 resource facts ride beside them, per the demo tables above. */
 const workloadDetail = (
   target: string,
   ref: WorkloadRef,
@@ -617,6 +690,12 @@ const workloadDetail = (
       ...(facts.image !== undefined && { image: facts.image }),
     },
     pods: { kind: 'listed', pods: structuredClone(PODS[ref.name] ?? []) },
+    // An ordinary demo answer: measured rows (or the measured-empty fact), never the
+    // OLDER answer's shape — the fields are what a live read carries now.
+    services:
+      WORKLOAD_SERVICES[ref.name] ?? ({ kind: 'listed', services: [] } satisfies ServiceFacts),
+    claims: WORKLOAD_CLAIMS[ref.name] ?? ({ kind: 'listed', claims: [] } satisfies ClaimFacts),
+    secretRefs: WORKLOAD_SECRET_REFS[ref.name] ?? [],
   };
 };
 
@@ -643,7 +722,8 @@ const registrationAnswer = (
     const extra =
       target === 'prod-eu' ? WIDER_ROWS.find((e) => e.row.name === registration) : undefined;
     const inProject = extra !== undefined && (scope.allProjects || scope.project === extra.project);
-    const visible = extra !== undefined && (extra.project === 'apps' ? scope.allManaged && inProject : inProject);
+    const visible =
+      extra !== undefined && (extra.project === 'apps' ? scope.allManaged && inProject : inProject);
     if (extra === undefined || !visible) return { registration: 'missing' };
     const application =
       extra.managed && extra.row.name !== null ? extra.row.name.replace(/-prod$/, '') : null;

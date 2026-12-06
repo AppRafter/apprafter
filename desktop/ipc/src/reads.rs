@@ -219,8 +219,9 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use apprafter_core::apps::{
-        CrFacts, PodFacts, RegistrationCondition, RegistrationConditions, RegistrationStatus,
-        SelectedWorkload, SiblingFacts, TrackedResourceRow, WorkloadDetail, WorkloadRef,
+        ClaimFacts, ClaimNotReady, CrFacts, PodFacts, RegistrationCondition, RegistrationConditions,
+        RegistrationStatus, ResourceClaimFact, SecretRefFact, SelectedWorkload, ServiceFact,
+        ServiceFacts, SiblingFacts, TrackedResourceRow, WorkloadDetail, WorkloadRef,
     };
     use apprafter_core::cluster::NoClusterWhy;
     use apprafter_core::kube::KubeErrorKind;
@@ -606,10 +607,19 @@ mod tests {
                             phase: Some("Ready".into()),
                             pin: None,
                             image: None,
+                            // The echo's answer predates the diagnostics facts too —
+                            // absent, unavailable, and serialized exactly as the old
+                            // bytes.
+                            diagnostics: None,
                         },
                         pods: PodFacts::Failed {
                             reason: KubeErrorKind::Unreachable,
                         },
+                        // The echo's answer predates the WI-1160 resource facts too —
+                        // absent, unavailable, and serialized exactly as the old bytes.
+                        services: None,
+                        claims: None,
+                        secret_refs: None,
                     },
                 },
             }),
@@ -660,6 +670,164 @@ mod tests {
         assert_eq!(selected["detail"]["pods"]["kind"], json!("failed"), "{v}");
     }
 
+    #[test]
+    fn an_app_status_read_moves_the_workload_resources_whole() {
+        // WI-1160: the drill-in's Services, claims and secret refs cross the SAME
+        // envelope, typed and whole — the wire keys are the generated TS's, and a
+        // measured-empty list stays a measured-empty list.
+        let answer = registration_with_resources();
+        let envelope = LiveRead::<NamedRegistration>::from_app_status(Ok(answer.clone()), 42)
+            .expect("a reached report is the envelope");
+        assert_eq!(envelope.report.as_ref(), Some(&answer), "{envelope:?}");
+        let v = serde_json::to_value(&envelope).unwrap();
+        let detail = &v["report"]["status"]["selected"]["detail"];
+        assert_eq!(
+            detail["services"],
+            json!({ "kind": "listed", "services": [
+                { "name": "web", "type": "LoadBalancer", "clusterIp": "10.0.0.9",
+                  "ports": ["8080/TCP", "9090/UDP"] }
+            ] }),
+            "{v}"
+        );
+        assert_eq!(
+            detail["claims"],
+            json!({ "kind": "listed", "claims": [
+                { "name": "web-db", "provider": "pg", "ready": true, "scheduled": true,
+                  "notReady": { "reason": "CapacityBound", "message": "waiting" },
+                  "advisories": [], "reconcileTimeout": null,
+                  "secretRef": "web-db-conn", "backing": null, "size": null }
+            ] }),
+            "{v}"
+        );
+        assert_eq!(
+            detail["secretRefs"],
+            json!([{ "env": "DATABASE_URL", "secret": "web-db-conn", "key": "url",
+                     "scope": "base" }]),
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn a_missing_cr_read_carries_no_secret_ref_fact_on_the_wire() {
+        // The CR was not there: the Services and claims reads still answer (their own
+        // facts), and the bindings question was not asked — the wire carries NO
+        // secretRefs key, which a renderer must read as unavailable, never as
+        // "no secret bindings".
+        let answer = NamedRegistration::Found {
+            status: Box::new(RegistrationStatus {
+                row: app_row("web-prod"),
+                application: Some("web".into()),
+                workloads: vec![WorkloadRef {
+                    namespace: Some("team".into()),
+                    name: "web".into(),
+                }],
+                operations_eligible: true,
+                siblings: SiblingFacts::Unlabelled,
+                target_revision: None,
+                sync_revision: None,
+                project: None,
+                source_path: None,
+                argo_health: None,
+                conditions: None,
+                history: None,
+                resources: None,
+                selected: SelectedWorkload::Read {
+                    detail: WorkloadDetail {
+                        workload: WorkloadRef {
+                            namespace: Some("team".into()),
+                            name: "web".into(),
+                        },
+                        cr: CrFacts::Missing,
+                        pods: PodFacts::Listed { pods: Vec::new() },
+                        services: Some(ServiceFacts::Listed { services: Vec::new() }),
+                        claims: Some(ClaimFacts::Listed { claims: Vec::new() }),
+                        secret_refs: None,
+                    },
+                },
+            }),
+        };
+        let envelope =
+            LiveRead::<NamedRegistration>::from_app_status(Ok(answer), 42).unwrap();
+        let v = serde_json::to_value(&envelope).unwrap();
+        let detail = &v["report"]["status"]["selected"]["detail"];
+        assert_eq!(detail["services"]["kind"], json!("listed"), "{v}");
+        assert_eq!(detail["claims"]["kind"], json!("listed"), "{v}");
+        assert!(
+            detail.get("secretRefs").is_none(),
+            "no CR, no bindings fact: {v}"
+        );
+    }
+
+    /// The WI-1160 resources at full shape, on one drill-in read.
+    fn registration_with_resources() -> NamedRegistration {
+        NamedRegistration::Found {
+            status: Box::new(RegistrationStatus {
+                row: app_row("web-prod"),
+                application: Some("web".into()),
+                workloads: vec![WorkloadRef {
+                    namespace: Some("team".into()),
+                    name: "web".into(),
+                }],
+                operations_eligible: true,
+                siblings: SiblingFacts::Unlabelled,
+                target_revision: None,
+                sync_revision: None,
+                project: None,
+                source_path: None,
+                argo_health: None,
+                conditions: None,
+                history: None,
+                resources: None,
+                selected: SelectedWorkload::Read {
+                    detail: WorkloadDetail {
+                        workload: WorkloadRef {
+                            namespace: Some("team".into()),
+                            name: "web".into(),
+                        },
+                        cr: CrFacts::Found {
+                            phase: Some("Ready".into()),
+                            pin: None,
+                            image: None,
+                            diagnostics: None,
+                        },
+                        pods: PodFacts::Listed { pods: Vec::new() },
+                        services: Some(ServiceFacts::Listed {
+                            services: vec![ServiceFact {
+                                name: "web".into(),
+                                type_: "LoadBalancer".into(),
+                                cluster_ip: "10.0.0.9".into(),
+                                ports: vec!["8080/TCP".into(), "9090/UDP".into()],
+                            }],
+                        }),
+                        claims: Some(ClaimFacts::Listed {
+                            claims: vec![ResourceClaimFact {
+                                name: "web-db".into(),
+                                provider: Some("pg".into()),
+                                ready: Some(true),
+                                scheduled: true,
+                                not_ready: Some(ClaimNotReady {
+                                    reason: "CapacityBound".into(),
+                                    message: "waiting".into(),
+                                }),
+                                advisories: Vec::new(),
+                                reconcile_timeout: None,
+                                secret_ref: Some("web-db-conn".into()),
+                                backing: None,
+                                size: None,
+                            }],
+                        }),
+                        secret_refs: Some(vec![SecretRefFact {
+                            env: "DATABASE_URL".into(),
+                            secret: "web-db-conn".into(),
+                            key: "url".into(),
+                            scope: "base".into(),
+                        }]),
+                    },
+                },
+            }),
+        }
+    }
+
     /// One registration answer carrying the WI-1157 diagnostics at full shape: the
     /// measured facts (some empty, some populated) beside the populated ones, exactly
     /// what a reached report moves whole.
@@ -670,6 +838,10 @@ mod tests {
                 application: Some("web".into()),
                 workloads: Vec::new(),
                 siblings: SiblingFacts::Unlabelled,
+                // WI-1158's eligibility fact rides every answer now; this fixture's
+                // assertions bind only the WI-1157 diagnostics keys, so the default
+                // `apps` visibility's eligible fact is carried.
+                operations_eligible: true,
                 target_revision: None,
                 sync_revision: None,
                 project: Some("apps".into()),

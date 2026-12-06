@@ -16,4 +16,10 @@ tag?: string,
  * The CR's `status.image.resolved`, verbatim — the resolved image reference
  * (`repo@sha256:…`) the tag last resolved to.
  */
-resolved?: string, };
+resolved?: string, 
+/**
+ * The CR's `status.image.resolvedAt`, verbatim RFC 3339 — when that resolution
+ * happened (WI-1159); the client that renders the age owns its `now`. Absent is
+ * unreported, never invented.
+ */
+resolvedAt?: string, };

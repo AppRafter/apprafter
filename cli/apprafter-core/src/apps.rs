@@ -46,6 +46,17 @@ use crate::error::{CoreError, CoreResult};
 use crate::kube::{kube_error_kind, Kube, KubeErrorKind, KubeGet, KubeList, KubeScope};
 use crate::rollup::{apprafter_app_refs, is_apprafter_workload, CrRef, ARGOCD_NAMESPACE};
 
+// WI-1159: the selected workload's own diagnostics — the safe typed fields behind what
+// `app status` renders for the drill-in's CR and pods, projected from one copy the CLI
+// delegates to (the module doc names what moved and why).
+pub mod diagnostics;
+pub use diagnostics::{
+    config_freshness, cr_diagnostics, format_pod_age, held_reconcile_facts, ledger_problem_facts,
+    pod_predates_config_change, probe_facts, probe_facts_bounded, public_url_facts, public_urls,
+    recommendation_facts, ConfigFreshness, CrDiagnostics, ProbeFact, RecommendationEntry,
+    RecommendationFact, PROBE_DEFAULT_FAILURE_THRESHOLD,
+};
+
 /// The label `app list` filters to by default: a registration made through
 /// `apprafter app add`. Argo CD's `argocd` namespace also holds the platform's own root
 /// Application and every component under it; listing those alongside a developer's apps
@@ -599,7 +610,11 @@ pub fn workload_refs(app: &Value) -> Vec<WorkloadRef> {
 /// kubelet wrote (or none, never an invented word), the container counts, the restart
 /// counter, the waiting reason the container state names. No age (a fact has no clock in
 /// it — the client that displays an age owns its `now`), no health verdict, nothing
-/// derived from Argo CD.
+/// derived from Argo CD. WI-1159 adds the pod's OWN start stamp — `status.startTime`,
+/// else `metadata.creationTimestamp`, verbatim: the moment the kubelet resolved its env
+/// from Secrets, the stamp the client ages into an age — and the env-config freshness
+/// the composed read answers against the CR's `changedAt` ([`ConfigFreshness`]; `None`
+/// is the older answer's shape or the bare pods-only read, not asked the comparison).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -620,6 +635,19 @@ pub struct PodFact {
     /// The first container status' `state.waiting.reason`, verbatim — `CrashLoopBackOff`,
     /// `ContainerCreating`, … — the CLI's first-status rule, as a fact instead of a cell.
     pub waiting: Option<String>,
+    /// `status.startTime`, else `metadata.creationTimestamp`, verbatim RFC 3339 — the
+    /// whole-second resolution the apiserver provides. `None` when neither is written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub started_at: Option<String>,
+    /// Whether this pod predates the application's env-config `changedAt` — the
+    /// secret-rotation staleness fact ([`ConfigFreshness`]), set by the composed read.
+    /// `None` is the OLDER answer's shape — an answer recorded before this fact existed,
+    /// or the bare pods-only read, which is not asked the comparison — and stays
+    /// unknown on the wire, never "current".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub config_freshness: Option<ConfigFreshness>,
 }
 
 /// A Kubernetes object name: an RFC 1123 subdomain — dot-separated segments of at most 63
@@ -696,6 +724,17 @@ pub fn pod_fact(pod: &Value) -> PodFact {
             .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
         restarts: u64::try_from(restarts).unwrap_or(u64::MAX),
         waiting,
+        // The kubelet's own start stamp — `status.startTime`, else the pod's creation —
+        // verbatim. The freshness stays `None` here: a bare pod projection is not asked
+        // the comparison (no change stamp is at hand), and None is the older answer's
+        // shape — unknown on the wire, never "current". The composed read overwrites it
+        // with the measured answer.
+        started_at: pod
+            .pointer("/status/startTime")
+            .or_else(|| pod.pointer("/metadata/creationTimestamp"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        config_freshness: None,
     }
 }
 
@@ -720,6 +759,213 @@ pub enum PodFacts {
         /// The classified why.
         reason: KubeErrorKind,
     },
+}
+
+/// One Service's known facts (WI-1160) — only the cells the CLI's workload-services
+/// table renders (`app status`'s Services block), each the cluster's own answer: the
+/// object name, `spec.type` (the k8s API default `ClusterIP` when unwritten, the same
+/// default the CLI's cell applies), `spec.clusterIP` (`-` when unwritten — headless or
+/// not yet assigned), and the `spec.ports[]` rows as compact `<port>/<protocol>` cells
+/// (`TCP` when the protocol is unwritten, the API default). A Service the list answered
+/// without a `metadata/name` is not a row — the same drop the CLI's parser applies —
+/// never an invented name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceFact {
+    /// `/metadata/name`.
+    pub name: String,
+    /// `/spec/type`, verbatim; the API's own `ClusterIP` default when unwritten.
+    #[serde(rename = "type")]
+    pub type_: String,
+    /// `/spec/clusterIP`, verbatim; `-` when unwritten.
+    pub cluster_ip: String,
+    /// Each `/spec/ports[]` entry as `<port>/<protocol>` (protocol default `TCP`), in
+    /// list order.
+    pub ports: Vec<String>,
+}
+
+/// What the selected workload's Service read answered (WI-1160). The same two answers
+/// the pods read has: ZERO services is a [`ServiceFacts::Listed`] with an empty list —
+/// the CLI's "(none — `spec.expose` may be omitted)" measured fact, never a failure —
+/// and a refused read is [`ServiceFacts::Failed`] carrying the classified kind, so the
+/// caller keeps every other fact and words the refusal its own way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ServiceFacts {
+    /// The namespace answered: the workload's Services, possibly zero.
+    Listed {
+        /// The Services, in cluster list order.
+        services: Vec<ServiceFact>,
+    },
+    /// No answer — the classified why ([`PodFacts::Failed`]'s rule), nothing more.
+    Failed {
+        /// The classified why.
+        reason: KubeErrorKind,
+    },
+}
+
+/// One ResourceClaim's known facts (WI-1160) — the typed cells behind the CLI's
+/// `Resource provisioning` table (`app status`'s claims block), each what the claim's
+/// own status records, never an invented word. The CLI's `—` cells are `None` here:
+/// unreported is unavailable, never a zero or a fabricated dash-joined pair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceClaimFact {
+    /// `/metadata/name`.
+    pub name: String,
+    /// `/status/provider`, verbatim; `None` while the provisioner has bound none —
+    /// the CLI's `—` cell, unavailable and never a made-up provider.
+    pub provider: Option<String>,
+    /// `/status/ready`, verbatim; `None` when the provisioner has written none — an
+    /// absent verdict is UNAVAILABLE, never a measured `false`.
+    pub ready: Option<bool>,
+    /// The claim's `status.conditions[]` carries a `Scheduled` condition with status
+    /// `True` — the CLI's separate SCHEDULED column, never folded into [`Self::ready`].
+    pub scheduled: bool,
+    /// The CLI's richer why a claim is not ready ([`ClaimNotReady`]): the FIRST `Ready`
+    /// condition whose status is not `True`, its reason and message through the one
+    /// canonical redaction (ordinary provisioner prose rides byte-intact, credential
+    /// shapes are consumed), dropped whole when the condition writes no message —
+    /// exactly the line the CLI renders under its table. `None` is no such condition:
+    /// never a made-up reason.
+    pub not_ready: Option<ClaimNotReady>,
+    /// The claim's other FIRING conditions ([`ClaimAdvisory`]) — every condition whose
+    /// type is neither `Ready` nor `Scheduled` and whose status is `True`, the same
+    /// extraction the CLI renders under its table (a provisioner condition type added
+    /// later surfaces here without a client change). Each message is redacted at this
+    /// boundary; nothing is invented.
+    pub advisories: Vec<ClaimAdvisory>,
+    /// The abandoned-pass fact ([`ReconcileTimeoutFact`], WI-400's `Reconcile:` line):
+    /// the claim's latest `ReconcileTimedOut` Event, ACTIVE, STALE (an earlier object
+    /// of the same name) or RESOLVED (the reporting controller has written this
+    /// object's status since) — the CLI's exact extraction, distinction and all. A
+    /// refused or unparseable Events read is NO fact (the CLI's own tolerance: "no
+    /// timeout line"), never a claims failure.
+    pub reconcile_timeout: Option<ReconcileTimeoutFact>,
+    /// `/status/connectionSecretRef` — the Secret NAME holding the connection material
+    /// (a plain string in this CRD, an object's `.name` in a future shape). The name
+    /// only: no Secret is read and no key or value rides with it.
+    pub secret_ref: Option<String>,
+    /// The concrete backend serving the claim ([`claim_backing_cell`]): the pooled
+    /// instance and logical DB for redis (`instance (db N)`), `pvc/<name>` for a disk,
+    /// the observed stream count for jetstream (`N streams…`, `no streams` when the
+    /// measured inventory is empty). `None` is the CLI's `—` — nothing on the claim
+    /// names a backend yet.
+    pub backing: Option<String>,
+    /// How much data the claim holds ([`claim_size_cell`]): used/capacity with its
+    /// percentage (and the host-disk label when the kubelet measured the host), the
+    /// on-disk bytes for pg, the key count for redis — or `None`, unmeasured, which
+    /// stays unmeasured and never reads as empty.
+    pub size: Option<String>,
+}
+
+/// Why a claim's `Ready` verdict is not `True` (WI-1160) — the CLI's
+/// `summarise_resource_claim` not-ready arm moved whole: the condition's `reason`
+/// (default `NotReady`, the same default the CLI's cell applies) and its `message`,
+/// redacted at this boundary. The pair rides only when the message is written — the
+/// CLI drops an empty message too.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimNotReady {
+    /// The condition's `reason`, verbatim (the CLI's `NotReady` default).
+    pub reason: String,
+    /// The condition's `message`, through the one canonical redaction.
+    pub message: String,
+}
+
+/// One FIRING advisory condition on a claim (WI-1160): a condition whose type is
+/// neither `Ready` nor `Scheduled` (those two are the table's own columns) and whose
+/// status is `True` — with its message redacted at this boundary, dropped when the
+/// condition writes no message (the CLI's own filter). The `; ` joins inside a message
+/// are per-item diagnostics: the client splits them one per line, the CLI's own
+/// rendering, and a multiline remedy rides WHOLE.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimAdvisory {
+    /// The condition's `type`, verbatim — the label the line renders under.
+    pub type_: String,
+    /// The condition's `message`, through the one canonical redaction.
+    pub message: String,
+}
+
+/// The claim's abandoned-pass fact (WI-1160): the CLI's `Reconcile:` extraction
+/// (`reconcile_timeout::timeout_summary`), typed, with its three verdicts carried
+/// whole — the distinction IS the fact, because an active timeout can be the
+/// operator's only actionable remedy and a resolved one read as active would send
+/// them chasing a pass that already finished.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ReconcileTimeoutFact {
+    /// Shown by the CLI (`last timed out <ago>[ (did not finish within Ns)]; the
+    /// operator retries on its own`), and shown too when the status write cannot be
+    /// PLACED — shown rather than hidden is the CLI's own rule, so an Events answer
+    /// that strips `managedFields` (the drill-in list's own shape) never silently
+    /// reads as resolved. The client ages [`Active::at`] against its own clock (B62).
+    Active {
+        /// RFC 3339 — the Event's own latest stamp (`series.lastObservedTime`,
+        /// `eventTime`, `deprecatedLastTimestamp` or `metadata.creationTimestamp`).
+        at: String,
+        /// The note's "did not finish within Ns", when it says.
+        deadline_secs: Option<u64>,
+    },
+    /// The Event names an EARLIER object of this name (`regarding.uid` differs from
+    /// the claim's own): the CLI hides it. Carried so the client can say so — never
+    /// read as an active remedy.
+    Stale,
+    /// The reporting controller has written THIS object's status after the Event
+    /// (a `status`-subresource `managedFields` entry under one of that controller's
+    /// own managers, a later second than the Event): the CLI hides it — resolved.
+    /// Claimable ONLY when the claims answer carried `metadata.managedFields`; a
+    /// read that strips them never claims this, never guesses it.
+    Resolved,
+}
+
+/// What the selected workload's ResourceClaim read answered (WI-1160). The claims read
+/// is a namespace-wide LIST narrowed CLIENT-SIDE to the claims whose
+/// `metadata.ownerReferences[]` name this exact inner Application ([`claim_owned_by`]) —
+/// the CLI's own filter — so an empty answer is again [`ClaimFacts::Listed`] with no
+/// rows (the CLI's "(none — no `needs.*` declared)" fact), and a refusal is
+/// [`ClaimFacts::Failed`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ClaimFacts {
+    /// The namespace answered: this workload's own claims, possibly zero.
+    Listed {
+        /// The claims, in cluster list order.
+        claims: Vec<ResourceClaimFact>,
+    },
+    /// No answer — the classified why ([`PodFacts::Failed`]'s rule), nothing more.
+    Failed {
+        /// The classified why.
+        reason: KubeErrorKind,
+    },
+}
+
+/// One `secret:"<name>/<key>"` binding the selected workload's CR declares (WI-1160):
+/// the ENV var, the Secret and KEY NAMES and the binding's scope — `base`, or the
+/// environment key the override came from — read off the CR the drill-in already
+/// fetched. NO Secret is read and NO value rides: a key name is not secret material,
+/// the value is, and nothing here sees one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SecretRefFact {
+    /// The env var the binding resolves (`SPEC_BASE/env` key, or the same under a
+    /// `spec.environments/<env>/env` override).
+    pub env: String,
+    /// The Secret's name, verbatim from the `<name>/<key>` ref.
+    pub secret: String,
+    /// The key's name inside that Secret, verbatim.
+    pub key: String,
+    /// `base`, or the environment key the override came from.
+    pub scope: String,
 }
 
 /// Why no pod read happened (WI-1056) — the typed answer to a drill-in that cannot read:
@@ -867,6 +1113,12 @@ pub struct ImageStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub resolved: Option<String>,
+    /// The CR's `status.image.resolvedAt`, verbatim RFC 3339 — when that resolution
+    /// happened (WI-1159); the client that renders the age owns its `now`. Absent is
+    /// unreported, never invented.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub resolved_at: Option<String>,
 }
 
 /// The selected workload's own AppRafter `Application` CR (`application.apprafter.io`),
@@ -876,12 +1128,16 @@ pub struct ImageStatus {
 #[serde(tag = "cr", rename_all = "snake_case")]
 pub enum CrFacts {
     /// The CR is there. `phase` is the operator's `status.phase`, verbatim — `None` when
-    /// the CR has not been given one yet, a fact and never an invented word. No other
-    /// field of the CR rides along. WI-1120 projects the same object's image-pin
-    /// annotation ([`ImagePin`]) and observed image facts ([`ImageStatus`]): a live read
-    /// always measures the pin (the CR it read is whole), while `pin: None` is the
-    /// OLDER answer's shape — an answer recorded before these facts existed — and stays
-    /// unavailable, never "not pinned".
+    /// the CR has not been given one yet, a fact and never an invented word. WI-1120
+    /// projects the same object's image-pin annotation ([`ImagePin`]) and observed image
+    /// facts ([`ImageStatus`]): a live read always measures the pin (the CR it read is
+    /// whole), while `pin: None` is the OLDER answer's shape — an answer recorded before
+    /// these facts existed — and stays unavailable, never "not pinned". WI-1159 adds
+    /// `diagnostics` ([`CrDiagnostics`]), the CR's own safe typed status fields — the
+    /// not-Ready reason and message, its live problems, the VPA recommendation, the
+    /// public URLs, the effective probes and the env-config change stamp — projected
+    /// from the SAME read object; `None` is again the older answer's shape, unavailable
+    /// and never read as healthy.
     Found {
         /// The CR's `status.phase`, verbatim.
         phase: Option<String>,
@@ -893,6 +1149,11 @@ pub enum CrFacts {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "ts", ts(optional))]
         image: Option<ImageStatus>,
+        /// The CR's own diagnostics ([`CrDiagnostics`], WI-1159), when the read carried
+        /// them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        diagnostics: Option<CrDiagnostics>,
     },
     /// No CR by that exact inner name in that namespace. The pods read still answers
     /// independently ([`SelectedWorkload::Read`] carries both).
@@ -919,6 +1180,24 @@ pub struct WorkloadDetail {
     pub cr: CrFacts,
     /// The pods read.
     pub pods: PodFacts,
+    /// The workload's Services (WI-1160), read with the workload's own label selector in
+    /// its resolved namespace. `None` is the OLDER answer's shape — an answer recorded
+    /// before this read existed — and stays absent on the wire, never an empty list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub services: Option<ServiceFacts>,
+    /// The workload's own ResourceClaims (WI-1160), the namespace LIST narrowed to the
+    /// claims this exact inner Application owns. `None` is the older answer's shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub claims: Option<ClaimFacts>,
+    /// The `secret:"<name>/<key>"` bindings the CR itself declares (WI-1160), names and
+    /// scope only, projected from the SAME read object — no Secret read, no value. A
+    /// found CR that binds nothing is `Some([])` — measured-none; `None` is the older
+    /// answer's shape or a CR that was missing/refused, which is not asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub secret_refs: Option<Vec<SecretRefFact>>,
 }
 
 /// Whether the drill-in descended into a workload, and what it read there (WI-1056). A
@@ -1676,6 +1955,575 @@ fn pods_facts_with(
     }
 }
 
+// -------------------------------------------------------------------------------------------
+// The selected workload's Services, ResourceClaims and secret refs (WI-1160)
+//
+// The three facts `app status` renders after the pods (app.rs's Services block, the
+// `Resource provisioning` claims table and the `Secrets` block), as typed reads over the
+// same seam. The Services read is one namespaced selector LIST — the workload's OWN
+// `app.kubernetes.io/name` label, so another workload's Services cannot appear. The
+// claims read is one NAMESPACE-wide LIST of the group-qualified
+// `resourceclaim.apprafter.io` (bare `resourceclaim` collides with k8s 1.32+ DRA),
+// narrowed CLIENT-SIDE to the claims this exact inner Application owns — the CLI's own
+// filter. The secret refs are projected from the CR the drill-in already fetched: NO
+// Secret is read, no value is fetched, names and scope only. Each read answers the
+// [`PodFacts`] way — an empty successful list is a measured-empty `Listed`, a refusal is
+// a typed `Failed` — and only a CANCELLATION is an error.
+// -------------------------------------------------------------------------------------------
+
+/// Pure — the Services a `services` list answered, as typed rows in list order
+/// ([`ServiceFact`]; a nameless Service is not a row).
+pub fn service_facts(items: &[Value]) -> Vec<ServiceFact> {
+    items
+        .iter()
+        .filter_map(|svc| {
+            let name = svc.pointer("/metadata/name").and_then(Value::as_str)?.to_string();
+            let type_ = svc
+                .pointer("/spec/type")
+                .and_then(Value::as_str)
+                .unwrap_or("ClusterIP")
+                .to_string();
+            let cluster_ip = svc
+                .pointer("/spec/clusterIP")
+                .and_then(Value::as_str)
+                .unwrap_or("-")
+                .to_string();
+            let ports = svc
+                .pointer("/spec/ports")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| {
+                            let port = p.get("port").and_then(Value::as_i64)?;
+                            let proto = p.get("protocol").and_then(Value::as_str).unwrap_or("TCP");
+                            Some(format!("{port}/{proto}"))
+                        })
+                        .collect::<Vec<String>>()
+                })
+                .unwrap_or_default();
+            Some(ServiceFact {
+                name,
+                type_,
+                cluster_ip,
+                ports,
+            })
+        })
+        .collect()
+}
+
+/// Pure — the selected workload's Services read ([`ServiceFacts`]).
+fn services_facts_with(
+    kube: &dyn Kube,
+    workload: &str,
+    namespace: &str,
+    cancel: &CancellationToken,
+) -> CoreResult<ServiceFacts> {
+    let selector = workload_pod_selector(workload);
+    match kube.list(
+        &KubeList {
+            resource: "services",
+            selector: &selector,
+            scope: KubeScope::Namespace(namespace),
+        },
+        cancel,
+    ) {
+        Ok(items) => Ok(ServiceFacts::Listed {
+            services: service_facts(&items),
+        }),
+        Err(e @ CoreError::Cancelled) => Err(e),
+        Err(e) => Ok(ServiceFacts::Failed {
+            reason: kube_error_kind(&e).unwrap_or(KubeErrorKind::Other),
+        }),
+    }
+}
+
+/// Does the claim's `metadata.ownerReferences[]` carry an `Application`-kind entry
+/// naming `owner`? The claims LIST is namespace-wide; this is the narrowing to the
+/// claims the inner AppRafter Application owns — the CLI's own filter, one copy.
+fn claim_owned_by(claim: &Value, owner: &str) -> bool {
+    claim
+        .pointer("/metadata/ownerReferences")
+        .and_then(Value::as_array)
+        .is_some_and(|refs| {
+            refs.iter()
+                .any(|r| {
+                    r.get("kind").and_then(Value::as_str) == Some("Application")
+                        && r.get("name").and_then(Value::as_str) == Some(owner)
+                })
+        })
+}
+
+/// Human bytes, at the precision a size cell wants — the CLI's own formatter, one copy.
+fn human_bytes(n: i64) -> String {
+    const U: [(&str, i64); 4] = [("GB", 1 << 30), ("MB", 1 << 20), ("KB", 1 << 10), ("B", 1)];
+    for (unit, div) in U {
+        if n >= div {
+            let v = n as f64 / div as f64;
+            return if *unit == *"B" {
+                format!("{n} B")
+            } else if v >= 10.0 {
+                format!("{v:.0} {unit}")
+            } else {
+                format!("{v:.1} {unit}")
+            };
+        }
+    }
+    "0 B".to_string()
+}
+
+// --- WI-400's `Reconcile:` line, typed (WI-1160): the CLI's `reconcile_timeout`
+// extraction moved beside the claim facts it annotates. One namespace Events LIST,
+// one extraction pass, the SAME three verdicts (shown / hidden-earlier-object /
+// hidden-status-written-since) and the SAME tolerance (a refused Events read is no
+// timeout facts, never a claims failure). -------------------------------------------------
+
+/// The literal `reason=ReconcileTimedOut` Event reason, the kind the Events name, the
+/// group prefix the `regarding.apiVersion` must carry, and the Events resource — the
+/// CLI's own constants, one copy beside the extraction that needs them.
+const RECONCILE_REASON: &str = "ReconcileTimedOut";
+const RECONCILE_KIND: &str = "ResourceClaim";
+const RECONCILE_GROUP_PREFIX: &str = "apprafter.io/";
+const EVENTS_RESOURCE: &str = "events.events.k8s.io";
+
+/// The status field managers of the controller an Event names as its reporter
+/// ([`reconcile_status_written_since`]'s rule): the provisioner writes a claim's
+/// status under its own manager (and the jetstream inventory manager inside a
+/// claim's pass), the scheduler under its own. `None` for a reporter this
+/// extraction does not know — a timeout whose write cannot be placed, which the CLI
+/// SHOWS rather than hides.
+const PROVISIONER_REPORTER: &str = "apprafter-resourceclaim-provisioner";
+const SCHEDULER_REPORTER: &str = "apprafter-resourceclaim-scheduler";
+const PROVISIONER_STATUS_MANAGERS: &[&str] = &[
+    "resourceclaim-provisioner",
+    "resourceclaim-provisioner-jetstream",
+];
+const SCHEDULER_STATUS_MANAGERS: &[&str] = &["resourceclaim-scheduler"];
+
+/// One abandoned pass, as its Event reports it — the CLI's
+/// `reconcile_timeout::ReconcileTimeout`, moved whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReconcileTimeoutEvent {
+    /// When the pass was given up: the latest of the Event's own times.
+    at: chrono::DateTime<chrono::Utc>,
+    /// The deadline it ran past, read from the Event's note. `None` when the note
+    /// does not say.
+    deadline_secs: Option<u64>,
+    /// `regarding.uid`: which object of that name the pass was about.
+    uid: Option<String>,
+    /// `reportingController`: the controller whose pass was cut.
+    reporter: Option<String>,
+}
+
+/// The status field managers of the controller an Event names as its reporter.
+fn reconcile_status_managers(reporter: &str) -> Option<&'static [&'static str]> {
+    match reporter {
+        PROVISIONER_REPORTER => Some(PROVISIONER_STATUS_MANAGERS),
+        SCHEDULER_REPORTER => Some(SCHEDULER_STATUS_MANAGERS),
+        _ => None,
+    }
+}
+
+/// When the Event last happened: the latest of `series.lastObservedTime`, `eventTime`,
+/// `deprecatedLastTimestamp` and `metadata.creationTimestamp` — the CLI's
+/// `occurred_at`, one copy.
+fn reconcile_occurred_at(event: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
+    [
+        "/series/lastObservedTime",
+        "/eventTime",
+        "/deprecatedLastTimestamp",
+        "/metadata/creationTimestamp",
+    ]
+    .iter()
+    .filter_map(|pointer| event.pointer(pointer).and_then(Value::as_str))
+    .filter_map(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+    .map(|at| at.with_timezone(&chrono::Utc))
+    .max()
+}
+
+/// The `N` of "did not finish within Ns" in the Event's note — the CLI's
+/// `deadline_secs`, one copy. A note in any other words has no deadline to report.
+fn reconcile_deadline_secs(note: &str) -> Option<u64> {
+    let rest = note.split_once("did not finish within ")?.1;
+    let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    if digits == 0 || !rest[digits..].starts_with('s') {
+        return None;
+    }
+    rest[..digits].parse().ok()
+}
+
+/// The newest abandoned pass of each `ResourceClaim` named in `events` — the CLI's
+/// `latest_by_name`, one copy: only a `Warning` with the reconcile reason about a
+/// ResourceClaim in the AppRafter group counts; a later Event for the same name
+/// replaces an earlier one.
+fn latest_reconcile_timeouts(
+    events: &[Value],
+) -> std::collections::BTreeMap<String, ReconcileTimeoutEvent> {
+    let mut out: std::collections::BTreeMap<String, ReconcileTimeoutEvent> =
+        std::collections::BTreeMap::new();
+    for event in events {
+        let text = |pointer: &str| event.pointer(pointer).and_then(Value::as_str);
+        let ours = text("/type") == Some("Warning")
+            && text("/reason") == Some(RECONCILE_REASON)
+            && text("/regarding/kind") == Some(RECONCILE_KIND)
+            && text("/regarding/apiVersion")
+                .is_some_and(|v| v.starts_with(RECONCILE_GROUP_PREFIX));
+        if !ours {
+            continue;
+        }
+        let (Some(name), Some(at)) = (text("/regarding/name"), reconcile_occurred_at(event))
+        else {
+            continue;
+        };
+        if out.get(name).is_some_and(|seen| seen.at >= at) {
+            continue;
+        }
+        out.insert(
+            name.to_string(),
+            ReconcileTimeoutEvent {
+                at,
+                deadline_secs: text("/note").and_then(reconcile_deadline_secs),
+                uid: text("/regarding/uid").map(str::to_string),
+                reporter: text("/reportingController").map(str::to_string),
+            },
+        );
+    }
+    out
+}
+
+/// Whether the controller that reported `timeout` has written `claim`'s status since —
+/// the CLI's `status_written_since`, one copy: a `managedFields` entry for the `status`
+/// subresource under one of that controller's own managers, whole-second `time` strictly
+/// after the Event. `None` when the write cannot be PLACED (unknown reporter, no
+/// `managedFields` in the answer, or an unparseable time) — the caller then SHOWS the
+/// timeout rather than hiding it, the CLI's own rule. `Some(false)` when the read
+/// carried the fields and no qualifying write is later than the Event.
+fn reconcile_status_written_since(
+    claim: &Value,
+    timeout: &ReconcileTimeoutEvent,
+) -> Option<bool> {
+    let managers = reconcile_status_managers(timeout.reporter.as_deref()?)?;
+    let entries = claim
+        .pointer("/metadata/managedFields")
+        .and_then(Value::as_array)?;
+    let event_second = timeout.at.timestamp();
+    Some(entries.iter().any(|entry| {
+        let text = |key: &str| entry.get(key).and_then(Value::as_str);
+        text("subresource") == Some("status")
+            && text("manager").is_some_and(|manager| managers.contains(&manager))
+            && text("time")
+                .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                .is_some_and(|written| written.timestamp() > event_second)
+    }))
+}
+
+/// The typed `Reconcile:` fact ([`ReconcileTimeoutFact`]) for one claim and its
+/// latest timeout Event — the CLI's `timeout_summary` verdicts, distinguished:
+/// STALE (the Event names an earlier object of the same name) and RESOLVED (the
+/// reporting controller has written this object's status since) are hidden by the
+/// CLI and carried here as their own arms; everything else — including a write that
+/// cannot be PLACED — is ACTIVE, shown rather than hidden, the CLI's own rule.
+fn claim_reconcile_timeout_fact(
+    claim: &Value,
+    timeout: Option<&ReconcileTimeoutEvent>,
+) -> Option<ReconcileTimeoutFact> {
+    let timeout = timeout?;
+    let claim_uid = claim.pointer("/metadata/uid").and_then(Value::as_str);
+    if timeout
+        .uid
+        .as_deref()
+        .zip(claim_uid)
+        .is_some_and(|(theirs, ours)| theirs != ours)
+    {
+        return Some(ReconcileTimeoutFact::Stale);
+    }
+    match reconcile_status_written_since(claim, timeout) {
+        Some(true) => Some(ReconcileTimeoutFact::Resolved),
+        // A write that cannot be placed is SHOWN, never hidden (the CLI's rule): the
+        // drill-in's claims LIST strips `managedFields`, so an unresolved timeout
+        // stays visible here exactly as the CLI's own line shows it.
+        _ => Some(ReconcileTimeoutFact::Active {
+            at: timeout.at.to_rfc3339(),
+            deadline_secs: timeout.deadline_secs,
+        }),
+    }
+}
+
+/// Pure — the concrete backend serving a claim ([`ResourceClaimFact::backing`]), the
+/// CLI's cell rule moved whole: the pooled instance and logical DB for redis, `pvc/<name>`
+/// for a disk, the OBSERVED stream inventory for jetstream (`no streams` when the
+/// provisioner measured none — a MEASURED answer, kept distinct from nothing written);
+/// `None` when the claim names no backend yet (the CLI's `—`).
+pub fn claim_backing_cell(claim: &Value) -> Option<String> {
+    let instance = claim.pointer("/status/instance").and_then(Value::as_str);
+    let dbnum = claim.pointer("/status/dbnum").and_then(Value::as_i64);
+    if let (Some(i), Some(n)) = (instance, dbnum) {
+        return Some(format!("{i} (db {n})"));
+    }
+    if let Some(i) = instance {
+        return Some(i.to_string());
+    }
+    if let Some(pvc) = claim.pointer("/status/volumeClaimRef").and_then(Value::as_str) {
+        return Some(format!("pvc/{pvc}"));
+    }
+    if let Some(streams) = claim.pointer("/status/streams") {
+        let count = |k: &str| {
+            streams
+                .get(k)
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0)
+        };
+        let (declared, dynamic) = (count("declared"), count("dynamic"));
+        let total = declared + dynamic;
+        if total == 0 {
+            return Some("no streams".to_string());
+        }
+        let plural = if total == 1 { "stream" } else { "streams" };
+        if dynamic > 0 {
+            return Some(format!("{total} {plural} ({dynamic} dynamic)"));
+        }
+        return Some(format!("{total} {plural}"));
+    }
+    None
+}
+
+/// Pure — how much data a claim holds ([`ResourceClaimFact::size`]), the CLI's cell rule
+/// moved whole: a disk's used/capacity pair with its percentage (labelled when the
+/// kubelet measured the HOST disk rather than this volume, leading with the size the
+/// claim asked for), pg's on-disk bytes, redis's key count. `None` is unmeasured —
+/// which stays unmeasured, never a zero.
+pub fn claim_size_cell(claim: &Value) -> Option<String> {
+    let used = claim
+        .pointer("/status/capacity/usedBytes")
+        .and_then(Value::as_i64);
+    let cap = claim
+        .pointer("/status/capacity/capacityBytes")
+        .and_then(Value::as_i64);
+    if let (Some(used), Some(cap)) = (used, cap) {
+        if cap > 0 {
+            let pct = (used as f64 / cap as f64 * 100.0).round() as i64;
+            if claim.pointer("/status/capacity/scope").and_then(Value::as_str) == Some("host") {
+                let requested = claim
+                    .pointer("/spec/size")
+                    .and_then(Value::as_str)
+                    .unwrap_or("—");
+                return Some(format!("{requested} · host disk {pct}% full"));
+            }
+            return Some(format!("{} / {} ({pct}%)", human_bytes(used), human_bytes(cap)));
+        }
+    }
+    if let Some(bytes) = claim.pointer("/status/size/bytes").and_then(Value::as_i64) {
+        return Some(human_bytes(bytes));
+    }
+    if let Some(keys) = claim.pointer("/status/size/keys").and_then(Value::as_i64) {
+        return Some(format!("{keys} keys"));
+    }
+    None
+}
+
+/// Pure — the ResourceClaims a namespace-wide `resourceclaim.apprafter.io` list
+/// answered, narrowed to the claims `owner` (the inner Application's name) owns
+/// ([`claim_owned_by`]), as typed rows in list order ([`ResourceClaimFact`]).
+pub fn resource_claim_facts(items: &[Value], owner: &str) -> Vec<ResourceClaimFact> {
+    items
+        .iter()
+        .filter(|claim| claim_owned_by(claim, owner))
+        .map(|claim| {
+            let conds = claim.pointer("/status/conditions").and_then(Value::as_array);
+            ResourceClaimFact {
+                name: claim
+                    .pointer("/metadata/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+                    .to_string(),
+                provider: claim.pointer("/status/provider").and_then(Value::as_str).map(str::to_string),
+                ready: claim.pointer("/status/ready").and_then(Value::as_bool),
+                scheduled: conds.is_some_and(|conds| {
+                    conds.iter().any(|c| {
+                        c.get("type").and_then(Value::as_str) == Some("Scheduled")
+                            && c.get("status").and_then(Value::as_str) == Some("True")
+                    })
+                }),
+                // The CLI's richer not-ready why: the first Ready condition that is not
+                // True, its reason/message REDACTED at this boundary, dropped whole when
+                // the condition writes no message (the CLI's own filter). Nothing is
+                // invented when no such condition exists.
+                not_ready: conds
+                    .and_then(|conds| {
+                        conds.iter()
+                            .find(|c| {
+                                c.get("type").and_then(Value::as_str) == Some("Ready")
+                                    && c.get("status").and_then(Value::as_str) != Some("True")
+                            })
+                            .map(|c| {
+                                (
+                                    c.get("reason")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("NotReady")
+                                        .to_string(),
+                                    c.get("message")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                )
+                            })
+                            .filter(|(_, message)| !message.is_empty())
+                    })
+                    .map(|(reason, message)| ClaimNotReady {
+                        reason: crate::redact::redact_diagnostic(&reason),
+                        message: crate::redact::redact_diagnostic(&message),
+                    }),
+                // The CLI's other FIRING conditions: every type that is neither the
+                // table's own two columns nor a non-firing status, message redacted,
+                // empty messages dropped — the CLI's advisory extraction, typed.
+                advisories: conds
+                    .map(|conds| {
+                        conds.iter()
+                            .filter(|c| {
+                                let t = c.get("type").and_then(Value::as_str).unwrap_or_default();
+                                t != "Ready"
+                                    && t != "Scheduled"
+                                    && c.get("status").and_then(Value::as_str) == Some("True")
+                            })
+                            .map(|c| {
+                                (
+                                    c.get("type").and_then(Value::as_str).unwrap_or_default().to_string(),
+                                    c.get("message").and_then(Value::as_str).unwrap_or_default().to_string(),
+                                )
+                            })
+                            .filter(|(_, message)| !message.is_empty())
+                            .map(|(type_, message)| ClaimAdvisory {
+                                type_,
+                                message: crate::redact::redact_diagnostic(&message),
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default(),
+                // Filled by [`claims_facts_with`] from the Events read (the CLI reads
+                // the Events once, only when claims exist); a projection alone carries
+                // no timeout fact.
+                reconcile_timeout: None,
+                // `connectionSecretRef` is a plain string in this CRD; fall back to
+                // `.name` if a future shape makes it an object. The NAME only — no
+                // Secret read, no key or value.
+                secret_ref: claim.pointer("/status/connectionSecretRef").and_then(|v| {
+                    v.as_str()
+                        .map(String::from)
+                        .or_else(|| v.get("name").and_then(Value::as_str).map(String::from))
+                }),
+                backing: claim_backing_cell(claim),
+                size: claim_size_cell(claim),
+            }
+        })
+        .collect()
+}
+
+/// Pure — the selected workload's ResourceClaims read ([`ClaimFacts`]). The claims
+/// LIST is namespace-wide (the CLI's own addressing: an empty selector is the seam's
+/// `-l ""`), narrowed client-side by [`claim_owned_by`]. When claims EXIST, one
+/// Events LIST follows (the CLI's read-once rule: never one per claim, none where
+/// there is nothing to annotate) and each claim's [`ReconcileTimeoutFact`] is
+/// answered from it — a refused Events read is no timeout facts (the CLI's "no
+/// timeout line" tolerance), never a claims failure; only a CANCELLATION of it is
+/// this read's `Err`.
+fn claims_facts_with(
+    kube: &dyn Kube,
+    workload: &str,
+    namespace: &str,
+    cancel: &CancellationToken,
+) -> CoreResult<ClaimFacts> {
+    match kube.list(
+        &KubeList {
+            resource: "resourceclaim.apprafter.io",
+            selector: "",
+            scope: KubeScope::Namespace(namespace),
+        },
+        cancel,
+    ) {
+        Ok(items) => {
+            let mut claims = resource_claim_facts(&items, workload);
+            if !claims.is_empty() {
+                // The CLI's one-Events-LIST annotation pass. A refusal or an
+                // unparseable answer reads as no Events (its own tolerance), never a
+                // discarded claims answer; a CANCELLATION still aborts the read.
+                let latest = match kube.list(
+                    &KubeList {
+                        resource: EVENTS_RESOURCE,
+                        selector: "",
+                        scope: KubeScope::Namespace(namespace),
+                    },
+                    cancel,
+                ) {
+                    Ok(events) => latest_reconcile_timeouts(&events),
+                    Err(e @ CoreError::Cancelled) => return Err(e),
+                    Err(_) => std::collections::BTreeMap::new(),
+                };
+                if !latest.is_empty() {
+                    for claim in &mut claims {
+                        // One namespace's LIST, so the claim's name is unique in it;
+                        // its OWN object (with whatever `managedFields` the answer
+                        // carried) is what its Event's uid and the status writes
+                        // since are checked against.
+                        let object = items.iter().find(|item| {
+                            item.pointer("/metadata/name").and_then(Value::as_str)
+                                == Some(&claim.name)
+                        });
+                        claim.reconcile_timeout = object.and_then(|object| {
+                            claim_reconcile_timeout_fact(
+                                object,
+                                latest.get(&claim.name),
+                            )
+                        });
+                    }
+                }
+            }
+            Ok(ClaimFacts::Listed { claims })
+        }
+        Err(e @ CoreError::Cancelled) => Err(e),
+        Err(e) => Ok(ClaimFacts::Failed {
+            reason: kube_error_kind(&e).unwrap_or(KubeErrorKind::Other),
+        }),
+    }
+}
+
+/// Pure — every `secret:"<name>/<key>"` binding the ALREADY-READ CR declares
+/// ([`SecretRefFact`]): the CR's `spec.base/env` under scope `base`, and each
+/// `spec/environments/<env>/env` under that environment's key — the CLI's
+/// `parse_secret_bindings` narrowed to one Application (its sort for a single app
+/// resolves to `(secret, env)` order, kept here). A literal value and a `{claim: …}`
+/// ref are not Secret dependencies; a malformed ref is skipped (a listing is not the
+/// place to re-litigate admission). NO Secret is read and no value rides.
+pub fn secret_ref_facts(cr: &Value) -> Vec<SecretRefFact> {
+    let mut out = Vec::new();
+    let collect = |env: Option<&Value>, scope: &str, out: &mut Vec<SecretRefFact>| {
+        let Some(map) = env.and_then(Value::as_object) else {
+            return;
+        };
+        for (var, value) in map {
+            let Some(path) = value.get("secret").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some((name, key)) = path.split_once('/') else {
+                continue;
+            };
+            out.push(SecretRefFact {
+                env: var.clone(),
+                secret: name.to_string(),
+                key: key.to_string(),
+                scope: scope.to_string(),
+            });
+        }
+    };
+    collect(cr.pointer("/spec/base/env"), "base", &mut out);
+    if let Some(envs) = cr.pointer("/spec/environments").and_then(Value::as_object) {
+        for (env_name, env_body) in envs {
+            collect(env_body.get("env"), env_name, &mut out);
+        }
+    }
+    out.sort_by(|a, b| (&a.secret, &a.env).cmp(&(&b.secret, &b.env)));
+    out
+}
+
 /// The pin annotation's three answers off one already-read CR ([`ImagePin`], WI-1120).
 /// Measured absence is exactly: no annotations map at all, or a map with no pin key —
 /// the CR was read whole, so the absence is a fact. Everything else keeps the pin state
@@ -1700,11 +2548,13 @@ fn image_pin_facts(cr: &Value) -> ImagePin {
 
 /// The already-read CR's observed image facts ([`ImageStatus`], WI-1120): the tracked tag
 /// and the resolved reference, verbatim, when the operator reports them at all — an
-/// absent `status.image` reports no image facts, never an invented one.
+/// absent `status.image` reports no image facts, never an invented one. WI-1159 adds
+/// the resolution stamp (`status.image.resolvedAt`) the client ages itself.
 fn image_status_facts(cr: &Value) -> Option<ImageStatus> {
     cr.pointer("/status/image").map(|_| ImageStatus {
         tag: string_at(cr, "/status/image/tag").and_then(|tag| honest_ref(&tag)),
         resolved: string_at(cr, "/status/image/resolved").and_then(|r| honest_ref(&r)),
+        resolved_at: string_at(cr, "/status/image/resolvedAt"),
     })
 }
 
@@ -1744,13 +2594,18 @@ fn honest_ref(value: &str) -> Option<String> {
 }
 
 /// The selected workload's own AppRafter `Application` CR, by EXACT inner name in its
-/// resolved namespace — the first child read of [`registration_status_with`].
+/// resolved namespace — the first child read of [`registration_status_with`]. `now`
+/// applies the problem ledger's one horizon filter at the caller's clock (B62). The
+/// CR's `secret:` bindings ([`secret_ref_facts`]) ride beside it: projected from the
+/// SAME read object, empty when the CR is missing or the read refused (the bindings
+/// question is not asked of an answer that has no CR).
 fn cr_facts_with(
     kube: &dyn Kube,
     workload: &str,
     namespace: &str,
+    now: &chrono::DateTime<chrono::Utc>,
     cancel: &CancellationToken,
-) -> CoreResult<CrFacts> {
+) -> CoreResult<(CrFacts, Vec<SecretRefFact>)> {
     match kube.get(
         &KubeGet {
             resource: "application.apprafter.io",
@@ -1761,18 +2616,33 @@ fn cr_facts_with(
     ) {
         // The operator's `status.phase`, verbatim — None when the CR carries none. The
         // pin annotation and the observed image facts are projected from the SAME
-        // object (WI-1120); no other field rides along, and nothing is inferred from
-        // Argo's verdict.
-        Ok(Some(cr)) => Ok(CrFacts::Found {
-            phase: string_at(&cr, "/status/phase"),
-            pin: Some(image_pin_facts(&cr)),
-            image: image_status_facts(&cr),
-        }),
-        Ok(None) => Ok(CrFacts::Missing),
+        // object (WI-1120), and WI-1159's diagnostics with them: the not-Ready hold,
+        // the live ledger (the roll-up's one horizon filter, at this read's `now`),
+        // the VPA recommendation, the public URLs, the effective probes and the
+        // env-config change stamp — the BOUNDED Desktop answers
+        // ([`diagnostics::cr_diagnostics`]): free text through the one canonical
+        // redaction, hosts and probe paths held to the shape admission itself demands.
+        // No raw manifest and no secret value rides along.
+        Ok(Some(cr)) => {
+            let refs = secret_ref_facts(&cr);
+            Ok((
+                CrFacts::Found {
+                    phase: string_at(&cr, "/status/phase"),
+                    pin: Some(image_pin_facts(&cr)),
+                    image: image_status_facts(&cr),
+                    diagnostics: Some(diagnostics::cr_diagnostics(&cr, *now)),
+                },
+                refs,
+            ))
+        }
+        Ok(None) => Ok((CrFacts::Missing, Vec::new())),
         Err(e @ CoreError::Cancelled) => Err(e),
-        Err(e) => Ok(CrFacts::Failed {
-            reason: kube_error_kind(&e).unwrap_or(KubeErrorKind::Other),
-        }),
+        Err(e) => Ok((
+            CrFacts::Failed {
+                reason: kube_error_kind(&e).unwrap_or(KubeErrorKind::Other),
+            },
+            Vec::new(),
+        )),
     }
 }
 
@@ -1824,11 +2694,34 @@ pub fn registration_status_with(
     all_projects: bool,
     cancel: &CancellationToken,
 ) -> CoreResult<NamedRegistration> {
-    registration_status_with_scope(
+    registration_status_with_at(
+        kube,
+        name,
+        workload,
+        project,
+        all_projects,
+        chrono::Utc::now(),
+        cancel,
+    )
+}
+
+/// [`registration_status_with`] at a pinned `now` — the horizon filter's seam for the
+/// tests (B62: time is the caller's); production answers through the wrapper above.
+pub fn registration_status_with_at(
+    kube: &dyn Kube,
+    name: &str,
+    workload: Option<&str>,
+    project: &str,
+    all_projects: bool,
+    now: chrono::DateTime<chrono::Utc>,
+    cancel: &CancellationToken,
+) -> CoreResult<NamedRegistration> {
+    registration_status_with_scope_at(
         kube,
         name,
         workload,
         &AppListScope::new(project, all_projects, false),
+        now,
         cancel,
     )
 }
@@ -1848,6 +2741,23 @@ pub fn registration_status_with_scope(
     scope: &AppListScope,
     cancel: &CancellationToken,
 ) -> CoreResult<NamedRegistration> {
+    registration_status_with_scope_at(kube, name, workload, scope, chrono::Utc::now(), cancel)
+}
+
+/// [`registration_status_with_scope`] at a pinned `now` — the horizon filter's seam for
+/// the tests (B62: time is the caller's); production answers through the wrapper above.
+/// WI-1159: the clock drives the CR problem ledger's horizon and, against the CR's own
+/// `configChangedAt`, every pod's env-config freshness — a missing or refused CR (or a
+/// refused pod read) leaves the other's known facts intact and every pod `Unknown`,
+/// which never reads as stale.
+pub fn registration_status_with_scope_at(
+    kube: &dyn Kube,
+    name: &str,
+    workload: Option<&str>,
+    scope: &AppListScope,
+    now: chrono::DateTime<chrono::Utc>,
+    cancel: &CancellationToken,
+) -> CoreResult<NamedRegistration> {
     let NamedRegistration::Found { mut status } =
         registration_with_scope(kube, name, scope, cancel)?
     else {
@@ -1859,8 +2769,38 @@ pub fn registration_status_with_scope(
             name: inner,
             namespace,
         } => {
-            let cr = cr_facts_with(kube, &inner, &namespace, cancel)?;
-            let pods = pods_facts_with(kube, &inner, &namespace, cancel)?;
+            let (cr, secret_refs) = cr_facts_with(kube, &inner, &namespace, &now, cancel)?;
+            let mut pods = pods_facts_with(kube, &inner, &namespace, cancel)?;
+            // WI-1160: the workload's Services and its own ResourceClaims — two more
+            // INDEPENDENT child reads. A refusal of any one keeps every other fact
+            // (the registration's, the CR's, the pods', the bindings') as its typed
+            // partial answer; only a cancellation aborts the whole read.
+            let services = services_facts_with(kube, &inner, &namespace, cancel)?;
+            let claims = claims_facts_with(kube, &inner, &namespace, cancel)?;
+            // WI-1159: each pod's env-config freshness, answered against the CR's own
+            // change stamp — the whole-second comparison the CLI's drift flag makes,
+            // answered once here so both clients render one fact. A CR that is missing
+            // or refused (or a refused pod read) leaves every pod `Unknown`, which
+            // never reads as stale.
+            let changed_at = match &cr {
+                CrFacts::Found {
+                    diagnostics: Some(d),
+                    ..
+                } => d.config_changed_at.as_deref(),
+                _ => None,
+            };
+            if let PodFacts::Listed { pods } = &mut pods {
+                for pod in pods.iter_mut() {
+                    pod.config_freshness =
+                        Some(config_freshness(pod.started_at.as_deref(), changed_at));
+                }
+            }
+            // The secret bindings are only asked of a CR that was actually read; a
+            // missing or refused CR answers `None` — unreported, never an empty list.
+            let secret_refs = match &cr {
+                CrFacts::Found { .. } => Some(secret_refs),
+                _ => None,
+            };
             status.selected = SelectedWorkload::Read {
                 detail: WorkloadDetail {
                     workload: WorkloadRef {
@@ -1869,6 +2809,9 @@ pub fn registration_status_with_scope(
                     },
                     cr,
                     pods,
+                    services: Some(services),
+                    claims: Some(claims),
+                    secret_refs,
                 },
             };
         }
@@ -3020,3 +3963,6 @@ pub mod rollback;
 // untouched. Kept as its own hunk below `rollback` so it reviews and
 // merges separately from it.
 pub mod unpin;
+
+#[cfg(test)]
+mod diagnostics_tests;

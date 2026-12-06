@@ -172,7 +172,9 @@ describe('the app list (D.6, WI-1053)', () => {
     expect(rows.at).toBe(1_700_000_000_000);
     // A target the demo cluster manages no registrations for: the healthy empty
     // list is [], never null standing in for it.
-    expect(await api.appList('staging', undefined, undefined, undefined, 22)).toMatchObject({ report: [] });
+    expect(await api.appList('staging', undefined, undefined, undefined, 22)).toMatchObject({
+      report: [],
+    });
     // A second read is the table cloned, not the mock's own rows: mutating an
     // answer cannot corrupt the next one.
     const again = await api.appList('prod-eu', undefined, undefined, undefined, 23);
@@ -212,7 +214,9 @@ describe('the app list (D.6, WI-1053)', () => {
     expect(error.error.code).toBe('apprafter::desktop::internal');
     expect(error.error.message).toContain('read 26 is already running');
     // The ended read freed its id: a fresh one owns it now.
-    expect(await api.appList('staging', undefined, undefined, undefined, 26)).toMatchObject({ report: [] });
+    expect(await api.appList('staging', undefined, undefined, undefined, 26)).toMatchObject({
+      report: [],
+    });
   });
 
   test('the shell’s lock cancels the page’s reads, the app list included', async () => {
@@ -271,8 +275,9 @@ describe('the app list scope (WI-1158)', () => {
     installMockIpc({ opDelayMs: 0 });
     await api.unlock();
     // An unmanaged row is NOT visible to the strict scope's drill-in…
-    expect(await api.appStatus('prod-eu', 'helm-web', null, undefined, undefined, undefined, 66))
-      .toMatchObject({ report: { registration: 'missing' } });
+    expect(
+      await api.appStatus('prod-eu', 'helm-web', null, undefined, undefined, undefined, 66),
+    ).toMatchObject({ report: { registration: 'missing' } });
     // …but under the scope that surfaced it, it READS as its own read-only details:
     // no label, no sibling scope, and `operationsEligible` false — never an upgrade.
     expect(
@@ -289,14 +294,16 @@ describe('the app list scope (WI-1158)', () => {
     });
     // A managed other-project row reads whole under its own project, still not
     // operation-eligible; the actionable `apps` row stays eligible under the wider scope.
-    expect(await api.appStatus('prod-eu', 'ops-prod', null, 'ops', undefined, undefined, 68))
-      .toMatchObject({
-        report: { registration: 'found', status: { operationsEligible: false } },
-      });
-    expect(await api.appStatus('prod-eu', 'web-prod', null, undefined, undefined, true, 69))
-      .toMatchObject({
-        report: { registration: 'found', status: { operationsEligible: true } },
-      });
+    expect(
+      await api.appStatus('prod-eu', 'ops-prod', null, 'ops', undefined, undefined, 68),
+    ).toMatchObject({
+      report: { registration: 'found', status: { operationsEligible: false } },
+    });
+    expect(
+      await api.appStatus('prod-eu', 'web-prod', null, undefined, undefined, true, 69),
+    ).toMatchObject({
+      report: { registration: 'found', status: { operationsEligible: true } },
+    });
   });
 });
 
@@ -304,7 +311,15 @@ describe('the app status (D.6, WI-1057)', () => {
   test('answers a list row opened whole, and no pick on two workloads a chooser', async () => {
     installMockIpc({ opDelayMs: 0 });
     await api.unlock();
-    const envelope = await api.appStatus('prod-eu', 'web-prod', null, undefined, undefined, undefined, 41);
+    const envelope = await api.appStatus(
+      'prod-eu',
+      'web-prod',
+      null,
+      undefined,
+      undefined,
+      undefined,
+      41,
+    );
     expect(envelope.reach).toEqual({ status: 'reached' });
     expect(envelope.at).toBe(1_700_000_000_000);
     const report = foundReport(envelope);
@@ -337,7 +352,15 @@ describe('the app status (D.6, WI-1057)', () => {
   test('descends into the picked workload, and the empty pod list is a fact', async () => {
     installMockIpc({ opDelayMs: 0 });
     await api.unlock();
-    const web = await api.appStatus('prod-eu', 'web-prod', 'web', undefined, undefined, undefined, 42);
+    const web = await api.appStatus(
+      'prod-eu',
+      'web-prod',
+      'web',
+      undefined,
+      undefined,
+      undefined,
+      42,
+    );
     expect(foundReport(web).status.selected).toEqual({
       selected: 'read',
       detail: {
@@ -364,21 +387,66 @@ describe('the app status (D.6, WI-1057)', () => {
             },
           ],
         },
+        // WI-1160's resource facts ride the same drill-in: the demo's measured rows.
+        services: {
+          kind: 'listed',
+          services: [
+            { name: 'web', type: 'ClusterIP', clusterIp: '10.43.12.7', ports: ['8080/TCP'] },
+          ],
+        },
+        claims: {
+          kind: 'listed',
+          claims: [
+            {
+              name: 'web-db',
+              provider: 'pg',
+              ready: true,
+              scheduled: true,
+              notReady: null,
+              advisories: [],
+              reconcileTimeout: null,
+              secretRef: 'web-db-conn',
+              backing: null,
+              size: '5.0 GB / 10 GB (50%)',
+            },
+          ],
+        },
+        secretRefs: [{ env: 'DATABASE_URL', secret: 'web-db-conn', key: 'url', scope: 'base' }],
       },
     });
     // The worker's selector matched nothing in its namespace: the honest EMPTY
-    // list is a fact, never a failure and never a fabricated pod.
-    const worker = await api.appStatus('prod-eu', 'web-prod', 'web-worker', undefined, undefined, undefined, 43);
+    // list is a fact, never a failure and never a fabricated pod — and the resource
+    // facts are measured-empty too, not absent.
+    const worker = await api.appStatus(
+      'prod-eu',
+      'web-prod',
+      'web-worker',
+      undefined,
+      undefined,
+      undefined,
+      43,
+    );
     expect(foundReport(worker).status.selected).toEqual({
       selected: 'read',
       detail: {
         workload: { namespace: 'web', name: 'web-worker' },
         cr: { cr: 'found', phase: 'Ready' },
         pods: { kind: 'listed', pods: [] },
+        services: { kind: 'listed', services: [] },
+        claims: { kind: 'listed', claims: [] },
+        secretRefs: [],
       },
     });
     // The api bundle's crash-looping container, the kubelet's own words.
-    const apiRead = await api.appStatus('prod-eu', 'api-prod', 'api', undefined, undefined, undefined, 44);
+    const apiRead = await api.appStatus(
+      'prod-eu',
+      'api-prod',
+      'api',
+      undefined,
+      undefined,
+      undefined,
+      44,
+    );
     expect(foundReport(apiRead).status.selected).toMatchObject({
       selected: 'read',
       detail: {
@@ -406,7 +474,15 @@ describe('the app status (D.6, WI-1057)', () => {
     await api.unlock();
     // The legacy unlabelled registration, nothing synced: no child read, no
     // sibling scope, the application label absent.
-    const docs = await api.appStatus('prod-eu', 'docs-prod', null, undefined, undefined, undefined, 45);
+    const docs = await api.appStatus(
+      'prod-eu',
+      'docs-prod',
+      null,
+      undefined,
+      undefined,
+      undefined,
+      45,
+    );
     expect(docs.report).toEqual({
       registration: 'found',
       status: {
@@ -428,7 +504,15 @@ describe('the app status (D.6, WI-1057)', () => {
     });
     // A pick the registration does not deploy: the typed unknown, carrying what
     // it DOES deploy.
-    const typos = await api.appStatus('prod-eu', 'web-prod', 'typo-workload', undefined, undefined, undefined, 46);
+    const typos = await api.appStatus(
+      'prod-eu',
+      'web-prod',
+      'typo-workload',
+      undefined,
+      undefined,
+      undefined,
+      46,
+    );
     expect(foundReport(typos).status.selected).toEqual({
       selected: 'not_asked',
       why: {
@@ -442,12 +526,28 @@ describe('the app status (D.6, WI-1057)', () => {
   test('a registration the target does not hold answers missing as a reached report', async () => {
     installMockIpc({ opDelayMs: 0 });
     await api.unlock();
-    const envelope = await api.appStatus('prod-eu', 'ghost-app', null, undefined, undefined, undefined, 47);
+    const envelope = await api.appStatus(
+      'prod-eu',
+      'ghost-app',
+      null,
+      undefined,
+      undefined,
+      undefined,
+      47,
+    );
     expect(envelope.reach).toEqual({ status: 'reached' });
     expect(envelope.report).toEqual({ registration: 'missing' });
     expect(envelope.at).toBe(1_700_000_000_000);
     // An unknown target is the store's own refusal, as for every read.
-    const ghost = await api.appStatus('ghost', 'web-prod', null, undefined, undefined, undefined, 48);
+    const ghost = await api.appStatus(
+      'ghost',
+      'web-prod',
+      null,
+      undefined,
+      undefined,
+      undefined,
+      48,
+    );
     expect(ghost.report).toBeNull();
     expect(ghost.reach).toMatchObject({
       status: 'failed',
@@ -462,12 +562,28 @@ describe('the app status (D.6, WI-1057)', () => {
     // arguments, before any read exists — no trace entry, no pending id, nothing
     // reserved.
     await expect(
-      api.appStatus('prod-eu', 'web-prod', 7 as unknown as string, undefined, undefined, undefined, 49),
+      api.appStatus(
+        'prod-eu',
+        'web-prod',
+        7 as unknown as string,
+        undefined,
+        undefined,
+        undefined,
+        49,
+      ),
     ).rejects.toMatchObject({ command: 'app_status' });
     expect(mockD5State().trace.filter((entry) => entry.kind === 'app-status')).toEqual([]);
     expect(mockD5State().pendingReads.size).toBe(0);
     // The well-formed read with the same id works — nothing was reserved.
-    const envelope = await api.appStatus('prod-eu', 'web-prod', null, undefined, undefined, undefined, 49);
+    const envelope = await api.appStatus(
+      'prod-eu',
+      'web-prod',
+      null,
+      undefined,
+      undefined,
+      undefined,
+      49,
+    );
     expect(envelope.report?.registration).toBe('found');
     expect(mockD5State().trace).toContainEqual({ kind: 'app-status', id: '49' });
   });
@@ -486,7 +602,15 @@ describe('the app status (D.6, WI-1057)', () => {
   test('read_cancel trips the held app status read, and the lock cancels it too', async () => {
     installMockIpc({ opDelayMs: 0, holdReads: ['app-status'] });
     await api.unlock();
-    const pending = api.appStatus('prod-eu', 'web-prod', 'web', undefined, undefined, undefined, 50);
+    const pending = api.appStatus(
+      'prod-eu',
+      'web-prod',
+      'web',
+      undefined,
+      undefined,
+      undefined,
+      50,
+    );
     await api.readCancel(50);
     const error = await refused(() => pending);
     expect(error.error.code).toBe('apprafter::op::cancelled');
@@ -2293,7 +2417,15 @@ describe('the application unpin prepare (D.6, WI-1123)', () => {
 
   /** The WI-1120 readback of the demo workload's CR facts. */
   const crFacts = async () => {
-    const envelope = await api.appStatus('prod-eu', 'api-prod', 'api', undefined, undefined, undefined, 901);
+    const envelope = await api.appStatus(
+      'prod-eu',
+      'api-prod',
+      'api',
+      undefined,
+      undefined,
+      undefined,
+      901,
+    );
     const { report } = envelope;
     if (report?.registration !== 'found')
       throw new Error(`expected the found registration: ${JSON.stringify(report)}`);
@@ -2357,7 +2489,15 @@ describe('the application unpin prepare (D.6, WI-1123)', () => {
     });
     // The OTHER children were never touched: the measured-unpinned
     // `api-worker` keeps its own fact.
-    const worker = await api.appStatus('prod-eu', 'api-prod', 'api-worker', undefined, undefined, undefined, 902);
+    const worker = await api.appStatus(
+      'prod-eu',
+      'api-prod',
+      'api-worker',
+      undefined,
+      undefined,
+      undefined,
+      902,
+    );
     const workerReport = foundReport(worker);
     if (workerReport.status.selected.selected !== 'read') {
       throw new Error(
@@ -2557,7 +2697,15 @@ describe('the application unpin prepare (D.6, WI-1123)', () => {
       reference: 'ghcr.io/apprafter-demo/api@sha256:5f8a1c4e7b0d3f6a9c2e5b18d4f7a0c3e6b9d2f5',
     });
     // And the neighbour child never moved: measured-unpinned throughout.
-    const worker = await api.appStatus('prod-eu', 'api-prod', 'api-worker', undefined, undefined, undefined, 903);
+    const worker = await api.appStatus(
+      'prod-eu',
+      'api-prod',
+      'api-worker',
+      undefined,
+      undefined,
+      undefined,
+      903,
+    );
     const workerReport = foundReport(worker);
     if (workerReport.status.selected.selected !== 'read') {
       throw new Error(

@@ -3,6 +3,8 @@
 // up in screenshots and docs), and no generated IPC type has a string field that could carry a
 // token, a password or a secret to the page.
 import { expect, test } from 'bun:test';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const TOKEN_SHAPED = /[A-Za-z0-9]{64}/;
@@ -27,6 +29,19 @@ async function hits(dir: string, pattern: string, rule: RegExp): Promise<string[
     if (match !== null) found.push(`${file}: ${match[0]}`);
   }
   return found;
+}
+
+/** EVERY match of `rule` (as a global, case-form-preserving scan) in every file
+ *  `pattern` names — not just the first per file: a permit-listed type that grew a
+ *  SECOND sensitive field must still be caught, not hidden behind the permitted one. */
+async function allHits(dir: string, pattern: string, ruleSource: string): Promise<string[]> {
+  const global = new RegExp(ruleSource, 'gi');
+  const found: string[] = [];
+  for await (const file of new Bun.Glob(pattern).scan({ cwd: dir })) {
+    const text = await Bun.file(join(dir, file)).text();
+    for (const match of text.matchAll(global)) found.push(`${file}: ${match[0]}`);
+  }
+  return found.sort();
 }
 
 test('the rules see what they look for', () => {
@@ -74,8 +89,40 @@ test('nothing under src/ipc/mock is token-shaped', async () => {
   expect(await hits(join(import.meta.dir, 'mock'), '**/*', TOKEN_SHAPED)).toEqual([]);
 });
 
-test('no generated IPC type has a string field named like a secret', async () => {
-  expect(await hits(join(import.meta.dir, 'generated'), '**/*.ts', SECRET_FIELD)).toEqual([]);
+test('no generated IPC type has a string field named like a secret, save the two WI-1160 name facts', async () => {
+  // The ONLY two permitted string-typed sensitive names, each a Kubernetes object NAME
+  // by design: `ResourceClaimFact.secretRef` is the claim CRD's `connectionSecretRef`
+  // (the connection Secret's NAME), and `SecretRefFact.secret` is a binding's
+  // SECRET/KEY names. No VALUE can ride on them: the core read makes no Secret
+  // get/list (its exact argv is asserted) and its serialization test holds a literal
+  // value marker never reaches IPC. The permit is EXACT — the whole all-properties
+  // scan must equal it, so any second sensitive field in these same two types (or
+  // anywhere else) still fails this guard.
+  expect(await allHits(join(import.meta.dir, 'generated'), '**/*.ts', SECRET_FIELD.source)).toEqual(
+    ['ResourceClaimFact.ts: secretRef: string', 'SecretRefFact.ts: secret: string'],
+  );
+});
+
+test('the permit scan reads every sensitive property, not just the first per file', async () => {
+  // Synthetic shapes only — no real credential appears anywhere in this file or its
+  // fixtures. One temp file mimics the permitted type WITH an added token field, and
+  // another file carries a password-shaped property: the all-properties scan surfaces
+  // both, so an exact-equality guard cannot be blinded by a permitted first match.
+  const dir = await mkdtemp(join(tmpdir(), 'apprafter-secret-guard-'));
+  try {
+    await writeFile(
+      join(dir, 'ResourceClaimFact.ts'),
+      'export type ResourceClaimFact = {\nname: string,\nsecretRef: string,\nrenewToken: string,\n}',
+    );
+    await writeFile(join(dir, 'Other.ts'), 'export type Other = {\ndbPassword?: string,\n}');
+    expect(await allHits(dir, '**/*.ts', SECRET_FIELD.source)).toEqual([
+      'Other.ts: dbPassword?: string',
+      'ResourceClaimFact.ts: renewToken: string',
+      'ResourceClaimFact.ts: secretRef: string',
+    ]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test('the one generated type that carries a recovery key is LockOnPlan, by design (D.4a T79)', async () => {

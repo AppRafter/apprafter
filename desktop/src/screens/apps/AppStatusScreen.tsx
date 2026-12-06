@@ -66,6 +66,14 @@ import { envCell, healthTone, healthWords, UNMEASURED } from './AppsScreen';
 import { AppRemoveSection, type AppRemoveWiring } from './remove/AppRemove';
 import { AppRestartSection, type AppRestartWiring } from './restart/AppRestart';
 import { AppRollbackSection, type AppRollbackWiring } from './rollback/AppRollback';
+import {
+  formatPodAge,
+  freshnessWords,
+  podAgeCell,
+  StaleConfigNote,
+  WorkloadDiagnostics,
+} from './status/WorkloadDiagnostics';
+import { WorkloadResources } from './status/WorkloadResources';
 import { AppUnpinSection, type AppUnpinWiring } from './unpin/AppUnpin';
 
 export interface AppStatusScreenProps {
@@ -191,27 +199,40 @@ export function kubeWords(kind: KubeErrorKind): string {
  *  denominator is unknown (`?`), never a made-up 1. */
 const readyCell = (pod: PodFact): string => `${pod.ready}/${pod.containers ?? '?'}`;
 
-const POD_COLUMNS: readonly DataColumn<PodFact>[] = [
-  { id: 'name', header: 'Name', cell: (pod) => pod.name ?? '?' },
-  { id: 'ready', header: 'Ready', cell: (pod) => readyCell(pod) },
-  { id: 'phase', header: 'Phase', cell: (pod) => pod.phase ?? UNMEASURED },
-  { id: 'waiting', header: 'Waiting', cell: (pod) => pod.waiting ?? UNMEASURED },
-  { id: 'restarts', header: 'Restarts', align: 'end', cell: (pod) => String(pod.restarts) },
-];
-
 /** No column sorts (the pods stay in the cluster list order): the sort props are inert. */
 const NO_SORT: SortState = { column: 'name', direction: 'ascending' };
 const keepSort = (): void => undefined;
 
-/** The pods table's columns: the kubelet's own facts, plus the per-pod Logs ask (WI-1063)
+/** The pods table's columns: the kubelet's own facts, WI-1159's own-fact age and env-config
+ *  freshness (each pod's start stamp aged by the page's clock; the composed read's
+ *  three-way staleness answer, unknown said as such), plus the per-pod Logs ask (WI-1063)
  *  when the section's wiring is there — each row's ask names that exact pod. */
 const podColumns = (
+  now: number,
   onPodAsk: ((pod: string) => void) | undefined,
-): readonly DataColumn<PodFact>[] =>
-  onPodAsk === undefined
-    ? POD_COLUMNS
+): readonly DataColumn<PodFact>[] => {
+  const base: readonly DataColumn<PodFact>[] = [
+    { id: 'name', header: 'Name', cell: (pod) => pod.name ?? '?' },
+    { id: 'ready', header: 'Ready', cell: (pod) => readyCell(pod) },
+    { id: 'phase', header: 'Phase', cell: (pod) => pod.phase ?? UNMEASURED },
+    { id: 'waiting', header: 'Waiting', cell: (pod) => pod.waiting ?? UNMEASURED },
+    { id: 'restarts', header: 'Restarts', align: 'end', cell: (pod) => String(pod.restarts) },
+    { id: 'age', header: 'Age', cell: (pod) => podAgeCell(pod, now) },
+    {
+      id: 'config',
+      header: 'Config',
+      cell: (pod) =>
+        pod.configFreshness === 'old' ? (
+          <span style={{ color: 'var(--fg-warn, #b58900)' }}>{freshnessWords(pod)}</span>
+        ) : (
+          freshnessWords(pod)
+        ),
+    },
+  ];
+  return onPodAsk === undefined
+    ? base
     : [
-        ...POD_COLUMNS,
+        ...base,
         {
           id: 'logs',
           header: 'Logs',
@@ -225,6 +246,7 @@ const podColumns = (
             ),
         },
       ];
+};
 
 interface FactRow {
   readonly fact: string;
@@ -569,8 +591,10 @@ function NoChildRead({ why }: { why: NoPodRead }): ReactNode {
  *  facts are said in their own measured words: a pin is the annotation's reference, a
  *  whole CR without one is honestly not pinned, and everything else — an old answer, a
  *  malformed annotation, an unreported tag — stays unavailable, never dressed up as
- *  "not pinned" or as a digest that was never read. */
-function Cr({ cr }: { cr: CrFacts }): ReactNode {
+ *  "not pinned" or as a digest that was never read. WI-1159 ages the image resolution
+ *  stamp by the page's clock when the CR reports one and it parses; an unparseable
+ *  stamp drops the age, never the resolution itself. */
+function Cr({ cr, now }: { cr: CrFacts; now: number }): ReactNode {
   if (cr.cr === 'found') {
     let pin: ReactNode;
     if (cr.pin === undefined) {
@@ -596,6 +620,11 @@ function Cr({ cr }: { cr: CrFacts }): ReactNode {
     }
     const tag = cr.image?.tag;
     const resolved = cr.image?.resolved;
+    const resolvedAt = cr.image?.resolvedAt;
+    const resolvedAge =
+      resolvedAt != null && !Number.isNaN(Date.parse(resolvedAt))
+        ? ` (resolved ${formatPodAge(resolvedAt, now)} ago)`
+        : '';
     return (
       <div style={{ display: 'grid', gap: 6 }}>
         <p style={{ margin: 0 }} role="note">
@@ -609,10 +638,10 @@ function Cr({ cr }: { cr: CrFacts }): ReactNode {
         {(tag !== undefined || resolved !== undefined) && (
           <p style={{ margin: 0 }} role="note">
             {tag !== undefined && resolved !== undefined
-              ? `The CR tracks ${tag}, resolved to ${resolved}.`
+              ? `The CR tracks ${tag}, resolved to ${resolved}${resolvedAge}.`
               : tag !== undefined
                 ? `The CR tracks ${tag}; no resolved digest is reported.`
-                : `The CR’s resolved image: ${resolved}; no tracked tag is reported.`}
+                : `The CR’s resolved image: ${resolved}${resolvedAge}; no tracked tag is reported.`}
           </p>
         )}
       </div>
@@ -635,12 +664,16 @@ function Cr({ cr }: { cr: CrFacts }): ReactNode {
 }
 
 /** The pod read's own answers: a listed zero is a fact, a refusal is said, never invented.
- *  With the Logs section wired, each pod row carries its own exact ask (WI-1063). */
+ *  With the Logs section wired, each pod row carries its own exact ask (WI-1063). The
+ *  age and freshness columns are the page's clock and the composed read's answer (WI-1159);
+ *  the rotation note rides only when at least one pod IS old. */
 function Pods({
   pods,
+  now,
   onPodAsk,
 }: {
   pods: PodFacts;
+  now: number;
   onPodAsk: ((pod: string) => void) | undefined;
 }): ReactNode {
   if (pods.kind === 'failed') {
@@ -651,29 +684,35 @@ function Pods({
     );
   }
   return (
-    <DataTable<PodFact>
-      label="Pods"
-      columns={podColumns(onPodAsk)}
-      rows={pods.pods}
-      rowKey={(pod) => `${pod.name ?? '?'}/${pod.phase ?? ''}/${pod.waiting ?? ''}`}
-      sort={NO_SORT}
-      onSort={keepSort}
-      empty="The read succeeded and listed no pods: the workload’s selector matched none."
-    />
+    <div style={{ display: 'grid', gap: 6 }}>
+      <DataTable<PodFact>
+        label="Pods"
+        columns={podColumns(now, onPodAsk)}
+        rows={pods.pods}
+        rowKey={(pod) => `${pod.name ?? '?'}/${pod.phase ?? ''}/${pod.waiting ?? ''}`}
+        sort={NO_SORT}
+        onSort={keepSort}
+        empty="The read succeeded and listed no pods: the workload’s selector matched none."
+      />
+      <StaleConfigNote pods={pods.pods} />
+    </div>
   );
 }
 
-/** The carried workload's facts: which workload, its CR, its pods — and the honest word
- *  where the bundle's only reported workload was read without an explicit pick. */
+/** The carried workload's facts: which workload, its CR (its diagnostics beside the
+ *  pin and image facts, WI-1159), its pods — and the honest word where the bundle's
+ *  only reported workload was read without an explicit pick. */
 function WorkloadRead({
   detail,
   picked,
   bundleSize,
+  now,
   onPodAsk,
 }: {
   detail: WorkloadDetail;
   picked: string | null;
   bundleSize: number;
+  now: number;
   onPodAsk: ((pod: string) => void) | undefined;
 }): ReactNode {
   const suffix =
@@ -691,8 +730,12 @@ function WorkloadRead({
       <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }}>
         namespace {detail.workload.namespace ?? 'unknown'}
       </p>
-      <Cr cr={detail.cr} />
-      <Pods pods={detail.pods} onPodAsk={onPodAsk} />
+      <Cr cr={detail.cr} now={now} />
+      {detail.cr.cr === 'found' && (
+        <WorkloadDiagnostics diagnostics={detail.cr.diagnostics} now={now} />
+      )}
+      <Pods pods={detail.pods} now={now} onPodAsk={onPodAsk} />
+      <WorkloadResources detail={detail} now={now} />
     </section>
   );
 }
@@ -703,11 +746,13 @@ function Selected({
   selected,
   picked,
   bundleSize,
+  now,
   onPodAsk,
 }: {
   selected: RegistrationStatus['selected'];
   picked: string | null;
   bundleSize: number;
+  now: number;
   onPodAsk: ((pod: string) => void) | undefined;
 }): ReactNode {
   switch (selected.selected) {
@@ -722,6 +767,7 @@ function Selected({
           detail={selected.detail}
           picked={picked}
           bundleSize={bundleSize}
+          now={now}
           onPodAsk={onPodAsk}
         />
       );
@@ -743,6 +789,7 @@ const NO_ROLLUP_WORDS = 'none — no tracked workload roll-up';
 function Found({
   answer,
   picked,
+  now,
   onChooseWorkload,
   logs,
   open,
@@ -753,6 +800,7 @@ function Found({
 }: {
   answer: RegistrationStatus;
   picked: string | null;
+  now: number;
   onChooseWorkload: (name: string) => void;
   logs: AppLogsPanelWiring | undefined;
   open: AppOpenPanelWiring | undefined;
@@ -861,6 +909,7 @@ function Found({
           selected={selected}
           picked={picked}
           bundleSize={workloads.length}
+          now={now}
           onPodAsk={logs === undefined ? undefined : (pod) => logs.onAsk(false, pod)}
         />
       </section>
@@ -995,6 +1044,7 @@ function Body(props: AppStatusScreenProps): ReactNode {
     <Found
       answer={answer.status}
       picked={props.workload}
+      now={now}
       onChooseWorkload={props.onChooseWorkload}
       logs={readOnly ? undefined : props.logs}
       open={readOnly ? undefined : props.open}
@@ -1050,14 +1100,11 @@ export function AppStatusScreen(props: AppStatusScreenProps): ReactNode {
   // or stream section is advertised — even if a wiring arrived, the page declines it.
   const readOnly = props.readOnly ?? false;
   const note = readOnly ? (
-    <p
-      role="note"
-      style={{ margin: '12px 0 0', color: 'var(--fg-faint)', fontSize: 12 }}
-    >
-      Read-only: this registration is outside the default visibility the existing
-      operations verify (apprafter-managed, AppProject 'apps'), so it has no Logs, Open,
-      Remove, Restart, Rollback or Unpin sections here. The facts below are still this
-      registration's own read, exactly as the cluster answered.
+    <p role="note" style={{ margin: '12px 0 0', color: 'var(--fg-faint)', fontSize: 12 }}>
+      Read-only: this registration is outside the default visibility the existing operations verify
+      (apprafter-managed, AppProject 'apps'), so it has no Logs, Open, Remove, Restart, Rollback or
+      Unpin sections here. The facts below are still this registration's own read, exactly as the
+      cluster answered.
     </p>
   ) : undefined;
   return (

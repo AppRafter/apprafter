@@ -1562,6 +1562,139 @@ fn export_app_status_wire_selective() {
     }
 }
 
+/// The selective committed writer for the workload resources wire (WI-1160) — the same
+/// safe seam as the writers above, never the unfiltered suite: it renders the whole
+/// surface into an owned tempdir and writes ONLY the files the workload-resources
+/// projection touches — the widened drill-in detail (`WorkloadDetail.ts`) and the new
+/// types its closure renders (`ServiceFact.ts`, `ServiceFacts.ts`,
+/// `ResourceClaimFact.ts`, `ClaimNotReady.ts`, `ClaimFacts.ts`, `SecretRefFact.ts`) —
+/// over the committed tree, then verifies exactly those files against the render. No
+/// command registry file is approved: the resources add no command, provider, read or
+/// query, so `commands.ts` must not move. Every written byte is a rendered byte;
+/// nothing is hand-authored, and no other working file is read for comparison or
+/// written.
+#[test]
+fn export_workload_resources_wire_selective() {
+    let _serial = writes();
+    let tmp = tempfile::tempdir().unwrap();
+    let files = render_into(tmp.path());
+
+    let dest = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("src/ipc/generated");
+    let approved: &[&Path] = &[
+        Path::new("WorkloadDetail.ts"),
+        Path::new("ServiceFact.ts"),
+        Path::new("ServiceFacts.ts"),
+        Path::new("ResourceClaimFact.ts"),
+        Path::new("ClaimNotReady.ts"),
+        Path::new("ClaimAdvisory.ts"),
+        Path::new("ReconcileTimeoutFact.ts"),
+        Path::new("ClaimFacts.ts"),
+        Path::new("SecretRefFact.ts"),
+    ];
+    // The render carries every approved output.
+    for output in approved {
+        assert!(files.contains(*output), "{}: missing from the render", output.display());
+    }
+
+    // The approved outputs are written only when they differ from the
+    // committed bytes — a new type file may not exist yet, in which case it
+    // is simply written; an existing one is never rewritten when it already
+    // matches. Every other working file is left exactly as it is.
+    for output in approved {
+        let rendered = fs::read(tmp.path().join(output)).unwrap();
+        let committed = fs::read(dest.join(output)).unwrap_or_default();
+        if rendered != committed {
+            if let Some(parent) = dest.join(output).parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::copy(tmp.path().join(output), dest.join(output)).unwrap();
+        }
+    }
+
+    // Exactly the approved files are verified against the render, and
+    // nothing else is asserted about the tree.
+    for output in approved {
+        let rendered = fs::read(tmp.path().join(output)).unwrap();
+        let written = fs::read(dest.join(output)).unwrap();
+        assert_eq!(
+            rendered,
+            written,
+            "{}: committed bytes differ from the render",
+            output.display()
+        );
+    }
+}
+
+/// The selective committed writer for the workload diagnostics wire (WI-1159) — the same
+/// safe seam as the writers above, never the unfiltered suite: it renders the whole
+/// surface into an owned tempdir and writes ONLY the files the diagnostics projection
+/// touches — the two widened answers (`CrFacts.ts`, `PodFact.ts`, `ImageStatus.ts`), the
+/// new diagnostics types their closure renders (`CrDiagnostics.ts`, `ProbeFact.ts`,
+/// `RecommendationFact.ts`, `RecommendationEntry.ts`, `ConfigFreshness.ts`) and the two
+/// roll-up facts the diagnostics carry (`HeldReconcile.ts`, `LedgerProblem.ts`) — over
+/// the committed tree, then verifies exactly those files against the render. No command
+/// registry file is approved: the diagnostics add no command, provider, read or query,
+/// so `commands.ts` must not move. Every written byte is a rendered byte; nothing is
+/// hand-authored, and no other working file is read for comparison or written.
+#[test]
+fn export_workload_diagnostics_wire_selective() {
+    let _serial = writes();
+    let tmp = tempfile::tempdir().unwrap();
+    let files = render_into(tmp.path());
+
+    let dest = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("src/ipc/generated");
+    let approved: &[&Path] = &[
+        Path::new("CrFacts.ts"),
+        Path::new("PodFact.ts"),
+        Path::new("ImageStatus.ts"),
+        Path::new("CrDiagnostics.ts"),
+        Path::new("ProbeFact.ts"),
+        Path::new("RecommendationFact.ts"),
+        Path::new("RecommendationEntry.ts"),
+        Path::new("ConfigFreshness.ts"),
+        Path::new("HeldReconcile.ts"),
+        Path::new("LedgerProblem.ts"),
+    ];
+    // The render carries every approved output.
+    for output in approved {
+        assert!(files.contains(*output), "{}: missing from the render", output.display());
+    }
+
+    // The approved outputs are written only when they differ from the
+    // committed bytes — a new type file may not exist yet, in which case it
+    // is simply written; an existing one is never rewritten when it already
+    // matches. Every other working file is left exactly as it is.
+    for output in approved {
+        let rendered = fs::read(tmp.path().join(output)).unwrap();
+        let committed = fs::read(dest.join(output)).unwrap_or_default();
+        if rendered != committed {
+            if let Some(parent) = dest.join(output).parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::copy(tmp.path().join(output), dest.join(output)).unwrap();
+        }
+    }
+
+    // Exactly the approved files are verified against the render, and
+    // nothing else is asserted about the tree.
+    for output in approved {
+        let rendered = fs::read(tmp.path().join(output)).unwrap();
+        let written = fs::read(dest.join(output)).unwrap();
+        assert_eq!(
+            rendered,
+            written,
+            "{}: committed bytes differ from the render",
+            output.display()
+        );
+    }
+}
+
 /// The selective committed writer for the Restart wire (WI-1110) — the same
 /// safe seam as the writer above, never the unfiltered suite: it renders
 /// the whole surface into an owned tempdir and writes ONLY the regenerated
