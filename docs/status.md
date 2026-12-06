@@ -258,10 +258,20 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > implement yet. The Notifications view and unread bell are connected to the native inbox,
 > including read/unread controls and filters. Target tabs now show Overview, Nodes and Platform
 > through the native read commands, with live/manual refresh and native window-visibility gates.
-> In **Applications**, select a registration to see its Argo CD sync and health, then choose a
-> workload to see its reported phase, pod readiness and restarts. These are separate observations:
-> a workload can report `Ready` while a pod is restarting. If the account cannot list pods,
-> the registration and any available workload status remain visible.
+> In **Applications**, select a registration to see its Argo CD sync and health and an
+> overview of its workloads before choosing any: each workload's reported phase, image and
+> pod readiness. Selecting a workload there opens its detail, with its pods and their
+> restarts among it. These are separate observations: a workload can report `Ready` while
+> a pod is restarting, and a registration's health is its own Argo CD verdict — shown beside
+> the workload counts, never as their roll-up, so the two can disagree. An application's other
+> registrations are listed the same way, each with its own namespace, sync and health, and
+> each name opens exactly that registration. A read that answered is shown as measured: a
+> workload with no pods reads `0/0`, while a pod list the account is not permitted to read
+> shows unknown, never as zero — and a refusal on one read leaves every fact that did
+> answer on screen. A workload's detail stays inside its own scope: its Services and
+> resource claims, and the Secret bindings its manifest declares — environment variable,
+> Secret and key names with the binding's scope. Names only: Desktop does not read
+> Secrets, and no value is fetched.
 > Open **Logs** for a workload or a single pod to read recent output or follow new lines.
 > You can choose the container and how many previous lines to show. Stop, leaving the
 > selected workload, hiding its tab or locking the app ends the stream.
@@ -276,8 +286,21 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > previews the file and any `.gitignore` change. Cancelling before generation writes
 > nothing; cancelling after generation leaves those files on disk without staging,
 > committing or pushing them. Only **Register application** creates the Argo CD
-> registration. If the server response is lost, **Check Applications** reads the list
-> without repeating the write.
+> registration. After a confirmed creation — once any setup receipt it shows has been
+> acknowledged — and after **Check Applications** on an uncertain result, Desktop opens
+> the exact registration that was reviewed, by target, AppProject and name; a confirmed
+> review is never registered a second time. Choose a preset or custom AppProject for
+> the registration. For its workloads, select a suggested destination namespace or type
+> a new one; Argo CD requests its creation during sync. If the private repository has
+> no matching credential on this target, the result shows the provider's token settings
+> and the repository address prefix to register on that target. Desktop does not ask
+> for or display the token; enter it in your terminal. The deploy step names the environment
+> explicitly: choose
+> one of the manifest's declared environments or Base — an untouched field is never a
+> silent base deploy. Beside the form, Desktop offers hints bound to the selected target:
+> namespace names the target has, and the cluster's declared default environment. Each
+> hint is a best-effort read reported on its own — answered, refused, or unknown — and
+> no hint is required to register.
 > In a registration’s details, **Remove** lets you review that registration or all registrations
 > with its application label on the selected target. Choose whether to keep the synced workloads
 > and other resources or ask Argo CD to clean them up. After confirmation, the result shows
@@ -318,7 +341,12 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > moved to the pinned image, held it through the next reconcile and returned to the
 > original image after the pin was released, each time on a fresh pod while the sibling
 > workload kept its pod and image; the running container content matched the workload’s
-> original OCI manifest and config. Recorded on Linux only; on macOS and Windows a
+> original OCI manifest and config. That walk is the earlier build’s evidence, recorded
+> before the current candidate: the Applications behaviour has changed since, and the
+> candidate’s verification is offline so far — the same CLI/PTY parity baselines pass
+> across all eleven actions, and the Desktop suite passes. The candidate’s own connected
+> walk and the two native package builds are still outstanding, so Applications
+> verification is not complete. Recorded on Linux only; on macOS and Windows a
 > successful build is still required, with no functional testing at this stage.
 > Each Target page also has a Notifications switch backed by its saved native preference;
 > native handler and mounted Shell tests cover saving and reading it back. Each target's pulse
