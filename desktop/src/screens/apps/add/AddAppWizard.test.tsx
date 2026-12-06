@@ -960,3 +960,161 @@ describe('the generate return — the one-use reinspection callback (WI-1092)', 
     expect(wires.calls).toEqual([{ path: '/repo/a', remote: null, readId: 41 }]);
   });
 });
+
+describe('the declared environment is an explicit choice (WI-1162)', () => {
+  const MANIFEST_DEVPROD: ManifestRead = {
+    kind: 'facts',
+    facts: { namespace: 'team-x', environments: ['dev', 'prod'] },
+  };
+  /** The WIRE shape of the same read (flat facts), for the real adapter's harness. */
+  const WIRE_DEVPROD: AddSourceRead = {
+    git: { suggestion: { ...FACTS_A } },
+    manifest: { read: { kind: 'facts', namespace: 'team-x', environments: ['dev', 'prod'] } },
+  };
+  /** The exact local journey to the Registration step, the read answered before any choice. */
+  const toRegistration = async (user: ReturnType<typeof userEvent.setup>) => {
+    await goLocal(user);
+    await chooseFolder(user, '/repo/a');
+    await waitFor(() => expect(field('Repository URL').value).toBe(FACTS_A.repoUrl));
+    await user.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(() => expect(field('Destination namespace').value).toBe('team-x'));
+  };
+
+  test('an untouched blank is no choice: no card checked, the base name never advertised, the review held', async () => {
+    const { user, onReview } = renderWizard(settledPort(GIT_OK_A, MANIFEST_DEVPROD));
+    await toRegistration(user);
+    expect(field('Environment').value).toBe('');
+    expect((screen.getByRole('radio', { name: 'dev' }) as HTMLInputElement).checked).toBe(false);
+    expect((screen.getByRole('radio', { name: 'prod' }) as HTMLInputElement).checked).toBe(false);
+    expect(
+      (screen.getByRole('radio', { name: 'Base (no environment)' }) as HTMLInputElement).checked,
+    ).toBe(false);
+    expect(
+      screen.getByText(
+        'Pick a declared environment — or Base. An untouched blank is never a base deploy.',
+      ),
+    ).toBeDefined();
+    // The base registration the untouched blank would silently make is never advertised.
+    expect(screen.queryByText(/Argo CD will register/)).toBeNull();
+    const review = screen.getByRole('button', { name: 'Review' }) as HTMLButtonElement;
+    expect(review.disabled).toBe(true);
+    await user.click(review);
+    expect(onReview).not.toHaveBeenCalled();
+  });
+
+  test('an explicit environment names the registration: a-app-dev, and dev rides to the review', async () => {
+    const { user, onReview } = renderWizard(settledPort(GIT_OK_A, MANIFEST_DEVPROD));
+    await toRegistration(user);
+    await user.click(screen.getByRole('radio', { name: 'dev' }));
+    expect(field('Environment').value).toBe('dev');
+    expect(screen.getByText('Argo CD will register ‘a-app-dev’.')).toBeDefined();
+    const review = screen.getByRole('button', { name: 'Review' }) as HTMLButtonElement;
+    expect(review.disabled).toBe(false);
+    await user.click(review);
+    expect(onReview).toHaveBeenCalledTimes(1);
+    expect(onReview.mock.calls[0]?.[0]).toMatchObject({
+      env: 'dev',
+      logicalName: 'a-app',
+      namespace: 'team-x',
+      sourceKind: 'local',
+      localPath: '/repo/a',
+    });
+  });
+
+  test('a deliberate base is its own choice: the plain name, and null rides to the review', async () => {
+    const { user, onReview } = renderWizard(settledPort(GIT_OK_A, MANIFEST_DEVPROD));
+    await toRegistration(user);
+    await user.click(screen.getByRole('radio', { name: 'Base (no environment)' }));
+    expect(field('Environment').value).toBe('');
+    expect(
+      (screen.getByRole('radio', { name: 'Base (no environment)' }) as HTMLInputElement).checked,
+    ).toBe(true);
+    expect((screen.getByRole('radio', { name: 'dev' }) as HTMLInputElement).checked).toBe(false);
+    expect(screen.getByText('Argo CD will register ‘a-app’.')).toBeDefined();
+    const review = screen.getByRole('button', { name: 'Review' }) as HTMLButtonElement;
+    expect(review.disabled).toBe(false);
+    await user.click(review);
+    expect(onReview).toHaveBeenCalledTimes(1);
+    expect(onReview.mock.calls[0]?.[0]).toMatchObject({ env: null, logicalName: 'a-app' });
+  });
+
+  test('deleting the environment text is no choice at all: the review waits again, never a base', async () => {
+    const { user, onReview } = renderWizard(settledPort(GIT_OK_A, MANIFEST_DEVPROD));
+    await toRegistration(user);
+    // An explicit env first…
+    await user.click(screen.getByRole('radio', { name: 'dev' }));
+    expect(screen.getByText('Argo CD will register ‘a-app-dev’.')).toBeDefined();
+    // …then the text deleted by hand: no card stands, no name is advertised, and the
+    // review is held again — a cleared field is never a silent base deploy.
+    await user.clear(field('Environment'));
+    expect(field('Environment').value).toBe('');
+    expect((screen.getByRole('radio', { name: 'dev' }) as HTMLInputElement).checked).toBe(false);
+    expect(
+      (screen.getByRole('radio', { name: 'Base (no environment)' }) as HTMLInputElement).checked,
+    ).toBe(false);
+    expect(screen.queryByText(/Argo CD will register/)).toBeNull();
+    const review = screen.getByRole('button', { name: 'Review' }) as HTMLButtonElement;
+    expect(review.disabled).toBe(true);
+    await user.click(review);
+    expect(onReview).not.toHaveBeenCalled();
+    // …until the Base card is pressed deliberately.
+    await user.click(screen.getByRole('radio', { name: 'Base (no environment)' }));
+    expect((review as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.getByText('Argo CD will register ‘a-app’.')).toBeDefined();
+  });
+
+  test('a changed folder’s fresh answer retires a choice it does not declare; the review waits again', async () => {
+    const wires = wireHarness();
+    wires.answerWith(41, WIRE_DEVPROD);
+    const second = wires.defer(42);
+    const { user, onReview } = renderWizard(wires.inspect);
+    await goLocal(user);
+    await chooseFolder(user, '/repo/a');
+    await waitFor(() => expect(field('Repository URL').value).toBe(FACTS_A.repoUrl));
+    await user.click(screen.getByRole('button', { name: 'Continue' }));
+    await user.click(screen.getByRole('radio', { name: 'dev' }));
+    // Back: another folder, whose manifest declares only staging.
+    await user.click(screen.getByRole('button', { name: 'Back' }));
+    await chooseFolder(user, '/repo/b');
+    await act(async () => {
+      second.resolve({
+        git: { suggestion: { ...FACTS_B } },
+        manifest: { read: { kind: 'facts', namespace: 'team-y', environments: ['staging'] } },
+      });
+    });
+    await waitFor(() => expect(field('Repository URL').value).toBe(FACTS_B.repoUrl));
+    await user.click(screen.getByRole('button', { name: 'Continue' }));
+    // The dev choice did not survive B's manifest: no stale card, no stale text, and
+    // the review is held again until a fresh explicit choice is made.
+    expect(field('Environment').value).toBe('');
+    expect(screen.queryByRole('radio', { name: 'dev' })).toBeNull();
+    expect((screen.getByRole('radio', { name: 'staging' }) as HTMLInputElement).checked).toBe(
+      false,
+    );
+    expect(screen.queryByText(/Argo CD will register/)).toBeNull();
+    const review = screen.getByRole('button', { name: 'Review' }) as HTMLButtonElement;
+    expect(review.disabled).toBe(true);
+    await user.click(review);
+    expect(onReview).not.toHaveBeenCalled();
+  });
+
+  test('a base-only manifest keeps the old flow: the blank field is the base deploy', async () => {
+    const { user, onReview } = renderWizard(
+      settledPort(GIT_OK_A, { kind: 'facts', facts: { namespace: null, environments: [] } }),
+    );
+    await goLocal(user);
+    await chooseFolder(user, '/repo/a');
+    await waitFor(() =>
+      expect(screen.getByText(/no environments declared \(base only\)/)).toBeDefined(),
+    );
+    await user.click(screen.getByRole('button', { name: 'Continue' }));
+    expect(screen.getByText(/declares no environments — a base-only deploy/)).toBeDefined();
+    // No choice cards at all — and the untouched blank still reviews as the base deploy.
+    expect(screen.queryByRole('radio', { name: 'Base (no environment)' })).toBeNull();
+    await user.type(field('Destination namespace'), 'apprafter');
+    const review = screen.getByRole('button', { name: 'Review' }) as HTMLButtonElement;
+    expect(review.disabled).toBe(false);
+    await user.click(review);
+    expect(onReview.mock.calls[0]?.[0]).toMatchObject({ env: null, sourceKind: 'local' });
+  });
+});

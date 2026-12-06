@@ -524,6 +524,95 @@ describe('reviewArgsOf — the draft’s one transport form', () => {
   });
 });
 
+describe('the declared environment is an explicit, re-validated choice (WI-1162)', () => {
+  const LOCAL = run(initialAddAppDraft(), {
+    type: 'sourceKind',
+    value: 'local',
+    generation: 1,
+  });
+
+  test('an untouched blank starts undecided, and no read or verdict promotes it', () => {
+    expect(initialAddAppDraft().deployPick).toBe('undecided');
+    const after = run(LOCAL, started(2), answered(2));
+    expect(after.env).toEqual(blank);
+    expect(after.deployPick).toBe('undecided');
+    const missing = run(
+      after,
+      { type: 'localPath', value: '/repo/b', generation: 3 },
+      started(4, '/repo/b'),
+      answered(4, GIT_OK_B, { kind: 'missing' }, '/repo/b'),
+    );
+    expect(missing.env).toEqual(blank);
+    expect(missing.deployPick).toBe('undecided');
+  });
+
+  test('a choice the fresh manifest does not declare retires undecided — never carried stale', () => {
+    // Picked through the declared-environments picker…
+    const picked = run(LOCAL, started(2), answered(2), { type: 'deploy', value: 'staging' });
+    expect(picked.env).toEqual({ text: 'staging', origin: 'operator' });
+    expect(picked.deployPick).toBe('env');
+    // …or typed by hand: both are explicit env choices, both re-validated.
+    const typed = run(LOCAL, started(2), answered(2), {
+      type: 'text',
+      field: 'env',
+      value: 'staging',
+    });
+    expect(typed.deployPick).toBe('env');
+    // A new read (a reinspection, another folder) whose manifest declares only prod:
+    // the staging choice is stale, and retires to an undecided blank — never onto base.
+    const prodOnly = {
+      kind: 'facts',
+      facts: { namespace: 'team-x', environments: ['prod'] },
+    } as ManifestRead;
+    for (const chosen of [picked, typed]) {
+      const moved = run(
+        chosen,
+        { type: 'localPath', value: '/repo/b', generation: 3 },
+        started(4, '/repo/b'),
+        answered(4, GIT_OK_B, prodOnly, '/repo/b'),
+      );
+      expect(moved.env).toEqual(blank);
+      expect(moved.deployPick).toBe('undecided');
+    }
+  });
+
+  test('a still-declared choice and a deliberate base stand a fresh answer', () => {
+    const chosen = run(LOCAL, started(2), answered(2), { type: 'deploy', value: 'staging' });
+    expect(run(chosen, started(3), answered(3)).env).toEqual({
+      text: 'staging',
+      origin: 'operator',
+    });
+    // Base is the picker's own null: a deliberate, standing choice — under a declared
+    // set and under a base-only manifest alike.
+    const base = run(LOCAL, started(2), answered(2), { type: 'deploy', value: null });
+    expect(base.env).toEqual({ text: '', origin: 'operator' });
+    expect(base.deployPick).toBe('base');
+    expect(run(base, started(3), answered(3)).deployPick).toBe('base');
+    expect(
+      run(
+        base,
+        started(3),
+        answered(3, GIT_OK, { kind: 'facts', facts: { namespace: null, environments: [] } }),
+      ).deployPick,
+    ).toBe('base');
+  });
+
+  test('deleting the environment text is no choice at all — never a silent base', () => {
+    const picked = run(LOCAL, started(2), answered(2), { type: 'deploy', value: 'staging' });
+    const cleared = run(picked, { type: 'text', field: 'env', value: '' });
+    expect(cleared.env).toEqual(blank);
+    expect(cleared.deployPick).toBe('undecided');
+    // Even after a deliberate base, clearing the text retires the whole decision.
+    const base = run(LOCAL, started(2), answered(2), { type: 'deploy', value: null });
+    const clearedBase = run(base, { type: 'text', field: 'env', value: ' ' });
+    expect(clearedBase.env).toEqual(blank);
+    expect(clearedBase.deployPick).toBe('undecided');
+    // And a typed word is an explicit env choice on its own.
+    const typed = run(cleared, { type: 'text', field: 'env', value: 'dev' });
+    expect(typed.deployPick).toBe('env');
+  });
+});
+
 describe('dnsNameProblem — the one k8s label rule for both names', () => {
   test('empty, length, characters, edge dashes', () => {
     expect(dnsNameProblem('')).toBe('empty');

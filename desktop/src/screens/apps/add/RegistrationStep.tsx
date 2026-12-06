@@ -6,10 +6,16 @@
 // derived behind the operator's back. The one local read's manifest half may have
 // answered (WI-1088): a detected namespace shows as the field's observed origin, and
 // the workload's declared environments show as the deploy picker's real options —
-// both still operator-owned, a typed value never overwritten. Nothing here checks a
-// checkout, a cluster or a credential, and nothing registers — Review only asks the
-// owner for the review/execute path (WI-1075); nothing here says "validated": a
-// namespace read is a picker fact, not an app validation.
+// both still operator-owned, a typed value never overwritten.
+//
+// WI-1162: once a read declared environments, the deploy is an EXPLICIT choice — each
+// declared key beside a deliberate Base, an untouched blank never a silent base deploy —
+// and the step shows the exact Argo CD registration name the native prepare will derive
+// (`<name>`, or `<name>-<env>`), so the two can never be mistaken. The name is not
+// advertised while the choice itself is still missing. Nothing here checks a checkout,
+// a cluster or a credential, and nothing registers — Review only asks the owner for the
+// review/execute path (WI-1075); nothing here says "validated": a namespace read is a
+// picker fact, not an app validation.
 import { ChoiceCardGroup } from '../../../components/ChoiceCardGroup';
 import { TextField } from '../../../components/TextField';
 import {
@@ -20,12 +26,15 @@ import {
   dnsNameMessage,
   dnsNameProblem,
   type FieldDraft,
+  registrationNameOf,
 } from './model';
 import type { AddAppDraft, DraftField } from './state';
 
 export interface RegistrationStepProps {
   readonly draft: AddAppDraft;
   readonly onText: (field: DraftField, value: string) => void;
+  /** The declared-environments picker's explicit choice: a declared key, or `null` (Base). */
+  readonly onDeploy: (env: string | null) => void;
   readonly onProject: (project: AppProject) => void;
   readonly onGate: (gate: CoverageGate) => void;
 }
@@ -51,7 +60,13 @@ function nameHint(
   return fallback;
 }
 
-export function RegistrationStep({ draft, onText, onProject, onGate }: RegistrationStepProps) {
+export function RegistrationStep({
+  draft,
+  onText,
+  onDeploy,
+  onProject,
+  onGate,
+}: RegistrationStepProps) {
   const nameProblem = dnsNameProblem(draft.logicalName.text.trim());
   const namespaceProblem = dnsNameProblem(draft.namespace.text.trim());
   // The manifest half's picker facts, when the read answered with facts: the declared
@@ -59,6 +74,22 @@ export function RegistrationStep({ draft, onText, onProject, onGate }: Registrat
   const manifestFacts =
     draft.manifest.status === 'read' && draft.manifest.read.kind === 'facts'
       ? draft.manifest.read.facts
+      : null;
+  const declared = manifestFacts?.environments ?? [];
+  // WI-1162: the explicit choice is the picker's own (`deployPick`) — a picked declared
+  // environment, the Base card, or a typed environment. An untouched blank and a
+  // DELETED text are no choice at all, never a silent base deploy.
+  const chosen = draft.deployPick !== 'undecided';
+  const choiceMissing = declared.length > 0 && !chosen;
+  const envText = draft.env.text.trim();
+  // The exact Argo CD registration name the native prepare will derive, shown before
+  // anything confirms — but never advertised while the choice is still missing: an
+  // undecided blank must not be dressed up as the base name it would silently make.
+  const proposed =
+    nameProblem === null &&
+    draft.logicalName.text.trim() !== '' &&
+    (chosen || declared.length === 0)
+      ? registrationNameOf(draft.logicalName.text.trim(), envText === '' ? null : envText)
       : null;
   return (
     <>
@@ -92,7 +123,11 @@ export function RegistrationStep({ draft, onText, onProject, onGate }: Registrat
         label="Environment"
         value={draft.env.text}
         placeholder="staging"
-        hint="Optional: a per-environment deploy; empty is the base deploy."
+        hint={
+          declared.length > 0
+            ? 'Pick a declared environment — or Base — explicitly; the field is never a silent base deploy.'
+            : 'Optional: a per-environment deploy; empty is the base deploy.'
+        }
         onChange={(value) => onText('env', value)}
       />
       {manifestFacts !== null && (
@@ -111,17 +146,35 @@ export function RegistrationStep({ draft, onText, onProject, onGate }: Registrat
                     className="sr-only"
                     name="declared-environments"
                     value={envName}
-                    checked={draft.env.text === envName}
-                    onChange={() => onText('env', envName)}
+                    checked={draft.env.text === envName && draft.deployPick === 'env'}
+                    onChange={() => onDeploy(envName)}
                   />
                   <span className="choice-card-label">{envName}</span>
                 </label>
               ))}
+              {/* The deliberate base: the picker's own `null` — distinct from an
+                  untouched blank and from a deleted text, both undecided. */}
+              <label className="choice-card">
+                <input
+                  type="radio"
+                  className="sr-only"
+                  name="declared-environments"
+                  value="base"
+                  checked={draft.deployPick === 'base'}
+                  onChange={() => onDeploy(null)}
+                />
+                <span className="choice-card-label">Base (no environment)</span>
+              </label>
             </div>
           )}
-          <p className="field-hint">From the manifest (cue); picking one fills the field.</p>
+          <p className="field-hint">
+            {choiceMissing
+              ? 'Pick a declared environment — or Base. An untouched blank is never a base deploy.'
+              : 'From the manifest (cue); picking one fills the field.'}
+          </p>
         </fieldset>
       )}
+      {proposed !== null && <p className="field-hint">Argo CD will register ‘{proposed}’.</p>}
       <ChoiceCardGroup
         legend="AppProject"
         value={draft.project}

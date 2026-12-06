@@ -20,6 +20,11 @@
 //    Git branch, a `missing` manifest never erases an observed namespace unless the
 //    manifest answered, and the manifest's verdicts (missing, no workload, unreadable,
 //    no tool) are carried for the steps to say.
+//  · A chosen deploy environment is re-validated against each fresh manifest answer
+//    (WI-1162): an env choice the new read does not declare retires undecided, a
+//    still-declared choice and a deliberate base stand, and nothing ever prefills the
+//    environment on its own. The explicit choice is the picker's alone (`deployPick`):
+//    an untouched blank and a deleted text are never a silent base deploy.
 //  · Every mode change (source kind, checkout path, named remote, a new read) raises
 //    the generation. An answer whose generation is not the draft's current one is
 //    dropped whole: a slow read of a path the operator left, or of a branch the wizard
@@ -68,6 +73,12 @@ export interface AddAppDraft {
   readonly logicalName: FieldDraft;
   readonly namespace: FieldDraft;
   readonly env: FieldDraft;
+  /**
+   * The EXPLICIT deploy choice (WI-1162): `undecided` until the operator picked a
+   * declared environment or Base — an untouched blank AND a deleted text are never a
+   * silent base deploy. A typed environment is `env`; the Base card is `base`.
+   */
+  readonly deployPick: 'undecided' | 'base' | 'env';
   readonly project: AppProject;
   readonly gate: CoverageGate;
   /** The Git reachability choice the review carries; the CLI's default is the probe. */
@@ -96,6 +107,11 @@ export type AddAppAction =
   | { readonly type: 'go'; readonly step: 0 | 1 }
   | { readonly type: 'sourceKind'; readonly value: SourceKind; readonly generation: number }
   | { readonly type: 'text'; readonly field: DraftField; readonly value: string }
+  | {
+      /** The declared-environments picker's explicit choice: a key, or `null` (Base). */
+      readonly type: 'deploy';
+      readonly value: string | null;
+    }
   | { readonly type: 'project'; readonly value: AppProject }
   | { readonly type: 'gate'; readonly value: CoverageGate }
   | { readonly type: 'gitProbe'; readonly value: GitProbeChoice }
@@ -136,6 +152,7 @@ export function initialAddAppDraft(): AddAppDraft {
     logicalName: blank,
     namespace: defaultOf(REMOTE_DEFAULT_NAMESPACE),
     env: blank,
+    deployPick: 'undecided',
     project: 'apps',
     gate: 'present',
     gitProbe: 'probe',
@@ -191,7 +208,18 @@ function applyGitFacts(state: AddAppDraft, facts: CheckoutFacts): AddAppDraft {
 
 /** The manifest half's prefill: the namespace the workload declares, when it does. */
 function applyManifestFacts(state: AddAppDraft, facts: ManifestFacts): AddAppDraft {
-  return { ...state, namespace: take(state.namespace, facts.namespace) };
+  const next = { ...state, namespace: take(state.namespace, facts.namespace) };
+  // WI-1162: the explicit choice is re-validated against THIS read's declared keys. An
+  // environment choice the fresh manifest does not declare is stale — it retires to an
+  // undecided blank, so a reinspection or a changed checkout can never carry an old
+  // `<name>-<env>` into a review unchecked (and never silently onto base: the review
+  // starts only on an explicit choice again). A still-declared choice and a deliberate
+  // base stand; an undecided blank stays undecided.
+  const chosen = next.env.text.trim();
+  if (next.deployPick === 'env' && chosen !== '' && !facts.environments.includes(chosen)) {
+    return { ...next, env: blank, deployPick: 'undecided' };
+  }
+  return next;
 }
 
 /**
@@ -245,6 +273,15 @@ export function wizardReducer(state: AddAppDraft, action: AddAppAction): AddAppD
         action.value,
       );
     case 'text': {
+      // A DELETED environment text is no choice at all — never a silent base deploy
+      // (WI-1162): the field retires to undecided, and the review waits again. A typed
+      // environment is the operator's explicit env choice, on any branch.
+      if (action.field === 'env') {
+        if (action.value.trim() === '') {
+          return { ...state, env: blank, deployPick: 'undecided' };
+        }
+        return { ...state, env: { text: action.value, origin: 'operator' }, deployPick: 'env' };
+      }
       // The typed URL suggests the logical name — the CLI's basename default — while
       // the field is still the wizard's to suggest, and only on the branch the URL
       // belongs to. Never over an operator's word; a cleared URL withdraws the name.
@@ -259,6 +296,13 @@ export function wizardReducer(state: AddAppDraft, action: AddAppAction): AddAppD
         ...(suggests ? { logicalName: suggested === null ? blank : defaultOf(suggested) } : {}),
       };
     }
+    case 'deploy':
+      // The declared-environments picker's own choice (WI-1162): a key is the explicit
+      // env deploy, `null` is the DELIBERATE base — a touched empty field, distinct
+      // from an untouched blank and from a deleted text, both of which stay undecided.
+      return action.value === null
+        ? { ...state, env: { text: '', origin: 'operator' }, deployPick: 'base' }
+        : { ...state, env: { text: action.value, origin: 'operator' }, deployPick: 'env' };
     case 'project':
       return { ...state, project: action.value };
     case 'gate':

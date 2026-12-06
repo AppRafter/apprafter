@@ -270,6 +270,16 @@ export function suggestedFolderNameOf(folder: string): string | null {
 }
 
 /**
+ * The exact Argo CD registration name the native prepare derives (WI-1162): the logical
+ * name alone for a base deploy, `<name>-<env>` when a deploy environment is carried —
+ * never typed twice, never guessed elsewhere. The steps show it BEFORE anything
+ * confirms, so `<name>` and `<name>-<env>` can never be mistaken for each other.
+ */
+export function registrationNameOf(logicalName: string, env: string | null): string {
+  return env === null ? logicalName : `${logicalName}-${env}`;
+}
+
+/**
  * The review request the draft builds, or `null` while any required field is wrong. The
  * ONE place draft text becomes transport values: trimmed, a blank environment folded to
  * `null` (base deploy), the source path kept as typed (the core normalises `/` and

@@ -12,6 +12,7 @@ import { clearMocks } from '@tauri-apps/api/mocks';
 import { cleanup, screen, waitFor } from '@testing-library/react';
 import type { UserEvent } from '@testing-library/user-event';
 import * as api from '../../../ipc/api';
+import type { AppAddForm } from '../../../ipc/generated/AppAddForm';
 import { DESKTOP_ERROR_CODES } from '../../../ipc/generated/errors';
 import type { JsonValue } from '../../../ipc/generated/serde_json/JsonValue';
 import { resetHeldPlans } from '../../../ipc/heldPlans';
@@ -23,7 +24,7 @@ import { settleIpc } from '../../../test/settle';
 import { tabHost } from '../../../test/tab';
 import { AddAppFlow, localRefusalOf } from './AddAppFlow';
 import { sourceInspectOf } from './adapter';
-import type { AddAppReviewArgs, SourceRead } from './model';
+import type { AddAppReviewArgs, SourceInspect, SourceRead } from './model';
 
 let nextReadId = 500;
 /** The owner's port as the host builds it: the real client, this test's ids. */
@@ -285,4 +286,124 @@ describe('localRefusalOf — hard refusals, and the acknowledged unchecked conti
     expect(failed.kind).toBe('unchecked');
     expect(failed.kind === 'unchecked' && failed.why).toContain('cue ran and refused the manifest');
   });
+});
+
+// --- WI-1162 wired regression: the real wizard controls over the REAL prepare wire and
+// --- the mock's native-derived registration. A local manifest declaring [dev, prod] is
+// --- read BEFORE any deploy choice; the untouched blank can never review as base; an
+// --- explicit dev reviews and registers 'checkout-dev'; a deliberate Base reviews
+// --- 'checkout' — and nothing prepares before Review, nothing registers before the
+// --- one confirm.
+
+const CHECKOUT_FACTS = {
+  repoUrl: 'https://git.example/acme/checkout',
+  name: 'checkout',
+  revision: 'main',
+  detachedHead: false,
+  relativePath: '/',
+};
+const DEVPROD_READ: SourceRead = {
+  git: { kind: 'facts', facts: CHECKOUT_FACTS },
+  manifest: { kind: 'facts', facts: { namespace: 'web', environments: ['dev', 'prod'] } },
+};
+/** The port answers the model shapes directly: every ask is this checkout's fresh read. */
+const inspectDevProd: SourceInspect = () => ({
+  answer: Promise.resolve(DEVPROD_READ),
+  cancel: () => {},
+});
+
+/** The prepare wire the flow really calls, recording every form it was asked with. */
+const recordingPrepare = () => {
+  const forms: AppAddForm[] = [];
+  const prepare = mock((form: AppAddForm): Promise<number> => {
+    forms.push(form);
+    return api.opStartAppAddPrepare(form);
+  });
+  return { forms, prepare };
+};
+
+/** The local journey through the wizard's own controls, to the Registration step. */
+const journeyToRegistration = async (user: UserEvent) => {
+  await user.click(screen.getByRole('radio', { name: /Local checkout/ }));
+  await user.type(screen.getByLabelText('Checkout directory'), '/repo/landing');
+  await user.tab(); // leaving the field is the read: the checkout answers before any choice
+  await waitFor(() => screen.getByText(/the checkout’s Git facts filled the fields/));
+  await user.click(screen.getByRole('button', { name: 'Continue' }));
+  await waitFor(() =>
+    expect((screen.getByLabelText('Destination namespace') as HTMLInputElement).value).toBe('web'),
+  );
+};
+
+test('[dev,prod] read before the choice: explicit dev reviews and registers checkout-dev', async () => {
+  const { forms, prepare } = recordingPrepare();
+  const refreshList = mock();
+  const onClose = mock();
+  const user = renderScreen(
+    <AddAppFlow
+      target="prod-eu"
+      inspect={inspectDevProd}
+      refreshList={refreshList}
+      prepare={prepare}
+      onClose={onClose}
+    />,
+  );
+  await journeyToRegistration(user);
+  // The untouched blank is no base deploy: no name advertised, the review held, and
+  // NOTHING prepared — the journey so far touched no cluster write of any kind.
+  expect(screen.queryByText(/Argo CD will register/)).toBeNull();
+  expect((screen.getByRole('button', { name: 'Review' }) as HTMLButtonElement).disabled).toBe(true);
+  expect(prepare).not.toHaveBeenCalled();
+  // The explicit dev choice shows the exact derived name before anything confirms.
+  await user.click(screen.getByRole('radio', { name: 'dev' }));
+  expect(screen.getByText('Argo CD will register ‘checkout-dev’.')).toBeDefined();
+  await user.click(screen.getByRole('button', { name: 'Review' }));
+  const confirm = await waitFor(() => screen.getByRole('button', { name: 'Register application' }));
+  expect(prepare).toHaveBeenCalledTimes(1);
+  expect(forms[0]).toMatchObject({
+    target: 'prod-eu',
+    logicalName: 'checkout',
+    namespace: 'web',
+    env: 'dev',
+  });
+  expect(screen.getByText(/Register Argo CD Application 'checkout-dev'/)).toBeDefined();
+  // Register is the ONE write: still nothing created, nothing read back before it.
+  expect(refreshList).not.toHaveBeenCalled();
+  expect(onClose).not.toHaveBeenCalled();
+  await user.click(confirm);
+  // The mock's native path derives the SAME name: created 'checkout-dev', read back once.
+  await waitFor(() => expect(screen.getByText('Registered checkout-dev.')).toBeDefined());
+  expect(refreshList).toHaveBeenCalledTimes(1);
+  expect(onClose).toHaveBeenCalledTimes(1);
+});
+
+test('a deliberate base reviews checkout with env null — and nothing registers before the confirm', async () => {
+  const { forms, prepare } = recordingPrepare();
+  const refreshList = mock();
+  const onClose = mock();
+  const user = renderScreen(
+    <AddAppFlow
+      target="prod-eu"
+      inspect={inspectDevProd}
+      refreshList={refreshList}
+      prepare={prepare}
+      onClose={onClose}
+    />,
+  );
+  await journeyToRegistration(user);
+  expect((screen.getByRole('button', { name: 'Review' }) as HTMLButtonElement).disabled).toBe(true);
+  expect(prepare).not.toHaveBeenCalled();
+  // The deliberate Base card: the plain name, shown before the review.
+  await user.click(screen.getByRole('radio', { name: 'Base (no environment)' }));
+  expect(screen.getByText('Argo CD will register ‘checkout’.')).toBeDefined();
+  await user.click(screen.getByRole('button', { name: 'Review' }));
+  await waitFor(() => screen.getByRole('button', { name: 'Register application' }));
+  expect(prepare).toHaveBeenCalledTimes(1);
+  expect(forms).toHaveLength(1);
+  expect(forms[0]?.env).toBeNull();
+  expect(screen.getByText(/Register Argo CD Application 'checkout'$/)).toBeDefined();
+  // The review only PREPARED: no registration, no readback, no close — the held plan
+  // runs only on the one confirm, which this arm deliberately never presses.
+  expect(refreshList).not.toHaveBeenCalled();
+  expect(onClose).not.toHaveBeenCalled();
+  expect(screen.queryByText(/Registered /)).toBeNull();
 });

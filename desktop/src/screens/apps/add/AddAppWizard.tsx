@@ -7,6 +7,10 @@
 // success of its own — the owner mounts the real review/execute path (WI-1075) and
 // closes this wizard when it chooses.
 //
+// WI-1162: when the local read declared environments, the frame holds the review until
+// the deploy is an explicit choice — a declared key, or Base; an untouched blank never
+// silently becomes a base registration, and the steps show the exact derived name.
+//
 // The one capability the wizard takes from its owner is the checkout port
 // (`SourceInspect`): the local branch's read, run outside the frame's state. Every ask
 // is OWNED while it is current: a folder or remote edit, a source switch, a newer ask
@@ -217,6 +221,16 @@ export function AddAppWizard({
   const manifestUnchecked =
     draft.sourceKind === 'local' &&
     (manifestRead?.kind === 'unavailable' || manifestRead?.kind === 'unreadable');
+  // WI-1162: once the local read declared environments, an undecided blank is never a
+  // silent base deploy — the review waits for an explicit choice (a declared key, or
+  // Base; a typed environment counts too). A DELETED text retires to undecided as well.
+  // `reviewArgsOf` still folds the chosen blank to `null` (the transport's base deploy);
+  // the GATE is the UI's, here, where the declared facts are known.
+  const declaredEnvs =
+    draft.sourceKind === 'local' && manifestRead?.kind === 'facts'
+      ? manifestRead.facts.environments
+      : [];
+  const envChoiceMissing = declaredEnvs.length > 0 && draft.deployPick === 'undecided';
 
   const next =
     draft.step === 0
@@ -239,13 +253,15 @@ export function AddAppWizard({
         }
       : {
           label: 'Review',
-          disabled: args === null,
+          disabled: args === null || envChoiceMissing,
           hint:
             args === null
               ? 'Name and namespace: lowercase letters, digits and dashes.'
-              : `Registers on target ${target}; nothing writes before the review runs.`,
+              : envChoiceMissing
+                ? 'Pick the deploy environment — or Base — before the review: the manifest declares environments, so a blank field is never a silent base deploy.'
+                : `Registers on target ${target}; nothing writes before the review runs.`,
           go: () => {
-            if (args !== null) onReview(args);
+            if (args !== null && !envChoiceMissing) onReview(args);
           },
         };
 
@@ -289,6 +305,7 @@ export function AddAppWizard({
         <RegistrationStep
           draft={draft}
           onText={onText}
+          onDeploy={(value) => dispatch({ type: 'deploy', value })}
           onProject={(value) => dispatch({ type: 'project', value })}
           onGate={(value) => dispatch({ type: 'gate', value })}
         />
