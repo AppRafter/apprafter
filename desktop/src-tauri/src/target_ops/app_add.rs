@@ -1036,7 +1036,9 @@ mod native_tests {
             // process's own PATH (every core tool child sees only the fixture
             // PATH, never the ambient one). Best-effort: a script that needs
             // an unresolvable utility fails loudly in its own test.
-            let search_path = std::env::var("PATH").unwrap_or_default();
+            let search_path = crate::env::AllowListEnv::from_process(false)
+                .var_os("PATH")
+                .unwrap_or_default();
             for name in ["sleep", "cat", "grep", "tr", "head"] {
                 if let Some(found) = std::env::split_paths(&search_path)
                     .map(|dir| dir.join(name))

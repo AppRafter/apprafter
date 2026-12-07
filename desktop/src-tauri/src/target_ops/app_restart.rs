@@ -410,7 +410,9 @@ mod native_tests {
             // The scripts use only `cat`; link the few utilities beside the
             // fake kubectl so a script's utilities resolve from THIS test
             // process's own PATH.
-            let search_path = std::env::var("PATH").unwrap_or_default();
+            let search_path = crate::env::AllowListEnv::from_process(false)
+                .var_os("PATH")
+                .unwrap_or_default();
             for name in ["sleep", "cat"] {
                 if let Some(found) = std::env::split_paths(&search_path)
                     .map(|dir| dir.join(name))
