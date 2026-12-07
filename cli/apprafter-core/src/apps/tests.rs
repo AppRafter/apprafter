@@ -4911,7 +4911,10 @@ fn the_selected_workload_carries_typed_services_claims_and_secret_refs() {
     assert!(wire.contains("\"secretRefs\""), "{wire}");
     assert!(wire.contains("DATABASE_URL"), "{wire}");
     assert!(wire.contains("web-db-conn"), "{wire}");
-    assert!(!wire.contains("CANARY-PLAINTEXT-VALUE"), "a value marker crossed: {wire}");
+    assert!(
+        !wire.contains("CANARY-PLAINTEXT-VALUE"),
+        "a value marker crossed: {wire}"
+    );
     assert!(
         !kube
             .calls()
@@ -4940,8 +4943,7 @@ fn the_selected_workload_carries_typed_services_claims_and_secret_refs() {
 }
 
 #[test]
-fn a_denied_services_or_claims_read_is_a_typed_child_failure_that_keeps_every_other_fact()
-{
+fn a_denied_services_or_claims_read_is_a_typed_child_failure_that_keeps_every_other_fact() {
     // Both new reads are refused; the CR and the pods answer. Every fact stands: the
     // registration's, the CR's (diagnostics), the pods', and the secret refs projected
     // from the ALREADY-READ CR — the denials are the children's own typed arms, never
@@ -5077,7 +5079,10 @@ fn claim_backing_and_size_cells_keep_the_clis_arms() {
 fn the_owner_filter_drops_every_claim_this_application_does_not_own() {
     // The namespace-wide list narrowed client-side: a foreign Application's claim and a
     // non-Application owner are not this workload's claims, in the pure projection too.
-    let claims = resource_claim_facts(claims_payload().get("items").unwrap().as_array().unwrap(), "web");
+    let claims = resource_claim_facts(
+        claims_payload().get("items").unwrap().as_array().unwrap(),
+        "web",
+    );
     assert_eq!(
         claims.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
         vec!["web-db", "web-cache", "web-vol"]
@@ -5199,7 +5204,10 @@ fn the_claims_carry_the_clis_reconcile_verdicts_and_firing_advisories() {
         panic!("the claims answered")
     };
     assert_eq!(
-        claims.iter().map(|c| (&c.name, &c.reconcile_timeout)).collect::<Vec<_>>(),
+        claims
+            .iter()
+            .map(|c| (&c.name, &c.reconcile_timeout))
+            .collect::<Vec<_>>(),
         vec![
             (
                 &"web-db".to_string(),
@@ -5289,9 +5297,7 @@ fn a_refused_events_read_is_no_timeout_facts_and_never_a_claims_failure() {
     };
     assert_eq!(claims.len(), 3);
     assert!(
-        claims
-            .iter()
-            .all(|c| c.reconcile_timeout.is_none()),
+        claims.iter().all(|c| c.reconcile_timeout.is_none()),
         "no timeout facts: {claims:?}"
     );
     // The claims facts themselves all stand.

@@ -481,13 +481,8 @@ fn a_relative_folder_is_refused_by_name_never_resolved_against_the_apps_folder()
     let mut ask = args(Path::new("project"));
     ask.folder = "Cargo.toml".into();
 
-    let e = plan_local_scaffold(
-        &s.shell,
-        s.shell.drafts.epoch(),
-        reserve(&s.shell, 1),
-        ask,
-    )
-    .unwrap_err();
+    let e = plan_local_scaffold(&s.shell, s.shell.drafts.epoch(), reserve(&s.shell, 1), ask)
+        .unwrap_err();
     let ui = e.to_ui();
     assert_eq!(ui.code.as_deref(), Some(errors::RELATIVE_PATH), "{ui:?}");
     assert_eq!(ui.fields["path"], json!("Cargo.toml"));
@@ -783,8 +778,8 @@ fn a_request_cancelled_while_queued_is_the_cancelled_end_and_holds_nothing() {
     let read_id = reserve(&s.shell, 1);
     s.shell.page_reads.cancel(read_id);
 
-    let e = plan_local_scaffold(&s.shell, s.shell.drafts.epoch(), read_id, args(&folder))
-        .unwrap_err();
+    let e =
+        plan_local_scaffold(&s.shell, s.shell.drafts.epoch(), read_id, args(&folder)).unwrap_err();
     assert!(
         matches!(e, DesktopError::Core(CoreError::Cancelled)),
         "a tripped reservation is the cancelled end: {e:?}"

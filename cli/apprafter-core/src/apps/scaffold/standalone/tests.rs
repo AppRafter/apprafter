@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 
 use super::{
-    cleanup_reviewed_legacy, legacy_boundary_mismatch, prepare_standalone,
-    LegacyCleanupDone, LegacyModuleHeld, StandaloneIntent, StandaloneScaffoldPrepared,
+    cleanup_reviewed_legacy, legacy_boundary_mismatch, prepare_standalone, LegacyCleanupDone,
+    LegacyModuleHeld, StandaloneIntent, StandaloneScaffoldPrepared,
 };
 use crate::apps::scaffold::LocalScaffoldChoices;
 use crate::cancel::CancellationToken;
@@ -136,7 +136,10 @@ fn cleanup_stops_on_a_changed_reviewed_file_and_preserves_the_edit() {
     );
     // Nothing past the stop was touched: the changed file stands,
     // every reviewed directory stands, the module root stands.
-    assert!(!types_cue(dir.path()).exists(), "types.cue was the removed entry");
+    assert!(
+        !types_cue(dir.path()).exists(),
+        "types.cue was the removed entry"
+    );
     assert!(dir.path().join("apprafter").join("cue.mod").is_dir());
     assert!(types_cue(dir.path()).parent().unwrap().is_dir());
     // remained is the review order's prefix — exactly the entries
@@ -174,10 +177,13 @@ fn cleanup_stops_immediately_when_the_first_removal_target_changed() {
         panic!("expected Partial, got {done:?}")
     };
     assert!(removed.is_empty(), "got {removed:?}");
-    assert_eq!(detail, format!(
+    assert_eq!(
+        detail,
+        format!(
         "{} no longer holds the reviewed bytes (changed after the review) — the edit is preserved",
         types_cue(dir.path()).display()
-    ));
+    )
+    );
     assert_eq!(
         fs::read_to_string(types_cue(dir.path())).unwrap(),
         "// STALE EDITED\n"
@@ -219,7 +225,12 @@ fn boundary_recheck_catches_a_tree_that_changed_at_the_manifest_cleanup_edge() {
     assert_eq!(legacy_boundary_mismatch(dir.path(), &held, &cue_mod), None);
 
     // An entry the review never saw, present at the boundary.
-    let late = dir.path().join("apprafter").join("cue.mod").join("pkg").join("late.cue");
+    let late = dir
+        .path()
+        .join("apprafter")
+        .join("cue.mod")
+        .join("pkg")
+        .join("late.cue");
     fs::write(&late, "late\n").unwrap();
     let detail = legacy_boundary_mismatch(dir.path(), &held, &cue_mod)
         .expect("an added entry must fail the boundary");
@@ -227,7 +238,10 @@ fn boundary_recheck_catches_a_tree_that_changed_at_the_manifest_cleanup_edge() {
         detail.contains("changed after the manifest was written"),
         "got {detail:?}"
     );
-    assert!(detail.contains("apprafter/cue.mod/pkg/late.cue"), "got {detail:?}");
+    assert!(
+        detail.contains("apprafter/cue.mod/pkg/late.cue"),
+        "got {detail:?}"
+    );
     assert!(detail.contains("nothing was removed"), "got {detail:?}");
     // The addition is preserved — the boundary removes nothing.
     assert_eq!(fs::read_to_string(&late).unwrap(), "late\n");
@@ -238,7 +252,10 @@ fn boundary_recheck_catches_a_tree_that_changed_at_the_manifest_cleanup_edge() {
     fs::write(types_cue(dir.path()), "// STALE EDITED\n").unwrap();
     let detail = legacy_boundary_mismatch(dir.path(), &held, &cue_mod)
         .expect("an edited file must fail the boundary");
-    assert!(detail.contains("changed after the review"), "got {detail:?}");
+    assert!(
+        detail.contains("changed after the review"),
+        "got {detail:?}"
+    );
     assert!(
         detail.contains("apprafter/cue.mod/pkg/apprafter.io/schemas/v1alpha1/types.cue"),
         "got {detail:?}"

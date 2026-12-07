@@ -28,9 +28,7 @@ use crate::apps::remove::execute::{execute_removal, RemoveApplied};
 use crate::apps::remove::prepare::{
     prepare_removal, RemovePlanPayload, RemovePrepared, RemoveScopeChoice,
 };
-use crate::apps::restart::prepare::{
-    prepare_restart, RestartPrepared, RestartWorkloadChoice,
-};
+use crate::apps::restart::prepare::{prepare_restart, RestartPrepared, RestartWorkloadChoice};
 use crate::apps::{
     logs_launch_plan, named_managed_registration, open_with, AppLogs, AppOpen, CoverageGate,
     ForwardEnd, LogsCounts, LogsEnd, NoLogsRead, NoOpenRead, OpenReady, RegistrationApplied,
@@ -1218,9 +1216,13 @@ mod logs_tests {
             other => panic!("the first event was not the roster notice: {other:?}"),
         }
         assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, Event::Output { stream: Stream::Stdout, .. })),
+            events.iter().any(|e| matches!(
+                e,
+                Event::Output {
+                    stream: Stream::Stdout,
+                    ..
+                }
+            )),
             "no child output was relayed after the roster"
         );
         match out {

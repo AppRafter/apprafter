@@ -204,7 +204,11 @@ fn an_unsafe_read_id_owns_no_app_list_and_the_read_never_starts() {
 #[test]
 fn an_app_add_hints_through_the_real_acl_answers_the_target_store_s_own_verdict() {
     let rig = rig_live_reads(lock_off());
-    let reply = invoke(&rig, "app_add_hints", json!({ "target": "ghost", "readId": 10 }));
+    let reply = invoke(
+        &rig,
+        "app_add_hints",
+        json!({ "target": "ghost", "readId": 10 }),
+    );
     let Err(Value::Object(error)) = reply else {
         panic!("expected store verdict for missing target: {reply:?}");
     };
@@ -215,7 +219,11 @@ fn an_app_add_hints_through_the_real_acl_answers_the_target_store_s_own_verdict(
     );
     assert_eq!(error["fields"]["name"], json!("ghost"));
     // The id ended with the answer: a fresh read may own it again.
-    let second = invoke(&rig, "app_add_hints", json!({ "target": "ghost", "readId": 10 }));
+    let second = invoke(
+        &rig,
+        "app_add_hints",
+        json!({ "target": "ghost", "readId": 10 }),
+    );
     let Err(Value::Object(second_err)) = second else {
         panic!("expected store verdict on re-used read id: {second:?}");
     };
@@ -400,7 +408,10 @@ fn a_malformed_app_status_reserves_nothing_and_its_id_stays_free() {
     let Ok(envelope) = valid else {
         panic!("the id stayed free for a valid request: {valid:?}");
     };
-    assert_eq!(envelope["reach"]["error"]["code"], json!("apprafter::target::not_found"));
+    assert_eq!(
+        envelope["reach"]["error"]["code"],
+        json!("apprafter::target::not_found")
+    );
 }
 
 // The D.6 Add-source inspection (WI-1081) through the same real path: the
@@ -432,10 +443,19 @@ fn scratch_checkout(root: &std::path::Path) -> std::path::PathBuf {
             .current_dir(&checkout)
             .output()
             .expect("git ran");
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     };
     git(&["init", "--quiet", "-b", "main"]);
-    git(&["remote", "add", "origin", "https://host.example/acme/landing.git"]);
+    git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://host.example/acme/landing.git",
+    ]);
     fs::write(
         checkout.join("apprafter/Application.cue"),
         r#"package apprafter
@@ -515,7 +535,10 @@ fn tools_dir(root: &std::path::Path, with_git: bool, with_cue: bool) -> std::pat
 /// its login shell's PATH): an explicit search path of exactly the linked dir.
 #[cfg(unix)]
 fn tools_of(bin: &std::path::Path) -> apprafter_desktop::env::ToolSearchPath {
-    apprafter_desktop::env::ToolSearchPath::known(bin.as_os_str().to_os_string(), apprafter_core::PathSource::Explicit)
+    apprafter_desktop::env::ToolSearchPath::known(
+        bin.as_os_str().to_os_string(),
+        apprafter_core::PathSource::Explicit,
+    )
 }
 
 /// A store the startup fence refused: the refusal is the WRAPPER's dispatch
@@ -524,7 +547,11 @@ fn tools_of(bin: &std::path::Path) -> apprafter_desktop::env::ToolSearchPath {
 #[test]
 fn a_fenced_registry_refuses_the_add_source_at_dispatch() {
     let rig = rig(lock_off());
-    let reply = invoke(&rig, "add_source_inspect", inspect_args("/nowhere/real", json!("origin"), 21));
+    let reply = invoke(
+        &rig,
+        "add_source_inspect",
+        inspect_args("/nowhere/real", json!("origin"), 21),
+    );
     match reply {
         Err(Value::Object(error)) => {
             assert_eq!(
@@ -547,7 +574,11 @@ fn a_locked_app_refuses_the_add_source_before_anything_runs() {
         invoke(&rig, "lock_status", json!({})).unwrap()["locked"],
         true
     );
-    let reply = invoke(&rig, "add_source_inspect", inspect_args("/nowhere/real", json!("origin"), 22));
+    let reply = invoke(
+        &rig,
+        "add_source_inspect",
+        inspect_args("/nowhere/real", json!("origin"), 22),
+    );
     match reply {
         Err(Value::Object(error)) => {
             assert_eq!(error["code"], json!(errors::LOCKED), "{error:?}");
@@ -600,7 +631,8 @@ fn a_malformed_add_source_reserves_nothing_and_its_id_stays_free() {
         match invoke(&rig, "add_source_inspect", args.clone()) {
             Err(Value::String(error)) => {
                 assert!(
-                    error.contains("invalid args") && error.contains("command `add_source_inspect`"),
+                    error.contains("invalid args")
+                        && error.contains("command `add_source_inspect`"),
                     "{args}: the command's own parser refuses: {error}"
                 );
             }
@@ -624,7 +656,11 @@ fn a_malformed_add_source_reserves_nothing_and_its_id_stays_free() {
         json!({ "unavailable": { "kind": "no_git" } }),
         "{read}"
     );
-    assert_eq!(read["manifest"], json!({ "read": { "kind": "missing" } }), "{read}");
+    assert_eq!(
+        read["manifest"],
+        json!({ "read": { "kind": "missing" } }),
+        "{read}"
+    );
 }
 
 /// THE real read (WI-1081): one end-to-end inspection of a disposable scratch
@@ -654,15 +690,35 @@ fn an_add_source_inspection_reads_the_real_git_and_cue_of_a_scratch_project() {
         json!("https://host.example/acme/landing"),
         "{read}"
     );
-    assert_eq!(read["git"]["suggestion"]["name"], json!("landing"), "{read}");
-    assert_eq!(read["git"]["suggestion"]["revision"], json!("main"), "{read}");
-    assert_eq!(read["git"]["suggestion"]["detachedHead"], json!(false), "{read}");
-    assert_eq!(read["git"]["suggestion"]["relativePath"], json!("/"), "{read}");
+    assert_eq!(
+        read["git"]["suggestion"]["name"],
+        json!("landing"),
+        "{read}"
+    );
+    assert_eq!(
+        read["git"]["suggestion"]["revision"],
+        json!("main"),
+        "{read}"
+    );
+    assert_eq!(
+        read["git"]["suggestion"]["detachedHead"],
+        json!(false),
+        "{read}"
+    );
+    assert_eq!(
+        read["git"]["suggestion"]["relativePath"],
+        json!("/"),
+        "{read}"
+    );
     // The manifest's half: the injected CUE evaluation answered — the
     // namespace preselect and the sorted environment options, exactly the
     // CLI wizard's own read of the same folder.
     assert_eq!(read["manifest"]["read"]["kind"], json!("facts"), "{read}");
-    assert_eq!(read["manifest"]["read"]["namespace"], json!("shop"), "{read}");
+    assert_eq!(
+        read["manifest"]["read"]["namespace"],
+        json!("shop"),
+        "{read}"
+    );
     assert_eq!(
         read["manifest"]["read"]["environments"],
         json!(["dev", "prod"]),
@@ -722,8 +778,16 @@ fn a_missing_git_leaves_the_manifest_verdict_whole() {
     let Ok(read) = reply else {
         panic!("the partial inspection refused: {reply:?}");
     };
-    assert_eq!(read["git"], json!({ "unavailable": { "kind": "no_git" } }), "{read}");
-    assert_eq!(read["manifest"], json!({ "read": { "kind": "missing" } }), "{read}");
+    assert_eq!(
+        read["git"],
+        json!({ "unavailable": { "kind": "no_git" } }),
+        "{read}"
+    );
+    assert_eq!(
+        read["manifest"],
+        json!({ "read": { "kind": "missing" } }),
+        "{read}"
+    );
 }
 
 // The D.6 Validate door (WI-1131) through the same real path: the registered
@@ -748,7 +812,11 @@ fn selection_snapshot(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
         for entry in std::fs::read_dir(&dir).unwrap() {
             let entry = entry.unwrap();
             let path = entry.path();
-            let relative = path.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+            let relative = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
             if path.is_dir() {
                 stack.push(path);
             } else {
@@ -852,7 +920,11 @@ fn a_malformed_validate_reserves_nothing_and_its_id_stays_free() {
     // honest missing verdict comes back — an empty folder holds nothing
     // manifest-like, and the answer needs no cue to say so.
     let dir = tempfile::tempdir().unwrap();
-    let valid = invoke(&rig, "app_validate", validate_args(dir.path().to_str().unwrap(), id));
+    let valid = invoke(
+        &rig,
+        "app_validate",
+        validate_args(dir.path().to_str().unwrap(), id),
+    );
     let Ok(verdict) = valid else {
         panic!("the id stayed free for a valid request: {valid:?}");
     };
@@ -884,7 +956,11 @@ fn an_app_validate_reads_the_real_cue_verdict_of_a_scratch_project() {
     // The scope: a project folder whose `apprafter/` bundle was the package,
     // its two sources evaluated (order is the staging copy's, compared as a set).
     assert_eq!(verdict["kind"], json!("valid"), "{verdict}");
-    assert_eq!(verdict["scope"]["kind"], json!("project_package"), "{verdict}");
+    assert_eq!(
+        verdict["scope"]["kind"],
+        json!("project_package"),
+        "{verdict}"
+    );
     let files: Vec<&str> = verdict["scope"]["files"]
         .as_array()
         .expect("the scope names its files")
@@ -933,14 +1009,22 @@ fn an_app_validate_answers_the_real_invalid_verdict_with_the_exact_findings() {
     let file = root.path().join("broken.cue");
     std::fs::write(&file, "package apprafter\n\nlanding: spec: {\n").unwrap();
     let rig = rig_with_tools_live_reads(lock_off(), tools_of(&bin));
-    let reply = invoke(&rig, "app_validate", validate_args(file.to_str().unwrap(), 31));
+    let reply = invoke(
+        &rig,
+        "app_validate",
+        validate_args(file.to_str().unwrap(), 31),
+    );
     let Ok(verdict) = reply else {
         panic!("the invalid validation refused: {reply:?}");
     };
     assert_eq!(verdict["kind"], json!("invalid"), "{verdict}");
     // An explicit FILE is the whole scope: exactly that file, siblings omitted.
     assert_eq!(verdict["scope"]["kind"], json!("single_file"), "{verdict}");
-    assert_eq!(verdict["scope"]["files"], json!(["broken.cue"]), "{verdict}");
+    assert_eq!(
+        verdict["scope"]["files"],
+        json!(["broken.cue"]),
+        "{verdict}"
+    );
     let findings = verdict["findings"].as_array().expect("the diagnostics");
     assert!(
         !findings.is_empty(),
@@ -1147,8 +1231,7 @@ fn a_malformed_app_logs_invocation_starts_nothing_and_the_parser_refuses_it() {
         match invoke(&rig, "op_start_app_logs", args.clone()) {
             Err(Value::String(error)) => {
                 assert!(
-                    error.contains("invalid args")
-                        && error.contains("command `op_start_app_logs`"),
+                    error.contains("invalid args") && error.contains("command `op_start_app_logs`"),
                     "{args}: the command's own parser refuses: {error}"
                 );
             }
@@ -2301,8 +2384,15 @@ fn the_local_prepare_holds_the_reviewed_preview_and_writes_nothing() {
     assert_eq!(planned["scaffold"], json!("ready"), "{planned}");
     let review = &planned["plan"]["review"];
     let destination = folder.join("apprafter").join("Application.cue");
-    assert_eq!(review["project"], json!(folder.display().to_string()), "{planned}");
-    assert_eq!(review["destination"], json!(destination.display().to_string()));
+    assert_eq!(
+        review["project"],
+        json!(folder.display().to_string()),
+        "{planned}"
+    );
+    assert_eq!(
+        review["destination"],
+        json!(destination.display().to_string())
+    );
     assert_eq!(review["runtimeSlug"], json!("bun"));
     assert_eq!(review["name"], json!("demo"));
     assert_eq!(review["namespace"], json!("demo-ns"));
@@ -2328,7 +2418,10 @@ fn the_local_prepare_holds_the_reviewed_preview_and_writes_nothing() {
     assert_eq!(view["gesture"], json!("none"));
     assert_eq!(view["title"], json!("Generate the local manifest of demo"));
     assert_eq!(view["changes"][0]["kind"], json!("LocalManifest"));
-    assert_eq!(view["changes"][0]["object"], json!(destination.display().to_string()));
+    assert_eq!(
+        view["changes"][0]["object"],
+        json!(destination.display().to_string())
+    );
     assert_eq!(view["changes"][1]["kind"], json!("Gitignore"));
     assert!(
         !folder.join("apprafter").exists(),
@@ -2353,8 +2446,13 @@ fn the_held_local_generate_runs_once_through_op_execute_and_reports_the_effects(
     std::fs::create_dir_all(&folder).unwrap();
 
     let planned = invoke(&rig, "add_scaffold_prepare", scaffold_args(&folder, 38)).unwrap();
-    let op_id = planned["plan"]["view"]["opId"].as_u64().expect("the held OpId");
-    let content = planned["plan"]["review"]["content"].as_str().unwrap().to_string();
+    let op_id = planned["plan"]["view"]["opId"]
+        .as_u64()
+        .expect("the held OpId");
+    let content = planned["plan"]["review"]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let reply = invoke(
         &rig,
@@ -2370,7 +2468,11 @@ fn the_held_local_generate_runs_once_through_op_execute_and_reports_the_effects(
             assert_eq!(result["generate"], json!("done"), "{result}");
             assert_eq!(
                 result["outcome"]["manifestPath"],
-                json!(folder.join("apprafter").join("Application.cue").display().to_string()),
+                json!(folder
+                    .join("apprafter")
+                    .join("Application.cue")
+                    .display()
+                    .to_string()),
                 "{result}"
             );
             assert_eq!(
@@ -2378,7 +2480,10 @@ fn the_held_local_generate_runs_once_through_op_execute_and_reports_the_effects(
                 json!(content),
                 "the verified reread is the reviewed content"
             );
-            assert_eq!(result["outcome"]["gitignore"], json!({ "gitignore": "absent" }));
+            assert_eq!(
+                result["outcome"]["gitignore"],
+                json!({ "gitignore": "absent" })
+            );
         }
         other => panic!("the held generate did not end done: {other:?}"),
     }
@@ -2412,7 +2517,10 @@ fn a_declined_local_generate_writes_nothing_and_the_id_refuses() {
     let planned = invoke(&rig, "add_scaffold_prepare", scaffold_args(&folder, 39)).unwrap();
     let op_id = planned["plan"]["view"]["opId"].as_u64().unwrap();
 
-    assert_eq!(invoke(&rig, "op_cancel", json!({ "opId": op_id })), Ok(Value::Null));
+    assert_eq!(
+        invoke(&rig, "op_cancel", json!({ "opId": op_id })),
+        Ok(Value::Null)
+    );
     let spent = invoke(
         &rig,
         "op_execute",
@@ -2602,7 +2710,6 @@ fn a_missing_or_unreadable_folder_is_refused_distinctly_from_a_blank_one() {
     );
 }
 
-
 // The STANDALONE scaffold (WI-1134) through the real ACL: the explicitly
 // chosen folder, the CLOSED Create/Replace intent, and the typed answers over
 // an owned folder — the held preview writes, removes and cleans nothing until
@@ -2641,15 +2748,26 @@ fn the_standalone_create_holds_the_reviewed_preview_and_writes_nothing() {
     let folder = root.path().join("project");
     std::fs::create_dir_all(&folder).unwrap();
 
-    let reply = invoke(&rig, "scaffold_prepare", standalone_args(&folder, 50, "create"));
+    let reply = invoke(
+        &rig,
+        "scaffold_prepare",
+        standalone_args(&folder, 50, "create"),
+    );
     let Ok(planned) = reply else {
         panic!("the prepare refused a well-formed ask: {reply:?}");
     };
     assert_eq!(planned["standalone"], json!("ready"), "{planned}");
     let review = &planned["plan"]["review"];
     let destination = folder.join("apprafter").join("Application.cue");
-    assert_eq!(review["project"], json!(folder.display().to_string()), "{planned}");
-    assert_eq!(review["destination"], json!(destination.display().to_string()));
+    assert_eq!(
+        review["project"],
+        json!(folder.display().to_string()),
+        "{planned}"
+    );
+    assert_eq!(
+        review["destination"],
+        json!(destination.display().to_string())
+    );
     assert_eq!(review["runtimeSlug"], json!("bun"));
     assert_eq!(review["name"], json!("demo"));
     assert_eq!(review["namespace"], json!("demo-ns"));
@@ -2668,10 +2786,16 @@ fn the_standalone_create_holds_the_reviewed_preview_and_writes_nothing() {
     assert_eq!(view["class"], json!("bounded"), "{planned}");
     assert_eq!(view["target"], Value::Null, "no cluster anywhere");
     assert_eq!(view["gesture"], json!("none"));
-    assert_eq!(view["title"], json!("Generate the standalone manifest of demo"));
+    assert_eq!(
+        view["title"],
+        json!("Generate the standalone manifest of demo")
+    );
     assert_eq!(view["changes"][0]["kind"], json!("LocalManifest"));
     assert_eq!(view["changes"][0]["action"], json!("create"));
-    assert_eq!(view["changes"][0]["object"], json!(destination.display().to_string()));
+    assert_eq!(
+        view["changes"][0]["object"],
+        json!(destination.display().to_string())
+    );
     assert_eq!(view["changes"][1]["kind"], json!("Gitignore"));
     assert!(
         !folder.join("apprafter").exists(),
@@ -2700,15 +2824,27 @@ fn the_standalone_held_generate_runs_once_through_op_execute_and_reports_every_e
     std::fs::create_dir_all(&cue_mod).unwrap();
     std::fs::write(cue_mod.join("pkg.cue"), "package apprafter\n").unwrap();
 
-    let planned = invoke(&rig, "scaffold_prepare", standalone_args(&folder, 51, "create")).unwrap();
-    assert_eq!(planned["plan"]["review"]["legacyModule"], json!({ "paths": ["apprafter/cue.mod", "apprafter/cue.mod/pkg.cue"] }), "{planned}");
+    let planned = invoke(
+        &rig,
+        "scaffold_prepare",
+        standalone_args(&folder, 51, "create"),
+    )
+    .unwrap();
+    assert_eq!(
+        planned["plan"]["review"]["legacyModule"],
+        json!({ "paths": ["apprafter/cue.mod", "apprafter/cue.mod/pkg.cue"] }),
+        "{planned}"
+    );
     let view = &planned["plan"]["view"];
     assert_eq!(view["changes"][0]["kind"], json!("LocalManifest"));
     assert_eq!(view["changes"][1]["kind"], json!("LegacyModule"));
     assert_eq!(view["changes"][1]["action"], json!("delete"));
     assert_eq!(view["changes"][2]["kind"], json!("Gitignore"));
     let op_id = view["opId"].as_u64().expect("the held OpId");
-    let content = planned["plan"]["review"]["content"].as_str().unwrap().to_string();
+    let content = planned["plan"]["review"]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let reply = invoke(
         &rig,
@@ -2739,7 +2875,10 @@ fn the_standalone_held_generate_runs_once_through_op_execute_and_reports_every_e
                 }),
                 "the cleanup receipt is the truth, deepest first: {result}"
             );
-            assert_eq!(result["outcome"]["gitignore"], json!({ "gitignore": "absent" }));
+            assert_eq!(
+                result["outcome"]["gitignore"],
+                json!({ "gitignore": "absent" })
+            );
         }
         other => panic!("the held generate did not end done: {other:?}"),
     }
@@ -2776,7 +2915,12 @@ fn the_standalone_replace_lands_once_and_a_stale_replacement_refuses_preserving_
     std::fs::create_dir_all(existing.parent().unwrap()).unwrap();
     std::fs::write(&existing, "old bytes\n").unwrap();
 
-    let planned = invoke(&rig, "scaffold_prepare", standalone_args(&folder, 52, "replace")).unwrap();
+    let planned = invoke(
+        &rig,
+        "scaffold_prepare",
+        standalone_args(&folder, 52, "replace"),
+    )
+    .unwrap();
     assert_eq!(planned["standalone"], json!("ready"), "{planned}");
     assert_eq!(
         planned["plan"]["review"]["replaces"],
@@ -2798,9 +2942,16 @@ fn the_standalone_replace_lands_once_and_a_stale_replacement_refuses_preserving_
     );
 
     let op_id = planned["plan"]["view"]["opId"].as_u64().unwrap();
-    let content = planned["plan"]["review"]["content"].as_str().unwrap().to_string();
-    invoke(&rig, "op_execute", json!({ "opId": op_id, "onEvent": "__CHANNEL__:14" }))
-        .expect("the execute starts");
+    let content = planned["plan"]["review"]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    invoke(
+        &rig,
+        "op_execute",
+        json!({ "opId": op_id, "onEvent": "__CHANNEL__:14" }),
+    )
+    .expect("the execute starts");
     let events = follow_to_end(&rig, OpId(op_id));
     match events.last() {
         Some(OpEvent::Finished {
@@ -2823,18 +2974,31 @@ fn the_standalone_replace_lands_once_and_a_stale_replacement_refuses_preserving_
     );
 
     // A stale replacement: a NEW review, then the file edited before the run.
-    let planned = invoke(&rig, "scaffold_prepare", standalone_args(&folder, 53, "replace")).unwrap();
+    let planned = invoke(
+        &rig,
+        "scaffold_prepare",
+        standalone_args(&folder, 53, "replace"),
+    )
+    .unwrap();
     let op_id = planned["plan"]["view"]["opId"].as_u64().unwrap();
     std::fs::write(&existing, "edited after the review\n").unwrap();
-    invoke(&rig, "op_execute", json!({ "opId": op_id, "onEvent": "__CHANNEL__:15" }))
-        .expect("the execute starts");
+    invoke(
+        &rig,
+        "op_execute",
+        json!({ "opId": op_id, "onEvent": "__CHANNEL__:15" }),
+    )
+    .expect("the execute starts");
     let events = follow_to_end(&rig, OpId(op_id));
     match events.last() {
         Some(OpEvent::Finished {
             outcome: Outcome::Completed { result },
         }) => {
             assert_eq!(result["generate"], json!("refused"), "{result}");
-            assert_eq!(result["why"]["why"], json!("replacement_changed"), "{result}");
+            assert_eq!(
+                result["why"]["why"],
+                json!("replacement_changed"),
+                "{result}"
+            );
         }
         other => panic!("the stale replace did not end refused: {other:?}"),
     }
@@ -2858,19 +3022,32 @@ fn a_stale_standalone_legacy_tree_refuses_before_any_effect_and_removes_nothing(
     let nested = cue_mod.join("pkg.cue");
     std::fs::write(&nested, "package apprafter\n").unwrap();
 
-    let planned = invoke(&rig, "scaffold_prepare", standalone_args(&folder, 54, "create")).unwrap();
+    let planned = invoke(
+        &rig,
+        "scaffold_prepare",
+        standalone_args(&folder, 54, "create"),
+    )
+    .unwrap();
     let op_id = planned["plan"]["view"]["opId"].as_u64().unwrap();
     std::fs::write(&nested, "edited after the review\n").unwrap();
 
-    invoke(&rig, "op_execute", json!({ "opId": op_id, "onEvent": "__CHANNEL__:16" }))
-        .expect("the execute starts");
+    invoke(
+        &rig,
+        "op_execute",
+        json!({ "opId": op_id, "onEvent": "__CHANNEL__:16" }),
+    )
+    .expect("the execute starts");
     let events = follow_to_end(&rig, OpId(op_id));
     match events.last() {
         Some(OpEvent::Finished {
             outcome: Outcome::Completed { result },
         }) => {
             assert_eq!(result["generate"], json!("refused"), "{result}");
-            assert_eq!(result["why"]["why"], json!("legacy_module_changed"), "{result}");
+            assert_eq!(
+                result["why"]["why"],
+                json!("legacy_module_changed"),
+                "{result}"
+            );
         }
         other => panic!("the stale legacy generate did not end refused: {other:?}"),
     }
@@ -2894,10 +3071,18 @@ fn a_declined_standalone_generate_touches_nothing_and_the_id_refuses() {
     std::fs::create_dir_all(&cue_mod).unwrap();
     std::fs::write(cue_mod.join("pkg.cue"), "keep\n").unwrap();
 
-    let planned = invoke(&rig, "scaffold_prepare", standalone_args(&folder, 55, "create")).unwrap();
+    let planned = invoke(
+        &rig,
+        "scaffold_prepare",
+        standalone_args(&folder, 55, "create"),
+    )
+    .unwrap();
     let op_id = planned["plan"]["view"]["opId"].as_u64().unwrap();
 
-    assert_eq!(invoke(&rig, "op_cancel", json!({ "opId": op_id })), Ok(Value::Null));
+    assert_eq!(
+        invoke(&rig, "op_cancel", json!({ "opId": op_id })),
+        Ok(Value::Null)
+    );
     let spent = invoke(
         &rig,
         "op_execute",
@@ -2953,7 +3138,12 @@ fn the_standalone_prepare_refuses_typed_and_touches_nothing() {
     let existing = folder.join("apprafter");
     std::fs::create_dir_all(&existing).unwrap();
     std::fs::write(existing.join("Application.cue"), "keep me\n").unwrap();
-    let refused = invoke(&rig, "scaffold_prepare", standalone_args(&folder, 57, "create")).unwrap();
+    let refused = invoke(
+        &rig,
+        "scaffold_prepare",
+        standalone_args(&folder, 57, "create"),
+    )
+    .unwrap();
     assert_eq!(refused["standalone"], json!("refused"), "{refused}");
     assert_eq!(refused["why"]["why"], json!("manifest_exists"), "{refused}");
     assert_eq!(
@@ -2970,13 +3160,27 @@ fn the_standalone_prepare_refuses_typed_and_touches_nothing() {
     // becomes a create.
     let folder = root.path().join("nothing-there");
     std::fs::create_dir_all(&folder).unwrap();
-    let refused = invoke(&rig, "scaffold_prepare", standalone_args(&folder, 58, "replace")).unwrap();
-    assert_eq!(refused["why"]["why"], json!("nothing_to_replace"), "{refused}");
+    let refused = invoke(
+        &rig,
+        "scaffold_prepare",
+        standalone_args(&folder, 58, "replace"),
+    )
+    .unwrap();
+    assert_eq!(
+        refused["why"]["why"],
+        json!("nothing_to_replace"),
+        "{refused}"
+    );
     assert!(!folder.join("apprafter").exists());
 
     // The folder is missing: a typed refusal by name, never a success.
     let ghost = root.path().join("ghost");
-    let refused = invoke(&rig, "scaffold_prepare", standalone_args(&ghost, 59, "create")).unwrap();
+    let refused = invoke(
+        &rig,
+        "scaffold_prepare",
+        standalone_args(&ghost, 59, "create"),
+    )
+    .unwrap();
     assert_eq!(refused["why"]["why"], json!("project_missing"), "{refused}");
     assert_eq!(refused["why"]["path"], json!(ghost.display().to_string()));
 
@@ -3120,19 +3324,13 @@ fn the_authorization_request_refuses_without_asking_where_no_macos_route_exists(
 fn the_introduction_take_rejects_an_unsupported_route_without_writing_a_marker() {
     let rig = rig(lock_off());
     assert!(
-        !rig
-            .shell
-            .settings
-            .notice_permission_introduction_offered(),
+        !rig.shell.settings.notice_permission_introduction_offered(),
         "a fresh installation is unclaimed"
     );
     let reply = invoke(&rig, "notice_permission_introduction_take", json!({}));
     assert_eq!(reply, Ok(json!({ "showIntroduction": false })), "{reply:?}");
     assert!(
-        !rig
-            .shell
-            .settings
-            .notice_permission_introduction_offered(),
+        !rig.shell.settings.notice_permission_introduction_offered(),
         "no marker for an unsupported route"
     );
     assert!(
@@ -3170,10 +3368,7 @@ fn the_introduction_take_is_refused_from_a_foreign_webview_before_the_gate() {
         other => panic!("the take answered a foreign webview: {other:?}"),
     }
     assert!(
-        !rig
-            .shell
-            .settings
-            .notice_permission_introduction_offered(),
+        !rig.shell.settings.notice_permission_introduction_offered(),
         "a refused take marked nothing"
     );
 }

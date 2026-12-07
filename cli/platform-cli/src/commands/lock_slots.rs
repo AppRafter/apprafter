@@ -680,10 +680,7 @@ mod tests {
     #[test]
     fn the_list_says_the_state_and_when_only_the_recovery_key_opens_here() {
         let open_here = list_text(
-            &report(
-                SecretsMode::Locked,
-                vec![account(Vec::new(), None), key()],
-            ),
+            &report(SecretsMode::Locked, vec![account(Vec::new(), None), key()]),
             None,
         );
         assert!(
@@ -720,7 +717,10 @@ mod tests {
             ),
             None,
         );
-        assert!(idless.contains("this computer has no machine id"), "{idless}");
+        assert!(
+            idless.contains("this computer has no machine id"),
+            "{idless}"
+        );
         assert!(!idless.contains("made on another computer"), "{idless}");
         assert!(idless.ends_with(ONLY_KEY_LISTED), "{idless}");
         let files = list_text(&report(SecretsMode::Files, Vec::new()), None);
@@ -792,10 +792,12 @@ mod tests {
                 SecretsMode::Rotating,
                 vec![account(Vec::new(), None), key()],
             ),
-            Some(&KeyChangeState::Uncheckable(cli_core::CliError::StoreNotPrivate {
-                path: "/s".into(),
-                problem: cli_core::error::StoreFolderProblem::WritableByOthers,
-            })),
+            Some(&KeyChangeState::Uncheckable(
+                cli_core::CliError::StoreNotPrivate {
+                    path: "/s".into(),
+                    problem: cli_core::error::StoreFolderProblem::WritableByOthers,
+                },
+            )),
         );
         assert!(
             uncheckable.starts_with(

@@ -423,7 +423,12 @@ function Body(props: AppsScreenProps) {
     );
   }
   return (
-    <Rows rows={value.report} scope={props.scope} onOpen={props.onOpenRegistration} onAdd={props.onAddApplication} />
+    <Rows
+      rows={value.report}
+      scope={props.scope}
+      onOpen={props.onOpenRegistration}
+      onAdd={props.onAddApplication}
+    />
   );
 }
 
@@ -441,10 +446,17 @@ function ScopeControls({
   const allProjectsId = useId();
   const allManagedId = useId();
   return (
-    <div
-      role="group"
+    <fieldset
       aria-label="List scope"
-      style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12 }}
+      style={{
+        border: 0,
+        margin: 0,
+        padding: 0,
+        display: 'flex',
+        flexWrap: 'wrap',
+        alignItems: 'center',
+        gap: 12,
+      }}
     >
       <TextField
         label="AppProject"
@@ -475,7 +487,7 @@ function ScopeControls({
       <span style={{ color: 'var(--fg-faint)', fontSize: 12 }}>
         What the list and a row's details read — never what a write may touch.
       </span>
-    </div>
+    </fieldset>
   );
 }
 

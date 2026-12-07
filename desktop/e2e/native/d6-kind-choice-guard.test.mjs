@@ -63,8 +63,16 @@ const tests = [
     'the data-choice finder matches the truncated radio label by unambiguous prefix',
     () => {
       const got = runFind('radio', 'Remove the synced res', REMOVE_DIALOG_INPUTS);
-      assert.equal(got, REMOVE_DIALOG_INPUTS[1], 'the truncated "Remove the synced resou…" radio must be found by its prefix');
-      assert.notEqual(got, REMOVE_DIALOG_INPUTS[2], 'the "Keep the synced resour…" radio must not match');
+      assert.equal(
+        got,
+        REMOVE_DIALOG_INPUTS[1],
+        'the truncated "Remove the synced resou…" radio must be found by its prefix',
+      );
+      assert.notEqual(
+        got,
+        REMOVE_DIALOG_INPUTS[2],
+        'the "Keep the synced resour…" radio must not match',
+      );
     },
   ],
   [
@@ -77,8 +85,16 @@ const tests = [
         visibleInput({ type: 'radio', labelTexts: ['Something else entirely'] }),
       ];
       assert.equal(runFind('radio', 'remove-synced', inputs), inputs[0], 'value attribute match');
-      assert.equal(runFind('radio', 'Remove the synced resources', inputs), inputs[1], 'aria-label match');
-      assert.equal(runFind('radio', 'Remove the synced resources too', inputs), inputs[2], 'exact label match');
+      assert.equal(
+        runFind('radio', 'Remove the synced resources', inputs),
+        inputs[1],
+        'aria-label match',
+      );
+      assert.equal(
+        runFind('radio', 'Remove the synced resources too', inputs),
+        inputs[2],
+        'exact label match',
+      );
       assert.equal(runFind('radio', 'No such choice', inputs), false, 'no false match');
     },
   ],
@@ -141,13 +157,32 @@ const tests = [
         timeoutMs: 5_000,
       }).then((result) => {
         assert.equal(result.dialog, true, 'the dialog was present');
-        assert.equal(result.previewText, 'Remove application — the reviewed plan', 'the plan preview was recorded before activation');
+        assert.equal(
+          result.previewText,
+          'Remove application — the reviewed plan',
+          'the plan preview was recorded before activation',
+        );
         assert.equal(result.guardValue, 'shop-2', 'the typed guard was read back');
         assert.equal(result.passwordTyped, true, 'the password field was typed');
-        assert.deepEqual(guardSends, [{ url: '/element/g1/value', text: 'shop-2' }], 'exactly one guard typing send, with the registration name');
-        assert.deepEqual(passwordSends, [{ url: '/element/p1/value', text: PASSWORD }], 'exactly one password typing send');
-        assert.equal(presses, 1, 'the submit was activated exactly once — never a retry of an uncertain mutation');
-        assert.ok(scripts.some((s) => s.includes('.confirm-require input')), 'the guard readback queried the guard field');
+        assert.deepEqual(
+          guardSends,
+          [{ url: '/element/g1/value', text: 'shop-2' }],
+          'exactly one guard typing send, with the registration name',
+        );
+        assert.deepEqual(
+          passwordSends,
+          [{ url: '/element/p1/value', text: PASSWORD }],
+          'exactly one password typing send',
+        );
+        assert.equal(
+          presses,
+          1,
+          'the submit was activated exactly once — never a retry of an uncertain mutation',
+        );
+        assert.ok(
+          scripts.some((s) => s.includes('.confirm-require input')),
+          'the guard readback queried the guard field',
+        );
         const shown = JSON.stringify(result);
         assert.ok(!shown.includes(PASSWORD), 'the password never rides on the result');
         assert.ok(!('password' in result), 'the result carries no password field');
@@ -180,7 +215,11 @@ const tests = [
         password: 'pw',
         timeoutMs: 5_000,
       }).then((result) => {
-        assert.equal(result.guardValue, '', 'an empty readback stays empty: the caller asserts it as a FAIL, no false green');
+        assert.equal(
+          result.guardValue,
+          '',
+          'an empty readback stays empty: the caller asserts it as a FAIL, no false green',
+        );
       });
     },
   ],

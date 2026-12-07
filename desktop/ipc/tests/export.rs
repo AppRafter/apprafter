@@ -38,22 +38,22 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use apprafter_core::apps::add_hints::{AddHints, DefaultEnvironmentHint, NamespaceHint};
 use apprafter_core::apps::remove::execute::{RemovalReceipt, RemoveApplied};
 use apprafter_core::apps::remove::prepare::NoRemovePlan;
 use apprafter_core::apps::restart::execute::RestartApplied;
 use apprafter_core::apps::restart::prepare::NoRestartPlan;
 use apprafter_core::apps::rollback::execute::RollbackExecuted;
 use apprafter_core::apps::rollback::prepare::NoRollbackPlan;
+use apprafter_core::apps::scaffold::{
+    GitignoreDone, GitignorePlan, LegacyCleanupDone, LegacyModuleCleanup, LocalScaffoldGenerated,
+    LocalScaffoldOutcome, LocalScaffoldReview, ManifestDone, NoLocalManifest, NoStandaloneScaffold,
+    ReplacedManifest, StandaloneScaffoldGenerated, StandaloneScaffoldOutcome,
+    StandaloneScaffoldReview,
+};
 use apprafter_core::apps::unpin::execute::UnpinExecuted;
 use apprafter_core::apps::unpin::NoUnpinPlan;
 use apprafter_core::apps::validate::SelectedValidation;
-use apprafter_core::apps::scaffold::{
-    GitignoreDone, GitignorePlan, LegacyCleanupDone, LegacyModuleCleanup,
-    LocalScaffoldGenerated, LocalScaffoldOutcome, LocalScaffoldReview, ManifestDone,
-    NoLocalManifest, NoStandaloneScaffold, ReplacedManifest, StandaloneScaffoldGenerated,
-    StandaloneScaffoldOutcome, StandaloneScaffoldReview,
-};
-use apprafter_core::apps::add_hints::{AddHints, DefaultEnvironmentHint, NamespaceHint};
 use apprafter_core::apps::{
     AppListRow, AppLogs, AppOpen, NamedRegistration, RegistrationApplied, UnhealthyAck,
 };
@@ -93,11 +93,11 @@ use apprafter_core::{
 };
 use apprafter_desktop_ipc::{
     errors, AddSourceManifest, AddSourceRead, AppAddForm, AppAddFormRefusal, AppAddPrepared,
-    AppInfo, AppRemoveForm, AppRemovePrepared, AppRemoveScope, AppRestartForm,
-    AppRestartPrepared, AppRestartScope, AppRollbackDestination, AppRollbackForm,
-    AppRollbackPrepared, AppRollbackScope, AppUnpinForm, AppUnpinPrepared, AuthInfo, AuthMethod,
-    AuthOutcome, AutoLock, CancelledBy, CatalogueSourceArg, CheckGap, DraftId, ExtraWhy, GapReason,
-    Gesture, HeldLocalScaffold, HeldStandaloneScaffold, InboxId, InboxItem, InboxKind, LiveRead,
+    AppInfo, AppRemoveForm, AppRemovePrepared, AppRemoveScope, AppRestartForm, AppRestartPrepared,
+    AppRestartScope, AppRollbackDestination, AppRollbackForm, AppRollbackPrepared,
+    AppRollbackScope, AppUnpinForm, AppUnpinPrepared, AuthInfo, AuthMethod, AuthOutcome, AutoLock,
+    CancelledBy, CatalogueSourceArg, CheckGap, DraftId, ExtraWhy, GapReason, Gesture,
+    HeldLocalScaffold, HeldStandaloneScaffold, InboxId, InboxItem, InboxKind, LiveRead,
     LocalScaffoldArgs, LocalScaffoldConfidence, LocalScaffoldDetection, LocalScaffoldPlanned,
     LocalScaffoldRefusal, LocalScaffoldRuntimeChoice, LocalScaffoldSuggestions, LockOffPlan,
     LockOnPlan, LockReason, LockSectionInfo, LockState, Navigate, NavigationSection,
@@ -1439,7 +1439,11 @@ fn export_app_remove_wire_selective() {
     ];
     // The render carries every approved output.
     for output in approved {
-        assert!(files.contains(*output), "{}: missing from the render", output.display());
+        assert!(
+            files.contains(*output),
+            "{}: missing from the render",
+            output.display()
+        );
     }
 
     // commands.ts's whole intended diff is the one new command: the
@@ -1555,7 +1559,11 @@ fn export_app_status_wire_selective() {
     ];
     // The render carries every approved output.
     for output in approved {
-        assert!(files.contains(*output), "{}: missing from the render", output.display());
+        assert!(
+            files.contains(*output),
+            "{}: missing from the render",
+            output.display()
+        );
     }
 
     // The approved outputs are written only when they differ from the
@@ -1623,7 +1631,11 @@ fn export_d7_approvals_wire_selective() {
     ];
     // The render carries every approved output.
     for output in approved {
-        assert!(files.contains(*output), "{}: missing from the render", output.display());
+        assert!(
+            files.contains(*output),
+            "{}: missing from the render",
+            output.display()
+        );
     }
 
     // The registry's intended diff is exactly the two D.7 read commands: the
@@ -1708,7 +1720,11 @@ fn export_workload_resources_wire_selective() {
     ];
     // The render carries every approved output.
     for output in approved {
-        assert!(files.contains(*output), "{}: missing from the render", output.display());
+        assert!(
+            files.contains(*output),
+            "{}: missing from the render",
+            output.display()
+        );
     }
 
     // The approved outputs are written only when they differ from the
@@ -1775,7 +1791,11 @@ fn export_workload_diagnostics_wire_selective() {
     ];
     // The render carries every approved output.
     for output in approved {
-        assert!(files.contains(*output), "{}: missing from the render", output.display());
+        assert!(
+            files.contains(*output),
+            "{}: missing from the render",
+            output.display()
+        );
     }
 
     // The approved outputs are written only when they differ from the
@@ -1846,7 +1866,11 @@ fn export_app_restart_wire_selective() {
     ];
     // The render carries every approved output.
     for output in approved {
-        assert!(files.contains(*output), "{}: missing from the render", output.display());
+        assert!(
+            files.contains(*output),
+            "{}: missing from the render",
+            output.display()
+        );
     }
 
     // commands.ts's whole intended diff is the one new command: the
@@ -1962,7 +1986,11 @@ fn export_app_rollback_wire_selective() {
     ];
     // The render carries every approved output.
     for output in approved {
-        assert!(files.contains(*output), "{}: missing from the render", output.display());
+        assert!(
+            files.contains(*output),
+            "{}: missing from the render",
+            output.display()
+        );
     }
 
     // commands.ts's whole intended diff is the one new command: the
@@ -2073,7 +2101,11 @@ fn export_app_unpin_wire_selective() {
     ];
     // The render carries every approved output.
     for output in approved {
-        assert!(files.contains(*output), "{}: missing from the render", output.display());
+        assert!(
+            files.contains(*output),
+            "{}: missing from the render",
+            output.display()
+        );
     }
 
     // commands.ts's whole intended diff is the one new command: the
@@ -2184,7 +2216,11 @@ fn export_app_validate_wire_selective() {
     ];
     // The render carries every approved output.
     for output in approved {
-        assert!(files.contains(*output), "{}: missing from the render", output.display());
+        assert!(
+            files.contains(*output),
+            "{}: missing from the render",
+            output.display()
+        );
     }
 
     // commands.ts's whole intended diff is the one new command: the
@@ -2301,7 +2337,11 @@ fn export_standalone_scaffold_wire_selective() {
     ];
     // The render carries every approved output.
     for output in approved {
-        assert!(files.contains(*output), "{}: missing from the render", output.display());
+        assert!(
+            files.contains(*output),
+            "{}: missing from the render",
+            output.display()
+        );
     }
 
     // commands.ts's whole intended diff is the one new command: the
@@ -2332,7 +2372,10 @@ fn export_standalone_scaffold_wire_selective() {
         rendered_set.len(),
         "a rendered command twice: {rendered_commands:?}"
     );
-    assert!(rendered_set.contains("scaffold_prepare"), "{rendered_set:?}");
+    assert!(
+        rendered_set.contains("scaffold_prepare"),
+        "{rendered_set:?}"
+    );
     let without_standalone = |names: &BTreeSet<String>| -> BTreeSet<String> {
         names
             .iter()

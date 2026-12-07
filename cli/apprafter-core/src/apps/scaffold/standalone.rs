@@ -77,7 +77,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use cli_core::scaffold::{defaults_for, render_application, KNOWN_NEEDS, Runtime};
+use cli_core::scaffold::{defaults_for, render_application, Runtime, KNOWN_NEEDS};
 
 use crate::apps::is_dns_label;
 use crate::cancel::CancellationToken;
@@ -527,7 +527,13 @@ fn measure_legacy_module(
     }
 
     let mut entries: Vec<LegacyModuleEntryHeld> = Vec::new();
-    entries.push(held_entry(root, project, LegacyEntryKind::Dir, &root_md, None));
+    entries.push(held_entry(
+        root,
+        project,
+        LegacyEntryKind::Dir,
+        &root_md,
+        None,
+    ));
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         cancel.check()?;
@@ -1222,12 +1228,7 @@ fn legacy_tree_difference(
 ) -> Option<(String, String)> {
     for a in reviewed {
         match now.iter().find(|b| b.path == a.path) {
-            None => {
-                return Some((
-                    a.path.clone(),
-                    "the reviewed entry is gone".to_string(),
-                ))
-            }
+            None => return Some((a.path.clone(), "the reviewed entry is gone".to_string())),
             Some(b) if b != a => {
                 return Some((
                     a.path.clone(),
@@ -1239,10 +1240,7 @@ fn legacy_tree_difference(
     }
     for b in now {
         if !reviewed.iter().any(|a| a.path == b.path) {
-            return Some((
-                b.path.clone(),
-                "an entry the review never saw".to_string(),
-            ));
+            return Some((b.path.clone(), "an entry the review never saw".to_string()));
         }
     }
     None
@@ -1404,17 +1402,16 @@ fn legacy_boundary_mismatch(
     held: &LegacyModuleHeld,
     cue_mod: &Path,
 ) -> Option<String> {
-    let measured =
-        match measure_legacy_module(cue_mod, project, &CancellationToken::new()) {
-            Ok(measured) => measured,
-            // Unreachable with a never-tripped token; kept defensive.
-            Err(_) => {
-                return Some(
+    let measured = match measure_legacy_module(cue_mod, project, &CancellationToken::new()) {
+        Ok(measured) => measured,
+        // Unreachable with a never-tripped token; kept defensive.
+        Err(_) => {
+            return Some(
                     "the reviewed legacy tree could not be re-measured after the manifest was written — nothing was removed"
                         .to_string(),
                 );
-            }
-        };
+        }
+    };
     match measured {
         LegacyFound::Held(entries) => {
             legacy_tree_difference(&held.entries, &entries).map(|(path, why)| {
@@ -1639,20 +1636,18 @@ pub fn generate_standalone(
             })
         }
     };
-    if let Some((path, detail)) =
-        match (plan.payload.legacy_module.as_ref(), &legacy_now) {
-            (None, None) => None,
-            (Some(held), Some(entries)) => legacy_tree_difference(&held.entries, entries),
-            (None, Some(_)) => Some((
-                cue_mod.display().to_string(),
-                "a legacy module appeared since the review".to_string(),
-            )),
-            (Some(_), None) => Some((
-                cue_mod.display().to_string(),
-                "the reviewed legacy module is gone".to_string(),
-            )),
-        }
-    {
+    if let Some((path, detail)) = match (plan.payload.legacy_module.as_ref(), &legacy_now) {
+        (None, None) => None,
+        (Some(held), Some(entries)) => legacy_tree_difference(&held.entries, entries),
+        (None, Some(_)) => Some((
+            cue_mod.display().to_string(),
+            "a legacy module appeared since the review".to_string(),
+        )),
+        (Some(_), None) => Some((
+            cue_mod.display().to_string(),
+            "the reviewed legacy module is gone".to_string(),
+        )),
+    } {
         return Ok(StandaloneScaffoldGenerated::Refused {
             why: NoStandaloneScaffold::LegacyModuleChanged { path, detail },
         });
@@ -1727,8 +1722,7 @@ pub fn generate_standalone(
             if verified != review.content {
                 return Ok(StandaloneScaffoldGenerated::WrittenButUnverified {
                     path: destination.display().to_string(),
-                    detail: "the file's content no longer matches the confirmed bytes"
-                        .to_string(),
+                    detail: "the file's content no longer matches the confirmed bytes".to_string(),
                     cleanup: LegacyCleanupDone::NotAttempted {
                         detail: "not attempted — the manifest could not be verified".to_string(),
                     },
@@ -1874,8 +1868,7 @@ pub fn generate_standalone(
             if verified != review.content {
                 return Ok(StandaloneScaffoldGenerated::WrittenButUnverified {
                     path: destination.display().to_string(),
-                    detail: "the file's content no longer matches the confirmed bytes"
-                        .to_string(),
+                    detail: "the file's content no longer matches the confirmed bytes".to_string(),
                     cleanup: LegacyCleanupDone::NotAttempted {
                         detail: "not attempted — the manifest could not be verified".to_string(),
                     },

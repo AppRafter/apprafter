@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::source::{
-    CheckoutSource, GIT_READ_TIMEOUT, GitProbe, ProbeUnavailable, SourceSuggestion,
-    SourceUnavailable, checkout_source, derive_app_name, normalise_git_url, presentable_repo_url,
-    probe_reachable, render_relative_path, strip_apprafter_tail, suggestion_from,
+    checkout_source, derive_app_name, normalise_git_url, presentable_repo_url, probe_reachable,
+    render_relative_path, strip_apprafter_tail, suggestion_from, CheckoutSource, GitProbe,
+    ProbeUnavailable, SourceSuggestion, SourceUnavailable, GIT_READ_TIMEOUT,
 };
 use crate::cancel::CancellationToken;
 use crate::context::{Context, PathSource};
@@ -41,7 +41,12 @@ fn init_repo(root: &Path) -> PathBuf {
     );
     git(
         root,
-        &["remote", "add", "origin", "https://github.com/acme/landing.git"],
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/landing.git",
+        ],
     );
     std::fs::create_dir_all(root.join("landing/cms/apprafter")).unwrap();
     root.to_path_buf()
@@ -115,7 +120,10 @@ fn normalise_git_url_rewrites_the_forms_argo_prefers_https() {
 fn derive_app_name_takes_the_last_segment_and_dns_1123s_it() {
     assert_eq!(derive_app_name("https://github.com/foo/bar-baz"), "bar-baz");
     assert_eq!(derive_app_name("https://gitlab.com/acme/My_App"), "my-app");
-    assert_eq!(derive_app_name("https://x.com/MIXED.case_v2"), "mixed-case-v2");
+    assert_eq!(
+        derive_app_name("https://x.com/MIXED.case_v2"),
+        "mixed-case-v2"
+    );
     assert_eq!(derive_app_name("https://x.com/..."), "app");
 }
 
@@ -189,10 +197,7 @@ fn presentable_keeps_the_scheme_and_never_publishes_a_login_query_or_fragment() 
         "host.test:acme/repo"
     );
     // Non-HTTP schemes and plain paths pass through untouched.
-    assert_eq!(
-        presentable_repo_url("file:///srv/repo"),
-        "file:///srv/repo"
-    );
+    assert_eq!(presentable_repo_url("file:///srv/repo"), "file:///srv/repo");
     assert_eq!(presentable_repo_url("/srv/repo"), "/srv/repo");
 }
 
@@ -226,8 +231,12 @@ fn suggestion_from_builds_every_fact_and_leaves_every_absence_absent() {
     assert!(!full.detached_head);
     assert_eq!(full.relative_path.as_deref(), Some("landing/cms"));
     // Detached: revision absent and SAID, not papered over with a default.
-    let detached =
-        suggestion_from(Path::new("/repo"), Some("https://h.test/r"), None, Some("/repo"));
+    let detached = suggestion_from(
+        Path::new("/repo"),
+        Some("https://h.test/r"),
+        None,
+        Some("/repo"),
+    );
     assert_eq!(detached.revision, None);
     assert!(detached.detached_head);
     // An origin absent from a real tree: the path and revision stay, the
@@ -320,9 +329,11 @@ fn a_malformed_credential_bearing_origin_never_reaches_the_wire() {
     assert_eq!(scp.repo_url.as_deref(), Some("https://host.test/org/repo"));
     let non_git_scp = suggestion_from(Path::new("/r"), Some("bob@host.test:org/repo"), None, None);
     assert_eq!(non_git_scp.repo_url.as_deref(), Some("host.test:org/repo"));
-    let at_in_path =
-        suggestion_from(Path::new("/r"), Some("host.test/acme/re@po/v2"), None, None);
-    assert_eq!(at_in_path.repo_url.as_deref(), Some("host.test/acme/re@po/v2"));
+    let at_in_path = suggestion_from(Path::new("/r"), Some("host.test/acme/re@po/v2"), None, None);
+    assert_eq!(
+        at_in_path.repo_url.as_deref(),
+        Some("host.test/acme/re@po/v2")
+    );
 }
 
 // -------------------------------------------------------------------------
@@ -368,8 +379,14 @@ fn a_checkout_inside_the_convention_directory_suggests_its_parent() {
     let checkout = repo.join("landing/cms/apprafter");
     let ctx = desktop_ctx(&dir.path().join("store"));
 
-    match checkout_source(&ctx, &checkout, "origin", GIT_READ_TIMEOUT, &CancellationToken::new())
-        .unwrap()
+    match checkout_source(
+        &ctx,
+        &checkout,
+        "origin",
+        GIT_READ_TIMEOUT,
+        &CancellationToken::new(),
+    )
+    .unwrap()
     {
         CheckoutSource::Suggestion(s) => {
             assert_eq!(s.relative_path.as_deref(), Some("landing/cms"));
@@ -398,8 +415,14 @@ fn the_named_remote_is_the_only_one_asked() {
     let ctx = desktop_ctx(&dir.path().join("store"));
 
     // The explicitly named remote is the origin that is read.
-    match checkout_source(&ctx, &repo, "upstream", GIT_READ_TIMEOUT, &CancellationToken::new())
-        .unwrap()
+    match checkout_source(
+        &ctx,
+        &repo,
+        "upstream",
+        GIT_READ_TIMEOUT,
+        &CancellationToken::new(),
+    )
+    .unwrap()
     {
         CheckoutSource::Suggestion(s) => {
             assert_eq!(
@@ -414,8 +437,14 @@ fn the_named_remote_is_the_only_one_asked() {
     // A remote the checkout does not configure: the source stays absent —
     // `None`, never a borrowed `origin` or an invented name — while the
     // facts git did have (revision, path) stand.
-    match checkout_source(&ctx, &repo, "missing", GIT_READ_TIMEOUT, &CancellationToken::new())
-        .unwrap()
+    match checkout_source(
+        &ctx,
+        &repo,
+        "missing",
+        GIT_READ_TIMEOUT,
+        &CancellationToken::new(),
+    )
+    .unwrap()
     {
         CheckoutSource::Suggestion(s) => {
             assert_eq!(s.repo_url, None);
@@ -435,8 +464,14 @@ fn a_detached_head_is_said_and_not_invented_into_a_branch() {
     git(&repo, &["checkout", "--detach"]);
     let ctx = desktop_ctx(&dir.path().join("store"));
 
-    match checkout_source(&ctx, &repo, "origin", GIT_READ_TIMEOUT, &CancellationToken::new())
-        .unwrap()
+    match checkout_source(
+        &ctx,
+        &repo,
+        "origin",
+        GIT_READ_TIMEOUT,
+        &CancellationToken::new(),
+    )
+    .unwrap()
     {
         CheckoutSource::Suggestion(s) => {
             assert_eq!(s.revision, None);
@@ -459,8 +494,14 @@ fn a_directory_in_no_work_tree_reports_absent_facts_not_an_error() {
     std::fs::create_dir_all(&plain).unwrap();
     let ctx = desktop_ctx(&dir.path().join("store"));
 
-    match checkout_source(&ctx, &plain, "origin", GIT_READ_TIMEOUT, &CancellationToken::new())
-        .unwrap()
+    match checkout_source(
+        &ctx,
+        &plain,
+        "origin",
+        GIT_READ_TIMEOUT,
+        &CancellationToken::new(),
+    )
+    .unwrap()
     {
         CheckoutSource::Suggestion(s) => {
             assert_eq!(
@@ -486,8 +527,14 @@ fn git_off_the_search_path_is_unavailable_never_an_empty_suggestion() {
         .with_tool_search_path(std::ffi::OsString::new(), PathSource::Explicit);
 
     assert_eq!(
-        checkout_source(&ctx, &repo, "origin", GIT_READ_TIMEOUT, &CancellationToken::new())
-            .unwrap(),
+        checkout_source(
+            &ctx,
+            &repo,
+            "origin",
+            GIT_READ_TIMEOUT,
+            &CancellationToken::new()
+        )
+        .unwrap(),
         CheckoutSource::Unavailable(SourceUnavailable::NoGit)
     );
 }
@@ -594,8 +641,11 @@ fn fake_git(bin: &Path, log: &Path, behavior: &str) {
 /// A probe context whose tool search path is ONLY `bin`.
 #[cfg(unix)]
 fn probe_ctx(bin: &Path) -> crate::context::Context {
-    crate::context::Context::for_desktop(bin.parent().unwrap().join("store").into(), "http://unused")
-        .with_tool_search_path(bin.as_os_str().to_owned(), PathSource::Explicit)
+    crate::context::Context::for_desktop(
+        bin.parent().unwrap().join("store").into(),
+        "http://unused",
+    )
+    .with_tool_search_path(bin.as_os_str().to_owned(), PathSource::Explicit)
 }
 
 #[cfg(unix)]
@@ -630,10 +680,21 @@ fn a_nonzero_answer_is_unreachable_and_no_stderr_rides_along() {
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin");
     let log = dir.path().join("git-calls.log");
-    fake_git(&bin, &log, "echo 'fatal: REACH-STDERR-MARKER' >&2\nexit 128");
+    fake_git(
+        &bin,
+        &log,
+        "echo 'fatal: REACH-STDERR-MARKER' >&2\nexit 128",
+    );
     let ctx = probe_ctx(&bin);
 
-    match probe_reachable(&ctx, "https://git.example.com/org/web", GIT_READ_TIMEOUT, &CancellationToken::new()).unwrap() {
+    match probe_reachable(
+        &ctx,
+        "https://git.example.com/org/web",
+        GIT_READ_TIMEOUT,
+        &CancellationToken::new(),
+    )
+    .unwrap()
+    {
         GitProbe::Unreachable => {}
         other => panic!("a nonzero pre-flight is unreachable: {other:?}"),
     }
@@ -651,13 +712,23 @@ fn a_probe_that_outlives_its_bound_is_unavailable_and_the_child_is_killed() {
     let ctx = probe_ctx(&bin);
 
     let started = std::time::Instant::now();
-    match probe_reachable(&ctx, "https://git.example.com/org/web", std::time::Duration::from_millis(300), &CancellationToken::new()).unwrap() {
+    match probe_reachable(
+        &ctx,
+        "https://git.example.com/org/web",
+        std::time::Duration::from_millis(300),
+        &CancellationToken::new(),
+    )
+    .unwrap()
+    {
         GitProbe::Unavailable {
             why: ProbeUnavailable::Timeout,
         } => {}
         other => panic!("a silent remote is unavailable, not a fact: {other:?}"),
     }
-    assert!(started.elapsed() < std::time::Duration::from_secs(10), "bounded");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "bounded"
+    );
 }
 
 #[cfg(unix)]
@@ -669,7 +740,14 @@ fn a_probe_without_git_is_the_missing_tool_answer_with_no_child() {
     let log = dir.path().join("git-calls.log");
     let ctx = probe_ctx(&bin);
 
-    match probe_reachable(&ctx, "https://git.example.com/org/web", GIT_READ_TIMEOUT, &CancellationToken::new()).unwrap() {
+    match probe_reachable(
+        &ctx,
+        "https://git.example.com/org/web",
+        GIT_READ_TIMEOUT,
+        &CancellationToken::new(),
+    )
+    .unwrap()
+    {
         GitProbe::Unavailable {
             why: ProbeUnavailable::NoGit,
         } => {}
@@ -695,7 +773,14 @@ fn only_the_validated_https_form_is_ever_probed() {
         "file:///srv/repo",
         "ssh://host/org/repo",
     ] {
-        match probe_reachable(&ctx, unsafe_form, GIT_READ_TIMEOUT, &CancellationToken::new()).unwrap() {
+        match probe_reachable(
+            &ctx,
+            unsafe_form,
+            GIT_READ_TIMEOUT,
+            &CancellationToken::new(),
+        )
+        .unwrap()
+        {
             GitProbe::Unavailable {
                 why: ProbeUnavailable::UnsafeForm,
             } => {}
@@ -722,7 +807,12 @@ fn a_cancelled_probe_is_the_read_error_and_never_an_answer() {
         let ctx = ctx.clone();
         let cancel = cancel.clone();
         move || {
-            probe_reachable(&ctx, "https://git.example.com/org/web", GIT_READ_TIMEOUT, &cancel)
+            probe_reachable(
+                &ctx,
+                "https://git.example.com/org/web",
+                GIT_READ_TIMEOUT,
+                &cancel,
+            )
         }
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);

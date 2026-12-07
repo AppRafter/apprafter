@@ -2512,10 +2512,10 @@ mod status_render_tests {
             let got = render_status(&locked(window.clone(), vec![]), None);
             assert!(got.contains(line), "{window:?}:\n{got}");
         }
-        let weak = render_status(&locked(
-            open(60, 5, env!("CARGO_PKG_VERSION"), false),
-            vec![],
-        ), None);
+        let weak = render_status(
+            &locked(open(60, 5, env!("CARGO_PKG_VERSION"), false), vec![]),
+            None,
+        );
         assert!(
             weak.contains(
                 "  ⚠ The unlock window's key is less protected than usual: its memory is not locked against paging\n"
@@ -2529,12 +2529,15 @@ mod status_render_tests {
         ));
         assert!(render_status(&locked(UnlockWindow::Closed, vec![]), None)
             .contains("This computer:  nothing to report\n"));
-        let fallback = render_status(&locked(
-            UnlockWindow::Closed,
-            vec![MachineLimit::RuntimeDirFallback {
-                path: "/s/run".into(),
-            }],
-        ), None);
+        let fallback = render_status(
+            &locked(
+                UnlockWindow::Closed,
+                vec![MachineLimit::RuntimeDirFallback {
+                    path: "/s/run".into(),
+                }],
+            ),
+            None,
+        );
         assert!(
             fallback.contains(
                 "This terminal:  no unlock window (holder base: /s/run, XDG_RUNTIME_DIR is not set)\n"

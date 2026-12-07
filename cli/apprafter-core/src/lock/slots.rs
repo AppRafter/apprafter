@@ -565,10 +565,7 @@ pub enum KeyChangeState {
 
 /// The observation a surface reports beside its read-only [`LockReport`] (WI-1024): `None`
 /// for every mode but [`SecretsMode::Rotating`] — no other mode probes this lock.
-pub fn key_change_state(
-    report: &LockReport,
-    store: &TargetStorePaths,
-) -> Option<KeyChangeState> {
+pub fn key_change_state(report: &LockReport, store: &TargetStorePaths) -> Option<KeyChangeState> {
     (report.mode == SecretsMode::Rotating).then(|| observed(store))
 }
 
@@ -875,7 +872,7 @@ mod key_change_state_tests {
     use super::super::status;
     use super::*;
     use crate::context::Context;
-    use crate::lock::{UnlockWindow, UnknownFacts};
+    use crate::lock::{UnknownFacts, UnlockWindow};
     use crate::secrets::testing::locked_store;
 
     #[cfg(unix)]
@@ -906,10 +903,7 @@ mod key_change_state_tests {
     #[test]
     fn a_free_lock_is_interrupted() {
         let (_dir, store) = scratch();
-        assert!(matches!(
-            observed(&store),
-            KeyChangeState::Interrupted
-        ));
+        assert!(matches!(observed(&store), KeyChangeState::Interrupted));
     }
 
     /// A store this thread holds is its own holder's business — `ThisThread` is never a
@@ -918,15 +912,9 @@ mod key_change_state_tests {
     fn this_threads_own_lock_is_interrupted_too() {
         let (_dir, store) = scratch();
         let held = StoreLock::exclusive(&store).unwrap();
-        assert!(matches!(
-            observed(&store),
-            KeyChangeState::Interrupted
-        ));
+        assert!(matches!(observed(&store), KeyChangeState::Interrupted));
         drop(held);
-        assert!(matches!(
-            observed(&store),
-            KeyChangeState::Interrupted
-        ));
+        assert!(matches!(observed(&store), KeyChangeState::Interrupted));
     }
 
     /// Another process holding the write lock is a key change running right now — here
@@ -950,10 +938,7 @@ mod key_change_state_tests {
         let held = holder.join().unwrap();
         assert!(matches!(observed(&store), KeyChangeState::Running));
         drop(held);
-        assert!(matches!(
-            observed(&store),
-            KeyChangeState::Interrupted
-        ));
+        assert!(matches!(observed(&store), KeyChangeState::Interrupted));
     }
 
     /// The probe's own refusal is carried, never read as a state: a store other accounts
@@ -971,10 +956,7 @@ mod key_change_state_tests {
             })
         ));
         std::fs::set_permissions(store.root(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(matches!(
-            observed(&store),
-            KeyChangeState::Interrupted
-        ));
+        assert!(matches!(observed(&store), KeyChangeState::Interrupted));
     }
 
     /// The report gate: only a rotating report observes; every other mode probes nothing.

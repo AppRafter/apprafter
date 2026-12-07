@@ -35,16 +35,12 @@ pub use app_restart::{AppRestartForm, AppRestartPrepared, AppRestartScope};
 pub use app_rollback::{
     AppRollbackDestination, AppRollbackForm, AppRollbackPrepared, AppRollbackScope,
 };
-pub use app_unpin::{AppUnpinForm, AppUnpinPrepared};
 pub use app_scaffold::{
     ExtraWhy, HeldLocalScaffold, LocalScaffoldArgs, LocalScaffoldConfidence,
     LocalScaffoldDetection, LocalScaffoldPlanned, LocalScaffoldRefusal, LocalScaffoldRuntimeChoice,
     LocalScaffoldSuggestions,
 };
-pub use standalone_scaffold::{
-    HeldStandaloneScaffold, StandaloneScaffoldArgs, StandaloneScaffoldIntent,
-    StandaloneScaffoldPlanned, StandaloneScaffoldRefusal,
-};
+pub use app_unpin::{AppUnpinForm, AppUnpinPrepared};
 pub use auth::{AuthInfo, AuthMethod, AuthOutcome, CancelledBy, UnavailableReason};
 pub use commands::{ALLOWED_WHILE_LOCKED, COMMANDS};
 pub use lock::{LockOffPlan, LockOnPlan, LockReason, LockSectionInfo, LockState, LOCK_CHANGED};
@@ -64,6 +60,10 @@ pub use reads::{
     AddSourceManifest, AddSourceRead, LiveRead, ManifestReadUnavailable, NodeStatusOutcome, ReadId,
 };
 pub use settings::{AutoLock, Refresh, Settings, Theme};
+pub use standalone_scaffold::{
+    HeldStandaloneScaffold, StandaloneScaffoldArgs, StandaloneScaffoldIntent,
+    StandaloneScaffoldPlanned, StandaloneScaffoldRefusal,
+};
 pub use targets::{CatalogueSourceArg, DraftId, TargetAddArgs, TokenVerified};
 pub use tray::{
     TrayCapability, TrayCloseNotice, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration,

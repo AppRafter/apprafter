@@ -22,8 +22,8 @@
 
 use std::sync::Arc;
 
-use apprafter_core::apps::validate::SelectedValidation;
 use apprafter_core::apps::add_hints::AddHints;
+use apprafter_core::apps::validate::SelectedValidation;
 use apprafter_core::apps::{AppListRow, AppListScope, NamedRegistration};
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::error::CoreError;
@@ -559,7 +559,13 @@ pub(crate) fn app_add_hints(
     target: String,
     read_id: ReadId,
 ) -> Result<AddHints, UiError> {
-    live_read(shell, &target, ReadKind::AddHints, read_id, add_hints_envelope)
+    live_read(
+        shell,
+        &target,
+        ReadKind::AddHints,
+        read_id,
+        add_hints_envelope,
+    )
 }
 
 /// Cancel one of the page's own reads by its id. An ended or unknown id is no

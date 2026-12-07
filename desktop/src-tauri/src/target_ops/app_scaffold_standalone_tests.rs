@@ -430,7 +430,10 @@ fn the_standalone_replace_lands_verified_once_and_the_spent_id_never_rewrites() 
         .shell
         .execute(view.op_id, Arc::new(Recorder::default()))
         .unwrap_err();
-    assert!(matches!(again, DesktopError::PlanNotFound { .. }), "{again:?}");
+    assert!(
+        matches!(again, DesktopError::PlanNotFound { .. }),
+        "{again:?}"
+    );
     assert_eq!(
         std::fs::read_to_string(&existing).unwrap(),
         review["content"].as_str().unwrap(),
@@ -448,11 +451,11 @@ fn a_declined_standalone_generate_writes_nothing_and_cannot_run_afterwards() {
     let (view, _) = ready(&s, &folder);
 
     s.shell.ops.cancel(view.op_id).unwrap();
+    assert!(!destination(&folder).exists(), "a decline writes nothing");
     assert!(
-        !destination(&folder).exists(),
-        "a decline writes nothing"
+        root.exists() && nested.exists(),
+        "a decline removes nothing"
     );
-    assert!(root.exists() && nested.exists(), "a decline removes nothing");
     let spent = s
         .shell
         .execute(view.op_id, Arc::new(Recorder::default()))
@@ -514,10 +517,7 @@ fn a_stale_legacy_tree_refuses_before_any_effect_and_removes_nothing() {
     assert_eq!(result["generate"], "refused", "{result}");
     assert_eq!(result["why"]["why"], "legacy_module_changed", "{result}");
     assert!(root.exists() && nested.exists(), "nothing was removed");
-    assert!(
-        !destination(&folder).exists(),
-        "nothing was written either"
-    );
+    assert!(!destination(&folder).exists(), "nothing was written either");
 }
 
 /// The typed refusals, each decided before any plan exists and nothing
@@ -563,7 +563,10 @@ fn the_standalone_prepare_refuses_typed_and_touches_nothing() {
     ask.intent = StandaloneScaffoldIntent::Replace;
     let why = refused(&s, ask);
     assert_eq!(why["why"], "nothing_to_replace", "{why}");
-    assert_eq!(why["path"], json!(destination(&folder).display().to_string()));
+    assert_eq!(
+        why["path"],
+        json!(destination(&folder).display().to_string())
+    );
     assert!(!folder.join("apprafter").exists());
 
     // The folder is missing: a typed refusal by name, never a success.
@@ -573,10 +576,7 @@ fn the_standalone_prepare_refuses_typed_and_touches_nothing() {
     assert_eq!(why["path"], json!(ghost.display().to_string()));
 
     // The whole time, no plan was registered for any refusal.
-    assert!(
-        s.shell.ops.list().is_empty(),
-        "a refusal registers nothing"
-    );
+    assert!(s.shell.ops.list().is_empty(), "a refusal registers nothing");
 }
 
 /// A relative folder is refused by name, before anything is read — never
@@ -588,15 +588,14 @@ fn a_standalone_relative_folder_is_refused_by_name_never_resolved_against_the_ap
     let mut ask = args(Path::new("project"));
     ask.folder = "Cargo.toml".into();
 
-    let e = plan_standalone_scaffold(
-        &s.shell,
-        s.shell.drafts.epoch(),
-        reserve(&s.shell, 1),
-        ask,
-    )
-    .unwrap_err();
+    let e = plan_standalone_scaffold(&s.shell, s.shell.drafts.epoch(), reserve(&s.shell, 1), ask)
+        .unwrap_err();
     let ui = e.to_ui();
-    assert_eq!(ui.code.as_deref(), Some(apprafter_desktop_ipc::errors::RELATIVE_PATH), "{ui:?}");
+    assert_eq!(
+        ui.code.as_deref(),
+        Some(apprafter_desktop_ipc::errors::RELATIVE_PATH),
+        "{ui:?}"
+    );
     assert_eq!(ui.fields["path"], json!("Cargo.toml"));
     assert!(ui.message.contains("Cargo.toml"), "{}", ui.message);
     assert!(s.shell.ops.list().is_empty());
@@ -636,8 +635,7 @@ fn a_lock_drops_the_held_standalone_plan_before_any_write() {
     std::fs::create_dir_all(&folder).unwrap();
     let fence = shell.drafts.epoch();
     let read_id = reserve(&shell, 1);
-    let (view, _) = match plan_standalone_scaffold(&shell, fence, read_id, args(&folder)).unwrap()
-    {
+    let (view, _) = match plan_standalone_scaffold(&shell, fence, read_id, args(&folder)).unwrap() {
         StandaloneScaffoldPlanned::Ready { plan } => (plan.view, ()),
         other => panic!("not ready: {other:?}"),
     };

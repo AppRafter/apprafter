@@ -1706,15 +1706,13 @@ echo '/opt/homebrew/bin:/usr/bin:/bin'
         assert!(
             matches!(
                 error,
-                ServiceError::Lock(LockError::Refused(crate::notifier::inbox::InboxError::NotConfidential))
+                ServiceError::Lock(LockError::Refused(
+                    crate::notifier::inbox::InboxError::NotConfidential
+                ))
             ),
             "{error:?}"
         );
-        assert_eq!(
-            mode_of(&root),
-            0o777,
-            "the refused open healed nothing"
-        );
+        assert_eq!(mode_of(&root), 0o777, "the refused open healed nothing");
     }
 
     /// WI-811: a missing suffix beneath a valid symlinked parent resolves THROUGH the

@@ -133,9 +133,7 @@ test('awayLineOfResult flags non-applied D.6 remove, restart, rollback, and unpi
     awayLineOfResult('Rollback', { rollback: 'image_pin', pin: { pin: 'pinned' } }),
   ).toBeNull();
   for (const state of ['conflict', 'refused', 'unknown', 'not_attempted']) {
-    expect(
-      awayLineOfResult('Rollback', { rollback: 'image_pin', pin: { pin: state } }),
-    ).toEqual({
+    expect(awayLineOfResult('Rollback', { rollback: 'image_pin', pin: { pin: state } })).toEqual({
       text: `Rollback: image pin ended in '${state}' — check the cluster before retrying.`,
       failed: true,
     });
@@ -150,9 +148,7 @@ test('awayLineOfResult flags non-applied D.6 remove, restart, rollback, and unpi
     awayLineOfResult('Unpin', { unpin: 'released', release: { release: 'requested' } }),
   ).toBeNull();
   for (const state of ['conflict', 'refused', 'unknown', 'not_attempted']) {
-    expect(
-      awayLineOfResult('Unpin', { unpin: 'released', release: { release: state } }),
-    ).toEqual({
+    expect(awayLineOfResult('Unpin', { unpin: 'released', release: { release: state } })).toEqual({
       text: `Unpin: unpin release ended in '${state}' — check the cluster before retrying.`,
       failed: true,
     });

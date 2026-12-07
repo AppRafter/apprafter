@@ -26,8 +26,8 @@ use cli_core::scaffold::{render_application, Runtime, GITIGNORE_LOCAL_LINE};
 
 use super::scaffold::{
     generate, generate_standalone, plan, prepare_standalone, GitignoreDone, GitignorePlan,
-    LegacyCleanupDone, LocalScaffoldChoices, LocalScaffoldGenerated, LocalScaffoldPrepared,
-    LegacyEntryKind, ManifestDone, NoStandaloneScaffold, StandaloneIntent,
+    LegacyCleanupDone, LegacyEntryKind, LocalScaffoldChoices, LocalScaffoldGenerated,
+    LocalScaffoldPrepared, ManifestDone, NoStandaloneScaffold, StandaloneIntent,
     StandaloneScaffoldGenerated, StandaloneScaffoldPlan, StandaloneScaffoldPrepared,
 };
 use crate::cancel::CancellationToken;
@@ -1307,8 +1307,12 @@ fn standalone_prepare_and_cancel_change_nothing_on_disk() {
     // Cancelled before anything ran.
     let cancel = CancellationToken::new();
     cancel.cancel();
-    let cancelled =
-        prepare_standalone(dir.path(), StandaloneIntent::Replace, &rust_choices(), &cancel);
+    let cancelled = prepare_standalone(
+        dir.path(),
+        StandaloneIntent::Replace,
+        &rust_choices(),
+        &cancel,
+    );
     assert!(matches!(cancelled, Err(CoreError::Cancelled)));
 
     let after = snapshot(dir.path());
@@ -1322,18 +1326,15 @@ fn standalone_wire_shape_carries_the_review_and_not_the_payload() {
     // `legacyModule` at all.
     let dir = fresh_project();
     let p = standalone_ready(dir.path(), StandaloneIntent::Create, &rust_choices());
-    let v = serde_json::to_value(&StandaloneScaffoldPrepared::Ready {
-        plan: Box::new(p),
-    })
-    .unwrap();
+    let v = serde_json::to_value(&StandaloneScaffoldPrepared::Ready { plan: Box::new(p) }).unwrap();
     let Value::Object(map) = v else {
         panic!("object")
     };
-    assert_eq!(
-        map.get("standalone").and_then(Value::as_str),
-        Some("ready")
+    assert_eq!(map.get("standalone").and_then(Value::as_str), Some("ready"));
+    assert!(
+        !map.contains_key("payload"),
+        "the payload never crosses IPC"
     );
-    assert!(!map.contains_key("payload"), "the payload never crosses IPC");
     let review = map
         .get("plan")
         .and_then(|p| p.get("review"))
@@ -1475,10 +1476,7 @@ fn standalone_a_same_length_same_inode_edit_of_a_reviewed_legacy_file_changes_th
     );
     // The REVIEWED surface is unchanged either way: exact sorted
     // visible paths, and the digest never crosses the wire.
-    assert_eq!(
-        before.review.legacy_module,
-        after.review.legacy_module
-    );
+    assert_eq!(before.review.legacy_module, after.review.legacy_module);
     let json = serde_json::to_string(&after).unwrap();
     assert!(!json.contains("// STALE VENDORED"));
     assert!(!json.contains("digest"));
@@ -1539,8 +1537,9 @@ fn legacy_types_cue(project: &Path) -> std::path::PathBuf {
         .join("types.cue")
 }
 
-fn done_outcome(generated: StandaloneScaffoldGenerated) -> super::scaffold::StandaloneScaffoldOutcome
-{
+fn done_outcome(
+    generated: StandaloneScaffoldGenerated,
+) -> super::scaffold::StandaloneScaffoldOutcome {
     let StandaloneScaffoldGenerated::Done { outcome } = generated else {
         panic!("expected Done, got {generated:?}")
     };
@@ -1553,7 +1552,11 @@ fn standalone_generate_create_writes_the_confirmed_bytes_and_cleans_the_reviewed
     legacy_fixture(dir.path());
     // Siblings the cleanup must never touch: one beside the legacy
     // tree inside `apprafter/`, one at the project root.
-    fs::write(dir.path().join("apprafter").join("keep.cue"), "sibling bytes\n").unwrap();
+    fs::write(
+        dir.path().join("apprafter").join("keep.cue"),
+        "sibling bytes\n",
+    )
+    .unwrap();
     fs::write(dir.path().join("notes.txt"), "root notes\n").unwrap();
     fs::write(dir.path().join(".gitignore"), "target/\n").unwrap();
 
@@ -1568,8 +1571,7 @@ fn standalone_generate_create_writes_the_confirmed_bytes_and_cleans_the_reviewed
         panic!("expected Created, got {:?}", outcome.manifest)
     };
     assert_eq!(path, &manifest_path(dir.path()).display().to_string());
-    let expected =
-        render_application(Runtime::Rust, "my-app", "apprafter", None, &[]).unwrap();
+    let expected = render_application(Runtime::Rust, "my-app", "apprafter", None, &[]).unwrap();
     assert_eq!(content, &expected);
     assert_eq!(
         fs::read_to_string(manifest_path(dir.path())).unwrap(),
@@ -1623,8 +1625,7 @@ fn standalone_generate_replace_preserves_the_old_file_until_the_new_bytes_are_re
     let ManifestDone::Replaced { content, .. } = &outcome.manifest else {
         panic!("expected Replaced, got {:?}", outcome.manifest)
     };
-    let expected =
-        render_application(Runtime::Rust, "my-app", "apprafter", None, &[]).unwrap();
+    let expected = render_application(Runtime::Rust, "my-app", "apprafter", None, &[]).unwrap();
     assert_eq!(content, &expected);
     assert_eq!(
         fs::read_to_string(manifest_path(dir.path())).unwrap(),
@@ -1643,7 +1644,21 @@ fn standalone_generate_replace_preserves_the_old_file_until_the_new_bytes_are_re
     // The reviewed legacy tree is gone; no .gitignore existed and
     // none was created.
     assert!(!dir.path().join("apprafter").join("cue.mod").exists());
-    assert_eq!(outcome.cleanup, LegacyCleanupDone::Removed { removed: p.review.legacy_module.as_ref().unwrap().paths.iter().rev().cloned().collect() });
+    assert_eq!(
+        outcome.cleanup,
+        LegacyCleanupDone::Removed {
+            removed: p
+                .review
+                .legacy_module
+                .as_ref()
+                .unwrap()
+                .paths
+                .iter()
+                .rev()
+                .cloned()
+                .collect()
+        }
+    );
     assert_eq!(outcome.gitignore, GitignoreDone::Absent);
     assert!(!dir.path().join(".gitignore").exists());
 }
@@ -1716,10 +1731,7 @@ fn standalone_generate_replace_refuses_a_same_length_edit_of_the_reviewed_manife
         use std::os::unix::fs::MetadataExt;
         let now = fs::symlink_metadata(manifest_path(dir.path())).unwrap();
         let held = p.payload.replaces.as_ref().unwrap();
-        assert_ne!(
-            held.ino, now.ino(),
-            "the fixture must swap the inode"
-        );
+        assert_ne!(held.ino, now.ino(), "the fixture must swap the inode");
         let done = generate_standalone(&p, &CancellationToken::new()).unwrap();
         assert!(matches!(
             done,
@@ -1727,10 +1739,7 @@ fn standalone_generate_replace_refuses_a_same_length_edit_of_the_reviewed_manife
                 why: NoStandaloneScaffold::ReplacementChanged { .. }
             }
         ));
-        assert_eq!(
-            fs::read_to_string(manifest_path(dir.path())).unwrap(),
-            old
-        );
+        assert_eq!(fs::read_to_string(manifest_path(dir.path())).unwrap(), old);
     }
 }
 
@@ -1757,7 +1766,10 @@ fn standalone_generate_refuses_a_changed_legacy_tree_before_any_write() {
         path,
         "apprafter/cue.mod/pkg/apprafter.io/schemas/v1alpha1/types.cue"
     );
-    assert!(detail.contains("changed after the review"), "got {detail:?}");
+    assert!(
+        detail.contains("changed after the review"),
+        "got {detail:?}"
+    );
     assert_eq!(before, snapshot(dir.path()), "zero writes");
     assert!(!manifest_path(dir.path()).exists());
 
@@ -1766,7 +1778,11 @@ fn standalone_generate_refuses_a_changed_legacy_tree_before_any_write() {
     legacy_fixture(dir.path());
     let p = standalone_ready(dir.path(), StandaloneIntent::Create, &rust_choices());
     fs::write(
-        dir.path().join("apprafter").join("cue.mod").join("pkg").join("extra.cue"),
+        dir.path()
+            .join("apprafter")
+            .join("cue.mod")
+            .join("pkg")
+            .join("extra.cue"),
         "extra\n",
     )
     .unwrap();
@@ -1813,7 +1829,11 @@ fn standalone_generate_refuses_a_changed_legacy_tree_before_any_write() {
     };
     assert_eq!(
         path,
-        dir.path().join("apprafter").join("cue.mod").display().to_string()
+        dir.path()
+            .join("apprafter")
+            .join("cue.mod")
+            .display()
+            .to_string()
     );
     assert!(detail.contains("gone"), "got {detail:?}");
     assert_eq!(before, snapshot(dir.path()), "zero writes");
@@ -1835,7 +1855,11 @@ fn standalone_generate_refuses_a_changed_legacy_tree_before_any_write() {
     };
     assert_eq!(
         path,
-        dir.path().join("apprafter").join("cue.mod").display().to_string()
+        dir.path()
+            .join("apprafter")
+            .join("cue.mod")
+            .display()
+            .to_string()
     );
     assert!(detail.contains("not a directory"), "got {detail:?}");
     assert_eq!(before, snapshot(dir.path()), "zero writes");
@@ -1853,18 +1877,18 @@ fn standalone_generate_refuses_a_changed_legacy_tree_before_any_write() {
     let before = snapshot(dir.path());
     let done = generate_standalone(&p, &CancellationToken::new()).unwrap();
     let StandaloneScaffoldGenerated::Refused {
-        why:
-            NoStandaloneScaffold::LegacyModuleChanged {
-                path,
-                detail,
-            },
+        why: NoStandaloneScaffold::LegacyModuleChanged { path, detail },
     } = done
     else {
         panic!("expected LegacyModuleChanged, got {done:?}")
     };
     assert_eq!(
         path,
-        dir.path().join("apprafter").join("cue.mod").display().to_string()
+        dir.path()
+            .join("apprafter")
+            .join("cue.mod")
+            .display()
+            .to_string()
     );
     assert!(detail.contains("appeared"), "got {detail:?}");
     assert_eq!(before, snapshot(dir.path()), "zero writes");
@@ -1968,7 +1992,12 @@ fn standalone_generate_reports_a_partial_cleanup_and_preserves_the_remaining_tre
         assert!(matches!(outcome.cleanup, LegacyCleanupDone::Removed { .. }));
         assert!(!dir.path().join("apprafter").join("cue.mod").exists());
     } else {
-        let LegacyCleanupDone::Partial { removed, remained, detail } = &outcome.cleanup else {
+        let LegacyCleanupDone::Partial {
+            removed,
+            remained,
+            detail,
+        } = &outcome.cleanup
+        else {
             panic!("expected Partial, got {:?}", outcome.cleanup)
         };
         assert!(removed.is_empty(), "the first removal is the blocked one");
@@ -1976,7 +2005,10 @@ fn standalone_generate_reports_a_partial_cleanup_and_preserves_the_remaining_tre
         assert!(detail.contains("could not be removed"), "got {detail:?}");
         // Every unreviewed byte preserved.
         assert!(dir.path().join("apprafter").join("cue.mod").is_dir());
-        assert_eq!(fs::read_to_string(legacy_types_cue(dir.path())).unwrap(), original);
+        assert_eq!(
+            fs::read_to_string(legacy_types_cue(dir.path())).unwrap(),
+            original
+        );
     }
 }
 
@@ -1995,10 +2027,7 @@ fn standalone_generate_receipt_serialises_effects_and_never_private_facts() {
     assert_eq!(v["outcome"]["manifest"]["manifest"], "replaced");
     assert_eq!(v["outcome"]["manifest"]["content"], p.review.content);
     assert_eq!(v["outcome"]["cleanup"]["cleanup"], "removed");
-    assert_eq!(
-        v["outcome"]["gitignore"]["gitignore"],
-        "absent"
-    );
+    assert_eq!(v["outcome"]["gitignore"]["gitignore"], "absent");
     let json = v.to_string();
     assert!(!json.contains("payload"), "the payload never crosses IPC");
     assert!(!json.contains("digest"), "digests stay off the wire");
@@ -2034,10 +2063,17 @@ fn standalone_generate_matches_the_cli_bytes_for_explicit_runtime_and_needs() {
     )
     .unwrap();
     assert_eq!(content, &expected);
-    assert_eq!(fs::read_to_string(manifest_path(dir.path())).unwrap(), expected);
+    assert_eq!(
+        fs::read_to_string(manifest_path(dir.path())).unwrap(),
+        expected
+    );
     assert_eq!(outcome.cleanup, LegacyCleanupDone::Absent);
     assert!(
-        dir.path().join("apprafter").join("cue.mod").symlink_metadata().is_err(),
+        dir.path()
+            .join("apprafter")
+            .join("cue.mod")
+            .symlink_metadata()
+            .is_err(),
         "no legacy module stood and none was invented"
     );
 }

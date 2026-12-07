@@ -104,8 +104,6 @@ const REFUSED_WORD = 'refused this computer';
 
 // ── WI-1048's opt-in --inbox-reach scenario: its own constants. ──
 const BELL = 'button.icon-btn[aria-label^="Notifications"]'; // the title bar's bell (WI-793)
-const PANEL = 'section.inbox-panel';
-const ROWS_SEL = `${PANEL} div.inbox-row`;
 const ENTER = '\uE007'; // W3C element send-keys: focuses the control, then presses Enter
 const INBOX_TITLE = 'Notifications';
 const OFFLINE_TITLE = `${TARGET} became unreachable`; // notifier/words.rs offline_words
@@ -239,7 +237,9 @@ return JSON.stringify({
 async function inboxReachWalk({ app, fixture, evidence, results, say }) {
   const attr = (id, name) => app.query('GET', `/element/${id}/attribute/${name}`);
   const probe = async () =>
-    JSON.parse((await app.query('POST', '/execute/sync', { script: INBOX_PROBE, args: [] })) ?? '{}');
+    JSON.parse(
+      (await app.query('POST', '/execute/sync', { script: INBOX_PROBE, args: [] })) ?? '{}',
+    );
   const obsOf = (snap) => snap.observations.find((o) => o.target === TARGET) ?? null;
   const ledgers = () => ({ platformReads: fixture.platformReads.slice(-8) });
   const trimDurable = (snap) => ({
@@ -324,7 +324,7 @@ async function inboxReachWalk({ app, fixture, evidence, results, say }) {
   };
 
   // R0 — the healthy baseline.
-  const r0Snap = await durableWait(
+  await durableWait(
     (snap) => {
       const o = obsOf(snap);
       return snap.entries.length === 0 && o !== null && o.checkedAt !== null;
@@ -389,9 +389,7 @@ async function inboxReachWalk({ app, fixture, evidence, results, say }) {
   // whatever the Inbox shows is final for this episode.
   const healed = await waitFor(
     async () => {
-      const okServe = fixture.platformReads.some(
-        (r) => r.ordinal > flip1Ord && r.state === 'ok',
-      );
+      const okServe = fixture.platformReads.some((r) => r.ordinal > flip1Ord && r.state === 'ok');
       const snap = decodeStore(fixture.dataRoot);
       const o = snap === null ? null : obsOf(snap);
       return okServe && o !== null && o.checkedAt > healedAt ? o.checkedAt : false;
@@ -489,7 +487,7 @@ async function inboxReachWalk({ app, fixture, evidence, results, say }) {
   const flip3At = Date.now();
   fixture.setPlatformState('ok');
   results.stages['r3-back-online'] = { flippedAt: flip3At, flipOrdinal: flip3Ord };
-  const r3Snap = await durableWait(
+  await durableWait(
     (snap) => snap.entries.length === 1 && snap.entries[0].kind === 'back_online',
     RECOVER_BOUND,
     'the back-online fact folded into the same persisted row',

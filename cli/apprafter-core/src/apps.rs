@@ -2008,7 +2008,10 @@ pub fn service_facts(items: &[Value]) -> Vec<ServiceFact> {
     items
         .iter()
         .filter_map(|svc| {
-            let name = svc.pointer("/metadata/name").and_then(Value::as_str)?.to_string();
+            let name = svc
+                .pointer("/metadata/name")
+                .and_then(Value::as_str)?
+                .to_string();
             let type_ = svc
                 .pointer("/spec/type")
                 .and_then(Value::as_str)
@@ -2076,11 +2079,10 @@ fn claim_owned_by(claim: &Value, owner: &str) -> bool {
         .pointer("/metadata/ownerReferences")
         .and_then(Value::as_array)
         .is_some_and(|refs| {
-            refs.iter()
-                .any(|r| {
-                    r.get("kind").and_then(Value::as_str) == Some("Application")
-                        && r.get("name").and_then(Value::as_str) == Some(owner)
-                })
+            refs.iter().any(|r| {
+                r.get("kind").and_then(Value::as_str) == Some("Application")
+                    && r.get("name").and_then(Value::as_str) == Some(owner)
+            })
         })
 }
 
@@ -2175,7 +2177,9 @@ fn reconcile_occurred_at(event: &Value) -> Option<chrono::DateTime<chrono::Utc>>
 /// `deadline_secs`, one copy. A note in any other words has no deadline to report.
 fn reconcile_deadline_secs(note: &str) -> Option<u64> {
     let rest = note.split_once("did not finish within ")?.1;
-    let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
     if digits == 0 || !rest[digits..].starts_with('s') {
         return None;
     }
@@ -2196,13 +2200,11 @@ fn latest_reconcile_timeouts(
         let ours = text("/type") == Some("Warning")
             && text("/reason") == Some(RECONCILE_REASON)
             && text("/regarding/kind") == Some(RECONCILE_KIND)
-            && text("/regarding/apiVersion")
-                .is_some_and(|v| v.starts_with(RECONCILE_GROUP_PREFIX));
+            && text("/regarding/apiVersion").is_some_and(|v| v.starts_with(RECONCILE_GROUP_PREFIX));
         if !ours {
             continue;
         }
-        let (Some(name), Some(at)) = (text("/regarding/name"), reconcile_occurred_at(event))
-        else {
+        let (Some(name), Some(at)) = (text("/regarding/name"), reconcile_occurred_at(event)) else {
             continue;
         };
         if out.get(name).is_some_and(|seen| seen.at >= at) {
@@ -2228,10 +2230,7 @@ fn latest_reconcile_timeouts(
 /// `managedFields` in the answer, or an unparseable time) — the caller then SHOWS the
 /// timeout rather than hiding it, the CLI's own rule. `Some(false)` when the read
 /// carried the fields and no qualifying write is later than the Event.
-fn reconcile_status_written_since(
-    claim: &Value,
-    timeout: &ReconcileTimeoutEvent,
-) -> Option<bool> {
+fn reconcile_status_written_since(claim: &Value, timeout: &ReconcileTimeoutEvent) -> Option<bool> {
     let managers = reconcile_status_managers(timeout.reporter.as_deref()?)?;
     let entries = claim
         .pointer("/metadata/managedFields")
@@ -2293,7 +2292,10 @@ pub fn claim_backing_cell(claim: &Value) -> Option<String> {
     if let Some(i) = instance {
         return Some(i.to_string());
     }
-    if let Some(pvc) = claim.pointer("/status/volumeClaimRef").and_then(Value::as_str) {
+    if let Some(pvc) = claim
+        .pointer("/status/volumeClaimRef")
+        .and_then(Value::as_str)
+    {
         return Some(format!("pvc/{pvc}"));
     }
     if let Some(streams) = claim.pointer("/status/streams") {
@@ -2333,14 +2335,22 @@ pub fn claim_size_cell(claim: &Value) -> Option<String> {
     if let (Some(used), Some(cap)) = (used, cap) {
         if cap > 0 {
             let pct = (used as f64 / cap as f64 * 100.0).round() as i64;
-            if claim.pointer("/status/capacity/scope").and_then(Value::as_str) == Some("host") {
+            if claim
+                .pointer("/status/capacity/scope")
+                .and_then(Value::as_str)
+                == Some("host")
+            {
                 let requested = claim
                     .pointer("/spec/size")
                     .and_then(Value::as_str)
                     .unwrap_or("—");
                 return Some(format!("{requested} · host disk {pct}% full"));
             }
-            return Some(format!("{} / {} ({pct}%)", human_bytes(used), human_bytes(cap)));
+            return Some(format!(
+                "{} / {} ({pct}%)",
+                human_bytes(used),
+                human_bytes(cap)
+            ));
         }
     }
     if let Some(bytes) = claim.pointer("/status/size/bytes").and_then(Value::as_i64) {
@@ -2360,14 +2370,19 @@ pub fn resource_claim_facts(items: &[Value], owner: &str) -> Vec<ResourceClaimFa
         .iter()
         .filter(|claim| claim_owned_by(claim, owner))
         .map(|claim| {
-            let conds = claim.pointer("/status/conditions").and_then(Value::as_array);
+            let conds = claim
+                .pointer("/status/conditions")
+                .and_then(Value::as_array);
             ResourceClaimFact {
                 name: claim
                     .pointer("/metadata/name")
                     .and_then(Value::as_str)
                     .unwrap_or("?")
                     .to_string(),
-                provider: claim.pointer("/status/provider").and_then(Value::as_str).map(str::to_string),
+                provider: claim
+                    .pointer("/status/provider")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 ready: claim.pointer("/status/ready").and_then(Value::as_bool),
                 scheduled: conds.is_some_and(|conds| {
                     conds.iter().any(|c| {
@@ -2381,7 +2396,8 @@ pub fn resource_claim_facts(items: &[Value], owner: &str) -> Vec<ResourceClaimFa
                 // invented when no such condition exists.
                 not_ready: conds
                     .and_then(|conds| {
-                        conds.iter()
+                        conds
+                            .iter()
                             .find(|c| {
                                 c.get("type").and_then(Value::as_str) == Some("Ready")
                                     && c.get("status").and_then(Value::as_str) != Some("True")
@@ -2409,7 +2425,8 @@ pub fn resource_claim_facts(items: &[Value], owner: &str) -> Vec<ResourceClaimFa
                 // empty messages dropped — the CLI's advisory extraction, typed.
                 advisories: conds
                     .map(|conds| {
-                        conds.iter()
+                        conds
+                            .iter()
                             .filter(|c| {
                                 let t = c.get("type").and_then(Value::as_str).unwrap_or_default();
                                 t != "Ready"
@@ -2418,8 +2435,14 @@ pub fn resource_claim_facts(items: &[Value], owner: &str) -> Vec<ResourceClaimFa
                             })
                             .map(|c| {
                                 (
-                                    c.get("type").and_then(Value::as_str).unwrap_or_default().to_string(),
-                                    c.get("message").and_then(Value::as_str).unwrap_or_default().to_string(),
+                                    c.get("type")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                    c.get("message")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_string(),
                                 )
                             })
                             .filter(|(_, message)| !message.is_empty())
@@ -2500,10 +2523,7 @@ fn claims_facts_with(
                                 == Some(&claim.name)
                         });
                         claim.reconcile_timeout = object.and_then(|object| {
-                            claim_reconcile_timeout_fact(
-                                object,
-                                latest.get(&claim.name),
-                            )
+                            claim_reconcile_timeout_fact(object, latest.get(&claim.name))
                         });
                     }
                 }

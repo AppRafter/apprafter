@@ -153,18 +153,14 @@ fn answer_of(kind: ReadKind) -> ReadAnswer {
         // reachable in this shared fixture, so neither half claims a fact — both
         // `unknown`, always equal for the same kind, never a fabricated suggestion.
         // The form's own behavior is the native shell's suite.
-        ReadKind::AddHints => ReadAnswer::AddHints(
-            apprafter_core::apps::add_hints::AddHints {
-                default_environment: apprafter_core::apps::add_hints::DefaultEnvironmentHint::Unknown,
-                namespaces: apprafter_core::apps::add_hints::NamespaceHint::Unknown,
-            },
-        ),
+        ReadKind::AddHints => ReadAnswer::AddHints(apprafter_core::apps::add_hints::AddHints {
+            default_environment: apprafter_core::apps::add_hints::DefaultEnvironmentHint::Unknown,
+            namespaces: apprafter_core::apps::add_hints::NamespaceHint::Unknown,
+        }),
         // The Approvals list's honest empty answer (D.7, WI-1180): the cluster
         // answered, no plans — `[]`, never null, always equal for the kind. The
         // list's behavior is the native shell's suite.
-        ReadKind::MigrationPlans => {
-            ReadAnswer::Plans(Vec::new())
-        }
+        ReadKind::MigrationPlans => ReadAnswer::Plans(Vec::new()),
         // One exact plan's honest no-plan answer (D.7, WI-1180): the exact get
         // answered, nothing there — `Missing` is a reached answer, always equal
         // for the kind. The drill-in's identity and its echo are the dedicated
@@ -485,10 +481,7 @@ fn echo(script: Arc<Script>) -> (Arc<dyn Dispatcher>, Arc<Gate>) {
 
 /// One exact plan's echo answer (D.7, WI-1180): the asked namespace and name are
 /// the detail's own identity — everything else unpinned, read from nowhere.
-fn echo_plan(
-    namespace: &str,
-    name: &str,
-) -> apprafter_core::migration::MigrationPlanDetail {
+fn echo_plan(namespace: &str, name: &str) -> apprafter_core::migration::MigrationPlanDetail {
     apprafter_core::migration::MigrationPlanDetail {
         namespace: Some(namespace.to_string()),
         name: Some(name.to_string()),
@@ -928,7 +921,11 @@ fn the_plans_list_is_a_singleton_kind_and_the_exact_plan_address_is_its_payload(
         .join("prod", ReadKind::MigrationPlans)
         .expect("admission is open");
     script.await_calls(1);
-    assert_eq!(script.count(), 1, "one underlying list read for both consumers");
+    assert_eq!(
+        script.count(),
+        1,
+        "one underlying list read for both consumers"
+    );
     // Two consumers of the SAME exact address share that one read too.
     let kind = || ReadKind::MigrationPlan {
         namespace: "shop".into(),

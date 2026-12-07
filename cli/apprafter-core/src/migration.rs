@@ -366,9 +366,7 @@ fn changes(plan: &Value) -> Vec<PlanChange> {
                     change_type: text(change, "/type"),
                     field: text(change, "/field"),
                     classification: text(change, "/classification").filter(|c| !c.is_empty()),
-                    severity: change
-                        .pointer("/severity")
-                        .and_then(Value::as_i64),
+                    severity: change.pointer("/severity").and_then(Value::as_i64),
                     from: value_at(change, "/from"),
                     to: value_at(change, "/to"),
                 })
@@ -403,10 +401,11 @@ fn plan_detail(plan: &Value) -> MigrationPlanDetail {
         namespace: text(&app, "/ref/namespace"),
         environment: text(&app, "/environment"),
     });
-    let source_credential = value_at(plan, "/spec/scope/sourcecredential/ref").map(|cred| PlanRef {
-        name: text(&cred, "/name"),
-        namespace: text(&cred, "/namespace"),
-    });
+    let source_credential =
+        value_at(plan, "/spec/scope/sourcecredential/ref").map(|cred| PlanRef {
+            name: text(&cred, "/name"),
+            namespace: text(&cred, "/namespace"),
+        });
     MigrationPlanDetail {
         namespace: text(plan, "/metadata/namespace"),
         name: text(plan, "/metadata/name"),
@@ -452,7 +451,9 @@ fn plan_detail(plan: &Value) -> MigrationPlanDetail {
                 .unwrap_or_default(),
             estimated_downtime: text(plan, "/spec/risks/estimatedDowntime"),
             data_volume: text(plan, "/spec/risks/dataVolume"),
-            reversible: plan.pointer("/spec/risks/reversible").and_then(Value::as_bool),
+            reversible: plan
+                .pointer("/spec/risks/reversible")
+                .and_then(Value::as_bool),
             requires_full_backup: plan
                 .pointer("/spec/risks/requiresFullBackup")
                 .and_then(Value::as_bool),
@@ -650,7 +651,13 @@ mod tests {
         let rows = list_rows(&[
             plan(now(), "shop", "waiting", Some("destructive"), None),
             plan(now(), "shop", "done", None, Some("completed")),
-            plan(now(), "apprafter-system", "p-1", Some("requires-restart"), Some("pending-approval")),
+            plan(
+                now(),
+                "apprafter-system",
+                "p-1",
+                Some("requires-restart"),
+                Some("pending-approval"),
+            ),
             json!({
                 "metadata": { "name": "bare" },
                 "spec": { "scope": { "type": "platform" } }
@@ -694,7 +701,12 @@ mod tests {
                 phase: PHASE_PENDING_APPROVAL.into(),
             },
         ];
-        assert_eq!(rows, MigrationPlans { plans: expected.to_vec() });
+        assert_eq!(
+            rows,
+            MigrationPlans {
+                plans: expected.to_vec()
+            }
+        );
     }
 
     /// The list read is the SAME one read `status` runs — every namespace, NotFound and
@@ -735,7 +747,10 @@ mod tests {
         let kube = FakeKube::new().otherwise(FakeReply::Out("{\"items\":[]}".to_string()));
         let cancel = CancellationToken::new();
         cancel.cancel();
-        assert!(matches!(list_with(&kube, &cancel), Err(CoreError::Cancelled)));
+        assert!(matches!(
+            list_with(&kube, &cancel),
+            Err(CoreError::Cancelled)
+        ));
         assert!(kube.calls().is_empty());
     }
 
@@ -835,8 +850,8 @@ mod tests {
             &plan_point_get("shop", "shop-1"),
             FakeReply::Out(full_plan().to_string()),
         );
-        let read = read_plan_with(&kube, "shop", "shop-1", &CancellationToken::new())
-            .expect("the read");
+        let read =
+            read_plan_with(&kube, "shop", "shop-1", &CancellationToken::new()).expect("the read");
         let NamedPlan::Found { detail: plan } = read else {
             panic!("expected the plan, got Missing");
         };
@@ -848,7 +863,11 @@ mod tests {
         assert_eq!(plan.approved_by.as_deref(), Some("alice@company.com"));
         // Scope: the application ref and its environment, verbatim.
         assert_eq!(plan.scope.scope_type.as_deref(), Some("application"));
-        let app = plan.scope.application.as_ref().expect("the application ref");
+        let app = plan
+            .scope
+            .application
+            .as_ref()
+            .expect("the application ref");
         assert_eq!(app.name.as_deref(), Some("parser"));
         assert_eq!(app.namespace.as_deref(), Some("default"));
         assert_eq!(app.environment.as_deref(), Some("prod"));
@@ -859,20 +878,29 @@ mod tests {
         assert_eq!(plan.trigger.field.as_deref(), Some("needs.pg"));
         assert_eq!(plan.trigger.from, Some(json!({ "tier": "integrated" })));
         assert_eq!(plan.trigger.to, Some(Value::Null));
-        assert_eq!(plan.trigger.approved_spec_hash.as_deref(), Some("sha256:abc123"));
+        assert_eq!(
+            plan.trigger.approved_spec_hash.as_deref(),
+            Some("sha256:abc123")
+        );
         // Risks: the primary and the DISTINCT roll-up, the impact facts.
         assert_eq!(plan.risks.classification.as_deref(), Some("data-migration"));
         assert_eq!(
             plan.risks.classifications,
             ["data-migration", "requires-restart"]
         );
-        assert_eq!(plan.risks.estimated_downtime.as_deref(), Some("5-15 minutes"));
+        assert_eq!(
+            plan.risks.estimated_downtime.as_deref(),
+            Some("5-15 minutes")
+        );
         assert_eq!(plan.risks.data_volume.as_deref(), Some("12 GB"));
         assert_eq!(plan.risks.reversible, Some(false));
         assert_eq!(plan.risks.requires_full_backup, Some(true));
         // The WHOLE ordered change set, values verbatim.
         assert_eq!(plan.changes.len(), 3);
-        assert_eq!(plan.changes[0].change_type.as_deref(), Some("needs-removal"));
+        assert_eq!(
+            plan.changes[0].change_type.as_deref(),
+            Some("needs-removal")
+        );
         assert_eq!(plan.changes[0].severity, Some(3));
         assert_eq!(
             plan.changes[0].from,
@@ -889,7 +917,10 @@ mod tests {
         // The ordered steps, the optional halves honest.
         assert_eq!(plan.plan_steps.len(), 2);
         assert_eq!(plan.plan_steps[0].step, Some(1));
-        assert_eq!(plan.plan_steps[0].action.as_deref(), Some("Snapshot source DB to S3"));
+        assert_eq!(
+            plan.plan_steps[0].action.as_deref(),
+            Some("Snapshot source DB to S3")
+        );
         assert_eq!(plan.plan_steps[0].estimated_duration.as_deref(), Some("2m"));
         assert_eq!(plan.plan_steps[0].reversible, Some(true));
         assert_eq!(plan.plan_steps[1].estimated_duration, None);
@@ -966,10 +997,7 @@ mod tests {
             exit: 1,
             stderr: NOT_FOUND.to_string(),
         };
-        let kube = FakeKube::new().on_get(
-            &plan_point_get("shop", "gone"),
-            not_found,
-        );
+        let kube = FakeKube::new().on_get(&plan_point_get("shop", "gone"), not_found);
         let read = read_plan_with(&kube, "shop", "gone", &CancellationToken::new())
             .expect("a reached answer");
         assert_eq!(read, NamedPlan::Missing);
@@ -989,7 +1017,10 @@ mod tests {
                 .expect("a reached answer");
             assert_eq!(read, NamedPlan::Missing, "{namespace}/{name}");
         }
-        assert!(kube.calls().is_empty(), "an ill-formed address asked the cluster");
+        assert!(
+            kube.calls().is_empty(),
+            "an ill-formed address asked the cluster"
+        );
 
         // The object the GET answered is not the requested one: Missing, no facts.
         let kube = FakeKube::new().on_get(
@@ -1093,7 +1124,10 @@ mod tests {
         assert_eq!(found.changes[0].to, Some(json!(0)));
         // Change 1: `from` IS null — the wire says null, not an omitted key.
         assert_eq!(found.changes[1].from, Some(Value::Null));
-        assert_eq!(found.changes[1].to, Some(json!({ "nested": { "flag": false } })));
+        assert_eq!(
+            found.changes[1].to,
+            Some(json!({ "nested": { "flag": false } }))
+        );
         let v1 = serde_json::to_value(&found.changes[1]).unwrap();
         assert_eq!(v1["from"], Value::Null, "{v1}");
         assert_eq!(v1["to"]["nested"]["flag"], json!(false), "{v1}");
@@ -1131,7 +1165,10 @@ mod tests {
         assert!(plan.scope.application.is_none());
         assert!(plan.scope.source_credential.is_none());
         assert_eq!(plan.risks.classifications.len(), 0);
-        assert_eq!(plan.risks.classification.as_deref(), Some("requires-restart"));
+        assert_eq!(
+            plan.risks.classification.as_deref(),
+            Some("requires-restart")
+        );
 
         let credential = json!({
             "metadata": { "name": "cred-1", "namespace": "default" },
@@ -1153,10 +1190,7 @@ mod tests {
         else {
             panic!("expected the credential plan");
         };
-        let cred = plan
-            .scope
-            .source_credential
-            .expect("the credential ref");
+        let cred = plan.scope.source_credential.expect("the credential ref");
         assert_eq!(cred.name.as_deref(), Some("corp"));
         assert_eq!(cred.namespace.as_deref(), Some("default"));
     }

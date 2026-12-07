@@ -61,9 +61,10 @@ export const DEFAULT_APP_LIST_SCOPE: AppListScope = {
  * halves, strings the key carries verbatim.
  */
 export function appListScopeParts(scope: AppListScope): readonly (string | null)[] {
-  const project = scope.allProjects || scope.project.trim() === ''
-    ? DEFAULT_APP_LIST_SCOPE.project
-    : scope.project.trim();
+  const project =
+    scope.allProjects || scope.project.trim() === ''
+      ? DEFAULT_APP_LIST_SCOPE.project
+      : scope.project.trim();
   return [
     scope.allProjects ? 'all-projects' : `project:${project}`,
     scope.allManaged ? 'all-managed' : 'managed',

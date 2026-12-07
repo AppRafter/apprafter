@@ -182,7 +182,10 @@ mod tests {
             needs: vec!["pg".into()],
             gitignore: GitignorePlan::Append,
             legacy_module: Some(LegacyModuleCleanup {
-                paths: vec!["apprafter/cue.mod".into(), "apprafter/cue.mod/main.cue".into()],
+                paths: vec![
+                    "apprafter/cue.mod".into(),
+                    "apprafter/cue.mod/main.cue".into(),
+                ],
             }),
         }
     }
@@ -219,7 +222,14 @@ mod tests {
         keys.sort_unstable();
         assert_eq!(
             keys,
-            ["folder", "intent", "name", "namespace", "needs", "runtimeSlug"],
+            [
+                "folder",
+                "intent",
+                "name",
+                "namespace",
+                "needs",
+                "runtimeSlug"
+            ],
             "{wire}"
         );
         assert_eq!(wire["intent"], json!("create"));
@@ -232,8 +242,7 @@ mod tests {
         // The other intent names itself too, and round-trips.
         let replace = StandaloneScaffoldIntent::Replace;
         assert_eq!(serde_json::to_value(replace).unwrap(), json!("replace"));
-        let back: StandaloneScaffoldIntent =
-            serde_json::from_value(json!("replace")).unwrap();
+        let back: StandaloneScaffoldIntent = serde_json::from_value(json!("replace")).unwrap();
         assert_eq!(back, StandaloneScaffoldIntent::Replace);
     }
 
@@ -333,7 +342,12 @@ mod tests {
             ..review()
         };
         let wire = serde_json::to_value(&create).unwrap();
-        let keys: Vec<&str> = wire.as_object().unwrap().keys().map(String::as_str).collect();
+        let keys: Vec<&str> = wire
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         assert_eq!(
             keys,
             [
@@ -401,8 +415,14 @@ mod tests {
         // omission (`skip_serializing_if`) — a create's review has NEITHER
         // key, and neither type ever offers a null in its place.
         let review_decl = StandaloneScaffoldReview::decl(&cfg);
-        for part in ["replaces?: ReplacedManifest", "legacyModule?: LegacyModuleCleanup"] {
-            assert!(review_decl.contains(part), "{part} missing from {review_decl}");
+        for part in [
+            "replaces?: ReplacedManifest",
+            "legacyModule?: LegacyModuleCleanup",
+        ] {
+            assert!(
+                review_decl.contains(part),
+                "{part} missing from {review_decl}"
+            );
         }
         let create_wire = serde_json::to_value(&StandaloneScaffoldReview {
             replaces: None,

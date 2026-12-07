@@ -84,7 +84,9 @@
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{plan_workload, restart_review, RestartReview, WorkloadRestart, RESTARTED_AT_ANNOTATION};
+use super::{
+    plan_workload, restart_review, RestartReview, WorkloadRestart, RESTARTED_AT_ANNOTATION,
+};
 use crate::apps::{named_managed_registration, workload_refs, WorkloadRef};
 use crate::cancel::CancellationToken;
 use crate::error::CoreResult;
@@ -494,10 +496,8 @@ pub(crate) fn prepare_restart(
     // first-match would silently write one workload twice.
     let selected_refs: Vec<WorkloadRef> = match &choice {
         RestartWorkloadChoice::One(asked) => {
-            let matches: Vec<&WorkloadRef> = refs
-                .iter()
-                .filter(|r| r.name == asked.as_str())
-                .collect();
+            let matches: Vec<&WorkloadRef> =
+                refs.iter().filter(|r| r.name == asked.as_str()).collect();
             match matches.as_slice() {
                 [] => {
                     return Ok(RestartPrepared::Refused {
@@ -510,7 +510,9 @@ pub(crate) fn prepare_restart(
                 [one] => vec![(*one).clone()],
                 _ => {
                     return Ok(RestartPrepared::Refused {
-                        why: NoRestartPlan::DuplicateWorkload { name: asked.clone() },
+                        why: NoRestartPlan::DuplicateWorkload {
+                            name: asked.clone(),
+                        },
                     })
                 }
             }
@@ -519,7 +521,9 @@ pub(crate) fn prepare_restart(
             for (index, r) in refs.iter().enumerate() {
                 if refs[index + 1..].iter().any(|other| other.name == r.name) {
                     return Ok(RestartPrepared::Refused {
-                        why: NoRestartPlan::DuplicateWorkload { name: r.name.clone() },
+                        why: NoRestartPlan::DuplicateWorkload {
+                            name: r.name.clone(),
+                        },
                     });
                 }
             }
@@ -596,15 +600,7 @@ pub(crate) fn prepare_restart(
         // argoproj.io app-of-apps child — is unholdable, never silently
         // adopted as the record's target.
         let application_identity = match &cr {
-            Some(cr)
-                if answers_as(
-                    cr,
-                    WORKLOAD_CR_API_VERSION,
-                    "Application",
-                    name,
-                    namespace,
-                ) =>
-            {
+            Some(cr) if answers_as(cr, WORKLOAD_CR_API_VERSION, "Application", name, namespace) => {
                 match object_identity(cr) {
                     Some(identity) => Some(identity),
                     None => {
@@ -739,13 +735,7 @@ fn string_at(object: &Value, pointer: &str) -> Option<String> {
 /// The identity an answer claims is re-checked here, so a differently named
 /// Deployment, a same-named workload CR in another namespace or a lookalike
 /// in argocd is never held as what it is not.
-fn answers_as(
-    object: &Value,
-    api_version: &str,
-    kind: &str,
-    name: &str,
-    namespace: &str,
-) -> bool {
+fn answers_as(object: &Value, api_version: &str, kind: &str, name: &str, namespace: &str) -> bool {
     object.get("apiVersion").and_then(Value::as_str) == Some(api_version)
         && object.get("kind").and_then(Value::as_str) == Some(kind)
         && string_at(object, "/metadata/name").as_deref() == Some(name)

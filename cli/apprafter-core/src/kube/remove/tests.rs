@@ -37,8 +37,7 @@ const URL: &str = "/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/web
 /// carries one trailing newline the original lacks — the bytes in between are asserted
 /// exact.
 const DUMP_ARGV: &str = "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"${0%/*}/argv\"\n";
-const DUMP_KUBECONFIG: &str =
-    "printf '%s' \"$KUBECONFIG\" > \"${0%/*}/kubeconfig-env\"\n";
+const DUMP_KUBECONFIG: &str = "printf '%s' \"$KUBECONFIG\" > \"${0%/*}/kubeconfig-env\"\n";
 const COPY_BODY: &str = concat!(
     ": > \"${0%/*}/body\"\n",
     "while IFS= read -r line || [ -n \"$line\" ]; do printf '%s\\n' \"$line\" >> \"${0%/*}/body\"; done < \"$8\"\n",
@@ -258,7 +257,11 @@ fn a_finished_delete_is_classified_by_the_servers_verdict() {
     );
     assert_eq!(deleted_of(&finished(false, b"", "")), KubeDeleted::Unknown);
     assert_eq!(
-        deleted_of(&finished(false, b"", "error: something nobody has seen before")),
+        deleted_of(&finished(
+            false,
+            b"",
+            "error: something nobody has seen before"
+        )),
         KubeDeleted::Unknown
     );
 }
@@ -272,23 +275,18 @@ fn a_finished_delete_is_classified_by_the_servers_verdict() {
 /// truthful IdentityUnknown, never a guessed follow-up.
 #[test]
 fn a_finished_patch_needs_the_responses_own_identity() {
-    let patched = |stdout: &[u8]| {
-        finalizers_patched_of(&finished(true, stdout, ""), NAME, UID, RV)
+    let patched = |stdout: &[u8]| finalizers_patched_of(&finished(true, stdout, ""), NAME, UID, RV);
+    let answer = |metadata: Value| -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "apiVersion": "argoproj.io/v1alpha1",
+            "kind": "Application",
+            "metadata": metadata,
+        }))
+        .unwrap()
     };
-    let answer =
-        |metadata: Value| -> Vec<u8> {
-            serde_json::to_vec(&json!({
-                "apiVersion": "argoproj.io/v1alpha1",
-                "kind": "Application",
-                "metadata": metadata,
-            }))
-            .unwrap()
-        };
-    let want = |rv: &str| {
-        KubeFinalizersPatched::Patched {
-            uid: UID.to_string(),
-            resource_version: rv.to_string(),
-        }
+    let want = |rv: &str| KubeFinalizersPatched::Patched {
+        uid: UID.to_string(),
+        resource_version: rv.to_string(),
     };
     // True positives: the cleared array — and an absent one — with the server's own
     // NEW resourceVersion (125 after the reviewed 124).
@@ -402,25 +400,31 @@ fn a_finished_patch_needs_the_responses_own_identity() {
     );
     // A lookalike document — wrong kind or wrong group-version — is no proof.
     assert_eq!(
-        patched(&serde_json::to_vec(&json!({
-            "apiVersion": "argoproj.io/v1beta1",
-            "kind": "Application",
-            "metadata": {
-                "name": NAME, "namespace": "argocd", "uid": UID,
-                "resourceVersion": "125", "finalizers": [],
-            },
-        })).unwrap()),
+        patched(
+            &serde_json::to_vec(&json!({
+                "apiVersion": "argoproj.io/v1beta1",
+                "kind": "Application",
+                "metadata": {
+                    "name": NAME, "namespace": "argocd", "uid": UID,
+                    "resourceVersion": "125", "finalizers": [],
+                },
+            }))
+            .unwrap()
+        ),
         KubeFinalizersPatched::IdentityUnknown
     );
     assert_eq!(
-        patched(&serde_json::to_vec(&json!({
-            "apiVersion": "v1",
-            "kind": "Deployment",
-            "metadata": {
-                "name": NAME, "namespace": "argocd", "uid": UID,
-                "resourceVersion": "125", "finalizers": [],
-            },
-        })).unwrap()),
+        patched(
+            &serde_json::to_vec(&json!({
+                "apiVersion": "v1",
+                "kind": "Deployment",
+                "metadata": {
+                    "name": NAME, "namespace": "argocd", "uid": UID,
+                    "resourceVersion": "125", "finalizers": [],
+                },
+            }))
+            .unwrap()
+        ),
         KubeFinalizersPatched::IdentityUnknown
     );
 }
@@ -433,9 +437,8 @@ fn a_finished_patch_needs_the_responses_own_identity() {
 /// or auth phrases inside a 5xx — is NOT a verdict and stays Unknown.
 #[test]
 fn a_finished_patch_classifies_only_what_the_transport_proves() {
-    let classified = |stderr: &str| {
-        finalizers_patched_of(&finished(false, b"", stderr), NAME, UID, RV)
-    };
+    let classified =
+        |stderr: &str| finalizers_patched_of(&finished(false, b"", stderr), NAME, UID, RV);
     assert_eq!(
         classified(
             "Error from server (Conflict): Operation cannot be fulfilled on \
@@ -465,7 +468,9 @@ fn a_finished_patch_classifies_only_what_the_transport_proves() {
         KubeFinalizersPatched::AlreadyGone
     );
     assert_eq!(
-        classified("Error from server (Forbidden): applications.argoproj.io \"web-prod\" is forbidden"),
+        classified(
+            "Error from server (Forbidden): applications.argoproj.io \"web-prod\" is forbidden"
+        ),
         KubeFinalizersPatched::Refused {
             kind: KubeErrorKind::Forbidden
         }
@@ -485,15 +490,10 @@ fn a_finished_patch_classifies_only_what_the_transport_proves() {
     // A 5xx reason carrying not-found/auth words is not a verdict, and neither is an
     // unrecognised reason or no reason at all.
     assert_eq!(
-        classified(
-            "Error from server (ServiceUnavailable): upstream not found; unauthorized hop",
-        ),
+        classified("Error from server (ServiceUnavailable): upstream not found; unauthorized hop",),
         KubeFinalizersPatched::Unknown
     );
-    assert_eq!(
-        classified(""),
-        KubeFinalizersPatched::Unknown
-    );
+    assert_eq!(classified(""), KubeFinalizersPatched::Unknown);
 }
 
 // -------------------------------------------------------------------------------------------
@@ -536,8 +536,14 @@ fn a_delete_sends_the_options_by_owner_only_tempfile_through_the_pinned_argv() {
     assert!(!handed.contains(NAME), "{lines:?}");
     assert!(!handed.contains(UID), "{lines:?}");
     // Never the ambient kubeconfig, and the tempfile did not outlive the call.
-    assert_eq!(std::fs::read_to_string(r.bin.join("kubeconfig-env")).unwrap(), kubeconfig);
-    assert!(!std::path::Path::new(handed).exists(), "{handed} outlived the delete");
+    assert_eq!(
+        std::fs::read_to_string(r.bin.join("kubeconfig-env")).unwrap(),
+        kubeconfig
+    );
+    assert!(
+        !std::path::Path::new(handed).exists(),
+        "{handed} outlived the delete"
+    );
 }
 
 /// The door: a blank or unsafe identity — name, uid or resourceVersion — is refused as
@@ -569,7 +575,10 @@ fn blank_or_unsafe_identities_are_refused_before_anything_spawns() {
         (NAME, UID, " 124"),
         (NAME, UID, "124\n"),
     ] {
-        match r.kube().delete_application(name, uid, rv, &CancellationToken::new()) {
+        match r
+            .kube()
+            .delete_application(name, uid, rv, &CancellationToken::new())
+        {
             Err(CoreError::Kube {
                 kind: KubeErrorKind::Other,
                 detail,
@@ -580,7 +589,10 @@ fn blank_or_unsafe_identities_are_refused_before_anything_spawns() {
             other => panic!("{name:?}/{uid:?}/{rv:?}: expected a refusal, got {other:?}"),
         }
     }
-    assert!(!r.bin.join("argv").exists(), "a refused identity spawned kubectl");
+    assert!(
+        !r.bin.join("argv").exists(),
+        "a refused identity spawned kubectl"
+    );
 }
 
 /// The door, patch side: an empty reviewed finalizer list (or one with a blank
@@ -612,7 +624,10 @@ fn an_empty_or_blank_finalizer_list_is_refused_before_anything_spawns() {
             other => panic!("{finalizers:?}: expected a refusal, got {other:?}"),
         }
     }
-    assert!(!r.bin.join("argv").exists(), "a refused finalizer list spawned kubectl");
+    assert!(
+        !r.bin.join("argv").exists(),
+        "a refused finalizer list spawned kubectl"
+    );
 }
 
 /// The apiserver's definitive 404 is a confirmed disappearance — distinct from a
@@ -730,7 +745,10 @@ fn a_nonzero_end_with_no_verdict_delete_is_unknown() {
 fn a_delete_killed_at_the_deadline_is_unknown() {
     let r = rig(Duration::from_secs(1));
     fifo(&r.bin);
-    fake_kubectl(&r.bin, &format!("{DUMP_ARGV}read line < \"${{0%/*}}/fifo\"\n"));
+    fake_kubectl(
+        &r.bin,
+        &format!("{DUMP_ARGV}read line < \"${{0%/*}}/fifo\"\n"),
+    );
     let verdict = r
         .kube()
         .delete_application(NAME, UID, RV, &CancellationToken::new())
@@ -738,7 +756,10 @@ fn a_delete_killed_at_the_deadline_is_unknown() {
     assert_eq!(verdict, KubeDeleted::Unknown);
     let argv = std::fs::read_to_string(r.bin.join("argv")).unwrap();
     let handed = argv.lines().nth(7).unwrap();
-    assert!(!std::path::Path::new(handed).exists(), "{handed} outlived the delete");
+    assert!(
+        !std::path::Path::new(handed).exists(),
+        "{handed} outlived the delete"
+    );
 }
 
 /// A cancel that lands while the child RUNS is `Unknown`, not `Cancelled`: the request
@@ -751,9 +772,7 @@ fn a_cancel_mid_flight_delete_is_unknown() {
     fifo(&r.bin);
     fake_kubectl(
         &r.bin,
-        &format!(
-            "{DUMP_ARGV}: > \"${{0%/*}}/sent\"\nread line < \"${{0%/*}}/fifo\"\n",
-        ),
+        &format!("{DUMP_ARGV}: > \"${{0%/*}}/sent\"\nread line < \"${{0%/*}}/fifo\"\n",),
     );
     let cancel = CancellationToken::new();
     let trip = cancel.clone();
@@ -762,10 +781,7 @@ fn a_cancel_mid_flight_delete_is_unknown() {
         wait_for(&sent);
         trip.cancel();
     });
-    let verdict = r
-        .kube()
-        .delete_application(NAME, UID, RV, &cancel)
-        .unwrap();
+    let verdict = r.kube().delete_application(NAME, UID, RV, &cancel).unwrap();
     t.join().unwrap();
     assert_eq!(verdict, KubeDeleted::Unknown);
 }
@@ -781,7 +797,10 @@ fn a_cancel_before_the_delete_dispatches_nothing() {
     cancel.cancel();
     let got = r.kube().delete_application(NAME, UID, RV, &cancel);
     assert!(matches!(got, Err(CoreError::Cancelled)), "{got:?}");
-    assert!(!r.bin.join("argv").exists(), "a pre-dispatch cancel spawned kubectl");
+    assert!(
+        !r.bin.join("argv").exists(),
+        "a pre-dispatch cancel spawned kubectl"
+    );
 }
 
 /// The WI-1095 argv/body/privacy pin for the conditional finalizer removal: the full
@@ -843,8 +862,14 @@ fn a_patch_sends_the_json_patch_by_owner_only_tempfile_through_the_pinned_argv()
     want.push(b'\n');
     assert_eq!(patch, want);
     assert!(!handed.contains(UID), "{lines:?}");
-    assert_eq!(std::fs::read_to_string(r.bin.join("kubeconfig-env")).unwrap(), kubeconfig);
-    assert!(!std::path::Path::new(handed).exists(), "{handed} outlived the patch");
+    assert_eq!(
+        std::fs::read_to_string(r.bin.join("kubeconfig-env")).unwrap(),
+        kubeconfig
+    );
+    assert!(
+        !std::path::Path::new(handed).exists(),
+        "{handed} outlived the patch"
+    );
 }
 
 /// Exit 0 without a provable next identity — kubectl's default success line — is the
@@ -957,9 +982,14 @@ fn a_cancel_before_the_patch_dispatches_nothing() {
     let cancel = CancellationToken::new();
     cancel.cancel();
     let finalizers = vec![FINALIZER.to_string()];
-    let got = r.kube().remove_finalizers(NAME, UID, RV, &finalizers, &cancel);
+    let got = r
+        .kube()
+        .remove_finalizers(NAME, UID, RV, &finalizers, &cancel);
     assert!(matches!(got, Err(CoreError::Cancelled)), "{got:?}");
-    assert!(!r.bin.join("argv").exists(), "a pre-dispatch cancel spawned kubectl");
+    assert!(
+        !r.bin.join("argv").exists(),
+        "a pre-dispatch cancel spawned kubectl"
+    );
 }
 
 /// A cancel that lands while the patch child RUNS is `Unknown`, not `Cancelled`: the
@@ -971,9 +1001,7 @@ fn a_cancel_mid_flight_patch_is_unknown() {
     fifo(&r.bin);
     fake_kubectl(
         &r.bin,
-        &format!(
-            "{DUMP_ARGV}: > \"${{0%/*}}/sent\"\nread line < \"${{0%/*}}/fifo\"\n",
-        ),
+        &format!("{DUMP_ARGV}: > \"${{0%/*}}/sent\"\nread line < \"${{0%/*}}/fifo\"\n",),
     );
     let cancel = CancellationToken::new();
     let trip = cancel.clone();

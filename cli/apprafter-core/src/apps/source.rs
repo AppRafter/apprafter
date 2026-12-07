@@ -183,9 +183,9 @@ pub fn checkout_source(
             ReadOutcome::Said(line) => said[at] = Some(line),
             ReadOutcome::Absent => {}
             ReadOutcome::Unrunnable(detail) => {
-                return Ok(CheckoutSource::Unavailable(
-                    SourceUnavailable::Unrunnable { detail },
-                ));
+                return Ok(CheckoutSource::Unavailable(SourceUnavailable::Unrunnable {
+                    detail,
+                }));
             }
         }
     }
@@ -343,7 +343,11 @@ pub fn probe_reachable(
     }
     let git = match ctx.tools().resolve(ToolId::Git) {
         Ok(path) => path,
-        Err(_) => return Ok(GitProbe::Unavailable { why: ProbeUnavailable::NoGit }),
+        Err(_) => {
+            return Ok(GitProbe::Unavailable {
+                why: ProbeUnavailable::NoGit,
+            })
+        }
     };
     let mut cmd = Command::new(git);
     cmd.args(["ls-remote", "--exit-code", https_url, "HEAD"])
@@ -525,7 +529,9 @@ pub fn render_relative_path(root: &Path, dir: &Path) -> Option<String> {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     let rel = dir.strip_prefix(&root).ok()?;
-    let rendered = rel.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
+    let rendered = rel
+        .to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/");
     Some(strip_apprafter_tail(&rendered))
 }
 

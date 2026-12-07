@@ -344,7 +344,10 @@ fn a_two_workload_bundle_reads_both_objects_of_each_in_order_and_readies() {
         .map(|h| h.deployment.uid.as_str())
         .collect();
     assert_eq!(held, vec!["deploy-uid-api", "deploy-uid-web"]);
-    assert_eq!(plan.payload.workloads[0].deployment.resource_version, "20api0");
+    assert_eq!(
+        plan.payload.workloads[0].deployment.resource_version,
+        "20api0"
+    );
     assert_eq!(
         plan.payload.workloads[0]
             .application
@@ -452,10 +455,7 @@ fn a_missing_unmanaged_foreign_project_or_workload_name_is_missing_without_follo
 
     // (b) An unmanaged object under the right name — the managed label the
     // visible rows are scoped by is missing, so nothing is visible.
-    let mut unmanaged = registration(
-        json!([workload_entry("api", Some("shop"))]),
-        None,
-    );
+    let mut unmanaged = registration(json!([workload_entry("api", Some("shop"))]), None);
     unmanaged["metadata"]["labels"] = json!({});
     let kube = FakeKube::new().on_get(
         &KubeGet {
@@ -473,10 +473,7 @@ fn a_missing_unmanaged_foreign_project_or_workload_name_is_missing_without_follo
         &CancellationToken::new(),
     )
     .expect("the prepare failed");
-    assert!(matches!(
-        refused(outcome),
-        NoRestartPlan::Missing { .. }
-    ));
+    assert!(matches!(refused(outcome), NoRestartPlan::Missing { .. }));
     assert_eq!(kube.calls(), vec![registration_get_argv("shop-prod")]);
 
     // (c) A foreign project: the registration answers, but outside the
@@ -501,10 +498,7 @@ fn a_missing_unmanaged_foreign_project_or_workload_name_is_missing_without_follo
         &CancellationToken::new(),
     )
     .expect("the prepare failed");
-    assert!(matches!(
-        refused(outcome),
-        NoRestartPlan::Missing { .. }
-    ));
+    assert!(matches!(refused(outcome), NoRestartPlan::Missing { .. }));
     assert_eq!(kube.calls(), vec![registration_get_argv("shop-prod")]);
 
     // (d) A workload name asked as the registration: `api` names no
@@ -558,7 +552,11 @@ fn an_absent_null_or_empty_inventory_refuses_without_reading_workloads() {
         registration(json!(null), None),
         registration(json!([]), None),
     ];
-    for (label, app) in [("absent", &apps[0]), ("null", &apps[1]), ("empty", &apps[2])] {
+    for (label, app) in [
+        ("absent", &apps[0]),
+        ("null", &apps[1]),
+        ("empty", &apps[2]),
+    ] {
         let kube = FakeKube::new().on_get(
             &KubeGet {
                 resource: "application.argoproj.io",
@@ -795,15 +793,14 @@ fn a_duplicated_workload_answer_refuses_as_ambiguous() {
 #[test]
 fn a_missing_required_deployment_refuses_and_reads_no_cr() {
     let target = target_ref();
-    let kube = two_workload_kube()
-        .on_get(
-            &KubeGet {
-                resource: "deployment",
-                name: Some("api"),
-                scope: KubeScope::Namespace("shop"),
-            },
-            not_found("deployments.apps", "api"),
-        );
+    let kube = two_workload_kube().on_get(
+        &KubeGet {
+            resource: "deployment",
+            name: Some("api"),
+            scope: KubeScope::Namespace("shop"),
+        },
+        not_found("deployments.apps", "api"),
+    );
     let outcome = prepare_restart(
         &kube,
         &target,
@@ -899,7 +896,11 @@ fn an_absent_optional_cr_plans_and_a_refused_one_is_the_reads_own_error() {
         &CancellationToken::new(),
     )
     .expect_err("a refused CR read must not plan");
-    assert_eq!(kube_error_kind(&err), Some(KubeErrorKind::Forbidden), "{err:?}");
+    assert_eq!(
+        kube_error_kind(&err),
+        Some(KubeErrorKind::Forbidden),
+        "{err:?}"
+    );
     assert_eq!(
         kube.calls(),
         vec![
@@ -928,7 +929,11 @@ fn an_absent_optional_cr_plans_and_a_refused_one_is_the_reads_own_error() {
         &CancellationToken::new(),
     )
     .expect_err("a refused Deployment read must not plan");
-    assert_eq!(kube_error_kind(&err), Some(KubeErrorKind::Forbidden), "{err:?}");
+    assert_eq!(
+        kube_error_kind(&err),
+        Some(KubeErrorKind::Forbidden),
+        "{err:?}"
+    );
 }
 
 /// An object that answers without a holdable identity — its uid or
@@ -1030,7 +1035,10 @@ fn a_registration_that_is_not_holdable_refuses_before_any_workload_read() {
     ];
     for (label, over) in cases {
         let app = registration(
-            json!([workload_entry("api", Some("shop")), workload_entry("web", Some("shop"))]),
+            json!([
+                workload_entry("api", Some("shop")),
+                workload_entry("web", Some("shop"))
+            ]),
             Some(over),
         );
         let kube = FakeKube::new().on_get(
@@ -1086,7 +1094,10 @@ fn a_deployment_answer_that_is_not_the_requested_object_refuses_before_further_r
         },
         "spec": { "replicas": 3 }
     });
-    for (label, answer) in [("differently named", &wrong_name), ("wrong kind", &wrong_kind)] {
+    for (label, answer) in [
+        ("differently named", &wrong_name),
+        ("wrong kind", &wrong_kind),
+    ] {
         let kube = two_workload_kube().on_get(
             &KubeGet {
                 resource: "deployment",
@@ -1123,7 +1134,10 @@ fn a_deployment_answer_that_is_not_the_requested_object_refuses_before_further_r
             "{label}"
         );
         for foreign in ["api-old", "sts-uid-api", "40api0"] {
-            assert!(!wire.contains(foreign), "{label}: the wire leaked `{foreign}`: {wire}");
+            assert!(
+                !wire.contains(foreign),
+                "{label}: the wire leaked `{foreign}`: {wire}"
+            );
         }
     }
 }
@@ -1189,7 +1203,10 @@ fn a_foreign_workload_cr_answer_refuses_and_is_never_adopted() {
             "{label}"
         );
         for foreign in ["other-ns", "argo-child-uid", "50api0"] {
-            assert!(!wire.contains(foreign), "{label}: the wire leaked `{foreign}`: {wire}");
+            assert!(
+                !wire.contains(foreign),
+                "{label}: the wire leaked `{foreign}`: {wire}"
+            );
         }
     }
 }
@@ -1419,22 +1436,31 @@ fn the_wire_carries_the_review_and_never_an_identity_or_the_target() {
     assert_eq!(body["review"]["workloads"][0]["name"], "api");
     assert_eq!(body["review"]["workloads"][0]["namespace"], "shop");
     assert_eq!(body["review"]["workloads"][0]["replicas"], 3);
-    assert_eq!(body["plan"]["title"], "Restart application 'shop-prod' (2 workloads)");
+    assert_eq!(
+        body["plan"]["title"],
+        "Restart application 'shop-prod' (2 workloads)"
+    );
     assert_eq!(body["plan"]["class"], "bounded");
     assert_eq!(body["plan"]["changes"][0]["kind"], "Deployment");
     assert_eq!(body["plan"]["changes"][0]["object"], "api");
-    assert!(body["plan"].get("payload").is_none(), "payload crossed IPC: {body}");
+    assert!(
+        body["plan"].get("payload").is_none(),
+        "payload crossed IPC: {body}"
+    );
     // No held identity and no target on the wire, caught by substring: the
     // fixture strings were chosen so none of them appears in any visible
     // fact.
     let wire = body.to_string();
     for opaque in [
-        "deploy-uid-", "cr-uid-", "20api0", "30api0", "cluster-x", "argocd-uid-", "101",
+        "deploy-uid-",
+        "cr-uid-",
+        "20api0",
+        "30api0",
+        "cluster-x",
+        "argocd-uid-",
+        "101",
     ] {
-        assert!(
-            !wire.contains(opaque),
-            "the wire leaked `{opaque}`: {wire}"
-        );
+        assert!(!wire.contains(opaque), "the wire leaked `{opaque}`: {wire}");
     }
 
     // The refusals serialise under their tags.

@@ -168,7 +168,11 @@ mod tests {
         for v in [&claimed, &refused] {
             let keys: std::collections::BTreeSet<&str> =
                 v.as_object().unwrap().keys().map(String::as_str).collect();
-            assert_eq!(keys, std::collections::BTreeSet::from(["showIntroduction"]), "{v}");
+            assert_eq!(
+                keys,
+                std::collections::BTreeSet::from(["showIntroduction"]),
+                "{v}"
+            );
         }
     }
 

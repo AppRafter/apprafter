@@ -169,7 +169,10 @@ fn a_failed_offer_is_a_settings_error_and_marks_nothing() {
     fs::write(&dir, "x").unwrap();
     let err = store.offer_notice_permission_introduction().unwrap_err();
     assert!(matches!(err, DesktopError::SettingsIo(_)), "{err:?}");
-    assert!(!store.notice_permission_introduction_offered(), "no success, no mark");
+    assert!(
+        !store.notice_permission_introduction_offered(),
+        "no success, no mark"
+    );
     assert_eq!(store.get(), Settings::default(), "preferences untouched");
 }
 

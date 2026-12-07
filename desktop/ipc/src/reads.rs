@@ -251,9 +251,10 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use apprafter_core::apps::{
-        ClaimFacts, ClaimNotReady, CrFacts, PodFacts, RegistrationCondition, RegistrationConditions,
-        RegistrationStatus, ResourceClaimFact, SecretRefFact, SelectedWorkload, ServiceFact,
-        ServiceFacts, SiblingFacts, TrackedResourceRow, WorkloadDetail, WorkloadRef,
+        ClaimFacts, ClaimNotReady, CrFacts, PodFacts, RegistrationCondition,
+        RegistrationConditions, RegistrationStatus, ResourceClaimFact, SecretRefFact,
+        SelectedWorkload, ServiceFact, ServiceFacts, SiblingFacts, TrackedResourceRow,
+        WorkloadDetail, WorkloadRef,
     };
     use apprafter_core::cluster::NoClusterWhy;
     use apprafter_core::kube::KubeErrorKind;
@@ -777,15 +778,16 @@ mod tests {
                         },
                         cr: CrFacts::Missing,
                         pods: PodFacts::Listed { pods: Vec::new() },
-                        services: Some(ServiceFacts::Listed { services: Vec::new() }),
+                        services: Some(ServiceFacts::Listed {
+                            services: Vec::new(),
+                        }),
                         claims: Some(ClaimFacts::Listed { claims: Vec::new() }),
                         secret_refs: None,
                     },
                 },
             }),
         };
-        let envelope =
-            LiveRead::<NamedRegistration>::from_app_status(Ok(answer), 42).unwrap();
+        let envelope = LiveRead::<NamedRegistration>::from_app_status(Ok(answer), 42).unwrap();
         let v = serde_json::to_value(&envelope).unwrap();
         let detail = &v["report"]["status"]["selected"]["detail"];
         assert_eq!(detail["services"]["kind"], json!("listed"), "{v}");
@@ -949,7 +951,10 @@ mod tests {
         // receives — the markers are what crosses, never what they replaced.
         let bytes = serde_json::to_string(&envelope).unwrap();
         for secret in ["sekret", "hunter2", "Bearer eyJ", "BEGIN PRIVATE KEY"] {
-            assert!(!bytes.contains(secret), "{secret} crossed the wire: {bytes}");
+            assert!(
+                !bytes.contains(secret),
+                "{secret} crossed the wire: {bytes}"
+            );
         }
         // Measured-empty is `[]` on the wire; an absent fact serializes as nothing.
         assert_eq!(status["history"], json!([]), "{v}");
@@ -1411,13 +1416,15 @@ mod tests {
         assert_eq!(envelope.report.as_ref(), Some(&rows), "{envelope:?}");
         assert_eq!(envelope.at, at);
         // A reached no-plans answer is [] on the wire, never null.
-        let empty =
-            LiveRead::<Vec<apprafter_core::migration::MigrationPlanRow>>::from_plans(
-                Ok(Vec::new()),
-                at,
-            )
-            .unwrap();
-        assert!(empty.report.as_ref().is_some_and(Vec::is_empty), "{empty:?}");
+        let empty = LiveRead::<Vec<apprafter_core::migration::MigrationPlanRow>>::from_plans(
+            Ok(Vec::new()),
+            at,
+        )
+        .unwrap();
+        assert!(
+            empty.report.as_ref().is_some_and(Vec::is_empty),
+            "{empty:?}"
+        );
         let v = serde_json::to_value(&empty).unwrap();
         assert_eq!(v["report"], json!([]), "{v}");
         assert_eq!(v["reach"], json!({ "status": "reached" }), "{v}");
@@ -1436,13 +1443,18 @@ mod tests {
         )
         .unwrap();
         assert!(envelope.report.is_none(), "{envelope:?}");
-        assert!(matches!(envelope.reach, ClusterReach::Failed { .. }), "{envelope:?}");
+        assert!(
+            matches!(envelope.reach, ClusterReach::Failed { .. }),
+            "{envelope:?}"
+        );
         // A cancel is never an envelope at all.
-        assert!(LiveRead::<Vec<apprafter_core::migration::MigrationPlanRow>>::from_plans(
-            Err(CoreError::Cancelled),
-            at,
-        )
-        .is_err());
+        assert!(
+            LiveRead::<Vec<apprafter_core::migration::MigrationPlanRow>>::from_plans(
+                Err(CoreError::Cancelled),
+                at,
+            )
+            .is_err()
+        );
     }
 
     /// One typed exact-plan answer (D.7): the detail's facts as Core's point GET
@@ -1517,14 +1529,15 @@ mod tests {
             "{v}"
         );
         assert_eq!(v["report"]["detail"]["trigger"]["to"], json!(false), "{v}");
-        assert_eq!(v["report"]["detail"]["changes"][0]["severity"], json!(3), "{v}");
+        assert_eq!(
+            v["report"]["detail"]["changes"][0]["severity"],
+            json!(3),
+            "{v}"
+        );
         // A vanished plan (pruned between the list and the drill-in) is a REACHED
         // answer: Missing is the report, never a reach failure.
-        let vanished = LiveRead::from_plan(
-            Ok(apprafter_core::migration::NamedPlan::Missing),
-            at,
-        )
-        .unwrap();
+        let vanished =
+            LiveRead::from_plan(Ok(apprafter_core::migration::NamedPlan::Missing), at).unwrap();
         assert_eq!(vanished.reach, ClusterReach::Reached, "{vanished:?}");
         let v = serde_json::to_value(&vanished).unwrap();
         assert_eq!(v["report"]["plan"], json!("missing"), "{v}");

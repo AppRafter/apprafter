@@ -26,7 +26,7 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use apprafter_desktop::notice_permission::{Facts, Foreground, take_decision};
+use apprafter_desktop::notice_permission::{take_decision, Facts, Foreground};
 use apprafter_desktop::ops::SystemClock;
 use apprafter_desktop::settings::SettingsStore;
 use apprafter_desktop_ipc::{
@@ -461,9 +461,13 @@ fn fresh_store() -> (tempfile::TempDir, SettingsStore) {
 fn the_take_claims_once_for_an_eligible_not_determined_unlock_and_persists_the_claim() {
     let (_dir, store) = fresh_store();
     let (bridge, _state, reads, asks) = stand_in(NoticePermission::NotDetermined, Vec::new());
-    let answer =
-        take_decision(&bridge, passing_facts(), || store.offer_notice_permission_introduction(), || false)
-            .unwrap();
+    let answer = take_decision(
+        &bridge,
+        passing_facts(),
+        || store.offer_notice_permission_introduction(),
+        || false,
+    )
+    .unwrap();
     assert_eq!(
         answer,
         NoticePermissionIntroduction {
@@ -498,7 +502,8 @@ fn the_take_claims_once_for_an_eligible_not_determined_unlock_and_persists_the_c
 }
 
 #[test]
-fn the_take_refuses_a_hidden_main_the_preference_off_or_an_ineligible_route_before_anything_is_read() {
+fn the_take_refuses_a_hidden_main_the_preference_off_or_an_ineligible_route_before_anything_is_read(
+) {
     for (what, these_facts) in [
         ("a hidden main window", facts(true, false, true)),
         ("the preference off", facts(true, true, false)),
@@ -559,7 +564,11 @@ fn the_take_refuses_any_os_state_but_not_determined_and_never_asks() {
             "{state:?}: already answered — no introduction, no claim"
         );
         assert!(!store.notice_permission_introduction_offered(), "{state:?}");
-        assert_eq!(reads.load(Ordering::SeqCst), 1, "{state:?}: the deciding read");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "{state:?}: the deciding read"
+        );
         assert_eq!(
             asks.load(Ordering::SeqCst),
             0,
@@ -637,8 +646,13 @@ fn an_erroring_claim_stays_the_error_and_marks_nothing() {
     let dir = root.path().join("dir");
     std::fs::write(&dir, "x").unwrap();
     let store = SettingsStore::load(&dir, &SystemClock);
-    let (bridge, _state, _reads, asks) = stand_in(NoticePermission::NotDetermined, Vec::new());    let result =
-        take_decision(&bridge, passing_facts(), || store.offer_notice_permission_introduction(), || false);
+    let (bridge, _state, _reads, asks) = stand_in(NoticePermission::NotDetermined, Vec::new());
+    let result = take_decision(
+        &bridge,
+        passing_facts(),
+        || store.offer_notice_permission_introduction(),
+        || false,
+    );
     assert!(result.is_err(), "{result:?}");
     assert!(!store.notice_permission_introduction_offered());
     assert_eq!(asks.load(Ordering::SeqCst), 0);

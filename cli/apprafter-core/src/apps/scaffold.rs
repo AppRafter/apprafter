@@ -116,8 +116,8 @@ pub use standalone::{
     generate_standalone, prepare_standalone, LegacyCleanupDone, LegacyEntryKind,
     LegacyModuleCleanup, LegacyModuleEntryHeld, LegacyModuleHeld, ManifestDone,
     NoStandaloneScaffold, ReplacedManifest, ReplacedManifestHeld, StandaloneIntent,
-    StandaloneScaffoldGenerated, StandaloneScaffoldOutcome, StandaloneScaffoldPlan,
-    StandaloneScaffoldPayload, StandaloneScaffoldPrepared, StandaloneScaffoldReview,
+    StandaloneScaffoldGenerated, StandaloneScaffoldOutcome, StandaloneScaffoldPayload,
+    StandaloneScaffoldPlan, StandaloneScaffoldPrepared, StandaloneScaffoldReview,
 };
 
 /// One filesystem failure at the read/write door: the core's error
@@ -797,9 +797,7 @@ fn gitignore_write(project: &Path, reviewed: &GitignorePlan) -> GitignoreDone {
         }
         (GitignorePlan::Keep, GitignoreNow::Keep) => GitignoreDone::Keep,
         (GitignorePlan::Absent, GitignoreNow::Absent) => GitignoreDone::Absent,
-        (GitignorePlan::SkippedSymlink, GitignoreNow::SkipSymlink) => {
-            GitignoreDone::SkippedSymlink
-        }
+        (GitignorePlan::SkippedSymlink, GitignoreNow::SkipSymlink) => GitignoreDone::SkippedSymlink,
         (GitignorePlan::Unreadable { .. }, GitignoreNow::Uninspectable { detail }) => {
             GitignoreDone::Failed {
                 detail: detail.clone(),

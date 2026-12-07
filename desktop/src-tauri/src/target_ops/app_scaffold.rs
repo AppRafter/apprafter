@@ -169,7 +169,10 @@ fn readable_folder(dir: &std::path::Path) -> Result<(), DesktopError> {
     let refuse = |e: std::io::Error| {
         DesktopError::from(CoreError::Cli(cli_core::CliError::Io(std::io::Error::new(
             e.kind(),
-            format!("the selected folder could not be read: {} ({e})", dir.display()),
+            format!(
+                "the selected folder could not be read: {} ({e})",
+                dir.display()
+            ),
         ))))
     };
     if !std::fs::metadata(dir).map_err(refuse)?.is_dir() {
@@ -424,7 +427,10 @@ fn standalone_manifest_change(review: &StandaloneScaffoldReview) -> PlannedChang
             ChangeAction::Replace,
             format!(
                 "{} · port {} · app {} · namespace {} · replaces a {}-byte manifest",
-                review.runtime_display, review.port, review.name, review.namespace,
+                review.runtime_display,
+                review.port,
+                review.name,
+                review.namespace,
                 replaced.size_bytes
             ),
         ),

@@ -120,9 +120,7 @@ fn durable_bytes(sp: &Spawn) -> Vec<(PathBuf, Vec<u8>)> {
         root.join(STORE_FILE),
         root.join(VAULT_FILE),
         root.join("config.yaml"),
-        root.join("targets")
-            .join("prod")
-            .join("credentials.yaml"),
+        root.join("targets").join("prod").join("credentials.yaml"),
     ]
     .into_iter()
     .map(|path| {
@@ -135,8 +133,7 @@ fn durable_bytes(sp: &Spawn) -> Vec<(PathBuf, Vec<u8>)> {
 /// Every file of `before` stands byte for byte in `after`: a run changed nothing.
 fn assert_untouched(before: &[(PathBuf, Vec<u8>)], after: &[(PathBuf, Vec<u8>)]) {
     assert_eq!(before.len(), after.len());
-    for ((before_path, before_bytes), (after_path, after_bytes)) in
-        before.iter().zip(after.iter())
+    for ((before_path, before_bytes), (after_path, after_bytes)) in before.iter().zip(after.iter())
     {
         assert_eq!(before_path, after_path);
         assert!(
@@ -300,8 +297,9 @@ fn status_says_running_interrupted_and_uncheckable() {
     a_surface_says_running_interrupted_and_uncheckable(
         &["status"],
         &status_secrets_line,
-        &|_sp| "  secrets:  a key change is running right now — check again once it ends"
-            .to_string(),
+        &|_sp| {
+            "  secrets:  a key change is running right now — check again once it ends".to_string()
+        },
         &|_sp| {
             "  secrets:  an earlier key change (`apprafter lock rekey` or `apprafter lock \
              recovery`) did not finish — run either again, or `apprafter lock off` to \
@@ -355,7 +353,10 @@ fn lock_status_says_running_interrupted_and_uncheckable() {
 
 /// `lock slot list`'s header — its first line, before the slot rows.
 fn slot_list_header(out: &str) -> String {
-    out.lines().next().expect("the header is printed").to_string()
+    out.lines()
+        .next()
+        .expect("the header is printed")
+        .to_string()
 }
 
 /// `lock slot list`'s header (WI-1024), exact words per state; the slot rows follow as

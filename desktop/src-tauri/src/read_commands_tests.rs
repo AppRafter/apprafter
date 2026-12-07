@@ -987,7 +987,11 @@ fn d7_command_migration_plan_answers_whole_and_a_vanished_plan_is_a_reached_miss
         "{v}"
     );
     assert_eq!(v["report"]["detail"]["trigger"]["to"], json!(false), "{v}");
-    assert_eq!(v["report"]["detail"]["changes"][0]["severity"], json!(3), "{v}");
+    assert_eq!(
+        v["report"]["detail"]["changes"][0]["severity"],
+        json!(3),
+        "{v}"
+    );
     // The dispatcher was asked with the EXACT address the row carried —
     // target beside it, never a bare name, never another namespace. The
     // guard is read in its own block and dropped at once: the same mutex
@@ -1480,10 +1484,11 @@ fn d6_command_an_unavailable_half_is_part_of_the_answer_whole() {
     // an unreachable target's read carries — and the command still moves it
     // whole: no hint is invented, and the command refuses nothing.
     let rig = rig(1_000);
-    rig.scripted.set_add_hints(Ok(apprafter_core::apps::add_hints::AddHints {
-        default_environment: apprafter_core::apps::add_hints::DefaultEnvironmentHint::Unknown,
-        namespaces: apprafter_core::apps::add_hints::NamespaceHint::Unknown,
-    }));
+    rig.scripted
+        .set_add_hints(Ok(apprafter_core::apps::add_hints::AddHints {
+            default_environment: apprafter_core::apps::add_hints::DefaultEnvironmentHint::Unknown,
+            namespaces: apprafter_core::apps::add_hints::NamespaceHint::Unknown,
+        }));
     let id = ReadId(94);
     reserve_at_dispatch(&rig, id);
     let page = run({

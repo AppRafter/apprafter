@@ -19,7 +19,7 @@
 use serde_json::{json, Value};
 
 use super::{
-    image_tag, prepare_unpin, current_pin, CurrentPin, NoUnpinPlan, UnpinPrepared, UnpinScope,
+    current_pin, image_tag, prepare_unpin, CurrentPin, NoUnpinPlan, UnpinPrepared, UnpinScope,
 };
 use crate::apps::restart::prepare::ObjectIdentity;
 use crate::apps::rollback::prepare::{PinManagerOwnership, RollbackObject};
@@ -191,7 +191,13 @@ fn pin_manager_entry() -> Value {
 /// an OPTIONAL `status.image.tag`, and `managed` as the ACTUAL
 /// `metadata.managedFields` (`Value::Null` leaves the key absent — the
 /// unmeasured answer).
-fn workload_cr(name: &str, namespace: &str, pin: Value, tag: Option<&str>, managed: Value) -> Value {
+fn workload_cr(
+    name: &str,
+    namespace: &str,
+    pin: Value,
+    tag: Option<&str>,
+    managed: Value,
+) -> Value {
     let mut cr = json!({
         "apiVersion": "apprafter.io/v1alpha1",
         "kind": "Application",
@@ -285,14 +291,13 @@ fn assert_wire_carries_no_identity_or_repo(text: &str) {
         !text.contains("managedFields"),
         "managedFields on the wire: {text}"
     );
-    assert!(!text.contains("repoURL"), "raw repo URL on the wire: {text}");
+    assert!(
+        !text.contains("repoURL"),
+        "raw repo URL on the wire: {text}"
+    );
 }
 
-fn run(
-    kube: &FakeKube,
-    selected: &str,
-    workload: Option<&str>,
-) -> CoreResult<UnpinPrepared> {
+fn run(kube: &FakeKube, selected: &str, workload: Option<&str>) -> CoreResult<UnpinPrepared> {
     prepare_unpin(
         kube,
         &target_ref(),
@@ -511,7 +516,10 @@ fn an_unmeasured_or_empty_inventory_is_refused_never_read_as_zero() {
     // (a) unmeasured: the key absent.
     let kube = FakeKube::new().on_get(
         &reg_get(),
-        out(&registration(json!(null), Some(json!({ "status": { "resources": null } })))),
+        out(&registration(
+            json!(null),
+            Some(json!({ "status": { "resources": null } })),
+        )),
     );
     let why = refused(run(&kube, "shop-prod", Some("web")).expect("read failed"));
     assert_exactly(&kube, vec![registration_get_argv("shop-prod")]);
@@ -525,7 +533,10 @@ fn an_unmeasured_or_empty_inventory_is_refused_never_read_as_zero() {
     // (b) unmeasured, unnamed: `workload` is None, never a zero count.
     let kube = FakeKube::new().on_get(
         &reg_get(),
-        out(&registration(json!(null), Some(json!({ "status": { "resources": null } })))),
+        out(&registration(
+            json!(null),
+            Some(json!({ "status": { "resources": null } })),
+        )),
     );
     let why = refused(run(&kube, "shop-prod", None).expect("read failed"));
     assert_exactly(&kube, vec![registration_get_argv("shop-prod")]);
@@ -756,7 +767,11 @@ fn a_genuinely_absent_pin_is_already_unpinned_with_no_plan() {
             cr_read_argv("web", "shop"),
         ],
     );
-    let UnpinPrepared::AlreadyUnpinned { workload, namespace } = outcome else {
+    let UnpinPrepared::AlreadyUnpinned {
+        workload,
+        namespace,
+    } = outcome
+    else {
         panic!("expected the already-unpinned no-op, got {outcome:?}");
     };
     assert_eq!((workload.as_str(), namespace.as_str()), ("web", "shop"));
@@ -884,7 +899,10 @@ fn a_ready_review_carries_the_actual_pin_tag_and_warning_and_holds_identity_priv
         .collect();
     assert_eq!(shapes, vec![("Application", "web", ChangeAction::Update)]);
     let detail = plan.changes[0].detail.as_deref().unwrap();
-    assert!(detail.contains("held at ghcr.io/acme/web@sha256:aaa"), "{detail}");
+    assert!(
+        detail.contains("held at ghcr.io/acme/web@sha256:aaa"),
+        "{detail}"
+    );
     assert!(detail.contains("v1.2.3"), "{detail}");
     assert!(detail.contains("may roll forward"), "{detail}");
     // The private payload: both identities, the pin, the measured
@@ -1223,10 +1241,7 @@ fn a_co_owned_pin_refuses_with_every_manager_named() {
         why,
         NoUnpinPlan::CoOwnedPin {
             workload: "web".to_string(),
-            managers: vec![
-                "apprafter-cli-pin".to_string(),
-                "deploy-bot".to_string()
-            ],
+            managers: vec!["apprafter-cli-pin".to_string(), "deploy-bot".to_string()],
         }
     );
 }
@@ -1446,14 +1461,8 @@ fn a_blank_selection_and_a_pre_cancelled_token_read_nothing() {
     let kube = FakeKube::new();
     let cancel = CancellationToken::new();
     cancel.cancel();
-    let err = prepare_unpin(
-        &kube,
-        &target_ref(),
-        "shop-prod",
-        None,
-        &cancel,
-    )
-    .expect_err("pre-cancelled");
+    let err =
+        prepare_unpin(&kube, &target_ref(), "shop-prod", None, &cancel).expect_err("pre-cancelled");
     assert!(matches!(err, CoreError::Cancelled), "{err:?}");
     assert_exactly(&kube, vec![]);
 }
@@ -1577,7 +1586,9 @@ fn malformed_annotation_states_are_not_measured_absences() {
         .on_get(&reg_get(), out(&sole_web_registration()))
         .on(
             cr_read_argv("web", "shop"),
-            out(&merge_annotations(json!({ "apprafter.io/image-pin": null }))),
+            out(&merge_annotations(
+                json!({ "apprafter.io/image-pin": null }),
+            )),
         );
     let why = refused(run(&kube, "shop-prod", None).expect("read failed"));
     expect_unreadable(why);
@@ -1878,7 +1889,10 @@ fn a_main_update_entry_beside_a_valid_apply_owner_does_not_refuse() {
             "another annotation",
             json!({ "f:metadata": { "f:annotations": { "f:apprafter.io/other-note": {} } } }),
         ),
-        ("a bare f:spec", json!({ "f:spec": { "k:{\"inputs\":[]}": {} } })),
+        (
+            "a bare f:spec",
+            json!({ "f:spec": { "k:{\"inputs\":[]}": {} } }),
+        ),
     ];
     for (label, fields_v1) in benign {
         let kube = FakeKube::new()
@@ -2055,8 +2069,14 @@ fn credential_bearing_pin_and_tag_values_are_redacted_on_the_wire() {
         scope,
         plan: Box::new(plan),
     });
-    assert!(!text.contains("supersecret"), "credential on the wire: {text}");
-    assert!(!text.contains("token=leak"), "credential on the wire: {text}");
+    assert!(
+        !text.contains("supersecret"),
+        "credential on the wire: {text}"
+    );
+    assert!(
+        !text.contains("token=leak"),
+        "credential on the wire: {text}"
+    );
     assert!(text.contains("<redacted>"), "{text}");
 }
 

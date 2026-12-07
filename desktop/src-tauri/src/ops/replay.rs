@@ -147,9 +147,8 @@ impl ReplayBuffer {
     /// `Ready` fact replays only while the operation still runs — an ended operation's
     /// terminal event is the last word on its forward (WI-1070).
     pub fn snapshot(&self) -> Vec<OpEvent> {
-        let mut snapshot = Vec::with_capacity(
-            2 + self.outputs.len() + self.messages.len() + self.last.len() + 2,
-        );
+        let mut snapshot =
+            Vec::with_capacity(2 + self.outputs.len() + self.messages.len() + self.last.len() + 2);
         if self.dropped_bytes > 0 {
             snapshot.push(OpEvent::OutputDropped {
                 bytes: self.dropped_bytes,

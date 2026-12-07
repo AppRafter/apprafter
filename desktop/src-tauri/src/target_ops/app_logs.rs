@@ -276,9 +276,7 @@ mod tests {
 
     #[test]
     fn the_cancel_s_own_end_ends_the_operation_cancelled_not_failed() {
-        let stopped = ran(LogsEnd::Stopped {
-            counts: counts(),
-        });
+        let stopped = ran(LogsEnd::Stopped { counts: counts() });
         let error = finish(stopped).unwrap_err();
         assert!(matches!(error, CoreError::Cancelled), "{error:?}");
     }

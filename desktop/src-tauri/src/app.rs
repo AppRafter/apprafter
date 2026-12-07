@@ -761,10 +761,14 @@ impl Shell {
         let reads = Registry::with_live_read_permission(
             live_read_permission,
             injected.unwrap_or_else(|| {
-                Arc::new(CoreReads::with_tools(context.clone(), {
-                    let clock = Arc::clone(&clock);
-                    Arc::new(move || clock.now_ms()) as Arc<dyn Fn() -> u64 + Send + Sync>
-                }, tools.clone())) as Arc<dyn Dispatcher>
+                Arc::new(CoreReads::with_tools(
+                    context.clone(),
+                    {
+                        let clock = Arc::clone(&clock);
+                        Arc::new(move || clock.now_ms()) as Arc<dyn Fn() -> u64 + Send + Sync>
+                    },
+                    tools.clone(),
+                )) as Arc<dyn Dispatcher>
             }),
         );
         // WI-812: the notifier's pure handle — no IO, no thread. The hook
@@ -2354,20 +2358,24 @@ fn admit_command(cell: &ShellCell, command: &str, payload: &InvokeBody) -> Resul
         InvokeBody::Json(value) => match command {
             // The registration is part of the shape the command will run with
             // (WI-1057): a parse without it reserves nothing.
-            "app_status" => serde_json::from_value::<AppStatusArgs>(value.clone())
-                .map(|args| LiveReadArgs {
+            "app_status" => {
+                serde_json::from_value::<AppStatusArgs>(value.clone()).map(|args| LiveReadArgs {
                     read_id: args.read_id,
                     _target: args._target,
-                }),
+                })
+            }
             // One exact plan's address is part of the shape the command will run
             // with (D.7, WI-1180): a parse without the namespace or the name
             // reserves nothing — the reservation can never outlive an invoke the
             // command would refuse.
-            "migration_plan" => serde_json::from_value::<MigrationPlanArgs>(value.clone())
-                .map(|args| LiveReadArgs {
-                    read_id: args.read_id,
-                    _target: args._target,
-                }),
+            "migration_plan" => {
+                serde_json::from_value::<MigrationPlanArgs>(value.clone()).map(|args| {
+                    LiveReadArgs {
+                        read_id: args.read_id,
+                        _target: args._target,
+                    }
+                })
+            }
             // The chosen folder is part of the shape the command will run with
             // (WI-1081): a parse without it reserves nothing.
             "add_source_inspect" => serde_json::from_value::<AddSourceInspectArgs>(value.clone())
@@ -2377,40 +2385,44 @@ fn admit_command(cell: &ShellCell, command: &str, payload: &InvokeBody) -> Resul
                 }),
             // The selected source is part of the shape the command will run
             // with (WI-1131): a parse without it reserves nothing.
-            "app_validate" => serde_json::from_value::<AppValidateArgs>(value.clone())
-                .map(|args| LiveReadArgs {
+            "app_validate" => {
+                serde_json::from_value::<AppValidateArgs>(value.clone()).map(|args| LiveReadArgs {
                     read_id: args.read_id,
                     _target: args.path,
-                }),
+                })
+            }
             // The LOCAL Generate surface (WI-1089): the folder — and, for the
             // prepare, the WHOLE wizard choices object — is part of the shape
             // the command will run with: a parse without them reserves
             // nothing.
-            "add_scaffold_suggest" => serde_json::from_value::<AddScaffoldSuggestArgs>(
-                value.clone(),
-            )
-            .map(|args| LiveReadArgs {
-                read_id: args.read_id,
-                _target: args.folder,
-            }),
-            "add_scaffold_prepare" => serde_json::from_value::<AddScaffoldPrepareArgs>(
-                value.clone(),
-            )
-            .map(|args| LiveReadArgs {
-                read_id: args.read_id,
-                _target: args.args.folder,
-            }),
+            "add_scaffold_suggest" => {
+                serde_json::from_value::<AddScaffoldSuggestArgs>(value.clone()).map(|args| {
+                    LiveReadArgs {
+                        read_id: args.read_id,
+                        _target: args.folder,
+                    }
+                })
+            }
+            "add_scaffold_prepare" => {
+                serde_json::from_value::<AddScaffoldPrepareArgs>(value.clone()).map(|args| {
+                    LiveReadArgs {
+                        read_id: args.read_id,
+                        _target: args.args.folder,
+                    }
+                })
+            }
             // The STANDALONE scaffold's prepare (WI-1134): the folder — and
             // the WHOLE choices object with its closed intent — is part of
             // the shape the command will run with: a parse without them
             // reserves nothing.
-            "scaffold_prepare" => serde_json::from_value::<ScaffoldPrepareArgs>(
-                value.clone(),
-            )
-            .map(|args| LiveReadArgs {
-                read_id: args.read_id,
-                _target: args.args.folder,
-            }),
+            "scaffold_prepare" => {
+                serde_json::from_value::<ScaffoldPrepareArgs>(value.clone()).map(|args| {
+                    LiveReadArgs {
+                        read_id: args.read_id,
+                        _target: args.args.folder,
+                    }
+                })
+            }
             _ => serde_json::from_value::<LiveReadArgs>(value.clone()),
         },
         InvokeBody::Raw(_) => Err(serde::de::Error::custom(

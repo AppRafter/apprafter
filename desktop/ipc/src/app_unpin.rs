@@ -265,11 +265,7 @@ mod tests {
         use ts_rs::TS;
         let cfg = ts_rs::Config::new().with_large_int("number");
         let form = AppUnpinForm::decl(&cfg);
-        for part in [
-            "target: string",
-            "registration: string",
-            "workload: string",
-        ] {
+        for part in ["target: string", "registration: string", "workload: string"] {
             assert!(form.contains(part), "{part} missing from {form}");
         }
         let prepared = AppUnpinPrepared::decl(&cfg);

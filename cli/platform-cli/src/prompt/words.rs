@@ -230,7 +230,10 @@ mod tests {
             "Only the recovery key opens this store on this computer: it has no machine id, \
              so its account-password slot cannot open here."
         ));
-        assert!(!ONLY_KEY_NO_ID.contains("another computer"), "{ONLY_KEY_NO_ID}");
+        assert!(
+            !ONLY_KEY_NO_ID.contains("another computer"),
+            "{ONLY_KEY_NO_ID}"
+        );
         let newer = words(|s| s.others_not_tried = true);
         assert_eq!(newer.first(), Some(ONLY_KEY_THIS_BUILD));
         assert_eq!(

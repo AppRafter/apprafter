@@ -266,13 +266,14 @@ fn print_access_refusal(
 /// this report's lines are. Empty for every other refusal (its line already says the way),
 /// so a missing tool is never confused with a cluster that did not answer.
 fn tool_missing_install_hint(e: &CoreError) -> Vec<String> {
-    if !matches!(ClusterReach::from_error(e), ClusterReach::ToolMissing { .. }) {
+    if !matches!(
+        ClusterReach::from_error(e),
+        ClusterReach::ToolMissing { .. }
+    ) {
         return Vec::new();
     }
     let hint = match e {
-        CoreError::Cli(cli_core::CliError::ExternalToolNotFound { install, .. }) => {
-            install.clone()
-        }
+        CoreError::Cli(cli_core::CliError::ExternalToolNotFound { install, .. }) => install.clone(),
         CoreError::ToolUnsupported { .. } => {
             crate::render::core_error::cli_help(e).unwrap_or_default()
         }
@@ -496,7 +497,10 @@ mod tests {
     fn a_missing_kubectl_carries_the_typed_install_hint() {
         let e = tool_not_found();
         assert!(
-            matches!(ClusterReach::from_error(&e), ClusterReach::ToolMissing { .. }),
+            matches!(
+                ClusterReach::from_error(&e),
+                ClusterReach::ToolMissing { .. }
+            ),
             "the typed missing tool is the ToolMissing reach"
         );
         let hint = tool_missing_install_hint(&e);
@@ -512,7 +516,10 @@ mod tests {
             install: cli_core::tools::KUBECTL.install.to_string(),
         }));
         assert!(real.len() >= 5, "{real:?}");
-        assert!(real.iter().any(|l| l.contains("apt install kubectl")), "{real:?}");
+        assert!(
+            real.iter().any(|l| l.contains("apt install kubectl")),
+            "{real:?}"
+        );
         assert!(
             real.iter().any(|l| l.contains("nix profile install")),
             "{real:?}"

@@ -506,14 +506,9 @@ impl Dispatcher for CoreReads {
             // same borrowed-kube order.
             ReadKind::MigrationPlan { namespace, name } => {
                 let lease = self.shared_access(target.name(), cancel)?;
-                apprafter_core::migration::read_plan_with(
-                    lease.kube(),
-                    &namespace,
-                    &name,
-                    cancel,
-                )
-                .map(ReadAnswer::Plan)
-                .map_err(Arc::new)
+                apprafter_core::migration::read_plan_with(lease.kube(), &namespace, &name, cancel)
+                    .map(ReadAnswer::Plan)
+                    .map_err(Arc::new)
             }
             // Unreachable: the Add-source inspection (WI-1081) and the Validate
             // door (WI-1131) answered above, wholly local, before any cluster

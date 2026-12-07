@@ -6,7 +6,8 @@
 // a filtered-out table is never the honest empty, and no action menu or clickable detail
 // is advertised (WI-1051 owns it). No IPC anywhere: the screen takes its read as a prop.
 import { describe, expect, mock, test } from 'bun:test';
-import { fireEvent, render, screen, within } from '@testing-library/react';import userEvent from '@testing-library/user-event';
+import { fireEvent, render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import type { AppListRow } from '../../ipc/generated/AppListRow';
 import type { ClusterReach } from '../../ipc/generated/ClusterReach';
 import { H1_ACCESS_FIXTURES } from '../../ipc/generated/fixtures/h1-access';
@@ -94,8 +95,8 @@ describe('AppsScreen — the read gates the body (B78)', () => {
   test('a pending read that is fetching is the reading panel, not a table', () => {
     render(
       <AppsScreen
-      scope={SCOPE}
-      onScopeChange={noScopeChange}
+        scope={SCOPE}
+        onScopeChange={noScopeChange}
         target="prod-eu"
         lastContact={CONTACT}
         now={NOW}
@@ -114,8 +115,8 @@ describe('AppsScreen — the read gates the body (B78)', () => {
   test('truly idle and never read invites the Refresh by name, and claims no read', () => {
     render(
       <AppsScreen
-      scope={SCOPE}
-      onScopeChange={noScopeChange}
+        scope={SCOPE}
+        onScopeChange={noScopeChange}
         target="prod-eu"
         lastContact={CONTACT}
         now={NOW}
@@ -138,8 +139,8 @@ describe('AppsScreen — the read gates the body (B78)', () => {
     const error: UiError = pack.fence;
     render(
       <AppsScreen
-      scope={SCOPE}
-      onScopeChange={noScopeChange}
+        scope={SCOPE}
+        onScopeChange={noScopeChange}
         target="prod-eu"
         lastContact={CONTACT}
         now={NOW}
@@ -199,8 +200,8 @@ describe('AppsScreen — the header entries are the host’s, advertised only wh
   ) =>
     render(
       <AppsScreen
-      scope={SCOPE}
-      onScopeChange={noScopeChange}
+        scope={SCOPE}
+        onScopeChange={noScopeChange}
         target="prod-eu"
         lastContact={CONTACT}
         now={NOW}
@@ -281,8 +282,8 @@ describe('AppsScreen — the rows, in the CLI’s own cell words', () => {
     const user = userEvent.setup();
     const openPage = render(
       <AppsScreen
-      scope={SCOPE}
-      onScopeChange={noScopeChange}
+        scope={SCOPE}
+        onScopeChange={noScopeChange}
         target="prod-eu"
         lastContact={CONTACT}
         now={NOW}

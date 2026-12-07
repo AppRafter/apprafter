@@ -613,7 +613,15 @@ mod status {
             "the context's standard request timeout rides the attempt: {call:?}"
         );
         // And the call's own argv follows, whole, before the trailing cache pair.
-        let own = ["get", "platformstack", "default", "-n", "apprafter-system", "-o", "json"];
+        let own = [
+            "get",
+            "platformstack",
+            "default",
+            "-n",
+            "apprafter-system",
+            "-o",
+            "json",
+        ];
         assert_eq!(
             &call[3..3 + own.len()],
             own,

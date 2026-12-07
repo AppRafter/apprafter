@@ -42,10 +42,7 @@ fn namespaces_json(names: &[&str]) -> String {
 #[test]
 fn both_answers_carry_their_facts_whole() {
     let kube = FakeKube::new()
-        .on_get(
-            &platform::STACK,
-            FakeReply::Out(stack_json(Some("dev"))),
-        )
+        .on_get(&platform::STACK, FakeReply::Out(stack_json(Some("dev"))))
         .on_list(
             &NAMESPACES,
             FakeReply::Out(namespaces_json(&["default", "apprafter", "web", "default"])),
@@ -55,11 +52,9 @@ fn both_answers_carry_their_facts_whole() {
         hints,
         AddHints {
             default_environment: DefaultEnvironmentHint::Declared { env: "dev".into() },
-            namespaces: NamespaceHint::Listed { names: vec![
-                "apprafter".into(),
-                "default".into(),
-                "web".into(),
-            ] },
+            namespaces: NamespaceHint::Listed {
+                names: vec!["apprafter".into(), "default".into(), "web".into(),]
+            },
         },
         "names sort and deduplicate; the declared default rides whole"
     );
@@ -71,10 +66,7 @@ fn an_unset_field_and_an_absent_stack_are_observed_unsets() {
     // The stack answered and the field is unset: an observed unset.
     let kube = FakeKube::new()
         .on_get(&platform::STACK, FakeReply::Out(stack_json(None)))
-        .on_list(
-            &NAMESPACES,
-            FakeReply::Out(namespaces_json(&["default"])),
-        );
+        .on_list(&NAMESPACES, FakeReply::Out(namespaces_json(&["default"])));
     let hints = read_with(&kube, &CancellationToken::new()).expect("the read answers");
     assert_eq!(hints.default_environment, DefaultEnvironmentHint::Unset);
     kube.assert_all_answered();
@@ -136,10 +128,7 @@ fn the_two_halves_are_independent_denials() {
                 stderr: "error: You must be logged in to the server (Unauthorized)".into(),
             },
         )
-        .on_list(
-            &NAMESPACES,
-            FakeReply::Out(namespaces_json(&["default"])),
-        );
+        .on_list(&NAMESPACES, FakeReply::Out(namespaces_json(&["default"])));
     let hints = read_with(&kube, &CancellationToken::new()).expect("the read answers");
     assert_eq!(
         hints.default_environment,
@@ -150,7 +139,9 @@ fn the_two_halves_are_independent_denials() {
     );
     assert_eq!(
         hints.namespaces,
-        NamespaceHint::Listed { names: vec!["default".into()] }
+        NamespaceHint::Listed {
+            names: vec!["default".into()]
+        }
     );
     kube.assert_all_answered();
 }
@@ -186,9 +177,7 @@ fn the_answer_serializes_whole_on_the_wire() {
     // answered arms carry payloads must serialize (a newtype over a plain string
     // or list would refuse) and read back as the discriminated union TS renders.
     let hints = AddHints {
-        default_environment: DefaultEnvironmentHint::Declared {
-            env: "dev".into(),
-        },
+        default_environment: DefaultEnvironmentHint::Declared { env: "dev".into() },
         namespaces: NamespaceHint::Listed {
             names: vec!["default".into()],
         },
