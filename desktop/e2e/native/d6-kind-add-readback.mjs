@@ -69,6 +69,96 @@ export function proposedRegistrationMatches(text, expected) {
 }
 
 /**
+ * WI-1177 — the ONE serialized probe for the visible declared-environments fieldset, by
+ * its UNTRANSFORMED semantic name: the legend's textContent. The pre-WI-1177 probe read
+ * `legend.innerText`, and the product's `.eyebrow` legend carries CSS
+ * `text-transform: uppercase` — WebKitGTK's innerText is the RENDERED text, so the live
+ * wizard answers `DECLARED ENVIRONMENTS` and the old lookup saw `absent` where the
+ * fieldset stood (the WI-1174 receipt's silent false-absent). textContent is the markup's
+ * own text and no CSS can move it. The answer's shape is unchanged ('absent', or
+ * `r<n>n<b>b<b>` over real facts: option count, the positive base-only note, the explicit
+ * Base card), so the guarded decision below proceeds on it verbatim; more than one
+ * visible fieldset is `ambiguous` — never resolved by picking one.
+ */
+export const declaredEnvProbeSource =
+  () => `const d = [...document.querySelectorAll('[role="dialog"],[role="alertdialog"]')].filter((e) => e.offsetParent !== null).at(-1) ?? document;
+     const fss = [...d.querySelectorAll('fieldset.choice-cards')].filter((f) => f.offsetParent !== null).filter((f) => (f.querySelector('legend')?.textContent ?? '').trim() === 'Declared environments');
+     if (fss.length === 0) return 'absent';
+     if (fss.length > 1) return 'ambiguous';
+     const fs = fss[0];
+     const radios = [...fs.querySelectorAll('input[type="radio"]')];
+     const note = (fs.textContent ?? '').includes('The manifest declares no environments');
+     const base = radios.some((x) => [...(x.labels ?? [])].some((l) => (l.textContent ?? '').includes('Base (no environment)')));
+     return 'r' + radios.length + ' n' + (note ? 1 : 0) + ' b' + (base ? 1 : 0);`;
+
+/**
+ * WI-1177 — the same untransformed-lookup repair for the AppProject picker: the fieldset
+ * is resolved by its legend's textContent (the `.eyebrow` uppercase CSS made WebKit's
+ * innerText `APPPROJECT`, the WI-1174 receipt's literal `missing-picker`), exactly one
+ * visible fieldset may stand, and the answer is the CHECKED RADIO'S OWN `value`
+ * attribute — the native semantic identity (`apps`), not any hint or label text CSS
+ * could re-case. Every other answer is a named refusal: `missing-picker`,
+ * `ambiguous-picker`, `none-checked`, `ambiguous-selection`.
+ */
+export const appProjectProbeSource =
+  () => `const d = [...document.querySelectorAll('[role="dialog"],[role="alertdialog"]')].filter((e) => e.offsetParent !== null).at(-1) ?? document;
+     const fss = [...d.querySelectorAll('fieldset.choice-cards')].filter((f) => f.offsetParent !== null).filter((f) => (f.querySelector('legend')?.textContent ?? '').trim() === 'AppProject');
+     if (fss.length === 0) return 'missing-picker';
+     if (fss.length > 1) return 'ambiguous-picker';
+     const checked = [...fss[0].querySelectorAll('input[type="radio"]:checked')];
+     if (checked.length === 0) return 'none-checked';
+     if (checked.length > 1) return 'ambiguous-selection';
+     return JSON.stringify({ value: checked[0].value ?? '' });`;
+
+/**
+ * The AppProject readback's verdict over the probe's raw answer: ONLY the checked
+ * radio's exact native value equals the expected project (the walk's `apps`). A
+ * wrong/custom value, an unchecked or ambiguous group, a missing or ambiguous picker,
+ * or an unintelligible answer all fail with the miss named — exact equality, never a
+ * prefix, a hint, or re-cased text.
+ */
+export function appProjectReadback(raw, expected = 'apps') {
+  const text = String(raw ?? '');
+  let value = null;
+  try {
+    const parsed = JSON.parse(text);
+    if (typeof parsed?.value === 'string') value = parsed.value;
+  } catch {
+    value = null; // a sentinel or unintelligible answer is never reshaped into a value
+  }
+  let problem = null;
+  if (value === null) problem = `the AppProject probe answered no checked value: ${text}`;
+  else if (value !== expected) problem = `the checked AppProject is ${value}, not ${expected}`;
+  return { ok: problem === null, value, problem };
+}
+
+/**
+ * The declared-env probe's raw answer, as the decision's facts. `absent` stays the
+ * guarded no-fieldset arm; anything unintelligible (including `ambiguous`) reports an
+ * impossible option count, which the decision below refuses — never a guess.
+ */
+export function declaredEnvFacts(raw) {
+  if (raw === 'absent') {
+    return { fieldsetPresent: false, radioCount: 0, saysBaseOnly: false, baseCardPresent: false };
+  }
+  const m = /^r(\d+) n([01]) b([01])$/.exec(String(raw ?? ''));
+  if (m === null) {
+    return {
+      fieldsetPresent: true,
+      radioCount: -1,
+      saysBaseOnly: false,
+      baseCardPresent: false,
+    }; // an unintelligible answer is the decision's refused arm, never a guess
+  }
+  return {
+    fieldsetPresent: true,
+    radioCount: Number(m[1]),
+    saysBaseOnly: m[2] === '1',
+    baseCardPresent: m[3] === '1',
+  };
+}
+
+/**
  * The declared-env picker's decision (WI-1162 semantics, walked explicitly), over the
  * fieldset's REAL facts as the journey's probe reads them:
  * - no fieldset at all: the manifest read answered no facts — proceed (the base deploy
@@ -140,16 +230,21 @@ export function declaredEnvDecision({
  * ANSWERED, not the toast, not the navigation argument — carries the identity row
  * (`Registration <name>`) and the project row (`Project <project>`), each exact. Every
  * miss is named in `problems`; a view that merely contains the name somewhere is never
- * a pass.
+ * a pass. WI-1177 real-DOM contract: the rendered DataTable concatenates the fact and
+ * value cells with NO separator (the row's textContent is `Registrationshop-2` — proven
+ * on the real component under React), so the FUSED row is the canonical match; the
+ * space-joined spelling stays accepted beside it as the same fact. A superset value
+ * (`Registrationshop-2-staging`) matches neither shape.
  */
 export function detailReadbackVerdict(view, { registration, project }) {
   const problems = [];
   const titled = (view?.titles ?? []).some((t) => String(t).trim() === registration);
   if (!titled) problems.push(`no heading names exactly ${registration}`);
   const rows = (view?.rows ?? []).map(rowText);
-  const identityRow = rows.find((r) => r === `Registration ${registration}`);
+  const factRowOf = (fact, value) => [`${fact}${value}`, `${fact} ${value}`];
+  const identityRow = rows.find((r) => factRowOf('Registration', registration).includes(r));
   if (identityRow === undefined) problems.push(`no facts row "Registration ${registration}"`);
-  const projectRow = rows.find((r) => r === `Project ${project}`);
+  const projectRow = rows.find((r) => factRowOf('Project', project).includes(r));
   if (projectRow === undefined) problems.push(`no facts row "Project ${project}"`);
   return {
     ok: titled && identityRow !== undefined && projectRow !== undefined,

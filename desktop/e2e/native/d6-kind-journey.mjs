@@ -85,8 +85,12 @@ import {
   writeBusConf,
 } from './approval-bus/session.mjs';
 import {
+  appProjectProbeSource,
+  appProjectReadback,
   classifyCreatedReceipt,
   declaredEnvDecision,
+  declaredEnvFacts,
+  declaredEnvProbeSource,
   detailReadbackVerdict,
   distinctRowsVerdict,
   proposedRegistrationMatches,
@@ -110,7 +114,14 @@ import {
   recordRuntimeContent as recordContentEntry,
   runtimeContentTrail,
 } from './d6-kind-runtime-content.mjs';
-import { confirmPlan, makeSayer, makeUi } from './d6-kind-ui.mjs';
+import {
+  confirmPlan,
+  makeSayer,
+  makeUi,
+  workloadAsksSource,
+  workloadAsksVerdict,
+  workloadPickSource,
+} from './d6-kind-ui.mjs';
 import { onPath } from './native-session.mjs';
 
 const PASSWORD = 'apprafter-native-journey-password'; // fixed synthetic fixture password
@@ -464,7 +475,7 @@ async function stageDetails({ app, inputs, ui, say, evidence, results }) {
     'the primary registration\u2019s row button',
     { timeoutMs: 30_000, unique: true },
   );
-  const view = await waitFor(
+  await waitFor(
     async () => {
       const seen = await ui.probe();
       results.stages.details = { view: seen };
@@ -478,26 +489,35 @@ async function stageDetails({ app, inputs, ui, say, evidence, results }) {
     READ_BOUND,
     'the primary\u2019s drill-in with selected and sibling workloads',
   );
-  // The real pick asks are `Read <name>` (the captured drill-in probe; both spellings stay
-  // name-specific), and the picked state is the workload-named pod SELECTOR — a <select>
-  // whose options include `All pods in <workload>` — or the disabled chosen button.
-  const workloadAskText = (name) => [name, `Read ${name}`];
-  const workloadButtons = (view.buttons ?? []).filter((b) =>
-    [inputs.workload, ...inputs.siblingWorkloadList].some((n) =>
-      workloadAskText(n).includes(b.text),
-    ),
-  );
+  // WI-1177 — the drill-in renders TWO legitimate workload-ask surfaces (WI-1161): the
+  // Workloads picker's own asks and the overview table's per-row asks. The canonical
+  // assertion is scoped to the PICKER section — exactly one ask per expected identity
+  // (the chosen one a disabled `Selected: <name>`) — and the overview rows are an
+  // independent cross-check (exactly one row per identity, the chosen state agreed).
+  // The page-wide button count this replaces read BOTH surfaces at once and failed the
+  // live walk (WI-1174 counted [Read checkout-api, Read checkout-worker, checkout-api,
+  // checkout-worker] where the picker alone was the judge).
+  const asksSeen = String(await ui.dom(workloadAsksSource()));
+  results.stages.details = { ...(results.stages.details ?? {}), asksSeen };
+  const asks = workloadAsksVerdict(asksSeen, {
+    selected: inputs.workload,
+    siblings: inputs.siblingWorkloadList,
+  });
   say(
     'the drill-in carries its own pick buttons for the selected and sibling workloads',
-    workloadButtons.length === 1 + inputs.siblingWorkloadList.length,
-    JSON.stringify(workloadButtons.map((b) => b.text)),
+    asks.ok,
+    asks.ok
+      ? JSON.stringify({ pickerChosen: asks.pickerChosen, overviewChosen: asks.overviewChosen })
+      : asks.problems.join('; '),
   );
-  // The selected workload is picked by its own button — the page's one pick path.
-  const pick = workloadButtons.find((b) => workloadAskText(inputs.workload).includes(b.text));
-  if (pick === undefined) throw new Error('the selected workload\u2019s pick button is missing');
-  const pickNode = await app.findUsing(
-    'xpath',
-    `//button[normalize-space()='Read ${inputs.workload}']`,
+  if (!asks.ok) {
+    throw new Error(`the drill-in\u2019s workload asks are not exact: ${asks.problems.join('; ')}`);
+  }
+  // The selected workload is picked by ITS OWN picker ask — the exact section-scoped
+  // control, never the overview's bare-name look-alike (a global button never answers).
+  const pickNode = await ui.waitNode(
+    workloadPickSource(inputs.workload),
+    `the picker\u2019s own pick ask for ${inputs.workload}`,
     20_000,
   );
   // KEYBOARD was the primary activation (single Enter on the exact control); the named
@@ -507,8 +527,10 @@ async function stageDetails({ app, inputs, ui, say, evidence, results }) {
     const bySelect = (seen.selects ?? []).some((s) =>
       (s.options ?? []).some((o) => o === `All pods in ${inputs.workload}`),
     );
+    // The chosen picker ask is the button's own disabled `Selected: <name>` (the
+    // overview's chosen state is a span, never a button) — exact, not a hint.
     const byButton = (seen.buttons ?? []).find(
-      (b) => workloadAskText(inputs.workload).includes(b.text) && b.disabled === true,
+      (b) => b.text === `Selected: ${inputs.workload}` && b.disabled === true,
     );
     return bySelect || byButton !== undefined ? { picked: true, bySelect } : undefined;
   };
@@ -1616,38 +1638,16 @@ async function stageAddSecond({ app, inputs, ui, say, evidence, results }) {
   // explicit Base pick when options stand, and refuses everything else (an empty
   // fieldset without the note, options without a Base card, options beside the note) —
   // the derived registration keeps the fixture's real expected name exactly, never a
-  // suffix guessed from it.
-  const pickerSeen = String(
-    await ui.dom(
-      `const d = [...document.querySelectorAll('[role="dialog"],[role="alertdialog"]')].filter((e) => e.offsetParent !== null).at(-1) ?? document;
-       const fs = [...d.querySelectorAll('fieldset.choice-cards')].filter((f) => f.offsetParent !== null).find((f) => (f.querySelector('legend')?.innerText ?? '').trim() === 'Declared environments');
-       if (!fs) return 'absent';
-       const radios = [...fs.querySelectorAll('input[type="radio"]')];
-       const note = (fs.textContent ?? '').includes('The manifest declares no environments');
-       const base = radios.some((x) => [...(x.labels ?? [])].some((l) => (l.innerText ?? '').includes('Base (no environment)')));
-       return 'r' + radios.length + ' n' + (note ? 1 : 0) + ' b' + (base ? 1 : 0);`,
-    ),
-  );
-  const envFacts = (() => {
-    if (pickerSeen === 'absent') {
-      return { fieldsetPresent: false, radioCount: 0, saysBaseOnly: false, baseCardPresent: false };
-    }
-    const m = /^r(\d+) n([01]) b([01])$/.exec(pickerSeen);
-    if (m === null) {
-      return {
-        fieldsetPresent: true,
-        radioCount: -1,
-        saysBaseOnly: false,
-        baseCardPresent: false,
-      }; // an unintelligible answer is the decision's refused arm, never a guess
-    }
-    return {
-      fieldsetPresent: true,
-      radioCount: Number(m[1]),
-      saysBaseOnly: m[2] === '1',
-      baseCardPresent: m[3] === '1',
-    };
-  })();
+  // suffix guessed from it. WI-1177: the fieldset is resolved by its legend's
+  // TEXTCONTENT — the `.eyebrow` uppercase CSS re-cases WebKit's innerText, and the old
+  // innerText lookup read a false `absent` on the live wizard.
+  const pickerSeen = String(await ui.dom(declaredEnvProbeSource()));
+  if (pickerSeen === 'ambiguous') {
+    throw new Error(
+      'the declared-environments picker is ambiguous (more than one visible fieldset); nothing is guessed',
+    );
+  }
+  const envFacts = declaredEnvFacts(pickerSeen);
   const envDecision = declaredEnvDecision(envFacts);
   if (envDecision.action === 'refuse') {
     throw new Error(`the second registration's env choice is unmakeable: ${envDecision.why}`);
@@ -1675,25 +1675,21 @@ async function stageAddSecond({ app, inputs, ui, say, evidence, results }) {
     );
   }
   // The AppProject stands at the wizard's own default 'apps' — the walk never moves it:
-  // a normal Remove (the stage below) needs an apps registration.
-  const checkedProject = String(
-    await ui.dom(
-      `const d = [...document.querySelectorAll('[role="dialog"],[role="alertdialog"]')].filter((e) => e.offsetParent !== null).at(-1) ?? document;
-       const fs = [...d.querySelectorAll('fieldset.choice-cards')].filter((f) => f.offsetParent !== null).find((f) => (f.querySelector('legend')?.innerText ?? '').trim() === 'AppProject');
-       if (!fs) return 'missing-picker';
-       const checked = fs.querySelector('input[type="radio"]:checked');
-       if (!checked) return 'none-checked';
-       return [...(checked.labels ?? [])].map((l) => (l.innerText ?? '').trim()).join(' ');`,
-    ),
-  );
+  // a normal Remove (the stage below) needs an apps registration. WI-1177: the fieldset
+  // is resolved by its legend's textContent (the uppercase `.eyebrow` CSS made the old
+  // innerText lookup answer `missing-picker` on the live wizard), and the judged fact is
+  // the CHECKED RADIO'S OWN native `value` — exactly `apps`, never a hint or re-cased
+  // label text; a missing, ambiguous, unchecked or wrong group is a named failure.
+  const projectSeen = String(await ui.dom(appProjectProbeSource()));
+  const project = appProjectReadback(projectSeen);
   say(
     'the AppProject stands at apps (a normal Remove needs an apps registration)',
-    checkedProject === 'apps',
-    checkedProject,
+    project.ok,
+    project.ok ? project.value : project.problem,
   );
-  if (checkedProject !== 'apps') {
+  if (!project.ok) {
     throw new Error(
-      `the wizard's AppProject is ${checkedProject}, not apps — the walk leaves the second registration in apps`,
+      `the wizard's AppProject readback failed (${project.problem}) — the walk leaves the second registration in apps`,
     );
   }
   results.stages['add-second'] = {
@@ -1705,7 +1701,8 @@ async function stageAddSecond({ app, inputs, ui, say, evidence, results }) {
       fieldsetFacts: envFacts,
       probeAnswer: pickerSeen,
     },
-    appProject: checkedProject,
+    appProject: project.value,
+    appProjectProbe: projectSeen,
   };
   await clickAct(app, ui, {
     re: /^Review$/,

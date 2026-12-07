@@ -26,8 +26,11 @@ const DIALOGS = `[...document.querySelectorAll('[role="dialog"],[role="alertdial
 export const choiceFindSource = (kind, arg) =>
   `([...((${DIALOGS}).at(-1) ?? document).querySelectorAll('input[type="${kind}"]')].find((x) => [x.value, x.getAttribute('aria-label'), ...[...(x.labels ?? [])].map((l) => l.innerText.trim().split('\\n')[0])].some((v) => { const t = (v ?? '').toLowerCase(); const a = ${arg}.toLowerCase(); return t === a || t.startsWith(a); })) ?? false)`;
 
-/** The visible DOM of the one WebView, as one bounded JSON view (the accepted probe). */
-const PROBE_SCRIPT = `const visible = (el) => !!(el && el.offsetParent !== null);
+/** The visible DOM of the one WebView, as one bounded JSON view (the accepted probe).
+    Exported so the canonical-side DOM-seam tests can compile and run the REAL script
+    against rendered product markup — the serialized text is the contract, never a
+    re-typed copy of it. */
+export const PROBE_SCRIPT = `const visible = (el) => !!(el && el.offsetParent !== null);
 const texts = (sel) => [...document.querySelectorAll(sel)].filter(visible).map((e) => (e.textContent ?? '').replace(/\\s+/g, ' ').trim());
 const buttons = [...document.querySelectorAll('button')]
   .filter(visible)
@@ -57,6 +60,126 @@ return JSON.stringify({
   choices: choices.slice(0, 24),
   selects,
 });`;
+
+// ── WI-1177 — the drill-in's two navigation surfaces, scoped by section ──────────────────
+// The status page carries TWO legitimate workload-ask surfaces (WI-1161): the Workloads
+// picker's own asks (`Read <name>`, the chosen one a disabled `Selected: <name>`) and the
+// overview table's per-row asks (the bare name; the picked row a `Selected: <name>`
+// span, not a button). A page-wide button count reads BOTH surfaces at once and failed
+// the live walk (WI-1174: it counted [Read checkout-api, Read checkout-worker,
+// checkout-api, checkout-worker]). Every lookup below keys on the section's own
+// `<h2>` textContent — untransformed markup text, immune to the same CSS re-casing that
+// hid the wizard's fieldsets — and the identity words are the elements' textContent.
+
+/** The drill-in's two workload-ask surfaces, read section-scoped in ONE round trip: the
+    picker's visible asks as `{t, d}` (text, disabled) and the overview's row name cells
+    as texts. A section that does not stand exactly once reports its count, so the
+    verdict can name the miss — never a guessed surface. */
+export const workloadAsksSource = () => `const visible = (e) => e.offsetParent !== null;
+     const secsOf = (title) => [...document.querySelectorAll('section')].filter((s) => visible(s) && [...s.querySelectorAll('h2')].some((h) => (h.textContent ?? '').trim() === title));
+     const asks = (secs) => secs.length === 1 ? [...secs[0].querySelectorAll('button')].filter(visible).map((b) => ({ t: (b.textContent ?? '').replace(/\\s+/g, ' ').trim(), d: b.disabled === true })) : secs.length;
+     const rowNames = (secs) => secs.length === 1 ? [...secs[0].querySelectorAll('table tbody tr')].filter(visible).map((r) => (r.querySelector('td')?.textContent ?? '').replace(/\\s+/g, ' ').trim()) : secs.length;
+     return JSON.stringify({ picker: asks(secsOf('Workloads of this registration')), overview: rowNames(secsOf('Workload overview')) });`;
+
+/** The picker's own pick ask for ONE workload, as a serializable element finder: the
+    single visible enabled `Read <name>` button INSIDE the one Workloads picker section,
+    or false. The overview's bare-name button can never answer — it lives in another
+    section — and an ambiguous or chosen ask is false, so the click stays exact. */
+export const workloadPickSource = (name) => `const visible = (e) => e.offsetParent !== null;
+     const secs = [...document.querySelectorAll('section')].filter((s) => visible(s) && [...s.querySelectorAll('h2')].some((h) => (h.textContent ?? '').trim() === 'Workloads of this registration'));
+     if (secs.length !== 1) return false;
+     const want = 'Read ' + ${JSON.stringify(String(name))};
+     const b = [...secs[0].querySelectorAll('button')].filter(visible).filter((x) => x.disabled !== true && (x.textContent ?? '').replace(/\\s+/g, ' ').trim() === want);
+     return b.length === 1 ? b[0] : false;`;
+
+/**
+ * The drill-in asks' verdict over the section-scoped probe's raw answer, for the walk's
+ * expected workload identities (the selected one first). BOTH surfaces must stand
+ * exactly once; the picker carries EXACTLY one ask per identity (`Read <n>` enabled, or
+ * the chosen disabled `Selected: <n>`), no unexpected ask, and no disabled `Read`; the
+ * overview carries EXACTLY one row per identity (bare `<n>`, or the chosen
+ * `Selected: <n>`), no unexpected row; and the chosen state the two surfaces show must
+ * agree. Every miss is named — a relaxed count or a deduped guess is never a pass.
+ */
+export function workloadAsksVerdict(raw, { selected, siblings = [] }) {
+  const problems = [];
+  const expected = [selected, ...(siblings ?? [])].filter((n) => typeof n === 'string' && n !== '');
+  let parsed = null;
+  try {
+    parsed = JSON.parse(String(raw ?? ''));
+  } catch {
+    parsed = null;
+  }
+  if (parsed === null || typeof parsed !== 'object') {
+    problems.push(`the section ask probe answered nothing intelligible: ${String(raw ?? '')}`);
+  }
+  const picker = parsed?.picker;
+  const overview = parsed?.overview;
+  const pickerChosen = new Set();
+  const overviewChosen = new Set();
+  const pickerAskOf = (name) => [`Read ${name}`, `Selected: ${name}`];
+  const overviewCellOf = (name) => [name, `Selected: ${name}`];
+  if (!Array.isArray(picker)) {
+    problems.push(
+      `the Workloads picker is not exactly one visible section (${typeof picker === 'number' ? `${picker} stand` : 'absent'})`,
+    );
+  } else {
+    for (const name of expected) {
+      const asks = picker.filter((b) => pickerAskOf(name).includes(b?.t));
+      if (asks.length !== 1) {
+        problems.push(`the picker carries ${asks.length} asks for ${name}, not exactly one`);
+        continue;
+      }
+      const ask = asks[0];
+      if (ask.t === `Selected: ${name}`) {
+        if (ask.d !== true) problems.push(`the picker's chosen ask for ${name} is not disabled`);
+        pickerChosen.add(name);
+      } else if (ask.d === true) {
+        problems.push(`the picker's Read ask for ${name} is disabled`);
+      }
+    }
+    const extra = picker.filter((b) => !expected.some((n) => pickerAskOf(n).includes(b?.t)));
+    if (extra.length > 0) {
+      problems.push(
+        `the picker carries unexpected asks: ${JSON.stringify(extra.map((b) => b?.t))}`,
+      );
+    }
+  }
+  if (!Array.isArray(overview)) {
+    problems.push(
+      `the Workload overview is not exactly one visible section (${typeof overview === 'number' ? `${overview} stand` : 'absent'})`,
+    );
+  } else {
+    for (const name of expected) {
+      const cells = overview.filter((c) => overviewCellOf(name).includes(c));
+      if (cells.length !== 1) {
+        problems.push(`the overview carries ${cells.length} rows for ${name}, not exactly one`);
+        continue;
+      }
+      if (cells[0] === `Selected: ${name}`) overviewChosen.add(name);
+    }
+    const extra = overview.filter((c) => !expected.some((n) => overviewCellOf(n).includes(c)));
+    if (extra.length > 0) {
+      problems.push(`the overview carries unexpected rows: ${JSON.stringify(extra)}`);
+    }
+    for (const name of pickerChosen) {
+      if (!overviewChosen.has(name)) {
+        problems.push(`the picker shows ${name} chosen but the overview does not`);
+      }
+    }
+    for (const name of overviewChosen) {
+      if (!pickerChosen.has(name)) {
+        problems.push(`the overview shows ${name} chosen but the picker does not`);
+      }
+    }
+  }
+  return {
+    ok: problems.length === 0,
+    problems,
+    pickerChosen: [...pickerChosen],
+    overviewChosen: [...overviewChosen],
+  };
+}
 
 /** Every verdict of the walk: said once into results.json and the console. */
 export function makeSayer(assertions) {
