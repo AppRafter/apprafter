@@ -16,6 +16,7 @@
 // wiring: with none supplied there is no Remove action to press.
 import { type ReactNode, useState } from 'react';
 import { Button } from '../../../components/Button';
+import { TrashIcon } from '../../../components/icons';
 import { Modal } from '../../../components/Modal';
 import { RadioList } from '../../../components/RadioList';
 
@@ -165,16 +166,10 @@ export function AppRemoveSection({
   const [open, setOpen] = useState(false);
   const close = (): void => setOpen(false);
   return (
-    <section style={{ display: 'grid', gap: 8 }}>
-      <h2 style={{ margin: 0, fontSize: 16 }}>Remove</h2>
-      <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }}>
-        Review what will happen to this registration and its synced resources.
-      </p>
-      <p style={{ margin: 0 }}>
-        <Button variant="danger" onClick={() => setOpen(true)}>
-          Remove…
-        </Button>
-      </p>
+    <>
+      <Button variant="danger" size={28} icon={TrashIcon} onClick={() => setOpen(true)}>
+        Remove…
+      </Button>
       {open && (
         <AppRemoveDialog
           registration={registration}
@@ -186,6 +181,6 @@ export function AppRemoveSection({
           onClose={close}
         />
       )}
-    </section>
+    </>
   );
 }

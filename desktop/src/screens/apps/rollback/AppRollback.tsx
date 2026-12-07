@@ -31,6 +31,7 @@
 // supplied there is no Rollback section at all — no dead action is ever advertised.
 import { type ReactNode, useState } from 'react';
 import { Button } from '../../../components/Button';
+import { ClockCounterClockwiseIcon } from '../../../components/icons';
 import { Modal } from '../../../components/Modal';
 import { RadioList } from '../../../components/RadioList';
 import { TextField } from '../../../components/TextField';
@@ -104,17 +105,21 @@ type Refusal = 'stale-workload' | 'revision-workload' | 'digest-unplaced' | null
 function AppRollbackDialog({
   registration,
   workloads,
+  initialValue,
   onReview,
   onClose,
 }: {
   readonly registration: string;
   readonly workloads: readonly WorkloadRef[];
+  readonly initialValue?: string | undefined;
   readonly onReview: (ask: AppRollbackAsk) => void;
   readonly onClose: () => void;
 }): ReactNode {
   const [scope, setScope] = useState<ScopeChoice>('registration');
-  const [target, setTarget] = useState<TargetChoice>('previous');
-  const [value, setValue] = useState('');
+  const [target, setTarget] = useState<TargetChoice>(
+    initialValue !== undefined && initialValue !== '' ? 'explicit' : 'previous',
+  );
+  const [value, setValue] = useState(initialValue ?? '');
   const askedWorkload = scope.startsWith(WORKLOAD_PREFIX)
     ? scope.slice(WORKLOAD_PREFIX.length)
     : null;
@@ -266,6 +271,8 @@ export function AppRollbackSection({
   workloads,
   picked,
   wiring,
+  prefillValue = null,
+  onClearPrefill,
 }: {
   /** The found row's real `metadata.name` — never the page's address string split apart. */
   readonly registration: string;
@@ -274,6 +281,9 @@ export function AppRollbackSection({
   /** The workload pick this page asked with; `null` is the registration alone. */
   readonly picked: string | null;
   readonly wiring: AppRollbackWiring;
+  /** Optional explicit revision prefilled from History tab row action. */
+  readonly prefillValue?: string | null;
+  readonly onClearPrefill?: () => void;
 }): ReactNode {
   const [open, setOpen] = useState(false);
   // The pick is a usable choice only while the current facts still carry it. A pick the
@@ -281,21 +291,26 @@ export function AppRollbackSection({
   // simply is not there (WI-1107's restart rule).
   const held = picked !== null && workloads.some((ref) => ref.name === picked) ? picked : null;
   if (picked !== null && held === null) return null;
-  const close = (): void => setOpen(false);
+  const dialogOpen = open || prefillValue !== null;
+  const close = (): void => {
+    setOpen(false);
+    onClearPrefill?.();
+  };
   return (
-    <section style={{ display: 'grid', gap: 8 }}>
-      <h2 style={{ margin: 0, fontSize: 16 }}>Roll back</h2>
-      <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }}>
-        Ask for a rollback review — to the previous state, to a Git revision, or as one workload’s
-        image pin. Nothing rolls back from this page; the review names the change first.
-      </p>
-      <p style={{ margin: 0 }}>
-        <Button onClick={() => setOpen(true)}>Roll back…</Button>
-      </p>
-      {open && (
+    <>
+      <Button
+        size={28}
+        icon={ClockCounterClockwiseIcon}
+        onClick={() => setOpen(true)}
+        title="Ask for a rollback review to the previous state, a Git revision, or an image digest"
+      >
+        Roll back…
+      </Button>
+      {dialogOpen && (
         <AppRollbackDialog
           registration={registration}
           workloads={workloads}
+          initialValue={prefillValue ?? undefined}
           onReview={(ask) => {
             wiring.onReview(ask);
             close();
@@ -303,6 +318,6 @@ export function AppRollbackSection({
           onClose={close}
         />
       )}
-    </section>
+    </>
   );
 }

@@ -18,15 +18,18 @@
 // A claim with no `status.ready` reads `?`, never a measured false; the CLI's richer
 // not-Ready reason renders under the row when the claim's own condition carries one.
 import type { ReactNode } from 'react';
+import { Card } from '../../../components/Card';
+import { type DataColumn, DataTable, type SortState } from '../../../components/DataTable';
 import type { ClaimFacts } from '../../../ipc/generated/ClaimFacts';
 import type { ResourceClaimFact } from '../../../ipc/generated/ResourceClaimFact';
 import type { SecretRefFact } from '../../../ipc/generated/SecretRefFact';
+import type { ServiceFact } from '../../../ipc/generated/ServiceFact';
 import type { ServiceFacts } from '../../../ipc/generated/ServiceFacts';
 import type { WorkloadDetail } from '../../../ipc/generated/WorkloadDetail';
 
 const noteStyle = { margin: 0 } as const;
 const faintStyle = { margin: 0, color: 'var(--fg-faint)', fontSize: 12 } as const;
-const warnStyle = { margin: 0, color: 'var(--fg-warn, #b58900)' } as const;
+const warnStyle = { margin: 0, color: 'var(--warn)' } as const;
 
 /** The classified refusal as the caller's words: the kind the wire carries, nothing
  *  more — no stderr, no URL, no cluster text (the roll-up's rule B5). */
@@ -161,72 +164,95 @@ export const claimRemedyLines = (c: ResourceClaimFact, nowMs: number): ReactNode
 export const secretRefWords = (b: SecretRefFact): string =>
   `${b.env} ${b.secret}/${b.key} (${b.scope})`;
 
-/** One fact's three-state block: unavailable (`undefined`) vs measured-empty (`listed`
- *  with zero rows) vs refused (`failed`) vs the rows themselves — each its own words,
+const NO_SORT: SortState = { column: 'name', direction: 'ascending' };
+const KEEP_SORT = (): void => undefined;
+
+const SERVICE_COLUMNS: readonly DataColumn<ServiceFact>[] = [
+  { id: 'name', header: 'Name', cell: (s) => <span className="mono">{s.name}</span> },
+  { id: 'type', header: 'Type', cell: (s) => s.type },
+  {
+    id: 'clusterIp',
+    header: 'Cluster IP',
+    cell: (s) => <span className="mono">{s.clusterIp}</span>,
+  },
+  {
+    id: 'ports',
+    header: 'Ports',
+    cell: (s) => <span className="mono">{s.ports.length > 0 ? s.ports.join(', ') : '—'}</span>,
+  },
+];
+
+const CLAIM_COLUMNS: readonly DataColumn<ResourceClaimFact>[] = [
+  { id: 'name', header: 'Name', cell: (c) => <span className="mono">{c.name}</span> },
+  { id: 'provider', header: 'Provider', cell: (c) => c.provider ?? '—' },
+  { id: 'ready', header: 'Ready', cell: (c) => claimReadyCell(c.ready) },
+  { id: 'scheduled', header: 'Scheduled', cell: (c) => (c.scheduled ? 'true' : 'false') },
+  {
+    id: 'backing',
+    header: 'Backing',
+    cell: (c) => <span className="mono">{c.backing ?? '—'}</span>,
+  },
+  { id: 'size', header: 'Size', cell: (c) => <span className="mono">{c.size ?? '—'}</span> },
+  {
+    id: 'secret',
+    header: 'Secret',
+    cell: (c) => <span className="mono">{c.secretRef ?? '-'}</span>,
+  },
+];
+
+const SECRET_COLUMNS: readonly DataColumn<SecretRefFact>[] = [
+  { id: 'env', header: 'Variable', cell: (b) => <span className="mono">{b.env}</span> },
+  {
+    id: 'source',
+    header: 'Secret / Key',
+    cell: (b) => <span className="mono">{`${b.secret}/${b.key}`}</span>,
+  },
+  { id: 'scope', header: 'Scope', cell: (b) => b.scope },
+];
+
+/** One fact's three-state Card: unavailable (`undefined`) vs measured-empty (`listed`
+ *  with zero rows) vs refused (`failed`) vs the structured table — each its own words,
  *  never folded together. */
-function FactBlock({
+function ResourceCard({
   label,
+  count,
   fact,
   emptyWords,
   unavailableWords,
-  rowWords,
+  children,
 }: {
   label: string;
+  count?: number | undefined;
   fact: { kind: 'listed' | 'failed'; reason?: string } | null | undefined;
   emptyWords: string;
   unavailableWords: string;
-  rowWords: () => ReactNode[];
+  children: ReactNode;
 }): ReactNode {
-  if (fact === undefined || fact === null) {
-    return (
-      <p style={faintStyle} role="note">
-        {unavailableWords}
-      </p>
-    );
-  }
-  if (fact.kind === 'failed') {
-    return (
-      <p style={warnStyle} role="note">
-        {label}: {kindWords(fact.reason ?? 'unknown')} — the facts are unavailable.
-      </p>
-    );
-  }
-  const rows = rowWords();
-  if (rows.length === 0) {
-    return (
-      <p style={noteStyle} role="note">
-        {emptyWords}
-      </p>
-    );
-  }
-  const seenCounts = new Map<string, number>();
   return (
-    <ul style={{ display: 'grid', gap: 2, margin: 0, padding: 0, listStyle: 'none' }}>
-      {rows.map((line) => {
-        // Content-derived keys, unique even when two claims word the same remedy:
-        // the first occurrence keeps the bare line, the Nth gets an `#N` suffix —
-        // stable across re-renders, never the array index.
-        const text = String(line);
-        const seen = seenCounts.get(text) ?? 0;
-        seenCounts.set(text, seen + 1);
-        const key = seen === 0 ? text : `${text}#${seen}`;
-        return (
-          <li key={key} style={noteStyle}>
-            {line}
-          </li>
-        );
-      })}
-    </ul>
+    <Card title={label} note={count !== undefined ? String(count) : undefined}>
+      {fact === undefined || fact === null ? (
+        <p style={faintStyle} role="note">
+          {unavailableWords}
+        </p>
+      ) : fact.kind === 'failed' ? (
+        <p style={warnStyle} role="note">
+          {label}: {kindWords(fact.reason ?? 'unknown')} — the facts are unavailable.
+        </p>
+      ) : count === 0 ? (
+        <p style={noteStyle} role="note">
+          {emptyWords}
+        </p>
+      ) : (
+        children
+      )}
+    </Card>
   );
 }
 
-/** The selected workload's resources block (WI-1160), on the ordinary status screen:
- *  Services, the application's own ResourceClaims, and the CR's secret bindings, in
- *  the CLI's message order. Each block independently says which of the three answers
- *  it carries; a refusal of one never blanks the others, and a denied or missing CR
- *  never reads as "no secret bindings". The claims' under-row remedies — the not-Ready
- *  why, the firing advisories, the ACTIVE reconcile timeout — are the operator's
- *  actionable lines, the CLI's words, aged against the page's clock. */
+/** The selected workload's resources block (WI-1160), rendered as Cards + DataTables:
+ *  Services, ResourceClaims, and Secret bindings. Each block independently says which of
+ *  the three answers it carries; a refusal of one never blanks the others, and a denied
+ *  or missing CR never reads as "no secret bindings". */
 export function WorkloadResources({
   detail,
   now,
@@ -238,36 +264,69 @@ export function WorkloadResources({
   const claims: ClaimFacts | null | undefined = detail.claims;
   const secretRefs = detail.secretRefs;
   const ns = detail.workload.namespace ?? 'unknown';
+  const serviceRows = services?.kind === 'listed' ? services.services : [];
+  const claimRows = claims?.kind === 'listed' ? claims.claims : [];
+  const claimRemedies = claimRows.flatMap((c) => claimRemedyLines(c, now));
+  const seenCounts = new Map<string, number>();
+
   return (
-    <div style={{ display: 'grid', gap: 6 }}>
-      <FactBlock
+    <div style={{ display: 'grid', gap: 14 }}>
+      <ResourceCard
         label="Services"
+        count={services?.kind === 'listed' ? serviceRows.length : undefined}
         fact={services}
         emptyWords={`No services for this workload in ${ns} — the application's spec.expose may be omitted, so the operator renders none.`}
         unavailableWords="The read carried no services fact for this workload, so its Services are unavailable."
-        rowWords={() =>
-          services?.kind === 'listed'
-            ? services.services.map((s) => serviceWords(s.name, s.type, s.clusterIp, s.ports))
-            : []
-        }
-      />
-      <FactBlock
+      >
+        <DataTable<ServiceFact>
+          label="Services"
+          columns={SERVICE_COLUMNS}
+          rows={serviceRows}
+          rowKey={(s) => `${s.name}/${s.type}/${s.clusterIp}`}
+          sort={NO_SORT}
+          onSort={KEEP_SORT}
+          empty="No services listed."
+        />
+      </ResourceCard>
+
+      <ResourceCard
         label="Resource claims"
+        count={claims?.kind === 'listed' ? claimRows.length : undefined}
         fact={claims}
         emptyWords="No resource claims — the application declares no needs.* resources."
         unavailableWords="The read carried no claims fact for this workload, so its resource claims are unavailable."
-        rowWords={() => {
-          if (claims?.kind !== 'listed') return [];
-          const rows: ReactNode[] = [];
-          for (const c of claims.claims) {
-            rows.push(claimWords(c));
-            rows.push(...claimRemedyLines(c, now));
-          }
-          return rows;
-        }}
-      />
-      <FactBlock
+      >
+        <div style={{ display: 'grid', gap: 8 }}>
+          <DataTable<ResourceClaimFact>
+            label="Resource claims"
+            columns={CLAIM_COLUMNS}
+            rows={claimRows}
+            rowKey={(c) => `${c.name}/${c.provider ?? '?'}`}
+            sort={NO_SORT}
+            onSort={KEEP_SORT}
+            empty="No resource claims listed."
+          />
+          {claimRemedies.length > 0 && (
+            <ul style={{ display: 'grid', gap: 4, margin: 0, padding: 0, listStyle: 'none' }}>
+              {claimRemedies.map((line) => {
+                const text = String(line);
+                const seen = seenCounts.get(text) ?? 0;
+                seenCounts.set(text, seen + 1);
+                const key = seen === 0 ? text : `${text}#${seen}`;
+                return (
+                  <li key={key} style={noteStyle}>
+                    {line}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      </ResourceCard>
+
+      <ResourceCard
         label="Secret bindings"
+        count={secretRefs !== undefined && secretRefs !== null ? secretRefs.length : undefined}
         fact={
           // The bindings are only asked of a CR that was read; a missing or refused CR
           // (or an old answer without the field) is unavailable — NEVER "none".
@@ -275,8 +334,17 @@ export function WorkloadResources({
         }
         emptyWords="The application declares no secret bindings."
         unavailableWords="The CR's secret bindings are unavailable — the CR was missing or its read was refused, or the answer predates this fact."
-        rowWords={() => (secretRefs ?? []).map(secretRefWords)}
-      />
+      >
+        <DataTable<SecretRefFact>
+          label="Secret bindings"
+          columns={SECRET_COLUMNS}
+          rows={secretRefs ?? []}
+          rowKey={(b) => `${b.env}/${b.secret}/${b.key}/${b.scope}`}
+          sort={NO_SORT}
+          onSort={KEEP_SORT}
+          empty="No secret bindings listed."
+        />
+      </ResourceCard>
     </div>
   );
 }

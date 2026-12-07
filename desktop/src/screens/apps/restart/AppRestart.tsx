@@ -13,6 +13,7 @@
 // — no dead action is ever advertised.
 import type { ReactNode } from 'react';
 import { Button } from '../../../components/Button';
+import { ArrowClockwiseIcon } from '../../../components/icons';
 import type { WorkloadRef } from '../../../ipc/generated/WorkloadRef';
 
 /**
@@ -71,29 +72,31 @@ export function AppRestartSection({
   const single = workloads.length === 1;
   const askEvery = (): void => wiring.onReview({ registration, scope: { scope: 'every' } });
   return (
-    <section style={{ display: 'grid', gap: 8 }}>
-      <h2 style={{ margin: 0, fontSize: 16 }}>Restart</h2>
-      <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }}>
-        {chosen !== null
-          ? single
-            ? 'Ask for a restart review of this workload. Nothing restarts here — the review names the rollout first.'
-            : 'Ask for a restart review of this workload, or — deliberately — of every workload this registration deploys. Nothing restarts here; the review names the rollout first.'
-          : 'Ask for a restart review of every workload this registration deploys. Nothing restarts here — the review names the rollout first.'}
-      </p>
-      <p style={{ margin: 0, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-        {chosen !== null && (
-          <Button
-            onClick={() =>
-              wiring.onReview({ registration, scope: { scope: 'one', workload: chosen } })
-            }
-          >
-            Restart this workload…
-          </Button>
-        )}
-        {/* One bundle ask, except where it would duplicate the single workload's own ask:
-            a one-workload bundle picked by name has exactly one action. */}
-        {!(single && chosen !== null) && <Button onClick={askEvery}>Restart all workloads…</Button>}
-      </p>
-    </section>
+    <>
+      {chosen !== null && (
+        <Button
+          size={28}
+          icon={ArrowClockwiseIcon}
+          onClick={() =>
+            wiring.onReview({ registration, scope: { scope: 'one', workload: chosen } })
+          }
+          title="Ask for a restart review of this workload"
+        >
+          Restart this workload…
+        </Button>
+      )}
+      {/* One bundle ask, except where it would duplicate the single workload's own ask:
+          a one-workload bundle picked by name has exactly one action. */}
+      {!(single && chosen !== null) && (
+        <Button
+          size={28}
+          icon={ArrowClockwiseIcon}
+          onClick={askEvery}
+          title="Ask for a restart review of every workload in this registration"
+        >
+          Restart all workloads…
+        </Button>
+      )}
+    </>
   );
 }

@@ -101,6 +101,7 @@ describe('AppLogsPanel — the typed pod choice (WI-1166)', () => {
     const asks: RecordedAsk[] = [];
     const user = userEvent.setup();
     const view = render(<Harness pods={['web-aaa', 'web-bbb']} asks={asks} />);
+    await user.click(screen.getByRole('button', { name: 'Options' }));
     await user.selectOptions(screen.getByLabelText('Pod'), 'web-aaa');
     // The listing is lost (a refresh that denies or empties it); the choice stands.
     view.rerender(<Harness pods={[]} asks={asks} />);
@@ -109,10 +110,11 @@ describe('AppLogsPanel — the typed pod choice (WI-1166)', () => {
     expect(firstAsk(asks).form.pod).toBe('web-aaa');
   });
 
-  test('a discovered pod is still chosen from the list, and clearing the name asks all', async () => {
+  test('a discovered pod is still chosen from the list or chip, and clearing the name asks all', async () => {
     const asks: RecordedAsk[] = [];
     const user = userEvent.setup();
     render(<Harness pods={['web-aaa', 'web-bbb']} workloadPick="web" asks={asks} />);
+    await user.click(screen.getByRole('button', { name: 'Options' }));
     await user.selectOptions(screen.getByLabelText('Pod'), 'web-bbb');
     expect((screen.getByLabelText('Pod name') as HTMLInputElement).value).toBe('web-bbb');
     await user.click(screen.getByRole('button', { name: 'Read logs' }));

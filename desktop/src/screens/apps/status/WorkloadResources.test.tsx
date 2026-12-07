@@ -10,7 +10,7 @@
 // The unrelated-claim exclusion is the core read's own tested rule; the card renders
 // only what that read surfaced.
 import { describe, expect, test } from 'bun:test';
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import type { ClaimAdvisory } from '../../../ipc/generated/ClaimAdvisory';
 import type { KubeErrorKind } from '../../../ipc/generated/KubeErrorKind';
 import type { ResourceClaimFact } from '../../../ipc/generated/ResourceClaimFact';
@@ -177,7 +177,7 @@ describe('WorkloadResources words', () => {
 });
 
 describe('WorkloadResources card', () => {
-  test('the measured facts render as rows: services, claims, bindings', () => {
+  test('the measured facts render as structured tables: services, claims, bindings', () => {
     render(
       <WorkloadResources
         now={NOW}
@@ -188,21 +188,28 @@ describe('WorkloadResources card', () => {
         })}
       />,
     );
-    expect(screen.getByText('web LoadBalancer 10.0.0.9 8080/TCP, 9090/UDP')).toBeTruthy();
-    expect(screen.getByText('web-headless ClusterIP -')).toBeTruthy();
-    expect(
-      screen.getByText(
-        'web-db pg ready true scheduled true backing — size 5.0 GB / 10 GB (50%) secret web-db-conn',
-      ),
-    ).toBeTruthy();
-    // The absent verdict reads ?, and the richer why sits under the row.
-    expect(
-      screen.getByText('web-vol disk ready ? scheduled false backing — size — secret -'),
-    ).toBeTruthy();
+    const servicesTable = screen.getByRole('table', { name: 'Services' });
+    expect(within(servicesTable).getByText('web')).toBeTruthy();
+    expect(within(servicesTable).getByText('LoadBalancer')).toBeTruthy();
+    expect(within(servicesTable).getByText('10.0.0.9')).toBeTruthy();
+    expect(within(servicesTable).getByText('8080/TCP, 9090/UDP')).toBeTruthy();
+    expect(within(servicesTable).getByText('web-headless')).toBeTruthy();
+    expect(within(servicesTable).getByText('ClusterIP')).toBeTruthy();
+
+    const claimsTable = screen.getByRole('table', { name: 'Resource claims' });
+    expect(within(claimsTable).getByText('web-db')).toBeTruthy();
+    expect(within(claimsTable).getByText('5.0 GB / 10 GB (50%)')).toBeTruthy();
+    // The absent verdict reads ?, and the richer why sits under the table.
+    const notReadyRow = within(claimsTable).getByText('web-vol').closest('tr') as HTMLElement;
+    expect(within(notReadyRow).getByText('?')).toBeTruthy();
     expect(screen.getByText('web-vol — CapacityBound:')).toBeTruthy();
     expect(screen.getByText('waiting on vg capacity')).toBeTruthy();
-    expect(screen.getByText('DATABASE_URL web-db-conn/url (base)')).toBeTruthy();
-    expect(screen.getByText('STRIPE_KEY stripe/secret_key (prod)')).toBeTruthy();
+
+    const secretsTable = screen.getByRole('table', { name: 'Secret bindings' });
+    expect(within(secretsTable).getByText('DATABASE_URL')).toBeTruthy();
+    expect(within(secretsTable).getByText('web-db-conn/url')).toBeTruthy();
+    expect(within(secretsTable).getByText('STRIPE_KEY')).toBeTruthy();
+    expect(within(secretsTable).getByText('stripe/secret_key')).toBeTruthy();
   });
 
   test('a measured-empty list is the none fact, distinct from a refusal', () => {
@@ -238,7 +245,9 @@ describe('WorkloadResources card', () => {
       screen.getByText(/Resource claims: the cluster refused the read \(forbidden\)/),
     ).toBeTruthy();
     // The bindings came from the ALREADY-READ CR: they survive both refusals.
-    expect(screen.getByText('DATABASE_URL web-db-conn/url (base)')).toBeTruthy();
+    const secretsTable = screen.getByRole('table', { name: 'Secret bindings' });
+    expect(within(secretsTable).getByText('DATABASE_URL')).toBeTruthy();
+    expect(within(secretsTable).getByText('web-db-conn/url')).toBeTruthy();
     const body = document.body.textContent ?? '';
     expect(body).not.toContain('Error from server');
     expect(body).not.toContain('kubectl');

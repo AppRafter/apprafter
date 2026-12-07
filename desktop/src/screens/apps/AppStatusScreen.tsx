@@ -33,13 +33,19 @@
 // choices-before-review, Restart (WI-1107) its explicit workload/bundle asks, Rollback
 // (WI-1113) its revision-or-digest ask, and Unpin (WI-1122) its one-workload pin-review
 // ask, only on this Found body, from the read's own facts.
-import type { ReactNode } from 'react';
+import { type ReactNode, useState } from 'react';
+import { AlertCallout } from '../../components/AlertCallout';
 import { Button } from '../../components/Button';
+import { Card } from '../../components/Card';
 import { type DataColumn, DataTable, type SortState } from '../../components/DataTable';
-import { SpinnerGapIcon } from '../../components/icons';
+import { ArrowSquareOutIcon, SpinnerGapIcon, TerminalWindowIcon } from '../../components/icons';
+import { KeyValueGrid, type KeyValueItem } from '../../components/KeyValueGrid';
+import { Modal } from '../../components/Modal';
 import { PageHeader } from '../../components/PageHeader';
 import { StatePanel } from '../../components/StatePanel';
 import { StatusPill } from '../../components/StatusPill';
+import { type TabItem, Tabs } from '../../components/Tabs';
+import { Tag } from '../../components/Tag';
 import type { Tone } from '../../components/tone';
 import type { AppListRow } from '../../ipc/generated/AppListRow';
 import type { CrFacts } from '../../ipc/generated/CrFacts';
@@ -54,13 +60,12 @@ import type { RegistrationStatus } from '../../ipc/generated/RegistrationStatus'
 import type { SiblingFacts } from '../../ipc/generated/SiblingFacts';
 import type { TrackedResourceRow } from '../../ipc/generated/TrackedResourceRow';
 import type { UiError } from '../../ipc/generated/UiError';
-import type { WorkloadDetail } from '../../ipc/generated/WorkloadDetail';
 import type { WorkloadRef } from '../../ipc/generated/WorkloadRef';
 import { type AccessActions, AccessState, ReadErrorState } from '../access/AccessState';
 import type { AppLogsPanelWiring } from './AppLogsPanel';
 import { AppLogsPanel } from './AppLogsPanel';
 import type { AppOpenPanelWiring } from './AppOpenPanel';
-import { AppOpenPanel } from './AppOpenPanel';
+import { ActiveForwardStrip, AppOpenPanel } from './AppOpenPanel';
 import { envCell, healthTone, healthWords, UNMEASURED } from './AppsScreen';
 import { AppRemoveSection, type AppRemoveWiring } from './remove/AppRemove';
 import { AppRestartSection, type AppRestartWiring } from './restart/AppRestart';
@@ -75,7 +80,7 @@ import {
 } from './status/WorkloadDiagnostics';
 import { WorkloadOverview } from './status/WorkloadOverview';
 import { WorkloadResources } from './status/WorkloadResources';
-import { AppUnpinSection, type AppUnpinWiring } from './unpin/AppUnpin';
+import { AppUnpinAction, AppUnpinBanner, type AppUnpinWiring } from './unpin/AppUnpin';
 
 export { kubeWords } from './status/kubeWords';
 
@@ -207,7 +212,7 @@ const podColumns = (
       header: 'Config',
       cell: (pod) =>
         pod.configFreshness === 'old' ? (
-          <span style={{ color: 'var(--fg-warn, #b58900)' }}>{freshnessWords(pod)}</span>
+          <span style={{ color: 'var(--warn)' }}>{freshnessWords(pod)}</span>
         ) : (
           freshnessWords(pod)
         ),
@@ -224,36 +229,18 @@ const podColumns = (
             pod.name === null ? (
               <span style={{ color: 'var(--fg-faint)', fontSize: 12 }}>?</span>
             ) : (
-              <Button variant="ghost" onClick={() => onPodAsk(pod.name ?? '')}>
+              <Button
+                size={26}
+                variant="ghost"
+                icon={TerminalWindowIcon}
+                onClick={() => onPodAsk(pod.name ?? '')}
+              >
                 {`Logs ${pod.name}`}
               </Button>
             ),
         },
       ];
 };
-
-interface FactRow {
-  readonly fact: string;
-  readonly value: string;
-  readonly tone?: Tone;
-}
-
-const FACT_COLUMNS: readonly DataColumn<FactRow>[] = [
-  { id: 'fact', header: 'Fact', headerHidden: true, cell: (row) => row.fact },
-  {
-    id: 'value',
-    header: 'Value',
-    headerHidden: true,
-    cell: (row) =>
-      row.tone === undefined ? (
-        row.value
-      ) : (
-        <StatusPill tone={row.tone} dot size={20}>
-          {row.value}
-        </StatusPill>
-      ),
-  },
-];
 
 /** The sibling table's columns, as the section's opener makes them (WI-1161): each named
  *  row's registration cell is the exact ask that opens THAT registration on this page
@@ -448,10 +435,15 @@ function Conditions({ conditions }: { conditions: RegistrationConditions | undef
 }
 
 /** The last three deployments, newest first (WI-1157) — the CLI's `Recent revisions` tail
- *  as a table, each id/revision/deployed time the cluster's own words. Absent is an
- *  answer that carried no history facts; an empty array is Argo CD reporting the list and
- *  finding no deployments. */
-function RecentRevisions({ history }: { history: RegistrationHistoryEntry[] | undefined }) {
+ *  as a table, each id/revision/deployed time the cluster's own words. Clicking `Roll back`
+ *  opens the existing Rollback modal prefilled with that exact revision. */
+function RecentRevisions({
+  history,
+  onRollbackRevision,
+}: {
+  history: RegistrationHistoryEntry[] | undefined;
+  onRollbackRevision?: ((revision: string) => void) | undefined;
+}) {
   if (history === undefined) {
     return (
       <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
@@ -466,15 +458,49 @@ function RecentRevisions({ history }: { history: RegistrationHistoryEntry[] | un
       </p>
     );
   }
+  const baseColumns: readonly DataColumn<RegistrationHistoryEntry>[] = [
+    {
+      id: 'id',
+      header: 'Id',
+      cell: (e) => <span className="mono">{e.id === undefined ? UNMEASURED : `#${e.id}`}</span>,
+    },
+    {
+      id: 'revision',
+      header: 'Revision',
+      cell: (e) => <span className="mono">{e.revision ?? UNMEASURED}</span>,
+    },
+    {
+      id: 'deployed',
+      header: 'Deployed',
+      cell: (e) => <span className="mono">{e.deployedAt ?? UNMEASURED}</span>,
+    },
+  ];
+  const columns: readonly DataColumn<RegistrationHistoryEntry>[] =
+    onRollbackRevision === undefined
+      ? baseColumns
+      : [
+          ...baseColumns,
+          {
+            id: 'rollback',
+            header: 'Action',
+            align: 'end',
+            cell: (e) =>
+              e.revision === undefined || e.revision.trim() === '' ? null : (
+                <Button
+                  size={26}
+                  variant="ghost"
+                  onClick={() => onRollbackRevision(e.revision ?? '')}
+                >
+                  Roll back to this…
+                </Button>
+              ),
+          },
+        ];
   return (
-    <>
+    <div style={{ display: 'grid', gap: 8 }}>
       <DataTable<RegistrationHistoryEntry>
         label="Recent revisions"
-        columns={[
-          { id: 'id', header: 'Id', cell: (e) => (e.id === undefined ? UNMEASURED : `#${e.id}`) },
-          { id: 'revision', header: 'Revision', cell: (e) => e.revision ?? UNMEASURED },
-          { id: 'deployed', header: 'Deployed', cell: (e) => e.deployedAt ?? UNMEASURED },
-        ]}
+        columns={columns}
         rows={history}
         rowKey={(e) => `${e.id ?? '?'}/${e.revision ?? ''}/${e.deployedAt ?? ''}`}
         sort={NO_SORT}
@@ -482,10 +508,9 @@ function RecentRevisions({ history }: { history: RegistrationHistoryEntry[] | un
         empty="The read named no deployments."
       />
       <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
-        Newest first, at most three. The revision is what that deployment synced — a past row is not
-        a rollback offer; the Rollback section owns that ask.
+        Newest first, at most three. The revision is what that deployment synced.
       </p>
-    </>
+    </div>
   );
 }
 
@@ -529,9 +554,9 @@ function TrackedResources({ resources }: { resources: TrackedResourceRow[] | und
   );
 }
 
-/** The bundle's workloads, each with its own ask — the pick that changes the read's
- *  identity. The picked workload's ask is done: its button says so and does nothing. */
-function Workloads({
+/** Compact horizontal workload switcher strip shown whenever the bundle lists workloads.
+ *  Keeps accessible button names (`Read <name>` / `Selected: <name>`) unambiguous across tabs. */
+function WorkloadsBar({
   workloads,
   picked,
   onChooseWorkload,
@@ -540,33 +565,41 @@ function Workloads({
   picked: string | null;
   onChooseWorkload: (name: string) => void;
 }): ReactNode {
-  if (workloads.length === 0) {
-    return (
-      <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
-        No AppRafter workloads were reported for this registration, so there is nothing to pick: no
-        CR was read and no pods were asked for.
-      </p>
-    );
-  }
+  if (workloads.length === 0) return null;
   return (
-    <ul style={{ margin: 0, paddingLeft: 0, listStyle: 'none', display: 'grid', gap: 6 }}>
-      {workloads.map((ref) => {
-        const chosen = picked === ref.name;
-        return (
-          <li
-            key={`${ref.namespace ?? '?'}/${ref.name}`}
-            style={{ display: 'flex', gap: 8, alignItems: 'center' }}
-          >
-            <Button variant="ghost" disabled={chosen} onClick={() => onChooseWorkload(ref.name)}>
-              {chosen ? `Selected: ${ref.name}` : `Read ${ref.name}`}
-            </Button>
-            <span style={{ color: 'var(--fg-faint)', fontSize: 12 }}>
-              namespace {ref.namespace ?? 'unknown'}
-            </span>
-          </li>
-        );
-      })}
-    </ul>
+    <fieldset
+      className="app-workload-bar"
+      aria-label="Workloads of this registration"
+      style={{ margin: 0 }}
+    >
+      <div className="app-workload-chips">
+        <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--fg-faint)', fontWeight: 500 }}>
+          Workloads
+        </span>
+        {workloads.map((ref) => {
+          const chosen = picked === ref.name;
+          return (
+            <button
+              key={`${ref.namespace ?? '?'}/${ref.name}`}
+              type="button"
+              className="app-workload-chip"
+              aria-pressed={chosen}
+              aria-label={chosen ? `Selected: ${ref.name}` : `Read ${ref.name}`}
+              disabled={chosen}
+              title={`namespace ${ref.namespace ?? 'unknown'}`}
+              onClick={() => onChooseWorkload(ref.name)}
+            >
+              {ref.name}
+            </button>
+          );
+        })}
+      </div>
+      {picked !== null && (
+        <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--fg-faint)' }} className="mono">
+          {`ns: ${workloads.find((ref) => ref.name === picked)?.namespace ?? 'unknown'}`}
+        </span>
+      )}
+    </fieldset>
   );
 }
 
@@ -736,97 +769,23 @@ function Pods({
   );
 }
 
-/** The carried workload's facts: which workload, its CR (its diagnostics beside the
- *  pin and image facts, WI-1159), its pods — and the honest word where the bundle's
- *  only reported workload was read without an explicit pick. */
-function WorkloadRead({
-  detail,
-  picked,
-  bundleSize,
-  now,
-  onPodAsk,
-}: {
-  detail: WorkloadDetail;
-  picked: string | null;
-  bundleSize: number;
-  now: number;
-  onPodAsk: ((pod: string) => void) | undefined;
-}): ReactNode {
-  const suffix =
-    picked === null
-      ? bundleSize === 1
-        ? ' — the bundle’s only reported workload, read without an explicit pick'
-        : ' — read without an explicit pick'
-      : '';
-  return (
-    <section style={{ display: 'grid', gap: 10 }}>
-      <h2 style={{ margin: 0, fontSize: 16 }}>
-        Workload {detail.workload.name}
-        {suffix}
-      </h2>
-      <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }}>
-        namespace {detail.workload.namespace ?? 'unknown'}
-      </p>
-      <Cr cr={detail.cr} now={now} />
-      {detail.cr.cr === 'found' && (
-        <WorkloadDiagnostics diagnostics={detail.cr.diagnostics} now={now} />
-      )}
-      <Pods pods={detail.pods} now={now} onPodAsk={onPodAsk} />
-      <WorkloadResources detail={detail} now={now} />
-    </section>
-  );
-}
-
-/** The typed `selected` arm: what the read carried, or its typed why, or the honest
- *  nothing of a read that was not asked to descend. */
-function Selected({
-  selected,
-  picked,
-  bundleSize,
-  now,
-  onPodAsk,
-}: {
-  selected: RegistrationStatus['selected'];
-  picked: string | null;
-  bundleSize: number;
-  now: number;
-  onPodAsk: ((pod: string) => void) | undefined;
-}): ReactNode {
-  switch (selected.selected) {
-    case 'not_requested':
-      // The read was not asked to drill in: it claims nothing here.
-      return null;
-    case 'not_asked':
-      return <NoChildRead why={selected.why} />;
-    case 'read':
-      return (
-        <WorkloadRead
-          detail={selected.detail}
-          picked={picked}
-          bundleSize={bundleSize}
-          now={now}
-          onPodAsk={onPodAsk}
-        />
-      );
-    default: {
-      const rest: never = selected;
-      return rest;
-    }
-  }
-}
-
 /** Where a workload roll-up could exist and does not: the registration tracks no
  *  AppRafter workload (or has not synced once), so there is no child verdict to fold —
  *  said as the structural fact it is, never as an invented health word. */
 const NO_ROLLUP_WORDS = 'none — no tracked workload roll-up';
 
-/** The registration's whole typed answer: its facts, its siblings, its workloads, and the
- *  carried child read — each partial fact in its own place. The Logs section renders here
- *  alone: the registration was found, so `app logs` is usable (WI-1063). */
+type DetailTab = 'overview' | 'resources' | 'logs' | 'history';
+
+/** The registration's whole typed answer: header action bar, workload bar, 2x4 KeyValueGrid,
+ *  active port-forward / pin banners, and 4 underline tabs (`Overview & Pods`, `Resources`,
+ *  `Logs`, `History & Siblings`). */
 function Found({
+  registration,
   answer,
   picked,
   now,
+  readOnly,
+  liveControl,
   onChooseWorkload,
   onOpenRegistration,
   logs,
@@ -836,9 +795,12 @@ function Found({
   rollback,
   unpin,
 }: {
+  registration: string;
   answer: RegistrationStatus;
   picked: string | null;
   now: number;
+  readOnly: boolean;
+  liveControl: ReactNode;
   onChooseWorkload: (name: string) => void;
   onOpenRegistration: (registration: string) => void;
   logs: AppLogsPanelWiring | undefined;
@@ -848,15 +810,13 @@ function Found({
   rollback: AppRollbackWiring | undefined;
   unpin: AppUnpinWiring | undefined;
 }): ReactNode {
+  const [tab, setTab] = useState<DetailTab>('overview');
+  const [openModal, setOpenModal] = useState(false);
+  const [rollbackPrefill, setRollbackPrefill] = useState<string | null>(null);
   const { row, application, workloads, siblings, selected } = answer;
   // The registration's OWN Argo CD verdict, with honest fallbacks only, in order: the
-  // answer's own fact (WI-1157); then the ROW's own verdict (WI-1161 — the same listed
-  // fact, where an answer carried the row but predates the status field); then — and
-  // only for an answer predating BOTH — a Health::Registration row, where the old fold
-  // DID fall back to `status.health.status`, so that arm's value is the own verdict BY
-  // CONSTRUCTION and is safely distinguishable from a roll-up (a Bundle arm is never
-  // used: the children's fold is not the registration's verdict, and a mid-rollout
-  // bundle can disagree with its parent).
+  // answer's own fact (WI-1157); then the ROW's own verdict (WI-1161); then — and only
+  // for an answer predating BOTH — a Health::Registration row.
   const argoHealth =
     answer.argoHealth ??
     row.argoHealth ??
@@ -867,151 +827,195 @@ function Found({
           .map((pod) => pod.name)
           .filter((name): name is string => name !== null)
       : [];
-  const facts: FactRow[] = [
-    { fact: 'Registration', value: row.name ?? '?' },
-    { fact: 'Environment', value: envCell(row) },
-    { fact: 'Namespace', value: row.destinationNamespace ?? '?' },
-    // WI-1157: the AppProject the exact read enforced and the source directory Argo CD
-    // renders from — both from the same GET, both absent-able (an old answer or an
-    // unwritten spec field is the unmeasured marker, never a made-up default).
-    { fact: 'Project', value: answer.project ?? UNMEASURED },
-    { fact: 'Source path', value: answer.sourcePath ?? UNMEASURED },
-    { fact: 'Workloads', value: row.workloads === null ? UNMEASURED : String(row.workloads) },
-    { fact: 'Repo', value: row.repo ?? UNMEASURED },
-    { fact: 'Sync', value: row.sync ?? 'Unknown' },
-    // WI-1120: the two revisions the readback keeps apart — what the registration
-    // requests, and what Argo CD last synced. Absent is UNMEASURED, never the other
-    // field, and neither row reads as a deployment verdict.
-    { fact: 'Requested Git revision', value: answer.targetRevision ?? UNMEASURED },
-    { fact: 'Synced revision', value: answer.syncRevision ?? UNMEASURED },
+
+  const summaryItems: KeyValueItem[] = [
     {
-      // WI-1157: the registration's OWN Argo CD verdict (`status.health.status`), held
-      // beside the workload fold below. An answer predating the fact, or a registration
-      // Argo CD has not health-checked, shows UNMEASURED — except on a Health::Registration
-      // row, where the old single fact IS the registration's own verdict by construction
-      // (the fold fell back to it), so it stays visible rather than going dark.
-      fact: 'Argo CD health',
-      value: argoHealth ?? UNMEASURED,
-      ...(argoHealth !== null && { tone: healthWordTone(argoHealth) }),
+      key: 'argoHealth',
+      label: 'Argo CD health',
+      value:
+        argoHealth === null ? (
+          UNMEASURED
+        ) : (
+          <StatusPill tone={healthWordTone(argoHealth)} dot size={20}>
+            {argoHealth}
+          </StatusPill>
+        ),
     },
     {
-      // WI-1157: the child-health roll-up, named as its own row. Where the bundle fold
-      // answered, its words are the list's own projection; where no fold exists (no
-      // tracked AppRafter workload), that structural fact is said — never folded into
-      // the Argo CD row above.
-      fact: 'Workload health',
-      value: row.health.source === 'bundle' ? healthWords(row.health) : NO_ROLLUP_WORDS,
-      ...(row.health.source === 'bundle' && { tone: healthTone(row.health) }),
+      key: 'workloadHealth',
+      label: 'Workload health',
+      value:
+        row.health.source === 'bundle' ? (
+          <StatusPill tone={healthTone(row.health)} dot size={20}>
+            {healthWords(row.health)}
+          </StatusPill>
+        ) : (
+          NO_ROLLUP_WORDS
+        ),
+    },
+    { key: 'env', label: 'Environment', value: envCell(row), mono: true },
+    {
+      key: 'namespace',
+      label: 'Namespace',
+      value: row.destinationNamespace ?? '?',
+      mono: true,
+    },
+    { key: 'project', label: 'Project', value: answer.project ?? UNMEASURED, mono: true },
+    {
+      key: 'repo',
+      label: 'Repo',
+      value: row.repo ?? UNMEASURED,
+      mono: true,
+      ...(row.repo !== null && { title: row.repo }),
     },
     {
-      fact: 'Application label',
-      value: application ?? 'none — a legacy registration (no application label)',
+      key: 'targetRev',
+      label: 'Requested Git revision',
+      value: answer.targetRevision ?? UNMEASURED,
+      mono: true,
+      ...(answer.targetRevision != null && { title: answer.targetRevision }),
+    },
+    {
+      key: 'syncRev',
+      label: 'Synced revision',
+      value: answer.syncRevision ?? UNMEASURED,
+      mono: true,
+      ...(answer.syncRevision != null && { title: answer.syncRevision }),
     },
   ];
+
+  const metaItems: KeyValueItem[] = [
+    { key: 'reg', label: 'Registration', value: row.name ?? '?', mono: true },
+    { key: 'sync', label: 'Sync', value: row.sync ?? 'Unknown' },
+    {
+      key: 'workloads',
+      label: 'Workloads',
+      value: row.workloads === null ? UNMEASURED : String(row.workloads),
+      mono: true,
+    },
+    {
+      key: 'sourcePath',
+      label: 'Source path',
+      value: answer.sourcePath ?? UNMEASURED,
+      mono: true,
+    },
+    {
+      key: 'appLabel',
+      label: 'Application label',
+      value: application ?? 'none — a legacy registration (no application label)',
+      mono: application !== null,
+      span: 2,
+    },
+  ];
+
+  const tabItems: readonly TabItem<DetailTab>[] = [
+    { id: 'overview', label: 'Overview & Pods' },
+    { id: 'resources', label: 'Resources' },
+    { id: 'logs', label: 'Logs' },
+    {
+      id: 'history',
+      label: 'History & Siblings',
+      ...(siblings.siblings === 'listed' && { count: siblings.rows.length }),
+    },
+  ];
+
+  const handlePodLogs =
+    logs === undefined
+      ? undefined
+      : (pod: string) => {
+          setTab('logs');
+          logs.onAsk(false, pod);
+        };
+
   return (
-    <div style={{ display: 'grid', gap: 18 }}>
-      <DataTable<FactRow>
+    <div style={{ display: 'grid', gap: 14 }}>
+      <header className="app-detail-head">
+        <div className="app-detail-titles">
+          <div className="app-detail-title-row">
+            <h1 className="app-detail-title" tabIndex={-1}>
+              {row.name ?? registration}
+            </h1>
+            {argoHealth !== null && (
+              <StatusPill tone={healthWordTone(argoHealth)} dot size={22}>
+                {argoHealth}
+              </StatusPill>
+            )}
+            <StatusPill
+              tone={row.sync === 'Synced' ? 'ok' : row.sync === 'OutOfSync' ? 'warn' : 'neutral'}
+              size={22}
+            >
+              {row.sync ?? 'Unknown'}
+            </StatusPill>
+            <Tag variant="chip" mono>
+              {envCell(row)}
+            </Tag>
+            {readOnly && <Tag variant="outline">Read-only</Tag>}
+          </div>
+          <div className="app-detail-meta">
+            <span>
+              Requested Git revision vs synced revision — kept separate; neither proves the other.
+            </span>
+          </div>
+        </div>
+        <div className="app-detail-actions">
+          {open !== undefined && (
+            <Button size={28} icon={ArrowSquareOutIcon} onClick={() => setOpenModal(true)}>
+              Open…
+            </Button>
+          )}
+          {restart !== undefined && row.name !== null && (
+            <AppRestartSection
+              registration={row.name}
+              workloads={workloads}
+              picked={picked}
+              wiring={restart}
+            />
+          )}
+          {rollback !== undefined && row.name !== null && (
+            <AppRollbackSection
+              registration={row.name}
+              workloads={workloads}
+              picked={picked}
+              wiring={rollback}
+              prefillValue={rollbackPrefill}
+              onClearPrefill={() => setRollbackPrefill(null)}
+            />
+          )}
+          {unpin !== undefined && row.name !== null && (
+            <AppUnpinAction
+              registration={row.name}
+              workloads={workloads}
+              picked={picked}
+              selected={selected}
+              wiring={unpin}
+            />
+          )}
+          {remove !== undefined && row.name !== null && (
+            <AppRemoveSection
+              key={`${row.name}/${application ?? ''}`}
+              registration={row.name}
+              application={application}
+              wiring={remove}
+            />
+          )}
+          {liveControl}
+        </div>
+      </header>
+
+      <WorkloadsBar workloads={workloads} picked={picked} onChooseWorkload={onChooseWorkload} />
+
+      <KeyValueGrid
         label={`Registration facts of ${row.name ?? 'the registration'}`}
-        columns={FACT_COLUMNS}
-        rows={facts}
-        rowKey={(entry) => entry.fact}
-        sort={NO_SORT}
-        onSort={keepSort}
-        empty="The read named no facts."
+        columns={4}
+        items={summaryItems}
       />
-      <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
-        The requested Git revision is what this registration asks for; the synced revision is what
-        Argo CD last applied. Neither proves the other.
-      </p>
-      {/* WI-1157: the registration's own Argo CD diagnostics, each in its own section —
-          conditions keep their line structure (the remedy is lines, not a paragraph), the
-          history is the newest three, and the tracked resources are the rows `--resources`
-          prints. Absent and measured-empty stay two different facts in all three. */}
-      <section style={{ display: 'grid', gap: 8 }}>
-        <h2 style={{ margin: 0, fontSize: 16 }}>Argo CD conditions</h2>
-        <Conditions conditions={answer.conditions} />
-      </section>
-      <section style={{ display: 'grid', gap: 8 }}>
-        <h2 style={{ margin: 0, fontSize: 16 }}>Recent revisions</h2>
-        <RecentRevisions history={answer.history} />
-      </section>
-      <section style={{ display: 'grid', gap: 8 }}>
-        <h2 style={{ margin: 0, fontSize: 16 }}>Tracked resources</h2>
-        <TrackedResources resources={answer.resources} />
-      </section>
-      <section style={{ display: 'grid', gap: 8 }}>
-        <h2 style={{ margin: 0, fontSize: 16 }}>Workloads of this registration</h2>
-        <Workloads workloads={workloads} picked={picked} onChooseWorkload={onChooseWorkload} />
-      </section>
-      {/* WI-1161: the bundle overview — the whole-bundle table `app status` prints, from
-          the read's own two namespace-scoped bulk reads (a whole-bundle ask only). Each
-          row's name is the exact drill-in ask; the picked workload's row says so. */}
-      <section style={{ display: 'grid', gap: 8 }}>
-        <h2 style={{ margin: 0, fontSize: 16 }}>Workload overview</h2>
-        <WorkloadOverview
-          bundle={answer.bundle}
-          picked={picked}
-          onChooseWorkload={onChooseWorkload}
-        />
-      </section>
-      <section style={{ display: 'grid', gap: 8 }}>
-        <h2 style={{ margin: 0, fontSize: 16 }}>Sibling registrations</h2>
-        <Siblings siblings={siblings} onOpenRegistration={onOpenRegistration} />
-      </section>
-      <section style={{ display: 'grid', gap: 8 }}>
-        <h2 style={{ margin: 0, fontSize: 16 }}>Workload read</h2>
-        <Selected
-          selected={selected}
-          picked={picked}
-          bundleSize={workloads.length}
-          now={now}
-          onPodAsk={logs === undefined ? undefined : (pod) => logs.onAsk(false, pod)}
-        />
-      </section>
-      {logs !== undefined && (
-        <section style={{ display: 'grid', gap: 8 }}>
-          <h2 style={{ margin: 0, fontSize: 16 }}>Logs</h2>
-          <AppLogsPanel {...logs} pods={podNames} workloadPick={picked} />
-        </section>
+
+      {open !== undefined && !openModal && open.state.status !== 'idle' && (
+        <ActiveForwardStrip open={open} onDetails={() => setOpenModal(true)} />
       )}
-      {open !== undefined && (
-        <section style={{ display: 'grid', gap: 8 }}>
-          <h2 style={{ margin: 0, fontSize: 16 }}>Open</h2>
-          <AppOpenPanel {...open} />
-        </section>
-      )}
-      {/* Restart asks exactly what the read's own facts name (WI-1107): the row's real
-          metadata.name is the registration, the pick's own ask only while the read's bundle
-          still carries it, and the whole-bundle ask only as its own deliberate button. */}
-      {restart !== undefined && row.name !== null && (
-        <AppRestartSection
-          registration={row.name}
-          workloads={workloads}
-          picked={picked}
-          wiring={restart}
-        />
-      )}
-      {/* Rollback asks exactly what the read's own facts name (WI-1113): the row's real
-          metadata.name is the registration, the bundle's reported workloads are the only
-          child selections offered, and a stale pick hides the section rather than widening.
-          Unlike Restart, the section stands even where no workloads are reported: an
-          explicit whole-registration Git revision needs no workload inventory, and the
-          dialog never claims a zero count for an inventory it does not know. */}
-      {rollback !== undefined && row.name !== null && (
-        <AppRollbackSection
-          registration={row.name}
-          workloads={workloads}
-          picked={picked}
-          wiring={rollback}
-        />
-      )}
-      {/* Unpin asks for exactly one workload's read-only pin review (WI-1122): the row's
-          real metadata.name is the registration, the subject is the page's own pick only
-          while the read's bundle still carries that name exactly once — a stale or
-          duplicated pick hides the section rather than widening — else a sole placed
-          workload, offered by name. A measured no-pin offers no ask at all. */}
+
       {unpin !== undefined && row.name !== null && (
-        <AppUnpinSection
+        <AppUnpinBanner
           registration={row.name}
           workloads={workloads}
           picked={picked}
@@ -1019,17 +1023,129 @@ function Found({
           wiring={unpin}
         />
       )}
-      {/* Remove is the last section and only where the read's own facts name a registration:
-          the row's real metadata.name is the exact target, and the read's own application
-          label — never a hyphen split, never the workload pick — is the only group offered
-          (WI-1098). */}
-      {remove !== undefined && row.name !== null && (
-        <AppRemoveSection
-          key={`${row.name}/${application ?? ''}`}
-          registration={row.name}
-          application={application}
-          wiring={remove}
-        />
+
+      {readOnly && (
+        <AlertCallout tone="info" title="Read-only registration">
+          <p>
+            Read-only: this registration is outside the default visibility the existing operations
+            verify (apprafter-managed, AppProject &apos;apps&apos;), so it has no Logs, Open,
+            Remove, Restart, Rollback or Unpin sections here. The facts below are still this
+            registration&apos;s own read, exactly as the cluster answered.
+          </p>
+        </AlertCallout>
+      )}
+
+      <Tabs<DetailTab>
+        ariaLabel="Application sections"
+        value={tab}
+        items={tabItems}
+        onChange={setTab}
+      />
+
+      <div
+        className="tab-panel"
+        role="tabpanel"
+        aria-label={tabItems.find((t) => t.id === tab)?.label}
+      >
+        {tab === 'overview' && (
+          <div className="app-split-cols">
+            <div className="app-panel-stack">
+              <WorkloadOverview
+                bundle={answer.bundle}
+                picked={picked}
+                onChooseWorkload={onChooseWorkload}
+              />
+              {selected.selected === 'not_asked' && <NoChildRead why={selected.why} />}
+              {selected.selected === 'read' && (
+                <Card
+                  title={`Workload ${selected.detail.workload.name}`}
+                  note={
+                    picked === null
+                      ? workloads.length === 1
+                        ? 'the bundle’s only reported workload, read without an explicit pick'
+                        : 'read without an explicit pick'
+                      : `namespace ${selected.detail.workload.namespace ?? 'unknown'}`
+                  }
+                >
+                  <Pods pods={selected.detail.pods} now={now} onPodAsk={handlePodLogs} />
+                </Card>
+              )}
+            </div>
+            <div className="app-panel-stack">
+              {selected.selected === 'read' && (
+                <>
+                  <Card title={`Workload CR (${selected.detail.workload.name})`}>
+                    <Cr cr={selected.detail.cr} now={now} />
+                  </Card>
+                  {selected.detail.cr.cr === 'found' && (
+                    <WorkloadDiagnostics diagnostics={selected.detail.cr.diagnostics} now={now} />
+                  )}
+                </>
+              )}
+              <Card title="Argo CD conditions">
+                <Conditions conditions={answer.conditions} />
+              </Card>
+            </div>
+          </div>
+        )}
+
+        {tab === 'resources' && (
+          <div className="app-panel-stack">
+            {selected.selected === 'not_asked' && <NoChildRead why={selected.why} />}
+            {selected.selected === 'read' && (
+              <WorkloadResources detail={selected.detail} now={now} />
+            )}
+            <Card title="Tracked resources">
+              <TrackedResources resources={answer.resources} />
+            </Card>
+          </div>
+        )}
+
+        {tab === 'logs' &&
+          (logs !== undefined ? (
+            <AppLogsPanel {...logs} pods={podNames} workloadPick={picked} />
+          ) : (
+            <AlertCallout tone="info" title="Logs unavailable">
+              <p>Logs are available only on actionable apprafter-managed registrations.</p>
+            </AlertCallout>
+          ))}
+
+        {tab === 'history' && (
+          <div className="app-split-cols">
+            <div className="app-panel-stack">
+              <Card title="Recent revisions">
+                <RecentRevisions
+                  history={answer.history}
+                  onRollbackRevision={
+                    rollback !== undefined && row.name !== null
+                      ? (rev) => setRollbackPrefill(rev)
+                      : undefined
+                  }
+                />
+              </Card>
+            </div>
+            <div className="app-panel-stack">
+              <Card title="Sibling registrations">
+                <Siblings siblings={siblings} onOpenRegistration={onOpenRegistration} />
+              </Card>
+              <Card title="Argo CD metadata">
+                <KeyValueGrid columns={2} items={metaItems} />
+              </Card>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {open !== undefined && openModal && (
+        <Modal
+          title={`Open ${row.name ?? registration}`}
+          sub="Port-forward a workload Service to localhost."
+          icon={ArrowSquareOutIcon}
+          width={540}
+          onClose={() => setOpenModal(false)}
+        >
+          <AppOpenPanel {...open} />
+        </Modal>
       )}
     </div>
   );
@@ -1040,8 +1156,6 @@ function Body(props: AppStatusScreenProps): ReactNode {
   const { target, now, lastContact, actions, read, fetching, polling, refreshOpen, registration } =
     props;
   if (read.status === 'pending') {
-    // Truly idle and never read, with a refresh that could start one: the shared invite,
-    // not a permanent spinner. Any in-flight read keeps the reading panel.
     if (!fetching && !polling && refreshOpen) {
       return (
         <StatePanel
@@ -1065,8 +1179,6 @@ function Body(props: AppStatusScreenProps): ReactNode {
     );
   }
   const { value } = read;
-  // The reach alone decides access (B78): a non-reached cluster shows its own state and no
-  // facts, whatever the read may have carried — "could not read" is never "no registration".
   if (value.reach.status !== 'reached') {
     return (
       <AccessState
@@ -1079,7 +1191,6 @@ function Body(props: AppStatusScreenProps): ReactNode {
     );
   }
   if (value.report === null) {
-    // A reached read that answers no report is an honest gap, never a no-match claim.
     return (
       <StatePanel
         tone="neutral"
@@ -1092,14 +1203,16 @@ function Body(props: AppStatusScreenProps): ReactNode {
   if (answer.registration === 'missing') {
     return <Missing registration={registration} />;
   }
-  // The read-only page declines every wiring (WI-1158): no section the operations'
-  // exact checks would refuse, whatever the host passed.
   const readOnly = props.readOnly ?? false;
   return (
     <Found
+      key={registration}
+      registration={registration}
       answer={answer.status}
       picked={props.workload}
       now={now}
+      readOnly={readOnly}
+      liveControl={props.liveControl}
       onChooseWorkload={props.onChooseWorkload}
       onOpenRegistration={props.onOpenRegistration}
       logs={readOnly ? undefined : props.logs}
@@ -1144,40 +1257,35 @@ function ActiveForward({ open }: { open: AppOpenPanelWiring }): ReactNode {
 }
 
 export function AppStatusScreen(props: AppStatusScreenProps): ReactNode {
-  // The one fact that decides whether the Open section exists: the body says Found. Any
-  // other body keeps the owned forward's Stop reachable, once above the body.
   const foundShown =
     props.read.status === 'ready' &&
     props.read.value.reach.status === 'reached' &&
     props.read.value.report !== null &&
     props.read.value.report.registration !== 'missing';
-  // The explicit read-only state (WI-1158): the answer's own eligibility fact said this
-  // registration is outside the default visibility the operations verify, so no write
-  // or stream section is advertised — even if a wiring arrived, the page declines it.
-  const readOnly = props.readOnly ?? false;
-  const note = readOnly ? (
-    <p role="note" style={{ margin: '12px 0 0', color: 'var(--fg-faint)', fontSize: 12 }}>
-      Read-only: this registration is outside the default visibility the existing operations verify
-      (apprafter-managed, AppProject 'apps'), so it has no Logs, Open, Remove, Restart, Rollback or
-      Unpin sections here. The facts below are still this registration's own read, exactly as the
-      cluster answered.
-    </p>
-  ) : undefined;
   return (
-    <div className="page">
-      {/* The visible back action is the page's own: it returns to the list on the same target. */}
-      <p style={{ margin: '0 0 4px' }}>
-        <Button variant="ghost" onClick={props.onBack}>
-          Back to applications
-        </Button>
-      </p>
-      <PageHeader
-        title={props.registration}
-        size={22}
-        sub="One registration's own status — the read `app status` answers for exactly this name and workload pick."
-        actions={props.liveControl}
-      />
-      {note}
+    <div className="page app-detail-page">
+      <nav className="breadcrumb-nav" aria-label="Breadcrumb">
+        <button
+          type="button"
+          className="breadcrumb-btn"
+          aria-label="Back to applications"
+          onClick={props.onBack}
+        >
+          Applications
+        </button>
+        <span className="breadcrumb-sep" aria-hidden="true">
+          /
+        </span>
+        <span className="breadcrumb-current">{props.registration}</span>
+      </nav>
+      {!foundShown && (
+        <PageHeader
+          title={props.registration}
+          size={22}
+          sub="Application registration status"
+          actions={props.liveControl}
+        />
+      )}
       {!foundShown && props.open !== undefined && <ActiveForward open={props.open} />}
       <Body {...props} />
     </div>

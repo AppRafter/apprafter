@@ -249,9 +249,9 @@ describe('the Applications drill-in in the actual App (WI-1058)', () => {
     await user.click(screen.getByRole('button', { name: 'api-prod' }));
     expect(await screen.findByRole('heading', { level: 1, name: 'api-prod' })).toBeDefined();
     await settleIpc();
-    const facts = await screen.findByRole('table', { name: 'Registration facts of api-prod' });
+    const facts = await screen.findByLabelText('Registration facts of api-prod');
     // A fact unique to api-prod's own row: its repo, as the projection renders it.
-    expect(within(facts).getByRole('cell', { name: 'ssh://git.example/acme/api' })).toBeDefined();
+    expect(within(facts).getByText('ssh://git.example/acme/api')).toBeDefined();
     expect(screen.queryByRole('table', { name: 'Pods' })).toBeNull();
     // The same registration, a first pick: pods arrive. Then a second pick: a new identity
     // whose honest empty never shows the first pick's pods.
@@ -374,6 +374,7 @@ describe('the application logs in the actual App (WI-1063)', () => {
     expect(count('op_cancel')).toBe(0);
     // A second ask supersedes the first: the new identity's lines only, and the old ask's
     // operation is given up exactly once (it had ended, so it is discarded, not cancelled).
+    await user.click(screen.getByRole('button', { name: 'Options' }));
     await user.selectOptions(screen.getByRole('combobox', { name: 'Pod' }), 'api-9zr4');
     await user.click(screen.getByRole('button', { name: 'Read logs' }));
     await until('the second ask rides the wire', () => count('op_start_app_logs') === 2);
@@ -403,6 +404,8 @@ describe('the application logs in the actual App (WI-1063)', () => {
     await openTab(user, 'prod-eu');
     await setVisible(true);
     await openPods(user, 'api-prod', 'api');
+    await user.click(screen.getByRole('tab', { name: 'Logs' }));
+    await user.click(screen.getByRole('button', { name: 'Options' }));
     await user.type(screen.getByLabelText('Tail'), '0');
     await user.click(screen.getByRole('button', { name: 'Read logs' }));
     await until('the zero-tail ask rides the wire', () => count('op_start_app_logs') === 1);
@@ -419,6 +422,7 @@ describe('the application logs in the actual App (WI-1063)', () => {
     await openTab(user, 'prod-eu');
     await setVisible(true);
     await openPods(user, 'api-prod', 'api');
+    await user.click(screen.getByRole('tab', { name: 'Logs' }));
     await user.click(screen.getByRole('button', { name: 'Follow' }));
     await until('the follow ask rides the wire', () => count('op_start_app_logs') === 1);
     expect(calls.find((entry) => entry.cmd === 'op_start_app_logs')?.args?.follow).toBe(true);
@@ -464,6 +468,7 @@ describe('the application logs in the actual App (WI-1063)', () => {
     await user.click(screen.getByRole('button', { name: 'Applications' }));
     await user.click(await screen.findByRole('button', { name: 'docs-prod' }));
     expect(await screen.findByRole('heading', { level: 1, name: 'docs-prod' })).toBeDefined();
+    await user.click(screen.getByRole('tab', { name: 'Logs' }));
     await user.click(screen.getByRole('button', { name: 'Read logs' }));
     expect(await screen.findByRole('heading', { name: 'No log stream was started' })).toBeDefined();
     expect(screen.getByText(/nothing answers for this registration/)).toBeDefined();
@@ -477,6 +482,7 @@ describe('the application logs in the actual App (WI-1063)', () => {
     await openTab(user, 'prod-eu');
     await setVisible(true);
     await openPods(user, 'api-prod', 'api');
+    await user.click(screen.getByRole('tab', { name: 'Logs' }));
     await user.click(screen.getByRole('button', { name: 'Follow' }));
     await until('the follow ask rides the wire', () => count('op_start_app_logs') === 1);
     const id = Number(mockD5().trace.find((entry) => entry.kind === 'app-logs-start')?.id);
@@ -492,6 +498,7 @@ describe('the application logs in the actual App (WI-1063)', () => {
     await openTab(user, 'prod-eu');
     await setVisible(true);
     await openPods(user, 'api-prod', 'api');
+    await user.click(screen.getByRole('tab', { name: 'Logs' }));
     await user.click(screen.getByRole('button', { name: 'Follow' }));
     await until('the follow ask rides the wire', () => count('op_start_app_logs') === 1);
     const id = Number(mockD5().trace.find((entry) => entry.kind === 'app-logs-start')?.id);
@@ -504,6 +511,7 @@ describe('the application logs in the actual App (WI-1063)', () => {
     await user.click(await screen.findByRole('button', { name: 'api-prod' }));
     await user.click(await screen.findByRole('button', { name: 'Read api-worker' }));
     await screen.findByRole('table', { name: 'Pods' });
+    await user.click(screen.getByRole('tab', { name: 'Logs' }));
     expect(await screen.findByRole('combobox', { name: 'Pod' })).toBeDefined();
     expect(screen.getByRole('option', { name: 'All pods in api-worker' })).toBeDefined();
     await user.click(screen.getByRole('button', { name: 'Read logs' }));
@@ -551,6 +559,7 @@ describe('the application logs in the actual App (WI-1063)', () => {
       }
       return invoke(cmd, args, options);
     };
+    await user.click(screen.getByRole('tab', { name: 'Logs' }));
     await user.click(screen.getByRole('button', { name: 'Follow' }));
     await until('the held ask rides the wire', () => count('op_start_app_logs') === 1);
     const id = Number(mockD5().trace.find((entry) => entry.kind === 'app-logs-start')?.id);
@@ -574,6 +583,7 @@ describe('the application logs in the actual App (WI-1063)', () => {
     await openTab(user, 'prod-eu');
     await setVisible(true);
     await openPods(user, 'api-prod', 'api');
+    await user.click(screen.getByRole('tab', { name: 'Logs' }));
     await user.click(screen.getByRole('button', { name: 'Follow' }));
     await until('the follow ask rides the wire', () => count('op_start_app_logs') === 1);
     const id = Number(mockD5().trace.find((entry) => entry.kind === 'app-logs-start')?.id);
@@ -595,9 +605,11 @@ async function openForOpen(
   await user.click(screen.getByRole('button', { name: 'Applications' }));
   await user.click(await screen.findByRole('button', { name: registration }));
   expect(await screen.findByRole('heading', { level: 1, name: registration })).toBeDefined();
-  if (pick === null) return;
-  await user.click(await screen.findByRole('button', { name: `Read ${pick}` }));
-  await screen.findByRole('table', { name: 'Pods' });
+  if (pick !== null) {
+    await user.click(await screen.findByRole('button', { name: `Read ${pick}` }));
+    await screen.findByRole('table', { name: 'Pods' });
+  }
+  await user.click(await screen.findByRole('button', { name: 'Open…' }));
 }
 
 describe('the application open in the actual App (WI-1068)', () => {
@@ -725,7 +737,8 @@ describe('the application open in the actual App (WI-1068)', () => {
     ).toEqual([String(mockD5().trace.find((entry) => entry.kind === 'app-open-start')?.id)]);
     await user.click(screen.getByRole('button', { name: 'Stop' }));
     await settleIpc();
-    // A pick change retires the whole section: the shown refusal and its Continue go with it.
+    // Close the modal and switch workload pick: the shown refusal and its Continue go with it.
+    await user.click(screen.getByRole('button', { name: 'Close' }));
     await user.click(screen.getByRole('button', { name: 'Read api-worker' }));
     await until('the pick change discards the ended forward', () => count('op_discard') === 2);
     expect(screen.queryByRole('button', { name: 'Continue anyway' })).toBeNull();
@@ -783,6 +796,9 @@ describe('the application open in the actual App (WI-1068)', () => {
     await until('the ask rides the wire', () => count('op_start_app_open') === 1);
     const id = Number(mockD5().trace.find((entry) => entry.kind === 'app-open-start')?.id);
     await screen.findByLabelText('Ready address');
+    await user.click(screen.getByRole('button', { name: 'Close' }));
+    // Persistent ActiveForwardStrip remains visible outside the modal until leaving.
+    await screen.findByLabelText('Ready address');
     await user.click(screen.getByRole('button', { name: 'Back to applications' }));
     await until('the back cancels the owned forward', () => count('op_cancel') === 1);
     expect(calls.find((entry) => entry.cmd === 'op_cancel')?.args?.opId).toBe(id);
@@ -792,6 +808,7 @@ describe('the application open in the actual App (WI-1068)', () => {
     await user.click(await screen.findByRole('button', { name: 'web-prod' }));
     await screen.findByRole('heading', { level: 1, name: 'web-prod' });
     expect(screen.queryByRole('group', { name: 'Ready forward' })).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Open…' }));
     expect(
       (screen.getByRole('button', { name: 'Forward only' }) as HTMLButtonElement).disabled,
     ).toBe(false);
@@ -808,10 +825,12 @@ describe('the application open in the actual App (WI-1068)', () => {
     await until('the first ask rides the wire', () => count('op_start_app_open') === 1);
     const id = Number(mockD5().trace.find((entry) => entry.kind === 'app-open-start')?.id);
     await screen.findByLabelText('Ready address');
+    await user.click(screen.getByRole('button', { name: 'Close' }));
     await user.click(screen.getByRole('button', { name: 'Read web-worker' }));
     await until('the pick change cancels the owned forward', () => count('op_cancel') === 1);
     expect(calls.find((entry) => entry.cmd === 'op_cancel')?.args?.opId).toBe(id);
     expect(screen.queryByLabelText('Ready address')).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Open…' }));
     await user.click(screen.getByRole('button', { name: 'Forward only' }));
     await until('the new pick’s ask rides the wire', () => count('op_start_app_open') === 2);
     expect(calls.filter((entry) => entry.cmd === 'op_start_app_open')[1]?.args?.workload).toBe(
@@ -833,6 +852,7 @@ describe('the application open in the actual App (WI-1068)', () => {
     await user.click(screen.getByRole('button', { name: 'Forward only' }));
     await until('the ask rides the wire', () => count('op_start_app_open') === 1);
     const id = Number(mockD5().trace.find((entry) => entry.kind === 'app-open-start')?.id);
+    await user.click(screen.getByRole('button', { name: 'Close' }));
     await user.click(screen.getByRole('button', { name: /^Lock/ }));
     await screen.findByRole('heading', { name: 'AppRafter is locked' });
     await until('the lock cancels the owned forward', () => count('op_cancel') >= 1);
@@ -870,6 +890,7 @@ describe('the application open in the actual App (WI-1068)', () => {
     await user.click(screen.getByRole('button', { name: 'Forward only' }));
     await until('the held ask rides the wire', () => count('op_start_app_open') === 1);
     const id = Number(mockD5().trace.find((entry) => entry.kind === 'app-open-start')?.id);
+    await user.click(screen.getByRole('button', { name: 'Close' }));
     await user.click(screen.getByRole('button', { name: 'Back to applications' }));
     await screen.findByRole('table', { name: 'Applications' });
     gate.release?.();
@@ -891,14 +912,17 @@ describe('the application open in the actual App (WI-1068)', () => {
     await user.click(screen.getByRole('button', { name: 'Applications' }));
     await user.click(await screen.findByRole('button', { name: 'web-prod' }));
     expect(await screen.findByRole('heading', { level: 1, name: 'web-prod' })).toBeDefined();
+    await user.click(screen.getByRole('button', { name: 'Open…' }));
     await user.click(screen.getByRole('button', { name: 'Forward only' }));
     await until('the chooser ask rides the wire', () => count('op_start_app_open') === 1);
     expect(await screen.findByRole('heading', { name: 'Choose a workload first' })).toBeDefined();
     expect(screen.getByText(/deploys 2 workloads \(web, web-worker\)/)).toBeDefined();
     expect(screen.queryByRole('group', { name: 'Ready forward' })).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Close' }));
     await user.click(screen.getByRole('button', { name: 'Back to applications' }));
     await user.click(await screen.findByRole('button', { name: 'docs-prod' }));
     expect(await screen.findByRole('heading', { level: 1, name: 'docs-prod' })).toBeDefined();
+    await user.click(screen.getByRole('button', { name: 'Open…' }));
     await user.click(screen.getByRole('button', { name: 'Forward only' }));
     await until('the legacy ask rides the wire', () => count('op_start_app_open') === 2);
     // The raw-YAML answer names the unknown primary Service and the no-guess fact — it must
@@ -932,11 +956,13 @@ describe('the application open in the actual App (WI-1068)', () => {
       }
       return invoke(cmd, args, options);
     };
+    await user.click(screen.getByRole('button', { name: 'Close' }));
     await user.click(screen.getByRole('button', { name: 'Back to applications' }));
     await user.click(await screen.findByRole('button', { name: 'web-prod' }));
     expect(await screen.findByRole('heading', { level: 1, name: 'web-prod' })).toBeDefined();
     await user.click(await screen.findByRole('button', { name: 'Read web' }));
     await screen.findByRole('table', { name: 'Pods' });
+    await user.click(screen.getByRole('button', { name: 'Open…' }));
     await user.click(screen.getByRole('button', { name: 'Forward only' }));
     expect(
       await screen.findByRole('heading', { name: 'Service “web” declares no ports' }),

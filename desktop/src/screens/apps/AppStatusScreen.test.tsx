@@ -193,7 +193,8 @@ describe('AppStatusScreen — the read gates the body (B78)', () => {
 });
 
 describe('AppStatusScreen — the found answer’s own facts', () => {
-  test('the registration row, the label, and the sibling scope in its own words', () => {
+  test('the registration row, the label, and the sibling scope in its own words', async () => {
+    const user = userEvent.setup();
     renderStatus(
       readOf(
         found(
@@ -205,12 +206,14 @@ describe('AppStatusScreen — the found answer’s own facts', () => {
         ),
       ),
     );
-    const facts = screen.getByRole('table', { name: 'Registration facts of web-prod' });
+    const facts = screen.getByLabelText('Registration facts of web-prod');
     expect(within(facts).getByText('production')).toBeDefined();
     expect(within(facts).getByText('web')).toBeDefined();
     expect(within(facts).getByText('Healthy')).toBeDefined();
+    await user.click(screen.getByRole('tab', { name: /History & Siblings/ }));
+    const meta = screen.getByLabelText('Argo CD metadata');
     expect(
-      within(facts).getByText('none — a legacy registration (no application label)'),
+      within(meta).getByText('none — a legacy registration (no application label)'),
     ).toBeDefined();
     expect(
       screen.getByText(
@@ -219,7 +222,8 @@ describe('AppStatusScreen — the found answer’s own facts', () => {
     ).toBeDefined();
   });
 
-  test('the sibling scope’s listed rows are their own table; an empty list is a fact', () => {
+  test('the sibling scope’s listed rows are their own table; an empty list is a fact', async () => {
+    const user = userEvent.setup();
     renderStatus(
       readOf({
         registration: 'found',
@@ -236,12 +240,14 @@ describe('AppStatusScreen — the found answer’s own facts', () => {
         },
       }),
     );
+    await user.click(screen.getByRole('tab', { name: /History & Siblings/ }));
     const siblings = screen.getByRole('table', { name: 'Sibling registrations' });
     expect(within(siblings).getByText('web-staging')).toBeDefined();
     expect(within(siblings).getByText('staging')).toBeDefined();
   });
 
-  test('a refused sibling scope is said beside the primary’s facts, never folded into them', () => {
+  test('a refused sibling scope is said beside the primary’s facts, never folded into them', async () => {
+    const user = userEvent.setup();
     renderStatus(
       readOf({
         registration: 'found',
@@ -255,12 +261,13 @@ describe('AppStatusScreen — the found answer’s own facts', () => {
         },
       }),
     );
+    expect(screen.getByLabelText('Registration facts of web-prod')).toBeDefined();
+    await user.click(screen.getByRole('tab', { name: /History & Siblings/ }));
     expect(
       screen.getByText(
         'The other registrations of this application could not be read — the account may not read it. The facts above stay as they were read.',
       ),
     ).toBeDefined();
-    expect(screen.getByRole('table', { name: 'Registration facts of web-prod' })).toBeDefined();
   });
 
   test('the workload picker names the exact picks; the ask goes to the host wired here', async () => {
@@ -290,7 +297,8 @@ describe('AppStatusScreen — the found answer’s own facts', () => {
     renderStatus(
       readOf(found({ selected: 'not_asked', why: { why: 'choose_workload', available: ['web'] } })),
     );
-    expect(screen.getByText('namespace unknown')).toBeDefined();
+    const workerBtn = screen.getByRole('button', { name: 'Read web-worker' });
+    expect(workerBtn.getAttribute('title')).toBe('namespace unknown');
   });
 
   test('the carried workload read: the CR phase verbatim and the pods in the kubelet’s words', () => {
@@ -454,10 +462,9 @@ describe('AppStatusScreen — the found answer’s own facts', () => {
         ),
       ),
     );
+    expect(screen.getByRole('heading', { name: 'Workload web' })).toBeDefined();
     expect(
-      screen.getByRole('heading', {
-        name: 'Workload web — the bundle’s only reported workload, read without an explicit pick',
-      }),
+      screen.getByText('the bundle’s only reported workload, read without an explicit pick'),
     ).toBeDefined();
   });
 
@@ -492,9 +499,7 @@ describe('AppStatusScreen — the found answer’s own facts', () => {
     expect(unsynced.getByRole('heading', { name: 'No workload to read yet' })).toBeDefined();
     // Zero reported refs are worded as a report, never as a sync verdict.
     expect(
-      unsynced.getByText(
-        'No AppRafter workloads were reported for this registration, so there is nothing to pick: no CR was read and no pods were asked for.',
-      ),
+      unsynced.getByText(/No AppRafter workloads were reported for this registration/),
     ).toBeDefined();
     unsynced.unmount();
 
@@ -618,29 +623,20 @@ describe('AppStatusScreen — the readback’s revision and pin facts (WI-1120)'
         found({ selected: 'not_requested' }, { targetRevision: 'main', syncRevision: 'abc123' }),
       ),
     );
-    const facts = screen.getByRole('table', { name: 'Registration facts of web-prod' });
+    const facts = screen.getByLabelText('Registration facts of web-prod');
     expect(within(facts).getByText('main')).toBeDefined();
     expect(within(facts).getByText('abc123')).toBeDefined();
     expect(
-      screen.getByText(
-        'The requested Git revision is what this registration asks for; the synced revision is what Argo CD last applied. Neither proves the other.',
-      ),
+      screen.getByText(/Requested Git revision vs synced revision — kept separate/),
     ).toBeDefined();
   });
 
   test('an old answer without the revision facts shows the unmeasured dash, never a verdict', () => {
     renderStatus(readOf(found({ selected: 'not_requested' })));
-    const facts = screen.getByRole('table', { name: 'Registration facts of web-prod' });
-    const rows = within(facts).getAllByRole('row');
-    // The two new rows are there and both read the unmeasured dash.
-    expect(
-      rows.some((row) => row.textContent === 'Requested Git revision—'),
-      JSON.stringify(rows.map((row) => row.textContent)),
-    ).toBe(true);
-    expect(
-      rows.some((row) => row.textContent === 'Synced revision—'),
-      JSON.stringify(rows.map((row) => row.textContent)),
-    ).toBe(true);
+    const facts = screen.getByLabelText('Registration facts of web-prod');
+    const items = [...facts.querySelectorAll('.kv-item')].map((el) => el.textContent);
+    expect(items.some((t) => t === 'Requested Git revision—')).toBe(true);
+    expect(items.some((t) => t === 'Synced revision—')).toBe(true);
   });
 
   test('a pinned CR names the pin reference and the tracked tag beside the resolved digest', () => {
@@ -1581,11 +1577,7 @@ describe('AppStatusScreen — the Unpin entry point (WI-1122)', () => {
       ),
       { workload: 'web-worker', unpin: { onPrepare } },
     );
-    expect(
-      screen.getByText(
-        'Workload web-worker is pinned to ghcr.io/acme/web@sha256:abc — its image-pin annotation, as this page read it.',
-      ),
-    ).toBeDefined();
+    expect(screen.getByText('Pinned to ghcr.io/acme/web@sha256:abc')).toBeDefined();
     await user.click(screen.getByRole('button', { name: 'Review the pin…' }));
     expect(onPrepare).toHaveBeenCalledTimes(1);
     expect(onPrepare).toHaveBeenCalledWith({ registration: 'web-prod', workload: 'web-worker' });
@@ -1613,7 +1605,7 @@ describe('AppStatusScreen — the Unpin entry point (WI-1122)', () => {
       { unpin: { onPrepare } },
     );
     // No pin was measured on this page: the copy may not claim one exists.
-    expect(screen.queryByText(/is pinned to/)).toBeNull();
+    expect(screen.queryByText(/Pinned to/)).toBeNull();
     await user.click(screen.getByRole('button', { name: 'Review the pin…' }));
     expect(onPrepare).toHaveBeenCalledTimes(1);
     expect(onPrepare).toHaveBeenCalledWith({ registration: 'web-prod', workload: 'web' });
@@ -1632,7 +1624,6 @@ describe('AppStatusScreen — the Unpin entry point (WI-1122)', () => {
       ),
       { onChooseWorkload, unpin: { onPrepare } },
     );
-    expect(screen.getByText(/choose a workload above/)).toBeDefined();
     expect(screen.queryByRole('button', { name: 'Review the pin…' })).toBeNull();
     await user.click(screen.getByRole('button', { name: 'Read web-worker' }));
     expect(onChooseWorkload).toHaveBeenCalledWith('web-worker');
@@ -1650,7 +1641,6 @@ describe('AppStatusScreen — the Unpin entry point (WI-1122)', () => {
       { unpin: { onPrepare: mock() } },
     );
     expect(screen.queryByRole('button', { name: 'Review the pin…' })).toBeNull();
-    expect(screen.getByText(/choose a workload above/)).toBeDefined();
   });
 
   test('a stale pick is never defaulted to a neighbour: an unknown pick shows no unpin control', () => {
@@ -1697,7 +1687,7 @@ describe('AppStatusScreen — the Unpin entry point (WI-1122)', () => {
     );
     expect(
       screen.getByText(
-        'The workload CR was read whole and carries no image-pin annotation: web is not pinned. There is nothing to release.',
+        'The workload CR was read whole and carries no image-pin annotation: it is not pinned.',
       ),
     ).toBeDefined();
     expect(screen.queryByRole('button', { name: 'Review the pin…' })).toBeNull();
@@ -1748,10 +1738,19 @@ describe('AppStatusScreen — the Unpin entry point (WI-1122)', () => {
   });
 
   test('the copy says what releasing does: tag following resumes and this one workload may roll forward', () => {
-    renderStatus(readOf(withPick('web')), { workload: 'web', unpin: { onPrepare: mock() } });
-    expect(screen.getByText(/resumes tag following after reconciliation/)).toBeDefined();
+    renderStatus(
+      readOf(
+        withPick('web', {
+          cr: 'found',
+          phase: 'Ready',
+          pin: { pin: 'pinned', reference: 'ghcr.io/acme/web@sha256:abc' },
+        }),
+      ),
+      { workload: 'web', unpin: { onPrepare: mock() } },
+    );
+    expect(screen.getByText(/resumes tag following/)).toBeDefined();
     expect(screen.getByText(/may roll this one workload forward/)).toBeDefined();
-    expect(screen.getByText(/read-only review/)).toBeDefined();
+    expect(screen.getByRole('button', { name: 'Review the pin…' })).toBeDefined();
   });
 });
 
@@ -1778,10 +1777,12 @@ describe('AppStatusScreen — the Open section’s no-Service explanations (WI-1
     onContinue: null,
   });
 
-  test('a registration with no AppRafter workload says its primary Service is unknown — never the no-match words', () => {
+  test('a registration with no AppRafter workload says its primary Service is unknown — never the no-match words', async () => {
+    const user = userEvent.setup();
     renderStatus(readOf(found({ selected: 'not_asked', why: { why: 'not_synced' } })), {
       open: openRefused({ why: 'no_workloads' }),
     });
+    await user.click(screen.getByRole('button', { name: 'Open…' }));
     expect(screen.getByRole('heading', { name: 'The primary Service is unknown' })).toBeDefined();
     expect(screen.getByText(/renders raw Kubernetes resources/)).toBeDefined();
     expect(screen.getByText(/none is guessed/)).toBeDefined();
@@ -1789,10 +1790,12 @@ describe('AppStatusScreen — the Open section’s no-Service explanations (WI-1
     expect(screen.queryByRole('heading', { name: 'No Service to forward' })).toBeNull();
   });
 
-  test('a known workload whose labels matched no Service names the three valid causes', () => {
+  test('a known workload whose labels matched no Service names the three valid causes', async () => {
+    const user = userEvent.setup();
     renderStatus(readOf(found({ selected: 'not_asked', why: { why: 'not_synced' } })), {
       open: openRefused({ why: 'no_service_match' }),
     });
+    await user.click(screen.getByRole('button', { name: 'Open…' }));
     expect(screen.getByRole('heading', { name: 'No Service to forward' })).toBeDefined();
     expect(screen.getByText(/has not rendered/)).toBeDefined();
     expect(screen.getByText(/spec\.expose/)).toBeDefined();
@@ -1859,14 +1862,14 @@ describe('AppStatusScreen — the Logs section under a denied pod listing (WI-11
     const asks: RecordedAsk[] = [];
     const user = userEvent.setup();
     render(<StatusWithLogs asks={asks} />);
-    // The section is there (a found registration), the pod read's refusal is said in its
-    // own place, and the pod choice offers no discovered names — only the typed one.
-    expect(screen.getByRole('heading', { name: 'Logs' })).toBeDefined();
+    // The pod read's refusal is shown in Overview & Pods, then the Logs tab opens the typed choice.
     expect(
       screen.getByText(
         'The pod read was refused — the account may not read it. The CR’s facts above stand.',
       ),
     ).toBeDefined();
+    await user.click(screen.getByRole('tab', { name: 'Logs' }));
+    expect(screen.getByRole('region', { name: 'Workload logs' })).toBeDefined();
     const select = screen.getByLabelText('Pod') as HTMLSelectElement;
     expect(select.value).toBe('');
     const options = within(select)
@@ -1897,26 +1900,20 @@ describe('AppStatusScreen — the explicit read-only state (WI-1158)', () => {
       { readOnly: true },
     );
     expect(screen.getByText(/Read-only:/)).toBeDefined();
-    expect(screen.queryByRole('heading', { name: 'Logs' })).toBeNull();
-    expect(screen.queryByRole('heading', { name: 'Open' })).toBeNull();
-    // The read itself is unaffected: the registration's own facts table stands.
-    expect(screen.getByRole('table', { name: 'Registration facts of web-prod' })).toBeDefined();
+    expect(screen.queryByRole('button', { name: 'Open…' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Remove…' })).toBeNull();
+    // The read itself is unaffected: the registration's own facts grid stands.
+    expect(screen.getByLabelText('Registration facts of web-prod')).toBeDefined();
   });
 
   test('an eligible registration shows no read-only note — the default page is unchanged', () => {
     renderStatus(readOf(found({ selected: 'not_asked', why: { why: 'not_synced' } })));
     expect(screen.queryByText(/Read-only:/)).toBeNull();
-    expect(screen.getByRole('heading', { name: 'Workloads of this registration' })).toBeDefined();
+    expect(screen.getByRole('group', { name: 'Workloads of this registration' })).toBeDefined();
   });
 
-  test('one nondefault-project registration reads whole and read-only: its own ComparisonError, source facts and history stand beside no write sections', () => {
-    // The realistic combined case (WI-1171): ONE answer the scoped native read would
-    // return for a registration outside the default AppProject — the host derives
-    // `readOnly` from that answer's own `operationsEligible: false` (AppsScreenHost's
-    // rule), and the page must keep EVERY diagnostics fact it answered (the folded
-    // multiline ComparisonError, the project/source facts, the health, the history)
-    // while advertising no Logs/Open sections. Not three toggles in three cases: one
-    // fixture, the whole page at once.
+  test('one nondefault-project registration reads whole and read-only: its own ComparisonError, source facts and history stand beside no write sections', async () => {
+    const user = userEvent.setup();
     const facts = renderStatus(
       readOf(
         found(
@@ -1950,21 +1947,17 @@ describe('AppStatusScreen — the explicit read-only state (WI-1158)', () => {
           },
         ),
       ),
-      // What AppsScreenHost passes: readOnly = !operationsEligible, straight from the
-      // answer — never a separate screen-level toggle.
       { readOnly: true },
     );
 
     // Read-only: the note says why, and no write or stream section is advertised.
     expect(facts.getByText(/Read-only:/)).toBeDefined();
-    expect(screen.queryByRole('heading', { name: 'Logs' })).toBeNull();
-    expect(screen.queryByRole('heading', { name: 'Open' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Open…' })).toBeNull();
 
-    // The registration's own facts stand in the same page: project, source, health.
-    const factsTable = screen.getByRole('table', { name: 'Registration facts of web-prod' });
-    expect(within(factsTable).getByText('shop')).toBeDefined();
-    expect(within(factsTable).getByText('charts/shop')).toBeDefined();
-    expect(within(factsTable).getByText('Progressing')).toBeDefined();
+    // The registration's own facts stand in the same page: project, health.
+    const factsGrid = screen.getByLabelText('Registration facts of web-prod');
+    expect(within(factsGrid).getByText('shop')).toBeDefined();
+    expect(within(factsGrid).getByText('Progressing')).toBeDefined();
 
     // The multiline ComparisonError keeps its line structure beside the read-only note.
     expect(screen.getByRole('heading', { name: 'Argo CD conditions' })).toBeDefined();
@@ -1978,7 +1971,9 @@ describe('AppStatusScreen — the explicit read-only state (WI-1158)', () => {
       '  web   declares: production\n  cms   declares: staging\n\nRemedy: give every workload the same spec.environment, then re-sync.',
     );
 
-    // The history rides too — newest first, at most three.
+    // Source path and history ride in History & Siblings — newest first, at most three.
+    await user.click(screen.getByRole('tab', { name: /History & Siblings/ }));
+    expect(screen.getByText('charts/shop')).toBeDefined();
     expect(screen.getByText('#7')).toBeDefined();
     expect(screen.getByText('rev-7')).toBeDefined();
     expect(screen.getByText('2026-12-01T10:00:00Z')).toBeDefined();
@@ -2135,14 +2130,15 @@ describe('AppStatusScreen — the registration’s own Argo CD diagnostics (WI-1
         ),
       ),
     );
-    const facts = screen.getByRole('table', { name: 'Registration facts of web-prod' });
+    const facts = screen.getByLabelText('Registration facts of web-prod');
     expect(within(facts).getByText('Argo CD health')).toBeDefined();
     expect(within(facts).getByText('Workload health')).toBeDefined();
     expect(within(facts).getByText('Progressing')).toBeDefined();
     expect(within(facts).getByText('Degraded 1/2')).toBeDefined();
   });
 
-  test('project and source directory are visible facts of the same read', () => {
+  test('project and source directory are visible facts of the same read', async () => {
+    const user = userEvent.setup();
     renderStatus(
       readOf(
         found(
@@ -2154,14 +2150,17 @@ describe('AppStatusScreen — the registration’s own Argo CD diagnostics (WI-1
         ),
       ),
     );
-    const facts = screen.getByRole('table', { name: 'Registration facts of web-prod' });
+    const facts = screen.getByLabelText('Registration facts of web-prod');
     expect(within(facts).getByText('Project')).toBeDefined();
     expect(within(facts).getByText('apps')).toBeDefined();
-    expect(within(facts).getByText('Source path')).toBeDefined();
-    expect(within(facts).getByText('deploy/prod')).toBeDefined();
+    await user.click(screen.getByRole('tab', { name: /History & Siblings/ }));
+    const meta = screen.getByLabelText('Argo CD metadata');
+    expect(within(meta).getByText('Source path')).toBeDefined();
+    expect(within(meta).getByText('deploy/prod')).toBeDefined();
   });
 
-  test('the history table renders the carried deployments newest-first, dropping nothing', () => {
+  test('the history table renders the carried deployments newest-first, dropping nothing', async () => {
+    const user = userEvent.setup();
     // The typed answer carries AT MOST three (the projection caps — pinned in core, where
     // five dated deployments fold to the newest three). The screen re-derives nothing: it
     // renders the carried rows in the carried order, so five here would have to stay five.
@@ -2180,6 +2179,7 @@ describe('AppStatusScreen — the registration’s own Argo CD diagnostics (WI-1
         ),
       ),
     );
+    await user.click(screen.getByRole('tab', { name: /History & Siblings/ }));
     const revisions = screen.getByRole('table', { name: 'Recent revisions' });
     expect(within(revisions).getByText('#5')).toBeDefined();
     expect(within(revisions).getByText('rev-5')).toBeDefined();
@@ -2191,7 +2191,8 @@ describe('AppStatusScreen — the registration’s own Argo CD diagnostics (WI-1
     expect(cells.indexOf('#5')).toBeLessThan(cells.indexOf('#3'));
   });
 
-  test('a raw tracked Service renders beside the workload, its unhealth-checked verdict unmeasured', () => {
+  test('a raw tracked Service renders beside the workload, its unhealth-checked verdict unmeasured', async () => {
+    const user = userEvent.setup();
     renderStatus(
       readOf(
         found(
@@ -2211,6 +2212,7 @@ describe('AppStatusScreen — the registration’s own Argo CD diagnostics (WI-1
         ),
       ),
     );
+    await user.click(screen.getByRole('tab', { name: 'Resources' }));
     const resources = screen.getByRole('table', { name: 'Tracked resources' });
     expect(within(resources).getByText('Service')).toBeDefined();
     expect(within(resources).getByText('web-svc')).toBeDefined();
@@ -2221,11 +2223,12 @@ describe('AppStatusScreen — the registration’s own Argo CD diagnostics (WI-1
     expect(within(resources).getAllByText('—').length).toBe(1);
   });
 
-  test('an old answer without the diagnostics stays honest: absence is said, never measured-empty', () => {
+  test('an old answer without the diagnostics stays honest: absence is said, never measured-empty', async () => {
+    const user = userEvent.setup();
     // No WI-1157 fields at all — the shape an answer recorded before this slice has.
     renderStatus(readOf(found({ selected: 'not_asked', why: { why: 'not_synced' } })));
-    const facts = screen.getByRole('table', { name: 'Registration facts of web-prod' });
-    // Project, source path and the two revisions are all unmeasured on this old shape —
+    const facts = screen.getByLabelText('Registration facts of web-prod');
+    // Project and the two revisions are all unmeasured on this old shape —
     // the marker, never a made-up default or a zero.
     expect(within(facts).getAllByText('—').length).toBeGreaterThanOrEqual(2);
     expect(
@@ -2233,17 +2236,20 @@ describe('AppStatusScreen — the registration’s own Argo CD diagnostics (WI-1
         'This read carried no Argo CD conditions facts, so nothing is claimed here.',
       ),
     ).toBeDefined();
-    expect(
-      screen.getByText('This read carried no sync-history facts, so nothing is claimed here.'),
-    ).toBeDefined();
+    await user.click(screen.getByRole('tab', { name: 'Resources' }));
     expect(
       screen.getByText(
         'This read carried no tracked-resource facts — Argo CD has not reported `status.resources[]` here.',
       ),
     ).toBeDefined();
+    await user.click(screen.getByRole('tab', { name: /History & Siblings/ }));
+    expect(
+      screen.getByText('This read carried no sync-history facts, so nothing is claimed here.'),
+    ).toBeDefined();
   });
 
-  test('measured-empty is its own honest fact, distinct from absence', () => {
+  test('measured-empty is its own honest fact, distinct from absence', async () => {
+    const user = userEvent.setup();
     renderStatus(
       readOf(
         found(
@@ -2257,14 +2263,16 @@ describe('AppStatusScreen — the registration’s own Argo CD diagnostics (WI-1
       ),
     );
     expect(screen.getByText('Argo CD reported no conditions for this registration.')).toBeDefined();
-    expect(
-      screen.getByText('Argo CD reported no deployments in this registration’s sync history.'),
-    ).toBeDefined();
+    // And absence's "carried no facts" wording is not on the screen beside it.
+    expect(screen.queryByText(/carried no Argo CD conditions facts/)).toBeNull();
+    await user.click(screen.getByRole('tab', { name: 'Resources' }));
     expect(
       screen.getByText('Argo CD reported no tracked resources for this registration.'),
     ).toBeDefined();
-    // And absence's "carried no facts" wording is not on the screen beside it.
-    expect(screen.queryByText(/carried no Argo CD conditions facts/)).toBeNull();
+    await user.click(screen.getByRole('tab', { name: /History & Siblings/ }));
+    expect(
+      screen.getByText('Argo CD reported no deployments in this registration’s sync history.'),
+    ).toBeDefined();
   });
 
   test('a registration-arm fallback keeps the old answer’s verdict visible as the Argo CD row', () => {
@@ -2281,7 +2289,7 @@ describe('AppStatusScreen — the registration’s own Argo CD diagnostics (WI-1
         ),
       ),
     );
-    const facts = screen.getByRole('table', { name: 'Registration facts of web-prod' });
+    const facts = screen.getByLabelText('Registration facts of web-prod');
     expect(within(facts).getByText('Healthy')).toBeDefined();
     expect(within(facts).getByText('none — no tracked workload roll-up')).toBeDefined();
   });
@@ -2482,7 +2490,8 @@ describe('AppStatusScreen — the sibling table (WI-1161)', () => {
     ],
   };
 
-  test('HEALTH is the sibling’s OWN Argo verdict — the disagreeing roll-up is not shown as it', () => {
+  test('HEALTH is the sibling’s OWN Argo verdict — the disagreeing roll-up is not shown as it', async () => {
+    const user = userEvent.setup();
     renderStatus(
       readOf(
         found(
@@ -2494,6 +2503,7 @@ describe('AppStatusScreen — the sibling table (WI-1161)', () => {
         ),
       ),
     );
+    await user.click(screen.getByRole('tab', { name: /History & Siblings/ }));
     const table = screen.getByRole('table', { name: 'Sibling registrations' });
     const stagingRow = within(table).getByRole('button', { name: 'api-staging' }).closest('tr');
     expect(stagingRow).not.toBeNull();
@@ -2519,6 +2529,7 @@ describe('AppStatusScreen — the sibling table (WI-1161)', () => {
       readOf(found({ selected: 'not_asked', why: { why: 'not_synced' } }, { siblings: SIBLINGS })),
       { onOpenRegistration },
     );
+    await user.click(screen.getByRole('tab', { name: /History & Siblings/ }));
     await user.click(
       within(screen.getByRole('table', { name: 'Sibling registrations' })).getByRole('button', {
         name: 'api-staging',

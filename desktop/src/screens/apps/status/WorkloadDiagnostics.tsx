@@ -16,6 +16,7 @@
 // env-config freshness the composed read answered against the CR's `changedAt`) rides
 // the pods table on the screen; the freshness words and the rotation note live here.
 import type { ReactNode } from 'react';
+import { Card } from '../../../components/Card';
 import type { CrDiagnostics } from '../../../ipc/generated/CrDiagnostics';
 import type { HeldReconcile } from '../../../ipc/generated/HeldReconcile';
 import type { LedgerProblem } from '../../../ipc/generated/LedgerProblem';
@@ -184,7 +185,7 @@ export const freshnessWords = (pod: PodFact): string => {
 export const StaleConfigNote = ({ pods }: { pods: readonly PodFact[] }): ReactNode => {
   if (!pods.some((p) => p.configFreshness === 'old')) return null;
   return (
-    <p style={{ margin: 0, color: 'var(--fg-warn, #b58900)', fontSize: 12 }} role="note">
+    <p style={{ margin: 0, color: 'var(--warn)', fontSize: 12 }} role="note">
       Some pods started before this application's secrets last changed, so they are still serving
       the previous values. An environment variable from a secret is resolved once at pod start and
       never re-read; restarting the workload replaces them once the rotation is complete.
@@ -193,7 +194,7 @@ export const StaleConfigNote = ({ pods }: { pods: readonly PodFact[] }): ReactNo
 };
 
 const noteStyle = { margin: 0 } as const;
-const warnStyle = { margin: 0, color: 'var(--fg-warn, #b58900)' } as const;
+const warnStyle = { margin: 0, color: 'var(--warn)' } as const;
 
 /** One rendered diagnostic line, plus whether the caller paints it as a warning — the
  *  CLI's `RenderedLine`, so the words stay plain data and the tone stays presentation. */
@@ -232,29 +233,38 @@ export function WorkloadDiagnostics({
   const held = diagnostics.notReady;
   const reco = recommendationWords(diagnostics);
   const probes = diagnostics.probes.map(probeWords).filter((words) => words !== '');
+  const hasAnything =
+    (held !== null && held.message !== '') ||
+    diagnostics.problems.length > 0 ||
+    reco !== '' ||
+    diagnostics.publicUrls.length > 0 ||
+    probes.length > 0;
+  if (!hasAnything) return null;
   return (
-    <div style={{ display: 'grid', gap: 6 }}>
-      {held !== null &&
-        held.message !== '' &&
-        notReadyWords(held).map((line) => (
-          <p key={`not-ready:${line}`} style={warnStyle} role="note">
-            {line}
-          </p>
+    <Card title="Diagnostics">
+      <div style={{ display: 'grid', gap: 6 }}>
+        {held !== null &&
+          held.message !== '' &&
+          notReadyWords(held).map((line) => (
+            <p key={`not-ready:${line}`} style={warnStyle} role="note">
+              {line}
+            </p>
+          ))}
+        {diagnostics.problems.map((p) => (
+          <DiagnosticLine
+            key={`problem:${p.reason}:${p.lastSeen}`}
+            warn
+            text={`problem: ${p.reason} (${problemWhen(p, now)}${problemTimes(p)}): ${p.message}`}
+          />
         ))}
-      {diagnostics.problems.map((p) => (
-        <DiagnosticLine
-          key={`problem:${p.reason}:${p.lastSeen}`}
-          warn
-          text={`problem: ${p.reason} (${problemWhen(p, now)}${problemTimes(p)}): ${p.message}`}
-        />
-      ))}
-      <DiagnosticLine text={reco} warn={false} />
-      {diagnostics.publicUrls.length > 0 && (
-        // Plain text, the standing display policy: the URL is derived from the CR's own
-        // hostname fact and is never a link and never fetched.
-        <DiagnosticLine text={`Public URL: ${diagnostics.publicUrls.join(', ')}`} warn={false} />
-      )}
-      {probes.length > 0 && <DiagnosticLine text={`Probes: ${probes.join(', ')}`} warn={false} />}
-    </div>
+        <DiagnosticLine text={reco} warn={false} />
+        {diagnostics.publicUrls.length > 0 && (
+          // Plain text, the standing display policy: the URL is derived from the CR's own
+          // hostname fact and is never a link and never fetched.
+          <DiagnosticLine text={`Public URL: ${diagnostics.publicUrls.join(', ')}`} warn={false} />
+        )}
+        {probes.length > 0 && <DiagnosticLine text={`Probes: ${probes.join(', ')}`} warn={false} />}
+      </div>
+    </Card>
   );
 }

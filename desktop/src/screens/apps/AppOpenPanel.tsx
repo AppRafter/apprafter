@@ -11,6 +11,7 @@
 // forward ends, cancelled, failed), the unhealthy refusal shows the observed sync/health
 // and offers Continue for this same selection, and nothing is dressed up as data.
 import { type ReactNode, useId } from 'react';
+import { AlertCallout } from '../../components/AlertCallout';
 import { Button } from '../../components/Button';
 import { Eyebrow } from '../../components/Eyebrow';
 import { StatePanel } from '../../components/StatePanel';
@@ -162,6 +163,101 @@ function Ready({ ready, address }: { ready: OpenReady; address: string }): React
   );
 }
 
+/** Persistent strip below the detail summary grid whenever a port-forward is active,
+ *  starting, stopping, or hit an unhealthy refusal that allows Continue anyway. Uses the
+ *  exact same read-only selectable Ready address input contract (never a link). */
+export function ActiveForwardStrip({
+  open,
+  onDetails,
+}: {
+  readonly open: AppOpenPanelWiring;
+  readonly onDetails?: () => void;
+}): ReactNode {
+  const { state, stopOpen, stopping, ready, readyUrl, onStop, onContinue } = open;
+  if (!stopping && ready !== null) {
+    return (
+      <fieldset className="forward-strip" aria-label="Ready forward" style={{ margin: 0 }}>
+        <div className="forward-strip-main">
+          <span className="forward-strip-meta">
+            {`Forwarding svc/${ready.service}:${ready.containerPort} (${ready.namespace}/${ready.workload})`}
+          </span>
+          <input
+            className="input forward-strip-url"
+            data-mono
+            readOnly
+            aria-label="Ready address"
+            value={readyUrl ?? ''}
+            onFocus={(event) => event.currentTarget.select()}
+          />
+        </div>
+        <div className="forward-strip-actions">
+          {onDetails !== undefined && (
+            <Button size={26} variant="ghost" onClick={onDetails}>
+              Details…
+            </Button>
+          )}
+          {stopOpen && (
+            <Button size={26} variant="danger" onClick={onStop}>
+              Stop
+            </Button>
+          )}
+        </div>
+      </fieldset>
+    );
+  }
+  if (stopping || state.status === 'starting' || state.status === 'running') {
+    return (
+      <div className="forward-strip" role="status">
+        <div className="forward-strip-main">
+          <span className="forward-strip-meta">
+            {stopping
+              ? 'Stopping forward — no address served.'
+              : state.status === 'starting'
+                ? 'Starting port-forward…'
+                : 'Starting forward — no address served yet.'}
+          </span>
+        </div>
+        <div className="forward-strip-actions">
+          {onDetails !== undefined && (
+            <Button size={26} variant="ghost" onClick={onDetails}>
+              Details…
+            </Button>
+          )}
+          {stopOpen && (
+            <Button size={26} variant="danger" onClick={onStop}>
+              Stop
+            </Button>
+          )}
+        </div>
+      </div>
+    );
+  }
+  if (state.status === 'ended' && onContinue !== null) {
+    const words = appOpenOutcomeWords(state.end);
+    return (
+      <AlertCallout
+        tone="warn"
+        title={words.title}
+        actions={
+          <>
+            {onDetails !== undefined && (
+              <Button size={26} variant="ghost" onClick={onDetails}>
+                Details…
+              </Button>
+            )}
+            <Button size={26} onClick={onContinue}>
+              Continue anyway
+            </Button>
+          </>
+        }
+      >
+        <p>{words.text}</p>
+      </AlertCallout>
+    );
+  }
+  return null;
+}
+
 export function AppOpenPanel({
   state,
   lines,
@@ -178,16 +274,11 @@ export function AppOpenPanel({
   onContinue,
 }: AppOpenPanelWiring): ReactNode {
   return (
-    <section style={{ display: 'grid', gap: 10 }}>
-      <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }}>
-        Forward this registration's Service to a port on this machine. The address appears here only
-        once the forward is ready; if you choose the browser, the app itself opens exactly that
-        ready address — nothing is ever opened from this page.
-      </p>
+    <section style={{ display: 'grid', gap: 12 }}>
       <div
         style={{
           display: 'grid',
-          gap: 8,
+          gap: 10,
           gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
         }}
       >
@@ -204,15 +295,19 @@ export function AppOpenPanel({
           hint="Empty means the command's own default and free-port probe."
         />
       </div>
-      <p style={{ margin: 0, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-        <Button disabled={!askOpen} onClick={() => onAsk(true)}>
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <Button variant="primary" size={28} disabled={!askOpen} onClick={() => onAsk(true)}>
           Open browser when ready
         </Button>
-        <Button disabled={!askOpen} onClick={() => onAsk(false)}>
+        <Button size={28} disabled={!askOpen} onClick={() => onAsk(false)}>
           Forward only
         </Button>
-        {stopOpen && <Button onClick={onStop}>Stop</Button>}
-      </p>
+        {stopOpen && (
+          <Button variant="danger" size={28} onClick={onStop}>
+            Stop
+          </Button>
+        )}
+      </div>
       <ScopeLine state={state} />
       {state.status === 'starting' && !stopping && (
         <StatePanel spin title="Starting the forward…" />

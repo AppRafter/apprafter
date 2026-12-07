@@ -17,7 +17,9 @@
 // button hands the ask over once, and the native bounded review — not this page — takes
 // it from there.
 import type { ReactNode } from 'react';
+import { AlertCallout } from '../../../components/AlertCallout';
 import { Button } from '../../../components/Button';
+import { PushPinIcon, PushPinSlashIcon } from '../../../components/icons';
 import type { CrFacts } from '../../../ipc/generated/CrFacts';
 import type { SelectedWorkload } from '../../../ipc/generated/SelectedWorkload';
 import type { WorkloadRef } from '../../../ipc/generated/WorkloadRef';
@@ -98,76 +100,102 @@ const carriedCr = (subject: WorkloadRef, selected: SelectedWorkload): CrFacts | 
     ? selected.detail.cr
     : null;
 
-/** The detail page's Unpin section: the honest pin state and — where a subject exists and
- *  no measured no-pin forbids it — the one real ask. Rendered only for a found, named
- *  registration whose facts report workloads; a stale or duplicated pick hides it rather
- *  than widening. */
-export function AppUnpinSection({
+/** Header button for unmeasured or malformed pin checks (when a pinned digest is measured,
+ *  the AlertCallout banner carries the trigger instead so it stands out immediately). */
+export function AppUnpinAction({
   registration,
   workloads,
   picked,
   selected,
   wiring,
 }: {
-  /** The found row's real `metadata.name` — never the page's address string split apart. */
   readonly registration: string;
-  /** The read's own reported workloads, as the typed answer carried them. */
   readonly workloads: readonly WorkloadRef[];
-  /** The workload pick this page asked with; `null` is the registration alone. */
   readonly picked: string | null;
-  /** The read's carried child arm — the only source of this page's own pin facts. */
   readonly selected: SelectedWorkload;
   readonly wiring: AppUnpinWiring;
 }): ReactNode {
-  // No reported workloads: there is nothing a pin review could address — no section, not
-  // an empty one.
   if (workloads.length === 0) return null;
   const subject = subjectOf(workloads, picked);
-  // A pick the current facts no longer carry exactly once is never repaired into
-  // anything: the section simply is not there.
-  if (picked !== null && subject === null) return null;
-  const cr = subject === null ? null : carriedCr(subject, selected);
-  const words: PinWords | null = cr === null ? { kind: 'unmeasured' } : pinWords(cr);
-  // A measured no-pin is the one state that offers no ask: there is nothing to release,
-  // and advertising the control would be a dead action.
-  const measuredUnpinned = words?.kind === 'not_pinned';
-  const ask = (): void => {
-    if (subject === null) return;
-    wiring.onPrepare({ registration, workload: subject.name });
-  };
+  if (subject === null) return null;
+  const cr = carriedCr(subject, selected);
+  const words: PinWords = cr === null ? { kind: 'unmeasured' } : pinWords(cr);
+  if (words.kind === 'not_pinned' || words.kind === 'pinned') return null;
+  const title =
+    words.kind === 'malformed'
+      ? 'CR image-pin annotation is malformed — review the real pin on the cluster'
+      : `Pin state not yet measured for ${subject.name} — ask for read-only pin review`;
   return (
-    <section style={{ display: 'grid', gap: 8 }}>
-      <h2 style={{ margin: 0, fontSize: 16 }}>Unpin</h2>
-      {subject === null ? (
-        <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }}>
-          With no workload picked there is nothing to review: choose a workload above, and this
-          section asks for that exact workload’s pin review. Nothing is chosen for you here.
-        </p>
-      ) : (
-        <>
-          <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
-            {words?.kind === 'pinned'
-              ? `Workload ${subject.name} is pinned to ${words.reference} — its image-pin annotation, as this page read it.`
-              : measuredUnpinned
-                ? `The workload CR was read whole and carries no image-pin annotation: ${subject.name} is not pinned. There is nothing to release.`
-                : words?.kind === 'malformed'
-                  ? 'The CR’s image-pin annotation is not a readable image reference, so this page’s pin facts are unavailable — the review reads the real pin before anything is decided.'
-                  : `This page has not measured workload ${subject.name}’s pin — an unavailable measurement is never read as “not pinned”. The review reads the real pin before anything is decided.`}
-          </p>
-          {!measuredUnpinned && (
-            <>
-              <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }}>
-                Asking starts the read-only review. Nothing changes on this page: releasing a pin —
-                where one is held — resumes tag following after reconciliation and may roll this one
-                workload forward.
-              </p>
-              <p style={{ margin: 0 }}>
-                <Button onClick={ask}>Review the pin…</Button>
-              </p>
-            </>
-          )}
-        </>
-      )}
-    </section>
+    <Button
+      size={28}
+      icon={PushPinSlashIcon}
+      title={title}
+      onClick={() => wiring.onPrepare({ registration, workload: subject.name })}
+    >
+      Review the pin…
+    </Button>
+  );
+}
+
+/** Warning callout shown below the summary strip when a workload CR carries a measured
+ *  rollback pin digest. Never advertises an unpin action when no subject or measured no-pin. */
+export function AppUnpinBanner({
+  registration,
+  workloads,
+  picked,
+  selected,
+  wiring,
+}: {
+  readonly registration: string;
+  readonly workloads: readonly WorkloadRef[];
+  readonly picked: string | null;
+  readonly selected: SelectedWorkload;
+  readonly wiring: AppUnpinWiring;
+}): ReactNode {
+  if (workloads.length === 0) return null;
+  const subject = subjectOf(workloads, picked);
+  if (subject === null) return null;
+  const cr = carriedCr(subject, selected);
+  const words: PinWords = cr === null ? { kind: 'unmeasured' } : pinWords(cr);
+  if (words.kind !== 'pinned') return null;
+  return (
+    <AlertCallout
+      tone="warn"
+      icon={PushPinIcon}
+      title={`Pinned to ${words.reference}`}
+      actions={
+        <Button
+          size={26}
+          icon={PushPinSlashIcon}
+          onClick={() => wiring.onPrepare({ registration, workload: subject.name })}
+        >
+          Review the pin…
+        </Button>
+      }
+    >
+      <p>
+        Workload <span className="mono">{subject.name}</span> stops following its tag until unpinned
+        — releasing resumes tag following and may roll this one workload forward.
+      </p>
+    </AlertCallout>
+  );
+}
+
+/** Compatibility wrapper combining banner or action for direct standalone callers. */
+export function AppUnpinSection(props: {
+  readonly registration: string;
+  readonly workloads: readonly WorkloadRef[];
+  readonly picked: string | null;
+  readonly selected: SelectedWorkload;
+  readonly wiring: AppUnpinWiring;
+}): ReactNode {
+  if (props.workloads.length === 0) return null;
+  const subject = subjectOf(props.workloads, props.picked);
+  if (props.picked !== null && subject === null) return null;
+  return (
+    <>
+      <AppUnpinBanner {...props} />
+      <AppUnpinAction {...props} />
+    </>
   );
 }

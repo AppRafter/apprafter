@@ -16,6 +16,7 @@
 // identity to that workload, disabled while it is the one already carried.
 import type { ReactNode } from 'react';
 import { Button } from '../../../components/Button';
+import { Card } from '../../../components/Card';
 import { type DataColumn, DataTable, type SortState } from '../../../components/DataTable';
 import type { BundleSummary } from '../../../ipc/generated/BundleSummary';
 import type { WorkloadSummaryRow } from '../../../ipc/generated/WorkloadSummaryRow';
@@ -114,40 +115,42 @@ export function WorkloadOverview({
     );
   }
   return (
-    <div style={{ display: 'grid', gap: 8 }}>
-      <DataTable<WorkloadSummaryRow>
-        label={`Workload overview (namespace ${bundle.namespace})`}
-        columns={overviewColumns(picked, onChooseWorkload)}
-        rows={bundle.rows}
-        rowKey={(row) => row.name}
-        sort={OVERVIEW_NO_SORT}
-        onSort={() => undefined}
-        empty="The overview named no workload rows."
-      />
-      {bundle.crs.read === 'denied' ? (
-        <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
-          The workload-CR list was refused — {kubeWords(bundle.crs.reason)}. PHASE and IMAGE are
-          unmeasured for every workload, never guessed.
-        </p>
-      ) : (
-        <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
-          PHASE and IMAGE are the workload CRs the namespace list answered; {UNMEASURED} is a
-          measured absence (no phase written, no image reported, or the CR is not in the namespace
-          yet), never a hidden failure.
-        </p>
-      )}
-      {bundle.pods.read === 'denied' ? (
-        <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
-          The pod list was refused — {kubeWords(bundle.pods.reason)}. PODS is unmeasured, never 0/0:
-          a denial is not a zero.
-        </p>
-      ) : (
-        <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
-          PODS is the namespace-wide operator-pod read bucketed per workload by its label. 0/0 is a
-          measured answer (nothing scheduled or scaled to zero); a refused read would say so above,
-          never as a zero.
-        </p>
-      )}
-    </div>
+    <Card title="Workload overview" note={`namespace ${bundle.namespace}`}>
+      <div style={{ display: 'grid', gap: 10 }}>
+        <DataTable<WorkloadSummaryRow>
+          label={`Workload overview (namespace ${bundle.namespace})`}
+          columns={overviewColumns(picked, onChooseWorkload)}
+          rows={bundle.rows}
+          rowKey={(row) => row.name}
+          sort={OVERVIEW_NO_SORT}
+          onSort={() => undefined}
+          empty="The overview named no workload rows."
+        />
+        {bundle.crs.read === 'denied' ? (
+          <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
+            The workload-CR list was refused — {kubeWords(bundle.crs.reason)}. PHASE and IMAGE are
+            unmeasured for every workload, never guessed.
+          </p>
+        ) : (
+          <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
+            PHASE and IMAGE are the workload CRs the namespace list answered; {UNMEASURED} is a
+            measured absence (no phase written, no image reported, or the CR is not in the namespace
+            yet), never a hidden failure.
+          </p>
+        )}
+        {bundle.pods.read === 'denied' ? (
+          <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
+            The pod list was refused — {kubeWords(bundle.pods.reason)}. PODS is unmeasured, never
+            0/0: a denial is not a zero.
+          </p>
+        ) : (
+          <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
+            PODS is the namespace-wide operator-pod read bucketed per workload by its label. 0/0 is
+            a measured answer (nothing scheduled or scaled to zero); a refused read would say so
+            above, never as a zero.
+          </p>
+        )}
+      </div>
+    </Card>
   );
 }

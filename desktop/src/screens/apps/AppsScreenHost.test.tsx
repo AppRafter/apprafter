@@ -148,8 +148,16 @@ async function userDriven(): Promise<void> {
   });
   // The crash-looping bucket beside the scaled-down ones: measured counts, visible.
   expect(within(overview).getByText('1/2')).toBeDefined();
-  expect(within(overview).getAllByText('0/0').length).toBe(2); // The staging sibling: its OWN Argo verdict is Healthy while its children fold
-  // Progressing — the row shows the OWN verdict, never the roll-up as the registration's.
+  expect(within(overview).getAllByText('0/0').length).toBe(2);
+  // A workload row is its exact ask: one new read, the same registration, that pick.
+  const beforePick = count('app_status');
+  await user.click(screen.getByRole('button', { name: 'Read api' }));
+  await until('the pick is on the wire', () => count('app_status') === beforePick + 1);
+  await settleIpc();
+  expect(appStatusSelectors().at(-1)).toEqual(['prod-eu', 'api-prod', 'api']);
+  // The sibling table lives in the History & Siblings tab: its OWN Argo verdict is Healthy
+  // while its children fold Progressing — the row shows the OWN verdict, never the roll-up.
+  await user.click(screen.getByRole('tab', { name: /History & Siblings/ }));
   const siblings = screen.getByRole('table', { name: 'Sibling registrations' });
   const stagingRow = within(siblings)
     .getByRole('button', { name: 'api-staging' })
@@ -157,20 +165,11 @@ async function userDriven(): Promise<void> {
   expect(within(stagingRow).getByText('Healthy')).toBeDefined();
   expect(within(stagingRow).queryByText('Progressing')).toBeNull();
   expect(within(stagingRow).getByText('OutOfSync')).toBeDefined();
-  // A workload row is its exact ask: one new read, the same registration, that pick.
-  const beforePick = count('app_status');
-  await user.click(screen.getByRole('button', { name: 'Read api' }));
-  await until('the pick is on the wire', () => count('app_status') === beforePick + 1);
-  await settleIpc();
-  expect(appStatusSelectors().at(-1)).toEqual(['prod-eu', 'api-prod', 'api']);
   // The sibling click: THAT exact registration, the SAME target and the SAME wide scope,
-  // one read — and no other command rode the navigation. The table is re-queried AFTER
-  // the pick: the pick's re-render replaced the row DOM, and a stale element's click
-  // would silently no-op.
+  // one read — and no other command rode the navigation.
   const beforeSibling = count('app_status');
   const commandsBefore = calls.length;
-  const siblingsAfterPick = screen.getByRole('table', { name: 'Sibling registrations' });
-  await user.click(within(siblingsAfterPick).getByRole('button', { name: 'api-staging' }));
+  await user.click(within(siblings).getByRole('button', { name: 'api-staging' }));
   await until(
     'the sibling drill-in names api-staging',
     () => count('app_status') === beforeSibling + 1,
@@ -188,9 +187,7 @@ async function userDriven(): Promise<void> {
   // The sibling's own page: the project the demo recorded, and — a single-workload
   // drill-in — the overview explicitly not read (no bulk namespace facts).
   expect(await screen.findByRole('heading', { level: 1, name: 'api-staging' })).toBeDefined();
-  const stagingFacts = await screen.findByRole('table', {
-    name: 'Registration facts of api-staging',
-  });
+  const stagingFacts = await screen.findByLabelText('Registration facts of api-staging');
   expect(within(stagingFacts).getByText('apps')).toBeDefined();
   expect(
     screen.getByText(
