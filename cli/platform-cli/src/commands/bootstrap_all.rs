@@ -526,10 +526,18 @@ fn format_elapsed(d: Duration) -> String {
 /// Trim a multi-line error chain down to the first line so the
 /// progress bar stays single-line. Kept tiny so a too-large stderr
 /// from `ssh` doesn't shove the spinner glyph off-screen.
+///
+/// Truncation is by Unicode characters, never byte indices: error
+/// text is often non-ASCII (localized ssh/OS output), and doing
+/// `&first[..79]` on it could land mid-codepoint and panic
+/// (WI-306). The cap stays 80 chars: a first line of at most 80
+/// characters is kept verbatim; a longer one is cut at 79 chars
+/// plus the ellipsis.
 fn short_error(msg: &str) -> String {
     let first = msg.lines().next().unwrap_or(msg);
-    if first.len() > 80 {
-        format!("{}…", &first[..79])
+    if first.chars().count() > 80 {
+        let truncated: String = first.chars().take(79).collect();
+        format!("{truncated}…")
     } else {
         first.to_string()
     }
@@ -813,5 +821,41 @@ mod tests {
         assert!(out.ends_with('…'));
         // 79 'x' chars + the ellipsis = 80 chars total
         assert_eq!(out.chars().count(), 80);
+    }
+
+    /// WI-306 regression: a non-ASCII character that straddles byte 79.
+    /// 78 'a' + a 4-byte emoji + 'bb' is 81 chars / 84 bytes, so the old
+    /// byte-index slice `&first[..79]` landed inside the emoji and panics
+    /// ("byte index 79 is not a char boundary"). Character truncation
+    /// yields 78 chars + the emoji + the ellipsis = 80 chars.
+    #[test]
+    fn short_error_truncates_on_char_boundary_when_multibyte_spans_byte_79() {
+        let emoji = "🦀";
+        let msg = format!("{}{emoji}bb", "a".repeat(78));
+        assert_eq!(msg.chars().count(), 81, "precondition: 81 chars");
+        assert_eq!(msg.len(), 84, "precondition: the emoji straddles byte 79");
+        let out = short_error(&msg);
+        assert_eq!(out.chars().count(), 80, "79 chars + the ellipsis");
+        assert_eq!(out, format!("{}{emoji}…", "a".repeat(78)));
+    }
+
+    /// WI-306 regression: exactly 80 characters is under the cap even when
+    /// they are all multibyte (a byte-count check would truncate it). The
+    /// first line is kept verbatim.
+    #[test]
+    fn short_error_keeps_exactly_80_multibyte_chars_unchanged() {
+        let emoji = "🦀";
+        let msg = emoji.repeat(80);
+        assert_eq!(msg.chars().count(), 80, "precondition: 80 chars");
+        assert_eq!(msg.len(), 320, "precondition: 320 bytes, well past 80");
+        assert_eq!(short_error(&msg), msg);
+    }
+
+    /// WI-306: a short multibyte first line followed by more lines still
+    /// collapses to that first line, untruncated and split-safe.
+    #[test]
+    fn short_error_keeps_short_multibyte_first_line_only() {
+        let multi = "provision failed: café\nsecond line";
+        assert_eq!(short_error(multi), "provision failed: café");
     }
 }
