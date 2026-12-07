@@ -2538,3 +2538,97 @@ describe('AppStatusScreen — the sibling table (WI-1161)', () => {
     expect(onOpenRegistration).toHaveBeenCalledWith('api-staging');
   });
 });
+
+describe('AppStatusScreen — polish: icon buttons, wrapping CR facts, and cell tooltips', () => {
+  test('Pods Logs button is icon-only with accessible name and tooltip, and CR facts use wrapping container', () => {
+    const onAsk = mock();
+    renderStatus(
+      readOf(
+        found({
+          selected: 'read',
+          detail: {
+            workload: { namespace: 'web', name: 'web' },
+            cr: {
+              cr: 'found',
+              phase: 'Ready',
+              image: {
+                tag: 'ghcr.io/acme/web:v1',
+                resolved:
+                  'ghcr.io/acme/web@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+                resolvedAt: '2026-12-01T11:55:00Z',
+              },
+            },
+            pods: {
+              kind: 'listed',
+              pods: [
+                {
+                  name: 'web-very-long-pod-name-01',
+                  ready: 1,
+                  containers: 1,
+                  phase: 'Running',
+                  restarts: 0,
+                  waiting: null,
+                },
+              ],
+            },
+          },
+        }),
+      ),
+      {
+        logs: {
+          state: { status: 'idle' },
+          lines: [],
+          hasView: false,
+          form: { pod: null, tail: '', container: '' },
+          onForm: mock(),
+          askOpen: true,
+          stopOpen: false,
+          onAsk,
+          onStop: mock(),
+        },
+      },
+    );
+
+    const podsTable = screen.getByRole('table', { name: 'Pods' });
+    const logsBtn = within(podsTable).getByRole('button', {
+      name: 'Logs web-very-long-pod-name-01',
+    });
+    expect(logsBtn.getAttribute('title')).toBe('Logs web-very-long-pod-name-01');
+    expect(logsBtn.textContent).toBe('');
+
+    const firstCell = within(podsTable).getAllByRole('cell')[0];
+    expect(firstCell?.getAttribute('title')).toBe('web-very-long-pod-name-01');
+
+    const crLine = screen.getByText(/sha256:0123456789abcdef/);
+    expect(crLine.closest('.app-cr-facts')).not.toBeNull();
+  });
+
+  test('Recent revisions rollback action is icon-only with tooltip and opens Rollback modal', async () => {
+    const user = userEvent.setup();
+    renderStatus(
+      readOf(
+        found(
+          { selected: 'not_asked', why: { why: 'not_synced' } },
+          {
+            history: [{ id: 7, revision: '0123456789abcdef', deployedAt: '2026-12-01T10:00:00Z' }],
+          },
+        ),
+      ),
+      {
+        rollback: {
+          onReview: mock(),
+        },
+      },
+    );
+
+    await user.click(screen.getByRole('tab', { name: /History & Siblings/ }));
+    const revTable = screen.getByRole('table', { name: 'Recent revisions' });
+    const btn = within(revTable).getByRole('button', {
+      name: 'Roll back to 0123456789abcdef',
+    });
+    expect(btn.getAttribute('title')).toBe('Roll back to 0123456789abcdef');
+    expect(btn.textContent).toBe('');
+    await user.click(btn);
+    expect(screen.getByRole('dialog')).toBeDefined();
+  });
+});

@@ -49,7 +49,12 @@ export type SessionAction =
   | { readonly type: 'navigate'; readonly key: string; readonly section: Section }
   | { readonly type: 'setLive'; readonly key: string; readonly live: boolean }
   | { readonly type: 'targetRenamed'; readonly from: string; readonly to: string }
-  | { readonly type: 'targetRemoved'; readonly target: string };
+  | { readonly type: 'targetRemoved'; readonly target: string }
+  | {
+      readonly type: 'restore';
+      readonly tabs: readonly TargetTab[];
+      readonly activeTabKey: string | null;
+    };
 
 function close(state: Session, key: string): Session {
   const index = state.tabs.findIndex((tab) => tab.key === key);
@@ -118,6 +123,25 @@ export function sessionReducer(state: Session, action: SessionAction): Session {
       return state.tabs
         .filter((tab) => tab.target === action.target)
         .reduce((next, tab) => close(next, tab.key), state);
+    case 'restore': {
+      // Idempotent if tabs are already open (e.g. StrictMode double invocation on mount).
+      if (state.tabs.length > 0) return state;
+      const seenKeys = new Set<string>();
+      const seenTargets = new Set<string>();
+      const tabs: TargetTab[] = [];
+      for (const tab of action.tabs) {
+        if (seenKeys.has(tab.key) || seenTargets.has(tab.target)) continue;
+        seenKeys.add(tab.key);
+        seenTargets.add(tab.target);
+        tabs.push(tab);
+      }
+      if (tabs.length === 0) return state;
+      const view: View =
+        action.activeTabKey !== null && tabs.some((tab) => tab.key === action.activeTabKey)
+          ? { kind: 'tab', key: action.activeTabKey }
+          : { kind: 'targets' };
+      return { tabs, view };
+    }
   }
 }
 

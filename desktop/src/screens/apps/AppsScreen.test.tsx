@@ -474,4 +474,39 @@ describe('AppsScreen — the read scope (WI-1158)', () => {
     );
     expect(screen.getByText('No Applications in any AppProject')).toBeDefined();
   });
+
+  test('clicking anywhere on a named row opens the registration, button fires once, and cells expose titles', async () => {
+    const onOpenRegistration = mock();
+    render(
+      <AppsScreen
+        scope={SCOPE}
+        onScopeChange={noScopeChange}
+        target="prod-eu"
+        lastContact={CONTACT}
+        now={NOW}
+        actions={actions()}
+        read={readOf(ROWS)}
+        fetching={false}
+        polling={false}
+        lastReadAt={pack.at}
+        refreshOpen={false}
+        onOpenRegistration={onOpenRegistration}
+      />,
+    );
+    const user = userEvent.setup();
+
+    const row = screen.getByRole('button', { name: 'web-prod' }).closest('tr') as HTMLElement;
+    expect(row.getAttribute('data-clickable')).toBe('true');
+    const cells = within(row).getAllByRole('cell');
+    expect(cells[0]?.getAttribute('title')).toBe('web-prod');
+    expect(cells[2]?.getAttribute('title')).toBe('web');
+    expect(cells[3]?.getAttribute('title')).toBe('git.example/acme/web');
+
+    await user.click(cells[3] as HTMLElement);
+    expect(onOpenRegistration).toHaveBeenCalledTimes(1);
+    expect(onOpenRegistration).toHaveBeenCalledWith('web-prod');
+
+    await user.click(screen.getByRole('button', { name: 'web-prod' }));
+    expect(onOpenRegistration).toHaveBeenCalledTimes(2);
+  });
 });

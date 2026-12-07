@@ -38,7 +38,13 @@ import { AlertCallout } from '../../components/AlertCallout';
 import { Button } from '../../components/Button';
 import { Card } from '../../components/Card';
 import { type DataColumn, DataTable, type SortState } from '../../components/DataTable';
-import { ArrowSquareOutIcon, SpinnerGapIcon, TerminalWindowIcon } from '../../components/icons';
+import { IconButton } from '../../components/IconButton';
+import {
+  ArrowSquareOutIcon,
+  ClockCounterClockwiseIcon,
+  SpinnerGapIcon,
+  TerminalWindowIcon,
+} from '../../components/icons';
 import { KeyValueGrid, type KeyValueItem } from '../../components/KeyValueGrid';
 import { Modal } from '../../components/Modal';
 import { PageHeader } from '../../components/PageHeader';
@@ -201,15 +207,52 @@ const podColumns = (
   onPodAsk: ((pod: string) => void) | undefined,
 ): readonly DataColumn<PodFact>[] => {
   const base: readonly DataColumn<PodFact>[] = [
-    { id: 'name', header: 'Name', cell: (pod) => pod.name ?? '?' },
-    { id: 'ready', header: 'Ready', cell: (pod) => readyCell(pod) },
-    { id: 'phase', header: 'Phase', cell: (pod) => pod.phase ?? UNMEASURED },
-    { id: 'waiting', header: 'Waiting', cell: (pod) => pod.waiting ?? UNMEASURED },
-    { id: 'restarts', header: 'Restarts', align: 'end', cell: (pod) => String(pod.restarts) },
-    { id: 'age', header: 'Age', cell: (pod) => podAgeCell(pod, now) },
+    {
+      id: 'name',
+      header: 'Name',
+      title: (pod) => pod.name ?? undefined,
+      cell: (pod) => pod.name ?? '?',
+    },
+    {
+      id: 'ready',
+      header: 'Ready',
+      width: '58px',
+      title: (pod) => readyCell(pod),
+      cell: (pod) => readyCell(pod),
+    },
+    {
+      id: 'phase',
+      header: 'Phase',
+      width: '84px',
+      title: (pod) => pod.phase ?? undefined,
+      cell: (pod) => pod.phase ?? UNMEASURED,
+    },
+    {
+      id: 'waiting',
+      header: 'Waiting',
+      width: '96px',
+      title: (pod) => pod.waiting ?? undefined,
+      cell: (pod) => pod.waiting ?? UNMEASURED,
+    },
+    {
+      id: 'restarts',
+      header: 'Restarts',
+      width: '74px',
+      align: 'end',
+      cell: (pod) => String(pod.restarts),
+    },
+    {
+      id: 'age',
+      header: 'Age',
+      width: '58px',
+      title: (pod) => podAgeCell(pod, now),
+      cell: (pod) => podAgeCell(pod, now),
+    },
     {
       id: 'config',
       header: 'Config',
+      width: '86px',
+      title: (pod) => freshnessWords(pod),
       cell: (pod) =>
         pod.configFreshness === 'old' ? (
           <span style={{ color: 'var(--warn)' }}>{freshnessWords(pod)}</span>
@@ -225,18 +268,18 @@ const podColumns = (
         {
           id: 'logs',
           header: 'Logs',
+          width: '54px',
+          align: 'end',
           cell: (pod) =>
             pod.name === null ? (
               <span style={{ color: 'var(--fg-faint)', fontSize: 12 }}>?</span>
             ) : (
-              <Button
-                size={26}
-                variant="ghost"
+              <IconButton
+                label={`Logs ${pod.name}`}
                 icon={TerminalWindowIcon}
+                size={26}
                 onClick={() => onPodAsk(pod.name ?? '')}
-              >
-                {`Logs ${pod.name}`}
-              </Button>
+              />
             ),
         },
       ];
@@ -254,6 +297,7 @@ const siblingColumns = (
   {
     id: 'name',
     header: 'Registration',
+    title: (row) => row.name ?? undefined,
     cell: (row) => {
       // Named rows are individually reachable: the exact ask that opens THIS
       // registration (a new read identity, the same target and scope). A nameless
@@ -268,16 +312,31 @@ const siblingColumns = (
       );
     },
   },
-  { id: 'env', header: 'Environment', cell: (row) => envCell(row) },
+  {
+    id: 'env',
+    header: 'Environment',
+    width: '104px',
+    title: (row) => envCell(row),
+    cell: (row) => envCell(row),
+  },
   {
     id: 'namespace',
     header: 'Namespace',
+    title: (row) => row.destinationNamespace ?? undefined,
     cell: (row) => row.destinationNamespace ?? UNMEASURED,
   },
-  { id: 'sync', header: 'Sync', cell: (row) => row.sync ?? 'Unknown' },
+  {
+    id: 'sync',
+    header: 'Sync',
+    width: '104px',
+    title: (row) => row.sync ?? 'Unknown',
+    cell: (row) => row.sync ?? 'Unknown',
+  },
   {
     id: 'health',
     header: 'Health',
+    width: '120px',
+    title: (row) => row.argoHealth ?? undefined,
     cell: (row) =>
       row.argoHealth === undefined ? (
         UNMEASURED
@@ -361,6 +420,10 @@ function Siblings({
         sort={NO_SORT}
         onSort={keepSort}
         empty="The scope named no rows."
+        onRowClick={(row) => {
+          if (row.name !== null) onOpenRegistration(row.name);
+        }}
+        rowClickable={(row) => row.name !== null}
       />
     </>
   );
@@ -390,22 +453,22 @@ function Conditions({ conditions }: { conditions: RegistrationConditions | undef
     );
   }
   return (
-    <div style={{ display: 'grid', gap: 10 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0 }}>
       {conditions.items.map((cond) => (
         <div
           // A condition's identity: its own type and its own text. Two conditions with
           // byte-identical text render twice either way — React accepts the repeated
           // key, and no array index leaks into the identity.
           key={`${cond.type}/${cond.lines.join('\u0000')}/${cond.truncated ? 't' : 'w'}`}
-          style={{ display: 'grid', gap: 4 }}
+          style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}
         >
-          <p style={{ margin: 0 }} role="note">
+          <p className="app-wrap-text" role="note">
             {`${cond.type}: ${cond.lines[0] ?? ''}`}
           </p>
           {cond.lines.length > 1 && (
             <pre
+              className="app-wrap-text"
               style={{
-                margin: 0,
                 whiteSpace: 'pre-wrap',
                 font: 'inherit',
                 color: 'var(--fg-faint)',
@@ -416,7 +479,11 @@ function Conditions({ conditions }: { conditions: RegistrationConditions | undef
             </pre>
           )}
           {cond.truncated && (
-            <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
+            <p
+              className="app-wrap-text"
+              style={{ color: 'var(--fg-faint)', fontSize: 12 }}
+              role="note"
+            >
               This condition was bounded before it crossed to the screen — the lines above are a
               prefix. The full text stays in the cluster; `app status` prints it whole.
             </p>
@@ -424,7 +491,7 @@ function Conditions({ conditions }: { conditions: RegistrationConditions | undef
         </div>
       ))}
       {conditions.dropped > 0 && (
-        <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
+        <p className="app-wrap-text" style={{ color: 'var(--fg-faint)', fontSize: 12 }} role="note">
           {`${conditions.dropped} further condition${
             conditions.dropped === 1 ? ' was' : 's were'
           } dropped by the wire bound and ${conditions.dropped === 1 ? 'is' : 'are'} not shown here; \`app status\` prints the whole set.`}
@@ -462,16 +529,21 @@ function RecentRevisions({
     {
       id: 'id',
       header: 'Id',
+      width: '52px',
+      title: (e) => (e.id === undefined ? undefined : `#${e.id}`),
       cell: (e) => <span className="mono">{e.id === undefined ? UNMEASURED : `#${e.id}`}</span>,
     },
     {
       id: 'revision',
       header: 'Revision',
+      title: (e) => e.revision,
       cell: (e) => <span className="mono">{e.revision ?? UNMEASURED}</span>,
     },
     {
       id: 'deployed',
       header: 'Deployed',
+      width: '156px',
+      title: (e) => e.deployedAt,
       cell: (e) => <span className="mono">{e.deployedAt ?? UNMEASURED}</span>,
     },
   ];
@@ -483,16 +555,16 @@ function RecentRevisions({
           {
             id: 'rollback',
             header: 'Action',
+            width: '60px',
             align: 'end',
             cell: (e) =>
               e.revision === undefined || e.revision.trim() === '' ? null : (
-                <Button
+                <IconButton
+                  label={`Roll back to ${e.revision}`}
+                  icon={ClockCounterClockwiseIcon}
                   size={26}
-                  variant="ghost"
                   onClick={() => onRollbackRevision(e.revision ?? '')}
-                >
-                  Roll back to this…
-                </Button>
+                />
               ),
           },
         ];
@@ -539,11 +611,35 @@ function TrackedResources({ resources }: { resources: TrackedResourceRow[] | und
     <DataTable<TrackedResourceRow>
       label="Tracked resources"
       columns={[
-        { id: 'kind', header: 'Kind', cell: (r) => r.kind ?? UNMEASURED },
-        { id: 'name', header: 'Name', cell: (r) => r.name },
-        { id: 'namespace', header: 'Namespace', cell: (r) => r.namespace ?? UNMEASURED },
-        { id: 'status', header: 'Status', cell: (r) => r.status ?? UNMEASURED },
-        { id: 'health', header: 'Health', cell: (r) => r.health ?? UNMEASURED },
+        {
+          id: 'kind',
+          header: 'Kind',
+          width: '120px',
+          title: (r) => r.kind,
+          cell: (r) => r.kind ?? UNMEASURED,
+        },
+        { id: 'name', header: 'Name', title: (r) => r.name, cell: (r) => r.name },
+        {
+          id: 'namespace',
+          header: 'Namespace',
+          width: '140px',
+          title: (r) => r.namespace,
+          cell: (r) => r.namespace ?? UNMEASURED,
+        },
+        {
+          id: 'status',
+          header: 'Status',
+          width: '104px',
+          title: (r) => r.status,
+          cell: (r) => r.status ?? UNMEASURED,
+        },
+        {
+          id: 'health',
+          header: 'Health',
+          width: '110px',
+          title: (r) => r.health,
+          cell: (r) => r.health ?? UNMEASURED,
+        },
       ]}
       rows={resources}
       rowKey={(r) => `${r.kind ?? '?'}/${r.name}/${r.namespace ?? ''}`}
@@ -696,17 +792,15 @@ function Cr({ cr, now }: { cr: CrFacts; now: number }): ReactNode {
         ? ` (resolved ${formatPodAge(resolvedAt, now)} ago)`
         : '';
     return (
-      <div style={{ display: 'grid', gap: 6 }}>
-        <p style={{ margin: 0 }} role="note">
+      <div className="app-cr-facts">
+        <p role="note">
           {cr.phase === null
             ? 'The inner Application CR was read; its status.phase is not written yet.'
             : `The inner Application CR’s phase: ${cr.phase}.`}
         </p>
-        <p style={{ margin: 0 }} role="note">
-          {pin}
-        </p>
+        <p role="note">{pin}</p>
         {(tag !== undefined || resolved !== undefined) && (
-          <p style={{ margin: 0 }} role="note">
+          <p role="note">
             {tag !== undefined && resolved !== undefined
               ? `The CR tracks ${tag}, resolved to ${resolved}${resolvedAge}.`
               : tag !== undefined
@@ -719,14 +813,14 @@ function Cr({ cr, now }: { cr: CrFacts; now: number }): ReactNode {
   }
   if (cr.cr === 'missing') {
     return (
-      <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
+      <p className="app-wrap-text" style={{ color: 'var(--fg-faint)', fontSize: 12 }} role="note">
         The exact inner Application CR was not found where this workload resolves — it may be
         unsynced or removed. The pods’ own facts below, if any, are independent of it.
       </p>
     );
   }
   return (
-    <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
+    <p className="app-wrap-text" style={{ color: 'var(--fg-faint)', fontSize: 12 }} role="note">
       The CR read was refused — {kubeWords(cr.reason)}. The pods’ own facts below, if any, are
       independent of it.
     </p>
@@ -853,14 +947,21 @@ function Found({
           NO_ROLLUP_WORDS
         ),
     },
-    { key: 'env', label: 'Environment', value: envCell(row), mono: true },
+    { key: 'env', label: 'Environment', value: envCell(row), mono: true, title: envCell(row) },
     {
       key: 'namespace',
       label: 'Namespace',
       value: row.destinationNamespace ?? '?',
       mono: true,
+      ...(row.destinationNamespace !== null && { title: row.destinationNamespace }),
     },
-    { key: 'project', label: 'Project', value: answer.project ?? UNMEASURED, mono: true },
+    {
+      key: 'project',
+      label: 'Project',
+      value: answer.project ?? UNMEASURED,
+      mono: true,
+      ...(answer.project != null && { title: answer.project }),
+    },
     {
       key: 'repo',
       label: 'Repo',
@@ -885,7 +986,13 @@ function Found({
   ];
 
   const metaItems: KeyValueItem[] = [
-    { key: 'reg', label: 'Registration', value: row.name ?? '?', mono: true },
+    {
+      key: 'reg',
+      label: 'Registration',
+      value: row.name ?? '?',
+      mono: true,
+      ...(row.name !== null && { title: row.name }),
+    },
     { key: 'sync', label: 'Sync', value: row.sync ?? 'Unknown' },
     {
       key: 'workloads',
@@ -898,6 +1005,7 @@ function Found({
       label: 'Source path',
       value: answer.sourcePath ?? UNMEASURED,
       mono: true,
+      ...(answer.sourcePath != null && { title: answer.sourcePath }),
     },
     {
       key: 'appLabel',
@@ -905,6 +1013,7 @@ function Found({
       value: application ?? 'none — a legacy registration (no application label)',
       mono: application !== null,
       span: 2,
+      ...(application !== null && { title: application }),
     },
   ];
 
@@ -1048,43 +1157,45 @@ function Found({
         aria-label={tabItems.find((t) => t.id === tab)?.label}
       >
         {tab === 'overview' && (
-          <div className="app-split-cols">
-            <div className="app-panel-stack">
-              <WorkloadOverview
-                bundle={answer.bundle}
-                picked={picked}
-                onChooseWorkload={onChooseWorkload}
-              />
-              {selected.selected === 'not_asked' && <NoChildRead why={selected.why} />}
-              {selected.selected === 'read' && (
-                <Card
-                  title={`Workload ${selected.detail.workload.name}`}
-                  note={
-                    picked === null
-                      ? workloads.length === 1
-                        ? 'the bundle’s only reported workload, read without an explicit pick'
-                        : 'read without an explicit pick'
-                      : `namespace ${selected.detail.workload.namespace ?? 'unknown'}`
-                  }
-                >
-                  <Pods pods={selected.detail.pods} now={now} onPodAsk={handlePodLogs} />
-                </Card>
-              )}
-            </div>
-            <div className="app-panel-stack">
-              {selected.selected === 'read' && (
-                <>
-                  <Card title={`Workload CR (${selected.detail.workload.name})`}>
-                    <Cr cr={selected.detail.cr} now={now} />
-                  </Card>
-                  {selected.detail.cr.cr === 'found' && (
-                    <WorkloadDiagnostics diagnostics={selected.detail.cr.diagnostics} now={now} />
-                  )}
-                </>
-              )}
-              <Card title="Argo CD conditions">
-                <Conditions conditions={answer.conditions} />
+          <div className="app-panel-stack">
+            <WorkloadOverview
+              bundle={answer.bundle}
+              picked={picked}
+              onChooseWorkload={onChooseWorkload}
+            />
+            {selected.selected === 'not_asked' && <NoChildRead why={selected.why} />}
+            {selected.selected === 'read' && (
+              <Card
+                title={`Workload ${selected.detail.workload.name}`}
+                note={
+                  picked === null
+                    ? workloads.length === 1
+                      ? 'the bundle’s only reported workload, read without an explicit pick'
+                      : 'read without an explicit pick'
+                    : `namespace ${selected.detail.workload.namespace ?? 'unknown'}`
+                }
+              >
+                <Pods pods={selected.detail.pods} now={now} onPodAsk={handlePodLogs} />
               </Card>
+            )}
+            <div className="app-split-cols">
+              <div className="app-panel-stack">
+                {selected.selected === 'read' && (
+                  <>
+                    <Card title={`Workload CR (${selected.detail.workload.name})`}>
+                      <Cr cr={selected.detail.cr} now={now} />
+                    </Card>
+                    {selected.detail.cr.cr === 'found' && (
+                      <WorkloadDiagnostics diagnostics={selected.detail.cr.diagnostics} now={now} />
+                    )}
+                  </>
+                )}
+              </div>
+              <div className="app-panel-stack">
+                <Card title="Argo CD conditions">
+                  <Conditions conditions={answer.conditions} />
+                </Card>
+              </div>
             </div>
           </div>
         )}

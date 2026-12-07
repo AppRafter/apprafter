@@ -143,4 +143,39 @@ describe('sessionReducer', () => {
     expect(state.view).toEqual({ kind: 'targets' });
     expect(state.tabs).toHaveLength(4);
   });
+
+  test('restore recovers tabs and active tab, deduplicates, falls back to targets, and is idempotent', () => {
+    const saved = [
+      { key: 'k1', target: 'prod-eu', section: 'apps' as const, live: false },
+      { key: 'k1', target: 'prod-eu', section: 'overview' as const },
+      { key: 'k2', target: 'staging', section: 'nodes' as const },
+      { key: 'k3', target: 'staging', section: 'overview' as const },
+    ];
+    const restored = sessionReducer(INITIAL_SESSION, {
+      type: 'restore',
+      tabs: saved,
+      activeTabKey: 'k2',
+    });
+    expect(restored.tabs).toEqual([
+      { key: 'k1', target: 'prod-eu', section: 'apps', live: false },
+      { key: 'k2', target: 'staging', section: 'nodes' },
+    ]);
+    expect(restored.view).toEqual({ kind: 'tab', key: 'k2' });
+
+    const fallback = sessionReducer(INITIAL_SESSION, {
+      type: 'restore',
+      tabs: saved,
+      activeTabKey: 'missing',
+    });
+    expect(fallback.view).toEqual({ kind: 'targets' });
+
+    const alreadyOpen = open(INITIAL_SESSION, 'lab', 'k-lab');
+    expect(
+      sessionReducer(alreadyOpen, {
+        type: 'restore',
+        tabs: saved,
+        activeTabKey: 'k1',
+      }),
+    ).toBe(alreadyOpen);
+  });
 });

@@ -553,6 +553,98 @@ describe('LockGate around the real Shell: the bell and the Inbox view live and d
     expect(await screen.findByRole('heading', { name: 'Open a cluster' })).toBeDefined();
     expect(screen.queryByRole('heading', { level: 1, name: 'Notifications' })).toBeNull();
   });
+
+  function setupRealShellMocks() {
+    clearMocks();
+    mockWindows('main');
+    let unlocks = 0;
+    mockIPC(
+      (cmd) => {
+        calls.push(cmd);
+        if (cmd === 'lock_status') return status;
+        if (cmd === 'unlock') {
+          unlocks += 1;
+          return lockState({ locked: false, seq: unlocks });
+        }
+        if (cmd === 'op_list') return [];
+        if (cmd === 'target_list') return TARGETS;
+        if (cmd === 'settings_get') return settings();
+        if (cmd === 'app_info') return appInfo();
+        if (cmd === 'op_subscribe') return { subscription: calls.length, replay: [] };
+        if (cmd === 'plugin:window|is_maximized') return false;
+        return null;
+      },
+      { shouldMockEvents: true },
+    );
+    return gatedShell();
+  }
+
+  test('idle lock unmounts Shell while locked and restores open cluster tabs on unlock', async () => {
+    const user = setupRealShellMocks();
+    await screen.findByRole('heading', { name: 'AppRafter is locked' });
+    await user.click(screen.getByRole('button', { name: 'Unlock' }));
+    await user.click(await screen.findByRole('button', { name: 'Open prod-eu' }));
+    await user.click(screen.getByRole('button', { name: 'Applications' }));
+    expect(screen.getByRole('tab', { name: /prod-eu/ }).getAttribute('aria-selected')).toBe('true');
+
+    await changed(lockState({ reason: 'idle', seq: 2 }));
+    expect(screen.getByRole('heading', { name: 'AppRafter is locked' })).toBeDefined();
+    expect(screen.queryByRole('tab', { name: /prod-eu/ })).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: 'Unlock' }));
+    const restoredTab = await screen.findByRole('tab', { name: /prod-eu/ });
+    expect(restoredTab.getAttribute('aria-selected')).toBe('true');
+    expect(await screen.findByRole('heading', { level: 1, name: 'Applications' })).toBeDefined();
+  });
+
+  test('idle lock preserves open tabs in the strip while still resetting Inbox view to Targets', async () => {
+    const user = setupRealShellMocks();
+    await screen.findByRole('heading', { name: 'AppRafter is locked' });
+    await user.click(screen.getByRole('button', { name: 'Unlock' }));
+    await user.click(await screen.findByRole('button', { name: 'Open prod-eu' }));
+    await user.click(
+      await screen.findByRole('button', { name: 'Notifications, unread count unavailable' }),
+    );
+    expect(screen.getByRole('heading', { level: 1, name: 'Notifications' })).toBeDefined();
+
+    await changed(lockState({ reason: 'idle', seq: 2 }));
+    expect(screen.queryByRole('tab', { name: /prod-eu/ })).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: 'Unlock' }));
+    expect(await screen.findByRole('heading', { name: 'Open a cluster' })).toBeDefined();
+    expect(screen.queryByRole('heading', { level: 1, name: 'Notifications' })).toBeNull();
+    expect(screen.getByRole('tab', { name: /prod-eu/ })).toBeDefined();
+  });
+
+  test('secrets_locked clears saved cluster tabs on unlock', async () => {
+    const user = setupRealShellMocks();
+    await screen.findByRole('heading', { name: 'AppRafter is locked' });
+    await user.click(screen.getByRole('button', { name: 'Unlock' }));
+    await user.click(await screen.findByRole('button', { name: 'Open prod-eu' }));
+    expect(screen.getByRole('tab', { name: /prod-eu/ })).toBeDefined();
+
+    await changed(lockState({ reason: 'secrets_locked', seq: 2 }));
+    expect(screen.getByRole('heading', { name: 'AppRafter is locked' })).toBeDefined();
+
+    await user.click(screen.getByRole('button', { name: 'Unlock' }));
+    expect(await screen.findByRole('heading', { name: 'Open a cluster' })).toBeDefined();
+    expect(screen.queryByRole('tab', { name: /prod-eu/ })).toBeNull();
+  });
+
+  test('manual lock clears saved cluster tabs on unlock', async () => {
+    const user = setupRealShellMocks();
+    await screen.findByRole('heading', { name: 'AppRafter is locked' });
+    await user.click(screen.getByRole('button', { name: 'Unlock' }));
+    await user.click(await screen.findByRole('button', { name: 'Open prod-eu' }));
+    expect(screen.getByRole('tab', { name: /prod-eu/ })).toBeDefined();
+
+    await changed(lockState({ reason: 'manual', seq: 2 }));
+    expect(screen.getByRole('heading', { name: 'AppRafter is locked' })).toBeDefined();
+
+    await user.click(screen.getByRole('button', { name: 'Unlock' }));
+    expect(await screen.findByRole('heading', { name: 'Open a cluster' })).toBeDefined();
+    expect(screen.queryByRole('tab', { name: /prod-eu/ })).toBeNull();
+  });
 });
 
 // WI-911: the tray close notice (WI-907) answers the native close, and answering it must not

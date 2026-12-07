@@ -222,6 +222,7 @@ function columnsFor(
       id: 'name',
       header: 'Registration',
       sortValue: (row) => row.name,
+      title: (row) => row.name ?? undefined,
       cell: (row) => {
         const words = row.name ?? '?';
         if (onOpen === undefined || row.name === null) return words;
@@ -236,7 +237,9 @@ function columnsFor(
     {
       id: 'env',
       header: 'Environment',
+      width: '104px',
       sortValue: (row) => row.env,
+      title: (row) => envCell(row),
       cell: (row) => (
         <Tag variant="chip" mono>
           {envCell(row)}
@@ -247,6 +250,7 @@ function columnsFor(
       id: 'namespace',
       header: 'Namespace',
       sortValue: (row) => row.destinationNamespace,
+      title: (row) => row.destinationNamespace ?? undefined,
       cell: (row) => <span className="mono">{row.destinationNamespace ?? '?'}</span>,
     },
     {
@@ -257,14 +261,16 @@ function columnsFor(
       id: 'repo',
       header: 'Repo',
       sortValue: (row) => row.repo,
+      title: (row) => row.repo ?? undefined,
       cell: (row) => <span className="mono">{row.repo ?? '?'}</span>,
     },
     {
       id: 'workloads',
       header: 'Workloads',
       align: 'end',
-      width: '96px',
+      width: '86px',
       sortValue: (row) => row.workloads,
+      title: (row) => (row.workloads === null ? UNMEASURED : String(row.workloads)),
       cell: (row) => (
         <span className="mono">{row.workloads === null ? UNMEASURED : String(row.workloads)}</span>
       ),
@@ -272,7 +278,9 @@ function columnsFor(
     {
       id: 'sync',
       header: 'Sync',
+      width: '100px',
       sortValue: (row) => row.sync,
+      title: (row) => row.sync ?? 'Unknown',
       cell: (row) => (
         <StatusPill tone={syncTone(row.sync)} size={20}>
           {row.sync ?? 'Unknown'}
@@ -283,6 +291,7 @@ function columnsFor(
       id: 'health',
       header: 'Health',
       // No sortValue: a rank over Argo's own words would be a verdict of our own.
+      title: (row) => healthWords(row.health),
       cell: (row) => {
         const words = healthWords(row.health);
         return (
@@ -371,6 +380,12 @@ function Table({
         sort={sort}
         onSort={setSort}
         empty="No applications match this filter."
+        {...(onOpen !== undefined && {
+          onRowClick: (row: AppListRow) => {
+            if (row.name !== null) onOpen(row.name);
+          },
+          rowClickable: (row: AppListRow) => row.name !== null,
+        })}
       />
       <div className="apps-table-footer">
         <p style={{ margin: 0 }} role="note">

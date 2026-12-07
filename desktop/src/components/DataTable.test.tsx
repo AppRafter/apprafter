@@ -209,4 +209,55 @@ describe('DataTable', () => {
     table({ rows: [], choose: { selected: null, onChoose: () => {}, radioLabel: (r) => r.sku } });
     expect(screen.getByText('Nothing matches.').closest('td')?.getAttribute('colspan')).toBe('4');
   });
+
+  test('clickable rows call onRowClick, guard disabled/interactive descendants, and render cell titles', async () => {
+    const onRowClick = mock();
+    const onButton = mock();
+    const columns: DataColumn<Row>[] = [
+      {
+        id: 'sku',
+        header: 'Type',
+        title: (r) => `SKU: ${r.sku}`,
+        cell: (r) => (
+          <button type="button" onClick={onButton}>
+            {r.sku}
+          </button>
+        ),
+      },
+      {
+        id: 'price',
+        header: 'Price',
+        title: (r) => (r.price === null ? undefined : String(r.price)),
+        cell: (r) => String(r.price),
+      },
+    ];
+    table({
+      columns,
+      onRowClick,
+      rowClickable: (r) => r.ok,
+    });
+    const user = userEvent.setup();
+    const rowB = screen.getByRole('button', { name: 'b' }).closest('tr') as HTMLElement;
+    expect(rowB.getAttribute('data-clickable')).toBe('true');
+    const rowC = screen.getByRole('button', { name: 'c' }).closest('tr') as HTMLElement;
+    expect(rowC.hasAttribute('data-clickable')).toBe(false);
+
+    // Cell titles appear on <td>.
+    expect(within(rowB).getAllByRole('cell')[0]?.getAttribute('title')).toBe('SKU: b');
+    expect(within(rowB).getAllByRole('cell')[1]?.getAttribute('title')).toBe('7');
+
+    // Clicking the non-interactive cell fires onRowClick.
+    await user.click(within(rowB).getAllByRole('cell')[1] as HTMLElement);
+    expect(onRowClick).toHaveBeenCalledTimes(1);
+    expect(onRowClick).toHaveBeenCalledWith(ROWS[0]);
+
+    // Clicking the interactive button inside the row does not double-fire onRowClick.
+    await user.click(screen.getByRole('button', { name: 'b' }));
+    expect(onButton).toHaveBeenCalledTimes(1);
+    expect(onRowClick).toHaveBeenCalledTimes(1);
+
+    // Clicking a row where rowClickable is false does nothing.
+    await user.click(within(rowC).getAllByRole('cell')[1] as HTMLElement);
+    expect(onRowClick).toHaveBeenCalledTimes(1);
+  });
 });

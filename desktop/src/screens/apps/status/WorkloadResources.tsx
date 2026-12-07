@@ -168,46 +168,94 @@ const NO_SORT: SortState = { column: 'name', direction: 'ascending' };
 const KEEP_SORT = (): void => undefined;
 
 const SERVICE_COLUMNS: readonly DataColumn<ServiceFact>[] = [
-  { id: 'name', header: 'Name', cell: (s) => <span className="mono">{s.name}</span> },
-  { id: 'type', header: 'Type', cell: (s) => s.type },
+  {
+    id: 'name',
+    header: 'Name',
+    title: (s) => s.name,
+    cell: (s) => <span className="mono">{s.name}</span>,
+  },
+  { id: 'type', header: 'Type', width: '120px', title: (s) => s.type, cell: (s) => s.type },
   {
     id: 'clusterIp',
     header: 'Cluster IP',
+    width: '140px',
+    title: (s) => s.clusterIp,
     cell: (s) => <span className="mono">{s.clusterIp}</span>,
   },
   {
     id: 'ports',
     header: 'Ports',
+    title: (s) => (s.ports.length > 0 ? s.ports.join(', ') : undefined),
     cell: (s) => <span className="mono">{s.ports.length > 0 ? s.ports.join(', ') : '—'}</span>,
   },
 ];
 
 const CLAIM_COLUMNS: readonly DataColumn<ResourceClaimFact>[] = [
-  { id: 'name', header: 'Name', cell: (c) => <span className="mono">{c.name}</span> },
-  { id: 'provider', header: 'Provider', cell: (c) => c.provider ?? '—' },
-  { id: 'ready', header: 'Ready', cell: (c) => claimReadyCell(c.ready) },
-  { id: 'scheduled', header: 'Scheduled', cell: (c) => (c.scheduled ? 'true' : 'false') },
+  {
+    id: 'name',
+    header: 'Name',
+    width: '140px',
+    title: (c) => c.name,
+    cell: (c) => <span className="mono">{c.name}</span>,
+  },
+  {
+    id: 'provider',
+    header: 'Provider',
+    width: '92px',
+    title: (c) => c.provider ?? undefined,
+    cell: (c) => c.provider ?? '—',
+  },
+  {
+    id: 'ready',
+    header: 'Ready',
+    width: '60px',
+    title: (c) => claimReadyCell(c.ready),
+    cell: (c) => claimReadyCell(c.ready),
+  },
+  {
+    id: 'scheduled',
+    header: 'Scheduled',
+    width: '86px',
+    title: (c) => (c.scheduled ? 'true' : 'false'),
+    cell: (c) => (c.scheduled ? 'true' : 'false'),
+  },
   {
     id: 'backing',
     header: 'Backing',
+    width: '88px',
+    title: (c) => c.backing ?? undefined,
     cell: (c) => <span className="mono">{c.backing ?? '—'}</span>,
   },
-  { id: 'size', header: 'Size', cell: (c) => <span className="mono">{c.size ?? '—'}</span> },
+  {
+    id: 'size',
+    header: 'Size',
+    width: '112px',
+    title: (c) => c.size ?? undefined,
+    cell: (c) => <span className="mono">{c.size ?? '—'}</span>,
+  },
   {
     id: 'secret',
     header: 'Secret',
+    title: (c) => c.secretRef ?? undefined,
     cell: (c) => <span className="mono">{c.secretRef ?? '-'}</span>,
   },
 ];
 
 const SECRET_COLUMNS: readonly DataColumn<SecretRefFact>[] = [
-  { id: 'env', header: 'Variable', cell: (b) => <span className="mono">{b.env}</span> },
+  {
+    id: 'env',
+    header: 'Variable',
+    width: '32%',
+    title: (b) => b.env,
+    cell: (b) => <span className="mono">{b.env}</span>,
+  },
   {
     id: 'source',
     header: 'Secret / Key',
+    title: (b) => `${b.secret}/${b.key}`,
     cell: (b) => <span className="mono">{`${b.secret}/${b.key}`}</span>,
   },
-  { id: 'scope', header: 'Scope', cell: (b) => b.scope },
+  { id: 'scope', header: 'Scope', width: '120px', title: (b) => b.scope, cell: (b) => b.scope },
 ];
 
 /** One fact's three-state Card: unavailable (`undefined`) vs measured-empty (`listed`
@@ -314,7 +362,7 @@ export function WorkloadResources({
                 seenCounts.set(text, seen + 1);
                 const key = seen === 0 ? text : `${text}#${seen}`;
                 return (
-                  <li key={key} style={noteStyle}>
+                  <li key={key} className="app-wrap-text">
                     {line}
                   </li>
                 );

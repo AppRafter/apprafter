@@ -193,15 +193,12 @@ export const StaleConfigNote = ({ pods }: { pods: readonly PodFact[] }): ReactNo
   );
 };
 
-const noteStyle = { margin: 0 } as const;
-const warnStyle = { margin: 0, color: 'var(--warn)' } as const;
-
 /** One rendered diagnostic line, plus whether the caller paints it as a warning — the
  *  CLI's `RenderedLine`, so the words stay plain data and the tone stays presentation. */
 function DiagnosticLine({ text, warn }: { text: string; warn: boolean }): ReactNode {
   if (text === '') return null;
   return (
-    <p style={warn ? warnStyle : noteStyle} role="note">
+    <p className="app-wrap-text" style={warn ? { color: 'var(--warn)' } : undefined} role="note">
       {text}
     </p>
   );
@@ -242,11 +239,16 @@ export function WorkloadDiagnostics({
   if (!hasAnything) return null;
   return (
     <Card title="Diagnostics">
-      <div style={{ display: 'grid', gap: 6 }}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
         {held !== null &&
           held.message !== '' &&
           notReadyWords(held).map((line) => (
-            <p key={`not-ready:${line}`} style={warnStyle} role="note">
+            <p
+              key={`not-ready:${line}`}
+              className="app-wrap-text"
+              style={{ color: 'var(--warn)' }}
+              role="note"
+            >
               {line}
             </p>
           ))}

@@ -455,6 +455,7 @@
 .callout-body {
   color: var(--fg-muted);
   line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 
 .callout-body p {
@@ -588,6 +589,25 @@
   flex-direction: column;
   gap: 14px;
   min-width: 0;
+}
+
+.app-panel-stack > .card {
+  min-width: 0;
+}
+
+.app-cr-facts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.app-cr-facts > *,
+.app-wrap-text {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* --- Dark Log Viewer --- */

@@ -22,6 +22,7 @@ import {
   Activity,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useReducer,
   useRef,
@@ -54,6 +55,7 @@ import { usePlatform } from '../state/platform';
 import type { ForegroundStatusView } from '../state/pulsePresentation';
 import { ScopeContext, useScope } from '../state/scope';
 import { INITIAL_SESSION, type SessionAction, type TargetTab } from '../state/session';
+import { useSessionResumeHandle } from '../state/sessionResume';
 import { useSettings } from '../state/settings';
 import { acceptShownOverviewStatus } from '../state/shellPulse';
 import { createShellTabOwners, nextAppReadId, type ShellTabOwners } from '../state/shellTabs';
@@ -176,13 +178,24 @@ export function Shell() {
   const tabOwners = useRef<ShellTabOwners | null>(null);
   if (tabOwners.current === null) tabOwners.current = createShellTabOwners(scope);
   const owners = tabOwners.current;
+  const sessionResume = useSessionResumeHandle();
   const dispatch = useCallback(
     (action: SessionAction) => {
       const next = owners.dispatch(action);
-      if (next !== null) setSession(next);
+      if (next !== null) {
+        sessionResume?.remember(next);
+        setSession(next);
+      }
     },
-    [owners],
+    [owners, sessionResume],
   );
+
+  useLayoutEffect(() => {
+    const saved = sessionResume?.peek();
+    if (saved !== null && saved !== undefined && saved.tabs.length > 0) {
+      dispatch({ type: 'restore', tabs: saved.tabs, activeTabKey: saved.activeTabKey });
+    }
+  }, [dispatch, sessionResume]);
 
   // Settings' scope while it is open: its close ends it.
   const [settings, setSettings] = useState<ScopeHandle | null>(null);

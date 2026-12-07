@@ -19,6 +19,8 @@ export interface DataColumn<R> {
   readonly width?: string;
   /** Present: the column sorts by this value. */
   readonly sortValue?: (row: R) => number | string | null;
+  /** Optional native tooltip (`title`) placed on the cell (`<td>`) so truncated values remain readable on hover. */
+  readonly title?: (row: R) => string | undefined;
   readonly cell: (row: R) => ReactNode;
 }
 
@@ -44,6 +46,21 @@ export interface DataTableProps<R> {
   readonly empty: ReactNode;
   /** Below the rows, inside the scroll box (the sold-out reveal). */
   readonly after?: ReactNode;
+  readonly onRowClick?: ((row: R) => void) | undefined;
+  readonly rowClickable?: ((row: R) => boolean) | undefined;
+}
+
+function isInteractiveTarget(target: EventTarget | null, row: HTMLElement): boolean {
+  if (!(target instanceof Element)) return false;
+  const interactive = target.closest(
+    'button, a, input, select, textarea, summary, [role="button"], [role="link"]',
+  );
+  return interactive !== null && interactive !== row;
+}
+
+function hasTextSelection(): boolean {
+  const selection = window.getSelection?.();
+  return selection !== null && selection !== undefined && selection.toString().trim().length > 0;
 }
 
 export function nextSort(current: SortState, column: string): SortState {
@@ -86,6 +103,8 @@ export function DataTable<R>({
   maxHeight,
   empty,
   after,
+  onRowClick,
+  rowClickable,
 }: DataTableProps<R>) {
   const group = useId();
   const sorted = sortRows(rows, columns, sort);
@@ -159,13 +178,28 @@ export function DataTable<R>({
             const key = rowKey(row);
             const off = choose?.disabled?.(row) ?? false;
             const chosen = choose?.selected === key;
+            const clickable =
+              choose === undefined && onRowClick !== undefined && (rowClickable?.(row) ?? true);
             return (
-              // The row's click is a pointer convenience; the row's radio is the keyboard's way.
+              // The row's click is a pointer convenience; the row's radio or inner button is the keyboard's way.
               <tr
                 key={key}
                 data-chosen={chosen || undefined}
                 data-disabled={off || undefined}
-                onClick={choose === undefined || off ? undefined : (event) => chooseRow(event, key)}
+                data-clickable={clickable || undefined}
+                onClick={
+                  choose !== undefined
+                    ? off
+                      ? undefined
+                      : (event) => chooseRow(event, key)
+                    : clickable
+                      ? (event) => {
+                          if (isInteractiveTarget(event.target, event.currentTarget)) return;
+                          if (hasTextSelection()) return;
+                          onRowClick(row);
+                        }
+                      : undefined
+                }
               >
                 {choose !== undefined && (
                   <td>
@@ -181,7 +215,7 @@ export function DataTable<R>({
                   </td>
                 )}
                 {columns.map((c) => (
-                  <td key={c.id} data-align={c.align ?? 'start'}>
+                  <td key={c.id} data-align={c.align ?? 'start'} title={c.title?.(row)}>
                     {c.cell(row)}
                   </td>
                 ))}

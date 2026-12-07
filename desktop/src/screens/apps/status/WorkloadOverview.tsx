@@ -59,13 +59,28 @@ const overviewColumns = (
   {
     id: 'name',
     header: 'Workload',
+    width: '180px',
+    title: (row) => row.name,
     cell: (row) => <NameCell row={row} picked={picked} onChooseWorkload={onChooseWorkload} />,
   },
-  { id: 'phase', header: 'Phase', cell: (row) => row.phase ?? UNMEASURED },
-  { id: 'image', header: 'Image', cell: (row) => row.image ?? UNMEASURED },
+  {
+    id: 'phase',
+    header: 'Phase',
+    width: '110px',
+    title: (row) => row.phase ?? undefined,
+    cell: (row) => row.phase ?? UNMEASURED,
+  },
+  {
+    id: 'image',
+    header: 'Image',
+    title: (row) => row.image ?? undefined,
+    cell: (row) => row.image ?? UNMEASURED,
+  },
   {
     id: 'pods',
     header: 'Pods',
+    width: '72px',
+    title: (row) => (row.pods === undefined ? undefined : `${row.pods.ready}/${row.pods.total}`),
     cell: (row) => (row.pods === undefined ? UNMEASURED : `${row.pods.ready}/${row.pods.total}`),
   },
 ];

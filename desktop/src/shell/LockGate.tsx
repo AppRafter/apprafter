@@ -40,6 +40,7 @@ import {
   usePlatform,
   withoutStaleField,
 } from '../state/platform';
+import { SessionResumeContext, useSessionResume } from '../state/sessionResume';
 import { LockScreen } from './LockScreen';
 import { ScreenShown } from './reveal';
 import { TitleBar, Wordmark } from './TitleBar';
@@ -71,9 +72,11 @@ export function LockGate({ children, now = Date.now }: LockGateProps) {
   const client = useQueryClient();
   const lock = useLockState();
   const locked = lock.data?.locked;
+  const reason = lock.data?.reason;
   // The notification-permission ask's session (WI-995): the gate is the one component mounted
   // across locks, so its one unlock trigger and its standing panel live here.
   const noticeSession = useNoticePermissionSession();
+  const sessionResume = useSessionResume();
 
   // Whether the lock on screen came from the unlocked app, decided in the render that shows it:
   // the layout effect below then asks app_info again, and the field waits for that answer.
@@ -91,6 +94,9 @@ export function LockGate({ children, now = Date.now }: LockGateProps) {
   const previous = useRef<boolean | undefined>(undefined);
   useLayoutEffect(() => {
     if (locked === undefined) return;
+    if (locked && reason !== 'idle' && reason !== 'os_session') {
+      sessionResume.clear();
+    }
     const before = previous.current;
     previous.current = locked;
     if (before === undefined || before === locked) return;
@@ -113,7 +119,7 @@ export function LockGate({ children, now = Date.now }: LockGateProps) {
       // the ask's one trigger waits here for its mounted taker.
       noticeSession.unlockHappened();
     }
-  }, [locked, client, noticeSession]);
+  }, [locked, reason, client, noticeSession, sessionResume]);
 
   // While locked, the store as the lock screen shows it follows the store (D.4a F17); unlocked,
   // the shell does this. The cleanup runs on the unlock and on the quit.
@@ -187,9 +193,11 @@ export function LockGate({ children, now = Date.now }: LockGateProps) {
     );
   }
   return (
-    <NoticePermissionSessionContext.Provider value={noticeSession}>
-      {children}
-    </NoticePermissionSessionContext.Provider>
+    <SessionResumeContext.Provider value={sessionResume}>
+      <NoticePermissionSessionContext.Provider value={noticeSession}>
+        {children}
+      </NoticePermissionSessionContext.Provider>
+    </SessionResumeContext.Provider>
   );
 }
 

@@ -1558,7 +1558,8 @@
   background: var(--surface-2);
 }
 
-.data-table[data-choose] tbody tr:not([data-disabled]) {
+.data-table[data-choose] tbody tr:not([data-disabled]),
+.data-table tbody tr[data-clickable] {
   cursor: pointer;
 }
 

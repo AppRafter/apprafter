@@ -199,6 +199,15 @@ describe('WorkloadResources card', () => {
     const claimsTable = screen.getByRole('table', { name: 'Resource claims' });
     expect(within(claimsTable).getByText('web-db')).toBeTruthy();
     expect(within(claimsTable).getByText('5.0 GB / 10 GB (50%)')).toBeTruthy();
+    // Short columns set explicit <col> widths while Secret remains unconstrained; cells expose titles.
+    const colWidths = Array.from(claimsTable.querySelectorAll('colgroup col')).map(
+      (col) => (col as HTMLTableColElement).style.width,
+    );
+    expect(colWidths).toEqual(['140px', '92px', '60px', '86px', '88px', '112px', '']);
+    const readyRow = within(claimsTable).getByText('web-db').closest('tr') as HTMLElement;
+    const claimCells = within(readyRow).getAllByRole('cell');
+    expect(claimCells[0]?.getAttribute('title')).toBe('web-db');
+    expect(claimCells[6]?.getAttribute('title')).toBe('web-db-conn');
     // The absent verdict reads ?, and the richer why sits under the table.
     const notReadyRow = within(claimsTable).getByText('web-vol').closest('tr') as HTMLElement;
     expect(within(notReadyRow).getByText('?')).toBeTruthy();
