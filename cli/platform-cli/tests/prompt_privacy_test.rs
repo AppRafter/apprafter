@@ -218,6 +218,26 @@ fn unlock_refuses_before_it_asks_for_the_lock_password() {
     refused_before_asking(&converse(&sp, &args, &[]), &folder, &args);
 }
 
+/// `lock slot add` asks for one of the store's secrets, then the new one (D.4b B20): a store
+/// other accounts can change is refused first.
+#[test]
+fn lock_slot_add_refuses_before_it_asks_for_a_secret() {
+    let sp = Spawn::new();
+    let folder = locked(&sp);
+    let args = ["lock", "slot", "add", "password"];
+    refused_before_asking(&converse(&sp, &args, &[]), &folder, &args);
+}
+
+/// `lock slot remove` asks for one of the store's secrets (D.4b B21): a store other accounts
+/// can change is refused first.
+#[test]
+fn lock_slot_remove_refuses_before_it_asks_for_a_secret() {
+    let sp = Spawn::new();
+    let folder = locked(&sp);
+    let args = ["lock", "slot", "remove", "password"];
+    refused_before_asking(&converse(&sp, &args, &[]), &folder, &args);
+}
+
 /// A command that needs a locked store's secret asks for its lock password inline
 /// (`vault_access`); the secret store refuses the store before it opens a session.
 #[test]

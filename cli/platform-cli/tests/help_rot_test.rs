@@ -830,3 +830,29 @@ fn lock_on_names_its_lock_password_flag() {
     let flat = long.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(flat.contains("opens with your account password"), "{long}");
 }
+
+/// D.4b B61 (§6.1): `lock slot add` says what the account password costs where the kind is
+/// chosen, not only in the reference.
+#[test]
+fn lock_slot_add_says_what_the_account_password_costs() {
+    let help = help_for(&["lock", "slot", "add"]);
+    let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("os-password"), "{help}");
+    assert!(
+        flat.contains("Whoever knows it can open the store and change how it opens"),
+        "{help}"
+    );
+}
+
+/// D.4b B21 (§6.1): `lock slot remove` says a removal leaves the keys as they are, and names
+/// `apprafter lock rekey`, which changes them.
+#[test]
+fn lock_slot_remove_names_lock_rekey() {
+    let help = help_for(&["lock", "slot", "remove"]);
+    let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("a copy made before still opens with it"),
+        "{help}"
+    );
+    assert!(flat.contains("`apprafter lock rekey`"), "{help}");
+}

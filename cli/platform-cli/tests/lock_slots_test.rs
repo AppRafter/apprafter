@@ -20,8 +20,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use apprafter_core::secrets::testing::locked_store;
 use apprafter_core::secrets::{read_store_file, write_store_file, Rotation, SecretsMode};
-use apprafter_core::vault::{VaultFile, VaultId};
+use apprafter_core::vault::{SlotKind, VaultFile, VaultId};
 use common::golden::check;
+use common::session::Terminal;
 use common::spawn::Spawn;
 use common::terminal::{converse, line, shown_recovery_key, Ended, Step};
 use common::transcript::{check_transcript, normalize};
@@ -30,6 +31,10 @@ const TOKEN: &str = "ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
 /// The account password the stand-in's system takes (25 characters: no short-password
 /// question).
 const ACCOUNT: &str = "walker-account-password-1";
+/// This computer's account password after a change (22 characters).
+const NEW_ACCOUNT: &str = "walker-new-password-22";
+/// A lock password long enough for no short-password question.
+const PASSWORD: &str = "correct horse battery staple";
 /// The variable that names the stand-in's script (`src/os_slots.rs`).
 const STAND_IN: &str = "APPRAFTER_TEST_OS_SLOTS";
 /// Every case's script starts so: Linux, `walker` on `box-a`, a usable password, the stand-in's
@@ -40,10 +45,19 @@ const VERIFIED: &str = "check verified-if walker-account-password-1\n";
 /// A machine id that is not the stand-in's: a slot made with the default one must not open
 /// here (B70, B76).
 const OTHER_MACHINE: &str = "machine-id 8888888888888888888888888888888f\n";
+/// A machine id that is not the stand-in's own (for raw `machine-id` script lines).
+const ELSEWHERE: &str = "0123456789abcdef0123456789abcdef";
 /// This computer positively has no machine id (WI-1032): the stand-in answers as the Linux
 /// reader does when `/etc/machine-id` is missing.
 const NO_MACHINE: &str = "machine-id missing\n";
 const CONFIRM: &str = "Type the recovery key to confirm you saved it";
+/// The end of every slot leaf's question for one of the store's secrets
+/// (`commands::lock::confirm_question`).
+const TO_CONFIRM: &str = ", to confirm: ";
+/// e1a's account-password prompt for `walker`.
+const ACCOUNT_ASKED: &str = "Account password of walker: ";
+const SLOT_REFUSED: &str = "apprafter::secrets::slot_refused";
+const ACCOUNT_REFUSED: &str = "apprafter::secrets::account_password_refused";
 
 /// One run that derives keys at a time.
 fn one_at_a_time() -> MutexGuard<'static, ()> {
@@ -640,4 +654,527 @@ fn under_the_fence_the_account_password_slot_is_not_tried_and_the_prompt_says_so
     );
     assert!(end.status.success(), "{}", end.terminal);
     check_transcript("lock/prompt_account_password_not_tried", &sp, &end);
+}
+
+/// The bytes of `sp`'s vault.
+fn vault_bytes(sp: &Spawn) -> Vec<u8> {
+    std::fs::read(sp.store().join("vault")).unwrap()
+}
+
+/// The kinds of the slots of `sp`'s vault, in its header's order.
+fn slot_kinds(sp: &Spawn) -> Vec<SlotKind> {
+    let vault = VaultFile::parse(&vault_bytes(sp)).unwrap();
+    vault.header().slots.iter().map(|slot| slot.kind).collect()
+}
+
+/// `sp`'s store, already seeded, locked with a separate lock password (PASSWORD) and a recovery
+/// key — `lock on --lock-password`, D.4a's dialogue.
+fn lock_password_store(sp: &Spawn) {
+    let end = converse(
+        sp,
+        &["lock", "on", "--lock-password"],
+        &[
+            Step::Expect("New lock password for "),
+            line(PASSWORD),
+            Step::Expect("Repeat the lock password: "),
+            line(PASSWORD),
+            Step::Expect(CONFIRM),
+            Step::TypeFrom(type_key),
+        ],
+    );
+    assert!(end.status.success(), "{}", end.terminal);
+}
+
+/// A lock password (PASSWORD) added to `sp`'s default store, confirmed with ACCOUNT.
+fn add_lock_password(sp: &Spawn) {
+    let end = converse(
+        sp,
+        &["lock", "slot", "add", "password"],
+        &[
+            Step::Expect(TO_CONFIRM),
+            line(ACCOUNT),
+            Step::Expect("New lock password for "),
+            line(PASSWORD),
+            Step::Expect("Repeat the lock password: "),
+            line(PASSWORD),
+        ],
+    );
+    assert!(end.status.success(), "{}", end.terminal);
+}
+
+/// The first 8 characters of the id of `sp`'s account-password slot.
+fn account_slot_id(sp: &Spawn) -> String {
+    let vault = VaultFile::parse(&vault_bytes(sp)).unwrap();
+    let slot = vault
+        .header()
+        .slots
+        .iter()
+        .find(|slot| slot.kind == SlotKind::OsPassword)
+        .expect("an account-password slot");
+    slot.id.to_string()[..8].to_string()
+}
+
+/// B18, B20, B60 (acceptance 1): a lock password added to a default store — confirmed with
+/// this computer's account password (any slot's secret, O-b8), then typed twice — is a third
+/// slot; no check is asked of the system (B13).
+#[test]
+fn slot_add_password_to_a_default_store() {
+    let _one = one_at_a_time();
+    let (sp, script) = scripted(VERIFIED);
+    default_store(&sp);
+    rewrite(&script, VERIFIED);
+    let end = converse(
+        &sp,
+        &["lock", "slot", "add", "password"],
+        &[
+            Step::Expect("Account password or recovery key of "),
+            Step::Expect(TO_CONFIRM),
+            line(ACCOUNT),
+            Step::Expect("New lock password for "),
+            line(PASSWORD),
+            Step::Expect("Repeat the lock password: "),
+            line(PASSWORD),
+        ],
+    );
+    assert!(end.status.success(), "{}", end.terminal);
+    let kinds = slot_kinds(&sp);
+    assert_eq!(kinds.len(), 3, "{kinds:?}");
+    for kind in [
+        SlotKind::Password,
+        SlotKind::RecoveryKey,
+        SlotKind::OsPassword,
+    ] {
+        assert!(kinds.contains(&kind), "{kinds:?}");
+    }
+    assert!(
+        end.stdout
+            .contains("Allowed by your account password (slot "),
+        "{}",
+        end.stdout
+    );
+    assert_eq!(
+        checks(&script),
+        0,
+        "opening a slot asks the system nothing (B13)"
+    );
+    check_transcript("lock/slot_add_password", &sp, &end);
+}
+
+/// B77 (acceptance 1): after an account-password change, re-adding it — confirmed with the
+/// previous one, which still opens its slot — replaces this computer's slot in the same write;
+/// the new password then opens the store, checked once.
+#[test]
+fn slot_add_os_password_again_replaces_this_computers_slot() {
+    let _one = one_at_a_time();
+    let (sp, script) = scripted(VERIFIED);
+    default_store(&sp);
+    rewrite(&script, &format!("check verified-if {NEW_ACCOUNT}\n"));
+    let end = converse(
+        &sp,
+        &["lock", "slot", "add", "os-password"],
+        &[
+            Step::Expect("Anyone who can open this store with your account password"),
+            Step::Expect(TO_CONFIRM),
+            line(ACCOUNT),
+            Step::Expect(ACCOUNT_ASKED),
+            line(NEW_ACCOUNT),
+        ],
+    );
+    assert!(end.status.success(), "{}", end.terminal);
+    assert!(end
+        .stdout
+        .contains("It replaces account password of walker on box-a (slot "));
+    let accounts = slot_kinds(&sp)
+        .into_iter()
+        .filter(|k| *k == SlotKind::OsPassword)
+        .count();
+    assert_eq!(accounts, 1, "one account-password slot per computer (B77)");
+    assert_eq!(checks(&script), 1, "one check, for the new password");
+    check_transcript("lock/slot_add_os_password_again", &sp, &end);
+    let off = converse(
+        &sp,
+        &["lock", "off"],
+        &[
+            Step::Expect("Account password or recovery key of "),
+            line(NEW_ACCOUNT),
+        ],
+    );
+    assert!(off.status.success(), "{}", off.terminal);
+}
+
+/// B88 (Deviation 7), rule 4: `lock slot add <kind>` on `sp`'s store ends with `code` before
+/// anything is asked — no question, the vault unchanged — after the stand-in was asked exactly
+/// `asked` (its log since the last `rewrite`); the transcript is `golden`.
+fn refused_before_asking(
+    sp: &Spawn,
+    script: &Path,
+    kind: &str,
+    code: &str,
+    asked: &[&str],
+    golden: &str,
+) {
+    let before = vault_bytes(sp);
+    let end = converse(sp, &["lock", "slot", "add", kind], &[]);
+    assert_eq!(end.status.code(), Some(1), "{}", end.terminal);
+    assert!(end.terminal.contains(code), "{code} in:\n{}", end.terminal);
+    assert!(!end.terminal.contains(TO_CONFIRM), "{}", end.terminal);
+    assert!(!end.terminal.contains(ACCOUNT_ASKED), "{}", end.terminal);
+    assert_eq!(vault_bytes(sp), before, "nothing written");
+    assert_eq!(calls(script), asked);
+    check_transcript(golden, sp, &end);
+}
+
+/// A default store, then the stand-in playing `lines`: `lock slot add os-password` refused
+/// before anything is asked.
+fn os_password_refused_before_asking(lines: &str, code: &str, asked: &[&str], golden: &str) {
+    let _one = one_at_a_time();
+    let (sp, script) = scripted(VERIFIED);
+    default_store(&sp);
+    rewrite(&script, lines);
+    refused_before_asking(&sp, &script, "os-password", code, asked, golden);
+}
+
+/// B18: a store has at most one lock password; asked of nothing.
+#[test]
+fn slot_add_refused_already_has_password() {
+    let _one = one_at_a_time();
+    let (sp, script) = scripted(VERIFIED);
+    lock_password_store(&sp);
+    rewrite(&script, VERIFIED);
+    let golden = "lock/slot_add_refused_already_has_password";
+    refused_before_asking(&sp, &script, "password", SLOT_REFUSED, &[], golden);
+}
+
+/// S3, B15: the OS the stand-in plays has no account-password slot.
+#[test]
+fn slot_add_refused_not_on_this_os() {
+    let golden = "lock/slot_add_refused_not_on_this_os";
+    os_password_refused_before_asking("os windows\n", SLOT_REFUSED, &[], golden);
+}
+
+/// B54: no machine id to bind the slot to.
+#[test]
+fn slot_add_refused_no_machine_id() {
+    let golden = "lock/slot_add_refused_no_machine_id";
+    let asked = &["MachineId"];
+    os_password_refused_before_asking("machine-id missing\n", ACCOUNT_REFUSED, asked, golden);
+}
+
+/// B88 (3): no check on this system.
+#[test]
+fn slot_add_refused_no_libpam() {
+    let golden = "lock/slot_add_refused_no_libpam";
+    let asked = &["MachineId", "Backend"];
+    os_password_refused_before_asking("backend no-libpam\n", ACCOUNT_REFUSED, asked, golden);
+}
+
+/// WI-545, B88 (3): AppRafter runs with no_new_privs, under which the system may refuse even
+/// the right password and count it — a refusal here too, after the machine id, before anything
+/// else is asked and before any check is spent.
+#[test]
+fn slot_add_refused_no_new_privs() {
+    let golden = "lock/slot_add_refused_no_new_privs";
+    let asked = &["MachineId", "Backend"];
+    os_password_refused_before_asking("backend no-new-privs\n", ACCOUNT_REFUSED, asked, golden);
+}
+
+/// B88 (5): no place for the back-off's record.
+#[test]
+fn slot_add_refused_no_backoff_record() {
+    let golden = "lock/slot_add_refused_no_backoff_record";
+    let asked = &["MachineId", "Backend", "Backoff"];
+    os_password_refused_before_asking("backoff no-record\n", ACCOUNT_REFUSED, asked, golden);
+}
+
+/// B74: a back-off in force refuses, naming its wait.
+#[test]
+fn slot_add_refused_backoff() {
+    let golden = "lock/slot_add_refused_backoff";
+    let asked = &["MachineId", "Backend", "Backoff"];
+    let lines = "backoff wait 600 recent-failure\n";
+    os_password_refused_before_asking(lines, ACCOUNT_REFUSED, asked, golden);
+}
+
+/// B75: no password on this account.
+#[test]
+fn slot_add_refused_no_password() {
+    let golden = "lock/slot_add_refused_no_password";
+    let asked = &["MachineId", "Backend", "Backoff", "Status"];
+    os_password_refused_before_asking("status empty\n", ACCOUNT_REFUSED, asked, golden);
+}
+
+/// B11, B74 (rule 4): the store opened with ACCOUNT at the confirm question, NEW_ACCOUNT typed
+/// and checked once, the check refused as the stand-in plays `lines`: nothing written.
+fn refused_after_the_check(lines: &str, golden: &str) {
+    let _one = one_at_a_time();
+    let (sp, script) = scripted(VERIFIED);
+    default_store(&sp);
+    rewrite(&script, lines);
+    let before = vault_bytes(&sp);
+    let end = converse(
+        &sp,
+        &["lock", "slot", "add", "os-password"],
+        &[
+            Step::Expect(TO_CONFIRM),
+            line(ACCOUNT),
+            Step::Expect(ACCOUNT_ASKED),
+            line(NEW_ACCOUNT),
+        ],
+    );
+    assert_eq!(end.status.code(), Some(1), "{}", end.terminal);
+    assert!(end.terminal.contains(ACCOUNT_REFUSED), "{}", end.terminal);
+    assert_eq!(vault_bytes(&sp), before, "nothing written");
+    assert_eq!(checks(&script), 1);
+    check_transcript(golden, &sp, &end);
+}
+
+/// B11: the system refused the password.
+#[test]
+fn slot_add_refused_wrong() {
+    refused_after_the_check("check wrong\n", "lock/slot_add_refused_wrong");
+}
+
+/// B11: the system answered without checking what was typed.
+#[test]
+fn slot_add_refused_not_checked() {
+    let golden = "lock/slot_add_refused_not_checked";
+    refused_after_the_check("check not-checked other-prompt\n", golden);
+}
+
+/// G-OS5 (B16, B82; acceptance 2): without the stand-in — a test build whose real backend the
+/// APPRAFTER_SANDBOX fence refuses for the account running the tests — `lock slot add
+/// os-password` ends `apprafter::sandbox::os_auth` before anything is read or asked, with or
+/// without a terminal; the store is unchanged.
+#[test]
+fn slot_add_os_password_meets_the_fence_without_the_stand_in() {
+    let sp = Spawn::new();
+    locked_store(&sp.store(), &[("prod", Some(TOKEN))]);
+    let before = vault_bytes(&sp);
+    let out = sp
+        .cmd(&["lock", "slot", "add", "os-password"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("apprafter::sandbox::os_auth") && stderr.contains("APPRAFTER_SANDBOX"),
+        "{stderr}"
+    );
+    let end = converse(&sp, &["lock", "slot", "add", "os-password"], &[]);
+    assert_eq!(end.status.code(), Some(1), "{}", end.terminal);
+    assert!(
+        end.terminal.contains("apprafter::sandbox::os_auth"),
+        "{}",
+        end.terminal
+    );
+    assert!(
+        !end.terminal.contains(TO_CONFIRM) && !end.terminal.contains("Account password of"),
+        "{}",
+        end.terminal
+    );
+    assert_eq!(vault_bytes(&sp), before, "nothing written");
+}
+
+/// B21, B60 (acceptance 1): the lock password removed by its kind, confirmed with that lock
+/// password itself — any slot's secret, its own included (O-b8) — at the prompt over the three
+/// typed kinds; the store then opens with the account password and the recovery key.
+#[test]
+fn slot_remove_password_by_its_kind() {
+    let _one = one_at_a_time();
+    let (sp, script) = scripted(VERIFIED);
+    default_store(&sp);
+    add_lock_password(&sp);
+    rewrite(&script, VERIFIED);
+    let end = converse(
+        &sp,
+        &["lock", "slot", "remove", "password"],
+        &[
+            Step::Expect("its keys stay as they are"),
+            Step::Expect("Account password, lock password or recovery key of "),
+            Step::Expect(TO_CONFIRM),
+            line(PASSWORD),
+        ],
+    );
+    assert!(end.status.success(), "{}", end.terminal);
+    assert!(!slot_kinds(&sp).contains(&SlotKind::Password));
+    assert!(
+        end.stdout.contains("Allowed by the lock password (slot "),
+        "{}",
+        end.stdout
+    );
+    assert_eq!(checks(&script), 0, "removing asks the system nothing");
+    check_transcript("lock/slot_remove_password", &sp, &end);
+}
+
+/// B21, Q1: this computer's account-password slot removed by 4+ characters of its id,
+/// confirmed with the lock password; the plan says copies made before still let someone test
+/// guesses of that password.
+#[test]
+fn slot_remove_os_password_by_its_id() {
+    let _one = one_at_a_time();
+    let (sp, script) = scripted(VERIFIED);
+    default_store(&sp);
+    add_lock_password(&sp);
+    rewrite(&script, VERIFIED);
+    let id = account_slot_id(&sp);
+    let end = converse(
+        &sp,
+        &["lock", "slot", "remove", id.as_str()],
+        &[
+            Step::Expect("test guesses of that account password"),
+            Step::Expect(TO_CONFIRM),
+            line(PASSWORD),
+        ],
+    );
+    assert!(end.status.success(), "{}", end.terminal);
+    assert!(!slot_kinds(&sp).contains(&SlotKind::OsPassword));
+    assert!(
+        end.stdout
+            .contains(&format!("account password of walker on box-a (slot {id})")),
+        "{}",
+        end.stdout
+    );
+    check_transcript("lock/slot_remove_os_password", &sp, &end);
+}
+
+/// `lock slot remove <given>` on `sp`'s default store, refused with `code` before anything is
+/// asked; the vault unchanged; the transcript is `golden`.
+fn remove_refused(given: &str, code: &str, golden: &str) {
+    let _one = one_at_a_time();
+    let (sp, _) = scripted(VERIFIED);
+    default_store(&sp);
+    let before = vault_bytes(&sp);
+    let end = converse(&sp, &["lock", "slot", "remove", given], &[]);
+    assert_eq!(end.status.code(), Some(1), "{}", end.terminal);
+    assert!(end.terminal.contains(code), "{code} in:\n{}", end.terminal);
+    assert!(!end.terminal.contains(TO_CONFIRM), "{}", end.terminal);
+    assert_eq!(vault_bytes(&sp), before, "nothing written");
+    check_transcript(golden, &sp, &end);
+}
+
+/// ADR 0068 §3: the store's last recovery key is never removed.
+#[test]
+fn slot_remove_refused_recovery_key() {
+    let golden = "lock/slot_remove_refused_recovery_key";
+    remove_refused("recovery-key", SLOT_REFUSED, golden);
+}
+
+/// B21: a slot the given text does not name is `slot_not_found`.
+#[test]
+fn slot_remove_refused_not_found() {
+    let golden = "lock/slot_remove_refused_not_found";
+    remove_refused(
+        "lock-password",
+        "apprafter::secrets::slot_not_found",
+        golden,
+    );
+}
+
+/// B21, B76: removing the lock password on a computer where the store's account-password slot
+/// does not open — the stand-in now plays a computer of another machine id — is allowed (the
+/// recovery key stays), and its plan says that on this computer only the recovery key would
+/// then open the store. Confirmed with that lock password.
+#[test]
+fn slot_remove_password_where_only_the_recovery_key_would_remain_here() {
+    let _one = one_at_a_time();
+    let (sp, script) = scripted(VERIFIED);
+    default_store(&sp);
+    add_lock_password(&sp);
+    rewrite(&script, &format!("machine-id {ELSEWHERE}\n"));
+    let end = converse(
+        &sp,
+        &["lock", "slot", "remove", "password"],
+        &[
+            Step::Expect("Lock password or recovery key of "),
+            Step::Expect(TO_CONFIRM),
+            line(PASSWORD),
+        ],
+    );
+    assert!(end.status.success(), "{}", end.terminal);
+    assert!(
+        end.terminal
+            .contains("on this computer the store then opens only with the recovery key"),
+        "{}",
+        end.terminal
+    );
+    let kinds = slot_kinds(&sp);
+    assert!(!kinds.contains(&SlotKind::Password), "{kinds:?}");
+    assert!(
+        kinds.contains(&SlotKind::OsPassword),
+        "the account-password slot stays"
+    );
+}
+
+/// The slot whose secret opens the window and confirms each leaf (G-FRESH's kinds).
+#[derive(Clone, Copy, Debug)]
+enum Opener {
+    AccountPassword,
+    LockPassword,
+    RecoveryKey,
+}
+
+/// G-FRESH (B60, B71; acceptance 2): a default store given a lock password, then one terminal:
+/// `unlock` with `opener`'s secret opens its window; inside it `lock slot add os-password` and
+/// `lock slot remove password` each still ask a fresh secret — `opener`'s is taken — and the
+/// window is still open after both (no key changed); `lock now` closes it.
+fn fresh_inside_a_window(opener: Opener) {
+    let _one = one_at_a_time();
+    let (sp, script) = scripted(VERIFIED);
+    let key = default_store(&sp);
+    add_lock_password(&sp);
+    rewrite(&script, VERIFIED);
+    let secret = match opener {
+        Opener::AccountPassword => ACCOUNT.to_string(),
+        Opener::LockPassword => PASSWORD.to_string(),
+        Opener::RecoveryKey => key,
+    };
+    let mut t = Terminal::start(
+        &sp,
+        r#""$1" unlock; echo "step: unlock $?"
+"$1" lock slot add os-password; echo "step: add $?"
+"$1" lock slot remove password; echo "step: remove $?"
+"$1" lock status; echo "step: status $?"
+"$1" lock now; echo "step: now $?""#,
+    );
+    t.shows("Account password, lock password or recovery key: ", 1);
+    t.type_line(&secret);
+    assert_eq!(t.step(), "unlock 0", "{opener:?}: {}", t.screen());
+    t.shows(TO_CONFIRM, 1);
+    t.type_line(&secret);
+    t.shows(ACCOUNT_ASKED, 1);
+    t.type_line(ACCOUNT);
+    assert_eq!(t.step(), "add 0", "{opener:?}: {}", t.screen());
+    t.shows(TO_CONFIRM, 2);
+    t.type_line(&secret);
+    assert_eq!(t.step(), "remove 0", "{opener:?}: {}", t.screen());
+    assert_eq!(t.step(), "status 0", "{opener:?}: {}", t.screen());
+    assert!(
+        t.stdout().contains("This terminal:  unlocked"),
+        "{opener:?}: the window ended:\n{}",
+        t.stdout()
+    );
+    assert_eq!(t.step(), "now 0", "{opener:?}: {}", t.screen());
+    let screen = t.finish();
+    assert_eq!(
+        screen.matches(TO_CONFIRM).count(),
+        2,
+        "{opener:?}: each leaf asked once, inside the window:\n{screen}"
+    );
+    assert!(!slot_kinds(&sp).contains(&SlotKind::Password), "{opener:?}");
+    assert_eq!(checks(&script), 1, "{opener:?}: the add's one check");
+}
+
+#[test]
+fn g_fresh_with_the_account_password() {
+    fresh_inside_a_window(Opener::AccountPassword);
+}
+
+#[test]
+fn g_fresh_with_the_lock_password() {
+    fresh_inside_a_window(Opener::LockPassword);
+}
+
+#[test]
+fn g_fresh_with_the_recovery_key() {
+    fresh_inside_a_window(Opener::RecoveryKey);
 }

@@ -1678,8 +1678,9 @@ pub enum LockCommand {
     /// Whether this target store is locked, how it opens (its slots), the unlock window left in
     /// this terminal, and what this computer lets other programs running as you do.
     Status,
-    /// The ways this locked target store opens — its slots: list them. Reads the store's
-    /// metadata only: asks nothing, opens nothing, changes nothing.
+    /// The ways this locked target store opens — its slots: list them, add a lock password or
+    /// your account password, or remove one. Adding or removing asks for one of the store's
+    /// secrets, even inside an unlock window; the recovery key always stays.
     Slot {
         #[command(subcommand)]
         action: SlotCommand,
@@ -1689,9 +1690,36 @@ pub enum LockCommand {
 #[derive(Debug, Subcommand)]
 /// `apprafter lock slot …` subcommands.
 pub enum SlotCommand {
-    /// Each slot of this locked target store: its short id, what it is, whether this AppRafter
-    /// opens it on this computer, and what it costs. Asks nothing and opens nothing.
+    /// Each slot of this target store: its short id, what it is, whether this AppRafter opens
+    /// it on this computer, and what it costs. Asks nothing and opens nothing.
     List,
+    /// Add a way to open this target store. Asks one of its secrets first, even inside an
+    /// unlock window, then the new one; your account password is checked with the system once.
+    Add {
+        /// What to add.
+        #[arg(value_enum)]
+        kind: SlotKindArg,
+    },
+    /// Remove a way to open this target store. It stops opening the vault from now on; a
+    /// copy made before still opens with it — `apprafter lock rekey` changes the keys
+    /// themselves. Asks one of its secrets first, even inside an unlock window. The recovery
+    /// key always stays.
+    Remove {
+        /// An id from `apprafter lock slot list` (4 or more of its characters), or a kind the
+        /// store has exactly one slot of: `password`, `os-password`.
+        slot: String,
+    },
+}
+
+/// What `apprafter lock slot add` adds.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum SlotKindArg {
+    /// A separate lock password, when the store has none.
+    Password,
+    /// Your account password on Linux or macOS, on this computer, checked with the system
+    /// once. Whoever knows it can open the store and change how it opens; anyone with a copy
+    /// of the vault and this computer's id can try to guess it offline.
+    OsPassword,
 }
 
 #[derive(Debug, Subcommand)]

@@ -22,7 +22,7 @@ Subcommands:
 - [`apprafter lock on`](#apprafter-lock-on) — Move this target store's secrets into an encrypted vault: its targets' Hetzner tokens, a new age key of its own, and the cached kubeconfigs and Argo CD passwords re-encrypted to it.
 - [`apprafter lock recovery`](#apprafter-lock-recovery) — Make a new recovery key for this locked target store, keeping its lock password.
 - [`apprafter lock rekey`](#apprafter-lock-rekey) — Replace the keys of this locked target store: a new lock password where it has one, and — typed to keep it, or newly made — a recovery key.
-- [`apprafter lock slot`](#apprafter-lock-slot) — The ways this locked target store opens — its slots: list them.
+- [`apprafter lock slot`](#apprafter-lock-slot) — The ways this locked target store opens — its slots: list them, add a lock password or your account password, or remove one.
 - [`apprafter lock status`](#apprafter-lock-status) — Whether this target store is locked, how it opens (its slots), the unlock window left in this terminal, and what this computer lets other programs running as you do
 
 ## `apprafter lock now`
@@ -104,7 +104,7 @@ apprafter lock rekey
 
 ## `apprafter lock slot`
 
-The ways this locked target store opens — its slots: list them. Reads the store's metadata only: asks nothing, opens nothing, changes nothing
+The ways this locked target store opens — its slots: list them, add a lock password or your account password, or remove one. Adding or removing asks for one of the store's secrets, even inside an unlock window; the recovery key always stays
 
 ```text
 Usage: apprafter lock slot <COMMAND>
@@ -112,11 +112,32 @@ Usage: apprafter lock slot <COMMAND>
 
 Subcommands:
 
-- [`apprafter lock slot list`](#apprafter-lock-slot-list) — Each slot of this locked target store: its short id, what it is, whether this AppRafter opens it on this computer, and what it costs.
+- [`apprafter lock slot add`](#apprafter-lock-slot-add) — Add a way to open this target store.
+- [`apprafter lock slot list`](#apprafter-lock-slot-list) — Each slot of this target store: its short id, what it is, whether this AppRafter opens it on this computer, and what it costs.
+- [`apprafter lock slot remove`](#apprafter-lock-slot-remove) — Remove a way to open this target store.
+
+### `apprafter lock slot add`
+
+Add a way to open this target store. Asks one of its secrets first, even inside an unlock window, then the new one; your account password is checked with the system once
+
+```text
+Usage: apprafter lock slot add <KIND>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<KIND>` | yes | What to add. One of `password`, `os-password`. |
+
+Examples:
+
+```sh
+apprafter lock slot add os-password
+apprafter lock slot add password
+```
 
 ### `apprafter lock slot list`
 
-Each slot of this locked target store: its short id, what it is, whether this AppRafter opens it on this computer, and what it costs. Asks nothing and opens nothing
+Each slot of this target store: its short id, what it is, whether this AppRafter opens it on this computer, and what it costs. Asks nothing and opens nothing
 
 ```text
 Usage: apprafter lock slot list
@@ -126,6 +147,25 @@ Examples:
 
 ```sh
 apprafter lock slot list
+```
+
+### `apprafter lock slot remove`
+
+Remove a way to open this target store. It stops opening the vault from now on; a copy made before still opens with it — `apprafter lock rekey` changes the keys themselves. Asks one of its secrets first, even inside an unlock window. The recovery key always stays
+
+```text
+Usage: apprafter lock slot remove <SLOT>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<SLOT>` | yes | An id from `apprafter lock slot list` (4 or more of its characters), or a kind the store has exactly one slot of: `password`, `os-password` |
+
+Examples:
+
+```sh
+apprafter lock slot remove password
+apprafter lock slot remove 3a4b5c6d
 ```
 
 ## `apprafter lock status`

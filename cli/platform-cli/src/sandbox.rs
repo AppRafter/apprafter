@@ -126,41 +126,71 @@ impl fmt::Display for SandboxRootRefused {
 
 impl std::error::Error for SandboxRootRefused {}
 
-/// WI-1026: a key change over a store with an account-password way in plans only with this
-/// computer's machine id (F12 — never a guess that drops the way in), and the fence
-/// withholds this computer's OS facts on purpose (B16, B82). The plan refuses here rather
-/// than guessing: the fence's own boundary, as its own diagnostic — never a machine
-/// diagnosis, and never a suggestion to leave the fence.
-#[derive(Debug, miette::Diagnostic)]
-#[diagnostic(
-    code(apprafter::sandbox::os_auth),
-    help(
-        "This is the fence's boundary, not a fault of this computer: the plan keeps or \
-         drops the account-password way in only where the machine id may be read."
-    )
-)]
-pub(crate) struct OsAuthFenced {
-    /// The verb whose plan refused: `rekey` or `recovery`.
-    verb: &'static str,
+/// WI-1026 & D.4b B16/B82: OS-account facts are withheld inside `APPRAFTER_SANDBOX`.
+/// Both `lock rekey|recovery` (machine id required) and `lock slot add os-password`
+/// (account-password backend refused before anything reads the store or asks) report
+/// `apprafter::sandbox::os_auth`.
+#[derive(Debug)]
+pub(crate) enum OsAuthFenced {
+    /// Key change over a store with an account-password slot: plans only where machine id may be read.
+    Rotate {
+        /// The verb whose plan refused: `rekey` or `recovery`.
+        verb: &'static str,
+    },
+    /// `lock slot add os-password` refused by `apprafter-os-slots` sandbox fence.
+    SlotAdd { detail: String },
 }
 
 impl OsAuthFenced {
     /// The fence's words for the key-change verb `verb`.
     pub(crate) fn new(verb: &'static str) -> Self {
-        Self { verb }
+        Self::Rotate { verb }
+    }
+
+    /// The refusal for `lock slot add os-password`, in the fence's words (`fenced`) when given.
+    pub(crate) fn slot_add(fenced: Option<String>) -> Self {
+        let detail = fenced.unwrap_or_else(|| {
+            format!(
+                "the account password is not checked here: {SANDBOX_ENV} is set, and this \
+                 AppRafter has no account-password backend"
+            )
+        });
+        Self::SlotAdd { detail }
     }
 }
 
 impl fmt::Display for OsAuthFenced {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "`apprafter lock {}` plans a key change of this store, which opens with your \
-             account password, only with this computer's machine id — and the {} fence \
-             deliberately withholds this computer's OS facts: the change is not planned \
-             inside the fence",
-            self.verb, SANDBOX_ENV
-        )
+        match self {
+            Self::Rotate { verb } => write!(
+                f,
+                "`apprafter lock {verb}` plans a key change of this store, which opens with your \
+                 account password, only with this computer's machine id — and the {SANDBOX_ENV} \
+                 fence deliberately withholds this computer's OS facts: the change is not planned \
+                 inside the fence"
+            ),
+            Self::SlotAdd { detail } => f.write_str(detail),
+        }
+    }
+}
+
+impl miette::Diagnostic for OsAuthFenced {
+    fn code<'a>(&'a self) -> Option<Box<dyn fmt::Display + 'a>> {
+        Some(Box::new("apprafter::sandbox::os_auth"))
+    }
+
+    fn help<'a>(&'a self) -> Option<Box<dyn fmt::Display + 'a>> {
+        let help = match self {
+            Self::Rotate { .. } => {
+                "This is the fence's boundary, not a fault of this computer: the plan keeps or \
+                 drops the account-password way in only where the machine id may be read."
+            }
+            Self::SlotAdd { .. } => {
+                "add a separate lock password instead (`apprafter lock slot add password`), or \
+                 run it without APPRAFTER_SANDBOX"
+            }
+        };
+        Some(Box::new(help))
     }
 }
 
@@ -436,5 +466,23 @@ mod tests {
             assert!(!fences_the_age_key(&other, Some(mode)), "{mode:?}");
             assert!(fences_the_age_key(&lock_off, Some(mode)), "{mode:?}");
         }
+    }
+
+    /// D.4b B16, B82: the account-password fence's refusal says why the fence refused, under
+    /// its own code; without a reason it still names the variable.
+    #[test]
+    fn the_os_auth_refusal_says_why_the_fence_refused() {
+        use miette::Diagnostic;
+        let why = "the account password of walker is not checked under APPRAFTER_SANDBOX: its \
+                   home /home/walker is not inside the sandbox";
+        let e = OsAuthFenced::slot_add(Some(why.to_string()));
+        assert_eq!(e.to_string(), why);
+        assert_eq!(
+            e.code().map(|c| c.to_string()).as_deref(),
+            Some("apprafter::sandbox::os_auth")
+        );
+        assert!(OsAuthFenced::slot_add(None)
+            .to_string()
+            .contains(SANDBOX_ENV));
     }
 }

@@ -166,7 +166,15 @@ slice = "D.4b"
 status = "planned"
 slice = "D.4b"
 
+[leaf."lock slot add"]
+status = "planned"
+slice = "D.4b"
+
 [leaf."lock slot list"]
+status = "planned"
+slice = "D.4b"
+
+[leaf."lock slot remove"]
 status = "planned"
 slice = "D.4b"
 

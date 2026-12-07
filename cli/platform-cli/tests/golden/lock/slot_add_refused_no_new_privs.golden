@@ -1,0 +1,11 @@
+[exit 1]
+[terminal]
+Error: apprafter::secrets::account_password_refused
+
+  × AppRafter cannot check your account password safely while it runs with no_new_privs (a sandbox
+  │ such as Flatpak or bubblewrap, or a service started with NoNewPrivileges=): the system may
+  │ refuse even the right password and count it as a failed login
+  help: Use a separate lock password: `apprafter lock on --lock-password` for a new lock,
+        `apprafter lock slot add password` on a locked store.
+
+[stdout]

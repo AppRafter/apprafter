@@ -63,7 +63,8 @@ pub(crate) const NOT_THE_KEY: &str = "That is not the recovery key of this store
 pub(crate) const NOT_THE_ACCOUNT_PASSWORD: &str =
     "That is not the account password this store's slot on this computer was made with.\n";
 /// D.4b B55, B56 (d4b-e1a): the account password's check, said before its prompt.
-const ACCOUNT_CHECK_NOTE: &str = "Your account password is checked with the system once, now. \
+pub(super) const ACCOUNT_CHECK_NOTE: &str =
+    "Your account password is checked with the system once, now. \
                                   Type it at the prompt — a fingerprint reader does not count — \
                                   and know that a wrong one may count as a failed login on \
                                   systems that lock an account after failed logins.\n";
@@ -82,7 +83,7 @@ const ACCOUNT_WAY: &str = "It will open with your account password on this compu
 const LOCK_PASSWORD_INSTEAD: &str = "To protect it with a separate lock password instead, press \
                                      Ctrl-C now and run `apprafter lock on --lock-password`.\n";
 /// B2: after a short account password the system took.
-const ADD_ANYWAY: &str = "Add it anyway? [y/N] ";
+pub(super) const ADD_ANYWAY: &str = "Add it anyway? [y/N] ";
 /// B2: a short account password declined, after the check and before any recovery key.
 const NOT_ADDED: &str = "Nothing was written. `apprafter lock on --lock-password` protects the \
                          store with a separate lock password instead.\n";
@@ -364,17 +365,17 @@ pub(crate) fn off_window_said(ended: CoreResult<holder_window::Ended>) -> Option
 }
 
 /// The question of a leaf that changes how the store opens or puts it back in files — `lock
-/// off` today — over the kinds `words` names (D.4b B27, B60): any one of the store's secrets
-/// confirms it. A store of a lock password and its recovery key keeps D.4a's line byte for
-/// byte.
-fn confirm_question(words: &SecretWords, shown: &str) -> String {
+/// off`, `lock slot add`, `lock slot remove` — over the kinds `words` names (D.4b B27, B60): any
+/// one of the store's secrets confirms it. A store of a lock password and its recovery key keeps
+/// D.4a's line byte for byte.
+pub(super) fn confirm_question(words: &SecretWords, shown: &str) -> String {
     format!("{} of {shown}, to confirm: ", words.head())
 }
 
 /// The new lock password (O2; surface C10–C13 as §3.11 amends them): asked, refused only when
 /// empty, too long or recovery-key shaped (asked again), repeated, and — under 15 characters
 /// — kept only on `y` / `yes` after C13's warning.
-fn new_password(asker: &dyn Asker, shown: &str) -> Result<SecretString, PromptError> {
+pub(super) fn new_password(asker: &dyn Asker, shown: &str) -> Result<SecretString, PromptError> {
     loop {
         let password = asker.ask(&new_password_prompt(shown))?;
         let advice = match check_password(&password) {
@@ -877,7 +878,7 @@ fn fallback_reason(reason: WayFallback, os: HostOs) -> &'static str {
 
 /// The account-password prompt (D.4b B55; B75 (2): Enter on an empty line means "no password"
 /// only where this account's password status could not be read).
-fn account_prompt(account: Option<&str>, empty_entry_falls_back: bool) -> String {
+pub(super) fn account_prompt(account: Option<&str>, empty_entry_falls_back: bool) -> String {
     let whose = match account {
         Some(name) => format!("Account password of {name}"),
         None => "Your account password".to_string(),
@@ -891,7 +892,7 @@ fn account_prompt(account: Option<&str>, empty_entry_falls_back: bool) -> String
 
 /// B2 with O2's sentence, for an account password the system took: short, and a copy of the
 /// vault with this computer's id lets anyone guess it offline.
-fn short_account_password(chars: u32, recommended: u32) -> String {
+pub(super) fn short_account_password(chars: u32, recommended: u32) -> String {
     format!(
         "Your account password has {chars} characters; {recommended} or more is recommended. \
          Anyone with a copy of this store's vault and this computer's id — any program running \

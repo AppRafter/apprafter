@@ -51,9 +51,10 @@ pub(crate) struct OsSlots {
 }
 
 enum Backend {
-    /// None: the fence refused the real one (B16, B82), or this crate's unit tests made none.
-    /// Nothing is asked; every fact is unknown.
-    Absent,
+    /// None: the fence refused the real one (B16, B82) — why, which
+    /// `apprafter::sandbox::os_auth` names — or this crate's unit tests made none. Nothing is
+    /// asked; every fact is unknown.
+    Absent(Option<apprafter_os_slots::fence::Fenced>),
     /// The real backend through the fence, or the stand-in.
     Ready {
         account: Arc<dyn AccountPassword>,
@@ -79,7 +80,7 @@ impl OsSlots {
     /// No backend (module docs).
     pub(crate) fn absent() -> OsSlots {
         OsSlots {
-            backend: Backend::Absent,
+            backend: Backend::Absent(None),
         }
     }
 
@@ -117,8 +118,18 @@ impl OsSlots {
     /// removes the attribute — left behind, the expectation itself is a warning.
     pub(crate) fn account_name(&self) -> Option<String> {
         match &self.backend {
-            Backend::Absent => None,
+            Backend::Absent(_) => None,
             Backend::Ready { account, .. } => account.account_name(),
+        }
+    }
+
+    /// Why the fence refused this process a real backend (B16, B82), in the fence's words —
+    /// the account and why; `None` with a backend, or without a refusal (this crate's unit
+    /// tests).
+    pub(crate) fn fenced_by(&self) -> Option<String> {
+        match &self.backend {
+            Backend::Absent(fenced) => fenced.as_ref().map(ToString::to_string),
+            Backend::Ready { .. } => None,
         }
     }
 }
@@ -128,14 +139,16 @@ impl OsSlots {
 fn admit_real(sandbox_roots: Option<&[PathBuf]>, wsl_interop: bool) -> OsSlots {
     match fence::admit(sandbox_roots) {
         Ok(admitted) => OsSlots::over(Arc::new(admitted), Arc::new(SystemHost::new(wsl_interop))),
-        Err(_fenced) => OsSlots::absent(),
+        Err(fenced) => OsSlots {
+            backend: Backend::Absent(Some(fenced)),
+        },
     }
 }
 
 impl fmt::Debug for OsSlots {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let backend = match self.backend {
-            Backend::Absent => "absent",
+            Backend::Absent(_) => "absent",
             Backend::Ready { .. } => "ready",
         };
         f.debug_struct("OsSlots")
@@ -147,21 +160,21 @@ impl fmt::Debug for OsSlots {
 impl SlotFacts for OsSlots {
     fn os(&self) -> HostOs {
         match &self.backend {
-            Backend::Absent => HostOs::this(),
+            Backend::Absent(_) => HostOs::this(),
             Backend::Ready { account, .. } => host_os(account.os()),
         }
     }
 
     fn machine_id(&self) -> MachineFact {
         match &self.backend {
-            Backend::Absent => MachineFact::Unknown,
+            Backend::Absent(_) => MachineFact::Unknown,
             Backend::Ready { host, .. } => machine_fact(host.machine_id()),
         }
     }
 
     fn machine_id_may_change(&self) -> Option<bool> {
         match &self.backend {
-            Backend::Absent => None,
+            Backend::Absent(_) => None,
             Backend::Ready { host, .. } => Some(host.environment().machine_id_may_change()),
         }
     }
@@ -170,7 +183,7 @@ impl SlotFacts for OsSlots {
         match &self.backend {
             // Under the fence, or in a unit test: the account database is not asked, so no
             // change time is known (module docs).
-            Backend::Absent => PasswordChangedFact::Unknown,
+            Backend::Absent(_) => PasswordChangedFact::Unknown,
             Backend::Ready { account, .. } => changed_fact(account.password_status().changed),
         }
     }
@@ -178,19 +191,19 @@ impl SlotFacts for OsSlots {
 
 impl WayFacts for OsSlots {
     fn fenced(&self) -> bool {
-        matches!(self.backend, Backend::Absent)
+        matches!(self.backend, Backend::Absent(_))
     }
 
     fn account_check(&self) -> CheckBackend {
         match &self.backend {
-            Backend::Absent => CheckBackend::NoAccount,
+            Backend::Absent(_) => CheckBackend::NoAccount,
             Backend::Ready { account, .. } => check_backend(account.backend()),
         }
     }
 
     fn backoff(&self) -> BackoffFact {
         match &self.backend {
-            Backend::Absent => BackoffFact::NoRecord,
+            Backend::Absent(_) => BackoffFact::NoRecord,
             Backend::Ready { account, .. } => {
                 let now = SystemTime::now();
                 backoff_fact(account.backoff(now), now)
@@ -200,7 +213,7 @@ impl WayFacts for OsSlots {
 
     fn password_status(&self) -> PasswordFact {
         match &self.backend {
-            Backend::Absent => PasswordFact::Unknown,
+            Backend::Absent(_) => PasswordFact::Unknown,
             Backend::Ready { account, .. } => password_fact(account.password_status()),
         }
     }
@@ -387,6 +400,26 @@ mod tests {
     /// This computer's machine id in these tests: the stand-in's, as the vault takes it.
     fn here() -> MachineId {
         MachineId::new(SCRIPTED_MACHINE_ID.as_bytes()).unwrap()
+    }
+
+    /// D.4b-e1b (F9; e1a's hand-off 3): a backend the fence refused keeps why, which
+    /// `apprafter::sandbox::os_auth` names; nothing is kept where nothing was refused.
+    #[test]
+    fn the_fence_keeps_why_it_refused() {
+        use apprafter_os_slots::fence::{Fenced, FencedWhy};
+        let refused = OsSlots {
+            backend: Backend::Absent(Some(Fenced {
+                account: "walker".into(),
+                why: FencedWhy::NoAccount,
+            })),
+        };
+        assert!(refused.fenced());
+        assert_eq!(
+            refused.fenced_by().as_deref(),
+            Some("APPRAFTER_SANDBOX is set and this process has no account to check")
+        );
+        assert_eq!(OsSlots::absent().fenced_by(), None);
+        assert_eq!(scripted("").0.fenced_by(), None);
     }
 
     /// B30, B88: each fact is what the backend answers, in the core's terms.

@@ -2513,7 +2513,7 @@
         "slot"
       ],
       "aliases": [],
-      "about": "The ways this locked target store opens — its slots: list them. Reads the store's metadata only: asks nothing, opens nothing, changes nothing",
+      "about": "The ways this locked target store opens — its slots: list them, add a lock password or your account password, or remove one. Adding or removing asks for one of the store's secrets, even inside an unlock window; the recovery key always stays",
       "long_about": null,
       "usage": "Usage: apprafter lock slot <COMMAND>",
       "hidden": false,
@@ -2525,10 +2525,40 @@
       "path": [
         "lock",
         "slot",
+        "add"
+      ],
+      "aliases": [],
+      "about": "Add a way to open this target store. Asks one of its secrets first, even inside an unlock window, then the new one; your account password is checked with the system once",
+      "long_about": null,
+      "usage": "Usage: apprafter lock slot add <KIND>",
+      "hidden": false,
+      "examples": [
+        "apprafter lock slot add os-password",
+        "apprafter lock slot add password"
+      ],
+      "args": [],
+      "positionals": [
+        {
+          "id": "kind",
+          "value_name": "KIND",
+          "required": true,
+          "multiple": false,
+          "possible_values": [
+            "password",
+            "os-password"
+          ],
+          "help": "What to add"
+        }
+      ]
+    },
+    {
+      "path": [
+        "lock",
+        "slot",
         "list"
       ],
       "aliases": [],
-      "about": "Each slot of this locked target store: its short id, what it is, whether this AppRafter opens it on this computer, and what it costs. Asks nothing and opens nothing",
+      "about": "Each slot of this target store: its short id, what it is, whether this AppRafter opens it on this computer, and what it costs. Asks nothing and opens nothing",
       "long_about": null,
       "usage": "Usage: apprafter lock slot list",
       "hidden": false,
@@ -2537,6 +2567,33 @@
       ],
       "args": [],
       "positionals": []
+    },
+    {
+      "path": [
+        "lock",
+        "slot",
+        "remove"
+      ],
+      "aliases": [],
+      "about": "Remove a way to open this target store. It stops opening the vault from now on; a copy made before still opens with it — `apprafter lock rekey` changes the keys themselves. Asks one of its secrets first, even inside an unlock window. The recovery key always stays",
+      "long_about": null,
+      "usage": "Usage: apprafter lock slot remove <SLOT>",
+      "hidden": false,
+      "examples": [
+        "apprafter lock slot remove password",
+        "apprafter lock slot remove 3a4b5c6d"
+      ],
+      "args": [],
+      "positionals": [
+        {
+          "id": "slot",
+          "value_name": "SLOT",
+          "required": true,
+          "multiple": false,
+          "possible_values": [],
+          "help": "An id from `apprafter lock slot list` (4 or more of its characters), or a kind the store has exactly one slot of: `password`, `os-password`"
+        }
+      ]
     },
     {
       "path": [

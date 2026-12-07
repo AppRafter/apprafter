@@ -106,6 +106,8 @@ on:
       - 'cli/platform-cli/Cargo.toml'
       - 'cli/platform-cli/src/os_slots.rs'
       - 'cli/os-slots/**'
+      - 'cli/platform-cli/src/commands/lock_slots.rs'
+      - 'cli/platform-cli/src/sandbox.rs'
       - 'cli/Cargo.toml'
       - 'cli/Cargo.lock'
       - 'cli/rust-toolchain.toml'
@@ -405,6 +407,8 @@ jobs:
           fi
           bash scripts/check-os-slots-fence.sh --self-test
           bash scripts/check-os-slots-fence.sh run "$bin" "$scratch"
+          # D.4b-e1b: the shipped binary's `lock slot add os-password` meets the fence at its plan.
+          bash scripts/check-os-slots-fence.sh slot-add "$bin" "${scratch}-slot-add"
           bash scripts/check-os-slots-fence.sh strings "$bin"
 
       - name: Package the archive

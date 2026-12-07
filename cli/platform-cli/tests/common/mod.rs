@@ -12,6 +12,8 @@ pub mod fake_ssh;
 #[cfg(unix)]
 pub mod golden;
 pub mod mask;
+#[cfg(unix)]
+pub mod session;
 pub mod spawn;
 pub mod stand_in;
 #[cfg(unix)]

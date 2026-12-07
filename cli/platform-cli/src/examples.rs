@@ -412,8 +412,22 @@ pub const EXAMPLES: &[CommandExamples] = &[
         lines: &["apprafter lock rekey"],
     },
     CommandExamples {
+        path: &["lock", "slot", "add"],
+        lines: &[
+            "apprafter lock slot add os-password",
+            "apprafter lock slot add password",
+        ],
+    },
+    CommandExamples {
         path: &["lock", "slot", "list"],
         lines: &["apprafter lock slot list"],
+    },
+    CommandExamples {
+        path: &["lock", "slot", "remove"],
+        lines: &[
+            "apprafter lock slot remove password",
+            "apprafter lock slot remove 3a4b5c6d",
+        ],
     },
         CommandExamples {
             path: &["lock", "status"],

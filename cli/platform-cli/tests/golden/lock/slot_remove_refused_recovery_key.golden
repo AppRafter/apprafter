@@ -1,0 +1,9 @@
+[exit 1]
+[terminal]
+Error: apprafter::secrets::slot_refused
+
+  × the recovery key slot of the target store at <SANDBOX>/apprafter-config is its last one
+  help: A locked store always keeps its recovery key: `apprafter lock recovery` replaces it with a
+        new one.
+
+[stdout]
