@@ -106,6 +106,8 @@ export interface MockOptions {
     | 'platform'
     | 'apps'
     | 'app-status'
+    | 'approvals'
+    | 'plan'
     | 'add-source'
   )[];
   /**

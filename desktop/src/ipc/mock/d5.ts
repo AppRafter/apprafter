@@ -37,6 +37,9 @@ import type { InboxId } from '../generated/InboxId';
 import type { InboxItem } from '../generated/InboxItem';
 import type { LocalScaffoldArgs } from '../generated/LocalScaffoldArgs';
 import type { LocalScaffoldSuggestions } from '../generated/LocalScaffoldSuggestions';
+import type { MigrationPlanDetail } from '../generated/MigrationPlanDetail';
+import type { MigrationPlanRow } from '../generated/MigrationPlanRow';
+import type { NamedPlan } from '../generated/NamedPlan';
 import type { NamedRegistration } from '../generated/NamedRegistration';
 import type { NotifierInfo } from '../generated/NotifierInfo';
 import type { OpEvent } from '../generated/OpEvent';
@@ -132,6 +135,8 @@ export interface MockD5 {
       | 'platform'
       | 'apps'
       | 'app-status'
+      | 'approvals'
+      | 'plan'
       | 'add-source'
       | 'add-hints'
       | 'validate'
@@ -152,7 +157,16 @@ export interface MockD5 {
   }[];
   /** Which read kinds wait for the harness instead of answering on their macrotask. */
   readonly holdReads: ReadonlySet<
-    'status' | 'top' | 'platform' | 'apps' | 'app-status' | 'add-source' | 'add-hints' | 'validate'
+    | 'status'
+    | 'top'
+    | 'platform'
+    | 'apps'
+    | 'app-status'
+    | 'approvals'
+    | 'plan'
+    | 'add-source'
+    | 'add-hints'
+    | 'validate'
   >;
   /** The harness's per-target case override; genuine pack answers, routed, never rebuilt. */
   readonly cases: Map<string, Cases>;
@@ -276,7 +290,7 @@ const liveRead = (
   store: MockStore,
   args: unknown,
   answer: (cases: Cases, target: string) => unknown,
-  kind: 'status' | 'top' | 'platform' | 'apps' | 'app-status',
+  kind: 'status' | 'top' | 'platform' | 'apps' | 'app-status' | 'approvals' | 'plan',
 ): Promise<unknown> => {
   // A read that cannot name its target is refused as its arguments are — exactly
   // what Tauri's own parser refuses, before any read exists.
@@ -1078,6 +1092,195 @@ const appListScopeOf = (
     allProjects: allProjectsOn,
     allManaged: allManaged ?? false,
   };
+};
+
+/**
+ * The D.7 Approvals demo's list (WI-1180): what one `migration_plans` read answers
+ * for the named target — every plan in every namespace, every phase, in cluster
+ * order. `prod-eu` carries the acceptance case: TWO EQUAL NAMES in different
+ * namespaces (`shop/shop-1` waiting destructive, `other/shop-1` waiting breaking)
+ * beside a decided platform plan, because the list is the whole truth the CLI's
+ * `migration list` prints. Any other target answers the reached empty list.
+ */
+const planRowsFor = (target: string): MigrationPlanRow[] => {
+  if (target !== 'prod-eu') return [];
+  return [
+    {
+      namespace: 'shop',
+      name: 'shop-1',
+      scope: 'app',
+      classification: 'destructive',
+      phase: 'pending-approval',
+    },
+    {
+      namespace: 'other',
+      name: 'shop-1',
+      scope: 'app',
+      classification: 'breaking',
+      phase: 'pending-approval',
+    },
+    {
+      namespace: 'apprafter-system',
+      name: 'platform-bump',
+      scope: 'platform',
+      classification: 'requires-restart',
+      phase: 'completed',
+    },
+  ];
+};
+
+/**
+ * The D.7 Approvals demo's exact plans (WI-1180): what one `migration_plan` read
+ * answers for the exact address it was given — the detail typed whole, or
+ * `missing` for an address the demo does not hold (a reached report, never an
+ * error). The two equal names answer DIFFERENT facts: `shop/shop-1` is the full
+ * 2.16b-shape plan (hash, the whole ordered change set with an explicit null and
+ * an omitted half, steps), `other/shop-1` is the legacy shape (no hash — warned,
+ * never a match; no steps; its own classification) — so a consumer that received
+ * either can tell them apart.
+ */
+const planAnswerFor = (namespace: string, name: string): NamedPlan => {
+  if (namespace === 'shop' && name === 'shop-1') {
+    const detail: MigrationPlanDetail = {
+      namespace: 'shop',
+      name: 'shop-1',
+      created: '2026-10-16T09:00:00Z',
+      phase: 'pending-approval',
+      approvedAt: null,
+      approvedBy: null,
+      scope: {
+        scopeType: 'application',
+        application: { name: 'parser', namespace: 'default', environment: 'prod' },
+        components: [],
+        sourceCredential: null,
+      },
+      trigger: {
+        triggerType: 'needs-removal',
+        field: 'needs.pg',
+        from: { tier: 'integrated' },
+        to: null,
+        approvedSpecHash: 'sha256:abc123',
+      },
+      risks: {
+        classification: 'data-migration',
+        classifications: ['data-migration', 'requires-restart'],
+        estimatedDowntime: null,
+        dataVolume: null,
+        reversible: false,
+        requiresFullBackup: true,
+      },
+      changes: [
+        {
+          changeType: 'needs-removal',
+          field: 'needs.pg',
+          classification: 'data-migration',
+          severity: 3,
+          from: { tier: 'integrated' },
+          to: null,
+        },
+        {
+          changeType: 'scale-to-zero',
+          field: 'replicas',
+          classification: 'requires-restart',
+          severity: 1,
+          from: 2,
+          to: 0,
+        },
+        {
+          changeType: 'env-reference-removal',
+          field: 'env.DATABASE_URL',
+          classification: 'security-boundary',
+          severity: 4,
+          from: 'secret: pg/uri',
+          to: false,
+        },
+        {
+          // The omitted half: the object carries no `from` here — the value
+          // distinction the page must keep honest.
+          changeType: 'env-add',
+          field: 'env.NEW',
+          classification: 'safe',
+          severity: 0,
+          to: 'claim.pg.uri',
+        },
+      ],
+      planSteps: [
+        {
+          step: 1,
+          action: 'Snapshot source DB to S3',
+          estimatedDuration: '2m',
+          reversible: true,
+        },
+        { step: 2, action: 'Drop the claim', estimatedDuration: null, reversible: false },
+      ],
+      approvers: [],
+    };
+    return { plan: 'found', detail };
+  }
+  if (namespace === 'other' && name === 'shop-1') {
+    const detail: MigrationPlanDetail = {
+      namespace: 'other',
+      name: 'shop-1',
+      created: '2026-10-16T10:00:00Z',
+      phase: 'pending-approval',
+      approvedAt: null,
+      approvedBy: null,
+      scope: {
+        scopeType: 'application',
+        application: { name: 'parser', namespace: 'default', environment: 'dev' },
+        components: [],
+        sourceCredential: null,
+      },
+      trigger: {
+        triggerType: 'destructive-field',
+        field: 'replicas',
+        from: 2,
+        to: 0,
+        approvedSpecHash: null,
+      },
+      risks: {
+        classification: 'breaking',
+        classifications: [],
+        estimatedDowntime: null,
+        dataVolume: null,
+        reversible: null,
+        requiresFullBackup: null,
+      },
+      changes: [
+        {
+          changeType: 'scale-to-zero',
+          field: 'replicas',
+          classification: 'breaking',
+          severity: 2,
+          from: 2,
+          to: 0,
+        },
+      ],
+      planSteps: [],
+      approvers: [],
+    };
+    return { plan: 'found', detail };
+  }
+  return { plan: 'missing' };
+};
+
+/** The exact plan read's arguments as Rust reads them (WI-1180): the target, the
+ *  exact namespace and the exact name are ALL required — a shape without one is
+ *  refused as its arguments, before any read exists (no trace, no pending id,
+ *  nothing reserved — the native dispatch reserves the same shape). */
+const planArgsOf = (
+  args: unknown,
+): { target: string; namespace: string; name: string; readId: number } | { invalid: string } => {
+  const parsed = readArgs(args);
+  if ('invalid' in parsed) return parsed;
+  const { namespace, name } = (args ?? {}) as { namespace?: unknown; name?: unknown };
+  if (typeof namespace !== 'string' || namespace === '') {
+    return { invalid: 'invalid args "namespace": a namespace is required' };
+  }
+  if (typeof name !== 'string' || name === '') {
+    return { invalid: 'invalid args "name": a plan name is required' };
+  }
+  return { ...parsed, namespace, name };
 };
 
 /**
@@ -2080,7 +2283,16 @@ const appLogsRan = (
 export function d5Handlers(
   engine: MockOps,
   store: MockStore,
-  holdReads: readonly ('status' | 'top' | 'platform' | 'apps' | 'app-status' | 'add-source')[] = [],
+  holdReads: readonly (
+    | 'status'
+    | 'top'
+    | 'platform'
+    | 'apps'
+    | 'app-status'
+    | 'approvals'
+    | 'plan'
+    | 'add-source'
+  )[] = [],
 ): Record<string, Handler> {
   cancelAllReads();
   const d5: MockD5 = {
@@ -2158,6 +2370,42 @@ export function d5Handlers(
           at: D5_FIXTURES.at,
         }),
         'app-status',
+      );
+    },
+    // The D.7 Approvals list (WI-1180) rides the same shared machinery: the page's
+    // read id, the duplicate refusal, `read_cancel`, and the lock/quit cancellation
+    // are all the liveRead discipline the other reads use. Its rows are the demo's
+    // whole MigrationPlans list — every phase, every namespace.
+    migration_plans: (args) =>
+      liveRead(
+        d5,
+        store,
+        args,
+        (_cases, target) => ({
+          reach: { status: 'reached' },
+          report: planRowsFor(target),
+          at: D5_FIXTURES.at,
+        }),
+        'approvals',
+      ),
+    // One exact plan's read (WI-1180): the exact namespace+name ARE the identity —
+    // the answer is THAT address's detail, `missing` for any address the demo does
+    // not hold (a reached report, never an error). A shape without the namespace
+    // or the name refuses as its arguments (no trace, no pending id, nothing
+    // reserved).
+    migration_plan: (args) => {
+      const parsed = planArgsOf(args);
+      if ('invalid' in parsed) return Promise.reject(parsed.invalid);
+      return liveRead(
+        d5,
+        store,
+        args,
+        () => ({
+          reach: { status: 'reached' },
+          report: planAnswerFor(parsed.namespace, parsed.name),
+          at: D5_FIXTURES.at,
+        }),
+        'plan',
       );
     },
     // The D.6 Add-source inspection (WI-1081) rides the same held live-read

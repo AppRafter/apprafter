@@ -75,6 +75,16 @@ pub const COMMANDS: &[&str] = &[
     // never blocks the form: the hints ride beside the prepare, never as
     // its prerequisite.
     "app_add_hints",
+    // D.7 (WI-1180): the Approvals tab's read-only MigrationPlans list —
+    // EVERY plan in EVERY namespace, every phase, as `migration list`
+    // prints them — over the same live-read path: named target, page-owned
+    // id, reservation at dispatch. No decision command exists here.
+    "migration_plans",
+    // D.7 (WI-1180): one exact plan's read-only detail — the exact
+    // namespace+name the list row carried, a point GET, never a bare-name
+    // search — over the same live-read path. No decision command exists
+    // here; approve/reject stay CLI-only in this slice.
+    "migration_plan",
     // D.6 (WI-1085): the Add wizard's registration prepare — the exact
     // user-editable form rides the arguments, the native gate refuses a
     // malformed or unsupported one before any Git or cluster action, and

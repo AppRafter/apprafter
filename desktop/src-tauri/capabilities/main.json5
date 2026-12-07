@@ -143,6 +143,18 @@
     // D.6 (WI-1057): one exact named registration's status, with an optional
     // workload pick, in the unlocked main window — the same live-read path.
     "allow-app-status",
+    // D.6 (WI-1163): the Add form's two best-effort target hints — the named
+    // target read in the unlocked main window, the same live-read path. It
+    // answers about no write: a read-only hint beside the Add prepare. (The
+    // command shipped in D.6 but its `allow-` entry was missing from this
+    // manifest; added to unblock the registration gate.)
+    "allow-app-add-hints",
+    // D.7 (WI-1180): the Approvals tab's two read-only reads in the unlocked
+    // main window — every MigrationPlan's row (the `migration list` view), and
+    // one exact plan's detail at its exact namespace+name — the same live-read
+    // path. No decision permission exists: approve/reject stay CLI-only.
+    "allow-migration-plans",
+    "allow-migration-plan",
     // D.6 (WI-1081): the Add wizard's one local source inspection — the chosen
     // folder (and its optional remote) read in the unlocked main window, over
     // the same live-read path. It answers about no cluster: no new filesystem

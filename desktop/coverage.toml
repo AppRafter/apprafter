@@ -182,7 +182,7 @@ status = "planned"
 slice = "D.7"
 
 [leaf."migration list"]
-status = "planned"
+action = "migration.list"
 slice = "D.7"
 
 [leaf."migration reject"]

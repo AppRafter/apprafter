@@ -1968,6 +1968,13 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         commands::platform_show,
         commands::app_list,
         commands::app_status,
+        // D.7 (WI-1180): the Approvals tab's two read-only reads — the whole
+        // MigrationPlans list, and one exact plan's detail at its exact
+        // namespace+name — the same dispatch reservation and registry
+        // interest as the reads beside them. No decision command exists
+        // here.
+        commands::migration_plans,
+        commands::migration_plan,
         // D.6 (WI-1081): the Add wizard's one local source inspection — the
         // chosen folder (and its optional remote) riding the arguments, the
         // same dispatch reservation and registry interest as the reads beside
@@ -2199,6 +2206,19 @@ struct AppStatusArgs {
     _workload: Option<String>,
 }
 
+/// `migration_plan`'s own wire shape (D.7, WI-1180): the exact namespace AND name are
+/// required — the reservation keeps the wrapper's invariant (only a shape the command
+/// will run with reserves an id); the command's own parser refuses the rest.
+#[derive(Deserialize)]
+struct MigrationPlanArgs {
+    #[serde(rename = "readId")]
+    read_id: ReadId,
+    #[serde(rename = "target")]
+    _target: String,
+    namespace: String,
+    name: String,
+}
+
 /// `add_source_inspect`'s own wire shape (D.6, WI-1081): the chosen folder is
 /// required — the reservation keeps the wrapper's invariant (only a shape the
 /// command will run owns an id), so a path-less invoke reserves nothing and the
@@ -2263,12 +2283,16 @@ struct ScaffoldPrepareArgs {
 /// cannot admit the old request under a new stamp. The lock's refusal has priority
 /// over the captured fence verdict; malformed arguments never own an id.
 fn admit_command(cell: &ShellCell, command: &str, payload: &InvokeBody) -> Result<(), UiError> {
-    const RESERVED: [&str; 10] = [
+    const RESERVED: [&str; 12] = [
         "cluster_status",
         "cluster_top",
         "platform_show",
         "app_list",
         "app_status",
+        // D.7 (WI-1180): the Approvals tab's two read-only reads ride the same
+        // reservation-at-dispatch discipline as every live read beside them.
+        "migration_plans",
+        "migration_plan",
         "add_source_inspect",
         "app_validate",
         "add_scaffold_suggest",
@@ -2303,6 +2327,15 @@ fn admit_command(cell: &ShellCell, command: &str, payload: &InvokeBody) -> Resul
             // The registration is part of the shape the command will run with
             // (WI-1057): a parse without it reserves nothing.
             "app_status" => serde_json::from_value::<AppStatusArgs>(value.clone())
+                .map(|args| LiveReadArgs {
+                    read_id: args.read_id,
+                    _target: args._target,
+                }),
+            // One exact plan's address is part of the shape the command will run
+            // with (D.7, WI-1180): a parse without the namespace or the name
+            // reserves nothing — the reservation can never outlive an invoke the
+            // command would refuse.
+            "migration_plan" => serde_json::from_value::<MigrationPlanArgs>(value.clone())
                 .map(|args| LiveReadArgs {
                     read_id: args.read_id,
                     _target: args._target,

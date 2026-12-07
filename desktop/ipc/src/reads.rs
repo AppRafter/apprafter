@@ -153,6 +153,38 @@ impl LiveRead<NamedRegistration> {
     }
 }
 
+impl LiveRead<Vec<apprafter_core::migration::MigrationPlanRow>> {
+    /// A migration-plans list read's envelope (D.7, WI-1180): `Ok` means the cluster
+    /// answered the one all-namespace plan list — `Reached`, an empty list included,
+    /// whose wire report is `[]`, never a null standing in for it — and every failure
+    /// is the one mapping's classified reach with no report (a refusal is its own
+    /// state, never dressed up as "no plans"). The rows move whole, in the order the
+    /// cluster listed them, every phase included; nothing is filtered, sorted or
+    /// rebuilt here. A cancel stays the command's error, never a reach.
+    pub fn from_plans(
+        result: CoreResult<Vec<apprafter_core::migration::MigrationPlanRow>>,
+        at: u64,
+    ) -> CoreResult<Self> {
+        projected(result, at, |_| ClusterReach::Reached)
+    }
+}
+
+impl LiveRead<apprafter_core::migration::NamedPlan> {
+    /// One exact plan's read envelope (D.7, WI-1180): `Ok` means the point GET at the
+    /// exact namespace+name answered — `Reached`, `Missing` included, because the
+    /// exact get answered and found nothing (a vanished plan is a reached answer,
+    /// never a transport failure and never a fabricated detail). The whole typed
+    /// answer moves whole: absent fields stay absent, exactly as the object carried
+    /// them; nothing is rebuilt here. A cancel stays the command's error, never a
+    /// reach.
+    pub fn from_plan(
+        result: CoreResult<apprafter_core::migration::NamedPlan>,
+        at: u64,
+    ) -> CoreResult<Self> {
+        projected(result, at, |_| ClusterReach::Reached)
+    }
+}
+
 /// The Add wizard's one local source inspection (D.6, WI-1081): the two shipped
 /// core reads' separate answers for the ONE explicitly chosen directory — Git
 /// beside manifest, never folded into each other. A git that cannot run says so
@@ -736,6 +768,7 @@ mod tests {
                 conditions: None,
                 history: None,
                 resources: None,
+                bundle: None,
                 selected: SelectedWorkload::Read {
                     detail: WorkloadDetail {
                         workload: WorkloadRef {
@@ -783,6 +816,7 @@ mod tests {
                 conditions: None,
                 history: None,
                 resources: None,
+                bundle: None,
                 selected: SelectedWorkload::Read {
                     detail: WorkloadDetail {
                         workload: WorkloadRef {
@@ -880,9 +914,6 @@ mod tests {
                 // The overview rides where a whole-bundle ask carried it (WI-1161);
                 // this diagnostics literal stays the old shape — absent, unavailable.
                 bundle: None,
-                // The eligibility fact is part of every answer's shape (WI-1158); the
-                // demo registration is a managed `apps` row, so the eligible default.
-                operations_eligible: true,
                 selected: SelectedWorkload::NotRequested,
             }),
         }
@@ -1354,5 +1385,154 @@ mod tests {
         ] {
             assert!(!decl.contains("bigint"), "{decl}");
         }
+    }
+
+    /// One typed plan row (D.7), as Core's list answers it: `?`-free facts, the
+    /// phase the object carries.
+    fn plan_row(name: &str, phase: &str) -> apprafter_core::migration::MigrationPlanRow {
+        apprafter_core::migration::MigrationPlanRow {
+            namespace: Some("shop".into()),
+            name: Some(name.into()),
+            scope: Some("app".into()),
+            classification: Some("destructive".into()),
+            phase: phase.into(),
+        }
+    }
+
+    #[test]
+    fn a_plans_read_moves_its_rows_whole_and_an_empty_list_is_an_empty_array() {
+        let at = 1_759_000_000_000;
+        let rows = vec![
+            plan_row("waiting", "pending-approval"),
+            plan_row("done", "completed"),
+        ];
+        let envelope = LiveRead::from_plans(Ok(rows.clone()), at).unwrap();
+        assert_eq!(envelope.reach, ClusterReach::Reached, "{envelope:?}");
+        assert_eq!(envelope.report.as_ref(), Some(&rows), "{envelope:?}");
+        assert_eq!(envelope.at, at);
+        // A reached no-plans answer is [] on the wire, never null.
+        let empty =
+            LiveRead::<Vec<apprafter_core::migration::MigrationPlanRow>>::from_plans(
+                Ok(Vec::new()),
+                at,
+            )
+            .unwrap();
+        assert!(empty.report.as_ref().is_some_and(Vec::is_empty), "{empty:?}");
+        let v = serde_json::to_value(&empty).unwrap();
+        assert_eq!(v["report"], json!([]), "{v}");
+        assert_eq!(v["reach"], json!({ "status": "reached" }), "{v}");
+    }
+
+    #[test]
+    fn a_failed_plans_read_answers_a_classified_reach_with_no_report() {
+        let at = 1_759_000_000_000;
+        // A refusal is the read's own state — never dressed up as "no plans".
+        let envelope = LiveRead::from_plans(
+            Err(CoreError::Kube {
+                kind: KubeErrorKind::Forbidden,
+                detail: "403".into(),
+            }),
+            at,
+        )
+        .unwrap();
+        assert!(envelope.report.is_none(), "{envelope:?}");
+        assert!(matches!(envelope.reach, ClusterReach::Failed { .. }), "{envelope:?}");
+        // A cancel is never an envelope at all.
+        assert!(LiveRead::<Vec<apprafter_core::migration::MigrationPlanRow>>::from_plans(
+            Err(CoreError::Cancelled),
+            at,
+        )
+        .is_err());
+    }
+
+    /// One typed exact-plan answer (D.7): the detail's facts as Core's point GET
+    /// answered them — identity, trigger with the approval hash, the whole ordered
+    /// change set.
+    fn found_plan() -> apprafter_core::migration::NamedPlan {
+        use apprafter_core::migration::{
+            MigrationPlanDetail, PlanAppRef, PlanChange, PlanRiskFacts, PlanScopeFacts,
+            PlanTriggerFacts,
+        };
+        apprafter_core::migration::NamedPlan::Found {
+            detail: Box::new(MigrationPlanDetail {
+                namespace: Some("shop".into()),
+                name: Some("shop-1".into()),
+                created: Some("2026-10-16T09:00:00Z".into()),
+                phase: Some("pending-approval".into()),
+                approved_at: None,
+                approved_by: None,
+                scope: PlanScopeFacts {
+                    scope_type: Some("application".into()),
+                    application: Some(PlanAppRef {
+                        name: Some("parser".into()),
+                        namespace: Some("default".into()),
+                        environment: Some("prod".into()),
+                    }),
+                    components: Vec::new(),
+                    source_credential: None,
+                },
+                trigger: PlanTriggerFacts {
+                    trigger_type: Some("needs-removal".into()),
+                    field: Some("needs.pg".into()),
+                    from: Some(json!({ "tier": "integrated" })),
+                    to: Some(json!(false)),
+                    approved_spec_hash: Some("sha256:abc123".into()),
+                },
+                risks: PlanRiskFacts {
+                    classification: Some("data-migration".into()),
+                    classifications: vec!["data-migration".into(), "requires-restart".into()],
+                    estimated_downtime: None,
+                    data_volume: None,
+                    reversible: Some(false),
+                    requires_full_backup: None,
+                },
+                changes: vec![PlanChange {
+                    change_type: Some("needs-removal".into()),
+                    field: Some("needs.pg".into()),
+                    classification: Some("data-migration".into()),
+                    severity: Some(3),
+                    from: Some(json!({ "tier": "integrated" })),
+                    to: Some(json!(false)),
+                }],
+                plan_steps: Vec::new(),
+                approvers: Vec::new(),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_plan_read_answers_whole_and_a_vanished_plan_stays_a_reached_report() {
+        let at = 1_759_000_000_000;
+        let answer = found_plan();
+        let envelope = LiveRead::from_plan(Ok(answer.clone()), at).unwrap();
+        assert_eq!(envelope.reach, ClusterReach::Reached, "{envelope:?}");
+        assert_eq!(envelope.report.as_ref(), Some(&answer), "{envelope:?}");
+        assert_eq!(envelope.at, at);
+        // The wire keeps the tag and the whole detail, false values included.
+        let v = serde_json::to_value(&envelope).unwrap();
+        assert_eq!(v["report"]["plan"], json!("found"), "{v}");
+        assert_eq!(
+            v["report"]["detail"]["trigger"]["approvedSpecHash"],
+            json!("sha256:abc123"),
+            "{v}"
+        );
+        assert_eq!(v["report"]["detail"]["trigger"]["to"], json!(false), "{v}");
+        assert_eq!(v["report"]["detail"]["changes"][0]["severity"], json!(3), "{v}");
+        // A vanished plan (pruned between the list and the drill-in) is a REACHED
+        // answer: Missing is the report, never a reach failure.
+        let vanished = LiveRead::from_plan(
+            Ok(apprafter_core::migration::NamedPlan::Missing),
+            at,
+        )
+        .unwrap();
+        assert_eq!(vanished.reach, ClusterReach::Reached, "{vanished:?}");
+        let v = serde_json::to_value(&vanished).unwrap();
+        assert_eq!(v["report"]["plan"], json!("missing"), "{v}");
+        // A cancel is never an envelope at all.
+        assert!(LiveRead::<apprafter_core::migration::NamedPlan>::from_plan(
+            Err(CoreError::Cancelled),
+            at,
+        )
+        .is_err());
     }
 }

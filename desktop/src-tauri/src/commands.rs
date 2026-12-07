@@ -22,6 +22,7 @@ use std::sync::Arc;
 use apprafter_core::apps::add_hints::AddHints;
 use apprafter_core::apps::validate::SelectedValidation;
 use apprafter_core::apps::{AppListRow, AppListScope, NamedRegistration, UnhealthyAck};
+use apprafter_core::migration::{MigrationPlanRow, NamedPlan};
 use apprafter_core::platform::PlatformReport;
 use apprafter_core::session::WhoamiReport;
 use apprafter_core::ssh::{SshKeyCandidate, SshKeyInfo};
@@ -669,6 +670,44 @@ pub async fn app_status(
     );
     on_shell_ui(&shell, move |shell| {
         read_commands::app_status(shell, target, registration, workload, scope, read_id)
+    })
+    .await
+}
+
+/// One target's whole MigrationPlans list read (D.7, WI-1180), owned by the page's
+/// `readId`: EVERY plan in EVERY namespace, every phase, in cluster order — the same
+/// read `apprafter migration list` prints. An empty list is `[]`, never null; a
+/// failed read is its Core-classified reach with no report, never an empty table; a
+/// cancel is the cancelled error. Read-only: no decision command exists here.
+#[tauri::command]
+pub async fn migration_plans(
+    shell: ShellState<'_>,
+    target: String,
+    read_id: ReadId,
+) -> Result<LiveRead<Vec<MigrationPlanRow>>, UiError> {
+    on_shell_ui(&shell, move |shell| {
+        read_commands::migration_plans(shell, target, read_id)
+    })
+    .await
+}
+
+/// One target's read-only detail read of ONE exact MigrationPlan (D.7, WI-1180),
+/// owned by the page's `readId`: the exact `namespace`+`name` the list row carried
+/// ARE the read's identity — a point GET at that address, never a bare-name search.
+/// `missing` is a reached answer (the exact get answered and found nothing — a plan
+/// pruned between the list and the drill-in), and a found plan's absent fields stay
+/// absent; a failed read is its Core-classified reach with no report; a cancel is
+/// the cancelled error. Read-only: approve/reject stay CLI-only in this slice.
+#[tauri::command]
+pub async fn migration_plan(
+    shell: ShellState<'_>,
+    target: String,
+    namespace: String,
+    name: String,
+    read_id: ReadId,
+) -> Result<LiveRead<NamedPlan>, UiError> {
+    on_shell_ui(&shell, move |shell| {
+        read_commands::migration_plan(shell, target, namespace, name, read_id)
     })
     .await
 }

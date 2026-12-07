@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// The Approvals host's actual navigation (D.7, WI-1180): the REAL ApprovalsScreenHost
+// over the real typed API and the browser IPC mock — what the screens' and state
+// layers' tests cannot prove. The list read rides the host once per target; a row's
+// click is the host's own open-state change to THAT exact address (the migration_plan
+// invoke names the target, the namespace and the name), TWO EQUAL NAMES in different
+// namespaces open two DIFFERENT reads and never share an answer (the drill-ins render
+// each address's own facts — hash beside legacy-absence), Back returns to the list
+// with the cached list (no second list read until a poll), and a fresh host mount —
+// the target switch's boundary — starts at the list: the previous drill-in's address
+// is gone, no plan read rides the new mount, and the other target's honest empty is
+// the reached empty, never a stale answer. No decision command exists on the wire:
+// the only Approvals commands the mock ever sees are the two reads.
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { emit } from '@tauri-apps/api/event';
+import { clearMocks } from '@tauri-apps/api/mocks';
+import { act, cleanup, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import * as api from '../../ipc/api';
+import { uiErrorOf } from '../../ipc/api';
+import { WINDOW_VISIBILITY } from '../../ipc/generated/events';
+import type { ReadId } from '../../ipc/generated/ReadId';
+import type { WindowVisibility } from '../../ipc/generated/WindowVisibility';
+import { sessionScope } from '../../ipc/lifecycle';
+import { installMockIpc } from '../../ipc/mock';
+import { mockD5 } from '../../ipc/mock/d5';
+import { resetOperations } from '../../ipc/operations';
+import { resetWindowVisibility, startWindowVisibility } from '../../state/windowVisibility';
+import { renderScreen } from '../../test/screens';
+import { settleIpc, until } from '../../test/settle';
+import { createReadTabPreviewOwner } from '../readTab/ReadTabPreview';
+import { ApprovalsScreenHost } from './ApprovalsScreenHost';
+
+const calls: { cmd: string; args: Record<string, unknown> | null }[] = [];
+
+/** Records every invoke after the mock installed, with its args. */
+function interceptInvoke(): void {
+  const internals = (
+    window as unknown as {
+      __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown, options?: unknown) => unknown };
+    }
+  ).__TAURI_INTERNALS__;
+  const invoke = internals.invoke;
+  internals.invoke = (cmd: string, args?: unknown, options?: unknown) => {
+    calls.push({
+      cmd,
+      args: typeof args === 'object' && args !== null ? (args as Record<string, unknown>) : null,
+    });
+    return invoke(cmd, args, options);
+  };
+}
+
+const count = (cmd: string) => calls.filter((entry) => entry.cmd === cmd).length;
+/** Every plan ask's exact address, in order — the identity the wire saw. */
+const planSelectors = (): [string, string, string][] =>
+  calls
+    .filter((entry) => entry.cmd === 'migration_plan')
+    .map((entry) => [
+      String(entry.args?.target ?? ''),
+      String(entry.args?.namespace ?? ''),
+      String(entry.args?.name ?? ''),
+    ]);
+
+async function setVisible(visible: boolean): Promise<void> {
+  await act(async () => {
+    await emit(WINDOW_VISIBILITY, { visible, minimized: null } satisfies WindowVisibility);
+  });
+}
+
+function mountHost(target: string): void {
+  let nextId = 1;
+  const owner = createReadTabPreviewOwner({
+    scope: sessionScope(),
+    target,
+    api: {
+      clusterStatus: api.clusterStatus,
+      clusterTop: api.clusterTop,
+      platformShow: api.platformShow,
+      readCancel: api.readCancel,
+      opStartNodeStatus: (() => new Promise<never>(() => {})) as never,
+    },
+    nextReadId: () => nextId++ as ReadId,
+    errorOf: uiErrorOf,
+    onCancelError: () => {},
+    onCleanupError: () => {},
+    receiptNow: () => 1_700_000_000_000,
+  });
+  renderScreen(
+    <ApprovalsScreenHost
+      owner={owner}
+      live
+      onLiveChange={() => {}}
+      onOpenTarget={() => {}}
+      onSecurity={() => {}}
+      blocked={false}
+    />,
+  );
+}
+
+let stopVisibility: (() => void) | null = null;
+
+beforeEach(async () => {
+  calls.length = 0;
+  resetWindowVisibility();
+  installMockIpc({ opDelayMs: 0 });
+  interceptInvoke();
+  // The unlocked session the reads answer in — the commands are unlocked-only.
+  await api.unlock();
+  // The app's own visibility lifecycle, as the Shell hosts it above LockGate.
+  stopVisibility = startWindowVisibility();
+});
+
+afterEach(async () => {
+  await settleIpc();
+  stopVisibility?.();
+  stopVisibility = null;
+  resetWindowVisibility();
+  resetOperations();
+  clearMocks();
+});
+
+describe('the Approvals host navigation (D.7, WI-1180)', () => {
+  test(
+    'the list rides once; two equal names open two different exact reads; back keeps the ' +
+      'cached list; a fresh mount starts at the list with no stale plan ask',
+    async () => {
+      mountHost('prod-eu');
+      await setVisible(true);
+      const user = userEvent.setup();
+      await until('the list read rides the host', () => count('migration_plans') >= 1);
+      await settleIpc();
+      const list = await screen.findByRole('table', { name: 'Migration plans' });
+      // The whole truth: two equal names in different namespaces, beside a decided plan.
+      expect(within(list).getByRole('button', { name: 'shop/shop-1' })).toBeDefined();
+      expect(within(list).getByRole('button', { name: 'other/shop-1' })).toBeDefined();
+      expect(within(list).getByText('completed')).toBeDefined();
+      const plansBefore = count('migration_plans');
+      expect(count('migration_plan')).toBe(0);
+
+      // The shop row's click is THAT exact address's read, one invoke, nothing else.
+      const commandsBefore = calls.length;
+      await user.click(within(list).getByRole('button', { name: 'shop/shop-1' }));
+      await until('the drill-in names shop/shop-1', () => count('migration_plan') === 1);
+      await settleIpc();
+      expect(planSelectors()).toEqual([['prod-eu', 'shop', 'shop-1']]);
+      expect(calls.length - commandsBefore).toBe(1);
+      // The full plan's own facts: the hash, the ordered set, null-vs-omitted, steps.
+      await screen.findByText('sha256:abc123');
+      const changes = await screen.findByRole('table', { name: 'Detected changes' });
+      const body = changes.textContent ?? '';
+      expect(body.indexOf('needs-removal')).toBeLessThan(body.indexOf('scale-to-zero'));
+      expect(body.indexOf('scale-to-zero')).toBeLessThan(body.indexOf('env-reference-removal'));
+      expect(body).toContain('null');
+      expect(screen.getAllByText('—').length).toBeGreaterThanOrEqual(1);
+      expect(screen.getByText(/Approve and reject stay with the CLI/)).toBeDefined();
+
+      // Back: the list remounts from the cache and — the live frame's own
+      // refetch-on-mount — reads again; what must NOT ride the back is a plan ask.
+      // The found detail's page carries exactly one back control: the header's.
+      await user.click(screen.getByText('Back to the list'));
+      await screen.findByRole('table', { name: 'Migration plans' });
+      expect(count('migration_plan')).toBe(1);
+      expect(count('migration_plans')).toBeGreaterThanOrEqual(plansBefore);
+
+      // The other equal name is a DIFFERENT read and its own facts: breaking beside a
+      // legacy no-hash warning, and never the shop plan's hash.
+      const otherList = screen.getByRole('table', { name: 'Migration plans' });
+      await user.click(within(otherList).getByRole('button', { name: 'other/shop-1' }));
+      await until('the drill-in names other/shop-1', () => count('migration_plan') === 2);
+      await settleIpc();
+      expect(planSelectors()).toEqual([
+        ['prod-eu', 'shop', 'shop-1'],
+        ['prod-eu', 'other', 'shop-1'],
+      ]);
+      expect(await screen.findByText(/No approvedSpecHash recorded/)).toBeDefined();
+      expect(screen.queryByText('sha256:abc123')).toBeNull();
+      // Its own classification — the primary beside the change row — and never the
+      // shop plan's data-migration words.
+      expect(screen.getAllByText('breaking').length).toBeGreaterThanOrEqual(2);
+      expect(screen.queryByText('data-migration')).toBeNull();
+    },
+  );
+
+  test('a fresh mount for another target starts at the list with no stale plan ask', async () => {
+    mountHost('prod-eu');
+    await setVisible(true);
+    await until('the first list read', () => count('migration_plans') >= 1);
+    await settleIpc();
+    // A target switch unmounts the whole section (ShellTab keys the host by target):
+    // the old DOM is gone entirely, and the new mount starts at the list.
+    document.body.textContent = '';
+    mountHost('staging');
+    await until('the new target list read', () => count('migration_plans') >= 2);
+    await settleIpc();
+    // No stale drill-in rode the switch: the plan read count is still zero.
+    expect(count('migration_plan')).toBe(0);
+    // The other target's honest empty: the reached empty, never prod-eu's rows and
+    // never a failed stand-in.
+    expect(await screen.findByText('No MigrationPlans in any namespace')).toBeDefined();
+    expect(screen.queryByText('shop/shop-1')).toBeNull();
+  });
+
+  test('a detail reply released after the target switch never lands on the new mount', async () => {
+    // The wire HOLDS the exact-plan read: the ask rides, the answer waits — the
+    // genuinely-delayed reply the race is about. The re-install replaces the invoke
+    // handler AND the event listeners, so the counter wraps the new one and the
+    // visibility lifecycle restarts over it (the same trio the beforeEach runs).
+    installMockIpc({ opDelayMs: 0, holdReads: ['plan'] });
+    interceptInvoke();
+    stopVisibility?.();
+    resetWindowVisibility();
+    stopVisibility = startWindowVisibility();
+    await api.unlock();
+    mountHost('prod-eu');
+    await setVisible(true);
+    const user = userEvent.setup();
+    await until('the list read rides the host', () => count('migration_plans') >= 1);
+    await settleIpc();
+    const list = await screen.findByRole('table', { name: 'Migration plans' });
+    await user.click(within(list).getByRole('button', { name: 'shop/shop-1' }));
+    await until('the plan read is held on the wire', () => count('migration_plan') === 1);
+    await settleIpc();
+    const heldId = mockD5().trace.find((entry) => entry.kind === 'plan')?.id;
+    expect(heldId).toBeDefined();
+    // The old target is switched away (the ShellTab boundary: the whole section
+    // unmounts). Its hiding cancels exactly this identity's read through the
+    // foundation's own read_cancel — the held read is given up on the wire.
+    cleanup();
+    mountHost('staging');
+    await until('the new target list read', () => count('migration_plans') >= 2);
+    await settleIpc();
+    expect(count('read_cancel')).toBeGreaterThanOrEqual(1);
+    expect(mockD5().pendingReads.has(Number(heldId))).toBe(false);
+    // LATE: the old target's detail answer resolves NOW, after the switch — the
+    // exactly-delayed reply. It must reach nothing: the new mount is staging's list,
+    // the old query is gone, and no detail can replace it.
+    mockD5().pendingReads.get(Number(heldId))?.settle({ kind: 'value' });
+    await settleIpc();
+    expect(await screen.findByText('No MigrationPlans in any namespace')).toBeDefined();
+    expect(screen.queryByText('sha256:abc123')).toBeNull();
+    expect(screen.queryByRole('table', { name: 'Detected changes' })).toBeNull();
+    // No second plan ask rode the switch or the late answer.
+    expect(count('migration_plan')).toBe(1);
+    expect(planSelectors()).toEqual([['prod-eu', 'shop', 'shop-1']]);
+  });
+});

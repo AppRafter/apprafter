@@ -42,7 +42,7 @@ export interface LiveReadHost<T> {
  *  tab level. `apps` is D.6's registration list (WI-1053/1054); `app-status` is D.6's one
  *  registration's drill-in (WI-1057/1058) — its identity below names the registration and the
  *  workload pick. All of them ride the same read-cancel discipline. */
-export type LiveKind = 'status' | 'top' | 'platform' | 'apps' | 'app-status';
+export type LiveKind = 'status' | 'top' | 'platform' | 'apps' | 'app-status' | 'approvals' | 'plan';
 
 /**
  * One read under a query's signal: the signal is this wrapper's local state alone — never an

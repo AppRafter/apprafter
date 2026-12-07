@@ -198,6 +198,25 @@ test('all Application leaves have actions while the D.6 kind walk is open', () =
   }
 });
 
+/** D.7's read leaf is covered only once actually mounted; its decision leaves stay planned. */
+test('migration list is the one covered D.7 leaf and the decisions stay planned', () => {
+  expect(CLOSED_SLICES).not.toContain('D.7');
+  // The list view is mounted (sections.ts carries the screen), so its leaf is an action.
+  expect({
+    action: entries['migration list']?.action,
+    slice: entries['migration list']?.slice,
+    status: entries['migration list']?.status ?? null,
+  }).toEqual({ action: 'migration.list', slice: 'D.7', status: null });
+  // No decision command exists in the desktop: approve/reject stay planned D.7.
+  for (const leaf of ['migration approve', 'migration reject']) {
+    expect({ leaf, status: entries[leaf]?.status ?? null, action: entries[leaf]?.action }).toEqual({
+      leaf,
+      status: 'planned',
+      action: undefined,
+    });
+  }
+});
+
 test('the fixed markers stay what the spec decided', () => {
   expect(entries.completion?.status).toBe('cli-only');
   for (const leaf of ['plan', 'login', 'upgrade-tier']) {

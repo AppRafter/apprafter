@@ -60,9 +60,11 @@ export const SECTIONS: readonly SectionInfo[] = [
     label: 'Approvals',
     icon: SealCheckIcon,
     group: 'main',
+    sub: (target) =>
+      `The MigrationPlans ${target}'s cluster is holding for a person — every phase, every namespace, read only.`,
     leaf: 'migration list',
     slice: 'D.7',
-    planned: 'Approvals arrive in D.7.',
+    screen: true,
   },
   {
     id: 'backups',

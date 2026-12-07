@@ -71,6 +71,7 @@ use apprafter_core::lock::{
 use apprafter_core::machine::{
     DeprecationView, MachineCatalogue, MachineOfferView, RegionLatency, RegionView,
 };
+use apprafter_core::migration::{MigrationPlanRow, NamedPlan};
 use apprafter_core::node::NodeStatus;
 use apprafter_core::platform::PlatformReport;
 use apprafter_core::provider::{SkipReason, TokenCheck, Verification, SUPPORTED_PROVIDERS};
@@ -254,8 +255,8 @@ fn preview_d5_bindings_manifest() {
     // one more unlocked-only command — 73 / 13. The STANDALONE scaffold's
     // one prepare (WI-1134) adds one more unlocked-only command — 74 / 13.
     // The Add form's one target-hints read (WI-1163) adds one more
-    // unlocked-only command — 75 / 13.
-    assert_eq!(COMMANDS.len(), 75);
+    // unlocked-only command — 77 / 13.
+    assert_eq!(COMMANDS.len(), 77);
     assert_eq!(ALLOWED_WHILE_LOCKED.len(), 13);
     assert!(COMMANDS.contains(&"app_list") && !ALLOWED_WHILE_LOCKED.contains(&"app_list"));
     assert!(COMMANDS.contains(&"app_status") && !ALLOWED_WHILE_LOCKED.contains(&"app_status"));
@@ -1106,7 +1107,7 @@ fn export_tray_commands_selective() {
 
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only.
-    assert_eq!(COMMANDS.len(), 75, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 77, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -1347,7 +1348,7 @@ fn export_notice_readiness_selective() {
 
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only.
-    assert_eq!(COMMANDS.len(), 75, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 77, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -1556,6 +1557,93 @@ fn export_app_status_wire_selective() {
     for output in approved {
         assert!(files.contains(*output), "{}: missing from the render", output.display());
     }
+
+    // The approved outputs are written only when they differ from the
+    // committed bytes — a new type file may not exist yet, in which case it
+    // is simply written; an existing one is never rewritten when it already
+    // matches. Every other working file is left exactly as it is.
+    for output in approved {
+        let rendered = fs::read(tmp.path().join(output)).unwrap();
+        let committed = fs::read(dest.join(output)).unwrap_or_default();
+        if rendered != committed {
+            if let Some(parent) = dest.join(output).parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::copy(tmp.path().join(output), dest.join(output)).unwrap();
+        }
+    }
+
+    // Exactly the approved files are verified against the render, and
+    // nothing else is asserted about the tree.
+    for output in approved {
+        let rendered = fs::read(tmp.path().join(output)).unwrap();
+        let written = fs::read(dest.join(output)).unwrap();
+        assert_eq!(
+            rendered,
+            written,
+            "{}: committed bytes differ from the render",
+            output.display()
+        );
+    }
+}
+
+/// The selective committed writer for the D.7 Approvals wire (WI-1180) — the same
+/// safe seam as the writers above, never the unfiltered suite: it renders the whole
+/// surface into an owned tempdir and writes ONLY the files the Approvals reads
+/// touch — the command registry (the two new read-only commands) and the new type
+/// files the two roots render (`MigrationPlanRow.ts`, `NamedPlan.ts`, and their
+/// closure `MigrationPlanDetail.ts`, `PlanScopeFacts.ts`, `PlanAppRef.ts`,
+/// `PlanRef.ts`, `PlanTriggerFacts.ts`, `PlanRiskFacts.ts`, `PlanChange.ts`,
+/// `PlanStep.ts`) — over the committed tree, then verifies exactly those files
+/// against the render. No write command exists in the slice: the rendered registry's
+/// only new entries are `migration_plans` and `migration_plan`, reads both.
+#[test]
+fn export_d7_approvals_wire_selective() {
+    let _serial = writes();
+    let tmp = tempfile::tempdir().unwrap();
+    let files = render_into(tmp.path());
+
+    let dest = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("src/ipc/generated");
+    let commands_ts = Path::new("commands.ts");
+    let approved: &[&Path] = &[
+        commands_ts,
+        Path::new("MigrationPlanRow.ts"),
+        Path::new("NamedPlan.ts"),
+        Path::new("MigrationPlanDetail.ts"),
+        Path::new("PlanScopeFacts.ts"),
+        Path::new("PlanAppRef.ts"),
+        Path::new("PlanRef.ts"),
+        Path::new("PlanTriggerFacts.ts"),
+        Path::new("PlanRiskFacts.ts"),
+        Path::new("PlanChange.ts"),
+        Path::new("PlanStep.ts"),
+    ];
+    // The render carries every approved output.
+    for output in approved {
+        assert!(files.contains(*output), "{}: missing from the render", output.display());
+    }
+
+    // The registry's intended diff is exactly the two D.7 read commands: the
+    // rendered registry carries both, and no approve/reject exists anywhere.
+    let rendered_commands = constants_of(
+        &fs::read_to_string(tmp.path().join(commands_ts)).unwrap(),
+        "COMMANDS",
+    );
+    for command in ["migration_plans", "migration_plan"] {
+        assert!(
+            rendered_commands.iter().any(|c| c == command),
+            "{command}: missing from the rendered registry"
+        );
+    }
+    assert!(
+        rendered_commands
+            .iter()
+            .all(|c| !c.contains("approve") && !c.contains("reject")),
+        "a decision command leaked into the registry: {rendered_commands:?}"
+    );
 
     // The approved outputs are written only when they differ from the
     // committed bytes — a new type file may not exist yet, in which case it
@@ -2352,6 +2440,13 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         // and the typed unhealthy acknowledgment is rooted because the command's
         // arguments carry it while no exported type references it.
         AppListRow, LiveRead<NamedRegistration>, NamedRegistration, AppLogs, AppOpen, UnhealthyAck,
+        // D.7 (WI-1180) roots the Approvals wire beside them: the all-phase plan row,
+        // and the exact plan's whole typed answer, whose dependency closure
+        // (MigrationPlanDetail, PlanScopeFacts, PlanAppRef, PlanRef, PlanTriggerFacts,
+        // PlanRiskFacts, PlanChange, PlanStep) renders each into its own file. The
+        // rows' from/to halves are optional JsonValues — an omitted property stays
+        // absent on the wire, an explicit JSON null stays null.
+        MigrationPlanRow, NamedPlan,
         // WI-1081 roots the Add wizard's one local source inspection beside them:
         // the report's two halves (Git beside manifest), whose dependency closures
         // (CheckoutSource, SourceSuggestion, SourceUnavailable, SelectedManifestRead,

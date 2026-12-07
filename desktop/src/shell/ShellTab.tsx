@@ -2,6 +2,7 @@
 // The tab owns its read view even on Target or a planned section. Activity stops effects
 // without dropping node selection, cached inspection or the resource owner.
 import { Activity, type ReactNode } from 'react';
+import { ApprovalsScreenHost } from '../screens/approvals/ApprovalsScreenHost';
 import { AppsScreenHost } from '../screens/apps/AppsScreenHost';
 import { PlannedSection } from '../screens/placeholders/PlannedSection';
 import type { ReadTabPreviewOwner } from '../screens/readTab/ReadTabPreview';
@@ -74,6 +75,21 @@ export function ShellTab({
                 // allocator and cancel path; keyed by the target, so a tab's mount never
                 // answers for another target.
                 <AppsScreenHost
+                  key={tab.target}
+                  owner={owner}
+                  live={tab.live ?? true}
+                  onLiveChange={(live) => act({ type: 'setLive', key: tab.key, live })}
+                  onOpenTarget={() => act({ type: 'navigate', key: tab.key, section: 'target' })}
+                  onSecurity={onSecurity}
+                  blocked={blocked}
+                />
+              ) : tab.section === 'approvals' ? (
+                // D.7 (WI-1180): the real Approvals read, the owner's own scope, id
+                // allocator and cancel path; keyed by the target, so a tab's mount never
+                // answers for another target — and a new mount starts at the list, so a
+                // stale row's address cannot survive a target switch. Read-only: the
+                // section exposes no decision control.
+                <ApprovalsScreenHost
                   key={tab.target}
                   owner={owner}
                   live={tab.live ?? true}

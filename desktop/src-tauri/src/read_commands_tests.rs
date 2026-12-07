@@ -43,7 +43,7 @@ use crate::settings::SettingsStore;
 
 use super::{
     add_source_inspect, app_add_hints, app_list, app_status, app_validate, cluster_status,
-    platform_show, read_cancel,
+    migration_plan, migration_plans, platform_show, read_cancel,
 };
 
 #[cfg(test)]
@@ -78,6 +78,12 @@ struct Scripted {
     /// The Add-form hints read's typed answer (WI-1163): both halves whole,
     /// or the one shared error — same shape as `apps`.
     add_hints: Mutex<Result<apprafter_core::apps::add_hints::AddHints, Arc<CoreError>>>,
+    /// The Approvals list's typed answer (D.7, WI-1180): the rows, or the one
+    /// shared error — same shape as `apps`.
+    plans: Mutex<Result<Vec<apprafter_core::migration::MigrationPlanRow>, Arc<CoreError>>>,
+    /// The exact plan read's typed answer (D.7, WI-1180): the whole `NamedPlan`,
+    /// or the one shared error — same shape as `apps`.
+    plan: Mutex<Result<apprafter_core::migration::NamedPlan, Arc<CoreError>>>,
     /// The last (target, kind) this dispatcher was asked for: the identity
     /// proof the Add-source tests read.
     last: Mutex<Option<(String, ReadKind)>>,
@@ -94,6 +100,8 @@ impl Scripted {
             add_source: Mutex::new(Ok(add_source_read())),
             validate: Mutex::new(Ok(validation_answer())),
             add_hints: Mutex::new(Ok(hints_answer())),
+            plans: Mutex::new(Ok(Vec::new())),
+            plan: Mutex::new(Ok(apprafter_core::migration::NamedPlan::Missing)),
             last: Mutex::new(None),
         }
     }
@@ -129,6 +137,20 @@ impl Scripted {
             .add_hints
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = answer;
+    }
+
+    /// The Approvals list read answers `answer` (D.7, WI-1180).
+    fn set_plans(
+        &self,
+        answer: Result<Vec<apprafter_core::migration::MigrationPlanRow>, Arc<CoreError>>,
+    ) {
+        *self.plans.lock().unwrap_or_else(PoisonError::into_inner) = answer;
+    }
+
+    /// The exact plan read answers `answer` (D.7, WI-1180).
+    #[allow(dead_code)]
+    fn set_plan(&self, answer: Result<apprafter_core::migration::NamedPlan, Arc<CoreError>>) {
+        *self.plan.lock().unwrap_or_else(PoisonError::into_inner) = answer;
     }
 
     /// The test lets the read answer.
@@ -218,6 +240,22 @@ impl Dispatcher for Scripted {
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone();
                 Ok(ReadAnswer::AddHints(answer?))
+            }
+            ReadKind::MigrationPlans => {
+                let answer = self
+                    .plans
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                Ok(ReadAnswer::Plans(answer?))
+            }
+            ReadKind::MigrationPlan { .. } => {
+                let answer = self
+                    .plan
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                Ok(ReadAnswer::Plan(answer?))
             }
         }
     }
@@ -736,6 +774,276 @@ fn d6_command_a_failed_app_list_read_is_classified_and_never_an_empty_table() {
     let page = run({
         let shell = Arc::clone(&rig.shell);
         move || app_list(&shell, "prod".into(), AppListScope::default(), id)
+    });
+    entered(&rig);
+    rig.scripted.release();
+    let Ok(envelope) = page.recv_timeout(LONG).expect("the read finished") else {
+        panic!("a failed read answered cancelled");
+    };
+    assert!(envelope.report.is_none(), "{envelope:?}");
+    let ClusterReach::Failed { error } = envelope.reach else {
+        panic!("expected the failed reach, got {:?}", envelope.reach);
+    };
+    assert_eq!(
+        error.code.as_deref(),
+        Some("apprafter::cluster::kube_failed"),
+        "{error:?}"
+    );
+}
+
+/// One exact plan's typed answer (D.7, WI-1180): the detail's facts whole —
+/// the hash, the ordered change set, `false` where the object said false —
+/// exactly what a found plan carries.
+fn found_plan_answer() -> apprafter_core::migration::NamedPlan {
+    use apprafter_core::migration::{
+        MigrationPlanDetail, PlanChange, PlanRiskFacts, PlanScopeFacts, PlanTriggerFacts,
+    };
+    apprafter_core::migration::NamedPlan::Found {
+        detail: Box::new(MigrationPlanDetail {
+            namespace: Some("shop".into()),
+            name: Some("shop-1".into()),
+            created: Some("2026-10-16T09:00:00Z".into()),
+            phase: Some("pending-approval".into()),
+            approved_at: None,
+            approved_by: None,
+            scope: PlanScopeFacts {
+                scope_type: Some("application".into()),
+                application: None,
+                components: Vec::new(),
+                source_credential: None,
+            },
+            trigger: PlanTriggerFacts {
+                trigger_type: Some("needs-removal".into()),
+                field: Some("needs.pg".into()),
+                from: Some(json!({ "tier": "integrated" })),
+                to: Some(json!(false)),
+                approved_spec_hash: Some("sha256:abc123".into()),
+            },
+            risks: PlanRiskFacts {
+                classification: Some("data-migration".into()),
+                classifications: vec!["data-migration".into(), "requires-restart".into()],
+                estimated_downtime: None,
+                data_volume: None,
+                reversible: Some(false),
+                requires_full_backup: None,
+            },
+            changes: vec![PlanChange {
+                change_type: Some("needs-removal".into()),
+                field: Some("needs.pg".into()),
+                classification: Some("data-migration".into()),
+                severity: Some(3),
+                from: Some(json!({ "tier": "integrated" })),
+                to: Some(json!(false)),
+            }],
+            plan_steps: Vec::new(),
+            approvers: Vec::new(),
+        }),
+    }
+}
+
+#[test]
+fn d7_command_migration_plans_moves_the_rows_whole_and_an_empty_list_is_an_empty_list() {
+    let rig = rig(1_000);
+    rig.scripted.set_plans(Ok(vec![
+        apprafter_core::migration::MigrationPlanRow {
+            namespace: Some("shop".into()),
+            name: Some("waiting".into()),
+            scope: Some("app".into()),
+            classification: Some("destructive".into()),
+            phase: "pending-approval".into(),
+        },
+        apprafter_core::migration::MigrationPlanRow {
+            namespace: Some("shop".into()),
+            name: Some("done".into()),
+            scope: Some("app".into()),
+            classification: None,
+            phase: "completed".into(),
+        },
+    ]));
+    let id = ReadId(81);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || migration_plans(&shell, "prod".into(), id)
+    });
+    entered(&rig);
+    rig.scripted.release();
+    let Ok(envelope) = page.recv_timeout(LONG).expect("the read finished") else {
+        panic!("a healthy plans read answered cancelled");
+    };
+    assert_eq!(envelope.reach, ClusterReach::Reached, "{envelope:?}");
+    assert_eq!(
+        envelope.report.as_ref().map(Vec::len),
+        Some(2),
+        "{envelope:?}"
+    );
+    assert_eq!(envelope.at, T0, "the receipt is the shell's clock");
+    // The rows moved whole: both phases, an absent classification carried as null.
+    let v = serde_json::to_value(&envelope).unwrap();
+    assert_eq!(v["report"][0]["phase"], json!("pending-approval"), "{v}");
+    assert_eq!(v["report"][1]["phase"], json!("completed"), "{v}");
+    assert_eq!(v["report"][1]["classification"], json!(null), "{v}");
+    // A healthy empty list is the read's own answer: [] on the wire, never null.
+    rig.scripted.set_plans(Ok(Vec::new()));
+    let id = ReadId(82);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || migration_plans(&shell, "prod".into(), id)
+    });
+    entered(&rig);
+    rig.scripted.release();
+    let Ok(envelope) = page.recv_timeout(LONG).expect("the empty list finished") else {
+        panic!("an empty plans list answered cancelled");
+    };
+    assert!(
+        envelope.report.as_ref().is_some_and(Vec::is_empty),
+        "{envelope:?}"
+    );
+    assert_eq!(
+        serde_json::to_value(&envelope).unwrap()["report"],
+        json!([]),
+        "the wire report is an empty array, not null"
+    );
+}
+
+#[test]
+fn d7_command_a_failed_plans_read_is_classified_and_never_no_plans() {
+    let rig = rig(1_000);
+    // A 403: the cluster refused the list — the read's own Core classification
+    // with no report, never dressed up as "no plans".
+    rig.scripted.set_plans(Err(Arc::new(CoreError::Kube {
+        kind: KubeErrorKind::Forbidden,
+        detail: "403".into(),
+    })));
+    let id = ReadId(83);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || migration_plans(&shell, "prod".into(), id)
+    });
+    entered(&rig);
+    rig.scripted.release();
+    let Ok(envelope) = page.recv_timeout(LONG).expect("the read finished") else {
+        panic!("a failed read answered cancelled");
+    };
+    assert!(envelope.report.is_none(), "{envelope:?}");
+    let ClusterReach::Failed { error } = envelope.reach else {
+        panic!("expected the failed reach, got {:?}", envelope.reach);
+    };
+    assert_eq!(
+        error.code.as_deref(),
+        Some("apprafter::cluster::kube_failed"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn d7_command_a_queued_cancel_ends_the_plans_read_before_the_registry_sees_it() {
+    let rig = rig(1_000);
+    let id = ReadId(84);
+    reserve_at_dispatch(&rig, id);
+    // The page cancelled while the command was still queued.
+    rig.shell.page_reads.cancel(id);
+    let answer = within("the queued plans read", {
+        let shell = Arc::clone(&rig.shell);
+        move || migration_plans(&shell, "prod".into(), id)
+    });
+    let Err(ui) = answer else {
+        panic!("a queued-cancelled plans read answered {answer:?}");
+    };
+    assert_eq!(ui.code.as_deref(), Some(cancelled_code()), "{ui:?}");
+    assert_eq!(
+        rig.scripted.reads.load(SeqCst),
+        0,
+        "the cancelled plans read never started"
+    );
+    // The ownership ended with the answer: the id is free again.
+    reserve_at_dispatch(&rig, id);
+}
+
+#[test]
+fn d7_command_migration_plan_answers_whole_and_a_vanished_plan_is_a_reached_missing() {
+    let rig = rig(1_000);
+    // Found: the whole typed detail moves — hash, ordered changes, `false` values.
+    rig.scripted.set_plan(Ok(found_plan_answer()));
+    let id = ReadId(85);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || migration_plan(&shell, "prod".into(), "shop".into(), "shop-1".into(), id)
+    });
+    entered(&rig);
+    rig.scripted.release();
+    let Ok(envelope) = page.recv_timeout(LONG).expect("the read finished") else {
+        panic!("a healthy plan read answered cancelled");
+    };
+    assert_eq!(envelope.reach, ClusterReach::Reached, "{envelope:?}");
+    let v = serde_json::to_value(&envelope).unwrap();
+    assert_eq!(v["report"]["plan"], json!("found"), "{v}");
+    assert_eq!(
+        v["report"]["detail"]["trigger"]["approvedSpecHash"],
+        json!("sha256:abc123"),
+        "{v}"
+    );
+    assert_eq!(v["report"]["detail"]["trigger"]["to"], json!(false), "{v}");
+    assert_eq!(v["report"]["detail"]["changes"][0]["severity"], json!(3), "{v}");
+    // The dispatcher was asked with the EXACT address the row carried —
+    // target beside it, never a bare name, never another namespace. The
+    // guard is read in its own block and dropped at once: the same mutex
+    // is every later read's entry record.
+    {
+        let last = rig
+            .scripted
+            .last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            last.as_ref(),
+            Some(&(
+                "prod".to_string(),
+                ReadKind::MigrationPlan {
+                    namespace: "shop".into(),
+                    name: "shop-1".into(),
+                }
+            )),
+            "{last:?}"
+        );
+    }
+    // Gone: the plan was pruned between the list and the drill-in — a REACHED
+    // answer whose report is Missing, never a reach failure.
+    rig.scripted
+        .set_plan(Ok(apprafter_core::migration::NamedPlan::Missing));
+    let id = ReadId(86);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || migration_plan(&shell, "prod".into(), "shop".into(), "gone".into(), id)
+    });
+    entered(&rig);
+    rig.scripted.release();
+    let Ok(envelope) = page.recv_timeout(LONG).expect("the vanished read finished") else {
+        panic!("a vanished plan answered cancelled");
+    };
+    assert_eq!(envelope.reach, ClusterReach::Reached, "{envelope:?}");
+    let v = serde_json::to_value(&envelope).unwrap();
+    assert_eq!(v["report"]["plan"], json!("missing"), "{v}");
+}
+
+#[test]
+fn d7_command_a_failed_plan_read_is_classified_and_never_a_detail() {
+    let rig = rig(1_000);
+    // A 403 at the point GET: the classified reach with no report, never a
+    // fabricated detail.
+    rig.scripted.set_plan(Err(Arc::new(CoreError::Kube {
+        kind: KubeErrorKind::Forbidden,
+        detail: "403".into(),
+    })));
+    let id = ReadId(87);
+    reserve_at_dispatch(&rig, id);
+    let page = run({
+        let shell = Arc::clone(&rig.shell);
+        move || migration_plan(&shell, "prod".into(), "shop".into(), "shop-1".into(), id)
     });
     entered(&rig);
     rig.scripted.release();

@@ -27,6 +27,7 @@ use apprafter_core::apps::add_hints::AddHints;
 use apprafter_core::apps::{AppListRow, AppListScope, NamedRegistration};
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::error::CoreError;
+use apprafter_core::migration::{MigrationPlanRow, NamedPlan};
 use apprafter_core::platform::PlatformReport;
 use apprafter_core::status::StatusReport;
 use apprafter_core::target::{self};
@@ -201,6 +202,15 @@ fn read_proves_contact(answer: &ReadAnswer) -> bool {
         ReadAnswer::Apps(_) => true,
         ReadAnswer::AppStatus(NamedRegistration::Found { .. }) => true,
         ReadAnswer::AppStatus(NamedRegistration::Missing) => false,
+        // The Approvals list's `Ok` means the cluster answered the all-namespace
+        // list, an empty list included (D.7, WI-1180).
+        ReadAnswer::Plans(_) => true,
+        // One exact plan proves contact only when it was FOUND: `Missing` may be a
+        // local address validation (a blank or ill-formed namespace/name issues no
+        // read at all), so it claims nothing (D.7, WI-1180) — the same rule as the
+        // registration drill-in's.
+        ReadAnswer::Plan(apprafter_core::migration::NamedPlan::Found { .. }) => true,
+        ReadAnswer::Plan(apprafter_core::migration::NamedPlan::Missing) => false,
         // The Add-source inspection answers about a LOCAL folder (WI-1081):
         // git children and a cue evaluation over the chosen directory — the
         // cluster is never asked, so it never counts as contacted.
@@ -297,6 +307,37 @@ fn app_status_envelope(
     }
 }
 
+/// The Approvals list's envelope (D.7, WI-1180): the rows move whole, in cluster
+/// order, an empty list `[]` never null; a failed read answers its Core-classified
+/// reach with no report (a refusal is its own state, never "no plans"); a cancel is
+/// the command's error.
+fn plans_envelope(
+    answer: ReadOutcome,
+    at: u64,
+) -> Result<LiveRead<Vec<MigrationPlanRow>>, UiError> {
+    match answer {
+        Ok(ReadAnswer::Plans(rows)) => {
+            LiveRead::from_plans(Ok(rows), at).map_err(|e| UiError::from(&e))
+        }
+        Ok(_) => Err(internal("the read answered another kind than it ran")),
+        Err(shared) => LiveRead::from_error_ref(&shared, at).map_err(|e| UiError::from(&e)),
+    }
+}
+
+/// One exact plan's envelope (D.7, WI-1180): the whole typed answer moves —
+/// `Missing` (a vanished plan) is a reached answer carried as the report, absent
+/// fields stay absent inside a found plan — and a failed read answers its
+/// Core-classified reach with no report. A cancel is the command's error.
+fn plan_envelope(answer: ReadOutcome, at: u64) -> Result<LiveRead<NamedPlan>, UiError> {
+    match answer {
+        Ok(ReadAnswer::Plan(named)) => {
+            LiveRead::from_plan(Ok(named), at).map_err(|e| UiError::from(&e))
+        }
+        Ok(_) => Err(internal("the read answered another kind than it ran")),
+        Err(shared) => LiveRead::from_error_ref(&shared, at).map_err(|e| UiError::from(&e)),
+    }
+}
+
 /// One target's whole status read, owned by the page's `read_id`.
 pub(crate) fn cluster_status(
     shell: &Shell,
@@ -375,6 +416,47 @@ pub(crate) fn app_status(
         },
         read_id,
         app_status_envelope,
+    )
+}
+
+/// One target's whole MigrationPlans list read (D.7, WI-1180), owned by the page's
+/// `read_id`: EVERY plan in EVERY namespace, every phase, in cluster order — the same
+/// read `apprafter migration list` prints — coalesced only with consumers of the same
+/// target×kind, cancelled with the page's own id, closed by a lock or a quit, never a
+/// fabricated answer (§4.12). Read-only: no decision command rides beside it.
+pub(crate) fn migration_plans(
+    shell: &Shell,
+    target: String,
+    read_id: ReadId,
+) -> Result<LiveRead<Vec<MigrationPlanRow>>, UiError> {
+    live_read(
+        shell,
+        &target,
+        ReadKind::MigrationPlans,
+        read_id,
+        plans_envelope,
+    )
+}
+
+/// One exact MigrationPlan's read-only detail read (D.7, WI-1180), owned by the
+/// page's `read_id`: the exact namespace+name ARE the read's identity — the same
+/// address coalesces onto one run, a different namespace's equal name never shares
+/// one — a point GET at that address, never a bare-name search; a vanished plan is
+/// the reached `Missing` answer; cancelled with the page's own id, closed by a lock
+/// or a quit, never a fabricated answer (§4.12). Read-only.
+pub(crate) fn migration_plan(
+    shell: &Shell,
+    target: String,
+    namespace: String,
+    name: String,
+    read_id: ReadId,
+) -> Result<LiveRead<NamedPlan>, UiError> {
+    live_read(
+        shell,
+        &target,
+        ReadKind::MigrationPlan { namespace, name },
+        read_id,
+        plan_envelope,
     )
 }
 

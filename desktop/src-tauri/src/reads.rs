@@ -123,6 +123,25 @@ pub enum ReadKind {
     /// unavailable half is part of the answer, never the command's error, and
     /// the hints ride beside the Add prepare — never as its prerequisite.
     AddHints,
+    /// The Approvals tab's ONE MigrationPlans list read (D.7, WI-1180): EVERY plan
+    /// in EVERY namespace, every phase — the same read `apprafter migration list`
+    /// prints — over the SAME live-read lifecycle as every cluster kind. The
+    /// NAMED TARGET is the coalescing key's kind half (no payload: two consumers
+    /// of one target share one run), the page-owned id cancels it, a lock or a
+    /// quit closes it. Read-only: no decision command exists beside it.
+    MigrationPlans,
+    /// One exact MigrationPlan's read-only detail read (D.7, WI-1180): the exact
+    /// namespace+name the list row carried, carried in the kind itself — the
+    /// identity is the payload, so only an identical (namespace, name) address
+    /// coalesces onto one run, and one namespace's plan can never be served for
+    /// another's. A point GET at that address, never a bare-name search; a
+    /// vanished plan is the reached `Missing` answer. Read-only.
+    MigrationPlan {
+        /// The exact namespace, as the list row carried it.
+        namespace: String,
+        /// The exact plan name, as the list row carried it.
+        name: String,
+    },
 }
 
 /// One read's typed answer: Core's own report, carried whole — the types the frozen
@@ -171,6 +190,16 @@ pub enum ReadAnswer {
     /// of the answer, never the command's error. A cancelled run reaches no
     /// arm: it is the command's cancelled error.
     AddHints(apprafter_core::apps::add_hints::AddHints),
+    /// The Approvals list's plan rows (D.7, WI-1180), in the order the cluster
+    /// listed them — an empty list included, never a null standing in for it.
+    Plans(Vec<apprafter_core::migration::MigrationPlanRow>),
+    /// One exact plan's whole typed answer (D.7, WI-1180): Core's own
+    /// [`apprafter_core::migration::NamedPlan`] — `Missing` is a reached answer
+    /// (the exact get answered, nothing there — a plan pruned between the list
+    /// and the drill-in), never a transport failure and never a fabricated
+    /// detail. Absent fields inside a found plan stay absent, exactly as the
+    /// object carried them.
+    Plan(apprafter_core::migration::NamedPlan),
 }
 
 /// The dispatch seam the read registry runs reads through: one target's read of one
@@ -461,6 +490,30 @@ impl Dispatcher for CoreReads {
                     .registration_status(lease.kube(), &registration, workload.as_deref(), cancel)
                     .map(ReadAnswer::AppStatus)
                     .map_err(Arc::new)
+            }
+            // The Approvals list (D.7, WI-1180): the same borrowed-kube order as every
+            // cluster kind — one named-target guard, one shared access, Core's one
+            // all-namespace list, every phase included.
+            ReadKind::MigrationPlans => {
+                let lease = self.shared_access(target.name(), cancel)?;
+                apprafter_core::migration::list_with(lease.kube(), cancel)
+                    .map(|plans| ReadAnswer::Plans(plans.plans))
+                    .map_err(Arc::new)
+            }
+            // One exact plan (D.7, WI-1180): the address rode in the kind, so this
+            // run's identity is exactly it — Core is asked with a point GET at that
+            // exact namespace+name, the whole typed answer (`Missing` included), the
+            // same borrowed-kube order.
+            ReadKind::MigrationPlan { namespace, name } => {
+                let lease = self.shared_access(target.name(), cancel)?;
+                apprafter_core::migration::read_plan_with(
+                    lease.kube(),
+                    &namespace,
+                    &name,
+                    cancel,
+                )
+                .map(ReadAnswer::Plan)
+                .map_err(Arc::new)
             }
             // Unreachable: the Add-source inspection (WI-1081) and the Validate
             // door (WI-1131) answered above, wholly local, before any cluster

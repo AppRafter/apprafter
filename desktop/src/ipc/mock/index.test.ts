@@ -94,6 +94,8 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
     app_list: () => api.appList('prod-eu', undefined, undefined, undefined, 304),
     app_status: () =>
       api.appStatus('prod-eu', 'web-prod', null, undefined, undefined, undefined, 305),
+    migration_plans: () => api.migrationPlans('prod-eu', 316),
+    migration_plan: () => api.migrationPlan('prod-eu', 'shop', 'shop-1', 317),
     add_source_inspect: () => api.addSourceInspect('/picked/landing', 'origin', 306),
     app_add_hints: () => api.appAddHints('prod-eu', 312),
     app_validate: () => api.appValidate('/picked/landing', 313),

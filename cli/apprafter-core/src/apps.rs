@@ -671,7 +671,7 @@ pub struct PodFact {
 /// identifier before its GET, the workload's inner name and namespace before any argv is
 /// built from them — a name the apiserver could never have given an object is refused
 /// before the cluster is asked, never passed through to `kubectl`.
-fn is_dns_subdomain(name: &str) -> bool {
+pub(crate) fn is_dns_subdomain(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 253
         && name.split('.').all(|segment| {

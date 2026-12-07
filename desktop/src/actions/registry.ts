@@ -47,6 +47,9 @@ export const ACTION_IDS = [
   'app.unpin',
   'app.validate',
   'app.scaffold',
+  // D.7: the Approvals tab's read-only MigrationPlans list (WI-1180), over the same
+  // live-read path. No decision command exists: approve/reject stay CLI-only.
+  'migration.list',
 ] as const;
 
 export type ActionId = (typeof ACTION_IDS)[number];
@@ -111,6 +114,10 @@ export const ACTION_COMMANDS: { readonly [K in ActionId]: ApiCommand } = {
   'app.validate': 'app_validate',
   // Scaffold project… holds a local Create or Replace plan for separate confirmation.
   'app.scaffold': 'scaffold_prepare',
+  // The Approvals tab's MigrationPlans list read (D.7, WI-1180) — the one leaf the
+  // slice covers, wired only because it is actually mounted. The plan drill-in reads
+  // the exact row's address over `migration_plan`; no decision command exists.
+  'migration.list': 'migration_plans',
 };
 
 /**

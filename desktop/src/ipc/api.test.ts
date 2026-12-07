@@ -203,6 +203,16 @@ describe('each function sends its command with camelCase arguments', () => {
       'app_validate',
       { path: '/picked/landing', readId: 13 },
     ],
+    migrationPlans: [
+      () => api.migrationPlans('prod-eu', 901),
+      'migration_plans',
+      { target: 'prod-eu', readId: 901 },
+    ],
+    migrationPlan: [
+      () => api.migrationPlan('prod-eu', 'shop', 'shop-1', 902),
+      'migration_plan',
+      { target: 'prod-eu', namespace: 'shop', name: 'shop-1', readId: 902 },
+    ],
     readCancel: [() => api.readCancel(7), 'read_cancel', { readId: 7 }],
     opStartNodeStatus: [
       () => api.opStartNodeStatus('prod-eu'),

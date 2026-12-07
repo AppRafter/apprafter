@@ -27,6 +27,8 @@ import type { LockOffPlan } from './generated/LockOffPlan';
 import type { LockOnPlan } from './generated/LockOnPlan';
 import type { LockSectionInfo } from './generated/LockSectionInfo';
 import type { LockState } from './generated/LockState';
+import type { MigrationPlanRow } from './generated/MigrationPlanRow';
+import type { NamedPlan } from './generated/NamedPlan';
 import type { NamedRegistration } from './generated/NamedRegistration';
 import type { NoticePermission } from './generated/NoticePermission';
 import type { NoticePermissionIntroduction } from './generated/NoticePermissionIntroduction';
@@ -125,6 +127,11 @@ export const API_COMMANDS = [
   // selected folder or `.cue` file over the same live-read path, the typed
   // verdict whole, answered about no cluster.
   'app_validate',
+  // D.7 (WI-1180): the Approvals tab's two read-only reads — the whole
+  // MigrationPlans list (every phase, every namespace), and one exact plan's
+  // detail at its exact namespace+name. No decision command exists here.
+  'migration_plans',
+  'migration_plan',
   'read_cancel',
   'op_start_node_status',
   // D.6 (WI-1065): one exact registration's streamed logs, the operation lifecycle.
@@ -501,6 +508,31 @@ export const addSourceInspect = (path: string, remote: string | null, readId: Re
  */
 export const appValidate = (path: string, readId: ReadId) =>
   call<SelectedValidation>('app_validate', { path, readId });
+/**
+ * One target's whole MigrationPlans list read (D.7, WI-1180), owned by the page's
+ * `readId`: EVERY plan in EVERY namespace, every phase, in cluster order — the same
+ * rows `apprafter migration list` prints. An empty list is `[]`, never null; a
+ * failed read is an ANSWER — its Core-classified reach with no report, never an
+ * empty table (a refusal is its own state, never "no plans"). Read-only: no
+ * decision command exists beside it. Only a command refusal is a rejection: the
+ * lock, a quitting app, the startup fence, an unowned read id, or a cancel.
+ */
+export const migrationPlans = (target: string, readId: ReadId) =>
+  call<LiveRead<MigrationPlanRow[]>>('migration_plans', { target, readId });
+/**
+ * One target's read-only detail read of ONE exact MigrationPlan (D.7, WI-1180),
+ * owned by the page's `readId`: the exact `namespace`+`name` the list row carried
+ * ARE the read's identity — a point GET at that address, never a bare-name search,
+ * so two equal names in different namespaces never share an answer. `missing` is a
+ * reached answer (the exact get answered and found nothing — a plan pruned between
+ * the list and the drill-in), and a found plan's `from`/`to` halves distinguish an
+ * explicit JSON `null` from an omitted property; a failed read is its
+ * Core-classified reach with no report. Read-only: approve/reject stay CLI-only.
+ * Only a command refusal is a rejection: the lock, a quitting app, the startup
+ * fence, an unowned read id, or a cancel — which is the cancelled error.
+ */
+export const migrationPlan = (target: string, namespace: string, name: string, readId: ReadId) =>
+  call<LiveRead<NamedPlan>>('migration_plan', { target, namespace, name, readId });
 /**
  * The Add form's one target-hints read (D.6, WI-1163), owned by the page's
  * `readId`: the named target is the whole ask, and the typed answer moves back

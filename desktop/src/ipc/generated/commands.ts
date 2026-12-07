@@ -21,6 +21,8 @@ export const COMMANDS = [
   'lock_info',
   'lock_now',
   'lock_status',
+  'migration_plan',
+  'migration_plans',
   'notice_permission_introduction_take',
   'notice_permission_read',
   'notice_permission_request',

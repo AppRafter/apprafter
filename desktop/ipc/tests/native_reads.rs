@@ -159,6 +159,19 @@ fn answer_of(kind: ReadKind) -> ReadAnswer {
                 namespaces: apprafter_core::apps::add_hints::NamespaceHint::Unknown,
             },
         ),
+        // The Approvals list's honest empty answer (D.7, WI-1180): the cluster
+        // answered, no plans — `[]`, never null, always equal for the kind. The
+        // list's behavior is the native shell's suite.
+        ReadKind::MigrationPlans => {
+            ReadAnswer::Plans(Vec::new())
+        }
+        // One exact plan's honest no-plan answer (D.7, WI-1180): the exact get
+        // answered, nothing there — `Missing` is a reached answer, always equal
+        // for the kind. The drill-in's identity and its echo are the dedicated
+        // tests'.
+        ReadKind::MigrationPlan { .. } => {
+            ReadAnswer::Plan(apprafter_core::migration::NamedPlan::Missing)
+        }
     }
 }
 
@@ -405,6 +418,14 @@ impl Dispatcher for Echo {
                     status: Box::new(echo_status(&registration)),
                 }))
             }
+            // The exact plan's echo (D.7, WI-1180): the asked namespace and name
+            // ARE the detail's identity, so a test can tell WHICH address's run
+            // answered and prove a consumer never receives another address's plan.
+            ReadKind::MigrationPlan { namespace, name } => Ok(ReadAnswer::Plan(
+                apprafter_core::migration::NamedPlan::Found {
+                    detail: Box::new(echo_plan(&namespace, &name)),
+                },
+            )),
             other => Ok(answer_of(other)),
         }
     }
@@ -459,6 +480,31 @@ fn echo(script: Arc<Script>) -> (Arc<dyn Dispatcher>, Arc<Gate>) {
             gate: Arc::clone(&gate),
         }),
         gate,
+    )
+}
+
+/// One exact plan's echo answer (D.7, WI-1180): the asked namespace and name are
+/// the detail's own identity — everything else unpinned, read from nowhere.
+fn echo_plan(
+    namespace: &str,
+    name: &str,
+) -> apprafter_core::migration::MigrationPlanDetail {
+    apprafter_core::migration::MigrationPlanDetail {
+        namespace: Some(namespace.to_string()),
+        name: Some(name.to_string()),
+        ..Default::default()
+    }
+}
+
+/// Which address an echoed plan answer carries, as `(namespace, name)` — the
+/// identity a test reads to prove the consumer received exactly its own row's plan.
+fn echoed_plan_address(answer: &ReadAnswer) -> (String, String) {
+    let ReadAnswer::Plan(apprafter_core::migration::NamedPlan::Found { detail }) = answer else {
+        panic!("expected an echoed found plan, got {answer:?}");
+    };
+    (
+        detail.namespace.clone().unwrap_or_default(),
+        detail.name.clone().unwrap_or_default(),
     )
 }
 
@@ -862,6 +908,110 @@ fn cancelling_one_consumer_of_a_shared_app_status_leaves_the_other_alive() {
     assert_eq!(echoed_registration(&answer), "web-prod", "{answer:?}");
     assert_eq!(script.count(), 1, "one underlying read throughout");
     drop(b);
+}
+
+// D.7 (WI-1180): the Approvals reads ride the same registry — the whole list is the
+// per-target singleton kind, and one exact plan's namespace+name ARE the kind's
+// payload: identical addresses share one run and its answer, and two equal names in
+// DIFFERENT namespaces are two different reads that never exchange answers.
+
+#[test]
+fn the_plans_list_is_a_singleton_kind_and_the_exact_plan_address_is_its_payload() {
+    let script = Arc::new(Script::default());
+    let (dispatcher, gate) = echo(script.clone());
+    let registry = Registry::new(dispatcher);
+    // Two consumers of one target's list share one underlying read.
+    let a = registry
+        .join("prod", ReadKind::MigrationPlans)
+        .expect("admission is open");
+    let b = registry
+        .join("prod", ReadKind::MigrationPlans)
+        .expect("admission is open");
+    script.await_calls(1);
+    assert_eq!(script.count(), 1, "one underlying list read for both consumers");
+    // Two consumers of the SAME exact address share that one read too.
+    let kind = || ReadKind::MigrationPlan {
+        namespace: "shop".into(),
+        name: "shop-1".into(),
+    };
+    let c = registry.join("prod", kind()).expect("admission is open");
+    let d = registry.join("prod", kind()).expect("admission is open");
+    script.await_calls(2);
+    assert_eq!(script.count(), 2, "one underlying read per distinct kind");
+    gate.open();
+    let (Answer::Made(Outcome::Made(Ok(_))), Answer::Made(Outcome::Made(Ok(_)))) =
+        (a.wait(), b.wait())
+    else {
+        panic!("both list consumers receive the shared answer");
+    };
+    let (Answer::Made(Outcome::Made(Ok(left))), Answer::Made(Outcome::Made(Ok(right)))) =
+        (c.wait(), d.wait())
+    else {
+        panic!("both plan consumers receive the shared answer");
+    };
+    assert_eq!(left, right, "one answer, shared");
+    assert_eq!(
+        echoed_plan_address(&left),
+        ("shop".to_string(), "shop-1".to_string()),
+        "the shared answer is the asked address's plan"
+    );
+    drop(a);
+    drop(b);
+    drop(c);
+    drop(d);
+}
+
+#[test]
+fn two_equal_plan_names_in_different_namespaces_never_share_a_read_or_its_answer() {
+    let script = Arc::new(Script::default());
+    let (dispatcher, gate) = echo(script.clone());
+    let registry = Registry::new(dispatcher);
+    // The addresses differ ONLY in the namespace — the list row's namespace half —
+    // and every namespace that changes the answer changes the read: overlapping,
+    // never coalesced, never exchanged.
+    let shop = registry
+        .join(
+            "prod",
+            ReadKind::MigrationPlan {
+                namespace: "shop".into(),
+                name: "shop-1".into(),
+            },
+        )
+        .expect("admission is open");
+    let other = registry
+        .join(
+            "prod",
+            ReadKind::MigrationPlan {
+                namespace: "other".into(),
+                name: "shop-1".into(),
+            },
+        )
+        .expect("admission is open");
+    script.await_calls(2);
+    assert_eq!(
+        script.count(),
+        2,
+        "two equal names in different namespaces are two different reads, even overlapped"
+    );
+    gate.open();
+    let Answer::Made(Outcome::Made(Ok(shop_answer))) = shop.wait() else {
+        panic!("the shop plan's read answers");
+    };
+    let Answer::Made(Outcome::Made(Ok(other_answer))) = other.wait() else {
+        panic!("the other plan's read answers");
+    };
+    assert_eq!(
+        echoed_plan_address(&shop_answer),
+        ("shop".to_string(), "shop-1".to_string()),
+        "the shop consumer receives only the shop namespace's plan"
+    );
+    assert_eq!(
+        echoed_plan_address(&other_answer),
+        ("other".to_string(), "shop-1".to_string()),
+        "the other consumer receives only the other namespace's plan"
+    );
+    drop(shop);
+    drop(other);
 }
 
 // WI-1158: the Applications reads' READ scope is part of the coalescing key — identical
