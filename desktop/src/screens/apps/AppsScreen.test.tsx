@@ -358,26 +358,32 @@ describe('AppsScreen — the local filters are facts over the answered rows', ()
     expect(screen.getByText('0 of 3 shown')).toBeDefined();
   });
 
-  test('the environment chips are the rows’ own environments; (base) is the null env’s word', async () => {
+  test('the environment dropdown lists the rows’ own environments; (base) is the null env’s word', async () => {
     const user = userEvent.setup();
     renderApps(readOf(ROWS));
-    await user.click(screen.getByText('production', { selector: '.chip-option-label' }));
+    const select = screen.getByRole('combobox', { name: 'Environment' });
+    await user.selectOptions(select, 'production');
     expect(within(theTable()).getByText('web-prod')).toBeDefined();
     expect(within(theTable()).getByText('api-prod')).toBeDefined();
     expect(within(theTable()).queryByText('docs-prod')).toBeNull();
-    await user.click(screen.getByText('(base)', { selector: '.chip-option-label' }));
+    await user.selectOptions(select, '(base)');
     expect(within(theTable()).getByText('docs-prod')).toBeDefined();
     expect(within(theTable()).queryByText('web-prod')).toBeNull();
   });
 
-  test('pinned-only keeps the bundle whose fold carries a pin; unmeasured and unpinned go', async () => {
+  test('Pinned segment keeps only bundles carrying a pin; Problems keeps degraded/warn/OutOfSync', async () => {
     const user = userEvent.setup();
     renderApps(readOf(ROWS));
-    await user.click(screen.getByRole('switch', { name: 'Pinned to a digest only' }));
+    await user.click(screen.getByRole('radio', { name: 'Pinned' }));
     expect(within(theTable()).getByText('api-prod')).toBeDefined();
     expect(within(theTable()).queryByText('web-prod')).toBeNull();
     expect(within(theTable()).queryByText('docs-prod')).toBeNull();
     expect(screen.getByText('1 of 3 shown')).toBeDefined();
+
+    await user.click(screen.getByRole('radio', { name: 'Problems' }));
+    expect(within(theTable()).getByText('api-prod')).toBeDefined();
+    expect(within(theTable()).queryByText('web-prod')).toBeNull();
+    expect(within(theTable()).queryByText('docs-prod')).toBeNull();
   });
 
   test('the unmeasured note disappears once no shown row is unmeasured', async () => {
@@ -422,6 +428,7 @@ describe('AppsScreen — the read scope (WI-1158)', () => {
         refreshOpen={false}
       />,
     );
+    await user.click(screen.getByRole('button', { name: /Scope:/ }));
     await user.click(screen.getByRole('switch', { name: 'List every AppProject' }));
     expect(onScopeChange).toHaveBeenCalledWith({
       project: 'apps',

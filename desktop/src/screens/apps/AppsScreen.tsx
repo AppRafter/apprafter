@@ -25,13 +25,19 @@
 // no clock of its own; the optional `liveControl` is a header slot the host injects.
 import { type ReactNode, useId, useState } from 'react';
 import { Button } from '../../components/Button';
-import { ChipSelect } from '../../components/ChipSelect';
 import { type DataColumn, DataTable, type SortState } from '../../components/DataTable';
-import { SpinnerGapIcon } from '../../components/icons';
+import {
+  MagnifyingGlassIcon,
+  PlusIcon,
+  SlidersHorizontalIcon,
+  SpinnerGapIcon,
+} from '../../components/icons';
 import { PageHeader } from '../../components/PageHeader';
+import { SegmentedControl } from '../../components/SegmentedControl';
 import { StatePanel } from '../../components/StatePanel';
 import { StatusPill } from '../../components/StatusPill';
 import { Switch } from '../../components/Switch';
+import { Tag } from '../../components/Tag';
 import { TextField } from '../../components/TextField';
 import type { Tone } from '../../components/tone';
 import type { AppListHealth } from '../../ipc/generated/AppListHealth';
@@ -155,23 +161,34 @@ const HEALTH_NOTE =
  *  Exported for the drill-in (WI-1058), which words its facts with the same projection. */
 export const envCell = (row: AppListRow): string => row.env ?? '(base)';
 
+type AppViewFilter = 'all' | 'problems' | 'pinned';
+
+const isProblemRow = (row: AppListRow): boolean => {
+  const tone = healthTone(row.health);
+  return tone === 'err' || tone === 'warn' || row.sync === 'OutOfSync';
+};
+
+const isPinnedRow = (row: AppListRow): boolean =>
+  row.health.source === 'bundle' && row.health.fold.pinned > 0;
+
 /**
  * The rows the local filters keep, and nothing else: a name substring (case-insensitive,
- * over the row's own name), one environment the rows themselves name, and the pins the
- * bundle fold carries. `null` facts filter honestly — a null name matches an empty query
- * only, and `(base)` is the null env's own word.
+ * over the row's own name), one environment the rows themselves name, and Problems / Pinned
+ * view slices. `null` facts filter honestly — a null name matches an empty query only, and
+ * `(base)` is the null env's own word.
  */
 function filteredRows(
   rows: readonly AppListRow[],
   name: string,
   env: string,
-  pinnedOnly: boolean,
+  mode: AppViewFilter,
 ): AppListRow[] {
   const query = name.trim().toLowerCase();
   return rows.filter((row) => {
     if (query !== '' && !(row.name ?? '').toLowerCase().includes(query)) return false;
     if (env !== 'all' && envCell(row) !== env) return false;
-    if (pinnedOnly && !(row.health.source === 'bundle' && row.health.fold.pinned > 0)) return false;
+    if (mode === 'problems' && !isProblemRow(row)) return false;
+    if (mode === 'pinned' && !isPinnedRow(row)) return false;
     return true;
   });
 }
@@ -185,6 +202,12 @@ function envOptions(rows: readonly AppListRow[]): string[] {
   }
   return seen;
 }
+
+const syncTone = (sync: string | null): Tone => {
+  if (sync === 'Synced') return 'ok';
+  if (sync === 'OutOfSync') return 'warn';
+  return 'neutral';
+};
 
 /**
  * The columns; the name cell carries the row's one affordance where the host wired an open
@@ -204,9 +227,9 @@ function columnsFor(
         if (onOpen === undefined || row.name === null) return words;
         const name = row.name;
         return (
-          <Button variant="ghost" onClick={() => onOpen(name)}>
+          <button type="button" className="apps-name-primary" onClick={() => onOpen(name)}>
             {words}
-          </Button>
+          </button>
         );
       },
     },
@@ -214,13 +237,17 @@ function columnsFor(
       id: 'env',
       header: 'Environment',
       sortValue: (row) => row.env,
-      cell: (row) => envCell(row),
+      cell: (row) => (
+        <Tag variant="chip" mono>
+          {envCell(row)}
+        </Tag>
+      ),
     },
     {
       id: 'namespace',
       header: 'Namespace',
       sortValue: (row) => row.destinationNamespace,
-      cell: (row) => row.destinationNamespace ?? '?',
+      cell: (row) => <span className="mono">{row.destinationNamespace ?? '?'}</span>,
     },
     {
       // The row's repo URL as the projection already displayed it (WI-1158): the
@@ -230,7 +257,7 @@ function columnsFor(
       id: 'repo',
       header: 'Repo',
       sortValue: (row) => row.repo,
-      cell: (row) => row.repo ?? '?',
+      cell: (row) => <span className="mono">{row.repo ?? '?'}</span>,
     },
     {
       id: 'workloads',
@@ -238,13 +265,19 @@ function columnsFor(
       align: 'end',
       width: '96px',
       sortValue: (row) => row.workloads,
-      cell: (row) => (row.workloads === null ? UNMEASURED : String(row.workloads)),
+      cell: (row) => (
+        <span className="mono">{row.workloads === null ? UNMEASURED : String(row.workloads)}</span>
+      ),
     },
     {
       id: 'sync',
       header: 'Sync',
       sortValue: (row) => row.sync,
-      cell: (row) => row.sync ?? 'Unknown',
+      cell: (row) => (
+        <StatusPill tone={syncTone(row.sync)} size={20}>
+          {row.sync ?? 'Unknown'}
+        </StatusPill>
+      ),
     },
     {
       id: 'health',
@@ -275,41 +308,54 @@ function Table({
 }) {
   const [name, setName] = useState('');
   const [env, setEnv] = useState('all');
-  const [pinnedOnly, setPinnedOnly] = useState(false);
+  const [mode, setMode] = useState<AppViewFilter>('all');
   const [sort, setSort] = useState<SortState>(CLUSTER_ORDER);
-  const pinnedId = useId();
-  const shown = filteredRows(rows, name, env, pinnedOnly);
+  const shown = filteredRows(rows, name, env, mode);
   const unmeasured = shown.some((row) => row.workloads === null);
+  const envs = envOptions(rows);
   return (
     <>
       {/* The local filter row: a factual view of the rows this read answered, no call in any control. */}
-      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12 }}>
-        <TextField
-          label="Filter by name"
-          value={name}
-          onChange={setName}
-          background="surface"
-          style={{ width: 220 }}
-        />
-        <ChipSelect<string>
-          legend="Environment"
-          value={env}
-          options={[
-            { value: 'all', label: 'All environments' },
-            ...envOptions(rows).map((option) => ({ value: option, label: option })),
-          ]}
-          onChange={setEnv}
-        />
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-          <Switch
-            id={pinnedId}
-            checked={pinnedOnly}
-            onChange={setPinnedOnly}
-            label="Pinned to a digest only"
+      <div className="apps-toolbar">
+        <div className="apps-search">
+          <MagnifyingGlassIcon className="apps-search-icon" aria-hidden="true" />
+          <input
+            type="search"
+            className="apps-search-input"
+            aria-label="Filter by name"
+            placeholder="Filter by name…"
+            value={name}
+            onChange={(event) => setName(event.target.value)}
           />
-          <label htmlFor={pinnedId}>Pinned only</label>
-        </span>
-        <span style={{ color: 'var(--fg-faint)', fontSize: 12 }}>
+        </div>
+        <SegmentedControl<AppViewFilter>
+          ariaLabel="Health filter"
+          size={28}
+          value={mode}
+          onChange={setMode}
+          options={[
+            { value: 'all', label: 'All' },
+            { value: 'problems', label: 'Problems' },
+            { value: 'pinned', label: 'Pinned' },
+          ]}
+        />
+        {envs.length > 0 && (
+          <select
+            className="apps-env-select"
+            aria-label="Environment"
+            value={env}
+            onChange={(event) => setEnv(event.target.value)}
+          >
+            <option value="all">All environments</option>
+            {envs.map((option) => (
+              <option key={option} value={option}>
+                {option}
+              </option>
+            ))}
+          </select>
+        )}
+        <span className="apps-toolbar-spacer" />
+        <span className="mono" style={{ color: 'var(--fg-faint)', fontSize: 'var(--fs-xs)' }}>
           {shown.length === rows.length
             ? `${rows.length} ${rows.length === 1 ? 'registration' : 'registrations'}`
             : `${shown.length} of ${rows.length} shown`}
@@ -326,10 +372,12 @@ function Table({
         onSort={setSort}
         empty="No applications match this filter."
       />
-      <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
-        {HEALTH_NOTE}
-        {unmeasured && ` ${UNMEASURED_NOTE}`}
-      </p>
+      <div className="apps-table-footer">
+        <p style={{ margin: 0 }} role="note">
+          {HEALTH_NOTE}
+          {unmeasured && ` ${UNMEASURED_NOTE}`}
+        </p>
+      </div>
     </>
   );
 }
@@ -432,62 +480,85 @@ function Body(props: AppsScreenProps) {
   );
 }
 
-/** The scope controls (WI-1158): the AppProject the reads ask for, the all-projects
- *  drop, and the include-unmanaged drop. These are the READS' own selectors — the page
- *  makes no call here, the host re-scopes and the identity changes; the note says what
- *  the scope is and is not (a read scope, never a write authority). */
-function ScopeControls({
+/** The scope controls (WI-1158) tucked behind a compact toolbar popover trigger so the
+ *  header and filter row stay crisp while keeping AppProject, all-projects, and
+ *  include-unmanaged explicitly reachable without widening write authority. */
+function ScopeControl({
   scope,
   onScopeChange,
 }: {
   scope: AppListScope;
   onScopeChange: (scope: AppListScope) => void;
 }): ReactNode {
+  const [open, setOpen] = useState(false);
   const allProjectsId = useId();
   const allManagedId = useId();
+  const project = scope.project.trim() === '' ? 'apps' : scope.project.trim();
+  const summary = `${scope.allProjects ? 'all projects' : project}${
+    scope.allManaged ? ' · +unmanaged' : ''
+  }`;
   return (
-    <fieldset
-      aria-label="List scope"
-      style={{
-        border: 0,
-        margin: 0,
-        padding: 0,
-        display: 'flex',
-        flexWrap: 'wrap',
-        alignItems: 'center',
-        gap: 12,
-      }}
-    >
-      <TextField
-        label="AppProject"
-        value={scope.allProjects ? '' : scope.project}
-        onChange={(project) => onScopeChange({ ...scope, project })}
-        disabled={scope.allProjects}
-        background="surface"
-        style={{ width: 180 }}
-      />
-      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-        <Switch
-          id={allProjectsId}
-          checked={scope.allProjects}
-          onChange={(allProjects) => onScopeChange({ ...scope, allProjects })}
-          label="List every AppProject"
-        />
-        <label htmlFor={allProjectsId}>All projects</label>
-      </span>
-      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-        <Switch
-          id={allManagedId}
-          checked={scope.allManaged}
-          onChange={(allManaged) => onScopeChange({ ...scope, allManaged })}
-          label="Include unmanaged Applications"
-        />
-        <label htmlFor={allManagedId}>Include unmanaged</label>
-      </span>
-      <span style={{ color: 'var(--fg-faint)', fontSize: 12 }}>
-        What the list and a row's details read — never what a write may touch.
-      </span>
-    </fieldset>
+    <div className="apps-scope-wrap">
+      <button
+        type="button"
+        className="apps-scope-trigger"
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        onClick={() => setOpen((value) => !value)}
+      >
+        <SlidersHorizontalIcon aria-hidden="true" />
+        <span>{`Scope: ${summary}`}</span>
+      </button>
+      {open && (
+        <div className="apps-scope-popover" role="dialog" aria-label="List scope">
+          <fieldset
+            aria-label="List scope"
+            style={{
+              border: 0,
+              margin: 0,
+              padding: 0,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 10,
+            }}
+          >
+            <TextField
+              label="AppProject"
+              value={scope.allProjects ? '' : scope.project}
+              onChange={(projectValue) => onScopeChange({ ...scope, project: projectValue })}
+              disabled={scope.allProjects}
+              background="surface"
+            />
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              <Switch
+                id={allProjectsId}
+                checked={scope.allProjects}
+                onChange={(allProjects) => onScopeChange({ ...scope, allProjects })}
+                label="List every AppProject"
+              />
+              <label htmlFor={allProjectsId}>All projects</label>
+            </span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              <Switch
+                id={allManagedId}
+                checked={scope.allManaged}
+                onChange={(allManaged) => onScopeChange({ ...scope, allManaged })}
+                label="Include unmanaged Applications"
+              />
+              <label htmlFor={allManagedId}>Include unmanaged</label>
+            </span>
+            <div className="apps-scope-popover-foot">
+              <span style={{ color: 'var(--fg-faint)', fontSize: 'var(--fs-xs)' }}>
+                Read scope only — never widens write authority.
+              </span>
+              <Button size={26} variant="ghost" onClick={() => setOpen(false)}>
+                Done
+              </Button>
+            </div>
+          </fieldset>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -497,36 +568,37 @@ export function AppsScreen(props: AppsScreenProps): ReactNode {
   // as they were, the other visibilities name themselves.
   const project = scope.project.trim() === '' ? 'apps' : scope.project.trim();
   const scopeWords = scope.allProjects ? 'in every AppProject' : `in AppProject '${project}'`;
-  const sub = `The registrations Argo CD runs ${scopeWords}${
+  const sub = `Argo CD registrations ${scopeWords}${
     scope.allManaged ? ', unmanaged Applications included' : ''
-  } — one row per registration, its bundle's size, its sync and Argo CD's own verdict.`;
+  }.`;
   return (
-    <div className="page">
+    <div className="page apps-page">
       <PageHeader
         title="Applications"
         size={22}
         sub={sub}
         actions={
-          onAddApplication === undefined &&
-          onValidateManifest === undefined &&
-          onScaffoldProject === undefined &&
-          liveControl === undefined ? undefined : (
-            <>
-              {onScaffoldProject !== undefined && (
-                <Button onClick={onScaffoldProject}>Scaffold project…</Button>
-              )}
-              {onValidateManifest !== undefined && (
-                <Button onClick={onValidateManifest}>Validate manifest…</Button>
-              )}
-              {onAddApplication !== undefined && (
-                <Button onClick={onAddApplication}>Add application</Button>
-              )}
-              {liveControl}
-            </>
-          )
+          <div className="apps-header-actions">
+            <ScopeControl scope={props.scope} onScopeChange={props.onScopeChange} />
+            {onScaffoldProject !== undefined && (
+              <Button size={28} onClick={onScaffoldProject}>
+                Scaffold project…
+              </Button>
+            )}
+            {onValidateManifest !== undefined && (
+              <Button size={28} onClick={onValidateManifest}>
+                Validate manifest…
+              </Button>
+            )}
+            {onAddApplication !== undefined && (
+              <Button variant="primary" size={28} icon={PlusIcon} onClick={onAddApplication}>
+                Add application
+              </Button>
+            )}
+            {liveControl}
+          </div>
         }
       />
-      <ScopeControls scope={props.scope} onScopeChange={props.onScopeChange} />
       <Body {...props} />
     </div>
   );

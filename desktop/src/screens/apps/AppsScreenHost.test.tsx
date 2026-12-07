@@ -133,7 +133,9 @@ async function userDriven(): Promise<void> {
   await settleIpc();
   await screen.findByRole('table', { name: 'Applications' });
   // Make the read scope WIDE first: whatever opens next must ride this scope.
+  await user.click(screen.getByRole('button', { name: /Scope:/ }));
   await user.click(screen.getByRole('switch', { name: 'List every AppProject' }));
+  await user.click(screen.getByRole('button', { name: 'Done' }));
   await until('the wider list re-read', () => count('app_list') >= 2);
   await settleIpc();
   // The prod row opens under that scope, and the whole-bundle overview answers.
