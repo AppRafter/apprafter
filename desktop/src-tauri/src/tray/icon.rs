@@ -26,13 +26,23 @@ pub const SIZES: [u32; 6] = [16, 22, 24, 32, 48, 64];
 /// buffer is built, so no render is driven into an overallocation.
 const MAX_DIMENSION: u32 = 8192;
 
-/// The badge plate's own colours: a near-black fill, the outline and the
-/// glyph full white. Against a light panel the plate itself contrasts;
-/// against a dark one the outline does — and the white glyph reads on the
-/// dark plate either way.
-const PLATE: [u8; 4] = [18, 22, 30, 255];
-const OUTLINE: [u8; 4] = [255, 255, 255, 255];
-const INK: [u8; 4] = [255, 255, 255, 255];
+/// Colors for the status dot (when only `unknown` is active) and rounded
+/// count/pause pills. Each badge carries an outer contrasting ring so fills
+/// remain clearly separated against both dark and light system panels.
+const UNKNOWN_FILL: [u8; 4] = [245, 159, 0, 255];
+const UNKNOWN_RING: [u8; 4] = [18, 22, 30, 255];
+
+const KNOWN_PILL_FILL: [u8; 4] = [56, 217, 169, 255];
+const KNOWN_PILL_RING: [u8; 4] = [11, 14, 20, 255];
+const KNOWN_PILL_INK: [u8; 4] = [11, 14, 20, 255];
+
+const UNCERTAIN_PILL_FILL: [u8; 4] = [245, 159, 0, 255];
+const UNCERTAIN_PILL_RING: [u8; 4] = [18, 22, 30, 255];
+const UNCERTAIN_PILL_INK: [u8; 4] = [11, 14, 20, 255];
+
+const PAUSED_PILL_FILL: [u8; 4] = [32, 39, 54, 255];
+const PAUSED_PILL_RING: [u8; 4] = [226, 232, 240, 255];
+const PAUSED_PILL_INK: [u8; 4] = [241, 245, 249, 255];
 
 /// Why a base image was refused — decided before any buffer is built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,14 +157,14 @@ impl IconSet {
 /// reaching here can panic, clip or overallocate — the six sizes always
 /// come back.
 pub fn render(base: &BaseImage, badge: &Badge) -> IconSet {
-    let glyphs = badge_glyphs(badge);
+    let visual = badge_visual(badge);
     IconSet {
         bitmaps: SIZES
             .iter()
             .map(|&size| {
                 let mut canvas = Canvas::new(size);
                 scale_emblem(&mut canvas, base);
-                draw_badge(&mut canvas, &glyphs);
+                draw_badge(&mut canvas, &visual);
                 IconBitmap {
                     size,
                     rgba: canvas.into_rgba(),
@@ -216,10 +226,22 @@ enum Glyph {
     Digit(u8),
     /// The plus of the `9+` ceiling.
     Plus,
-    /// The unknown mark.
-    Query,
     /// The paused bars.
     Pause,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PillTone {
+    Known,
+    Uncertain,
+    Paused,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BadgeVisual {
+    None,
+    UnknownDot,
+    Pill { tone: PillTone, glyphs: Vec<Glyph> },
 }
 
 /// A glyph's 3×5 raster: five rows, each row's three bits naming its left,
@@ -240,19 +262,27 @@ fn raster_of(glyph: Glyph) -> [u8; 5] {
             _ => [0b111, 0b101, 0b111, 0b001, 0b111],
         },
         Glyph::Plus => [0b000, 0b010, 0b111, 0b010, 0b000],
-        Glyph::Query => [0b111, 0b001, 0b011, 0b000, 0b010],
         Glyph::Pause => [0b101, 0b101, 0b101, 0b101, 0b101],
     }
 }
 
-/// The badge's glyphs, the view model's own words made marks: the count —
-/// digits or the model's `9+` ceiling, never a panel-side cap — then `?`
-/// when a target is unknown. The paused mark shows alone, hiding counts:
-/// the protected pause is exactly what the model says it is, and the raster
-/// keeps that truth even for a hand-built [`Badge`].
-fn badge_glyphs(badge: &Badge) -> Vec<Glyph> {
+fn pill_palette(tone: PillTone) -> ([u8; 4], [u8; 4], [u8; 4]) {
+    match tone {
+        PillTone::Known => (KNOWN_PILL_FILL, KNOWN_PILL_RING, KNOWN_PILL_INK),
+        PillTone::Uncertain => (UNCERTAIN_PILL_FILL, UNCERTAIN_PILL_RING, UNCERTAIN_PILL_INK),
+        PillTone::Paused => (PAUSED_PILL_FILL, PAUSED_PILL_RING, PAUSED_PILL_INK),
+    }
+}
+
+/// Maps the badge model to its raster shape: an amber status dot when only
+/// `unknown` is active, a colored rounded pill for counts (`9+` ceiling kept)
+/// or paused state, and no overlay when clear.
+fn badge_visual(badge: &Badge) -> BadgeVisual {
     if badge.paused {
-        return vec![Glyph::Pause];
+        return BadgeVisual::Pill {
+            tone: PillTone::Paused,
+            glyphs: vec![Glyph::Pause],
+        };
     }
     let mut glyphs = Vec::new();
     match badge.count {
@@ -265,62 +295,109 @@ fn badge_glyphs(badge: &Badge) -> Vec<Glyph> {
             glyphs.push(Glyph::Digit(9));
             glyphs.push(Glyph::Plus);
         }
-        None => {}
-    }
-    if badge.unknown {
-        glyphs.push(Glyph::Query);
-    }
-    glyphs
-}
-
-/// The badge's plate and glyphs at the canvas' bottom-right corner, one
-/// glyph-pixel (`scale`) of margin from the edges. The outline is the
-/// plate's own border, a glyph-pixel thick, so the dark fill separates from
-/// a dark panel too; fill and ink are fully opaque. Every write goes
-/// through the bounds-checked [`Canvas::put`], and a plate that cannot fit
-/// the size is omitted at that size outright — never clipped.
-fn draw_badge(canvas: &mut Canvas, glyphs: &[Glyph]) {
-    let size = canvas.size;
-    if glyphs.is_empty() {
-        return; // no badge, no plate: the emblem stands alone
-    }
-    let scale = (size / 16).max(1);
-    let spacing = scale * glyphs.len().saturating_sub(1) as u32;
-    let block_w = scale * 3 * glyphs.len() as u32 + spacing;
-    let pad = scale;
-    let border = scale;
-    let plate_w = block_w + 2 * (pad + border);
-    let plate_h = 5 * scale + 2 * (pad + border);
-    let margin = scale;
-    if plate_w > size || plate_h > size {
-        return;
-    }
-    let x0 = size - margin - plate_w;
-    let y0 = size - margin - plate_h;
-    for y in y0..y0 + plate_h {
-        for x in x0..x0 + plate_w {
-            let edge = x < x0 + border
-                || x >= x0 + plate_w - border
-                || y < y0 + border
-                || y >= y0 + plate_h - border;
-            canvas.put(x, y, if edge { OUTLINE } else { PLATE });
+        None => {
+            return if badge.unknown {
+                BadgeVisual::UnknownDot
+            } else {
+                BadgeVisual::None
+            };
         }
     }
-    let mut x = x0 + border + pad;
-    let y = y0 + border + pad;
-    for glyph in glyphs {
-        for (row, bits) in raster_of(*glyph).into_iter().enumerate() {
-            for col in 0..3 {
-                if bits & (4 >> col) != 0 {
-                    for sy in 0..scale {
-                        for sx in 0..scale {
-                            canvas.put(x + col * scale + sx, y + row as u32 * scale + sy, INK);
-                        }
+    let tone = if badge.unknown {
+        PillTone::Uncertain
+    } else {
+        PillTone::Known
+    };
+    BadgeVisual::Pill { tone, glyphs }
+}
+
+/// Draws a rounded capsule badge or circular status dot at the canvas'
+/// bottom-right corner with `scale` margin from the edges. Every write goes
+/// through bounds-checked [`Canvas::put`], and a shape too wide or tall for
+/// the size is omitted outright — never clipped.
+fn draw_badge(canvas: &mut Canvas, visual: &BadgeVisual) {
+    let size = canvas.size;
+    let scale = (size / 16).max(1);
+    let margin = scale;
+    match visual {
+        BadgeVisual::None => {}
+        BadgeVisual::UnknownDot => {
+            let diameter = 6 * scale;
+            if diameter + margin > size {
+                return;
+            }
+            let x0 = size - margin - diameter;
+            let y0 = size - margin - diameter;
+            let radius = diameter as f32 / 2.0;
+            let inner_radius = radius - scale as f32;
+            for dy in 0..diameter {
+                for dx in 0..diameter {
+                    let px = dx as f32 + 0.5 - radius;
+                    let py = dy as f32 + 0.5 - radius;
+                    let dist = (px * px + py * py).sqrt();
+                    if dist <= inner_radius {
+                        canvas.put(x0 + dx, y0 + dy, UNKNOWN_FILL);
+                    } else if dist <= radius {
+                        canvas.put(x0 + dx, y0 + dy, UNKNOWN_RING);
                     }
                 }
             }
         }
-        x += 4 * scale;
+        BadgeVisual::Pill { tone, glyphs } => {
+            if glyphs.is_empty() {
+                return;
+            }
+            let spacing = scale * glyphs.len().saturating_sub(1) as u32;
+            let block_w = scale * 3 * glyphs.len() as u32 + spacing;
+            let pad_x = 2 * scale;
+            let pad_y = scale;
+            let border = scale;
+            let pill_w = block_w + 2 * (pad_x + border);
+            let pill_h = 5 * scale + 2 * (pad_y + border);
+            if pill_w + margin > size || pill_h + margin > size {
+                return;
+            }
+            let x0 = size - margin - pill_w;
+            let y0 = size - margin - pill_h;
+            let (fill, ring, ink) = pill_palette(*tone);
+            let radius = pill_h as f32 / 2.0;
+            let inner_radius = radius - border as f32;
+            let spine_min = radius;
+            let spine_max = pill_w as f32 - radius;
+            for dy in 0..pill_h {
+                for dx in 0..pill_w {
+                    let px = dx as f32 + 0.5;
+                    let py = dy as f32 + 0.5;
+                    let cx = px.clamp(spine_min, spine_max);
+                    let dist = ((px - cx).powi(2) + (py - radius).powi(2)).sqrt();
+                    if dist <= inner_radius {
+                        canvas.put(x0 + dx, y0 + dy, fill);
+                    } else if dist <= radius {
+                        canvas.put(x0 + dx, y0 + dy, ring);
+                    }
+                }
+            }
+            let mut x = x0 + border + pad_x;
+            let y = y0 + border + pad_y;
+            for glyph in glyphs {
+                for (row, bits) in raster_of(*glyph).into_iter().enumerate() {
+                    for col in 0..3 {
+                        if bits & (4 >> col) != 0 {
+                            for sy in 0..scale {
+                                for sx in 0..scale {
+                                    canvas.put(
+                                        x + col * scale + sx,
+                                        y + row as u32 * scale + sy,
+                                        ink,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                x += 4 * scale;
+            }
+        }
     }
 }
 

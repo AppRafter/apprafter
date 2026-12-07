@@ -110,15 +110,6 @@ function footnoteFor(
     : `${label}: in use and free not summed — ${partialLabel(partial)}`;
 }
 
-/** One measured numbers line: every labelled fact with its unit, an em dash where the read
- *  measured nothing — the footnotes under the section carry why — never a zero for an
- *  absence. */
-function measuredNumbers(sum: NodeSum, format: (value: number | null) => string): string {
-  return `capacity ${format(sum.capacity)} · allocatable ${format(sum.allocatable)} · in use ${
-    sum.inUse === null ? '—' : format(sum.inUse)
-  } · free ${sum.free === null ? '—' : format(sum.free)}`;
-}
-
 export function BucketBars({ report }: BucketBarsProps) {
   const rows: ResourceRow[] = [
     {
@@ -155,87 +146,97 @@ export function BucketBars({ report }: BucketBarsProps) {
   const diskNote = footnoteFor('Disk', report.diskAbsent, sums.slice(2));
   return (
     <div className="resource-bars">
-      <section className="resource-measured" aria-label="Measured node facts">
-        <p className="resource-measured-title">
-          {nodeCount === 0
-            ? 'Measured use and free — the read lists no nodes'
-            : `Measured use and free — shares of each resource's allocatable, summed over the read's ${
-                nodeCount === 1 ? '1 node' : `${nodeCount} nodes`
-              }`}
-        </p>
-        {rows.map((row, index) => {
-          const sum = sums[index];
-          if (sum === undefined) throw new Error('three resource sums');
-          // The graphic draws only on a complete, nonzero-allocatable read: an absence must
-          // never read as an empty-but-present zero, and a zero allocatable has no shares.
-          const drawGraphic = sum.inUse !== null && sum.allocatable > 0;
-          return (
-            <div key={row.key} className="resource-measured-row" data-resource={row.key}>
-              <div className="resource-measured-head">
-                <span className="resource-measured-name">{row.name}</span>
-                <span className="resource-measured-numbers">
-                  {measuredNumbers(sum, row.format)}
-                </span>
-              </div>
-              {drawGraphic && (
-                <div className="resource-measured-track" aria-hidden="true">
-                  <span
-                    className="resource-measured-fill"
-                    style={{ width: `${measuredShare(sum.inUse, sum.allocatable)}%` }}
-                  />
-                </div>
-              )}
-            </div>
-          );
-        })}
-        {nodeCount > 0 && (
-          <>
-            {cpuMemNote !== null && <p className="resource-bar-reason">{cpuMemNote}</p>}
-            {diskNote !== null && <p className="resource-bar-reason">{diskNote}</p>}
-          </>
-        )}
-      </section>
-      <p className="resource-bars-note">
-        Requested by bucket — each track's segments are shares of the total requested; not capacity
-      </p>
-      <ul className="resource-bars-legend">
+      <ul className="resource-bars-legend" aria-label="Resource buckets and usage marker">
         {BUCKETS.map((bucket) => (
           <li key={bucket} className="resource-legend-key" data-bucket={bucket}>
             {BUCKET_LABEL[bucket]}
           </li>
         ))}
+        <li className="resource-legend-tick" data-tick="in-use">
+          In use
+        </li>
       </ul>
-      {rows.map((row) => {
+      {rows.map((row, index) => {
+        const sum = sums[index];
+        if (sum === undefined) throw new Error('three resource sums');
         const requested = row.request(report.total);
+        // Scale segments and the in-use tick against cluster allocatable (or requested on
+        // overcommit) so requests and measured consumption share one consistent horizontal scale.
+        const denom = Math.max(sum.allocatable, requested);
+        // Draw the in-use tick (and disk fill) only when every listed node was measured and
+        // allocatable is positive: an absence never reads as zero, and zero capacity has no scale.
+        const drawTick = sum.inUse !== null && sum.allocatable > 0;
+        const diskFillOnly = row.key === 'disk' && requested === 0 && drawTick;
+        const activeEntries = report.buckets.filter((entry) => row.request(entry.totals) > 0);
+        const rowTitle = `capacity ${row.format(sum.capacity)} · allocatable ${row.format(
+          sum.allocatable,
+        )} · requested ${row.format(requested)} · used by pods ${row.format(
+          row.use(report.total),
+        )} · in use ${sum.inUse === null ? '—' : row.format(sum.inUse)} · free ${
+          sum.free === null ? '—' : row.format(sum.free)
+        }`;
         return (
-          <div key={row.key} className="resource-bar-row" data-resource={row.key}>
+          <div key={row.key} className="resource-bar-row" data-resource={row.key} title={rowTitle}>
             <div className="resource-bar-head">
-              <span className="resource-bar-name">{row.name}</span>
+              <span className="resource-bar-left">
+                <span className="resource-bar-name">{row.name}</span>
+                <span className="resource-bar-usage">
+                  {sum.inUse === null
+                    ? `— / ${row.format(sum.allocatable)} in use`
+                    : `${row.format(sum.inUse)} / ${row.format(sum.allocatable)} in use`}
+                </span>
+              </span>
               <span className="resource-bar-numbers">
-                {`requested ${row.format(requested)} · used by pods ${row.format(row.use(report.total))}`}
+                {`${row.format(requested)} requested · ${
+                  sum.free === null ? '—' : row.format(sum.free)
+                } free`}
               </span>
             </div>
             <div className="resource-bar-track" aria-hidden="true">
-              {report.buckets.map((entry) => (
+              {diskFillOnly ? (
                 <span
-                  key={entry.bucket}
-                  className="resource-bar-seg"
-                  data-bucket={entry.bucket}
-                  style={{ width: `${share(row.request(entry.totals), requested)}%` }}
+                  className="resource-bar-disk-fill"
+                  style={{ width: `${measuredShare(sum.inUse, denom)}%` }}
                 />
-              ))}
+              ) : (
+                <div className="resource-bar-segs">
+                  {report.buckets.map((entry) => {
+                    const value = row.request(entry.totals);
+                    if (value <= 0) return null;
+                    return (
+                      <span
+                        key={entry.bucket}
+                        className="resource-bar-seg"
+                        data-bucket={entry.bucket}
+                        style={{ width: `${share(value, denom)}%` }}
+                      />
+                    );
+                  })}
+                </div>
+              )}
+              {drawTick && (
+                <span
+                  className="resource-bar-tick"
+                  data-tick="in-use"
+                  style={{ left: `${measuredShare(sum.inUse, denom)}%` }}
+                />
+              )}
             </div>
-            <ul className="resource-bar-breakdown" aria-label={`${row.name} requests by bucket`}>
-              {report.buckets.map((entry) => (
-                <li key={entry.bucket} data-bucket={entry.bucket}>
-                  {`${BUCKET_LABEL[entry.bucket]} ${row.format(row.request(entry.totals))}`}
-                </li>
-              ))}
-            </ul>
-            {row.reason !== null && <p className="resource-bar-reason">{row.reason}</p>}
+            {activeEntries.length > 0 && (
+              <ul className="resource-bar-breakdown" aria-label={`${row.name} requests by bucket`}>
+                {activeEntries.map((entry) => (
+                  <li key={entry.bucket} data-bucket={entry.bucket}>
+                    {`${BUCKET_LABEL[entry.bucket]} ${row.format(row.request(entry.totals))}`}
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
         );
       })}
+      {nodeCount === 0 && <p className="resource-bar-reason">No nodes listed in read</p>}
+      {cpuMemNote !== null && <p className="resource-bar-reason">{cpuMemNote}</p>}
+      {diskNote !== null && <p className="resource-bar-reason">{diskNote}</p>}
       <div className="resource-bars-facts">
         {report.unscheduled > 0 && <span>{`Unscheduled pods: ${report.unscheduled}`}</span>}
         {report.unsampledUsage > 0 && <span>{`Unsampled usage: ${report.unsampledUsage}`}</span>}

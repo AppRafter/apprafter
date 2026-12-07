@@ -72,47 +72,59 @@ function sumOf(lines: readonly Line[]): {
   return { capacity, allocatable, inUse, free };
 }
 
-/** The labelled numbers line the component must show for one summed resource. */
-function numbersLine(
+/** Left-side measured usage line shown beside the resource name. */
+function usageLine(
   sum: ReturnType<typeof sumOf>,
   format: (value: number | null) => string,
 ): string {
-  return `capacity ${format(sum.capacity)} · allocatable ${format(sum.allocatable)} · in use ${
-    sum.inUse === null ? '—' : format(sum.inUse)
-  } · free ${sum.free === null ? '—' : format(sum.free)}`;
+  return sum.inUse === null
+    ? `— / ${format(sum.allocatable)} in use`
+    : `${format(sum.inUse)} / ${format(sum.allocatable)} in use`;
 }
 
-/** The measured graphic's one honest geometry: in use against allocatable, clamped. */
-const sharePct = (inUse: number, allocatable: number): string =>
-  `${Math.min(100, Math.max(0, (inUse / allocatable) * 100))}%`;
-
-/** The measured section's resource rows, in wire order. */
-function measuredRowElements(): HTMLElement[] {
-  const section = screen.getByRole('region', { name: 'Measured node facts' });
-  return Array.from(section.querySelectorAll('[data-resource]')) as HTMLElement[];
+/** Right-side requested + free numbers shown on each resource header. */
+function rightLine(
+  requested: number,
+  sum: ReturnType<typeof sumOf>,
+  format: (value: number | null) => string,
+): string {
+  return `${format(requested)} requested · ${sum.free === null ? '—' : format(sum.free)} free`;
 }
+
+/** Geometry clamped into [0, 100]%. */
+const sharePct = (value: number, scale: number): string =>
+  `${scale > 0 ? Math.min(100, Math.max(0, (value / scale) * 100)) : 0}%`;
+
+function rowElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll('.resource-bar-row[data-resource]'));
+}
+
+const rowByKey = (container: HTMLElement, key: 'cpu' | 'memory' | 'disk'): HTMLElement => {
+  const row = container.querySelector<HTMLElement>(`.resource-bar-row[data-resource="${key}"]`);
+  if (row === null) throw new Error(`the ${key} row renders`);
+  return row;
+};
+
+const usageOf = (row: HTMLElement): string =>
+  row.querySelector('.resource-bar-usage')?.textContent ?? '';
 
 const numbersOf = (row: HTMLElement): string =>
-  row.querySelector('.resource-measured-numbers')?.textContent ?? '';
+  row.querySelector('.resource-bar-numbers')?.textContent ?? '';
 
-const fillWidthOf = (row: HTMLElement): string | null =>
-  row.querySelector<HTMLElement>('.resource-measured-fill')?.style.width ?? null;
+const tickLeftOf = (row: HTMLElement): string | null =>
+  row.querySelector<HTMLElement>('.resource-bar-tick[data-tick="in-use"]')?.style.left ?? null;
+
+const diskFillWidthOf = (row: HTMLElement): string | null =>
+  row.querySelector<HTMLElement>('.resource-bar-disk-fill')?.style.width ?? null;
 
 const BUCKET_NAMES = ['Platform', 'Integrated', 'Applications', 'Other'] as const;
 
-test('the measured graphic leads, and the request rows share one four-bucket legend', () => {
+test('renders a unified legend with In use and three compact resource rows in order', () => {
   const report = topReportOf(MEASURED);
   const { container } = render(<BucketBars report={report} />);
   const bars = container.querySelector('.resource-bars');
   if (bars === null) throw new Error('the bars render');
-  // Measured use/free leads; the request half follows, visibly separate.
-  const measured = bars.querySelector('.resource-measured');
-  const firstRequest = bars.querySelector('.resource-bar-row');
-  if (measured === null || firstRequest === null) throw new Error('both halves render');
-  expect(bars.firstElementChild).toBe(measured);
-  expect(
-    measured.compareDocumentPosition(firstRequest) & Node.DOCUMENT_POSITION_FOLLOWING,
-  ).toBeTruthy();
+  expect(container.querySelector('.resource-measured')).toBeNull();
   const legend = container.querySelector('.resource-bars-legend');
   if (legend === null) throw new Error('the bars carry a shared legend');
   expect(Array.from(legend.querySelectorAll('li')).map((item) => item.textContent)).toEqual([
@@ -120,78 +132,110 @@ test('the measured graphic leads, and the request rows share one four-bucket leg
     'Integrated',
     'Applications',
     'Other',
+    'In use',
   ]);
-  const rows = container.querySelectorAll('.resource-bar-row[data-resource]');
-  expect(Array.from(rows).map((row) => row.getAttribute('data-resource'))).toEqual([
-    'cpu',
-    'memory',
-    'disk',
-  ]);
-  expect(container.textContent).toContain('Requested by bucket');
-  expect(container.textContent).toContain('not capacity');
+  const rows = rowElements(container);
+  expect(rows.map((row) => row.getAttribute('data-resource'))).toEqual(['cpu', 'memory', 'disk']);
 });
 
-test('displayed request and pod-use numbers are the core totals, with each basis named', () => {
+test('each resource header displays in-use/allocatable left, requested/free right, and full metrics in title', () => {
   const report = topReportOf(MEASURED);
   const { container } = render(<BucketBars report={report} />);
-  const cpu = container.querySelector('.resource-bar-row[data-resource="cpu"]');
-  if (cpu === null) throw new Error('the cpu row renders');
-  const cpuNumbers = cpu.querySelector('.resource-bar-numbers');
-  if (cpuNumbers === null) throw new Error('the cpu row shows its numbers');
-  expect(cpuNumbers.textContent).toBe(
-    `requested ${formatCpu(report.total.cpuRequest)} · used by pods ${formatCpu(report.total.cpuUse)}`,
-  );
-  const memory = container.querySelector('.resource-bar-row[data-resource="memory"]');
-  if (memory === null) throw new Error('the memory row renders');
-  expect(memory.querySelector('.resource-bar-numbers')?.textContent).toBe(
-    `requested ${formatBytes(report.total.memRequest)} · used by pods ${formatBytes(report.total.memUse)}`,
-  );
-  const disk = container.querySelector('.resource-bar-row[data-resource="disk"]');
-  if (disk === null) throw new Error('the disk row renders');
-  expect(disk.querySelector('.resource-bar-numbers')?.textContent).toBe(
-    `requested ${formatBytes(report.total.diskRequest)} · used by pods ${formatBytes(report.total.diskUse)}`,
-  );
-});
-
-test('request segment widths are each bucket as a share of the total requested, other included', () => {
-  const report = topReportOf(MEASURED);
-  const { container } = render(<BucketBars report={report} />);
-  const cpu = container.querySelector('.resource-bar-row[data-resource="cpu"]');
-  if (cpu === null) throw new Error('the cpu row renders');
-  const track = cpu.querySelector('.resource-bar-track');
-  if (track === null) throw new Error('the cpu row has a track');
-  const segments = Array.from(track.querySelectorAll<HTMLElement>('[data-bucket]'));
-  const [platform, integrated, applications, other] = report.buckets.map(
-    (entry) => entry.totals.cpuRequest,
-  );
-  if (
-    platform === undefined ||
-    integrated === undefined ||
-    applications === undefined ||
-    other === undefined
-  ) {
-    throw new Error('four wire buckets carry the cpu requests');
+  const node = report.nodes[0];
+  if (node === undefined) throw new Error('the measured fixture lists a node');
+  const specs = [
+    {
+      key: 'cpu' as const,
+      sum: sumOf([node.cpu]),
+      requested: report.total.cpuRequest,
+      usedByPods: report.total.cpuUse,
+      format: formatCpu,
+    },
+    {
+      key: 'memory' as const,
+      sum: sumOf([node.memory]),
+      requested: report.total.memRequest,
+      usedByPods: report.total.memUse,
+      format: formatBytes,
+    },
+    {
+      key: 'disk' as const,
+      sum: sumOf([node.disk]),
+      requested: report.total.diskRequest,
+      usedByPods: report.total.diskUse,
+      format: formatBytes,
+    },
+  ];
+  for (const spec of specs) {
+    const row = rowByKey(container, spec.key);
+    expect(usageOf(row)).toBe(usageLine(spec.sum, spec.format));
+    expect(numbersOf(row)).toBe(rightLine(spec.requested, spec.sum, spec.format));
+    const title = row.getAttribute('title') ?? '';
+    expect(title).toContain(`capacity ${spec.format(spec.sum.capacity)}`);
+    expect(title).toContain(`allocatable ${spec.format(spec.sum.allocatable)}`);
+    expect(title).toContain(`requested ${spec.format(spec.requested)}`);
+    expect(title).toContain(`used by pods ${spec.format(spec.usedByPods)}`);
+    expect(title).toContain(`in use ${spec.format(spec.sum.inUse)}`);
+    expect(title).toContain(`free ${spec.format(spec.sum.free)}`);
   }
-  const scale = report.total.cpuRequest;
-  if (scale <= 0) throw new Error('the measured fixture has a positive cpu request total');
-  const width = (milli: number) => `${Math.min(100, (milli / scale) * 100)}%`;
-  expect(
-    segments.map((segment) => [segment.getAttribute('data-bucket'), segment.style.width]),
-  ).toEqual([
-    ['platform', width(platform)],
-    ['integrated', width(integrated)],
-    ['applications', width(applications)],
-    ['other', width(other)],
-  ]);
 });
 
-test('each row names and numbers its own request-by-bucket breakdown', () => {
+test('request segment widths and the in-use tick share one max(allocatable, requested) horizontal scale', () => {
+  const report = topReportOf(MEASURED);
+  const { container } = render(<BucketBars report={report} />);
+  const node = report.nodes[0];
+  if (node === undefined) throw new Error('the measured fixture lists a node');
+  const cpu = rowByKey(container, 'cpu');
+  const cpuScale = Math.max(node.cpu.allocatable, report.total.cpuRequest);
+  const cpuSegs = Array.from(cpu.querySelectorAll<HTMLElement>('.resource-bar-seg[data-bucket]'));
+  const expectedCpu = report.buckets
+    .filter((entry) => entry.totals.cpuRequest > 0)
+    .map((entry) => [entry.bucket, sharePct(entry.totals.cpuRequest, cpuScale)]);
+  expect(
+    cpuSegs.map((segment) => [segment.getAttribute('data-bucket'), segment.style.width]),
+  ).toEqual(expectedCpu);
+  expect(tickLeftOf(cpu)).toBe(sharePct(node.cpu.inUse ?? 0, cpuScale));
+
+  const mem = rowByKey(container, 'memory');
+  const memScale = Math.max(node.memory.allocatable, report.total.memRequest);
+  expect(tickLeftOf(mem)).toBe(sharePct(node.memory.inUse ?? 0, memScale));
+});
+
+test('disk renders neutral in-use fill and tick when diskRequest is zero, and omits empty breakdown', () => {
+  const report = topReportOf(MEASURED);
+  if (report.total.diskRequest !== 0) {
+    throw new Error('the measured fixture has zero disk requests');
+  }
+  const node = report.nodes[0];
+  if (node === undefined) throw new Error('the measured fixture lists a node');
+  const { container } = render(<BucketBars report={report} />);
+  const disk = rowByKey(container, 'disk');
+  expect(disk.querySelectorAll('.resource-bar-seg')).toHaveLength(0);
+  expect(disk.querySelector('ul.resource-bar-breakdown')).toBeNull();
+  const expectedFill = sharePct(node.disk.inUse ?? 0, node.disk.allocatable);
+  expect(diskFillWidthOf(disk)).toBe(expectedFill);
+  expect(tickLeftOf(disk)).toBe(expectedFill);
+});
+
+test('each row with requests names and numbers only its non-zero bucket breakdown', () => {
   const report = topReportOf(MEASURED);
   const { container } = render(<BucketBars report={report} />);
   for (const key of ['cpu', 'memory', 'disk'] as const) {
-    const row = container.querySelector(`.resource-bar-row[data-resource="${key}"]`);
-    if (row === null) throw new Error(`the ${key} row renders`);
+    const row = rowByKey(container, key);
+    const active = report.buckets.flatMap((entry, index) => {
+      const value =
+        key === 'cpu'
+          ? entry.totals.cpuRequest
+          : key === 'memory'
+            ? entry.totals.memRequest
+            : entry.totals.diskRequest;
+      return value > 0 ? [{ entry, index, value }] : [];
+    });
     const breakdown = row.querySelector('ul.resource-bar-breakdown');
+    if (active.length === 0) {
+      expect(breakdown).toBeNull();
+      continue;
+    }
     if (breakdown === null) throw new Error(`the ${key} row shows its breakdown`);
     expect(breakdown.getAttribute('aria-label')).toBe(
       {
@@ -201,95 +245,42 @@ test('each row names and numbers its own request-by-bucket breakdown', () => {
       }[key],
     );
     const items = Array.from(breakdown.querySelectorAll('li'));
-    expect(items.map((item) => item.getAttribute('data-bucket'))).toEqual([
-      'platform',
-      'integrated',
-      'applications',
-      'other',
-    ]);
+    expect(items.map((item) => item.getAttribute('data-bucket'))).toEqual(
+      active.map((a) => a.entry.bucket),
+    );
     const format = key === 'cpu' ? formatCpu : formatBytes;
     expect(items.map((item) => item.textContent)).toEqual(
-      report.buckets.map((entry, index) => {
-        const name = BUCKET_NAMES[index];
-        if (name === undefined) throw new Error('four named buckets');
-        const request =
-          key === 'cpu'
-            ? entry.totals.cpuRequest
-            : key === 'memory'
-              ? entry.totals.memRequest
-              : entry.totals.diskRequest;
-        return `${name} ${format(request)}`;
-      }),
+      active.map((a) => `${BUCKET_NAMES[a.index]} ${format(a.value)}`),
     );
   }
 });
 
-test('the measured graphic draws in use against allocatable, with every fact labelled', () => {
-  const report = topReportOf(MEASURED);
-  if (report.nodes.length !== 1) throw new Error('the measured fixture lists one node');
-  const node = report.nodes[0];
-  if (node === undefined) throw new Error('the measured fixture lists a node');
-  render(<BucketBars report={report} />);
-  expect(
-    screen.getByText(
-      `Measured use and free — shares of each resource's allocatable, summed over the read's 1 node`,
-    ),
-  ).toBeDefined();
-  const rows = measuredRowElements();
-  expect(rows.map((row) => row.querySelector('.resource-measured-name')?.textContent)).toEqual([
-    'CPU',
-    'Memory',
-    'Disk',
-  ]);
-  const sums = [sumOf([node.cpu]), sumOf([node.memory]), sumOf([node.disk])] as const;
-  const formats = [formatCpu, formatBytes, formatBytes] as const;
-  for (const [index, row] of rows.entries()) {
-    const sum = sums[index];
-    const format = formats[index];
-    if (sum === undefined || format === undefined) throw new Error('three resource rows');
-    expect(numbersOf(row)).toBe(numbersLine(sum, format));
-  }
-  // The graphic is in use as a share of allocatable — the track, not a value claim.
-  expect(fillWidthOf(rows[0] as HTMLElement)).toBe(
-    sharePct(node.cpu.inUse ?? 0, node.cpu.allocatable),
-  );
-  expect(fillWidthOf(rows[1] as HTMLElement)).toBe(
-    sharePct(node.memory.inUse ?? 0, node.memory.allocatable),
-  );
-  expect(fillWidthOf(rows[2] as HTMLElement)).toBe(
-    sharePct(node.disk.inUse ?? 0, node.disk.allocatable),
-  );
-  // A fully measured read carries no limit footnote: the sums stand for all listed nodes.
-  expect(screen.queryByText(/not summed/)).toBeNull();
-});
-
-test('a fully unmeasured read draws no graphic, dashes use and free, and shows the read’s own reasons', () => {
+test('a fully unmeasured read draws no tick or disk fill, dashes use and free, and shows deduplicated reasons', () => {
   const report = topReportOf(UNMEASURED);
   const cpuMemReason = report.cpuMemAbsent;
   if (cpuMemReason === null) throw new Error('the unmeasured fixture carries the shared reason');
   const diskReason = report.diskAbsent;
   if (diskReason === null) throw new Error('the unmeasured fixture carries the disk reason');
   const { container } = render(<BucketBars report={report} />);
-  const rows = measuredRowElements();
   const node = report.nodes[0];
   if (node === undefined) throw new Error('the unmeasured fixture lists a node');
-  // Capacity and allocatable are node facts, not measurements: they still sum and show; use
-  // and free stay dashes. No track at all — an absence never reads as an empty zero.
-  const sums = [sumOf([node.cpu]), sumOf([node.memory]), sumOf([node.disk])] as const;
-  const formats = [formatCpu, formatBytes, formatBytes] as const;
+  const rows = rowElements(container);
+  const specs = [
+    { sum: sumOf([node.cpu]), req: report.total.cpuRequest, format: formatCpu },
+    { sum: sumOf([node.memory]), req: report.total.memRequest, format: formatBytes },
+    { sum: sumOf([node.disk]), req: report.total.diskRequest, format: formatBytes },
+  ];
   for (const [index, row] of rows.entries()) {
-    const sum = sums[index];
-    const format = formats[index];
-    if (sum === undefined || format === undefined) throw new Error('three resource rows');
-    expect(numbersOf(row)).toBe(numbersLine(sum, format));
-    expect(sum.inUse).toBeNull();
-    expect(fillWidthOf(row)).toBeNull();
-    expect(row.querySelector('.resource-measured-track')).toBeNull();
+    const spec = specs[index];
+    if (spec === undefined) throw new Error('three resource rows');
+    expect(usageOf(row)).toBe(usageLine(spec.sum, spec.format));
+    expect(numbersOf(row)).toBe(rightLine(spec.req, spec.sum, spec.format));
+    expect(spec.sum.inUse).toBeNull();
+    expect(tickLeftOf(row)).toBeNull();
+    expect(diskFillWidthOf(row)).toBeNull();
   }
-  expect(container.textContent).toContain(`CPU and memory: ${cpuMemReason}`);
-  expect(container.textContent).toContain(`Disk: ${diskReason}`);
-  // The request half still shows the read's reasons beside its rows.
-  expect(screen.getAllByText(cpuMemReason).length).toBeGreaterThanOrEqual(2);
+  expect(screen.getAllByText(`CPU and memory: ${cpuMemReason}`)).toHaveLength(1);
+  expect(screen.getAllByText(`Disk: ${diskReason}`)).toHaveLength(1);
 });
 
 test('a partially measured read labels the limit instead of summing unknown nodes as zero', () => {
@@ -297,78 +288,44 @@ test('a partially measured read labels the limit instead of summing unknown node
   if (report.nodes.length !== 2) throw new Error('the mixed fixture lists two nodes');
   const [first, second] = report.nodes;
   if (first === undefined || second === undefined) throw new Error('the mixed fixture lists nodes');
-  render(<BucketBars report={report} />);
-  expect(
-    screen.getByText(
-      `Measured use and free — shares of each resource's allocatable, summed over the read's 2 nodes`,
-    ),
-  ).toBeDefined();
-  const rows = measuredRowElements();
-  // CPU and memory are measured on one node only: no sum, no graphic, the wire's own count.
+  const { container } = render(<BucketBars report={report} />);
   const limit = 'not measured on 1 of 2 nodes';
   expect(screen.getByText(`CPU and memory: in use and free not summed — ${limit}`)).toBeDefined();
-  for (const [key, line] of [
-    ['cpu', first.cpu],
-    ['memory', first.memory],
-  ] as const) {
-    const row = rows[key === 'cpu' ? 0 : 1];
-    if (row === undefined) throw new Error(`the ${key} measured row renders`);
-    const secondLine = key === 'cpu' ? second.cpu : second.memory;
-    expect(numbersOf(row)).toBe(
-      numbersLine(
-        {
-          capacity: line.capacity + secondLine.capacity,
-          allocatable: line.allocatable + secondLine.allocatable,
-          inUse: null,
-          free: null,
-        },
-        key === 'cpu' ? formatCpu : formatBytes,
-      ),
-    );
-    expect(row.querySelector('.resource-measured-track')).toBeNull();
-    expect(fillWidthOf(row)).toBeNull();
+  for (const key of ['cpu', 'memory'] as const) {
+    const row = rowByKey(container, key);
+    const sum = sumOf([first[key], second[key]]);
+    const format = key === 'cpu' ? formatCpu : formatBytes;
+    const req = key === 'cpu' ? report.total.cpuRequest : report.total.memRequest;
+    expect(sum.inUse).toBeNull();
+    expect(usageOf(row)).toBe(usageLine(sum, format));
+    expect(numbersOf(row)).toBe(rightLine(req, sum, format));
+    expect(tickLeftOf(row)).toBeNull();
   }
-  // Disk was measured on both nodes, so its sums stand and its graphic draws.
+  // Disk was measured on both nodes, so its sums stand and its fill + tick draw.
   expect(screen.queryByText(/Disk: /)).toBeNull();
-  const diskRow = rows[2];
-  if (diskRow === undefined) throw new Error('the disk measured row renders');
-  const diskUse = (first.disk.inUse ?? 0) + (second.disk.inUse ?? 0);
-  const diskFree = (first.disk.free ?? 0) + (second.disk.free ?? 0);
-  const diskAllocatable = first.disk.allocatable + second.disk.allocatable;
-  expect(numbersOf(diskRow)).toBe(
-    numbersLine(
-      {
-        capacity: first.disk.capacity + second.disk.capacity,
-        allocatable: diskAllocatable,
-        inUse: diskUse,
-        free: diskFree,
-      },
-      formatBytes,
-    ),
-  );
-  expect(fillWidthOf(diskRow)).toBe(sharePct(diskUse, diskAllocatable));
+  const diskRow = rowByKey(container, 'disk');
+  const diskSum = sumOf([first.disk, second.disk]);
+  expect(usageOf(diskRow)).toBe(usageLine(diskSum, formatBytes));
+  expect(numbersOf(diskRow)).toBe(rightLine(report.total.diskRequest, diskSum, formatBytes));
+  const diskShare = sharePct(diskSum.inUse ?? 0, diskSum.allocatable);
+  expect(diskFillWidthOf(diskRow)).toBe(diskShare);
+  expect(tickLeftOf(diskRow)).toBe(diskShare);
 });
 
-test('an overcommitted read fills the allocatable track but keeps the true numbers as written', () => {
+test('an overcommitted read clamps bar geometry while keeping negative free verbatim', () => {
   const report = overviewTopReport('top-cpu-overcommitted');
   const node = report.nodes[0];
   if (node === undefined) throw new Error('the overcommitted fixture lists a node');
   if (node.cpu.free === null || node.cpu.free >= 0) {
     throw new Error('the overcommitted fixture carries a negative cpu free');
   }
-  render(<BucketBars report={report} />);
-  const rows = measuredRowElements();
-  const cpuRow = rows[0];
-  if (cpuRow === undefined) throw new Error('the cpu measured row renders');
-  // In use exceeds allocatable: the drawing clamps, the values never do.
-  expect(fillWidthOf(cpuRow)).toBe(sharePct(node.cpu.inUse ?? 0, node.cpu.allocatable));
-  expect(
-    (cpuRow.querySelector<HTMLElement>('.resource-measured-fill')?.style.width ?? '').startsWith(
-      '100',
-    ),
-  ).toBe(true);
-  expect(numbersOf(cpuRow)).toBe(numbersLine(sumOf([node.cpu]), formatCpu));
-  expect(numbersOf(cpuRow)).toContain(formatCpu(node.cpu.inUse));
+  const { container } = render(<BucketBars report={report} />);
+  const cpuRow = rowByKey(container, 'cpu');
+  const cpuSum = sumOf([node.cpu]);
+  const denom = Math.max(cpuSum.allocatable, report.total.cpuRequest);
+  expect(tickLeftOf(cpuRow)).toBe(sharePct(node.cpu.inUse ?? 0, denom));
+  expect(usageOf(cpuRow)).toBe(usageLine(cpuSum, formatCpu));
+  expect(numbersOf(cpuRow)).toBe(rightLine(report.total.cpuRequest, cpuSum, formatCpu));
   expect(numbersOf(cpuRow)).toContain(formatCpu(node.cpu.free));
   expect(numbersOf(cpuRow)).toContain('-');
 });
@@ -377,56 +334,47 @@ test('a metrics join miss with no named reason leaves bare dashes and writes no 
   const report = matrixTopReport('top-metrics-name-mismatch');
   if (report.cpuMemAbsent !== null) throw new Error('the join miss names no cpu or memory reason');
   const { container } = render(<BucketBars report={report} />);
-  const rows = measuredRowElements();
-  for (const index of [0, 1]) {
-    const row = rows[index];
-    if (row === undefined) throw new Error('the cpu and memory measured rows render');
-    // A bare dash: the read names no reason, so none is written and none is invented.
-    expect(numbersOf(row)).toContain('in use — · free —');
-    expect(row.querySelector('.resource-measured-track')).toBeNull();
+  for (const key of ['cpu', 'memory'] as const) {
+    const row = rowByKey(container, key);
+    expect(usageOf(row)).toContain('— /');
+    expect(numbersOf(row)).toContain('— free');
+    expect(tickLeftOf(row)).toBeNull();
   }
   expect(container.textContent).not.toContain('not measured');
   expect(container.textContent).not.toContain('not summed');
-  // Disk was measured; its sums stand and its graphic draws.
   const node = report.nodes[0];
   if (node === undefined) throw new Error('the join-miss fixture lists a node');
-  const diskRow = rows[2];
-  if (diskRow === undefined) throw new Error('the disk measured row renders');
-  expect(numbersOf(diskRow)).toBe(numbersLine(sumOf([node.disk]), formatBytes));
-  expect(fillWidthOf(diskRow)).toBe(sharePct(node.disk.inUse ?? 0, node.disk.allocatable));
+  const diskRow = rowByKey(container, 'disk');
+  const diskSum = sumOf([node.disk]);
+  expect(usageOf(diskRow)).toBe(usageLine(diskSum, formatBytes));
+  expect(tickLeftOf(diskRow)).toBe(sharePct(node.disk.inUse ?? 0, node.disk.allocatable));
 });
 
-test('a zero-capacity read keeps its zeros, draws nothing, and never a dash or unknown', () => {
+test('a zero-capacity read keeps its zeros, draws no tick or fill, and never a dash or unknown', () => {
   const report = matrixTopReport('top-zero-capacity');
   const node = report.nodes[0];
   if (node === undefined) throw new Error('the zero-capacity fixture lists a node');
-  render(<BucketBars report={report} />);
-  const rows = measuredRowElements();
+  const { container } = render(<BucketBars report={report} />);
+  const rows = rowElements(container);
+  const lines = [node.cpu, node.memory, node.disk];
+  const reqs = [report.total.cpuRequest, report.total.memRequest, report.total.diskRequest];
   const formats = [formatCpu, formatBytes, formatBytes] as const;
   for (const [index, row] of rows.entries()) {
+    const line = lines[index];
+    const req = reqs[index];
     const format = formats[index];
-    if (format === undefined) throw new Error('three resource rows');
-    const line = [node.cpu, node.memory, node.disk][index];
-    if (line === undefined) throw new Error('three wire lines');
-    expect(numbersOf(row)).toBe(numbersLine(sumOf([line]), format));
-    // A zero allocatable has no shares: no track, and the read's own zeros stay zeros.
-    expect(row.querySelector('.resource-measured-track')).toBeNull();
-    expect(fillWidthOf(row)).toBeNull();
-  }
-  expect(numbersOf(rows[2] as HTMLElement)).toBe(numbersLine(sumOf([node.disk]), formatBytes));
-  // No dash and no unknown anywhere in the numbers: a zero-capacity read's own zeros stand.
-  for (const row of rows) {
+    if (line === undefined || req === undefined || format === undefined) {
+      throw new Error('three wire lines');
+    }
+    const sum = sumOf([line]);
+    expect(usageOf(row)).toBe(usageLine(sum, format));
+    expect(numbersOf(row)).toBe(rightLine(req, sum, format));
+    expect(tickLeftOf(row)).toBeNull();
+    expect(diskFillWidthOf(row)).toBeNull();
+    expect(usageOf(row).includes('—')).toBe(false);
     expect(numbersOf(row).includes('—')).toBe(false);
     expect(numbersOf(row)).not.toContain('unknown');
     expect(numbersOf(row)).not.toContain('NaN');
-  }
-});
-
-test('no render draws the old white usage tick on any fixture', () => {
-  for (const report of [topReportOf(MEASURED), topReportOf(UNMEASURED), topReportOf(MIXED)]) {
-    const { container } = render(<BucketBars report={report} />);
-    expect(container.querySelector('[data-tick]')).toBeNull();
-    container.remove();
   }
 });
 
@@ -446,7 +394,6 @@ test('rendering owns a pack-fresh copy and leaves the report byte-identical', ()
   for (const report of [topReportOf(MEASURED), topReportOf(MIXED)]) {
     const before = structuredClone(report);
     const { container } = render(<BucketBars report={report} />);
-    expect(container.textContent).toContain('Requested by bucket');
     expect(container.textContent).not.toMatch(/\bapprafter\s/i);
     expect(report).toEqual(before);
     container.remove();
@@ -468,14 +415,8 @@ describe('bucket cues name platform and other without color, in both themes', ()
         '.resource-bar-seg[data-bucket="other"], .resource-legend-key[data-bucket="other"]::before, .resource-bar-breakdown li[data-bucket="other"]::before { background-color: var(--fg-faint); background-image: repeating-linear-gradient(',
       ),
     ).toBe(true);
-    // The measured graphic exists and paints its fill from a theme token in both themes.
-    expect(
-      flat.includes(
-        '.resource-measured-fill { position: absolute; inset: 0 auto 0 0; background: var(--accent); }',
-      ),
-    ).toBe(true);
-    // The ambiguous white usage tick is gone from the stylesheet too.
-    expect(flat.includes('.resource-bar-tick')).toBe(false);
+    expect(flat.includes('.resource-bar-tick {')).toBe(true);
+    expect(flat.includes('background: var(--fg);')).toBe(true);
   });
 
   test.each(['dark', 'light'] as const)('the %s theme keeps every cue visible', async (theme) => {
@@ -484,16 +425,16 @@ describe('bucket cues name platform and other without color, in both themes', ()
     const platform = props.get('--seg-platform');
     const holes = props.get('--surface-2');
     const other = props.get('--fg-faint');
-    const fill = props.get('--accent');
+    const tick = props.get('--fg');
     expect(platform).toBeDefined();
     expect(holes).toBeDefined();
     expect(other).toBeDefined();
-    expect(fill).toBeDefined();
+    expect(tick).toBeDefined();
     // Platform's dotted holes punch through its fill in this theme's own values.
     expect(platform).not.toBe(holes);
     // Platform's fill differs from Other's base, so stripe and dot never read as the same swatch.
     expect(platform).not.toBe(other);
-    // The measured fill reads against the track it shares with the dotted holes.
-    expect(fill).not.toBe(holes);
+    // The vertical in-use tick reads clearly against the track background.
+    expect(tick).not.toBe(holes);
   });
 });

@@ -171,44 +171,54 @@ fn the_paused_mark_hides_counts_and_unknown() {
 fn badge_reads_against_dark_and_light_panels() {
     let emblem = [0, 200, 60, 128];
     let base = BaseImage::new(1, 1, &emblem).expect("valid base");
-    let set = render(&base, &badge(None, true, false));
-    let icon = set.at(16).expect("16 rendered");
-    // 16 px, "?" only: plate at x 8..=14, y 6..=14; ink origin (10, 8).
-    let ink = px(icon.rgba(), 16, 11, 8);
-    let outline = px(icon.rgba(), 16, 8, 8);
-    let fill = px(icon.rgba(), 16, 9, 7);
-    assert_eq!(ink[3], 255);
-    assert_eq!(outline[3], 255);
-    assert_eq!(fill[3], 255);
+
+    // Unknown-only renders as an amber circular dot (no [?] glyph) at bottom-right.
+    let dot_set = render(&base, &badge(None, true, false));
+    let dot_icon = dot_set.at(16).expect("16 rendered");
+    // 16 px dot: 6×6 bounding box at (9, 9)..(15, 15); rounded corner stays transparent/emblem.
+    assert_eq!(px(dot_icon.rgba(), 16, 9, 9), emblem);
+    let dot_ring = px(dot_icon.rgba(), 16, 11, 9);
+    let dot_fill = px(dot_icon.rgba(), 16, 11, 11);
+    assert_eq!(dot_ring[3], 255);
+    assert_eq!(dot_fill[3], 255);
     for panel in [0u8, 255u8] {
-        let panelled = composite_over(icon.rgba(), panel);
-        let ink = luma(px(&panelled, 16, 11, 8));
-        let outline = luma(px(&panelled, 16, 8, 8));
-        let fill = luma(px(&panelled, 16, 9, 7));
-        assert!(ink >= 200, "glyph readable over panel {panel}: luma {ink}");
+        let panelled = composite_over(dot_icon.rgba(), panel);
+        let ring = luma(px(&panelled, 16, 11, 9));
+        let fill = luma(px(&panelled, 16, 11, 11));
+        assert!(fill >= 140, "amber dot visible over {panel}: luma {fill}");
+        assert!(ring <= 40, "dark dot ring over {panel}: luma {ring}");
         assert!(
-            outline >= 200,
-            "outline readable over panel {panel}: luma {outline}"
-        );
-        assert!(
-            fill <= 96,
-            "plate stays dark over panel {panel}: luma {fill}"
-        );
-        let glyph_over_plate = ink.abs_diff(fill);
-        assert!(
-            glyph_over_plate >= 120,
-            "glyph vs plate over {panel}: {glyph_over_plate}"
-        );
-        let outline_over_plate = outline.abs_diff(fill);
-        assert!(
-            outline_over_plate >= 120,
-            "outline vs plate over {panel}: {outline_over_plate}"
+            fill.abs_diff(ring) >= 120,
+            "dot vs ring contrast over {panel}: {}",
+            fill.abs_diff(ring)
         );
     }
+
+    // Known count pill (`1` in dark ink on bright mint-teal pill at (6, 6)..(15, 15)).
+    let count_set = render(&base, &badge(Some(BadgeCount::Exact(1)), false, false));
+    let count_icon = count_set.at(16).expect("16 rendered");
+    assert_eq!(px(count_icon.rgba(), 16, 6, 6), emblem);
+    let pill_ink = px(count_icon.rgba(), 16, 10, 8);
+    let pill_fill = px(count_icon.rgba(), 16, 9, 8);
+    let pill_ring = px(count_icon.rgba(), 16, 10, 6);
+    assert_eq!(pill_ink[3], 255);
+    assert_eq!(pill_fill[3], 255);
+    assert_eq!(pill_ring[3], 255);
+    for panel in [0u8, 255u8] {
+        let panelled = composite_over(count_icon.rgba(), panel);
+        let ink = luma(px(&panelled, 16, 10, 8));
+        let fill = luma(px(&panelled, 16, 9, 8));
+        assert!(
+            fill.abs_diff(ink) >= 120,
+            "pill ink vs fill over {panel}: {} vs {fill}",
+            ink
+        );
+    }
+
     // The emblem really composites — the panel shows through its 128 alpha —
     // while the badge above held its contrast on both panels.
-    let over_black = composite_over(icon.rgba(), 0);
-    let over_white = composite_over(icon.rgba(), 255);
+    let over_black = composite_over(dot_icon.rgba(), 0);
+    let over_white = composite_over(dot_icon.rgba(), 255);
     let emblem_black = px(&over_black, 16, 0, 0);
     let emblem_white = px(&over_white, 16, 0, 0);
     assert!(
@@ -223,15 +233,21 @@ fn nine_plus_query_fits_at_16px_without_clipping() {
     let base = BaseImage::new(1, 1, &emblem).expect("valid base");
     let set = render(&base, &badge(Some(BadgeCount::Many), true, false));
     let icon = set.at(16).expect("16 rendered");
-    // Plate 15×9 anchored at (0, 6): outline, ink and margin all inside.
-    assert!(
-        luma(px(icon.rgba(), 16, 0, 6)) >= 200,
-        "plate's outline drawn"
+    // Rounded 13×9 amber pill anchored at (2, 6): rounded corner stays emblem, ring & glyphs crisp.
+    assert_eq!(
+        px(icon.rgba(), 16, 2, 6),
+        emblem,
+        "rounded pill corner stays emblem"
     );
-    assert!(luma(px(icon.rgba(), 16, 11, 10)) >= 200, "? ink drawn");
+    assert!(luma(px(icon.rgba(), 16, 6, 6)) <= 40, "pill top ring drawn");
+    assert!(luma(px(icon.rgba(), 16, 6, 8)) <= 40, "9 ink drawn dark");
     assert!(
-        luma(px(icon.rgba(), 16, 12, 9)) >= 200,
-        "rightmost ink drawn"
+        luma(px(icon.rgba(), 16, 11, 10)) <= 40,
+        "rightmost + ink drawn dark"
+    );
+    assert!(
+        luma(px(icon.rgba(), 16, 9, 8)) >= 140,
+        "amber fill drawn behind glyphs"
     );
     assert_eq!(
         px(icon.rgba(), 16, 15, 15),
