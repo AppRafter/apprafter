@@ -18,6 +18,7 @@ import { SpinnerGapIcon } from '../../components/icons';
 import { PageHeader } from '../../components/PageHeader';
 import { CardRow } from '../../components/SettingRow';
 import { StatePanel } from '../../components/StatePanel';
+import { Tag } from '../../components/Tag';
 import type { ConditionView } from '../../ipc/generated/ConditionView';
 import type { HistoryEntry } from '../../ipc/generated/HistoryEntry';
 import type { LiveRead } from '../../ipc/generated/LiveRead';
@@ -107,30 +108,65 @@ function instantCell(raw: string | null, now: number): ReactNode {
 }
 
 function VersionCard({ stack }: { stack: PlatformDetail }) {
+  const current = reported(stack.view.versions.current);
+  const target = reported(stack.view.versions.target);
   return (
     <Card title="Version">
-      <CardRow label="Current version" value={reported(stack.view.versions.current)} />
-      <CardRow label="Target version" value={reported(stack.view.versions.target)} />
-      <CardRow label="Pin" value={pinText(stack.pin)} />
-      <CardRow label="Auto-upgrade" value={autoUpgradeText(stack.autoUpgrade)} />
-      <CardRow label="Tier" value={tierText(stack.tier)} />
+      <div className="platform-kpi-body">
+        <span className="platform-kpi-value" title={current}>
+          {current}
+        </span>
+        <span className="platform-kpi-sub">{`Target version: ${target}`}</span>
+        <div className="platform-kpi-tags">
+          <Tag variant="chip" mono>
+            {pinText(stack.pin)}
+          </Tag>
+        </div>
+      </div>
     </Card>
   );
 }
 
-function AvailabilityCard({ stack, now }: { stack: PlatformDetail; now: number }) {
-  const check = stack.view.versions.lastUpstreamCheck;
+function AvailabilityCard({ stack }: { stack: PlatformDetail }) {
+  const available = reported(stack.view.versions.available);
   return (
     <Card title="Availability">
-      <CardRow
-        label="Available version (reported)"
-        value={reported(stack.view.versions.available)}
-      />
-      <CardRow
-        label="Last upstream check"
-        value={check === null ? NOT_REPORTED : relativeAge(Date.parse(check), now)}
-        sub={check === null ? undefined : check}
-      />
+      <div className="platform-kpi-body">
+        <span className="platform-kpi-value" title={available}>
+          {available}
+        </span>
+        <span className="platform-kpi-sub">Available version (reported)</span>
+      </div>
+    </Card>
+  );
+}
+
+function ConditionSummaryCard({ stack }: { stack: PlatformDetail }) {
+  const total = stack.view.conditions.length;
+  const notCurrent = stack.view.conditions.filter((c) => c.notCurrent).length;
+  return (
+    <Card title="Condition count">
+      <div className="platform-kpi-body">
+        <span className="platform-kpi-value">{String(total)}</span>
+        <span className="platform-kpi-sub">
+          {total === 1 ? 'condition reported' : 'conditions reported'}
+        </span>
+        {notCurrent > 0 && <span className="platform-kpi-sub">{`${notCurrent} not current`}</span>}
+      </div>
+    </Card>
+  );
+}
+
+function UpstreamCheckCard({ stack, now }: { stack: PlatformDetail; now: number }) {
+  const check = stack.view.versions.lastUpstreamCheck;
+  return (
+    <Card title="Upstream check">
+      <div className="platform-kpi-body">
+        <span className="platform-kpi-value" title={check ?? undefined}>
+          {check === null ? NOT_REPORTED : relativeAge(Date.parse(check), now)}
+        </span>
+        {check !== null && <span className="platform-kpi-sub">{check}</span>}
+      </div>
     </Card>
   );
 }
@@ -141,6 +177,8 @@ function DefaultsCard({ stack }: { stack: PlatformDetail }) {
       <CardRow label="Autoscaling" value={stack.defaults.autoscale ?? 'Full (default)'} />
       <CardRow label="Default environment" value={stack.defaults.defaultEnvironment ?? 'Unset'} />
       <CardRow label="Channel" value={reported(stack.channel)} />
+      <CardRow label="Auto-upgrade" value={autoUpgradeText(stack.autoUpgrade)} />
+      <CardRow label="Tier" value={tierText(stack.tier)} />
     </Card>
   );
 }
@@ -149,43 +187,40 @@ function ConditionsCard({ stack, now }: { stack: PlatformDetail; now: number }) 
   const conditions = stack.view.conditions;
   return (
     <Card title="Conditions" note="Not current: left on the stack by a newer release">
-      <div className="data-table-scroll">
-        <table className="data-table platform-table" aria-label="Conditions">
-          <thead>
-            <tr>
-              <th scope="col">Condition</th>
-              <th scope="col">Status</th>
-              <th scope="col">Reason</th>
-              <th scope="col">Message</th>
-              <th scope="col">Meaning</th>
-              <th scope="col">Last transition</th>
-            </tr>
-          </thead>
-          <tbody>
-            {conditions.length === 0 ? (
-              // An empty conditions list says so in the table's own columns; bare headers
-              // would read as a broken table, not as an honest absence.
-              <EmptyRow span={6} text="No conditions were carried in this report." />
-            ) : (
-              conditions.map((condition: ConditionView) => (
-                <tr key={condition.type}>
-                  <td>
+      {conditions.length === 0 ? (
+        <p className="platform-empty">No conditions were carried in this report.</p>
+      ) : (
+        <ul className="platform-conditions-list" aria-label="Conditions">
+          {conditions.map((condition: ConditionView) => {
+            const transitionText = instantCell(condition.lastTransition, now);
+            return (
+              <li key={condition.type} className="platform-condition-item">
+                <div className="platform-condition-head">
+                  <span className="platform-condition-type">
                     {condition.type}
                     {condition.notCurrent && (
                       <span className="platform-not-current">Not current</span>
                     )}
-                  </td>
-                  <td>{condition.status}</td>
-                  <td>{condition.reason}</td>
-                  <td>{condition.message}</td>
-                  <td>{polarityText(condition.polarity)}</td>
-                  <td>{instantCell(condition.lastTransition, now)}</td>
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
+                  </span>
+                  <Tag variant="chip" mono>
+                    {condition.status}
+                  </Tag>
+                </div>
+                <span className="platform-condition-reason" title={condition.reason}>
+                  {condition.reason}
+                </span>
+                <p className="platform-condition-msg" title={condition.message}>
+                  {condition.message}
+                </p>
+                <div className="platform-condition-meta">
+                  <span>{polarityText(condition.polarity)}</span>
+                  <span title={condition.lastTransition ?? undefined}>{transitionText}</span>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
     </Card>
   );
 }
@@ -202,7 +237,12 @@ function ComponentsCard({ stack }: { stack: PlatformDetail }) {
   return (
     <Card title="Components" note={note}>
       <div className="data-table-scroll">
-        <table className="data-table platform-table" aria-label="Components">
+        <table className="data-table platform-table-compact" aria-label="Components">
+          <colgroup>
+            <col />
+            <col style={{ width: '140px' }} />
+            <col style={{ width: '170px' }} />
+          </colgroup>
           <thead>
             <tr>
               <th scope="col">Component</th>
@@ -217,13 +257,25 @@ function ComponentsCard({ stack }: { stack: PlatformDetail }) {
                 text="No components were reported: the operator named no versions and no overrides are held."
               />
             ) : (
-              rows.map((row) => (
-                <tr key={row.name}>
-                  <td>{row.name}</td>
-                  <td>{reported(row.version)}</td>
-                  <td>{pinText(row.frozenAt)}</td>
-                </tr>
-              ))
+              rows.map((row) => {
+                const version = reported(row.version);
+                const pin = pinText(row.frozenAt);
+                return (
+                  <tr key={row.name}>
+                    <td title={row.name}>{row.name}</td>
+                    <td title={version}>{version}</td>
+                    <td title={pin}>
+                      {row.frozenAt === null ? (
+                        pin
+                      ) : (
+                        <Tag variant="chip" mono>
+                          {pin}
+                        </Tag>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })
             )}
           </tbody>
         </table>
@@ -239,7 +291,12 @@ function HistoryCard({ stack, now }: { stack: PlatformDetail; now: number }) {
   return (
     <Card title="History">
       <div className="data-table-scroll">
-        <table className="data-table platform-table" aria-label="History">
+        <table className="data-table platform-table-compact" aria-label="History">
+          <colgroup>
+            <col style={{ width: '110px' }} />
+            <col />
+            <col style={{ width: '116px' }} />
+          </colgroup>
           <thead>
             <tr>
               <th scope="col">Version</th>
@@ -253,13 +310,20 @@ function HistoryCard({ stack, now }: { stack: PlatformDetail; now: number }) {
               // which bare headers would leave for the operator to guess at.
               <EmptyRow span={3} text="No history was carried in this report." />
             ) : (
-              shown.map((entry: HistoryEntry) => (
-                <tr key={`${entry.version}-${entry.appliedAt ?? 'none'}`}>
-                  <td>{entry.version}</td>
-                  <td>{instantCell(entry.appliedAt, now)}</td>
-                  <td>{entry.outcome}</td>
-                </tr>
-              ))
+              shown.map((entry: HistoryEntry) => {
+                const appliedText = instantCell(entry.appliedAt, now);
+                return (
+                  <tr key={`${entry.version}-${entry.appliedAt ?? 'none'}`}>
+                    <td title={entry.version}>{entry.version}</td>
+                    <td title={entry.appliedAt ?? undefined}>{appliedText}</td>
+                    <td title={entry.outcome}>
+                      <Tag variant="chip" mono>
+                        {entry.outcome}
+                      </Tag>
+                    </td>
+                  </tr>
+                );
+              })
             )}
           </tbody>
         </table>
@@ -271,18 +335,22 @@ function HistoryCard({ stack, now }: { stack: PlatformDetail; now: number }) {
 
 function Facts({ stack, now }: { stack: PlatformDetail; now: number }) {
   return (
-    <div className="platform-grid">
-      <VersionCard stack={stack} />
-      <AvailabilityCard stack={stack} now={now} />
-      <DefaultsCard stack={stack} />
-      <div className="platform-wide">
-        <ConditionsCard stack={stack} now={now} />
+    <div className="platform-layout">
+      <div className="platform-kpi-strip">
+        <VersionCard stack={stack} />
+        <AvailabilityCard stack={stack} />
+        <ConditionSummaryCard stack={stack} />
+        <UpstreamCheckCard stack={stack} now={now} />
       </div>
-      <div className="platform-wide">
-        <ComponentsCard stack={stack} />
-      </div>
-      <div className="platform-wide">
-        <HistoryCard stack={stack} now={now} />
+      <div className="platform-main-split">
+        <div className="platform-main-col">
+          <ComponentsCard stack={stack} />
+          <HistoryCard stack={stack} now={now} />
+        </div>
+        <div className="platform-side-col">
+          <DefaultsCard stack={stack} />
+          <ConditionsCard stack={stack} now={now} />
+        </div>
       </div>
     </div>
   );

@@ -51,7 +51,7 @@ export function ShellInboxBell({
   readonly onOpen: () => void;
 }) {
   return (
-    <span inert={inert || undefined}>
+    <span className="inbox-bell-slot" inert={inert || undefined}>
       <InboxBell unlocked unreadCount={count} onOpen={onOpen} />
     </span>
   );

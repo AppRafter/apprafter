@@ -378,13 +378,14 @@ describe('OverviewScreen', () => {
     expect(view.container.textContent ?? '').toContain(detail);
   });
 
-  test('a working backup shows its verdict and its raw last success', () => {
+  test('a working backup shows its verdict and its relative last success with full instant tooltip', () => {
     const { view } = renderScreen({
       statusRead: { status: 'ready', value: statusReadOf('status-backup-working') },
     });
     const card = cardOf('Backups');
     expect(within(card).getByText('Working')).toBeDefined();
-    expect(within(card).getByText('2023-11-14T19:13:20Z · 3 h ago')).toBeDefined();
+    const age = within(card).getByText('3 h ago');
+    expect(age.getAttribute('title')).toBe('2023-11-14T19:13:20Z');
     expect((view.container.textContent ?? '').includes('Last success')).toBe(true);
   });
 
@@ -396,7 +397,8 @@ describe('OverviewScreen', () => {
     expect(card.querySelector('.pill')?.getAttribute('data-tone')).toBe('err');
     expect(within(card).getByText('Failing')).toBeDefined();
     expect(within(card).getByText('RunnerOOMKilled')).toBeDefined();
-    expect(within(card).getByText('2023-11-14T19:13:20Z · 3 h ago')).toBeDefined();
+    const since = within(card).getByText('3 h ago');
+    expect(since.getAttribute('title')).toBe('2023-11-14T19:13:20Z');
     expect(within(card).getByText('Retention needs attention')).toBeDefined();
     expect(within(card).getByText(/PruneFailed/)).toBeDefined();
     expect(within(card).getByText(/the last prune failed/)).toBeDefined();
@@ -566,7 +568,7 @@ describe('OverviewScreen', () => {
     pending.view.unmount();
   });
 
-  test('a measured top draws its buckets including Other, and the node cells show raw numbers', () => {
+  test('a measured top draws its buckets including Other, and the node cells show compact numbers with full title', () => {
     const { view } = renderScreen({
       statusRead: { status: 'ready', value: statusReadOf('status-healthy') },
       topRead: { status: 'ready', value: topReadOf('top-measured-with-other') },
@@ -581,10 +583,14 @@ describe('OverviewScreen', () => {
       'solo-1',
       'Unknown',
       'Ready',
-      'capacity 2 cores · requested 0.425 cores · in use 0.413 cores',
-      'capacity 3.73 GiB · requested 736 MiB · in use 1.2 GiB',
-      'capacity 38.71 GiB · requested 0 B · in use 10.77 GiB',
+      '0.413 cores / 2 cores · req 0.425 cores',
+      '1.2 GiB / 3.73 GiB · req 736 MiB',
+      '10.77 GiB / 38.71 GiB · req 0 B',
     ]);
+    const cpuTitle = within(table).getByText('0.413 cores / 2 cores').closest('.overview-resource');
+    expect(cpuTitle?.getAttribute('title')).toBe(
+      'capacity 2 cores · requested 0.425 cores · in use 0.413 cores',
+    );
   });
 
   test('an unmeasured top shows dashes, keeps its absence reasons outside the node scroll, and a known zero stays zero', () => {
@@ -593,8 +599,8 @@ describe('OverviewScreen', () => {
       topRead: { status: 'ready', value: topReadOf('top-unmeasured-with-other') },
     });
     const text = view.container.textContent ?? '';
-    expect(text).toContain('capacity 2 cores · requested 0.425 cores · in use —');
-    expect(text).toContain('requested 0 B · in use —');
+    expect(text).toContain('— / 2 cores · req 0.425 cores');
+    expect(text).toContain('— / 38.71 GiB · req 0 B');
     // Scope to the Nodes table's own scroll: the Reported conditions table scrolls too.
     const scroll =
       screen.queryByRole('table', { name: 'Nodes' })?.closest('.data-table-scroll') ?? null;
@@ -607,7 +613,8 @@ describe('OverviewScreen', () => {
     expect(noteText.split('could not find the requested resource')).toHaveLength(3);
   });
 
-  test('no-nodes and no-node-list stay two distinct successful absences with no manufactured rows', () => {
+  test('no-nodes and no-node-list stay two distinct successful absences with no manufactured rows', async () => {
+    const user = userEvent.setup();
     const noNodes = renderScreen({
       statusRead: { status: 'ready', value: statusReadOf('status-healthy') },
       topRead: { status: 'ready', value: topReadOf('top-no-nodes') },
@@ -615,8 +622,11 @@ describe('OverviewScreen', () => {
     const noNodesText = noNodes.view.container.textContent ?? '';
     expect(noNodesText.includes('No nodes in this cluster')).toBe(true);
     expect(noNodes.view.container.querySelector('.resource-bars')).toBeNull();
-    // B78 keeps the primary's own Reported conditions table; only the Nodes table is absent.
+    // B78 keeps the primary's own Reported conditions card; on healthy it starts collapsed and expands on summary click.
     expect(screen.queryByRole('table', { name: 'Nodes' })).toBeNull();
+    const condCard = cardOf('Reported conditions');
+    expect(condCard.querySelector('details')?.open).toBe(false);
+    await user.click(within(condCard).getByText('Details'));
     expect(screen.getByRole('table', { name: 'Reported conditions' })).toBeDefined();
     noNodes.view.unmount();
 
@@ -628,9 +638,8 @@ describe('OverviewScreen', () => {
     expect(noListText.includes('No node list in this read')).toBe(true);
     expect(noListText.includes('No nodes in this cluster')).toBe(false);
     expect(noList.view.container.querySelector('.resource-bars')).toBeNull();
-    // B78 keeps the primary's own Reported conditions table; only the Nodes table is absent.
     expect(screen.queryByRole('table', { name: 'Nodes' })).toBeNull();
-    expect(screen.getByRole('table', { name: 'Reported conditions' })).toBeDefined();
+    expect(cardOf('Reported conditions')).toBeDefined();
   });
 
   test('ready, cordoned and machine facts are direct, and the CPU numbers pass through unmodified', () => {
@@ -643,9 +652,9 @@ describe('OverviewScreen', () => {
       'solo-1',
       'Unknown',
       'NotReady · cordoned',
-      'capacity 2 cores · requested 0.4 cores · in use 0.413 cores',
-      'capacity 3.73 GiB · requested 704 MiB · in use 1.2 GiB',
-      'capacity 38.71 GiB · requested 0 B · in use 10.77 GiB',
+      '0.413 cores / 2 cores · req 0.4 cores',
+      '1.2 GiB / 3.73 GiB · req 704 MiB',
+      '10.77 GiB / 38.71 GiB · req 0 B',
     ]);
     expect(view.container.querySelector('.overview-node-notes')).toBeNull();
   });
@@ -752,17 +761,17 @@ describe('OverviewScreen', () => {
       'solo-1',
       'Unknown',
       'Ready',
-      'capacity 2 cores · requested 0.4 cores · in use 0.413 cores',
-      'capacity 3.73 GiB · requested 704 MiB · in use 1.2 GiB',
-      'capacity 38.71 GiB · requested 0 B · in use 10.77 GiB',
+      '0.413 cores / 2 cores · req 0.4 cores',
+      '1.2 GiB / 3.73 GiB · req 704 MiB',
+      '10.77 GiB / 38.71 GiB · req 0 B',
     ]);
     expect(rowCells(table, 2)).toEqual([
       'solo-2',
       'Unknown',
       'Ready',
-      'capacity 2 cores · requested 0 cores · in use —',
-      'capacity 3.73 GiB · requested 0 B · in use —',
-      'capacity 38.71 GiB · requested 0 B · in use 19.56 GiB',
+      '— / 2 cores · req 0 cores',
+      '— / 3.73 GiB · req 0 B',
+      '19.56 GiB / 38.71 GiB · req 0 B',
     ]);
     // The shared totals and buckets stay the read's own numbers, known zeros included.
     const text = view.container.textContent ?? '';
@@ -789,9 +798,9 @@ describe('OverviewScreen', () => {
       'solo-1',
       'Unknown',
       'Ready',
-      'capacity 2 cores · requested 0.4 cores · in use —',
-      'capacity 3.73 GiB · requested 704 MiB · in use —',
-      'capacity 38.71 GiB · requested 0 B · in use 10.77 GiB',
+      '— / 2 cores · req 0.4 cores',
+      '— / 3.73 GiB · req 704 MiB',
+      '10.77 GiB / 38.71 GiB · req 0 B',
     ]);
     // The read names no absence reason, so none is written: the dashes stay bare.
     expect(view.container.querySelector('.overview-node-notes')).toBeNull();
@@ -817,9 +826,9 @@ describe('OverviewScreen', () => {
       'solo-1',
       'Unknown',
       'Ready',
-      'capacity 0 cores · requested 0 cores · in use 0 cores',
-      'capacity 0 B · requested 0 B · in use 0 B',
-      'capacity 0 B · requested 0 B · in use 10.77 GiB',
+      '0 cores / 0 cores · req 0 cores',
+      '0 B / 0 B · req 0 B',
+      '10.77 GiB / 0 B · req 0 B',
     ]);
     expect((table.textContent ?? '').includes('—')).toBe(false);
     const text = view.container.textContent ?? '';
@@ -887,14 +896,14 @@ describe('OverviewScreen', () => {
       'solo-1',
       'cx22',
       'Ready',
-      'capacity 2 cores · requested 0.425 cores · in use 0.413 cores',
-      'capacity 3.73 GiB · requested 736 MiB · in use 1.2 GiB',
-      'capacity 38.71 GiB · requested 0 B · in use 10.77 GiB',
+      '0.413 cores / 2 cores · req 0.425 cores',
+      '1.2 GiB / 3.73 GiB · req 736 MiB',
+      '10.77 GiB / 38.71 GiB · req 0 B',
     ]);
     expect(view.container.textContent ?? '').toContain('cx22');
   });
 
-  test('a node name becomes an action only when the host gives one, and names its own node', async () => {
+  test('a node name becomes an action only when the host gives one, and clicking anywhere on a row opens that node', async () => {
     const inert = renderScreen({
       statusRead: { status: 'ready', value: statusReadOf('status-healthy') },
       topRead: { status: 'ready', value: topReadOf('top-measured-with-other') },
@@ -912,11 +921,19 @@ describe('OverviewScreen', () => {
     const table = screen.getByRole('table', { name: 'Nodes' });
     expect(within(table).getByRole('button', { name: 'solo-1' })).toBeDefined();
     expect(within(table).getByRole('button', { name: 'solo-2' })).toBeDefined();
-    // The non-first node is chosen by its own name, not by row position.
+    // Clicking the button or any non-button cell in the row opens that exact node once.
     const user = userEvent.setup();
     await user.click(within(table).getByRole('button', { name: 'solo-2' }));
     expect(onOpenNode).toHaveBeenCalledTimes(1);
     expect(onOpenNode).toHaveBeenCalledWith('solo-2');
+
+    const solo1Row = within(table)
+      .getByRole('button', { name: 'solo-1' })
+      .closest('tr') as HTMLElement;
+    expect(solo1Row.hasAttribute('data-clickable')).toBe(true);
+    await user.click(within(solo1Row).getAllByRole('cell')[2] as HTMLElement);
+    expect(onOpenNode).toHaveBeenCalledTimes(2);
+    expect(onOpenNode).toHaveBeenLastCalledWith('solo-1');
   });
 
   test('the platform card carries the report’s own facts and never a route of its own', () => {

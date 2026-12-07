@@ -200,25 +200,32 @@ describe('PlatformScreen', () => {
       status: 'ready',
       value: platformReadOf('platform-rich'),
     });
-    expect(cardLabelsOf('Version')).toEqual([
-      'Current version',
-      'Target version',
-      'Pin',
+    const versionCard = cardOf('Version');
+    expect(within(versionCard).getByText('1.4.2')).toBeDefined();
+    expect(within(versionCard).getByText('Target version: 1.4.2')).toBeDefined();
+    expect(within(versionCard).getByText('Frozen at 1.4.2')).toBeDefined();
+
+    const availabilityCard = cardOf('Availability');
+    expect(within(availabilityCard).getByText('1.5.0')).toBeDefined();
+    expect(within(availabilityCard).getByText('Available version (reported)')).toBeDefined();
+
+    const checkCard = cardOf('Upstream check');
+    expect(within(checkCard).getByText('3 h ago')).toBeDefined();
+    expect(within(checkCard).getByText('2023-11-14T19:13:20Z')).toBeDefined();
+
+    expect(cardLabelsOf('Defaults')).toEqual([
+      'Autoscaling',
+      'Default environment',
+      'Channel',
       'Auto-upgrade',
       'Tier',
     ]);
-    expect(rowValueOf('Current version')).toBe('1.4.2');
-    expect(rowValueOf('Target version')).toBe('1.4.2');
-    expect(rowValueOf('Pin')).toBe('Frozen at 1.4.2');
-    expect(rowValueOf('Auto-upgrade')).toBe('On');
-    expect(rowValueOf('Tier')).toBe('1');
-    expect(rowValueOf('Available version (reported)')).toBe('1.5.0');
-    expect(rowValueOf('Last upstream check')).toBe('3 h ago');
-    expect(screen.getByText('2023-11-14T19:13:20Z')).toBeDefined();
-    expect(cardLabelsOf('Defaults')).toEqual(['Autoscaling', 'Default environment', 'Channel']);
     expect(rowValueOf('Autoscaling')).toBe('up-only');
     expect(rowValueOf('Default environment')).toBe('prod');
     expect(rowValueOf('Channel')).toBe('stable');
+    expect(rowValueOf('Auto-upgrade')).toBe('On');
+    expect(rowValueOf('Tier')).toBe('1');
+
     const shown = view.container.textContent ?? '';
     expect(shown).not.toMatch(/newest/i);
     expect(shown).not.toMatch(/upgrade available/i);
@@ -230,15 +237,16 @@ describe('PlatformScreen', () => {
       status: 'ready',
       value: platformReadOf('platform-stack'),
     });
-    expect(rowValueOf('Current version')).toBe('1.4.2');
-    expect(rowValueOf('Target version')).toBe('1.4.2');
-    expect(rowValueOf('Pin')).toBe('Unpinned');
+    const versionCard = cardOf('Version');
+    expect(within(versionCard).getByText('1.4.2')).toBeDefined();
+    expect(within(versionCard).getByText('Target version: 1.4.2')).toBeDefined();
+    expect(within(versionCard).getByText('Unpinned')).toBeDefined();
     expect(rowValueOf('Auto-upgrade')).toBe('Off');
-    expect(rowValueOf('Available version (reported)')).toBe('1.4.2');
-    expect(cardLabelsOf('Availability')).toEqual([
-      'Available version (reported)',
-      'Last upstream check',
-    ]);
+
+    const availabilityCard = cardOf('Availability');
+    expect(within(availabilityCard).getByText('1.4.2')).toBeDefined();
+    expect(within(availabilityCard).getByText('Available version (reported)')).toBeDefined();
+
     const shown = view.container.textContent ?? '';
     expect(shown).not.toMatch(/newest/i);
     expect(shown).not.toMatch(/upgrade available/i);
@@ -250,52 +258,15 @@ describe('PlatformScreen', () => {
       status: 'ready',
       value: platformReadOf('platform-rich'),
     }).view;
-    const table = screen.getByRole('table', { name: 'Conditions' });
-    expect(within(table).getAllByRole('row')).toHaveLength(6);
-    expect(
-      within(table)
-        .getAllByRole('columnheader')
-        .map((header) => header.textContent),
-    ).toEqual(['Condition', 'Status', 'Reason', 'Message', 'Meaning', 'Last transition']);
-    expect(rowCells(table, 1)).toEqual([
-      'Ready',
-      'False',
-      'Degraded',
-      'the platform Application is Degraded',
-      'Positive',
-      '2023-11-14T19:13:20Z · 3 h ago',
-    ]);
-    expect(rowCells(table, 2)).toEqual([
-      'Synced',
-      'True',
-      'Synced',
-      'the platform Application is Synced',
-      'Positive',
-      '2023-11-11T22:13:20Z · 3 d ago',
-    ]);
-    expect(rowCells(table, 3)).toEqual([
-      'UpgradeAvailable',
-      'False',
-      'UpToDate',
-      'no newer release on channel stable',
-      'Reported elsewhere',
-      '2023-11-14T19:13:20Z · 3 h ago',
-    ]);
-    expect(rowCells(table, 4)).toEqual([
-      'ReconcileStalled',
-      'True',
-      'DeadlineExceeded',
-      'the last reconcile hit its deadline',
-      'Negative',
-      '2023-11-14T19:13:20Z · 3 h ago',
-    ]);
-    expect(rowCells(table, 5)).toEqual([
-      'FutureSignal',
-      'False',
-      'Quiet',
-      'no signal',
-      'Unknown',
-      '2023-11-14T19:13:20Z · 3 h ago',
+    const list = screen.getByRole('list', { name: 'Conditions' });
+    const items = within(list).getAllByRole('listitem');
+    expect(items).toHaveLength(5);
+    expect(items.map((el) => el.textContent ?? '')).toEqual([
+      'ReadyFalseDegradedthe platform Application is DegradedPositive2023-11-14T19:13:20Z · 3 h ago',
+      'SyncedTrueSyncedthe platform Application is SyncedPositive2023-11-11T22:13:20Z · 3 d ago',
+      'UpgradeAvailableFalseUpToDateno newer release on channel stableReported elsewhere2023-11-14T19:13:20Z · 3 h ago',
+      'ReconcileStalledTrueDeadlineExceededthe last reconcile hit its deadlineNegative2023-11-14T19:13:20Z · 3 h ago',
+      'FutureSignalFalseQuietno signalUnknown2023-11-14T19:13:20Z · 3 h ago',
     ]);
     expect(screen.queryByText('Not current')).toBeNull();
     expect(container.querySelectorAll(VERDICT_TONES)).toHaveLength(0);
@@ -306,56 +277,17 @@ describe('PlatformScreen', () => {
       status: 'ready',
       value: platformReadOf('platform-legacy-rollback'),
     }).view;
-    const table = screen.getByRole('table', { name: 'Conditions' });
-    expect(within(table).getAllByRole('row')).toHaveLength(7);
-    expect(within(table).getAllByText('Not current')).toHaveLength(3);
-    expect(rowCells(table, 1)).toEqual([
-      'Ready',
-      'True',
-      'Healthy',
-      'the platform Application is Healthy',
-      'Positive',
-      '2023-11-11T22:13:20Z · 3 d ago',
-    ]);
-    expect(rowCells(table, 2)).toEqual([
-      'Synced',
-      'True',
-      'Synced',
-      'the platform Application is Synced',
-      'Positive',
-      '2023-11-11T22:13:20Z · 3 d ago',
-    ]);
-    expect(rowCells(table, 3)).toEqual([
-      'UpgradeAvailable',
-      'False',
-      'UpToDate',
-      'no newer release on channel stable',
-      'Reported elsewhere',
-      '2023-11-14T19:13:20Z · 3 h ago',
-    ]);
-    expect(rowCells(table, 4)).toEqual([
-      'BackupHealthyNot current',
-      'False',
-      'RunnerOOMKilled',
-      'the backup runner was killed at its memory limit',
-      'Reported elsewhere',
-      '2023-11-14T19:13:20Z · 3 h ago',
-    ]);
-    expect(rowCells(table, 5)).toEqual([
-      'BackupRetentionNot current',
-      'False',
-      'PruneFailed',
-      'the last prune failed',
-      'Reported elsewhere',
-      '2023-11-05T22:13:20Z · 9 d ago',
-    ]);
-    expect(rowCells(table, 6)).toEqual([
-      'ReconcileStalledNot current',
-      'True',
-      'DeadlineExceeded',
-      'the last reconcile hit its deadline',
-      'Negative',
-      '2023-11-14T19:13:20Z · 3 h ago',
+    const list = screen.getByRole('list', { name: 'Conditions' });
+    const items = within(list).getAllByRole('listitem');
+    expect(items).toHaveLength(6);
+    expect(within(list).getAllByText('Not current')).toHaveLength(3);
+    expect(items.map((el) => el.textContent ?? '')).toEqual([
+      'ReadyTrueHealthythe platform Application is HealthyPositive2023-11-11T22:13:20Z · 3 d ago',
+      'SyncedTrueSyncedthe platform Application is SyncedPositive2023-11-11T22:13:20Z · 3 d ago',
+      'UpgradeAvailableFalseUpToDateno newer release on channel stableReported elsewhere2023-11-14T19:13:20Z · 3 h ago',
+      'BackupHealthyNot currentFalseRunnerOOMKilledthe backup runner was killed at its memory limitReported elsewhere2023-11-14T19:13:20Z · 3 h ago',
+      'BackupRetentionNot currentFalsePruneFailedthe last prune failedReported elsewhere2023-11-05T22:13:20Z · 9 d ago',
+      'ReconcileStalledNot currentTrueDeadlineExceededthe last reconcile hit its deadlineNegative2023-11-14T19:13:20Z · 3 h ago',
     ]);
     expect(container.querySelectorAll(VERDICT_TONES)).toHaveLength(0);
   });
@@ -371,6 +303,12 @@ describe('PlatformScreen', () => {
     expect(within(table).getAllByRole('row')).toHaveLength(3);
     expect(rowCells(table, 1)).toEqual(['ingress', '1.11.2', 'Frozen at 1.4.2']);
     expect(rowCells(table, 2)).toEqual(['postgres', '16.2', 'Unpinned']);
+    const firstRowCells = within(within(table).getAllByRole('row')[1] as HTMLElement).getAllByRole(
+      'cell',
+    );
+    expect(firstRowCells[0]?.getAttribute('title')).toBe('ingress');
+    expect(firstRowCells[1]?.getAttribute('title')).toBe('1.11.2');
+    expect(firstRowCells[2]?.getAttribute('title')).toBe('Frozen at 1.4.2');
     expect(within(table).queryByText('Health')).toBeNull();
     expect(within(table).queryByText('Not reported by the operator')).toBeNull();
   });
@@ -391,7 +329,7 @@ describe('PlatformScreen', () => {
     expect(rowValueOf('Channel')).toBe('stable');
   });
 
-  test('an empty conditions list says so in its own table, never as bare headers', () => {
+  test('an empty conditions list says so honestly with zero verdict tones', () => {
     const { view } = renderScreen({
       status: 'ready',
       value: variantOf('platform-stack', (stack) => ({
@@ -399,10 +337,10 @@ describe('PlatformScreen', () => {
         view: { ...stack.view, conditions: [] },
       })),
     });
-    const table = screen.getByRole('table', { name: 'Conditions' });
-    expect(within(table).getAllByRole('row')).toHaveLength(2);
-    expect(within(table).getByText('No conditions were carried in this report.')).toBeDefined();
-    expect(within(table).queryByText('Ready')).toBeNull();
+    const card = cardOf('Conditions');
+    expect(within(card).getByText('No conditions were carried in this report.')).toBeDefined();
+    expect(within(card).queryByRole('list', { name: 'Conditions' })).toBeNull();
+    expect(within(card).queryByText('Ready')).toBeNull();
     expect(view.container.querySelectorAll(VERDICT_TONES)).toHaveLength(0);
   });
 
@@ -464,7 +402,7 @@ describe('PlatformScreen', () => {
       />,
     );
     expect(screen.getByText('2023-11-14T19:13:20Z · 3 h ago')).toBeDefined();
-    expect(rowValueOf('Last upstream check')).toBe('3 h ago');
+    expect(within(cardOf('Upstream check')).getByText('3 h ago')).toBeDefined();
     view.rerender(
       <PlatformScreen
         target={pack.target}
@@ -475,7 +413,7 @@ describe('PlatformScreen', () => {
       />,
     );
     expect(screen.getByText('2023-11-14T19:13:20Z · 2 d ago')).toBeDefined();
-    expect(rowValueOf('Last upstream check')).toBe('2 d ago');
+    expect(within(cardOf('Upstream check')).getByText('2 d ago')).toBeDefined();
     // The two carried conditions and the 1.4.2 history entry share one instant.
     expect(screen.getAllByText('2023-11-11T22:13:20Z · 5 d ago')).toHaveLength(3);
     expect(screen.queryByText('3 h ago')).toBeNull();

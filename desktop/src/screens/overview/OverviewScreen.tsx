@@ -16,7 +16,7 @@
 // no effect and no transport; its one local state is expanding the capped attention list,
 // which makes no call. The optional `liveControl` is a header slot the host injects; its
 // absence invents no Live state.
-import type { ReactNode } from 'react';
+import type { MouseEvent, ReactNode } from 'react';
 import { useState } from 'react';
 import { BucketBars } from '../../components/BucketBars';
 import { Button } from '../../components/Button';
@@ -24,7 +24,6 @@ import { Card } from '../../components/Card';
 import { SpinnerGapIcon } from '../../components/icons';
 import { PageHeader } from '../../components/PageHeader';
 import { formatBytes, formatCpu } from '../../components/resourceQuantity';
-import { CardRow } from '../../components/SettingRow';
 import { StatePanel } from '../../components/StatePanel';
 import { StatusPill } from '../../components/StatusPill';
 import type { Tone } from '../../components/tone';
@@ -235,7 +234,7 @@ function TopLocal({ view }: { view: TopView }): ReactNode {
   return <LocalState>{text}</LocalState>;
 }
 
-function HealthCard({ health }: { health: Health }) {
+function HealthCard({ health, nodeDiskPressure }: { health: Health; nodeDiskPressure: boolean }) {
   return (
     <Card title="Health">
       <div className="overview-health">
@@ -243,6 +242,7 @@ function HealthCard({ health }: { health: Health }) {
           {HEALTH_TEXT[health]}
         </StatusPill>
         <span className="overview-health-note">The read’s own verdict, carried unchanged</span>
+        {nodeDiskPressure && <span className="overview-kpi-warn">Node disk pressure reported</span>}
       </div>
     </Card>
   );
@@ -343,18 +343,18 @@ function ApprovalsCard({
   }
   const waiting = plans.value.plans;
   const note = approvals === null ? '?' : String(approvals);
-  if (waiting.length === 0) {
-    // Known zero: the plans were read and none are waiting. No banner.
-    return (
-      <Card title="Approvals" note={note}>
-        <LocalState>No plans are waiting for a decision</LocalState>
-      </Card>
-    );
-  }
-  // The waiting plans' own details lead the page in the banner; the card keeps the count.
   return (
     <Card title="Approvals" note={note}>
-      <LocalState>{`${approvals ?? '?'} waiting for a decision`}</LocalState>
+      <div className="overview-kpi-body">
+        <span className="overview-kpi-value" data-tone={waiting.length > 0 ? 'warn' : undefined}>
+          {note}
+        </span>
+        <span className="overview-kpi-meta">
+          {waiting.length === 0
+            ? 'No plans are waiting for a decision'
+            : `${approvals ?? '?'} waiting for a decision`}
+        </span>
+      </div>
     </Card>
   );
 }
@@ -380,61 +380,97 @@ function PlatformCard({
     if (stack === null) {
       body = <LocalState>No platform stack in this read: nothing is inferred here</LocalState>;
     } else {
+      const current = stack.versions.current ?? NOT_REPORTED;
+      const target = stack.versions.target ?? NOT_REPORTED;
       body = (
-        <>
-          <CardRow label="Current version" value={stack.versions.current ?? NOT_REPORTED} />
-          <CardRow label="Target version" value={stack.versions.target ?? NOT_REPORTED} />
-          {summary.upgradeAvailable !== null && (
-            <CardRow label="Upgrade available (reported)" value={summary.upgradeAvailable} />
-          )}
-        </>
+        <div className="overview-kpi-body">
+          <span className="overview-kpi-value" title={current}>
+            {current}
+          </span>
+          <div className="overview-kpi-meta">
+            <span className="overview-kpi-line">
+              <span>Current version</span>
+              <span>{current}</span>
+            </span>
+            <span className="overview-kpi-line">
+              <span>Target version</span>
+              <span>{target}</span>
+            </span>
+            {summary.upgradeAvailable !== null && (
+              <span className="overview-kpi-line">
+                <span className="overview-kpi-accent">Upgrade available (reported)</span>
+                <span className="overview-kpi-accent">{summary.upgradeAvailable}</span>
+              </span>
+            )}
+          </div>
+        </div>
       );
     }
   }
   return <Card title="Platform">{body}</Card>;
 }
 
-/** The backup verdict's own rows; failing is the one verdict that carries an error tone. */
-function healthRows(health: BackupHealth, now: number): ReactNode {
+/** The backup verdict's own compact KPI body; failing is the one verdict that carries an error tone. */
+function healthBody(health: BackupHealth, now: number): ReactNode {
   switch (health.status) {
-    case 'working':
+    case 'working': {
+      const age =
+        health.lastSuccess === null ? UNKNOWN : relativeAge(Date.parse(health.lastSuccess), now);
       return (
-        <>
-          <CardRow label="Backup state" value="Working" />
-          <CardRow label="Last success" value={instantCell(health.lastSuccess, now)} />
-        </>
+        <div className="overview-kpi-body">
+          <span className="overview-kpi-value">Working</span>
+          <div className="overview-kpi-meta">
+            <span className="overview-kpi-line">
+              <span>Last success</span>
+              <span title={health.lastSuccess ?? undefined}>{age}</span>
+            </span>
+          </div>
+        </div>
       );
-    case 'failing':
+    }
+    case 'failing': {
+      const sinceAge = health.since === null ? UNKNOWN : relativeAge(Date.parse(health.since), now);
       return (
-        <>
-          <CardRow
-            label="Backup state"
-            value={
-              <StatusPill tone="err" dot>
-                Failing
-              </StatusPill>
-            }
-          />
-          <CardRow label="Reason" value={health.reason} />
-          <CardRow label="Since" value={instantCell(health.since, now)} />
-        </>
+        <div className="overview-kpi-body">
+          <StatusPill tone="err" dot>
+            Failing
+          </StatusPill>
+          <div className="overview-kpi-meta">
+            <span className="overview-kpi-line">
+              <span>Reason</span>
+              <span title={health.reason}>{health.reason}</span>
+            </span>
+            <span className="overview-kpi-line">
+              <span>Since</span>
+              <span title={health.since ?? undefined}>{sinceAge}</span>
+            </span>
+          </div>
+        </div>
       );
+    }
     case 'not_known':
       return (
-        <>
-          <CardRow label="Backup state" value="Not known" />
-          <CardRow label="Reason" value={health.reason} />
-        </>
+        <div className="overview-kpi-body">
+          <span className="overview-kpi-value">Not known</span>
+          <div className="overview-kpi-meta">
+            <span className="overview-kpi-line">
+              <span>Reason</span>
+              <span title={health.reason}>{health.reason}</span>
+            </span>
+          </div>
+        </div>
       );
     case 'not_reported':
       return (
-        <>
-          <CardRow label="Backup state" value="Not reported" />
-          {health.predates !== null && (
-            <CardRow label="Operator version without backup reporting" value={health.predates} />
-          )}
-          {health.staleLeft && <CardRow label="Conditions left by a newer release" value="Yes" />}
-        </>
+        <div className="overview-kpi-body">
+          <span className="overview-kpi-value">Not reported</span>
+          <div className="overview-kpi-meta">
+            {health.predates !== null && (
+              <span>{`Operator without backup reporting: ${health.predates}`}</span>
+            )}
+            {health.staleLeft && <span>Conditions left by a newer release: Yes</span>}
+          </div>
+        </div>
       );
     default: {
       // Exhaustive over the generated union: a new verdict fails to compile, never quietly
@@ -498,10 +534,16 @@ function BackupsCard({
   }
   return (
     <Card title="Backups">
-      {healthRows(backups.health, now)}
+      {healthBody(backups.health, now)}
       {backups.retention?.attention && <RetentionWarning retention={backups.retention} now={now} />}
     </Card>
   );
+}
+
+function isConditionAnomalous(condition: ConditionView): boolean {
+  if (condition.polarity === 'positive') return condition.status !== 'True';
+  if (condition.polarity === 'negative') return condition.status === 'True';
+  return false;
 }
 
 function ConditionsCard({
@@ -535,39 +577,73 @@ function ConditionsCard({
       </Card>
     );
   }
+  const hasAnomalous = stack.conditions.some(isConditionAnomalous);
   return (
-    <Card title="Reported conditions" note="Every condition, as the stack reports it">
-      <div className="data-table-scroll">
-        <table className="data-table overview-table" aria-label="Reported conditions">
-          <thead>
-            <tr>
-              <th scope="col">Condition</th>
-              <th scope="col">Status</th>
-              <th scope="col">Reason</th>
-              <th scope="col">Message</th>
-              <th scope="col">Meaning</th>
-              <th scope="col">Last transition</th>
-            </tr>
-          </thead>
-          <tbody>
+    <Card
+      title="Reported conditions"
+      note={`${stack.conditions.length} ${stack.conditions.length === 1 ? 'condition' : 'conditions'}`}
+    >
+      <details className="overview-conditions-details" open={hasAnomalous}>
+        <summary className="overview-conditions-summary">
+          <span className="overview-conditions-chips">
             {stack.conditions.map((condition: ConditionView) => (
-              <tr key={condition.type}>
-                <td>
-                  {condition.type}
-                  {condition.notCurrent && (
-                    <span className="overview-not-current">Not current</span>
-                  )}
-                </td>
-                <td>{condition.status}</td>
-                <td>{condition.reason}</td>
-                <td>{condition.message}</td>
-                <td>{polarityText(condition.polarity)}</td>
-                <td>{instantCell(condition.lastTransition, now)}</td>
-              </tr>
+              <span
+                key={condition.type}
+                className="overview-condition-chip"
+                data-anomalous={isConditionAnomalous(condition) || undefined}
+                title={`${condition.reason}: ${condition.message}`}
+              >
+                {`${condition.type}: ${condition.status}`}
+              </span>
             ))}
-          </tbody>
-        </table>
-      </div>
+          </span>
+          <span className="overview-conditions-toggle-hint">Details</span>
+        </summary>
+        <div className="overview-conditions-body">
+          <div className="data-table-scroll">
+            <table className="data-table overview-table" aria-label="Reported conditions">
+              <colgroup>
+                <col style={{ width: '170px' }} />
+                <col style={{ width: '74px' }} />
+                <col style={{ width: '140px' }} />
+                <col />
+                <col style={{ width: '130px' }} />
+                <col style={{ width: '175px' }} />
+              </colgroup>
+              <thead>
+                <tr>
+                  <th scope="col">Condition</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Reason</th>
+                  <th scope="col">Message</th>
+                  <th scope="col">Meaning</th>
+                  <th scope="col">Last transition</th>
+                </tr>
+              </thead>
+              <tbody>
+                {stack.conditions.map((condition: ConditionView) => {
+                  const transitionText = instantCell(condition.lastTransition, now);
+                  return (
+                    <tr key={condition.type}>
+                      <td title={condition.type}>
+                        {condition.type}
+                        {condition.notCurrent && (
+                          <span className="overview-not-current">Not current</span>
+                        )}
+                      </td>
+                      <td>{condition.status}</td>
+                      <td title={condition.reason}>{condition.reason}</td>
+                      <td title={condition.message}>{condition.message}</td>
+                      <td>{polarityText(condition.polarity)}</td>
+                      <td title={condition.lastTransition ?? undefined}>{transitionText}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </details>
     </Card>
   );
 }
@@ -604,25 +680,40 @@ function ProblemRow({
   namingFailed: boolean;
   now: number;
 }) {
+  const heldLine =
+    problem.held === null
+      ? null
+      : `Held: ${problem.held.reason} — ${problem.held.message}${
+          problem.held.since !== null ? ` — since ${problem.held.since}` : ''
+        }`;
+  const newestLine =
+    problem.newest === null
+      ? null
+      : `Newest: ${problem.newest.reason} — ${problem.newest.message} (${problem.newest.count} sightings, last seen `;
   return (
-    <li className="overview-row">
-      <span className="overview-row-name">
-        {`${metaText(problem.namespace)}/${metaText(problem.name)}`}
-      </span>
+    <li className="overview-attention-item">
+      <div className="overview-attention-top">
+        <span className="overview-row-name">
+          {`${metaText(problem.namespace)}/${metaText(problem.name)}`}
+        </span>
+        <span className="overview-row-facts">{`Ledger entries: ${problem.ledgerCount}`}</span>
+      </div>
       <RegistrationFacts registration={problem.registration} namingFailed={namingFailed} />
-      {problem.held !== null && (
-        <span className="overview-row-facts">
-          {`Held: ${problem.held.reason} — ${problem.held.message}`}
-          {problem.held.since !== null && ` — since ${problem.held.since}`}
-        </span>
+      {(heldLine !== null || newestLine !== null) && (
+        <div className="overview-attention-details">
+          {heldLine !== null && (
+            <span className="overview-row-facts" title={heldLine}>
+              {heldLine}
+            </span>
+          )}
+          {newestLine !== null && problem.newest !== null && (
+            <span className="overview-row-facts" title={`${newestLine}${problem.newest.lastSeen})`}>
+              {newestLine}
+              {instantCell(problem.newest.lastSeen, now)})
+            </span>
+          )}
+        </div>
       )}
-      {problem.newest !== null && (
-        <span className="overview-row-facts">
-          {`Newest: ${problem.newest.reason} — ${problem.newest.message} (${problem.newest.count} sightings, last seen `}
-          {instantCell(problem.newest.lastSeen, now)})
-        </span>
-      )}
-      <span className="overview-row-facts">{`Ledger entries: ${problem.ledgerCount}`}</span>
     </li>
   );
 }
@@ -669,17 +760,17 @@ function PinnedList({ pinned }: { pinned: Array<PinnedApp> }) {
         <LocalState>No applications are held at a digest</LocalState>
       ) : (
         <ul className="overview-rows" aria-label="Pinned to a digest">
-          {pinned.map((entry: PinnedApp) => (
-            <li
-              key={`${entry.namespace ?? UNKNOWN}/${entry.name ?? UNKNOWN}/${entry.reference}`}
-              className="overview-row"
-            >
-              <span className="overview-row-name">
-                {`${metaText(entry.namespace)}/${metaText(entry.name)}`}
-              </span>
-              <span className="overview-row-facts">{entry.reference}</span>
-            </li>
-          ))}
+          {pinned.map((entry: PinnedApp) => {
+            const label = `${metaText(entry.namespace)}/${metaText(entry.name)}`;
+            return (
+              <li key={`${label}/${entry.reference}`} className="overview-pinned-row">
+                <span className="overview-row-name">{label}</span>
+                <span className="overview-pinned-ref" title={entry.reference}>
+                  {entry.reference}
+                </span>
+              </li>
+            );
+          })}
         </ul>
       )}
     </div>
@@ -710,16 +801,35 @@ function ApplicationsCard({
     );
   }
   const rollup = apps.value;
+  const probCount = problemApps ?? rollup.problems.length;
+  const probShare =
+    rollup.checked > 0 ? Math.min(100, Math.max(0, (probCount / rollup.checked) * 100)) : 0;
+  const okShare = Math.max(0, 100 - probShare);
   return (
     <Card
       title="Applications"
       note={problemApps === null ? '?' : `${problemApps} reporting problems or held`}
     >
-      <CardRow
-        label="Checked"
-        value={String(rollup.checked)}
-        sub={`problem window: last ${rollup.windowHours} h`}
-      />
+      <div className="overview-apps-summary">
+        <div className="overview-apps-head">
+          <span className="overview-apps-count">{String(rollup.checked)}</span>
+          <span className="overview-row-facts">{`Checked · problem window: last ${rollup.windowHours} h`}</span>
+        </div>
+        {rollup.checked > 0 && (
+          <div
+            className="overview-health-bar"
+            aria-hidden="true"
+            title={`${rollup.checked} checked · ${probCount} reporting problems or held`}
+          >
+            {okShare > 0 && (
+              <span className="overview-health-seg-ok" style={{ width: `${okShare}%` }} />
+            )}
+            {probShare > 0 && (
+              <span className="overview-health-seg-prob" style={{ width: `${probShare}%` }} />
+            )}
+          </div>
+        )}
+      </div>
       {rollup.namingFailed && (
         <LocalState>Application registration names could not be read</LocalState>
       )}
@@ -742,9 +852,23 @@ const measuredShare = (line: Line): number =>
 const requestedShare = (line: Line): number =>
   line.capacity > 0 ? Math.min(100, Math.max(0, (line.requested / line.capacity) * 100)) : 0;
 
+function isInteractiveRowTarget(target: EventTarget | null, row: HTMLElement): boolean {
+  if (!(target instanceof Element)) return false;
+  const interactive = target.closest(
+    'button, a, input, select, textarea, summary, [role="button"], [role="link"]',
+  );
+  return interactive !== null && interactive !== row;
+}
+
+function hasTextSelection(): boolean {
+  const selection = window.getSelection?.();
+  return selection !== null && selection !== undefined && selection.toString().trim().length > 0;
+}
+
 function ResourceCell({ line, format }: { line: Line; format: (value: number | null) => string }) {
+  const full = `capacity ${format(line.capacity)} · requested ${format(line.requested)} · in use ${format(line.inUse)}`;
   return (
-    <div className="overview-resource">
+    <div className="overview-resource" title={full}>
       <div className="overview-resource-geo" aria-hidden="true">
         {line.capacity > 0 && line.inUse !== null && (
           <span className="overview-resource-fill" style={{ width: `${measuredShare(line)}%` }} />
@@ -753,8 +877,11 @@ function ResourceCell({ line, format }: { line: Line; format: (value: number | n
           <span className="overview-resource-tick" style={{ left: `${requestedShare(line)}%` }} />
         )}
       </div>
-      <span className="overview-resource-raw">
-        {`capacity ${format(line.capacity)} · requested ${format(line.requested)} · in use ${format(line.inUse)}`}
+      <span className="overview-resource-nums">
+        <span className="overview-resource-primary">
+          {`${format(line.inUse)} / ${format(line.capacity)}`}
+        </span>
+        <span className="overview-resource-req">{` · req ${format(line.requested)}`}</span>
       </span>
     </div>
   );
@@ -776,7 +903,15 @@ function NodesTable({
   return (
     <>
       <div className="data-table-scroll">
-        <table className="data-table overview-table" aria-label="Nodes">
+        <table className="data-table overview-table overview-nodes-table" aria-label="Nodes">
+          <colgroup>
+            <col style={{ width: '150px' }} />
+            <col style={{ width: '96px' }} />
+            <col style={{ width: '132px' }} />
+            <col />
+            <col />
+            <col />
+          </colgroup>
           <thead>
             <tr>
               <th scope="col">Node</th>
@@ -790,9 +925,22 @@ function NodesTable({
           <tbody>
             {nodes.map((node: NodeReport) => {
               const state = node.ready ? 'Ready' : 'NotReady';
+              const stateLabel = node.cordoned ? `${state} · cordoned` : state;
+              const onRowClick =
+                onOpenNode === undefined
+                  ? undefined
+                  : (event: MouseEvent<HTMLTableRowElement>) => {
+                      if (isInteractiveRowTarget(event.target, event.currentTarget)) return;
+                      if (hasTextSelection()) return;
+                      onOpenNode(node.name);
+                    };
               return (
-                <tr key={node.name}>
-                  <td>
+                <tr
+                  key={node.name}
+                  data-clickable={onOpenNode === undefined ? undefined : ''}
+                  onClick={onRowClick}
+                >
+                  <td title={node.name}>
                     {onOpenNode === undefined ? (
                       node.name
                     ) : (
@@ -804,8 +952,8 @@ function NodesTable({
                       </Button>
                     )}
                   </td>
-                  <td>{machineSku ?? UNKNOWN}</td>
-                  <td>{node.cordoned ? `${state} · cordoned` : state}</td>
+                  <td title={machineSku ?? UNKNOWN}>{machineSku ?? UNKNOWN}</td>
+                  <td title={stateLabel}>{stateLabel}</td>
                   <td>
                     <ResourceCell line={node.cpu} format={formatCpu} />
                   </td>
@@ -889,21 +1037,24 @@ function Facts({
       {/* The approvals lead: pending plans or the unknown reason, before every summary card. */}
       <ApprovalsBanner plans={report.plans} now={now} />
       <div className="overview-grid">
-        <HealthCard health={report.summary.health} />
-        <ApprovalsCard plans={report.plans} approvals={report.summary.approvals} />
-        <PlatformCard platform={report.platform} summary={report.summary} />
-        <BackupsCard backups={report.backups} platform={report.platform} now={now} />
-        <div className="overview-wide">
-          <ConditionsCard platform={report.platform} now={now} />
+        <div className="overview-kpi-strip">
+          <HealthCard
+            health={report.summary.health}
+            nodeDiskPressure={report.summary.nodeDiskPressure}
+          />
+          <PlatformCard platform={report.platform} summary={report.summary} />
+          <BackupsCard backups={report.backups} platform={report.platform} now={now} />
+          <ApprovalsCard plans={report.plans} approvals={report.summary.approvals} />
         </div>
-        <div className="overview-wide">
+        <div className="overview-mid-split">
+          <ResourcesCard top={topRead} />
           <ApplicationsCard apps={report.apps} problemApps={report.summary.problemApps} now={now} />
         </div>
         <div className="overview-wide">
-          <ResourcesCard top={topRead} />
+          <NodesCard top={topRead} machineSku={machineSku} onOpenNode={onOpenNode} />
         </div>
         <div className="overview-wide">
-          <NodesCard top={topRead} machineSku={machineSku} onOpenNode={onOpenNode} />
+          <ConditionsCard platform={report.platform} now={now} />
         </div>
       </div>
     </>

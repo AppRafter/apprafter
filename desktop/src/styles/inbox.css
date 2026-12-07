@@ -4,18 +4,26 @@
    button and the badge keep their primitive styles (components.css — the 34px bell button, the
    accent badge); this file only places one against the other, and themes nothing. */
 
+.inbox-bell-slot {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  padding: 0 10px 0 4px;
+}
+
 .inbox-bell {
   position: relative;
   display: inline-flex;
   flex: none;
+  align-items: center;
 }
 
 /* Visual cap only: the count is announced by the button's accessible name, so the badge (and
    the sentence inside it) is muted in the component and merely positioned here. */
 .inbox-bell .badge {
   position: absolute;
-  top: -4px;
-  right: -6px;
+  top: -2px;
+  right: -4px;
   pointer-events: none;
 }
 

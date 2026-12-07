@@ -11,6 +11,7 @@ import './styles/flows.css';
 import './styles/inbox.css';
 import './styles/apps.css';
 import './screens/overview/OverviewScreen.css';
+import './screens/platform/PlatformScreen.css';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';

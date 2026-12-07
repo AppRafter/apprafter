@@ -57,3 +57,9 @@ test("the machine picker's rows line up: its eyebrow is as wide as the region ro
   expect(await rule('components.css', '.chip-select-legend')).toMatch(width);
   expect(await rule('flows.css', '.machine-tools-legend')).toMatch(width);
 });
+
+test('the title bar bell slot insets the unread badge away from the window edge', async () => {
+  const slot = await rule('inbox.css', '.inbox-bell-slot');
+  expect(slot).toMatch(/align-items:\s*center;/);
+  expect(slot).toMatch(/padding:\s*0 10px 0 4px;/);
+});
