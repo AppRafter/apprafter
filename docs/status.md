@@ -348,11 +348,17 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > are out of the current scope entirely, with even build-only jobs deferred, so they gate
 > neither this verification nor the work that follows. Applications verification is
 > complete on Linux; native package verification for macOS and Windows is explicitly
-> deferred.
+> deferred. On the current UI refresh track, **Applications** now presents a compact search/filter
+> toolbar (`All` / `Problems` / `Pinned`, environment selector, and read-scope popover), while each
+> application's detail view uses a breadcrumb, header action bar, workload switcher, 2×4 summary
+> grid, persistent active-forward strip with modal **Open…** configuration, and four underline tabs
+> (`Overview & Pods`, `Resources`, dark terminal `Logs` viewer, and `History & Siblings` with direct
+> rollback prefill); live kind re-walk of this refreshed UI and multi-OS packaging remain pending.
 > Each Target tab's **Approvals** section (in progress, read-only so far) lists every
-> MigrationPlan in every namespace and every phase — the rows `apprafter migration list`
-> prints — and a row opens that exact namespace+name's own plan page with its whole typed
-> detail. The page writes nothing: there is no approve and no reject anywhere in it. For a
+> MigrationPlan in every namespace and every phase in a Master-Detail split pane (grouped into
+> awaiting approval vs resolved) — choosing a row opens that exact namespace+name's own plan
+> detail inline in the right pane without extra navigation. The page writes nothing: there is no
+> approve and no reject anywhere in it. For a
 > plan still waiting for a decision, the page shows what its own carried scope
 > (`spec.scope.type`, never the namespace) makes of a reject, quoting the admission
 > webhook's rule verbatim as guidance rather than as any server answer: an

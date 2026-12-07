@@ -8073,6 +8073,18 @@ D.4b — слоты ОС, управление слотами, смена клю
 > до-парити сборки и на кандидата не переносится. **На момент закрытия D.6** D.7 была готова
 > к старту и не начата (её «в работе»-состояние ниже — позже этой записи); ручная приёмка
 > D.5 (WI-433) — отдельный пункт.
+>
+> **UI/UX редизайн Этап 3a (2026-12-07, `WI-1190`, ветка `feat/desktop-d5-integration`):**
+> перевёрстаны экраны D.6 (`Applications`) и read-only D.7 (`Approvals`) поверх существующей
+> системы токенов (`tokens.css` / `components.css`, новый `desktop/src/styles/apps.css` и
+> общие примитивы `Tabs`, `KeyValueGrid`, `AlertCallout`): единая панель фильтров и поповер
+> scope на списке приложений, breadcrumb + 2×4 `KeyValueGrid` + компактный action bar +
+> 4 вкладки (`Overview & Pods`, `Resources`, тёмный просмотрщик `Logs` на `--code-bg`,
+> `History & Siblings` с предзаполнением `Roll back…`) + модальный `Open…` с постоянной
+> полосой активного форварда, а также Master-Detail split-pane для `Approvals` с сохранением
+> всех инвариантов безопасности (webhook-цитаты, `null` vs omitted, ленивый `migration_plan`,
+> исправлен `env_guard` через `AllowListEnv::from_process(false)`). Продолжение Этап 3b
+> (`WI-1185` Approve + OS-жест и `WI-1188` живой проход на WebView) — следующий шаг.
 
 ---
 
