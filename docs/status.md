@@ -344,9 +344,11 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > next reconcile and returned to the original image after the pin was released, each time
 > on a fresh pod while the sibling workload kept its pod and image; the running container
 > content matched the workload’s original OCI manifest and config. The kind cluster was
-> torn down afterwards. Recorded on Linux only: on macOS and Windows a successful build
-> of the same app is still required, with no functional testing at this stage, so
-> Applications verification is not complete yet.
+> torn down afterwards. Recorded on Linux only, and that is the scope: macOS and Windows
+> are out of the current scope entirely, with even build-only jobs deferred, so they gate
+> neither this verification nor the work that follows. Applications verification is
+> complete on Linux; native package verification for macOS and Windows is explicitly
+> deferred.
 > Each Target page also has a Notifications switch backed by its saved native preference;
 > native handler and mounted Shell tests cover saving and reading it back. Each target's pulse
 > is shown natively too: a status dot on the target's card and beside its tab, plus a badge

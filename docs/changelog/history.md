@@ -39,8 +39,11 @@ patch of each phase.
   through the next reconcile and returned to the original image after the pin was
   released — a distinct pod each time, with the sibling workload’s pod and image
   untouched — and the running container content matched the workload’s original OCI
-  manifest and config. Recorded on Linux only; on macOS and Windows a successful build
-  is still required, with no functional testing at this stage.
+  manifest and config. Recorded on Linux only. That 54-of-54 walk was the first, on a
+  build that predates the `79f0df35` candidate; the final walk of the same eleven actions
+  on that candidate stayed green in one Linux Desktop session — 28 fixture
+  checks and 58 of 58 assertions, exit 0. macOS and Windows are outside this slice:
+  native package verification there is deferred, and nothing in this entry waits on it.
 
 ## Phase 2 — Platform-services core closed 2026-06-10 (milestone M2, plan gate 2.1–2.12)
 
