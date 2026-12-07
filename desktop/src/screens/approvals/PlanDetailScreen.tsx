@@ -27,12 +27,16 @@
 // no scope gets no scope-specific words and no reject action; and a decided plan is not
 // told to revert as if it were still actionable.
 import { type ReactNode, useState } from 'react';
+import { AlertCallout } from '../../components/AlertCallout';
 import { Button } from '../../components/Button';
+import { Card } from '../../components/Card';
 import { type DataColumn, DataTable, type SortState } from '../../components/DataTable';
 import { SpinnerGapIcon } from '../../components/icons';
+import { KeyValueGrid, type KeyValueItem } from '../../components/KeyValueGrid';
 import { PageHeader } from '../../components/PageHeader';
 import { StatePanel } from '../../components/StatePanel';
 import { StatusPill } from '../../components/StatusPill';
+import { Tag } from '../../components/Tag';
 import type { LiveRead } from '../../ipc/generated/LiveRead';
 import type { NamedPlan } from '../../ipc/generated/NamedPlan';
 import type { PlanChange } from '../../ipc/generated/PlanChange';
@@ -71,6 +75,8 @@ export interface PlanDetailScreenProps {
   readonly onBack: () => void;
   /** A header action slot the host injects; absent, it invents no Live state. */
   readonly liveControl?: ReactNode;
+  /** Render compactly inside the Master-Detail split pane without repeating page chrome. */
+  readonly embedded?: boolean | undefined;
 }
 
 /** The unmeasured marker this repo already uses — an OMITTED half, never 0 or null. */
@@ -149,26 +155,28 @@ function ValueCell({ value, label }: { value: JsonValue | undefined; label: stri
 function HashFact({ hash }: { hash: string | null }): ReactNode {
   if (hash === null) {
     return (
-      <StatusPill tone="warn" dot size={20}>
-        No approvedSpecHash recorded — a legacy plan; an absent or empty hash is NOT a match and
-        re-gates the change.
-      </StatusPill>
+      <AlertCallout tone="warn" title="Missing approvedSpecHash">
+        <p>
+          No approvedSpecHash recorded — a legacy plan; an absent or empty hash is NOT a match and
+          re-gates the change.
+        </p>
+      </AlertCallout>
     );
   }
   if (hash === '') {
     return (
-      <StatusPill tone="warn" dot size={20}>
-        Recorded hash is empty — treated as no match; the change re-gates.
-      </StatusPill>
+      <AlertCallout tone="warn" title="Empty approvedSpecHash">
+        <p>Recorded hash is empty — treated as no match; the change re-gates.</p>
+      </AlertCallout>
     );
   }
   return (
-    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
       <code>{hash}</code>
       <span style={{ color: 'var(--fg-faint)', fontSize: 12 }}>
         the approval content hash this plan was cut for
       </span>
-    </span>
+    </div>
   );
 }
 
@@ -236,42 +244,53 @@ function PlanBody({ detail }: { detail: Extract<NamedPlan, { plan: 'found' }>['d
   // The reject facts come from this plan's own carried scope and phase — never the
   // namespace, never a guess.
   const standing = rejectStanding(detail.scope.scopeType, detail.phase);
+  const summaryItems: KeyValueItem[] = [
+    {
+      key: 'identity',
+      label: 'Plan address',
+      value: `${detail.namespace ?? '?'}/${detail.name ?? '?'}`,
+      mono: true,
+    },
+    {
+      key: 'phase',
+      label: 'Phase',
+      value: (
+        <StatusPill tone={detail.phase === null ? 'warn' : 'neutral'} dot size={20}>
+          {phaseWords}
+        </StatusPill>
+      ),
+    },
+    {
+      key: 'classification',
+      label: 'Classification',
+      value: detail.risks.classification ?? `${UNMEASURED} (none recorded)`,
+      mono: true,
+    },
+    {
+      key: 'created',
+      label: 'Created',
+      value: detail.created ?? UNMEASURED,
+      mono: true,
+    },
+  ];
   return (
-    <>
-      <section style={{ display: 'grid', gap: 6 }}>
-        <h2 style={{ margin: 0, fontSize: 16 }}>Identity</h2>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16 }}>
-          <span>
-            Namespace: <code>{detail.namespace ?? '?'}</code>
-          </span>
-          <span>
-            Name: <code>{detail.name ?? '?'}</code>
-          </span>
-          <span>
-            Phase:{' '}
-            <StatusPill tone={detail.phase === null ? 'warn' : 'neutral'} dot size={20}>
-              {phaseWords}
-            </StatusPill>
-          </span>
-          {detail.created !== null && (
-            <span>
-              Created: <code>{detail.created}</code>
-            </span>
-          )}
-          {detail.approvedAt !== null && (
-            <span>
-              Approved at: <code>{detail.approvedAt}</code>
-            </span>
-          )}
-          {detail.approvedBy !== null && (
-            <span>
-              Approved by: <code>{detail.approvedBy}</code>
-            </span>
-          )}
-        </div>
-      </section>
-      <section style={{ display: 'grid', gap: 6 }}>
-        <h2 style={{ margin: 0, fontSize: 16 }}>Scope</h2>
+    <div style={{ display: 'grid', gap: 12 }}>
+      <KeyValueGrid label="Plan summary" columns={4} items={summaryItems} />
+
+      <div className="approvals-summary-bar">
+        {detail.approvedAt !== null && (
+          <Tag variant="chip" mono>
+            {`Approved at ${detail.approvedAt}`}
+          </Tag>
+        )}
+        {detail.approvedBy !== null && (
+          <Tag variant="chip" mono>
+            {`Approved by ${detail.approvedBy}`}
+          </Tag>
+        )}
+      </div>
+
+      <Card title="Scope" note={detail.scope.scopeType ?? '?'}>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16 }}>
           <span>
             Type: <code>{detail.scope.scopeType ?? '?'}</code>
@@ -306,93 +325,105 @@ function PlanBody({ detail }: { detail: Extract<NamedPlan, { plan: 'found' }>['d
             </span>
           )}
         </div>
-      </section>
+      </Card>
+
       <InsteadOfReject standing={standing} detail={detail} />
-      <section style={{ display: 'grid', gap: 6 }}>
-        <h2 style={{ margin: 0, fontSize: 16 }}>Trigger</h2>
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 16 }}>
-          <span>
-            Type: <code>{detail.trigger.triggerType ?? '?'}</code>
-          </span>
-          <span>
-            Field: <code>{detail.trigger.field ?? '?'}</code>
-          </span>
-          <span>
-            From: <ValueCell value={detail.trigger.from} label="from" />
-          </span>
-          <span>
-            To: <ValueCell value={detail.trigger.to} label="to" />
-          </span>
-        </div>
-        <HashFact hash={detail.trigger.approvedSpecHash} />
-      </section>
-      <section style={{ display: 'grid', gap: 6 }}>
-        <h2 style={{ margin: 0, fontSize: 16 }}>Risks</h2>
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 16 }}>
-          <span>
-            Primary: <code>{detail.risks.classification ?? `${UNMEASURED} (none recorded)`}</code>
-          </span>
-          <span style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
-            Roll-up:
-            {detail.risks.classifications.length === 0 ? (
-              <span style={{ color: 'var(--fg-faint)', fontSize: 12 }}>
-                none recorded — the set's absence is not evidence of safety
-              </span>
-            ) : (
-              detail.risks.classifications.map((classification) => (
-                <StatusPill key={classification} tone="neutral" size={20}>
-                  {classification}
-                </StatusPill>
-              ))
-            )}
-          </span>
-          {detail.risks.estimatedDowntime !== null && (
-            <span>
-              Estimated downtime: <code>{detail.risks.estimatedDowntime}</code>
-            </span>
-          )}
-          {detail.risks.dataVolume !== null && (
-            <span>
-              Data volume: <code>{detail.risks.dataVolume}</code>
-            </span>
-          )}
-          <span>
-            Reversible:{' '}
-            <code>
-              {detail.risks.reversible === null
-                ? `${UNMEASURED} (not recorded)`
-                : detail.risks.reversible
-                  ? 'yes'
-                  : 'no'}
-            </code>
-          </span>
-          <span>
-            Requires full backup:{' '}
-            <code>
-              {detail.risks.requiresFullBackup === null
-                ? `${UNMEASURED} (not recorded)`
-                : detail.risks.requiresFullBackup
-                  ? 'yes'
-                  : 'no'}
-            </code>
-          </span>
-        </div>
-      </section>
-      <section style={{ display: 'grid', gap: 6 }}>
-        <h2 style={{ margin: 0, fontSize: 16 }}>
-          Changes ({detail.changes.length} {detail.changes.length === 1 ? 'entry' : 'entries'}, in
-          the order the controller recorded)
-        </h2>
+
+      <Card
+        title="Changes"
+        note={`${detail.changes.length} ${detail.changes.length === 1 ? 'entry' : 'entries'}, in controller order`}
+      >
         <ChangesTable changes={detail.changes} />
-      </section>
-      <section style={{ display: 'grid', gap: 6 }}>
-        <h2 style={{ margin: 0, fontSize: 16 }}>Plan steps</h2>
+      </Card>
+
+      <div className="app-split-cols">
+        <Card title="Trigger">
+          <div style={{ display: 'grid', gap: 10 }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 16 }}>
+              <span>
+                Type: <code>{detail.trigger.triggerType ?? '?'}</code>
+              </span>
+              <span>
+                Field: <code>{detail.trigger.field ?? '?'}</code>
+              </span>
+              <span>
+                From: <ValueCell value={detail.trigger.from} label="from" />
+              </span>
+              <span>
+                To: <ValueCell value={detail.trigger.to} label="to" />
+              </span>
+            </div>
+            <HashFact hash={detail.trigger.approvedSpecHash} />
+          </div>
+        </Card>
+
+        <Card title="Risks">
+          <div style={{ display: 'grid', gap: 8 }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12 }}>
+              <span>
+                Primary:{' '}
+                <code>{detail.risks.classification ?? `${UNMEASURED} (none recorded)`}</code>
+              </span>
+              <span
+                style={{ display: 'inline-flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}
+              >
+                Roll-up:
+                {detail.risks.classifications.length === 0 ? (
+                  <span style={{ color: 'var(--fg-faint)', fontSize: 12 }}>
+                    none recorded — the set&apos;s absence is not evidence of safety
+                  </span>
+                ) : (
+                  detail.risks.classifications.map((classification) => (
+                    <StatusPill key={classification} tone="neutral" size={20}>
+                      {classification}
+                    </StatusPill>
+                  ))
+                )}
+              </span>
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14, fontSize: 'var(--fs-sm)' }}>
+              {detail.risks.estimatedDowntime !== null && (
+                <span>
+                  Estimated downtime: <code>{detail.risks.estimatedDowntime}</code>
+                </span>
+              )}
+              {detail.risks.dataVolume !== null && (
+                <span>
+                  Data volume: <code>{detail.risks.dataVolume}</code>
+                </span>
+              )}
+              <span>
+                Reversible:{' '}
+                <code>
+                  {detail.risks.reversible === null
+                    ? `${UNMEASURED} (not recorded)`
+                    : detail.risks.reversible
+                      ? 'yes'
+                      : 'no'}
+                </code>
+              </span>
+              <span>
+                Requires full backup:{' '}
+                <code>
+                  {detail.risks.requiresFullBackup === null
+                    ? `${UNMEASURED} (not recorded)`
+                    : detail.risks.requiresFullBackup
+                      ? 'yes'
+                      : 'no'}
+                </code>
+              </span>
+            </div>
+          </div>
+        </Card>
+      </div>
+
+      <Card title="Plan steps" note={String(detail.planSteps.length)}>
         {detail.planSteps.length === 0 ? (
           <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
             No execution steps recorded.
           </p>
         ) : (
-          <ol style={{ margin: 0, paddingLeft: 20 }}>
+          <ol style={{ margin: 0, paddingLeft: 20, display: 'grid', gap: 4 }}>
             {detail.planSteps.map((step, index) => (
               <li key={step.step ?? index}>
                 {step.action ?? '?'}
@@ -411,11 +442,12 @@ function PlanBody({ detail }: { detail: Extract<NamedPlan, { plan: 'found' }>['d
             ))}
           </ol>
         )}
-      </section>
-      <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
+      </Card>
+
+      <p className="approvals-footer-note" style={{ margin: 0 }} role="note">
         {readNoteWords(standing)}
       </p>
-    </>
+    </div>
   );
 }
 
@@ -469,15 +501,14 @@ function InsteadOfReject({
   }
   const application = standing.kind === 'application' ? detail.scope.application : null;
   const credential = standing.kind === 'sourcecredential' ? detail.scope.sourceCredential : null;
+  const title =
+    standing.kind === 'application'
+      ? 'Reject is refused for application scope — what to do instead'
+      : 'Reject is refused for SourceCredential scope — what to do instead';
   return (
-    <section style={{ display: 'grid', gap: 6 }}>
-      <h2 style={{ margin: 0, fontSize: 16 }}>
-        {standing.kind === 'application'
-          ? 'Reject is refused for application scope — what to do instead'
-          : 'Reject is refused for SourceCredential scope — what to do instead'}
-      </h2>
+    <AlertCallout tone="info" title={title}>
       {standing.kind === 'application' ? (
-        <p style={{ margin: 0 }}>
+        <p>
           This plan waits for a decision, and an application-scope plan cannot be rejected — not
           from this page and not from the CLI: the admission webhook refuses the rejected phase on
           every path (ADR 0027). The alternative happens in the application repo
@@ -496,7 +527,7 @@ function InsteadOfReject({
           : revert the reviewed change there, and the Application reconciler supersedes this plan.
         </p>
       ) : (
-        <p style={{ margin: 0 }}>
+        <p>
           This plan waits for a decision and cannot be rejected — and it is not an application plan,
           so the alternative is not a Git revert: re-widen the SourceCredential&apos;s coverage in
           its spec
@@ -516,21 +547,21 @@ function InsteadOfReject({
           with the CLI.
         </p>
       )}
-      <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }}>
+      <p style={{ color: 'var(--fg-faint)', fontSize: 12 }}>
         The admission webhook&apos;s rule, verbatim — guidance for you, not an answer this page
         received; nothing was sent and nothing wrote:
       </p>
       <blockquote
         style={{
-          margin: 0,
+          margin: '4px 0 0',
           padding: '6px 12px',
-          borderLeft: '2px solid var(--fg-faint)',
+          borderLeft: '2px solid var(--border-strong)',
           fontSize: 13,
         }}
       >
         {standing.kind === 'application' ? APPLICATION_REJECT_RULE : SOURCECREDENTIAL_REJECT_RULE}
       </blockquote>
-    </section>
+    </AlertCallout>
   );
 }
 
@@ -638,7 +669,9 @@ function Body(props: PlanDetailScreenProps) {
         tone="neutral"
         title={`No MigrationPlan at ${props.namespace}/${props.name}`}
         text="The exact get answered and found nothing — the operator may have pruned the plan between the list and this page. Nothing is inferred, and no other plan is shown in its place."
-        actions={<Button onClick={props.onBack}>Back to the list</Button>}
+        {...(props.embedded !== true && {
+          actions: <Button onClick={props.onBack}>Back to the list</Button>,
+        })}
       />
     );
   }
@@ -646,7 +679,23 @@ function Body(props: PlanDetailScreenProps) {
 }
 
 export function PlanDetailScreen(props: PlanDetailScreenProps): ReactNode {
-  const { liveControl } = props;
+  const { liveControl, embedded = false } = props;
+  if (embedded) {
+    return (
+      <div className="approvals-detail-pane">
+        <div className="approvals-detail-head">
+          <div>
+            <h2 className="approvals-detail-title">{`${props.namespace}/${props.name}`}</h2>
+            <p className="page-sub" style={{ margin: '2px 0 0' }}>
+              {`MigrationPlan details on ${props.target} — read only.`}
+            </p>
+          </div>
+          {liveControl}
+        </div>
+        <Body {...props} />
+      </div>
+    );
+  }
   return (
     <div className="page">
       <PageHeader

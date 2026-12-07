@@ -18,12 +18,13 @@
 // leaves reject to the plan's own page: whether a reject exists at all is the plan
 // scope's own rule (WI-1187), not the list's to promise. No query, no effect, no
 // transport, no clock of its own; the `liveControl` is a header slot the host injects.
-import { type ReactNode, useState } from 'react';
-import { Button } from '../../components/Button';
-import { type DataColumn, DataTable, type SortState } from '../../components/DataTable';
+import type { ReactNode } from 'react';
 import { SpinnerGapIcon } from '../../components/icons';
 import { PageHeader } from '../../components/PageHeader';
 import { StatePanel } from '../../components/StatePanel';
+import { StatusPill } from '../../components/StatusPill';
+import { Tag } from '../../components/Tag';
+import type { Tone } from '../../components/tone';
 import type { LiveRead } from '../../ipc/generated/LiveRead';
 import type { MigrationPlanRow } from '../../ipc/generated/MigrationPlanRow';
 import type { UiError } from '../../ipc/generated/UiError';
@@ -72,74 +73,119 @@ export interface ApprovalsScreenProps {
 /** The unmeasured marker this repo already uses — never 0 or an invented word. */
 const UNMEASURED = '—';
 
-/**
- * The columns: the same facts the CLI's table prints, in its order — NAMESPACE, NAME,
- * SCOPE, CLASSIFICATION, PHASE. The name cell carries the row's one affordance where the
- * host wired an open AND the row carries both halves of its address.
- */
-function columnsFor(
-  onOpen: ((namespace: string, name: string) => void) | undefined,
-): readonly DataColumn<MigrationPlanRow>[] {
-  return [
-    {
-      id: 'namespace',
-      header: 'Namespace',
-      sortValue: (row) => row.namespace,
-      cell: (row) => row.namespace ?? '?',
-    },
-    {
-      id: 'name',
-      header: 'Name',
-      sortValue: (row) => row.name,
-      cell: (row) => {
-        const words = row.name ?? '?';
-        if (onOpen === undefined || row.namespace === null || row.name === null) return words;
-        const namespace = row.namespace;
-        const name = row.name;
-        return (
-          // The accessible name is the row's whole address: two equal names in
-          // different namespaces are two different buttons, never confused.
-          <Button
-            variant="ghost"
-            aria-label={`${namespace}/${name}`}
-            onClick={() => onOpen(namespace, name)}
-          >
-            {words}
-          </Button>
-        );
-      },
-    },
-    {
-      id: 'scope',
-      header: 'Scope',
-      sortValue: (row) => row.scope,
-      cell: (row) => row.scope ?? '?',
-    },
-    {
-      id: 'classification',
-      header: 'Classification',
-      sortValue: (row) => row.classification,
-      cell: (row) => (
-        <span title={row.classification === null ? 'No classification recorded' : undefined}>
-          {row.classification ?? UNMEASURED}
-        </span>
-      ),
-    },
-    {
-      id: 'phase',
-      header: 'Phase',
-      sortValue: (row) => row.phase,
-      cell: (row) => row.phase,
-    },
-  ];
+/** Plan classification tone from CLI/operator semantics. */
+function classificationTone(classification: string | null): Tone {
+  if (classification === null) return 'neutral';
+  if (
+    classification === 'destructive' ||
+    classification === 'data-migration' ||
+    classification === 'security-boundary'
+  ) {
+    return 'err';
+  }
+  if (classification === 'requires-restart' || classification === 'bounded') return 'warn';
+  return 'neutral';
 }
 
-/** The default sort names no sortable column: the rows stay in the order the cluster listed. */
-const CLUSTER_ORDER: SortState = { column: 'cluster', direction: 'ascending' };
+function phaseTone(phase: string): Tone {
+  const lower = phase.toLowerCase();
+  if (lower.includes('pending') || lower.includes('await')) return 'warn';
+  if (lower.includes('complete') || lower.includes('approv') || lower.includes('applied')) {
+    return 'ok';
+  }
+  if (lower.includes('fail') || lower.includes('reject') || lower.includes('expir')) return 'err';
+  return 'neutral';
+}
 
-/** The reached read's body: the honest empty, or the table. The empty's words are the
- *  CLI's own — the read asked for every namespace, so emptiness means the cluster holds
- *  no MigrationPlan at all, whatever the phase. */
+const isAwaitingPhase = (phase: string): boolean => {
+  const lower = phase.toLowerCase();
+  return lower.includes('pending') || lower.includes('await');
+};
+
+export interface SelectedPlanAddress {
+  readonly namespace: string;
+  readonly name: string;
+}
+
+/** Master queue rail for MigrationPlans, grouped into AWAITING APPROVAL and RESOLVED.
+ *  Every identified row carries its exact `namespace/name` identity so equal names in
+ *  different namespaces never collide. */
+export function ApprovalsQueue({
+  rows,
+  selected = null,
+  onSelect,
+}: {
+  readonly rows: readonly MigrationPlanRow[];
+  readonly selected?: SelectedPlanAddress | null;
+  readonly onSelect?: ((namespace: string, name: string) => void) | undefined;
+}): ReactNode {
+  const awaiting = rows.filter((row) => isAwaitingPhase(row.phase));
+  const resolved = rows.filter((row) => !isAwaitingPhase(row.phase));
+  const groups: { title: string; items: readonly MigrationPlanRow[] }[] = [
+    ...(awaiting.length > 0
+      ? [{ title: `AWAITING APPROVAL · ${awaiting.length}`, items: awaiting }]
+      : []),
+    ...(resolved.length > 0 ? [{ title: `RESOLVED · ${resolved.length}`, items: resolved }] : []),
+  ];
+
+  const renderItem = (row: MigrationPlanRow): ReactNode => {
+    const key = `${row.namespace ?? '?'}/${row.name ?? '?'}/${row.phase}`;
+    const isSelected =
+      selected !== null && row.namespace === selected.namespace && row.name === selected.name;
+    const body = (
+      <>
+        <div className="approvals-item-top">
+          <span className="approvals-item-name">{row.name ?? '?'}</span>
+          <StatusPill tone={phaseTone(row.phase)} dot size={20}>
+            {row.phase}
+          </StatusPill>
+        </div>
+        <div className="approvals-item-meta">
+          <span>{`${row.namespace ?? '?'} · ${row.scope ?? '?'}`}</span>
+          <Tag tone={classificationTone(row.classification)} variant="chip" mono>
+            {row.classification ?? UNMEASURED}
+          </Tag>
+        </div>
+      </>
+    );
+    if (onSelect === undefined || row.namespace === null || row.name === null) {
+      return (
+        <div key={key} className="approvals-item">
+          {body}
+        </div>
+      );
+    }
+    const ns = row.namespace;
+    const planName = row.name;
+    return (
+      <button
+        key={key}
+        type="button"
+        className="approvals-item"
+        aria-label={`${ns}/${planName}`}
+        aria-current={isSelected ? 'true' : undefined}
+        onClick={() => onSelect(ns, planName)}
+      >
+        {body}
+      </button>
+    );
+  };
+
+  return (
+    <nav className="approvals-queue" aria-label="Migration plans">
+      {groups.map((group) => (
+        <div key={group.title} className="approvals-group">
+          <h2 className="approvals-group-title">{group.title}</h2>
+          {group.items.map(renderItem)}
+        </div>
+      ))}
+    </nav>
+  );
+}
+
+/** The reached read's body: the honest empty, or the grouped queue. The empty's words
+ *  are the CLI's own — the read asked for every namespace, so emptiness means the cluster
+ *  holds no MigrationPlan at all, whatever the phase. */
 function Rows({
   rows,
   onOpen,
@@ -147,9 +193,6 @@ function Rows({
   rows: MigrationPlanRow[];
   onOpen: ((namespace: string, name: string) => void) | undefined;
 }) {
-  // The sort is local over the rows the read answered; the cluster's order is the
-  // default (the sentinel column names nothing sortable).
-  const [sort, setSort] = useState<SortState>(CLUSTER_ORDER);
   if (rows.length === 0) {
     // The healthy empty list — the read's own `[]`, never a stand-in for an access
     // failure. Nothing is advertised on the way out: there is nothing to decide.
@@ -163,20 +206,10 @@ function Rows({
   }
   return (
     <>
-      <DataTable<MigrationPlanRow>
-        label="Migration plans"
-        columns={columnsFor(onOpen)}
-        rows={rows}
-        rowKey={(row) => `${row.namespace ?? '?'}/${row.name ?? '?'}/${row.phase}`}
-        sort={sort}
-        onSort={setSort}
-        empty="No MigrationPlans match."
-      />
+      <ApprovalsQueue rows={rows} onSelect={onOpen} />
       <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
-        Every plan and every phase is listed — a decided plan stays until the operator's cleanup
-        prunes it, exactly as `apprafter migration list` prints. Opening a plan only reads it;
-        approve stays with the CLI, and a plan that cannot be rejected says so on its own page —
-        with what to do instead.
+        Every plan and every phase is listed. Opening a plan only reads it; approve stays with the
+        CLI, and a plan that cannot be rejected says so on its own detail panel.
       </p>
     </>
   );

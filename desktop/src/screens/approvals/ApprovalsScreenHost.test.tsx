@@ -129,7 +129,7 @@ describe('the Approvals host navigation (D.7, WI-1180)', () => {
       const user = userEvent.setup();
       await until('the list read rides the host', () => count('migration_plans') >= 1);
       await settleIpc();
-      const list = await screen.findByRole('table', { name: 'Migration plans' });
+      const list = await screen.findByRole('navigation', { name: 'Migration plans' });
       // The whole truth: two equal names in different namespaces, beside a decided plan.
       expect(within(list).getByRole('button', { name: 'shop/shop-1' })).toBeDefined();
       expect(within(list).getByRole('button', { name: 'other/shop-1' })).toBeDefined();
@@ -153,24 +153,15 @@ describe('the Approvals host navigation (D.7, WI-1180)', () => {
       expect(body).toContain('null');
       expect(screen.getAllByText('—').length).toBeGreaterThanOrEqual(1);
       // The app-scope plan's own page names its scope's rule, and approve — never the
-      // generic "approve and reject stay with the CLI" (WI-1187: the webhook refuses
-      // an application-scope reject everywhere).
+      // generic "approve and reject stay with the CLI" (WI-1187).
       expect(screen.getByText(/Reject is refused for application scope/)).toBeDefined();
       expect(screen.getByText(/Approve stays with the CLI/)).toBeDefined();
       expect(screen.queryByText(/Approve and reject stay with the CLI/)).toBeNull();
-
-      // Back: the list remounts from the cache and — the live frame's own
-      // refetch-on-mount — reads again; what must NOT ride the back is a plan ask.
-      // The found detail's page carries exactly one back control: the header's.
-      await user.click(screen.getByText('Back to the list'));
-      await screen.findByRole('table', { name: 'Migration plans' });
-      expect(count('migration_plan')).toBe(1);
       expect(count('migration_plans')).toBeGreaterThanOrEqual(plansBefore);
 
-      // The other equal name is a DIFFERENT read and its own facts: breaking beside a
-      // legacy no-hash warning, and never the shop plan's hash.
-      const otherList = screen.getByRole('table', { name: 'Migration plans' });
-      await user.click(within(otherList).getByRole('button', { name: 'other/shop-1' }));
+      // Master-Detail split pane: clicking another row in the persistent queue switches in
+      // one click to that exact read (breaking beside a legacy no-hash warning, never shop's hash).
+      await user.click(within(list).getByRole('button', { name: 'other/shop-1' }));
       await until('the drill-in names other/shop-1', () => count('migration_plan') === 2);
       await settleIpc();
       expect(planSelectors()).toEqual([
@@ -179,8 +170,6 @@ describe('the Approvals host navigation (D.7, WI-1180)', () => {
       ]);
       expect(await screen.findByText(/No approvedSpecHash recorded/)).toBeDefined();
       expect(screen.queryByText('sha256:abc123')).toBeNull();
-      // Its own classification — the primary beside the change row — and never the
-      // shop plan's data-migration words.
       expect(screen.getAllByText('breaking').length).toBeGreaterThanOrEqual(2);
       expect(screen.queryByText('data-migration')).toBeNull();
     },
@@ -217,7 +206,7 @@ describe('the Approvals host navigation (D.7, WI-1180)', () => {
 
       // Row one (shop/shop-1): an application-scope plan waiting — its page quotes the
       // webhook's rule and says approve only, never "approve and reject stay with the CLI".
-      let list = await screen.findByRole('table', { name: 'Migration plans' });
+      const list = await screen.findByRole('navigation', { name: 'Migration plans' });
       await user.click(within(list).getByRole('button', { name: 'shop/shop-1' }));
       await until('the first drill-in rides', () => count('migration_plan') === 1);
       await settleIpc();
@@ -227,11 +216,9 @@ describe('the Approvals host navigation (D.7, WI-1180)', () => {
         ),
       ).toBeDefined();
       expect(screen.queryByText(/Approve and reject stay with the CLI/)).toBeNull();
-      await user.click(screen.getByText('Back to the list'));
 
       // Row two (other/shop-1): the COINCIDING name is a different read at a different
       // address, and its application-scope rule is its own.
-      list = await screen.findByRole('table', { name: 'Migration plans' });
       await user.click(within(list).getByRole('button', { name: 'other/shop-1' }));
       await until('the second drill-in rides', () => count('migration_plan') === 2);
       await settleIpc();
@@ -240,12 +227,10 @@ describe('the Approvals host navigation (D.7, WI-1180)', () => {
           'application-scope MigrationPlans cannot be rejected; revert the Git commit in your application repo and let the Application reconciler supersede this plan (ADR 0027)',
         ),
       ).toBeDefined();
-      await user.click(screen.getByText('Back to the list'));
 
       // Row three (apprafter-system/platform-bump): the platform row inside
       // apprafter-system is still addressed by ITS exact namespace+name — and the
       // mock's answer is the reached missing, its own state, never another plan.
-      list = await screen.findByRole('table', { name: 'Migration plans' });
       await user.click(
         within(list).getByRole('button', { name: 'apprafter-system/platform-bump' }),
       );
@@ -295,7 +280,7 @@ describe('the Approvals host navigation (D.7, WI-1180)', () => {
     const user = userEvent.setup();
     await until('the list read rides the host', () => count('migration_plans') >= 1);
     await settleIpc();
-    const list = await screen.findByRole('table', { name: 'Migration plans' });
+    const list = await screen.findByRole('navigation', { name: 'Migration plans' });
     await user.click(within(list).getByRole('button', { name: 'shop/shop-1' }));
     await until('the plan read is held on the wire', () => count('migration_plan') === 1);
     await settleIpc();

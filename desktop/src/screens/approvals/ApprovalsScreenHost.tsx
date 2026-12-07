@@ -33,6 +33,8 @@ import {
   useSyncExternalStore,
 } from 'react';
 import { Button } from '../../components/Button';
+import { PageHeader } from '../../components/PageHeader';
+import { StatePanel } from '../../components/StatePanel';
 import { StatusPill } from '../../components/StatusPill';
 import { Switch } from '../../components/Switch';
 import {
@@ -55,7 +57,7 @@ import { useWindowVisibility } from '../../state/windowVisibility';
 import type { AccessActions } from '../access/AccessState';
 import { useTargetFlows } from '../flows';
 import type { ReadTabPreviewOwner } from '../readTab/ReadTabPreview';
-import { ApprovalsScreen } from './ApprovalsScreen';
+import { ApprovalsQueue, ApprovalsScreen } from './ApprovalsScreen';
 import { PlanDetailScreen } from './PlanDetailScreen';
 
 /** What the gates answer while the OS has said nothing: closed, and never a claimed fact. */
@@ -228,45 +230,6 @@ function useApprovalsReadChrome<T>(
   return { controls, actions, polling, fetching, lastReadAt, refreshOpen };
 }
 
-/** The Approvals list: its own read keyed ['live', target, 'approvals'], mounted only while
- *  no plan is open — its hiding (the drill-in's open) cancels its in-flight read. */
-function ApprovalsListView({
-  facts,
-  onOpenPlan,
-}: {
-  facts: SectionFacts;
-  onOpenPlan: (namespace: string, name: string) => void;
-}): ReactNode {
-  const { owner } = facts;
-  const query = useMigrationPlansRead({
-    target: owner.target,
-    migrationPlans: migrationPlansWire,
-    nextReadId: owner.nextReadId,
-    readCancel: owner.readApi.readCancel,
-    onCancelError: owner.onCancelError,
-    refresh: facts.refresh,
-    live: facts.live,
-    visibility: facts.visibility,
-    pauseHidden: facts.pauseHidden,
-  });
-  const chrome = useApprovalsReadChrome(query, facts);
-  return (
-    <ApprovalsScreen
-      target={owner.target}
-      lastContact={facts.lastContact}
-      now={facts.now}
-      actions={chrome.actions}
-      read={readView(query, owner)}
-      fetching={chrome.fetching}
-      polling={chrome.polling}
-      lastReadAt={chrome.lastReadAt}
-      refreshOpen={chrome.refreshOpen}
-      onOpenPlan={onOpenPlan}
-      liveControl={chrome.controls}
-    />
-  );
-}
-
 /** The drill-in: its own read keyed ['live', target, 'plan', namespace, name], mounted only
  *  while this exact address is open — going back (or the section's end) unmounts it and
  *  cancels its in-flight read exactly. The address rides as two separate identity parts,
@@ -276,10 +239,12 @@ function PlanView({
   facts,
   open,
   onBack,
+  embedded = false,
 }: {
   facts: SectionFacts;
   open: OpenPlan;
   onBack: () => void;
+  embedded?: boolean;
 }): ReactNode {
   const { owner } = facts;
   const query = useMigrationPlanRead({
@@ -311,6 +276,7 @@ function PlanView({
       refreshOpen={chrome.refreshOpen}
       onBack={onBack}
       liveControl={chrome.controls}
+      embedded={embedded}
     />
   );
 }
@@ -459,20 +425,82 @@ export function ApprovalsScreenHost({
   // switch, and the drill-in's identity is the row's own namespace+name, never a re-search.
   const [open, setOpen] = useState<OpenPlan | null>(null);
 
-  return open === null ? (
-    <ApprovalsListView
-      facts={facts}
-      onOpenPlan={(namespace, name) => {
-        if (!owner.scope.gone()) setOpen({ namespace, name });
-      }}
-    />
-  ) : (
-    <PlanView
-      facts={facts}
-      open={open}
-      onBack={() => {
-        if (!owner.scope.gone()) setOpen(null);
-      }}
-    />
+  const listQuery = useMigrationPlansRead({
+    target: owner.target,
+    migrationPlans: migrationPlansWire,
+    nextReadId: owner.nextReadId,
+    readCancel: owner.readApi.readCancel,
+    onCancelError: owner.onCancelError,
+    refresh,
+    live,
+    visibility: gate,
+    pauseHidden,
+  });
+  const listChrome = useApprovalsReadChrome(listQuery, facts);
+  const listRead = readView(listQuery, owner);
+  const rows =
+    listRead.status === 'ready' &&
+    listRead.value.reach.status === 'reached' &&
+    listRead.value.report !== null
+      ? listRead.value.report
+      : null;
+
+  if (rows === null || rows.length === 0) {
+    return (
+      <ApprovalsScreen
+        target={owner.target}
+        lastContact={lastContact}
+        now={now}
+        actions={listChrome.actions}
+        read={listRead}
+        fetching={listChrome.fetching}
+        polling={listChrome.polling}
+        lastReadAt={listChrome.lastReadAt}
+        refreshOpen={listChrome.refreshOpen}
+        onOpenPlan={(namespace, name) => {
+          if (!owner.scope.gone()) setOpen({ namespace, name });
+        }}
+        liveControl={listChrome.controls}
+      />
+    );
+  }
+
+  return (
+    <div className="page approvals-page">
+      <PageHeader
+        title="Approvals"
+        size={22}
+        sub={`MigrationPlans held on ${owner.target} — opening a plan only reads it.`}
+        actions={listChrome.controls}
+      />
+      <div className="approvals-split">
+        <ApprovalsQueue
+          rows={rows}
+          selected={open}
+          onSelect={(namespace, name) => {
+            if (!owner.scope.gone()) setOpen({ namespace, name });
+          }}
+        />
+        {open === null ? (
+          <div className="approvals-detail-pane">
+            <StatePanel
+              tone="neutral"
+              title="Select a migration plan"
+              text="Choose a plan from the queue on the left to inspect its detected changes, scope rules, and approval status. Opening a plan only reads it."
+            />
+          </div>
+        ) : (
+          <PlanView
+            key={`${open.namespace}/${open.name}`}
+            embedded
+            facts={facts}
+            open={open}
+            onBack={() => {
+              if (!owner.scope.gone()) setOpen(null);
+            }}
+          />
+        )}
+      </div>
+    </div>
   );
 }

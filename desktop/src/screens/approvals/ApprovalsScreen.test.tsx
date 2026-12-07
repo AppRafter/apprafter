@@ -162,8 +162,8 @@ test('the name cell opens the row’s own exact address only where wired and ide
 
 test('no decision control is advertised anywhere on the page', () => {
   renderApprovals(readOf(ROWS));
-  const table = screen.getByRole('table');
-  expect(table.textContent).not.toMatch(/approve|reject/i);
+  const nav = screen.getByRole('navigation', { name: 'Migration plans' });
+  expect(nav.textContent).not.toMatch(/approve|reject/i);
   expect(screen.queryByRole('button', { name: /approve/i })).toBeNull();
   expect(screen.queryByRole('button', { name: /reject/i })).toBeNull();
 });
