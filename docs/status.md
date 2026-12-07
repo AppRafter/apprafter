@@ -332,22 +332,21 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > existing manifest, select **Replace** and review its path and size, the new contents, the
 > `.gitignore` change and any legacy `apprafter/cue.mod` paths to remove. If cleanup stops
 > after the manifest is written, the result identifies what was removed and what remains.
-> These eleven Application actions have also been walked together in one Linux Desktop
-> session against a disposable kind cluster, with Argo CD and the platform’s operator in
-> the path: 28 fixture checks and 54 of 54 assertions green, with no stage left
-> unverified. Cascading cleanup, accepted explicitly, removed one registration together
-> with its workload’s custom resource and Deployment, while the primary registration and
-> its two workloads were left untouched. A pinned workload’s running container verifiably
-> moved to the pinned image, held it through the next reconcile and returned to the
-> original image after the pin was released, each time on a fresh pod while the sibling
-> workload kept its pod and image; the running container content matched the workload’s
-> original OCI manifest and config. That walk is the earlier build’s evidence, recorded
-> before the current candidate: the Applications behaviour has changed since, and the
-> candidate’s verification is offline so far — the same CLI/PTY parity baselines pass
-> across all eleven actions, and the Desktop suite passes. The candidate’s own connected
-> walk and the two native package builds are still outstanding, so Applications
-> verification is not complete. Recorded on Linux only; on macOS and Windows a
-> successful build is still required, with no functional testing at this stage.
+> These eleven Application actions have also been walked together on the current build in
+> one Linux Desktop session against a disposable kind cluster, with Argo CD and the
+> platform’s operator in the path: 28 fixture checks and 58 of 58 assertions green, with
+> no stage left unverified. Registering an application from the Add form created the
+> `catalog` registration in AppProject `apps` on the chosen target, and Applications then
+> listed both registrations as distinct rows. Cascading cleanup, accepted explicitly,
+> removed one registration together with its workload’s custom resource and Deployment,
+> while the primary registration and its two workloads were left untouched. A pinned
+> workload’s running container verifiably moved to the pinned image, held it through the
+> next reconcile and returned to the original image after the pin was released, each time
+> on a fresh pod while the sibling workload kept its pod and image; the running container
+> content matched the workload’s original OCI manifest and config. The kind cluster was
+> torn down afterwards. Recorded on Linux only: on macOS and Windows a successful build
+> of the same app is still required, with no functional testing at this stage, so
+> Applications verification is not complete yet.
 > Each Target page also has a Notifications switch backed by its saved native preference;
 > native handler and mounted Shell tests cover saving and reading it back. Each target's pulse
 > is shown natively too: a status dot on the target's card and beside its tab, plus a badge
