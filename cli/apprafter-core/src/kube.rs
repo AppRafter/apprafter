@@ -70,6 +70,15 @@ pub use rollback::{
     KubeRollback, KubeRollbackWrite, KubeUnpinWrite,
 };
 
+/// The MigrationPlan approval transport (WI-1185), beside [`Kube`]'s plain
+/// reads: the ONE guarded status-subresource patch a confirmed approve
+/// execute may send — only `status.phase`, bound to the reviewed identity
+/// with the apiserver's own uid/resourceVersion preconditions, typed
+/// verdicts, no retry, no general editor, no status writer.
+pub mod migration;
+
+pub use migration::{KubeApprovalPatched, KubeMigrationWrite, MIGRATION_PLAN_RESOURCE};
+
 /// How long past the request timeout kubectl may take to start, fail and exit.
 const KUBECTL_GRACE: Duration = Duration::from_secs(2);
 /// kubectl can print a whole HTML page through a misbehaving proxy; a detail is one short line.
@@ -315,6 +324,19 @@ pub trait Kube: Send + Sync {
     /// `cluster.rs` untouched and the write behind the ONE narrow
     /// [`KubeUnpinWrite`] seam rather than a general editor.
     fn unpin_writes(&self) -> Option<&dyn KubeUnpinWrite> {
+        None
+    }
+
+    /// The MigrationPlan approval's write transport behind this seam
+    /// (WI-1185), when the implementation carries one: `KubectlKube` answers
+    /// `Some(self)`, every reads-only seam keeps the default `None`. The
+    /// only write this hook opens is [`KubeMigrationWrite`]'s ONE — the
+    /// guarded status-subresource patch a confirmed migration-approval
+    /// execute may send, bound to the identity the execute just
+    /// re-verified. One hook here keeps `cluster.rs` untouched and the
+    /// write behind the ONE narrow [`KubeMigrationWrite`] seam rather than
+    /// a status writer.
+    fn migration_writes(&self) -> Option<&dyn KubeMigrationWrite> {
         None
     }
 }
@@ -575,6 +597,10 @@ impl Kube for KubectlKube {
     }
 
     fn unpin_writes(&self) -> Option<&dyn KubeUnpinWrite> {
+        Some(self)
+    }
+
+    fn migration_writes(&self) -> Option<&dyn KubeMigrationWrite> {
         Some(self)
     }
 

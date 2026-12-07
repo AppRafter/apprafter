@@ -93,6 +93,16 @@ pub fn read_with(kube: &dyn Kube, cancel: &CancellationToken) -> CoreResult<Pend
     Ok(pending_plans(items))
 }
 
+/// The confirmed approval flow (D.7, WI-1185): the read-only prepare and
+/// the confirmed guarded execute beside this module's reads. Its public
+/// types re-export here, beside the module's own read types.
+mod approve;
+
+pub use approve::execute::{
+    MigrationApprovalFact, MigrationApproveExecuted, NoMigrationApprovalExecution,
+};
+pub use approve::{ApprovePlanPayload, ApprovePrepared, NoMigrationApproval};
+
 /// The string at `pointer` in `object`, when it is one.
 fn text(object: &Value, pointer: &str) -> Option<String> {
     object

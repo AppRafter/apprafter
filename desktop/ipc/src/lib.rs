@@ -14,6 +14,7 @@ mod app_scaffold;
 mod app_unpin;
 mod auth;
 mod lock;
+mod migration_approve;
 mod notice_permission;
 mod notifier;
 mod ops;
@@ -44,6 +45,7 @@ pub use app_unpin::{AppUnpinForm, AppUnpinPrepared};
 pub use auth::{AuthInfo, AuthMethod, AuthOutcome, CancelledBy, UnavailableReason};
 pub use commands::{ALLOWED_WHILE_LOCKED, COMMANDS};
 pub use lock::{LockOffPlan, LockOnPlan, LockReason, LockSectionInfo, LockState, LOCK_CHANGED};
+pub use migration_approve::{MigrationApproveForm, MigrationApprovePrepared};
 pub use notice_permission::{
     NoticePermission, NoticePermissionIntroduction, NoticePermissionOutcome,
 };

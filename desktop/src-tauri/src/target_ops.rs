@@ -113,6 +113,16 @@ pub use app_rollback::start_app_rollback_prepare;
 mod app_unpin;
 pub use app_unpin::start_app_unpin_prepare;
 
+// D.7 (WI-1185): the MigrationPlan approval's prepare/execute — the exact
+// list row's reviewed approval held over the exact selected target's own
+// access, dispatched by its OpId through the normal op_execute (THE
+// approval's own OS gesture, kept even when the store's secret is
+// offered), running only the accepted WI-1185 core doors over the ONE
+// guarded status patch. The wire types live in desktop-ipc
+// (`migration_approve`).
+mod migration_approve;
+pub use migration_approve::start_migration_approve_prepare;
+
 /// A report as the page receives it. A derived `Serialize` with string keys cannot fail; if it
 /// ever did, the panic is the operation's `internal` error.
 fn to_json<T: Serialize>(value: &T) -> serde_json::Value {

@@ -35,10 +35,10 @@ use apprafter_desktop_ipc::{
     AddSourceRead, AppAddForm, AppInfo, AppRemoveForm, AppRestartForm, AppRollbackForm,
     AppUnpinForm, CatalogueSourceArg, DraftId, InboxId, InboxItem, LiveRead, LocalScaffoldArgs,
     LocalScaffoldPlanned, LocalScaffoldSuggestions, LockOffPlan, LockOnPlan, LockSectionInfo,
-    LockState, NoticePermission, NoticePermissionIntroduction, NoticePermissionOutcome,
-    NotifierInfo, OpEvent, OpId, OpSummary, PlanView, ReadId, Settings, StandaloneScaffoldArgs,
-    StandaloneScaffoldPlanned, Subscribed, SubscriptionId, TargetAddArgs, Theme, TrayInfo,
-    TrayNoticeChoice, TrayNoticeRegistration,
+    LockState, MigrationApproveForm, NoticePermission, NoticePermissionIntroduction,
+    NoticePermissionOutcome, NotifierInfo, OpEvent, OpId, OpSummary, PlanView, ReadId, Settings,
+    StandaloneScaffoldArgs, StandaloneScaffoldPlanned, Subscribed, SubscriptionId, TargetAddArgs,
+    Theme, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration,
 };
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Runtime, State, Webview, WebviewWindow};
@@ -1037,6 +1037,39 @@ pub fn op_start_app_unpin_prepare(
     args: AppUnpinForm,
 ) -> Result<OpId, UiError> {
     target_ops::start_app_unpin_prepare(&shell, args)
+}
+
+/// Prepare the MigrationPlan approval's reviewed content on one exact named
+/// target (D.7, WI-1185); the page follows the answer's OpId
+/// (`op_subscribe`) and the typed `MigrationApprovePrepared` it completes
+/// with — a held BOUNDED review (`ready`, the plan's whole typed detail
+/// beside the plan view, whose `gesture` is `os`: THE approval asks the
+/// OS, kept even when the store's secret is offered) the page confirms
+/// ONCE by its own `op_execute`, or the core's typed refusal (a vanished
+/// plan, a phase that is not the literal pending one, an unholdable
+/// identity) — and only a `ready` answer holds anything runnable. The
+/// arguments are exactly the three user-facing choices
+/// ([`MigrationApproveForm`]): the explicitly selected target and the
+/// selected row's exact `namespace` + `name`. Nothing else is accepted —
+/// no spec, no phase, no approvedSpecHash, no UID or resourceVersion, no
+/// patch or subresource crosses in, and the whole validated payload stays
+/// in Rust under the held plan's one OpId. The executor runs only the
+/// accepted WI-1185 core door over the access the prepare opened; its
+/// typed receipt crosses whole — the approval RECORDED (a lost reply the
+/// truthful `unknown` with its one readback's observed phase, never
+/// claimed executed), or the stale-review refusal. SYNCHRONOUS, the same
+/// one-step capture-and-registration as [`op_start_app_unpin_prepare`]:
+/// the foreground admission ticket is captured here and rechecked by the
+/// executor on both sides of the plan's hold, so a lock or a cancel that
+/// lands mid-prepare holds nothing. Unlocked main window only: the gate
+/// refuses it locked, and the capability (`main.json5`) authorizes exactly
+/// the MAIN window.
+#[tauri::command]
+pub fn op_start_migration_approve_prepare(
+    shell: ShellState<'_>,
+    args: MigrationApproveForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_migration_approve_prepare(&shell, args)
 }
 
 // D.6 (WI-1089): the Add wizard's LOCAL Generate surface. Both are ASYNC and

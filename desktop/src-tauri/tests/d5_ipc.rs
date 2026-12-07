@@ -2190,6 +2190,150 @@ fn the_app_unpin_prepare_is_refused_from_a_foreign_webview_before_the_gate() {
     );
 }
 
+// The MigrationPlan approval's prepare/execute boundary (WI-1185): the
+// registered command and the real ACL (only the unlocked MAIN window), the
+// form validation refusing unknown fields/missing halves/smuggled spec/uid/rv,
+// and op_subscribe/op_cancel lifecycle.
+
+fn migration_approve_args(target: &str) -> Value {
+    json!({
+        "args": {
+            "target": target,
+            "namespace": "shop",
+            "name": "shop-1",
+        }
+    })
+}
+
+#[test]
+fn the_migration_approve_prepare_starts_on_the_main_window_and_answers_the_store_s_verdict() {
+    let rig = rig_live_reads(lock_off());
+    let reply = invoke(
+        &rig,
+        "op_start_migration_approve_prepare",
+        migration_approve_args("ghost"),
+    );
+    let Ok(op_id) = reply else {
+        panic!("the command refused a well-formed start: {reply:?}");
+    };
+    let id = op_id.as_u64().expect("the OpId is a bare number");
+    let events = follow_to_end(&rig, OpId(id));
+    assert_eq!(
+        events.len(),
+        1,
+        "the operation said one thing, its error: {events:?}"
+    );
+    match events.first() {
+        Some(OpEvent::Failed { error }) => {
+            assert_eq!(
+                error.code.as_deref(),
+                Some("apprafter::target::not_found"),
+                "{error:?}"
+            );
+            assert_eq!(error.fields["name"], json!("ghost"), "{error:?}");
+        }
+        other => panic!("the operation ended otherwise than its own error: {other:?}"),
+    }
+    assert_eq!(
+        invoke(&rig, "op_cancel", json!({ "opId": id })),
+        Ok(Value::Null)
+    );
+}
+
+#[test]
+fn a_locked_app_refuses_the_migration_approve_prepare_before_anything_runs() {
+    let rig = rig(Settings::default());
+    assert_eq!(
+        invoke(&rig, "lock_status", json!({})).unwrap()["locked"],
+        true
+    );
+    let reply = invoke(
+        &rig,
+        "op_start_migration_approve_prepare",
+        migration_approve_args("prod"),
+    );
+    match reply {
+        Err(Value::Object(error)) => {
+            assert_eq!(error["code"], json!(errors::LOCKED), "{error:?}");
+        }
+        other => panic!("a locked app started a migration approve prepare: {other:?}"),
+    }
+}
+
+#[test]
+fn a_malformed_migration_approve_invocation_starts_nothing_and_the_parser_refuses_it() {
+    let rig = rig_live_reads(lock_off());
+    let malformed = [
+        json!({}),
+        json!({ "args": { "namespace": "shop", "name": "shop-1" } }),
+        json!({ "args": { "target": "prod", "name": "shop-1" } }),
+        json!({ "args": { "target": "prod", "namespace": "shop" } }),
+        json!({ "args": { "target": "prod", "namespace": null, "name": "shop-1" } }),
+        json!({ "args": { "target": "prod", "namespace": { "ns": "shop" }, "name": "shop-1" } }),
+        json!({ "args": { "target": "prod", "namespace": "shop", "name": "shop-1", "phase": "approved" } }),
+        json!({ "args": { "target": "prod", "namespace": "shop", "name": "shop-1", "spec": {} } }),
+        json!({ "args": { "target": "prod", "namespace": "shop", "name": "shop-1", "uid": "u", "resourceVersion": "42" } }),
+        json!({ "args": { "target": "prod", "namespace": "shop", "name": "shop-1", "approvedSpecHash": "sha256:aaaa" } }),
+        json!({ "args": { "target": "prod", "namespace": "shop", "name": "shop-1", "subresource": "status" } }),
+    ];
+    for args in malformed {
+        match invoke(&rig, "op_start_migration_approve_prepare", args.clone()) {
+            Err(Value::String(error)) => {
+                assert!(
+                    error.contains("invalid args")
+                        && error.contains("command `op_start_migration_approve_prepare`"),
+                    "{args}: the command's own parser refuses: {error}"
+                );
+            }
+            other => panic!("{args}: a malformed shape started a prepare: {other:?}"),
+        }
+    }
+    assert_eq!(
+        invoke(&rig, "op_list", json!({})).unwrap(),
+        json!([]),
+        "no malformed shape registered anything"
+    );
+    let reply = invoke(
+        &rig,
+        "op_start_migration_approve_prepare",
+        migration_approve_args("ghost"),
+    );
+    assert!(
+        reply.is_ok(),
+        "a well-formed form is a well-formed start: {reply:?}"
+    );
+}
+
+#[test]
+fn the_migration_approve_prepare_is_refused_from_a_foreign_webview_before_the_gate() {
+    let rig = rig(lock_off());
+    let foreign = WebviewWindowBuilder::new(&rig._app, "other", WebviewUrl::default())
+        .build()
+        .unwrap();
+    match invoke_on(
+        &foreign,
+        "op_start_migration_approve_prepare",
+        migration_approve_args("prod"),
+    ) {
+        Err(Value::String(error)) => {
+            assert!(
+                error.contains("not allowed on window") && error.contains("\"other\""),
+                "{error}"
+            );
+            assert!(
+                error.contains("allow-op-start-migration-approve-prepare"),
+                "the refusal is the operation's own capability: {error}"
+            );
+        }
+        other => panic!("the operation answered a foreign webview: {other:?}"),
+    }
+    assert_eq!(
+        invoke(&rig, "op_list", json!({})).unwrap(),
+        json!([]),
+        "the foreign window started nothing"
+    );
+}
+
 // The D.6 Add-wizard LOCAL Generate surface (WI-1089) through the same real
 // path: the registered commands and the real ACL (the capability authorizes
 // exactly the MAIN window), the lock gate, the dispatch's synchronous

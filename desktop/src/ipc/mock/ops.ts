@@ -65,14 +65,13 @@ type OpCommand =
 export interface MockOps {
   /**
    * The view's gesture follows the class: a destructive plan asks the OS. Rust's `register_plan` also asks it for a
-   * plan that requires a gesture (`requires_gesture`, an approval); the mock's views carry no such input, so a mock
-   * approval that is not destructive reads `none`.
+   * bounded plan that requires a gesture (`requires_gesture`, an approval); pass `'os'` to register one.
    */
   registerPlan(
     view: Omit<PlanView, 'opId' | 'expiresAtMs' | 'gesture'>,
     run: MockRun,
-    /** `store_secret`: a destructive plan's gesture is the store's secret, as Rust registers it. */
-    gesture?: 'store_secret',
+    /** `store_secret`: destructive plan asks the store secret; `os`: bounded plan requires OS gesture. */
+    gesture?: 'store_secret' | 'os',
   ): PlanView;
   startRead(title: string, target: string | null, run: MockRun): OpId;
   /**
@@ -388,11 +387,13 @@ export function createMockOps(options: MockOpsOptions): MockOps {
         opId: nextOpId,
         expiresAtMs: Date.now() + MOCK_PLAN_TTL_MS,
         gesture:
-          view.class !== 'destructive'
-            ? 'none'
-            : gesture === 'store_secret'
-              ? 'store_secret'
-              : 'os',
+          gesture === 'os'
+            ? 'os'
+            : view.class !== 'destructive'
+              ? 'none'
+              : gesture === 'store_secret'
+                ? 'store_secret'
+                : 'os',
       };
       plans.set(full.opId, { view: full, run, sinks: [] });
       return full;

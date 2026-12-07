@@ -520,7 +520,7 @@ impl KubectlKube {
     /// while the child ran, so it is `Ok(None)`: dispatched-or-not unknown,
     /// `Unknown` at the verdicts, never a claimed non-write, never a retry.
     /// `Ok(Some)` is a finished child whose verdict the caller classifies.
-    fn run_write(
+    pub(super) fn run_write(
         &self,
         body: &[u8],
         args_for: impl FnOnce(&Path) -> Vec<String>,
@@ -619,7 +619,7 @@ fn pin_apply_args(body: &Path) -> Vec<String> {
 /// tempfile body is. A serialisation failure is impossible for the bodies
 /// the shared builders render — and is still a typed `Err` fired before any
 /// tempfile or child, never a panic.
-fn body_bytes(body: &Value) -> CoreResult<Vec<u8>> {
+pub(super) fn body_bytes(body: &Value) -> CoreResult<Vec<u8>> {
     serde_json::to_vec_pretty(body)
         .map_err(|e| refused_at_the_door(&format!("serialise the rollback write body: {e}")))
 }
@@ -653,7 +653,7 @@ fn guarded_document(mut body: Value, uid: &str, resource_version: &str) -> Value
 /// value that could not be the reviewed one is refused as a typed `Err`
 /// fired BEFORE anything is built, written or spawned, and `Err` never
 /// means "the write may have landed".
-fn reviewed_identity<'a>(
+pub(super) fn reviewed_identity<'a>(
     name: &'a str,
     uid: &'a str,
     resource_version: &'a str,
@@ -678,7 +678,7 @@ fn reviewed_identity<'a>(
 
 /// The workload namespace at the pin's door (WI-1114): a Kubernetes object
 /// name, or nothing runs.
-fn reviewed_namespace(namespace: &str) -> CoreResult<&str> {
+pub(super) fn reviewed_namespace(namespace: &str) -> CoreResult<&str> {
     if !is_dns_subdomain(namespace) {
         return Err(refused_at_the_door(
             "the workload namespace is not a Kubernetes object name",
@@ -731,13 +731,13 @@ fn refused_at_the_door(detail: &str) -> CoreError {
 
 /// A Kubernetes object name: an RFC 1123 subdomain — the exact rule the
 /// reads and the sibling transports hold object names to
-/// (`crate::kube::remove`'s `is_dns_subdomain`, kept private to each
-/// transport's own callers), restated here so this transport needs nothing
-/// of its siblings. Dot-separated segments of at most 63 lowercase
+/// (`crate::kube::remove`'s `is_dns_subdomain`, restated per transport),
+/// shared `pub(super)` with the sibling approval transport (WI-1185).
+/// Dot-separated segments of at most 63 lowercase
 /// alphanumeric-or-hyphen characters, each starting and ending alphanumeric,
 /// 253 characters in all: a name the apiserver could never have given an
 /// object is refused before anything is built, written or spawned.
-fn is_dns_subdomain(name: &str) -> bool {
+pub(super) fn is_dns_subdomain(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 253
         && name.split('.').all(|segment| {
@@ -797,14 +797,14 @@ fn status_reason(stderr: &str) -> Option<&str> {
 /// a 5xx, an unrecognised or empty stderr, a reset or EOF after the request
 /// was dispatched, a signal — is not a verdict: the write MAY have landed.
 /// No raw stderr text ever leaves this function.
-enum WriteVerdict {
+pub(super) enum WriteVerdict {
     Accepted,
     Conflict,
     Refused { kind: KubeErrorKind },
     Unknown,
 }
 
-fn verdict_of(out: &Finished) -> WriteVerdict {
+pub(super) fn verdict_of(out: &Finished) -> WriteVerdict {
     if out.success {
         return WriteVerdict::Accepted;
     }

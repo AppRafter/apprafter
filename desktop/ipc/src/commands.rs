@@ -143,6 +143,21 @@ pub const COMMANDS: &[&str] = &[
     // release confirmation belongs to the unlocked main window, like the
     // reads beside it.
     "op_start_app_unpin_prepare",
+    // D.7 (WI-1185): the MigrationPlan approval's prepare — the explicitly
+    // selected target and the exact list row's namespace+name ride the
+    // arguments (the row's identity whole, never a bare-name search), and
+    // NOTHING else is accepted (no spec, no phase, no approvedSpecHash, no
+    // UID or resourceVersion, no patch or subresource; unknown fields
+    // refused at the form). The typed answer holds the reviewed content —
+    // the plan's whole typed detail, the literal-pending phase gate and
+    // the holdable identity answered natively — and the held review the
+    // page confirms once by its own op_execute: an APPROVAL, so the OS's
+    // gesture is asked even when the store's secret is offered. A refusal
+    // (a vanished plan, a phase that is not the literal pending one, an
+    // unholdable identity) completes the read holding NOTHING runnable.
+    // Never on the locked allowlist: an approval belongs to the unlocked
+    // main window, like the reads beside it.
+    "op_start_migration_approve_prepare",
     // D.6 (WI-1131): the Validate door's one local read — the explicitly
     // selected folder or `.cue` file over the same live-read path as the
     // Add-source inspection beside it: page-owned id, reservation at

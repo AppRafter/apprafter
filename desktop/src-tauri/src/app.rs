@@ -2058,6 +2058,13 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         // release review the page confirms once by op_execute (a bounded
         // release asks no destructive owner gesture).
         commands::op_start_app_unpin_prepare,
+        // D.7 (WI-1185): the MigrationPlan approval's prepare — the
+        // explicitly selected target and the exact list row's
+        // namespace+name, the typed answer holding the reviewed content and
+        // the held bounded review the page confirms once by `op_execute`
+        // (its gesture is the OS's, kept even when the store's secret is
+        // offered), while every typed refusal holds nothing runnable.
+        commands::op_start_migration_approve_prepare,
         // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the one
         // shared runtime detection beside the registry's closed choices, and
         // the local manifest preparation holding the reviewed Generate plan

@@ -27,6 +27,7 @@ import type { LockOffPlan } from './generated/LockOffPlan';
 import type { LockOnPlan } from './generated/LockOnPlan';
 import type { LockSectionInfo } from './generated/LockSectionInfo';
 import type { LockState } from './generated/LockState';
+import type { MigrationApproveForm } from './generated/MigrationApproveForm';
 import type { MigrationPlanRow } from './generated/MigrationPlanRow';
 import type { NamedPlan } from './generated/NamedPlan';
 import type { NamedRegistration } from './generated/NamedRegistration';
@@ -172,6 +173,11 @@ export const API_COMMANDS = [
   // gesture is asked; the measured no-op and every refusal hold nothing
   // runnable.
   'op_start_app_unpin_prepare',
+  // D.7 (WI-1185): the MigrationPlan approval's prepare — the explicitly
+  // selected target and the selected row's exact namespace+name ride as `args`,
+  // and a ready answer holds a bounded plan whose gesture is `'os'`, confirmed
+  // once by opExecute.
+  'op_start_migration_approve_prepare',
   // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the one shared
   // runtime detection of the chosen folder beside the registry's closed
   // choices, and the local manifest preparation holding the reviewed
@@ -669,6 +675,16 @@ export const opStartAppRollbackPrepare = (args: AppRollbackForm) =>
  */
 export const opStartAppUnpinPrepare = (args: AppUnpinForm) =>
   call<OpId>('op_start_app_unpin_prepare', { args });
+/**
+ * Prepare the MigrationPlan approval review on one selected target and exact
+ * `namespace`/`name` (D.7, WI-1185): the returned OpId completes with
+ * `MigrationApprovePrepared` (`ready` with full `detail` + `plan` whose
+ * `gesture` is `os`, or `refused` with `NoMigrationApproval` and no runnable
+ * plan). Confirming runs once via `opExecute` and asks the OS gesture even when
+ * the store secret is present.
+ */
+export const opStartMigrationApprovePrepare = (args: MigrationApproveForm) =>
+  call<OpId>('op_start_migration_approve_prepare', { args });
 /**
  * The Add wizard's ONE shared runtime detection of the chosen folder beside
  * the shared registry's closed choices (D.6, WI-1089): what the folder's own

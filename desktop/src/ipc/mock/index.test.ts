@@ -160,6 +160,12 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
         registration: 'api-prod',
         workload: 'api',
       }),
+    op_start_migration_approve_prepare: () =>
+      api.opStartMigrationApprovePrepare({
+        target: 'prod-eu',
+        namespace: 'shop',
+        name: 'shop-1',
+      }),
     add_scaffold_suggest: () => api.addScaffoldSuggest('/picked/landing', 307),
     add_scaffold_prepare: () =>
       api.addScaffoldPrepare(

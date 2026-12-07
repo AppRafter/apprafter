@@ -68,6 +68,12 @@ import {
   type TopFixtureId,
   topFixture,
 } from './d5-fixtures';
+import {
+  migrationApproveAnswer,
+  migrationApproveArgsOf,
+  migrationPlanKey,
+  seedPlanPhases,
+} from './migration-approve';
 import type { Handler, MockOps, MockRun } from './ops';
 import type { MockStore } from './targets';
 
@@ -152,7 +158,8 @@ export interface MockD5 {
       | 'app-remove-start'
       | 'app-restart-start'
       | 'app-rollback-start'
-      | 'app-unpin-start';
+      | 'app-unpin-start'
+      | 'migration-approve-start';
     id: string;
   }[];
   /** Which read kinds wait for the harness instead of answering on their macrotask. */
@@ -184,6 +191,8 @@ export interface MockD5 {
    * map, so the two surfaces always agree.
    */
   readonly pins: Map<string, ImagePin>;
+  /** This install's live MigrationPlan phases (WI-1185), shared by list, detail, and approve. */
+  readonly planPhases: Map<string, string | null>;
 }
 
 /** One held-or-running read: its cancel trip, and the harness's settle. */
@@ -1102,7 +1111,10 @@ const appListScopeOf = (
  * beside a decided platform plan, because the list is the whole truth the CLI's
  * `migration list` prints. Any other target answers the reached empty list.
  */
-const planRowsFor = (target: string): MigrationPlanRow[] => {
+const planRowsFor = (
+  target: string,
+  planPhases: ReadonlyMap<string, string | null>,
+): MigrationPlanRow[] => {
   if (target !== 'prod-eu') return [];
   return [
     {
@@ -1110,21 +1122,23 @@ const planRowsFor = (target: string): MigrationPlanRow[] => {
       name: 'shop-1',
       scope: 'app',
       classification: 'destructive',
-      phase: 'pending-approval',
+      phase: planPhases.get(migrationPlanKey(target, 'shop', 'shop-1')) ?? 'pending-approval',
     },
     {
       namespace: 'other',
       name: 'shop-1',
       scope: 'app',
       classification: 'breaking',
-      phase: 'pending-approval',
+      phase: planPhases.get(migrationPlanKey(target, 'other', 'shop-1')) ?? 'pending-approval',
     },
     {
       namespace: 'apprafter-system',
       name: 'platform-bump',
       scope: 'platform',
       classification: 'requires-restart',
-      phase: 'completed',
+      phase:
+        planPhases.get(migrationPlanKey(target, 'apprafter-system', 'platform-bump')) ??
+        'completed',
     },
   ];
 };
@@ -1139,15 +1153,23 @@ const planRowsFor = (target: string): MigrationPlanRow[] => {
  * never a match; no steps; its own classification) — so a consumer that received
  * either can tell them apart.
  */
-const planAnswerFor = (namespace: string, name: string): NamedPlan => {
+const planAnswerFor = (
+  target: string,
+  namespace: string,
+  name: string,
+  planPhases: ReadonlyMap<string, string | null>,
+): NamedPlan => {
+  if (target !== 'prod-eu') return { plan: 'missing' };
+  const currentPhase = planPhases.get(migrationPlanKey(target, namespace, name));
   if (namespace === 'shop' && name === 'shop-1') {
+    const phase = currentPhase === undefined ? 'pending-approval' : currentPhase;
     const detail: MigrationPlanDetail = {
       namespace: 'shop',
       name: 'shop-1',
       created: '2026-10-16T09:00:00Z',
-      phase: 'pending-approval',
-      approvedAt: null,
-      approvedBy: null,
+      phase,
+      approvedAt: phase === 'approved' ? '2026-10-16T09:05:00Z' : null,
+      approvedBy: phase === 'approved' ? 'desktop-owner' : null,
       scope: {
         scopeType: 'application',
         application: { name: 'parser', namespace: 'default', environment: 'prod' },
@@ -1218,13 +1240,14 @@ const planAnswerFor = (namespace: string, name: string): NamedPlan => {
     return { plan: 'found', detail };
   }
   if (namespace === 'other' && name === 'shop-1') {
+    const phase = currentPhase === undefined ? 'pending-approval' : currentPhase;
     const detail: MigrationPlanDetail = {
       namespace: 'other',
       name: 'shop-1',
       created: '2026-10-16T10:00:00Z',
-      phase: 'pending-approval',
-      approvedAt: null,
-      approvedBy: null,
+      phase,
+      approvedAt: phase === 'approved' ? '2026-10-16T10:05:00Z' : null,
+      approvedBy: phase === 'approved' ? 'desktop-owner' : null,
       scope: {
         scopeType: 'application',
         application: { name: 'parser', namespace: 'default', environment: 'dev' },
@@ -2304,6 +2327,7 @@ export function d5Handlers(
     inbox: demoInbox(),
     nextInboxId: 3,
     pins: seedPins(),
+    planPhases: seedPlanPhases(),
   };
   current = d5;
 
@@ -2383,7 +2407,7 @@ export function d5Handlers(
         args,
         (_cases, target) => ({
           reach: { status: 'reached' },
-          report: planRowsFor(target),
+          report: planRowsFor(target, d5.planPhases),
           at: D5_FIXTURES.at,
         }),
         'approvals',
@@ -2400,9 +2424,9 @@ export function d5Handlers(
         d5,
         store,
         args,
-        () => ({
+        (_cases, target) => ({
           reach: { status: 'reached' },
-          report: planAnswerFor(parsed.namespace, parsed.name),
+          report: planAnswerFor(target, parsed.namespace, parsed.name, d5.planPhases),
           at: D5_FIXTURES.at,
         }),
         'plan',
@@ -3170,6 +3194,44 @@ export function d5Handlers(
             end: () => answer.run() as unknown as { result: JsonValue },
           });
           return { result: { prepare: 'ready', plan } as unknown as JsonValue };
+        },
+      });
+      return traced(opId);
+    },
+    op_start_migration_approve_prepare: (args) => {
+      const parsed = migrationApproveArgsOf(args);
+      if ('invalid' in parsed) return Promise.reject(parsed.invalid);
+      const form = parsed.args;
+      const traced = (opId: number) => {
+        d5.trace.push({ kind: 'migration-approve-start', id: String(opId) });
+        return Promise.resolve(opId);
+      };
+      if (routedCasesOf(d5, store, form.target) === null) {
+        const opId = engine.startRead(`Approve migration plan · ${form.name}`, form.target, {
+          end: () => ({ error: storeRefused(store, form.target) }),
+        });
+        return traced(opId);
+      }
+      const answer = migrationApproveAnswer(
+        form,
+        (target, namespace, name) => planAnswerFor(target, namespace, name, d5.planPhases),
+        (target, namespace, name) => {
+          d5.planPhases.set(migrationPlanKey(target, namespace, name), 'approved');
+        },
+      );
+      const opId = engine.startRead(`Approve migration plan · ${form.name}`, form.target, {
+        end: () => {
+          if (answer.prepare !== 'ready') {
+            return { result: answer as unknown as JsonValue };
+          }
+          const plan = engine.registerPlan(
+            answer.review,
+            { end: () => answer.run() as unknown as { result: JsonValue } },
+            'os',
+          );
+          return {
+            result: { prepare: 'ready', detail: answer.detail, plan } as unknown as JsonValue,
+          };
         },
       });
       return traced(opId);
