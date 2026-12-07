@@ -80,6 +80,7 @@ fn hold_plan(
     cancel: &CancellationToken,
     plan: Plan<RemovePlanPayload>,
     access: ClusterAccess,
+    secret: Option<Arc<dyn crate::ops::SecretGesture>>,
     between_insert_and_check: &WindowHook,
 ) -> CoreResult<PlanView> {
     let parts = PlanParts {
@@ -102,7 +103,7 @@ fn hold_plan(
             result: super::to_json(&applied),
         })
     });
-    let view = ops.register_plan(parts, exec);
+    let view = ops.register_plan_with(parts, exec, secret);
     between_insert_and_check();
     // The original admission, re-validated AFTER the insertion too: a
     // retirement (or a cancel) that landed inside the insert window means
@@ -158,6 +159,7 @@ fn start_app_remove_prepare_with(
     })?;
     let reads = Arc::clone(&shell.reads);
     let ops = Arc::clone(&shell.ops);
+    let secret = shell.destructive_secret_gesture();
     let context = shell.tool_context_later();
     let op_target = form.target.trim().to_string();
     let selected = form.registration.trim().to_string();
@@ -215,6 +217,7 @@ fn start_app_remove_prepare_with(
             cancel,
             plan,
             access,
+            secret,
             &between_insert_and_check,
         )?;
         completed(AppRemovePrepared::Ready { plan: view })
@@ -516,6 +519,70 @@ mod native_tests {
         assert!(!fx.ran("delete"), "{runs:?}");
         assert!(!fx.ran("patch"), "{runs:?}");
         assert!(fx.auth.asked().is_empty(), "a prepare asks nobody");
+    }
+
+    /// Bug 4 regression: preparing `app_remove` on a protected store when the
+    /// OS has no authenticator registers a `StoreSecret` gesture rather than
+    /// falling back to `Os`.
+    #[test]
+    fn preparing_on_protected_store_without_os_auth_requires_store_secret() {
+        let fx = Fixture::with_script(READY);
+        let store_root = fx.shell.context.config_root().to_path_buf();
+        let store = apprafter_core::secrets::testing::locked_store(&store_root, &[]);
+        let armored = cli_core::secrets::encrypt_for_recipient(
+            "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: http://127.0.0.1:9\nusers:\n- name: u\n  user:\n    token: t\ncontexts:\n- name: c\n  context:\n    cluster: c\n    user: u\ncurrent-context: c\n",
+            store.recipient(),
+        )
+        .unwrap();
+        std::fs::write(
+            store_root.join("state/prod/.apprafter/state.json"),
+            serde_json::json!({
+                "hetzner_cloud": {
+                    "server_id": 42,
+                    "server_name": "prod-node",
+                    "kubeconfig_age": armored,
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let clock = Arc::new(crate::ops::SystemClock);
+        let settings_dir = fx._root.path().join("no-auth-settings");
+        std::fs::create_dir(&settings_dir).unwrap();
+        let settings = crate::settings::SettingsStore::load(&settings_dir, &*clock);
+        settings
+            .set(apprafter_desktop_ipc::Settings::default())
+            .unwrap();
+        let shell = Shell::new_with(
+            settings,
+            Arc::new(crate::auth::NoAuthenticator),
+            clock,
+            apprafter_core::Context::for_desktop(store_root, "http://127.0.0.1:9")
+                .with_home_dir(Some(fx._root.path().join("home")))
+                .with_request_timeout(Duration::from_secs(60)),
+            crate::env::ToolSearchPath::known(
+                fx._root.path().join("bin").into_os_string(),
+                apprafter_core::PathSource::Explicit,
+            ),
+            false,
+            crate::app::ShellExtras {
+                live_read_permission: Some(Ok(())),
+                ..crate::app::ShellExtras::default()
+            },
+            |_| {},
+        );
+        let _ = shell.app_info();
+        shell
+            .unlock_with_password(zeroize::Zeroizing::new(
+                store.recovery_key().expose().to_string(),
+            ))
+            .unwrap();
+
+        let sink = Arc::new(Recorder::default());
+        let id = start_app_remove_prepare(&shell, form()).unwrap();
+        let view = result_of(terminal(&shell, id, &sink));
+        assert_eq!(view["prepare"], "ready", "{view}");
+        assert_eq!(view["plan"]["gesture"], "store_secret", "{view}");
     }
 
     /// Only the normal op_execute dispatches; the destructive gesture is

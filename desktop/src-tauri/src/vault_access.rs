@@ -232,14 +232,17 @@ impl DesktopVaultAccess {
         self.lock().as_ref().is_some_and(|k| k.page_locked)
     }
 
-    /// The shell's re-read of a protected store (the final verifier's finding 8): whether the
-    /// key held is `store_id`'s — then it stays — and otherwise any key held goes, the epoch
-    /// moving on; decided and done in one step under `held`'s lock, so an unlock's `keep`
-    /// never lands between them. The shell calls it under the machine's lock
-    /// (`LockMachine::lock_unlocked_unless`), which that `keep` holds too.
-    pub fn keep_only(&self, store_id: &StoreId) -> bool {
+    /// The shell's re-read of a protected store (the final verifier's finding 8, D.4b F16):
+    /// whether the key held matches BOTH `store_id` AND `vault_id` on disk — then it stays —
+    /// and otherwise any key held goes, the epoch moving on; decided and done in one step under
+    /// `held`'s lock, so an unlock's `keep` never lands between them. The shell calls it under
+    /// the machine's lock (`LockMachine::lock_unlocked_unless`), which that `keep` holds too.
+    pub fn keep_only(&self, store_id: &StoreId, vault_id: Option<VaultId>) -> bool {
         let mut held = self.lock();
-        if held.as_ref().is_some_and(|k| &k.store_id == store_id) {
+        if held
+            .as_ref()
+            .is_some_and(|k| &k.store_id == store_id && vault_id.is_some_and(|v| k.vault_id == v))
+        {
             return true;
         }
         if let Some(old) = held.take() {
@@ -1148,23 +1151,49 @@ mod tests {
         );
     }
 
-    /// The final verifier's finding 8: the re-read keeps the key only if it is the store's,
-    /// and drops another's, in one step; the epoch moves only when a key went.
+    /// The final verifier's finding 8: the re-read keeps the key only if it is the store's
+    /// AND the vault's own generation id, and drops any other's, in one step; the epoch moves
+    /// only when a key went.
     #[test]
     fn keep_only_keeps_the_store_s_key_and_drops_another_s() {
         let dir = tempfile::tempdir().unwrap();
         let store = locked_store(dir.path(), &[]);
         let (_, a) = access();
         let id = store.store_id.clone();
+        let vid = Some(store.vault_id);
         let before = a.epoch();
-        assert!(!a.keep_only(&id));
+        assert!(!a.keep_only(&id, vid));
         assert_eq!(a.epoch(), before, "nothing held, nothing moved");
         let opened = a.open_typed(dir.path(), &id, key(&store)).unwrap();
         a.keep(id.clone(), opened);
-        assert!(a.keep_only(&id) && a.holds(&id));
+        assert!(a.keep_only(&id, vid) && a.holds(&id));
         assert_eq!(a.epoch(), before);
-        assert!(!a.keep_only(&other_id()));
+        assert!(!a.keep_only(&other_id(), vid));
         assert!(!a.holds(&id) && a.epoch() != before);
+    }
+
+    /// D.4b F16: a key-change rotation keeps the same `store_id` while minting a new
+    /// `vault_id`; `keep_only` must drop the stale key and move the epoch on.
+    #[test]
+    fn keep_only_drops_the_key_when_vault_id_rotates_under_the_same_store_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = locked_store(dir.path(), &[]);
+        let (_, a) = access();
+        let id = store.store_id.clone();
+        let opened = a.open_typed(dir.path(), &id, key(&store)).unwrap();
+        a.keep(id.clone(), opened);
+        let before = a.epoch();
+        let rotated = apprafter_core::vault::VaultId([0xff; 16]);
+        assert_ne!(rotated, store.vault_id);
+        assert!(!a.keep_only(&id, Some(rotated)));
+        assert!(!a.holds(&id));
+        assert_ne!(a.epoch(), before);
+        let second = a.open_typed(dir.path(), &id, key(&store)).unwrap();
+        a.keep(id.clone(), second);
+        let before_missing = a.epoch();
+        assert!(!a.keep_only(&id, None));
+        assert!(!a.holds(&id));
+        assert_ne!(a.epoch(), before_missing);
     }
 
     /// The final verifier's finding 12: a write the core took a key for before a lock keeps

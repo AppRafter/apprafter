@@ -217,7 +217,7 @@ const isCounts = (value: unknown): value is LogsCounts =>
 const isServiceInfo = (value: unknown): value is ServiceInfo =>
   isRecord(value) &&
   isString(value.name) &&
-  isStringArray(value.ports) &&
+  Array.isArray(value.ports) &&
   value.ports.every(isFiniteNumber);
 
 const isForwardEnd = (value: unknown): value is ForwardEnd => {

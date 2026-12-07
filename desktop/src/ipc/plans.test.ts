@@ -93,3 +93,76 @@ test('runRead rejects with OperationFailed when the read fails', async () => {
   expect(failed).toBeInstanceOf(OperationFailed);
   expect((failed as OperationFailed).error.code).toBe(CORE_ERROR_CODES.TARGET_TOKEN_REJECTED);
 });
+
+test('awayLineOfResult flags non-applied D.6 remove, restart, rollback, and unpin outcomes', async () => {
+  const { awayLineOfResult } = await import('./plans');
+
+  expect(awayLineOfResult('Remove', { removed: 'applied' })).toBeNull();
+  expect(awayLineOfResult('Remove', { removed: 'stopped' })).toEqual({
+    text: 'Remove: removal stopped before completion.',
+    failed: true,
+  });
+  expect(awayLineOfResult('Remove', { removed: 'refused' })).toEqual({
+    text: 'Remove: removal was refused — nothing changed.',
+    failed: true,
+  });
+
+  expect(awayLineOfResult('Restart', { restarted: 'applied' })).toBeNull();
+  expect(awayLineOfResult('Restart', { restarted: 'stopped' })).toEqual({
+    text: 'Restart: restart stopped before completion.',
+    failed: true,
+  });
+  expect(awayLineOfResult('Restart', { restarted: 'refused' })).toEqual({
+    text: 'Restart: restart was refused — nothing changed.',
+    failed: true,
+  });
+
+  expect(
+    awayLineOfResult('Rollback', { rollback: 'git_revision', patch: { patch: 'requested' } }),
+  ).toBeNull();
+  for (const state of ['conflict', 'refused', 'unknown', 'not_attempted']) {
+    expect(
+      awayLineOfResult('Rollback', { rollback: 'git_revision', patch: { patch: state } }),
+    ).toEqual({
+      text: `Rollback: rollback patch ended in '${state}' — check the cluster before retrying.`,
+      failed: true,
+    });
+  }
+
+  expect(
+    awayLineOfResult('Rollback', { rollback: 'image_pin', pin: { pin: 'pinned' } }),
+  ).toBeNull();
+  for (const state of ['conflict', 'refused', 'unknown', 'not_attempted']) {
+    expect(
+      awayLineOfResult('Rollback', { rollback: 'image_pin', pin: { pin: state } }),
+    ).toEqual({
+      text: `Rollback: image pin ended in '${state}' — check the cluster before retrying.`,
+      failed: true,
+    });
+  }
+
+  expect(awayLineOfResult('Rollback', { rollback: 'refused' })).toEqual({
+    text: 'Rollback: rollback was refused — nothing changed.',
+    failed: true,
+  });
+
+  expect(
+    awayLineOfResult('Unpin', { unpin: 'released', release: { release: 'requested' } }),
+  ).toBeNull();
+  for (const state of ['conflict', 'refused', 'unknown', 'not_attempted']) {
+    expect(
+      awayLineOfResult('Unpin', { unpin: 'released', release: { release: state } }),
+    ).toEqual({
+      text: `Unpin: unpin release ended in '${state}' — check the cluster before retrying.`,
+      failed: true,
+    });
+  }
+  expect(awayLineOfResult('Unpin', { unpin: 'already_unpinned' })).toEqual({
+    text: 'Unpin: no image pin was set — nothing changed.',
+    failed: false,
+  });
+  expect(awayLineOfResult('Unpin', { unpin: 'refused' })).toEqual({
+    text: 'Unpin: unpin was refused — nothing changed.',
+    failed: true,
+  });
+});

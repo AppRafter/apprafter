@@ -5,7 +5,7 @@
 // the valid causes named (render pending, spec.expose omitted, selector override) — and
 // the unhealthy refusal keeps the observed verdicts, never invented ones.
 import { describe, expect, test } from 'bun:test';
-import { noOpenReadWords, syncHealthWords } from './appOpen';
+import { decodeAppOpen, noOpenReadWords, syncHealthWords } from './appOpen';
 
 describe('noOpenReadWords — the raw-YAML arm is the unknown-primary answer (WI-1167)', () => {
   test('no_workloads says the primary Service is unknown, and why', () => {
@@ -44,5 +44,62 @@ describe('noOpenReadWords — the unhealthy refusal is unchanged (WI-1167 guard)
     expect(words.tone).toBe('warn');
     const unknown = noOpenReadWords({ why: 'unhealthy', sync: null, health: null });
     expect(unknown.text).toContain(syncHealthWords(null, null));
+  });
+});
+
+describe('decodeAppOpen — ServiceInfo accepts declared numeric ports', () => {
+  test('resolved, forwarded, and ambiguous_service decode non-empty numeric port arrays', () => {
+    const resolved = decodeAppOpen({
+      open: 'resolved',
+      resolution: {
+        namespace: 'web-prod',
+        service: { name: 'web-svc', ports: [8080, 8443] },
+        workload: 'web',
+        containerPort: 8080,
+        sync: 'Synced',
+        health: 'Healthy',
+      },
+    });
+    expect(resolved).not.toBeNull();
+    expect(resolved?.open).toBe('resolved');
+
+    const forwarded = decodeAppOpen({
+      open: 'forwarded',
+      resolution: {
+        namespace: 'web-prod',
+        service: { name: 'web-svc', ports: [8080] },
+        workload: 'web',
+        containerPort: 8080,
+        sync: 'Synced',
+        health: 'Healthy',
+      },
+      localPort: 18080,
+      end: {
+        end: 'stopped',
+        counts: { stdoutEvents: 1, stderrEvents: 0, stdoutBytes: 12, stderrBytes: 0 },
+      },
+    });
+    expect(forwarded?.open).toBe('forwarded');
+
+    const ambiguous = decodeAppOpen({
+      open: 'refused',
+      why: {
+        why: 'ambiguous_service',
+        candidates: [
+          { name: 'svc-a', ports: [80] },
+          { name: 'svc-b', ports: [443] },
+        ],
+      },
+    });
+    expect(ambiguous?.open).toBe('refused');
+
+    const malformed = decodeAppOpen({
+      open: 'refused',
+      why: {
+        why: 'ambiguous_service',
+        candidates: [{ name: 'svc-a', ports: ['8080'] }],
+      },
+    });
+    expect(malformed).toBeNull();
   });
 });

@@ -86,7 +86,8 @@ use apprafter_core::lock::limits::{
     DisplayKind, LimitClient, SessionEvents as CoreSessionEvents, SshFacts,
 };
 use apprafter_core::lock::{HolderHardening, UnlockWindow};
-use apprafter_core::secrets::{VaultAccess, STORE_FILE};
+use apprafter_core::secrets::{vault_id_on_disk, VaultAccess, STORE_FILE};
+use apprafter_core::vault::{VaultId, VAULT_FILE};
 use apprafter_core::{Context, CoreError, SecretString, UiError};
 use apprafter_desktop_ipc::{
     AppInfo, LocalScaffoldArgs, LockReason, LockState, OpId, Os, PlanView, Quitting, ReadId,
@@ -270,14 +271,16 @@ impl Drop for FlowGuard {
     }
 }
 
-/// What the idle tick compares to notice the store changed under the app (D.4a T74; critic
-/// B finding 19): `store.yaml`'s length and modification time, or its absence; on Unix also the
-/// root folder's mode and owner (D.4a F17), so a root others can now change — or that is the
-/// account's alone again — is noticed within a tick. The root only: a folder below it is
-/// noticed at the next focus or re-read. Two `stat`s.
+/// What the idle tick compares to notice the store changed under the app (D.4a T74; D.4b F16;
+/// critic B finding 19): `store.yaml` and `vault` lengths and modification times (or their
+/// absence), `vault_id` from the vault header prefix (so same-second / same-length rekeys still
+/// trigger), plus on Unix the root folder's mode and owner (D.4a F17), so a re-lock, key
+/// rotation, or root permission change is noticed within a tick.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreStamp {
     file: Option<(u64, Option<SystemTime>)>,
+    vault: Option<(u64, Option<SystemTime>)>,
+    vault_id: Option<VaultId>,
     #[cfg(unix)]
     root: Option<(u32, u32)>,
 }
@@ -288,6 +291,10 @@ impl StoreStamp {
             file: std::fs::metadata(root.join(STORE_FILE))
                 .ok()
                 .map(|m| (m.len(), m.modified().ok())),
+            vault: std::fs::metadata(root.join(VAULT_FILE))
+                .ok()
+                .map(|m| (m.len(), m.modified().ok())),
+            vault_id: vault_id_on_disk(root).ok().flatten(),
             #[cfg(unix)]
             root: std::fs::metadata(root).ok().map(|m| {
                 use std::os::unix::fs::MetadataExt;
@@ -1007,9 +1014,11 @@ impl Shell {
             if self.flows.load(SeqCst) == 0 {
                 if now.protected {
                     let id = now.id.clone();
+                    let vault_id = now.vault_id;
                     self.lock
                         .lock_unlocked_unless(LockReason::SecretsLocked, || {
-                            id.as_ref().is_some_and(|id| self.vault.keep_only(id))
+                            id.as_ref()
+                                .is_some_and(|id| self.vault.keep_only(id, vault_id))
                         });
                 } else {
                     self.vault.drop_key();
@@ -1082,6 +1091,17 @@ impl Shell {
         }
     }
 
+    /// The store-secret gesture for a destructive plan when the store is protected and no OS
+    /// authenticator is available (D.4a T76). Shared across `Shell::register_plan` and held
+    /// destructive-plan adapters (e.g. `app_remove`) so the fallback has one rule.
+    pub(crate) fn destructive_secret_gesture(&self) -> Option<Arc<dyn SecretGesture>> {
+        if self.lock.protected() && !self.auth.info().available {
+            self.store_secret_gesture(None)
+        } else {
+            None
+        }
+    }
+
     /// Keep a plan ([`OperationManager::register_plan`]). On a protected store with no OS
     /// authenticator a destructive plan's gesture is the store's secret (D.4a T76), typed into
     /// the confirm dialog's field and opened against the vault, where D.2 refused the plan. A
@@ -1089,11 +1109,7 @@ impl Shell {
     /// finding 24): the manager gives the store's secret to a destructive plan only
     /// ([`OperationManager::register_plan_with`]), so that rule has one place.
     pub fn register_plan(&self, parts: PlanParts, exec: Executor) -> PlanView {
-        let secret = if self.lock.protected() && !self.auth.info().available {
-            self.store_secret_gesture(None)
-        } else {
-            None
-        };
+        let secret = self.destructive_secret_gesture();
         self.ops.register_plan_with(parts, exec, secret)
     }
 
@@ -2163,6 +2179,17 @@ pub fn opener_plugin<R: Runtime>() -> impl tauri::plugin::Plugin<R> {
         .build()
 }
 
+/// Open a validated loopback URL through the native opener plugin when registered.
+/// Returns `false` cleanly when the plugin is absent (e.g. mock test rigs) so tests never
+/// launch a host browser; lives here so `commands.rs` obeys `tests/plugin_guard.rs`.
+pub fn open_local_url<R: Runtime>(app: &AppHandle<R>, url: &str) -> bool {
+    use tauri_plugin_opener::OpenerExt;
+    if app.try_state::<tauri_plugin_opener::Opener<R>>().is_none() {
+        return false;
+    }
+    app.opener().open_url(url, None::<&str>).is_ok()
+}
+
 /// The clipboard plugin. The capability grants `write_text` alone: the app copies a report or a
 /// command out, and never reads what another program put on the clipboard (D.3 overview R11).
 pub fn clipboard_plugin<R: Runtime>() -> impl tauri::plugin::Plugin<R> {
@@ -2283,12 +2310,13 @@ struct ScaffoldPrepareArgs {
 /// cannot admit the old request under a new stamp. The lock's refusal has priority
 /// over the captured fence verdict; malformed arguments never own an id.
 fn admit_command(cell: &ShellCell, command: &str, payload: &InvokeBody) -> Result<(), UiError> {
-    const RESERVED: [&str; 12] = [
+    const RESERVED: [&str; 13] = [
         "cluster_status",
         "cluster_top",
         "platform_show",
         "app_list",
         "app_status",
+        "app_add_hints",
         // D.7 (WI-1180): the Approvals tab's two read-only reads ride the same
         // reservation-at-dispatch discipline as every live read beside them.
         "migration_plans",
@@ -4249,6 +4277,24 @@ mod tests {
         // And the other way: locked from a terminal under the unlocked app.
         locked_store(&root, &[]);
         super::idle_tick(&r.shell);
+        assert_eq!(r.shell.lock.state().reason, Some(LockReason::SecretsLocked));
+    }
+
+    /// D.4b F16: a vault rotated externally (e.g. CLI `lock rekey` / `lock recovery`) keeps
+    /// the same `store_id` in `store.yaml` while writing a new `vault_id` in `vault`; the
+    /// idle tick / recheck must detect the rotated vault, drop the stale key, and lock.
+    #[test]
+    fn idle_tick_locks_and_drops_key_when_vault_rotates_under_same_store_id() {
+        let (r, store) = locked_rig();
+        r.shell.unlock_with_password(secret(&store)).unwrap();
+        assert!(r.shell.vault.holds(&store.store_id));
+        let root = r.shell.context.config_root().to_path_buf();
+        let rotated_dir = tempfile::tempdir().unwrap();
+        let locked_root = locked_store(rotated_dir.path(), &[]);
+        assert_ne!(locked_root.vault_id, store.vault_id);
+        std::fs::copy(rotated_dir.path().join(VAULT_FILE), root.join(VAULT_FILE)).unwrap();
+        r.shell.recheck_if_changed();
+        assert!(!r.shell.vault.holds(&store.store_id));
         assert_eq!(r.shell.lock.state().reason, Some(LockReason::SecretsLocked));
     }
 

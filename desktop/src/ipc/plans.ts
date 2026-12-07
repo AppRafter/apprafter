@@ -144,6 +144,75 @@ export function awayLineOfResult(title: string, result: JsonValue): AwayLine | n
       failed: true,
     };
   }
+  if (record.removed === 'stopped') {
+    return {
+      text: `${title}: removal stopped before completion.`,
+      failed: true,
+    };
+  }
+  if (record.removed === 'refused') {
+    return {
+      text: `${title}: removal was refused — nothing changed.`,
+      failed: true,
+    };
+  }
+  if (record.restarted === 'stopped') {
+    return {
+      text: `${title}: restart stopped before completion.`,
+      failed: true,
+    };
+  }
+  if (record.restarted === 'refused') {
+    return {
+      text: `${title}: restart was refused — nothing changed.`,
+      failed: true,
+    };
+  }
+  if (record.rollback === 'refused') {
+    return {
+      text: `${title}: rollback was refused — nothing changed.`,
+      failed: true,
+    };
+  }
+  if (record.rollback === 'git_revision') {
+    const patch = (record.patch as Record<string, unknown> | undefined)?.patch;
+    if (patch !== 'requested') {
+      return {
+        text: `${title}: rollback patch ended in '${String(patch ?? 'unknown')}' — check the cluster before retrying.`,
+        failed: true,
+      };
+    }
+  }
+  if (record.rollback === 'image_pin') {
+    const pin = (record.pin as Record<string, unknown> | undefined)?.pin;
+    if (pin !== 'pinned') {
+      return {
+        text: `${title}: image pin ended in '${String(pin ?? 'unknown')}' — check the cluster before retrying.`,
+        failed: true,
+      };
+    }
+  }
+  if (record.unpin === 'refused') {
+    return {
+      text: `${title}: unpin was refused — nothing changed.`,
+      failed: true,
+    };
+  }
+  if (record.unpin === 'released') {
+    const release = (record.release as Record<string, unknown> | undefined)?.release;
+    if (release !== 'requested') {
+      return {
+        text: `${title}: unpin release ended in '${String(release ?? 'unknown')}' — check the cluster before retrying.`,
+        failed: true,
+      };
+    }
+  }
+  if (record.unpin === 'already_unpinned') {
+    return {
+      text: `${title}: no image pin was set — nothing changed.`,
+      failed: false,
+    };
+  }
   return null;
 }
 

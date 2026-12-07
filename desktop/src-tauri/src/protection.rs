@@ -23,8 +23,10 @@
 use std::io;
 use std::path::Path;
 
-use apprafter_core::secrets::{read_store_file, LockSlotKind, SecretsMode, StoreId};
-use apprafter_core::vault::VAULT_FILE;
+use apprafter_core::secrets::{
+    read_store_file, vault_id_on_disk, LockSlotKind, SecretsMode, StoreId,
+};
+use apprafter_core::vault::{VaultId, VAULT_FILE};
 use apprafter_core::{CoreError, UiError};
 use apprafter_desktop_ipc::SecretsInfo;
 use cli_core::{store_privacy, CliError, TargetStorePaths, VaultProblem};
@@ -38,6 +40,9 @@ pub struct Protection {
     pub protected: bool,
     /// The id the vault must name, when it can be read.
     pub id: Option<StoreId>,
+    /// The vault's own generation id (D.4b F16), when `id` is present and the
+    /// vault header can be read; `None` otherwise (failing `keep_only` closed).
+    pub vault_id: Option<VaultId>,
     /// The root, home-abbreviated.
     pub store: String,
     /// Why the lock state cannot be used (see the module docs); `None` otherwise.
@@ -66,6 +71,7 @@ impl Protection {
                 slots: Vec::new(),
                 protected: false,
                 id: None,
+                vault_id: None,
                 store,
                 problem: None,
             },
@@ -78,6 +84,9 @@ impl Protection {
                     .id
                     .clone()
                     .filter(|_| file.secrets != SecretsMode::Files && vault);
+                let vault_id = id
+                    .as_ref()
+                    .and_then(|_| vault_id_on_disk(root).ok().flatten());
                 // O8's lost vault: a lock nothing opens, said in the core's words. An
                 // interrupted run without its vault (`locking`, `unlocking`) is no problem.
                 let lost = file.secrets == SecretsMode::Locked && !vault;
@@ -93,6 +102,7 @@ impl Protection {
                     slots: file.slots.iter().map(|s| s.kind).collect(),
                     protected: id.is_some(),
                     id,
+                    vault_id,
                     store,
                     problem,
                 }
@@ -104,6 +114,7 @@ impl Protection {
                     slots: Vec::new(),
                     protected: true,
                     id: None,
+                    vault_id: None,
                     store,
                     problem: Some(UiError::from(&CoreError::from(e))),
                 }
@@ -153,6 +164,7 @@ mod tests {
         assert_eq!(p.slots, vec![LockSlotKind::RecoveryKey]);
         assert!(p.protected && p.problem.is_none());
         assert_eq!(p.id.as_ref(), Some(&store.store_id));
+        assert_eq!(p.vault_id, Some(store.vault_id));
         let info = p.info();
         assert!(info.protected && info.mode == SecretsMode::Locked && info.problem.is_none());
     }
@@ -235,6 +247,7 @@ mod tests {
         assert_eq!(p.mode, SecretsMode::Locked);
         assert!(p.protected);
         assert_eq!(p.id.as_ref(), Some(&store.store_id));
+        assert_eq!(p.vault_id, Some(store.vault_id));
         assert_eq!(p.slots, vec![LockSlotKind::RecoveryKey]);
         let problem = p
             .problem

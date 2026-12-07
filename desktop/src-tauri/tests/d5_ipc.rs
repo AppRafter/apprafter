@@ -198,6 +198,30 @@ fn an_unsafe_read_id_owns_no_app_list_and_the_read_never_starts() {
     }
 }
 
+/// D.6 (`app_add_hints`): `admit_command::RESERVED` includes `app_add_hints`, so invoking it
+/// through the real ACL reserves and claims its read id instead of rejecting every invoke
+/// with `"the read id is not an owned read"`.
+#[test]
+fn an_app_add_hints_through_the_real_acl_answers_the_target_store_s_own_verdict() {
+    let rig = rig_live_reads(lock_off());
+    let reply = invoke(&rig, "app_add_hints", json!({ "target": "ghost", "readId": 10 }));
+    let Err(Value::Object(error)) = reply else {
+        panic!("expected store verdict for missing target: {reply:?}");
+    };
+    assert_eq!(
+        error["code"],
+        json!("apprafter::target::not_found"),
+        "expected store verdict instead of unowned-read dispatch error: {error:?}"
+    );
+    assert_eq!(error["fields"]["name"], json!("ghost"));
+    // The id ended with the answer: a fresh read may own it again.
+    let second = invoke(&rig, "app_add_hints", json!({ "target": "ghost", "readId": 10 }));
+    let Err(Value::Object(second_err)) = second else {
+        panic!("expected store verdict on re-used read id: {second:?}");
+    };
+    assert_eq!(second_err["code"], json!("apprafter::target::not_found"));
+}
+
 // The D.6 app status (WI-1057) through the same real path: the registered
 // command, the dispatch reservation — which demands the registration the
 // command will run with — the lock and the startup fence, and the

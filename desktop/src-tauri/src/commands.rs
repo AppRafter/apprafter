@@ -873,8 +873,7 @@ pub fn op_start_app_open<R: Runtime>(
     let launch: Option<std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>> =
         if open_browser == Some(true) {
             Some(std::sync::Arc::new(move |url: &str| {
-                use tauri_plugin_opener::OpenerExt;
-                app.opener().open_url(url, None::<&str>).is_ok()
+                crate::app::open_local_url(&app, url)
             }))
         } else {
             None

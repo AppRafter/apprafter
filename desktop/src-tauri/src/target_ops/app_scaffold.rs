@@ -87,9 +87,7 @@ use apprafter_core::apps::scaffold::{
     StandaloneScaffoldPrepared, StandaloneScaffoldReview,
 };
 use apprafter_core::apps::source::{checkout_source, CheckoutSource, GIT_READ_TIMEOUT};
-use apprafter_core::{
-    CancellationToken, ChangeAction, CoreError, CoreResult, Outcome, PlanClass, PlannedChange,
-};
+use apprafter_core::{ChangeAction, CoreError, CoreResult, Outcome, PlanClass, PlannedChange};
 pub use apprafter_desktop_ipc::{
     ExtraWhy, HeldLocalScaffold, HeldStandaloneScaffold, LocalScaffoldArgs,
     LocalScaffoldConfidence, LocalScaffoldDetection, LocalScaffoldPlanned, LocalScaffoldRefusal,
@@ -323,7 +321,7 @@ pub fn plan_local_scaffold(
         &folder,
         "origin",
         GIT_READ_TIMEOUT,
-        &CancellationToken::new(),
+        guard.token(),
     )? {
         CheckoutSource::Suggestion(said) => said.repo_url,
         CheckoutSource::Unavailable(_) => None,
@@ -340,9 +338,9 @@ pub fn plan_local_scaffold(
     };
     // Core's own read-only plan: the identity judged first, the destination's real
     // facts checked, the exact bytes rendered through the CLI's one template copy.
-    // Nothing is written here; a cancel has nothing to cancel (no operation yet);
-    // every refusal is a typed answer.
-    let prepared = plan(&folder, &choices, &CancellationToken::new())?;
+    // Nothing is written here; every refusal is a typed answer, and `read_cancel`
+    // trips `guard.token()`.
+    let prepared = plan(&folder, &choices, guard.token())?;
     // The reads answered — for the lock period they were admitted in. A retired
     // request (a read_cancel, a quit, a lock transition, a reload) or a moved
     // consent fence makes this answer nobody's: it is refused whole, no plan is
@@ -580,7 +578,7 @@ pub fn plan_standalone_scaffold(
         &folder,
         "origin",
         GIT_READ_TIMEOUT,
-        &CancellationToken::new(),
+        guard.token(),
     )? {
         CheckoutSource::Suggestion(said) => said.repo_url,
         CheckoutSource::Unavailable(_) => None,
@@ -597,10 +595,9 @@ pub fn plan_standalone_scaffold(
     // Core's own read-only prepare: the identity judged first, the
     // destination's real facts as the intent names them, the legacy vendored
     // module measured whole, the exact bytes rendered through the CLI's one
-    // template copy. Nothing is written, removed or cleaned here; a cancel
-    // has nothing to cancel (no operation yet); every refusal is a typed
-    // answer.
-    let prepared = prepare_standalone(&folder, intent, &choices, &CancellationToken::new())?;
+    // template copy. Nothing is written, removed or cleaned here; `read_cancel`
+    // trips `guard.token()`; every refusal is a typed answer.
+    let prepared = prepare_standalone(&folder, intent, &choices, guard.token())?;
     // The reads answered — for the lock period they were admitted in. A
     // retired request or a moved consent fence makes this answer nobody's:
     // it is refused whole, no plan is made of it, and the caller re-plans

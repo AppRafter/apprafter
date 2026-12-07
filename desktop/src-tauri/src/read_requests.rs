@@ -169,6 +169,12 @@ impl ReadGuard {
         self.entry.stamp
     }
 
+    /// The reservation's cancellation token, tripped when `read_cancel` or a
+    /// lifecycle transition retires the read.
+    pub fn token(&self) -> &CancellationToken {
+        &self.entry.cancel
+    }
+
     /// From now, a trip of the reservation reaches this interest: the relay's
     /// registration is made under the relay's own guard alone — no page-map lock,
     /// no registry work (B85) — and `on_cancel` fires at once when the reservation
