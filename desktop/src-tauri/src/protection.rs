@@ -31,6 +31,18 @@ use apprafter_core::{CoreError, UiError};
 use apprafter_desktop_ipc::SecretsInfo;
 use cli_core::{store_privacy, CliError, TargetStorePaths, VaultProblem};
 
+/// Result of peeking at the on-disk `vault` file's header for generation matching (D.4b F16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultHeaderId {
+    /// No vault file was found (or the store is not protected).
+    Absent,
+    /// Valid vault header naming its generation id.
+    Known(VaultId),
+    /// A vault file exists on disk, but its header could not be parsed (corrupt/unreadable).
+    /// `recheck` must not prematurely lock the app so `lock_info` surfaces the vault error.
+    Unreadable,
+}
+
 /// The store's state, as one read found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Protection {
@@ -40,9 +52,8 @@ pub struct Protection {
     pub protected: bool,
     /// The id the vault must name, when it can be read.
     pub id: Option<StoreId>,
-    /// The vault's own generation id (D.4b F16), when `id` is present and the
-    /// vault header can be read; `None` otherwise (failing `keep_only` closed).
-    pub vault_id: Option<VaultId>,
+    /// The vault's own generation id state (D.4b F16).
+    pub vault_id: VaultHeaderId,
     /// The root, home-abbreviated.
     pub store: String,
     /// Why the lock state cannot be used (see the module docs); `None` otherwise.
@@ -71,7 +82,7 @@ impl Protection {
                 slots: Vec::new(),
                 protected: false,
                 id: None,
-                vault_id: None,
+                vault_id: VaultHeaderId::Absent,
                 store,
                 problem: None,
             },
@@ -84,9 +95,14 @@ impl Protection {
                     .id
                     .clone()
                     .filter(|_| file.secrets != SecretsMode::Files && vault);
-                let vault_id = id
-                    .as_ref()
-                    .and_then(|_| vault_id_on_disk(root).ok().flatten());
+                let vault_id = match id.as_ref() {
+                    Some(_) => match vault_id_on_disk(root) {
+                        Ok(Some(vid)) => VaultHeaderId::Known(vid),
+                        Ok(None) => VaultHeaderId::Absent,
+                        Err(_) => VaultHeaderId::Unreadable,
+                    },
+                    None => VaultHeaderId::Absent,
+                };
                 // O8's lost vault: a lock nothing opens, said in the core's words. An
                 // interrupted run without its vault (`locking`, `unlocking`) is no problem.
                 let lost = file.secrets == SecretsMode::Locked && !vault;
@@ -114,7 +130,7 @@ impl Protection {
                     slots: Vec::new(),
                     protected: true,
                     id: None,
-                    vault_id: None,
+                    vault_id: VaultHeaderId::Absent,
                     store,
                     problem: Some(UiError::from(&CoreError::from(e))),
                 }
@@ -164,7 +180,7 @@ mod tests {
         assert_eq!(p.slots, vec![LockSlotKind::RecoveryKey]);
         assert!(p.protected && p.problem.is_none());
         assert_eq!(p.id.as_ref(), Some(&store.store_id));
-        assert_eq!(p.vault_id, Some(store.vault_id));
+        assert_eq!(p.vault_id, super::VaultHeaderId::Known(store.vault_id));
         let info = p.info();
         assert!(info.protected && info.mode == SecretsMode::Locked && info.problem.is_none());
     }
@@ -247,7 +263,7 @@ mod tests {
         assert_eq!(p.mode, SecretsMode::Locked);
         assert!(p.protected);
         assert_eq!(p.id.as_ref(), Some(&store.store_id));
-        assert_eq!(p.vault_id, Some(store.vault_id));
+        assert_eq!(p.vault_id, super::VaultHeaderId::Known(store.vault_id));
         assert_eq!(p.slots, vec![LockSlotKind::RecoveryKey]);
         let problem = p
             .problem

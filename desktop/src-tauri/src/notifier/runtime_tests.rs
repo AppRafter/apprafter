@@ -2211,9 +2211,12 @@ fn d5_notifier_freshness_a_running_generation_stays_fresh_past_one_cadence_and_e
 fn d5_notifier_freshness_a_real_backoff_maps_to_the_300s_window_not_a_next_check_guess() {
     let pieces = pieces(&[TARGET], true);
     let runtime = start(&pieces);
-    let _ = await_info("the reached first cycle", &runtime, |info| {
+    let first = await_info("the reached first cycle", &runtime, |info| {
         matches!(info.state, NotifierState::Running)
     });
+    let first_stamp = first.targets[0]
+        .checked_at
+        .expect("the first cycle's sampled stamp");
     *lock(&pieces.dispatcher.reach) = ClusterReach::Unreachable {
         error: unreachable_error(),
     };
@@ -2231,7 +2234,7 @@ fn d5_notifier_freshness_a_real_backoff_maps_to_the_300s_window_not_a_next_check
     }
     // The eleventh unreachable check armed the backoff: its publication is
     // the arming cycle's own.
-    let armed_at = 11 * 61_000;
+    let armed_at = first_stamp.saturating_add(11 * 61_000);
     let armed = await_info("the arming cycle's publication", &runtime, |info| {
         matches!(info.state, NotifierState::Running)
             && info

@@ -233,16 +233,28 @@ impl DesktopVaultAccess {
     }
 
     /// The shell's re-read of a protected store (the final verifier's finding 8, D.4b F16):
-    /// whether the key held matches BOTH `store_id` AND `vault_id` on disk — then it stays —
-    /// and otherwise any key held goes, the epoch moving on; decided and done in one step under
-    /// `held`'s lock, so an unlock's `keep` never lands between them. The shell calls it under
-    /// the machine's lock (`LockMachine::lock_unlocked_unless`), which that `keep` holds too.
-    pub fn keep_only(&self, store_id: &StoreId, vault_id: Option<VaultId>) -> bool {
+    /// whether the key held matches `store_id` AND (when readable) the on-disk `vault_id` — then
+    /// it stays — and otherwise any key held goes, the epoch moving on; decided and done in one
+    /// step under `held`'s lock, so an unlock's `keep` never lands between them. If the vault
+    /// header itself is unreadable/corrupt (`VaultHeaderId::Unreadable`), the key is kept so
+    /// `lock_info` can surface the underlying vault error rather than masquerading as `Locked`.
+    /// The shell calls it under the machine's lock (`LockMachine::lock_unlocked_unless`), which
+    /// that `keep` holds too.
+    pub fn keep_only(
+        &self,
+        store_id: &StoreId,
+        vault_id: crate::protection::VaultHeaderId,
+    ) -> bool {
         let mut held = self.lock();
-        if held
-            .as_ref()
-            .is_some_and(|k| &k.store_id == store_id && vault_id.is_some_and(|v| k.vault_id == v))
-        {
+        let keep = held.as_ref().is_some_and(|k| {
+            &k.store_id == store_id
+                && match vault_id {
+                    crate::protection::VaultHeaderId::Known(v) => k.vault_id == v,
+                    crate::protection::VaultHeaderId::Unreadable => true,
+                    crate::protection::VaultHeaderId::Absent => false,
+                }
+        });
+        if keep {
             return true;
         }
         if let Some(old) = held.take() {
@@ -1152,15 +1164,16 @@ mod tests {
     }
 
     /// The final verifier's finding 8: the re-read keeps the key only if it is the store's
-    /// AND the vault's own generation id, and drops any other's, in one step; the epoch moves
-    /// only when a key went.
+    /// AND the vault's own generation id (or the header is corrupt/unreadable so `lock_info` can
+    /// report the fault), and drops any other's, in one step; the epoch moves only when a key
+    /// went.
     #[test]
     fn keep_only_keeps_the_store_s_key_and_drops_another_s() {
         let dir = tempfile::tempdir().unwrap();
         let store = locked_store(dir.path(), &[]);
         let (_, a) = access();
         let id = store.store_id.clone();
-        let vid = Some(store.vault_id);
+        let vid = crate::protection::VaultHeaderId::Known(store.vault_id);
         let before = a.epoch();
         assert!(!a.keep_only(&id, vid));
         assert_eq!(a.epoch(), before, "nothing held, nothing moved");
@@ -1173,7 +1186,8 @@ mod tests {
     }
 
     /// D.4b F16: a key-change rotation keeps the same `store_id` while minting a new
-    /// `vault_id`; `keep_only` must drop the stale key and move the epoch on.
+    /// `vault_id`; `keep_only` must drop the stale key and move the epoch on, while an
+    /// unreadable header preserves the held key so `lock_info` reports the corrupt vault.
     #[test]
     fn keep_only_drops_the_key_when_vault_id_rotates_under_the_same_store_id() {
         let dir = tempfile::tempdir().unwrap();
@@ -1185,13 +1199,17 @@ mod tests {
         let before = a.epoch();
         let rotated = apprafter_core::vault::VaultId([0xff; 16]);
         assert_ne!(rotated, store.vault_id);
-        assert!(!a.keep_only(&id, Some(rotated)));
+        assert!(!a.keep_only(&id, crate::protection::VaultHeaderId::Known(rotated)));
         assert!(!a.holds(&id));
         assert_ne!(a.epoch(), before);
         let second = a.open_typed(dir.path(), &id, key(&store)).unwrap();
         a.keep(id.clone(), second);
+        let before_unreadable = a.epoch();
+        assert!(a.keep_only(&id, crate::protection::VaultHeaderId::Unreadable));
+        assert!(a.holds(&id));
+        assert_eq!(a.epoch(), before_unreadable);
         let before_missing = a.epoch();
-        assert!(!a.keep_only(&id, None));
+        assert!(!a.keep_only(&id, crate::protection::VaultHeaderId::Absent));
         assert!(!a.holds(&id));
         assert_ne!(a.epoch(), before_missing);
     }
