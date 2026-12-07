@@ -7931,7 +7931,18 @@ D.4b — слоты ОС, управление слотами, смена клю
 > 🏁 SR: трек D
 
 - [x] **D.6** app — 11 команд, логи и port-forward как Session, мастер добавления. **L.**
-- [ ] **D.7** approvals — `migration *`, полный план, OS-жест; app-scope reject — путь git revert. **M.**
+- [ ] **D.7** approvals — `migration *`, полный план, OS-жест; app-scope reject — путь git revert;
+      SourceCredential — re-widen coverage в spec (ADR 0039, не app). **В работе:** читающий срез
+      принят (WI-1180 — список всех планов/фаз/namespace и полный план ровно того адреса, что в
+      строке списка, read-only); no-write скоуп-гайденс в detail принят (WI-1187 — что делать
+      вместо reject, по `spec.scope.type` самого объекта, не по namespace: цитата правила
+      admission webhook'а дословно как guidance, не как ответ сервера; app → revert изменения в
+      репо приложения + Application reconciler supersede (ADR 0027); SourceCredential → re-widen
+      coverage в spec + SourceCredential reconciler supersede, approve-only; platform → approve
+      и reject остаются в CLI; scope не назван → никаких скоуп-слов и никакого reject-action;
+      решённый план → не «отменяемый», без actionable-шага; ни одной write-команды и Git-вызова,
+      имена/адреса точные — проверено mounted-экранами и trace IPC). Ещё не завершено: нативный
+      OS-approve, platform reject из окна, Linux walk. **M.**
 - [ ] **D.8** data — `db`, `volume`, `secret` (seal = все ключи), `repo creds`. **L.**
 - [ ] **D.9** networking — `target ip` / `cert` / `domain` / `firewall`, `platform egress`. **M.**
 - [ ] **D.10** platform — `upgrade` (включая re-check), `freeze` / `unfreeze` / `rescue` /
@@ -8059,7 +8070,8 @@ D.4b — слоты ОС, управление слотами, смена клю
 > проверок фикстуры и 58/58 утверждений, exit 0; офлайн-бейслайны CLI/PTY по всем 11
 > командам — 143 случая; Desktop-сьют — 2342 проверки, 0 провалов; внешний верификатор —
 > из `850ff329`. Ранний walk WI-1137 (54/54) остаётся отдельной исторической записью
-> до-парити сборки и на кандидата не переносится. D.7 готова и не начата; ручная приёмка
+> до-парити сборки и на кандидата не переносится. **На момент закрытия D.6** D.7 была готова
+> к старту и не начата (её «в работе»-состояние ниже — позже этой записи); ручная приёмка
 > D.5 (WI-433) — отдельный пункт.
 
 ---

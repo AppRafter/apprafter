@@ -349,6 +349,25 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > neither this verification nor the work that follows. Applications verification is
 > complete on Linux; native package verification for macOS and Windows is explicitly
 > deferred.
+> Each Target tab's **Approvals** section (in progress, read-only so far) lists every
+> MigrationPlan in every namespace and every phase — the rows `apprafter migration list`
+> prints — and a row opens that exact namespace+name's own plan page with its whole typed
+> detail. The page writes nothing: there is no approve and no reject anywhere in it. For a
+> plan still waiting for a decision, the page shows what its own carried scope
+> (`spec.scope.type`, never the namespace) makes of a reject, quoting the admission
+> webhook's rule verbatim as guidance rather than as any server answer: an
+> application-scope plan cannot be rejected anywhere (the webhook refuses the rejected
+> phase on every path, [ADR 0027](adr/0027-migrationplan-unification.md)) — the alternative is to revert the reviewed change in
+> the application repo and let the Application reconciler supersede the plan; a
+> SourceCredential-scope plan is not an application plan — its rule ([ADR 0039](adr/0039-source-credential.md)) is to
+> re-widen the credential's coverage in its spec and let the SourceCredential reconciler
+> supersede it, and the scope is approve-only; a platform-scope plan's approve and reject
+> both stay with the CLI; a plan whose object names no scope gets no scope-specific words
+> and no reject action; and a decided plan is not told to revert as if it were still
+> actionable. Approve from the window — the OS-protected decision gesture — is not
+> delivered yet. Mounted-screen and wire-trace regressions cover the scope-specific
+> guidance and that only reads ride the IPC, including a plan inside `apprafter-system`
+> and coinciding plan names.
 > Each Target page also has a Notifications switch backed by its saved native preference;
 > native handler and mounted Shell tests cover saving and reading it back. Each target's pulse
 > is shown natively too: a status dot on the target's card and beside its tab, plus a badge

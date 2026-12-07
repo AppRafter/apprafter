@@ -152,7 +152,12 @@ describe('the Approvals host navigation (D.7, WI-1180)', () => {
       expect(body.indexOf('scale-to-zero')).toBeLessThan(body.indexOf('env-reference-removal'));
       expect(body).toContain('null');
       expect(screen.getAllByText('—').length).toBeGreaterThanOrEqual(1);
-      expect(screen.getByText(/Approve and reject stay with the CLI/)).toBeDefined();
+      // The app-scope plan's own page names its scope's rule, and approve — never the
+      // generic "approve and reject stay with the CLI" (WI-1187: the webhook refuses
+      // an application-scope reject everywhere).
+      expect(screen.getByText(/Reject is refused for application scope/)).toBeDefined();
+      expect(screen.getByText(/Approve stays with the CLI/)).toBeDefined();
+      expect(screen.queryByText(/Approve and reject stay with the CLI/)).toBeNull();
 
       // Back: the list remounts from the cache and — the live frame's own
       // refetch-on-mount — reads again; what must NOT ride the back is a plan ask.
@@ -199,6 +204,80 @@ describe('the Approvals host navigation (D.7, WI-1180)', () => {
     expect(await screen.findByText('No MigrationPlans in any namespace')).toBeDefined();
     expect(screen.queryByText('shop/shop-1')).toBeNull();
   });
+
+  test(
+    'the reject-alternative journey rides no write: each row’s exact address is the read, ' +
+      'even inside apprafter-system or with coinciding names (WI-1187)',
+    async () => {
+      mountHost('prod-eu');
+      await setVisible(true);
+      const user = userEvent.setup();
+      await until('the list read rides the host', () => count('migration_plans') >= 1);
+      await settleIpc();
+
+      // Row one (shop/shop-1): an application-scope plan waiting — its page quotes the
+      // webhook's rule and says approve only, never "approve and reject stay with the CLI".
+      let list = await screen.findByRole('table', { name: 'Migration plans' });
+      await user.click(within(list).getByRole('button', { name: 'shop/shop-1' }));
+      await until('the first drill-in rides', () => count('migration_plan') === 1);
+      await settleIpc();
+      expect(
+        screen.getByText(
+          'application-scope MigrationPlans cannot be rejected; revert the Git commit in your application repo and let the Application reconciler supersede this plan (ADR 0027)',
+        ),
+      ).toBeDefined();
+      expect(screen.queryByText(/Approve and reject stay with the CLI/)).toBeNull();
+      await user.click(screen.getByText('Back to the list'));
+
+      // Row two (other/shop-1): the COINCIDING name is a different read at a different
+      // address, and its application-scope rule is its own.
+      list = await screen.findByRole('table', { name: 'Migration plans' });
+      await user.click(within(list).getByRole('button', { name: 'other/shop-1' }));
+      await until('the second drill-in rides', () => count('migration_plan') === 2);
+      await settleIpc();
+      expect(
+        screen.getByText(
+          'application-scope MigrationPlans cannot be rejected; revert the Git commit in your application repo and let the Application reconciler supersede this plan (ADR 0027)',
+        ),
+      ).toBeDefined();
+      await user.click(screen.getByText('Back to the list'));
+
+      // Row three (apprafter-system/platform-bump): the platform row inside
+      // apprafter-system is still addressed by ITS exact namespace+name — and the
+      // mock's answer is the reached missing, its own state, never another plan.
+      list = await screen.findByRole('table', { name: 'Migration plans' });
+      await user.click(
+        within(list).getByRole('button', { name: 'apprafter-system/platform-bump' }),
+      );
+      await until('the third drill-in rides', () => count('migration_plan') === 3);
+      await settleIpc();
+      expect(screen.getByText('No MigrationPlan at apprafter-system/platform-bump')).toBeDefined();
+
+      // The whole trace: each ask named its exact address — two coinciding names, one
+      // inside apprafter-system — and NOTHING write-shaped ever rode the wire: the
+      // Approvals commands are the two reads only, and no command name carries a
+      // decision word.
+      expect(planSelectors()).toEqual([
+        ['prod-eu', 'shop', 'shop-1'],
+        ['prod-eu', 'other', 'shop-1'],
+        ['prod-eu', 'apprafter-system', 'platform-bump'],
+      ]);
+      // The journey's whole command set, closed: unlock and settings_get (the
+      // beforeEach's session), the Tauri event channel the visibility lifecycle
+      // rides, and the two Approvals reads with their subscribe — nothing else, and
+      // nothing a decision could ride.
+      const readCommands =
+        /^(unlock|settings_get|plugin:event\|(?:emit|listen)|migration_plans|migration_plan|read_cancel|op_subscribe)$/;
+      for (const entry of calls) {
+        expect(entry.cmd).toMatch(readCommands);
+        expect(entry.cmd).not.toMatch(/approve|reject/i);
+      }
+      const migrationCommands = new Set(
+        calls.filter((entry) => entry.cmd.startsWith('migration')).map((entry) => entry.cmd),
+      );
+      expect([...migrationCommands].sort()).toEqual(['migration_plan', 'migration_plans']);
+    },
+  );
 
   test('a detail reply released after the target switch never lands on the new mount', async () => {
     // The wire HOLDS the exact-plan read: the ask rides, the answer waits — the

@@ -14,8 +14,18 @@
 // as `null` (a recorded value — a change TO null is a fact), while an OMITTED half
 // renders as the unmeasured `—` (an unrecorded half is not a change to null); `false`,
 // `0`, and nesting render as the values they are. No decision control exists anywhere on
-// this page: approve/reject stay CLI-only in this slice — the page says so where a
-// reader would look for the action.
+// this page, and nothing here writes. Where a reader would look for the reject action,
+// the page says what this plan's OWN facts make of one (WI-1187): the scope is
+// `spec.scope.type` as the object carries it — never the namespace, never an invented
+// repo or commit — and a still-waiting plan gets the alternative its scope names, with
+// the admission webhook's rule quoted verbatim and said to be guidance (nothing was
+// sent, so no server answer is claimed): application scope reverts the reviewed change
+// in the application repo and lets the Application reconciler supersede (ADR 0027);
+// SourceCredential scope is NOT an app — its rule is to re-widen the credential's
+// coverage in spec (ADR 0039), an approve-only scope. Platform scope's approve and
+// reject both stay with the CLI — never claimed approve-only; a plan whose object names
+// no scope gets no scope-specific words and no reject action; and a decided plan is not
+// told to revert as if it were still actionable.
 import { type ReactNode, useState } from 'react';
 import { Button } from '../../components/Button';
 import { type DataColumn, DataTable, type SortState } from '../../components/DataTable';
@@ -65,6 +75,42 @@ export interface PlanDetailScreenProps {
 
 /** The unmeasured marker this repo already uses — an OMITTED half, never 0 or null. */
 const UNMEASURED = '—';
+
+/**
+ * The admission webhook's own words for the two scopes whose plans cannot reach the
+ * rejected phase, verbatim (operator/admission-webhook/src/validator_migrationplan.rs
+ * 345–355; the Rust `\`-continuations join with single spaces). These are quoted as
+ * guidance on the page — never presented as an answer this page received.
+ */
+export const APPLICATION_REJECT_RULE =
+  'application-scope MigrationPlans cannot be rejected; revert the Git commit in your application repo and let the Application reconciler supersede this plan (ADR 0027)';
+export const SOURCECREDENTIAL_REJECT_RULE =
+  'sourcecredential-scope MigrationPlans cannot be rejected; re-widen the SourceCredential coverage in your spec and let the SourceCredential reconciler supersede this plan (ADR 0039). sourcecredential-scope plans are approve-only';
+
+/**
+ * What this plan's OWN facts make of a reject (WI-1187). The scope is `spec.scope.type`
+ * as the object carries it — never the namespace, never the list row's word, so a plan
+ * inside `apprafter-system` is not platform by address and two equal names never share
+ * a rule. The pending/decided line is the phase's: `pending-approval` — or a plan whose
+ * controller has written no status yet, the shape the CLI prints as `pending-approval` —
+ * is still waiting; anything else is decided and gets no actionable alternative.
+ */
+export type RejectStanding =
+  | { readonly kind: 'application' }
+  | { readonly kind: 'sourcecredential' }
+  | { readonly kind: 'platform' }
+  | { readonly kind: 'unnamed' }
+  | { readonly kind: 'decided'; readonly phase: string };
+
+const PENDING_APPROVAL = 'pending-approval';
+
+export function rejectStanding(scopeType: string | null, phase: string | null): RejectStanding {
+  if (phase !== null && phase !== PENDING_APPROVAL) return { kind: 'decided', phase };
+  if (scopeType === 'application') return { kind: 'application' };
+  if (scopeType === 'sourcecredential') return { kind: 'sourcecredential' };
+  if (scopeType === 'platform') return { kind: 'platform' };
+  return { kind: 'unnamed' };
+}
 
 /**
  * One wire value's own words: an omitted property is `—` (absent, NOT null); an
@@ -187,6 +233,9 @@ function PlanBody({ detail }: { detail: Extract<NamedPlan, { plan: 'found' }>['d
   const app = detail.scope.application;
   const credential = detail.scope.sourceCredential;
   const phaseWords = detail.phase ?? 'none recorded yet — the plan is waiting';
+  // The reject facts come from this plan's own carried scope and phase — never the
+  // namespace, never a guess.
+  const standing = rejectStanding(detail.scope.scopeType, detail.phase);
   return (
     <>
       <section style={{ display: 'grid', gap: 6 }}>
@@ -258,6 +307,7 @@ function PlanBody({ detail }: { detail: Extract<NamedPlan, { plan: 'found' }>['d
           )}
         </div>
       </section>
+      <InsteadOfReject standing={standing} detail={detail} />
       <section style={{ display: 'grid', gap: 6 }}>
         <h2 style={{ margin: 0, fontSize: 16 }}>Trigger</h2>
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 16 }}>
@@ -363,9 +413,171 @@ function PlanBody({ detail }: { detail: Extract<NamedPlan, { plan: 'found' }>['d
         )}
       </section>
       <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
+        {readNoteWords(standing)}
+      </p>
+    </>
+  );
+}
+
+/** Where a reader would look for the reject action (WI-1187): the plan's own scope's
+ *  rule, quoted verbatim from the admission webhook, and the alternative that rule
+ *  names — said as guidance, never as a server answer this page received (nothing was
+ *  sent). A still-waiting plan gets its scope's actionable words; a decided plan is not
+ *  told to revert as if it were still actionable. No control exists here and nothing
+ *  writes. */
+function InsteadOfReject({
+  standing,
+  detail,
+}: {
+  standing: RejectStanding;
+  detail: Extract<NamedPlan, { plan: 'found' }>['detail'];
+}): ReactNode {
+  if (standing.kind === 'decided') {
+    return (
+      <section style={{ display: 'grid', gap: 6 }}>
+        <h2 style={{ margin: 0, fontSize: 16 }}>This plan is decided</h2>
+        <p style={{ margin: 0 }} role="note">
+          Its phase is <code>{standing.phase}</code> — nothing waits for a rejection decision, and
+          no revert-instead-of-reject step is offered here as if it were still actionable.
+        </p>
+      </section>
+    );
+  }
+  if (standing.kind === 'platform') {
+    return (
+      <section style={{ display: 'grid', gap: 6 }}>
+        <h2 style={{ margin: 0, fontSize: 16 }}>Rejection for a platform-scope plan</h2>
+        <p style={{ margin: 0 }} role="note">
+          This plan waits for a decision, and reject is not refused for platform scope: approve and
+          reject both stay with the CLI (<code>apprafter migration approve …</code>,{' '}
+          <code>apprafter migration reject …</code>). This page reads only.
+        </p>
+      </section>
+    );
+  }
+  if (standing.kind === 'unnamed') {
+    return (
+      <section style={{ display: 'grid', gap: 6 }}>
+        <h2 style={{ margin: 0, fontSize: 16 }}>Reject and this plan&apos;s unnamed scope</h2>
+        <p style={{ margin: 0 }} role="note">
+          This plan waits for a decision, but its object names no scope type, so this page offers no
+          scope-specific alternative and claims no reject for it anywhere. Approve stays with the
+          CLI.
+        </p>
+      </section>
+    );
+  }
+  const application = standing.kind === 'application' ? detail.scope.application : null;
+  const credential = standing.kind === 'sourcecredential' ? detail.scope.sourceCredential : null;
+  return (
+    <section style={{ display: 'grid', gap: 6 }}>
+      <h2 style={{ margin: 0, fontSize: 16 }}>
+        {standing.kind === 'application'
+          ? 'Reject is refused for application scope — what to do instead'
+          : 'Reject is refused for SourceCredential scope — what to do instead'}
+      </h2>
+      {standing.kind === 'application' ? (
+        <p style={{ margin: 0 }}>
+          This plan waits for a decision, and an application-scope plan cannot be rejected — not
+          from this page and not from the CLI: the admission webhook refuses the rejected phase on
+          every path (ADR 0027). The alternative happens in the application repo
+          {application?.name !== null && application?.name !== undefined && (
+            <>
+              {' '}
+              of <code>{application.name}</code>
+              {application.namespace !== null && (
+                <>
+                  {' '}
+                  in <code>{application.namespace}</code>
+                </>
+              )}
+            </>
+          )}
+          : revert the reviewed change there, and the Application reconciler supersedes this plan.
+        </p>
+      ) : (
+        <p style={{ margin: 0 }}>
+          This plan waits for a decision and cannot be rejected — and it is not an application plan,
+          so the alternative is not a Git revert: re-widen the SourceCredential&apos;s coverage in
+          its spec
+          {credential?.name !== null && credential?.name !== undefined && (
+            <>
+              {' '}
+              of <code>{credential.name}</code>
+              {credential.namespace !== null && (
+                <>
+                  {' '}
+                  in <code>{credential.namespace}</code>
+                </>
+              )}
+            </>
+          )}
+          , and the SourceCredential reconciler supersedes this plan (ADR 0039). Approving it stays
+          with the CLI.
+        </p>
+      )}
+      <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }}>
+        The admission webhook&apos;s rule, verbatim — guidance for you, not an answer this page
+        received; nothing was sent and nothing wrote:
+      </p>
+      <blockquote
+        style={{
+          margin: 0,
+          padding: '6px 12px',
+          borderLeft: '2px solid var(--fg-faint)',
+          fontSize: 13,
+        }}
+      >
+        {standing.kind === 'application' ? APPLICATION_REJECT_RULE : SOURCECREDENTIAL_REJECT_RULE}
+      </blockquote>
+    </section>
+  );
+}
+
+/** The read-only note's words per standing: the generic "approve and reject stay with
+ *  the CLI" names a reject the webhook would refuse for application and SourceCredential
+ *  scopes and a decision no decided plan is owed, so those say approve only, and point
+ *  at the rule the page already quotes. */
+function readNoteWords(standing: RejectStanding): ReactNode {
+  if (standing.kind === 'platform') {
+    return (
+      <>
         This page reads only. Approve and reject stay with the CLI (`apprafter migration …`);
         nothing here writes.
-      </p>
+      </>
+    );
+  }
+  if (standing.kind === 'application') {
+    return (
+      <>
+        This page reads only. Approve stays with the CLI (`apprafter migration approve …`); an
+        application-scope plan cannot be rejected anywhere — its rule above says what to do instead.
+        Nothing here writes.
+      </>
+    );
+  }
+  if (standing.kind === 'sourcecredential') {
+    return (
+      <>
+        This page reads only. Approve stays with the CLI (`apprafter migration approve …`); a
+        SourceCredential-scope plan is approve-only, and reject is refused everywhere. Nothing here
+        writes.
+      </>
+    );
+  }
+  if (standing.kind === 'unnamed') {
+    return (
+      <>
+        This page reads only. Approve stays with the CLI (`apprafter migration …`); whether reject
+        could exist depends on the scope this plan does not name, so nothing here offers one.
+        Nothing here writes.
+      </>
+    );
+  }
+  return (
+    <>
+      This page reads only. Approve stays with the CLI (`apprafter migration …`); this plan&apos;s
+      phase is decided, so no rejection decision is open. Nothing here writes.
     </>
   );
 }

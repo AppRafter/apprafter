@@ -14,9 +14,10 @@
 // The rows' ONE control is the exact-address button the host may wire (D.7): a read-only
 // jump to that namespace+name's own plan page, nothing else — a row with no identity
 // navigates nowhere and stays its honest `?`. There is NO decision control anywhere: no
-// approve, no reject, nothing write-shaped — decisions stay CLI-only in this slice. No
-// query, no effect, no transport, no clock of its own; the `liveControl` is a header slot
-// the host injects.
+// approve, no reject, nothing write-shaped. The note says approve stays with the CLI and
+// leaves reject to the plan's own page: whether a reject exists at all is the plan
+// scope's own rule (WI-1187), not the list's to promise. No query, no effect, no
+// transport, no clock of its own; the `liveControl` is a header slot the host injects.
 import { type ReactNode, useState } from 'react';
 import { Button } from '../../components/Button';
 import { type DataColumn, DataTable, type SortState } from '../../components/DataTable';
@@ -174,7 +175,8 @@ function Rows({
       <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
         Every plan and every phase is listed — a decided plan stays until the operator's cleanup
         prunes it, exactly as `apprafter migration list` prints. Opening a plan only reads it;
-        decisions stay with the CLI.
+        approve stays with the CLI, and a plan that cannot be rejected says so on its own page —
+        with what to do instead.
       </p>
     </>
   );

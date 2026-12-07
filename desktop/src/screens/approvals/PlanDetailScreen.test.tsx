@@ -309,8 +309,13 @@ test('back returns to the list and no decision control exists anywhere', () => {
   for (const label of buttons) {
     expect(label).not.toMatch(/approve|reject/i);
   }
-  // The page says where decisions live, and that it writes nothing.
-  expect(screen.getByText(/Approve and reject stay with the CLI/)).toBeTruthy();
+  // The page says where approve lives, that reject is refused for THIS plan's
+  // application scope anywhere, and that it writes nothing (WI-1187).
+  expect(screen.getByText(/Approve stays with the CLI/)).toBeTruthy();
+  expect(screen.getByText(/cannot be rejected anywhere/)).toBeTruthy();
+  // The stale generic wording — "Approve and reject stay with the CLI" — names a
+  // reject the webhook would refuse here; it must not survive on this plan.
+  expect(screen.queryByText(/Approve and reject stay with the CLI/)).toBeNull();
 });
 
 describe('scope facts', () => {
@@ -340,5 +345,187 @@ describe('scope facts', () => {
     };
     renderDetail(readOf(found(base)));
     expect(screen.getByText('(base)')).toBeTruthy();
+  });
+});
+
+describe('the scope’s own reject rule, quoted verbatim (WI-1187)', () => {
+  // The admission webhook's own sentences, copied independently from
+  // operator/admission-webhook/src/validator_migrationplan.rs:345–355 (the Rust
+  // `\`-continuations join with single spaces). The page must render THESE, exactly.
+  const WEBHOOK_APPLICATION_RULE =
+    'application-scope MigrationPlans cannot be rejected; revert the Git commit in your application repo and let the Application reconciler supersede this plan (ADR 0027)';
+  const WEBHOOK_SOURCECREDENTIAL_RULE =
+    'sourcecredential-scope MigrationPlans cannot be rejected; re-widen the SourceCredential coverage in your spec and let the SourceCredential reconciler supersede this plan (ADR 0039). sourcecredential-scope plans are approve-only';
+
+  const withScope = (
+    scope: MigrationPlanDetail['scope'],
+    overrides: Partial<MigrationPlanDetail> = {},
+  ): MigrationPlanDetail => ({ ...FULL_DETAIL, scope, ...overrides });
+
+  function noRejectControl(): void {
+    const buttons = Array.from(document.body.querySelectorAll('button')).map(
+      (button) => button.textContent ?? '',
+    );
+    for (const label of buttons) expect(label).not.toMatch(/approve|reject/i);
+  }
+
+  /** The page's read-only footer note — the one note that ends "here writes." */
+  function footer(): HTMLElement {
+    return screen.getByText(/here writes\.\s*$/i);
+  }
+
+  test('an application-scope plan shows its rule verbatim and the repo/reconciler alternative', () => {
+    renderDetail(readOf(found(FULL_DETAIL)));
+    // The webhook's exact sentence, character for character — and never the other
+    // scope's rule.
+    expect(screen.getByText(WEBHOOK_APPLICATION_RULE)).toBeTruthy();
+    expect(screen.queryByText(WEBHOOK_SOURCECREDENTIAL_RULE)).toBeNull();
+    const guidance = screen.getByText(/Reject is refused for application scope/).closest('section');
+    if (guidance === null) throw new Error('the application guidance did not render');
+    // The alternative is the plan's own application — named from the object, never an
+    // invented repo path or commit.
+    expect(guidance.textContent).toContain('revert the reviewed change');
+    expect(guidance.textContent).toContain('Application reconciler supersedes');
+    expect(guidance.textContent).toContain('parser');
+    // The quote is said to be guidance: this page sent nothing, so no server answer
+    // is claimed.
+    expect(guidance.textContent).toContain('guidance for you, not an answer this page received');
+    expect(guidance.textContent).toContain('nothing was sent');
+    // The footer: approve only — the generic "approve and reject stay with the CLI"
+    // wording must not promise a reject the webhook refuses everywhere.
+    expect(footer().textContent).toContain('Approve stays with the CLI');
+    expect(footer().textContent).toContain('cannot be rejected anywhere');
+    expect(footer().textContent).not.toContain('Approve and reject stay with the CLI');
+    noRejectControl();
+  });
+
+  test('a SourceCredential-scope plan quotes its own distinct rule, not a Git revert', () => {
+    const credential: MigrationPlanDetail = withScope({
+      scopeType: 'sourcecredential',
+      application: null,
+      components: [],
+      sourceCredential: { name: 'upstream-mirror', namespace: 'apprafter-system' },
+    });
+    renderDetail(readOf(found(credential)));
+    expect(screen.getByText(WEBHOOK_SOURCECREDENTIAL_RULE)).toBeTruthy();
+    // NOT the application rule: this scope is not an app, and its alternative is
+    // re-widening the coverage, not a Git revert.
+    expect(screen.queryByText(WEBHOOK_APPLICATION_RULE)).toBeNull();
+    const guidance = screen
+      .getByText(/Reject is refused for SourceCredential scope/)
+      .closest('section');
+    if (guidance === null) throw new Error('the SourceCredential guidance did not render');
+    expect(guidance.textContent).toContain('not an application plan');
+    expect(guidance.textContent).toContain('not a Git revert');
+    expect(guidance.textContent).toContain('re-widen');
+    expect(guidance.textContent).toContain('SourceCredential reconciler supersedes');
+    expect(guidance.textContent).toContain('upstream-mirror');
+    expect(guidance.textContent).not.toContain('revert the reviewed change');
+    // Approve-only is the rule's own word; the footer repeats it and never the
+    // generic "approve and reject" wording.
+    expect(footer().textContent).toContain('approve-only');
+    expect(footer().textContent).not.toContain('Approve and reject stay with the CLI');
+    noRejectControl();
+  });
+
+  test('a pending platform plan is never claimed approve-only; its guidance stays accurate', () => {
+    const platform: MigrationPlanDetail = withScope({
+      scopeType: 'platform',
+      application: null,
+      components: ['pg'],
+      sourceCredential: null,
+    });
+    renderDetail(readOf(found(platform)));
+    // No scope-specific webhook quote is shown for platform: neither scope's rule.
+    expect(screen.queryByText(WEBHOOK_APPLICATION_RULE)).toBeNull();
+    expect(screen.queryByText(WEBHOOK_SOURCECREDENTIAL_RULE)).toBeNull();
+    expect(screen.queryByText(/approve-only/)).toBeNull();
+    // The accurate platform words: approve AND reject both stay with the CLI.
+    expect(footer().textContent).toContain('Approve and reject stay with the CLI');
+    const guidance = screen.getByText(/Rejection for a platform-scope plan/).closest('section');
+    if (guidance === null) throw new Error('the platform guidance did not render');
+    expect(guidance.textContent).toContain('reject is not refused for platform scope');
+    noRejectControl();
+  });
+
+  test('an unnamed or unknown scope shows no scope rule and no reject action', () => {
+    for (const scopeType of [null, 'mystery']) {
+      const unnamed: MigrationPlanDetail = withScope({
+        scopeType,
+        application: null,
+        components: [],
+        sourceCredential: null,
+      });
+      const mounted = renderDetail(readOf(found(unnamed)));
+      expect(screen.queryByText(WEBHOOK_APPLICATION_RULE)).toBeNull();
+      expect(screen.queryByText(WEBHOOK_SOURCECREDENTIAL_RULE)).toBeNull();
+      expect(screen.queryByText(/what to do instead/)).toBeNull();
+      // The honest words: the scope is not named, and nothing offers a reject.
+      expect(screen.getByText(/does not name/)).toBeTruthy();
+      expect(footer().textContent).toContain('Approve stays with the CLI');
+      expect(footer().textContent).not.toContain('Approve and reject stay with the CLI');
+      noRejectControl();
+      mounted.unmount();
+    }
+  });
+
+  test('a decided plan gets no actionable alternative — pending vs terminal is kept apart', () => {
+    for (const phase of ['completed', 'failed', 'approved', 'executing']) {
+      const decided: MigrationPlanDetail = { ...FULL_DETAIL, phase };
+      const mounted = renderDetail(readOf(found(decided)));
+      // The application rule and the revert lead are NOT shown as if the plan were
+      // still waiting for someone to act on it.
+      expect(screen.queryByText(WEBHOOK_APPLICATION_RULE)).toBeNull();
+      expect(screen.queryByText(/revert the reviewed change/)).toBeNull();
+      expect(screen.getByText('This plan is decided')).toBeTruthy();
+      expect(screen.getByText(/no revert-instead-of-reject step is offered/)).toBeTruthy();
+      expect(footer().textContent).toContain('no rejection decision is open');
+      noRejectControl();
+      mounted.unmount();
+    }
+  });
+
+  test('scope identity is spec.scope.type, never the namespace, and names may coincide', () => {
+    // A plan INSIDE apprafter-system whose scope is application: application words,
+    // not platform words — the namespace decides nothing.
+    const insideSystem: MigrationPlanDetail = {
+      ...FULL_DETAIL,
+      namespace: 'apprafter-system',
+      name: 'parser',
+    };
+    let mounted = renderDetail(readOf(found(insideSystem)));
+    expect(screen.getByText(WEBHOOK_APPLICATION_RULE)).toBeTruthy();
+    expect(screen.queryByText(WEBHOOK_SOURCECREDENTIAL_RULE)).toBeNull();
+    mounted.unmount();
+    // The equal name at another address, sourcecredential scope: its own rule.
+    const named: MigrationPlanDetail = withScope({
+      scopeType: 'sourcecredential',
+      application: null,
+      components: [],
+      sourceCredential: { name: 'upstream-mirror', namespace: 'shop' },
+    });
+    mounted = renderDetail(readOf(found(named)));
+    expect(screen.getByText(WEBHOOK_SOURCECREDENTIAL_RULE)).toBeTruthy();
+    expect(screen.queryByText(WEBHOOK_APPLICATION_RULE)).toBeNull();
+    mounted.unmount();
+    // An application-scope plan whose application ref the object does not carry:
+    // still application words, and no invented application.
+    const bare: MigrationPlanDetail = withScope({
+      scopeType: 'application',
+      application: null,
+      components: [],
+      sourceCredential: null,
+    });
+    mounted = renderDetail(readOf(found(bare)));
+    expect(screen.getByText(WEBHOOK_APPLICATION_RULE)).toBeTruthy();
+    mounted.unmount();
+  });
+
+  test('no status written yet is still a waiting plan: the rule shows, not a decided note', () => {
+    const waiting: MigrationPlanDetail = { ...FULL_DETAIL, phase: null };
+    renderDetail(readOf(found(waiting)));
+    expect(screen.getByText(WEBHOOK_APPLICATION_RULE)).toBeTruthy();
+    expect(screen.getByText(/This plan waits for a decision/)).toBeTruthy();
+    expect(screen.queryByText(/This plan is decided/)).toBeNull();
   });
 });
