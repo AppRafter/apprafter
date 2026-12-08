@@ -2000,6 +2000,8 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         commands::data_volume_list,
         commands::data_volume_status,
         commands::data_secret_list,
+        commands::data_repo_creds_list,
+        commands::data_repo_creds_show,
         // D.6 (WI-1081): the Add wizard's one local source inspection — the
         // chosen folder (and its optional remote) riding the arguments, the
         // same dispatch reservation and registry interest as the reads beside
@@ -2077,6 +2079,9 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         commands::op_start_volume_remove_prepare,
         commands::op_start_secret_seal_prepare,
         commands::op_start_secret_remove_prepare,
+        commands::op_start_repo_creds_add_prepare,
+        commands::op_start_repo_creds_rotate_prepare,
+        commands::op_start_repo_creds_remove_prepare,
         // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the one
         // shared runtime detection beside the registry's closed choices, and
         // the local manifest preparation holding the reviewed Generate plan
@@ -2269,6 +2274,16 @@ struct MigrationPlanArgs {
     name: String,
 }
 
+#[derive(Deserialize)]
+struct RepoCredsShowArgs {
+    #[serde(rename = "readId")]
+    read_id: ReadId,
+    #[serde(rename = "target")]
+    _target: String,
+    #[serde(rename = "name")]
+    _name: String,
+}
+
 /// `add_source_inspect`'s own wire shape (D.6, WI-1081): the chosen folder is
 /// required — the reservation keeps the wrapper's invariant (only a shape the
 /// command will run owns an id), so a path-less invoke reserves nothing and the
@@ -2333,7 +2348,7 @@ struct ScaffoldPrepareArgs {
 /// cannot admit the old request under a new stamp. The lock's refusal has priority
 /// over the captured fence verdict; malformed arguments never own an id.
 fn admit_command(cell: &ShellCell, command: &str, payload: &InvokeBody) -> Result<(), UiError> {
-    const RESERVED: [&str; 18] = [
+    const RESERVED: [&str; 20] = [
         "cluster_status",
         "cluster_top",
         "platform_show",
@@ -2349,6 +2364,8 @@ fn admit_command(cell: &ShellCell, command: &str, payload: &InvokeBody) -> Resul
         "data_volume_list",
         "data_volume_status",
         "data_secret_list",
+        "data_repo_creds_list",
+        "data_repo_creds_show",
         "add_source_inspect",
         "app_validate",
         "add_scaffold_suggest",
@@ -2394,6 +2411,14 @@ fn admit_command(cell: &ShellCell, command: &str, payload: &InvokeBody) -> Resul
             // command would refuse.
             "migration_plan" | "data_db_status" | "data_volume_status" => {
                 serde_json::from_value::<MigrationPlanArgs>(value.clone()).map(|args| {
+                    LiveReadArgs {
+                        read_id: args.read_id,
+                        _target: args._target,
+                    }
+                })
+            }
+            "data_repo_creds_show" => {
+                serde_json::from_value::<RepoCredsShowArgs>(value.clone()).map(|args| {
                     LiveReadArgs {
                         read_id: args.read_id,
                         _target: args._target,

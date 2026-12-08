@@ -88,11 +88,20 @@ describe('DataScreenHost shell (D.8a)', () => {
     });
     await screen.findByText('orders-db');
 
-    await user.click(screen.getByRole('tab', { name: /Source credentials/ }));
-    expect(await screen.findByText('Coming in next D.8 slice')).toBeDefined();
+    await user.click(screen.getByRole('tab', { name: /Shared volumes/ }));
+    expect(await screen.findByText('uploads')).toBeDefined();
     expect(screen.queryByText('orders-db') === null).toBe(true);
+
+    await user.click(screen.getByRole('tab', { name: /Secrets/ }));
+    expect(await screen.findByText('app-env')).toBeDefined();
+    expect(screen.queryByText('uploads') === null).toBe(true);
+
+    await user.click(screen.getByRole('tab', { name: /Source credentials/ }));
+    expect(await screen.findByText('gh-acme')).toBeDefined();
+    expect(screen.queryByText('app-env') === null).toBe(true);
 
     await user.click(screen.getByRole('tab', { name: /Shared databases/ }));
     expect(await screen.findByText('orders-db')).toBeDefined();
+    expect(screen.queryByText('gh-acme') === null).toBe(true);
   });
 });

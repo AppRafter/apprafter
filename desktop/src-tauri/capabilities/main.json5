@@ -243,6 +243,11 @@
     "allow-data-secret-list",
     "allow-op-start-secret-seal-prepare",
     "allow-op-start-secret-remove-prepare",
+    "allow-data-repo-creds-list",
+    "allow-data-repo-creds-show",
+    "allow-op-start-repo-creds-add-prepare",
+    "allow-op-start-repo-creds-rotate-prepare",
+    "allow-op-start-repo-creds-remove-prepare",
     // D.6 (WI-1089): the Add wizard's LOCAL Generate surface in the unlocked
     // MAIN window — the one shared runtime detection of the chosen folder
     // beside the registry's closed choices, and the local manifest

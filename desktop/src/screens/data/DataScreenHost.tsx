@@ -4,12 +4,12 @@
 // shared read foundation (`useDataSectionFacts`) so hidden sub-tabs never poll.
 import { type ReactNode, useCallback, useMemo, useState } from 'react';
 import { DatabaseIcon, HardDriveIcon, KeyIcon, ShieldIcon } from '../../components/icons';
-import { StatePanel } from '../../components/StatePanel';
 import { type TabItem, Tabs } from '../../components/Tabs';
 import type { ReadTabPreviewOwner } from '../readTab/ReadTabPreview';
 import { DatabasesTab } from './DatabasesTab';
-import { DataPageFrame, useDataSectionFacts } from './dataReadChrome';
+import { useDataSectionFacts } from './dataReadChrome';
 import { SecretsTab } from './SecretsTab';
+import { SourceCredentialsTab } from './SourceCredentialsTab';
 import { VolumesTab } from './VolumesTab';
 
 export type DataSubtab = 'databases' | 'volumes' | 'secrets' | 'creds';
@@ -112,12 +112,10 @@ export function DataScreenHost({
   }
 
   return (
-    <DataPageFrame target={facts.target} controls={null} tabs={tabsBar}>
-      <StatePanel
-        tone="neutral"
-        title="Coming in next D.8 slice"
-        text="This sub-tab is wired in subsequent D.8 slices (Source credentials)."
-      />
-    </DataPageFrame>
+    <SourceCredentialsTab
+      facts={facts}
+      tabs={tabsBar}
+      onCountChange={(count) => recordCount('creds', count)}
+    />
   );
 }

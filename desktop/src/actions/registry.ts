@@ -66,6 +66,12 @@ export const ACTION_IDS = [
   'secret.list',
   'secret.seal',
   'secret.remove',
+  // D.8d: SourceCredential reads and lifecycle (WI-1197).
+  'repo.creds.list',
+  'repo.creds.show',
+  'repo.creds.add',
+  'repo.creds.rotate',
+  'repo.creds.remove',
 ] as const;
 
 export type ActionId = (typeof ACTION_IDS)[number];
@@ -149,6 +155,12 @@ export const ACTION_COMMANDS: { readonly [K in ActionId]: ApiCommand } = {
   'secret.list': 'data_secret_list',
   'secret.seal': 'op_start_secret_seal_prepare',
   'secret.remove': 'op_start_secret_remove_prepare',
+  // Data › Source credentials (D.8d, WI-1197).
+  'repo.creds.list': 'data_repo_creds_list',
+  'repo.creds.show': 'data_repo_creds_show',
+  'repo.creds.add': 'op_start_repo_creds_add_prepare',
+  'repo.creds.rotate': 'op_start_repo_creds_rotate_prepare',
+  'repo.creds.remove': 'op_start_repo_creds_remove_prepare',
 };
 
 /**

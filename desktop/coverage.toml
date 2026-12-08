@@ -257,24 +257,19 @@ status = "planned"
 slice = "D.10"
 
 [leaf."repo creds add"]
-status = "planned"
-slice = "D.8"
+action = "repo.creds.add"
 
 [leaf."repo creds list"]
-status = "planned"
-slice = "D.8"
+action = "repo.creds.list"
 
 [leaf."repo creds remove"]
-status = "planned"
-slice = "D.8"
+action = "repo.creds.remove"
 
 [leaf."repo creds rotate"]
-status = "planned"
-slice = "D.8"
+action = "repo.creds.rotate"
 
 [leaf."repo creds show"]
-status = "planned"
-slice = "D.8"
+action = "repo.creds.show"
 
 [leaf."restore"]
 status = "planned"

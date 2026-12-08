@@ -266,6 +266,10 @@ impl Dispatcher for Scripted {
                 apprafter_core::data::volume::NamedSharedVolume::Missing,
             )),
             ReadKind::DataSecretList => Ok(ReadAnswer::DataSecretList(Vec::new())),
+            ReadKind::DataRepoCredsList => Ok(ReadAnswer::DataRepoCredsList(Vec::new())),
+            ReadKind::DataRepoCredsShow { .. } => Ok(ReadAnswer::DataRepoCredsShow(
+                apprafter_core::data::repo_creds::NamedSourceCredential::Missing,
+            )),
         }
     }
 }

@@ -36,6 +36,7 @@ import type { NamedPlan } from './generated/NamedPlan';
 import type { NamedRegistration } from './generated/NamedRegistration';
 import type { NamedSharedDatabase } from './generated/NamedSharedDatabase';
 import type { NamedSharedVolume } from './generated/NamedSharedVolume';
+import type { NamedSourceCredential } from './generated/NamedSourceCredential';
 import type { NoticePermission } from './generated/NoticePermission';
 import type { NoticePermissionIntroduction } from './generated/NoticePermissionIntroduction';
 import type { NoticePermissionOutcome } from './generated/NoticePermissionOutcome';
@@ -46,6 +47,9 @@ import type { OpSummary } from './generated/OpSummary';
 import type { PlanView } from './generated/PlanView';
 import type { PlatformReport } from './generated/PlatformReport';
 import type { ReadId } from './generated/ReadId';
+import type { RepoCredsAddForm } from './generated/RepoCredsAddForm';
+import type { RepoCredsRemoveForm } from './generated/RepoCredsRemoveForm';
+import type { RepoCredsRotateForm } from './generated/RepoCredsRotateForm';
 import type { SealedSecretRow } from './generated/SealedSecretRow';
 import type { SecretRemoveForm } from './generated/SecretRemoveForm';
 import type { SecretSealForm } from './generated/SecretSealForm';
@@ -53,6 +57,7 @@ import type { SelectedValidation } from './generated/SelectedValidation';
 import type { Settings } from './generated/Settings';
 import type { SharedDatabaseRow } from './generated/SharedDatabaseRow';
 import type { SharedVolumeRow } from './generated/SharedVolumeRow';
+import type { SourceCredentialRow } from './generated/SourceCredentialRow';
 import type { SshKeyCandidate } from './generated/SshKeyCandidate';
 import type { SshKeyInfo } from './generated/SshKeyInfo';
 import type { StandaloneScaffoldArgs } from './generated/StandaloneScaffoldArgs';
@@ -153,6 +158,9 @@ export const API_COMMANDS = [
   'data_volume_status',
   // D.8c (WI-1196): SealedSecret reads and prepare operations.
   'data_secret_list',
+  // D.8d (WI-1197): SourceCredential reads in `apprafter-system`.
+  'data_repo_creds_list',
+  'data_repo_creds_show',
   'read_cancel',
   'op_start_node_status',
   // D.6 (WI-1065): one exact registration's streamed logs, the operation lifecycle.
@@ -210,6 +218,10 @@ export const API_COMMANDS = [
   // D.8c (WI-1196): SealedSecret seal & removal prepare.
   'op_start_secret_seal_prepare',
   'op_start_secret_remove_prepare',
+  // D.8d (WI-1197): SourceCredential add, rotate & removal prepare.
+  'op_start_repo_creds_add_prepare',
+  'op_start_repo_creds_rotate_prepare',
+  'op_start_repo_creds_remove_prepare',
   // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the one shared
   // runtime detection of the chosen folder beside the registry's closed
   // choices, and the local manifest preparation holding the reviewed
@@ -586,6 +598,12 @@ export const dataVolumeStatus = (target: string, namespace: string, name: string
 /** List all SealedSecrets across all namespaces on the named target (D.8c, WI-1196). */
 export const dataSecretList = (target: string, readId: ReadId) =>
   call<LiveRead<SealedSecretRow[]>>('data_secret_list', { target, readId });
+/** List all SourceCredentials in `apprafter-system` on the named target (D.8d, WI-1197). */
+export const dataRepoCredsList = (target: string, readId: ReadId) =>
+  call<LiveRead<SourceCredentialRow[]>>('data_repo_creds_list', { target, readId });
+/** Read one SourceCredential's full status in `apprafter-system` (D.8d, WI-1197). */
+export const dataRepoCredsShow = (target: string, name: string, readId: ReadId) =>
+  call<LiveRead<NamedSourceCredential>>('data_repo_creds_show', { target, name, readId });
 /**
  * The Add form's one target-hints read (D.6, WI-1163), owned by the page's
  * `readId`: the named target is the whole ask, and the typed answer moves back
@@ -758,6 +776,15 @@ export const opStartSecretSealPrepare = (args: SecretSealForm) =>
 /** Prepare a SealedSecret removal on the named target (D.8c, WI-1196). */
 export const opStartSecretRemovePrepare = (args: SecretRemoveForm) =>
   call<OpId>('op_start_secret_remove_prepare', { args });
+/** Prepare adding a SourceCredential with client-side sealed material (D.8d, WI-1197). */
+export const opStartRepoCredsAddPrepare = (args: RepoCredsAddForm, token: string) =>
+  call<OpId>('op_start_repo_creds_add_prepare', { args, token });
+/** Prepare rotating a SourceCredential's sealed material in place (D.8d, WI-1197). */
+export const opStartRepoCredsRotatePrepare = (args: RepoCredsRotateForm, token: string) =>
+  call<OpId>('op_start_repo_creds_rotate_prepare', { args, token });
+/** Prepare removing a SourceCredential and its sealed material (D.8d, WI-1197). */
+export const opStartRepoCredsRemovePrepare = (args: RepoCredsRemoveForm) =>
+  call<OpId>('op_start_repo_creds_remove_prepare', { args });
 /**
  * The Add wizard's ONE shared runtime detection of the chosen folder beside
  * the shared registry's closed choices (D.6, WI-1089): what the folder's own

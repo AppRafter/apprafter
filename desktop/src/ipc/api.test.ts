@@ -238,6 +238,16 @@ describe('each function sends its command with camelCase arguments', () => {
       'data_secret_list',
       { target: 'prod-eu', readId: 907 },
     ],
+    dataRepoCredsList: [
+      () => api.dataRepoCredsList('prod-eu', 908),
+      'data_repo_creds_list',
+      { target: 'prod-eu', readId: 908 },
+    ],
+    dataRepoCredsShow: [
+      () => api.dataRepoCredsShow('prod-eu', 'gh-acme', 909),
+      'data_repo_creds_show',
+      { target: 'prod-eu', name: 'gh-acme', readId: 909 },
+    ],
     readCancel: [() => api.readCancel(7), 'read_cancel', { readId: 7 }],
     opStartNodeStatus: [
       () => api.opStartNodeStatus('prod-eu'),
@@ -525,6 +535,68 @@ describe('each function sends its command with camelCase arguments', () => {
           target: 'prod-eu',
           namespace: 'shop',
           name: 'app-env',
+        },
+      },
+    ],
+    opStartRepoCredsAddPrepare: [
+      () =>
+        api.opStartRepoCredsAddPrepare(
+          {
+            target: 'prod-eu',
+            name: 'gh-acme',
+            urlPrefix: 'https://github.com/acme',
+            authType: 'pat',
+            username: 'git',
+            skipValidation: false,
+          },
+          'token-placeholder-value',
+        ),
+      'op_start_repo_creds_add_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          name: 'gh-acme',
+          urlPrefix: 'https://github.com/acme',
+          authType: 'pat',
+          username: 'git',
+          skipValidation: false,
+        },
+        token: 'token-placeholder-value',
+      },
+    ],
+    opStartRepoCredsRotatePrepare: [
+      () =>
+        api.opStartRepoCredsRotatePrepare(
+          {
+            target: 'prod-eu',
+            name: 'gh-acme',
+            skipValidation: true,
+          },
+          'rotated-token-placeholder',
+        ),
+      'op_start_repo_creds_rotate_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          name: 'gh-acme',
+          skipValidation: true,
+        },
+        token: 'rotated-token-placeholder',
+      },
+    ],
+    opStartRepoCredsRemovePrepare: [
+      () =>
+        api.opStartRepoCredsRemovePrepare({
+          target: 'prod-eu',
+          name: 'gh-acme',
+          force: false,
+        }),
+      'op_start_repo_creds_remove_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          name: 'gh-acme',
+          force: false,
         },
       },
     ],

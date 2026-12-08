@@ -3456,6 +3456,15 @@ export function d5Handlers(
           kind,
         );
       },
+      liveByName: (args, answer, kind) => {
+        const parsed = readArgs(args);
+        if ('invalid' in parsed) return Promise.reject(parsed.invalid);
+        const { name } = (args ?? {}) as { name?: unknown };
+        if (typeof name !== 'string' || name === '') {
+          return Promise.reject('invalid args "name": a credential name is required');
+        }
+        return liveRead(d5, store, args, (_cases, target) => answer(target, name), kind);
+      },
       hasTarget: (target) => routedCasesOf(d5, store, target) !== null,
       storeRefusal: (target) => storeRefused(store, target),
       trace: (kind, id) => {

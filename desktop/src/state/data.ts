@@ -6,11 +6,13 @@ import { useMemo } from 'react';
 import type { LiveRead } from '../ipc/generated/LiveRead';
 import type { NamedSharedDatabase } from '../ipc/generated/NamedSharedDatabase';
 import type { NamedSharedVolume } from '../ipc/generated/NamedSharedVolume';
+import type { NamedSourceCredential } from '../ipc/generated/NamedSourceCredential';
 import type { ReadId } from '../ipc/generated/ReadId';
 import type { Refresh } from '../ipc/generated/Refresh';
 import type { SealedSecretRow } from '../ipc/generated/SealedSecretRow';
 import type { SharedDatabaseRow } from '../ipc/generated/SharedDatabaseRow';
 import type { SharedVolumeRow } from '../ipc/generated/SharedVolumeRow';
+import type { SourceCredentialRow } from '../ipc/generated/SourceCredentialRow';
 import type { WindowVisibility } from '../ipc/generated/WindowVisibility';
 import { type LiveReadHost, useD5LiveRead } from './live';
 
@@ -214,6 +216,87 @@ export function useDataSecretListRead({
   return useD5LiveRead<SealedSecretRow[]>({
     target,
     kind: 'data-secret',
+    host,
+    refresh,
+    live,
+    visibility,
+    pauseHidden,
+  });
+}
+
+export interface DataRepoCredsListReadOptions extends DataReadShared {
+  readonly dataRepoCredsList: (
+    target: string,
+    readId: ReadId,
+  ) => Promise<LiveRead<SourceCredentialRow[]>>;
+}
+
+export function useDataRepoCredsListRead({
+  target,
+  dataRepoCredsList,
+  nextReadId,
+  readCancel,
+  onCancelError,
+  refresh,
+  live,
+  visibility,
+  pauseHidden,
+}: DataRepoCredsListReadOptions): UseQueryResult<LiveRead<SourceCredentialRow[]>> {
+  const host = useMemo<LiveReadHost<SourceCredentialRow[]>>(
+    () => ({
+      nextReadId,
+      read: (readTarget, id) => dataRepoCredsList(readTarget, id),
+      readCancel: (id) => readCancel(id),
+      onCancelError,
+    }),
+    [dataRepoCredsList, nextReadId, readCancel, onCancelError],
+  );
+  return useD5LiveRead<SourceCredentialRow[]>({
+    target,
+    kind: 'data-repo-creds',
+    host,
+    refresh,
+    live,
+    visibility,
+    pauseHidden,
+  });
+}
+
+export interface DataRepoCredsShowReadOptions extends DataReadShared {
+  readonly name: string;
+  readonly dataRepoCredsShow: (
+    target: string,
+    name: string,
+    readId: ReadId,
+  ) => Promise<LiveRead<NamedSourceCredential>>;
+}
+
+export function useDataRepoCredsShowRead({
+  target,
+  name,
+  dataRepoCredsShow,
+  nextReadId,
+  readCancel,
+  onCancelError,
+  refresh,
+  live,
+  visibility,
+  pauseHidden,
+}: DataRepoCredsShowReadOptions): UseQueryResult<LiveRead<NamedSourceCredential>> {
+  const host = useMemo<LiveReadHost<NamedSourceCredential>>(
+    () => ({
+      nextReadId,
+      read: (readTarget, id) => dataRepoCredsShow(readTarget, name, id),
+      readCancel: (id) => readCancel(id),
+      onCancelError,
+    }),
+    [dataRepoCredsShow, name, nextReadId, readCancel, onCancelError],
+  );
+  const identity = useMemo(() => [name] as const, [name]);
+  return useD5LiveRead<NamedSourceCredential>({
+    target,
+    kind: 'data-repo-creds-detail',
+    identity,
     host,
     refresh,
     live,

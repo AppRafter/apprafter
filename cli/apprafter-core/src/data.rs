@@ -11,6 +11,7 @@ use crate::error::CoreResult;
 use crate::kube::{Kube, KubeGet, KubeScope};
 
 pub mod db;
+pub mod repo_creds;
 pub mod secret;
 pub mod volume;
 

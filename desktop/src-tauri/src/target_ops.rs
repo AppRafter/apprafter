@@ -126,6 +126,11 @@ mod migration_reject;
 pub use migration_reject::start_migration_reject_prepare;
 mod data_db;
 pub use data_db::{start_db_create_prepare, start_db_remove_prepare};
+mod data_repo_creds;
+pub use data_repo_creds::{
+    start_repo_creds_add_prepare, start_repo_creds_remove_prepare, start_repo_creds_rotate_prepare,
+    ZeroizedRepoCredsAddInput, ZeroizedRepoCredsRotateInput,
+};
 mod data_volume;
 pub use data_volume::{start_volume_create_prepare, start_volume_remove_prepare};
 mod data_secret;

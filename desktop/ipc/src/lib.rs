@@ -14,6 +14,7 @@ mod app_scaffold;
 mod app_unpin;
 mod auth;
 mod data_db;
+mod data_repo_creds;
 mod data_secret;
 mod data_volume;
 mod lock;
@@ -48,6 +49,10 @@ pub use app_scaffold::{
 pub use app_unpin::{AppUnpinForm, AppUnpinPrepared};
 pub use auth::{AuthInfo, AuthMethod, AuthOutcome, CancelledBy, UnavailableReason};
 pub use data_db::{DbCreateForm, DbCreatePrepared, DbRemoveForm, DbRemovePrepared};
+pub use data_repo_creds::{
+    RepoCredsAddForm, RepoCredsAddPrepared, RepoCredsRemoveForm, RepoCredsRemovePrepared,
+    RepoCredsRotateForm, RepoCredsRotatePrepared,
+};
 pub use data_secret::{
     SecretRemoveForm, SecretRemovePrepared, SecretSealEntryForm, SecretSealForm,
     SecretSealPrepared,

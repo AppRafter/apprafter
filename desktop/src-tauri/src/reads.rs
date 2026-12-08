@@ -158,6 +158,12 @@ pub enum ReadKind {
     },
     /// SealedSecret all-namespace inventory of key names (D.8c).
     DataSecretList,
+    /// SourceCredential inventory in `apprafter-system` (D.8d).
+    DataRepoCredsList,
+    /// SourceCredential exact name detail in `apprafter-system` (D.8d).
+    DataRepoCredsShow {
+        name: String,
+    },
 }
 
 /// One read's typed answer: Core's own report, carried whole — the types the frozen
@@ -221,6 +227,8 @@ pub enum ReadAnswer {
     DataVolumeList(Vec<apprafter_core::data::volume::SharedVolumeRow>),
     DataVolumeStatus(apprafter_core::data::volume::NamedSharedVolume),
     DataSecretList(Vec<apprafter_core::data::secret::SealedSecretRow>),
+    DataRepoCredsList(Vec<apprafter_core::data::repo_creds::SourceCredentialRow>),
+    DataRepoCredsShow(apprafter_core::data::repo_creds::NamedSourceCredential),
 }
 
 /// The dispatch seam the read registry runs reads through: one target's read of one
@@ -559,6 +567,18 @@ impl Dispatcher for CoreReads {
                 let lease = self.shared_access(target.name(), cancel)?;
                 apprafter_core::data::secret::list_with(lease.kube(), cancel)
                     .map(ReadAnswer::DataSecretList)
+                    .map_err(Arc::new)
+            }
+            ReadKind::DataRepoCredsList => {
+                let lease = self.shared_access(target.name(), cancel)?;
+                apprafter_core::data::repo_creds::list_with(lease.kube(), cancel)
+                    .map(ReadAnswer::DataRepoCredsList)
+                    .map_err(Arc::new)
+            }
+            ReadKind::DataRepoCredsShow { name } => {
+                let lease = self.shared_access(target.name(), cancel)?;
+                apprafter_core::data::repo_creds::show_with(lease.kube(), &name, cancel)
+                    .map(ReadAnswer::DataRepoCredsShow)
                     .map_err(Arc::new)
             }
             // Unreachable: the Add-source inspection (WI-1081) and the Validate

@@ -62,6 +62,11 @@ use apprafter_core::data::db::{
     DbCreateExecuted, DbRemoveExecuted, NamedSharedDatabase, NoDbCreate, NoDbRemove,
     SharedDatabaseDetail, SharedDatabaseRow,
 };
+use apprafter_core::data::repo_creds::{
+    NamedSourceCredential, NoRepoCredsAdd, NoRepoCredsRemove, NoRepoCredsRotate,
+    RepoCredsAddExecuted, RepoCredsRemoveExecuted, RepoCredsRotateExecuted,
+    SourceCredentialCondition, SourceCredentialDetail, SourceCredentialRow,
+};
 use apprafter_core::data::secret::{
     NoSecretRemove, NoSecretSeal, SealedSecretRow, SecretRemoveExecuted, SecretSealExecuted,
 };
@@ -120,7 +125,9 @@ use apprafter_desktop_ipc::{
     MigrationApprovePrepared, MigrationRejectForm, MigrationRejectPrepared, Navigate,
     NavigationSection, NoticePermission, NoticePermissionIntroduction, NoticePermissionOutcome,
     NotifierInfo, NotifierState, OpEvent, OpId, OpState, OpSummary, Os, OutputStream, PlanView,
-    Quitting, ReadId, Refresh, SecretRemoveForm, SecretRemovePrepared, SecretSealEntryForm,
+    Quitting, ReadId, Refresh, RepoCredsAddForm, RepoCredsAddPrepared, RepoCredsRemoveForm,
+    RepoCredsRemovePrepared, RepoCredsRotateForm, RepoCredsRotatePrepared, SecretRemoveForm,
+    SecretRemovePrepared, SecretSealEntryForm,
     SecretSealForm, SecretSealPrepared, SecretsInfo, SessionEvents, Settings, StandaloneScaffoldArgs,
     StandaloneScaffoldIntent, StandaloneScaffoldPlanned, StandaloneScaffoldRefusal, Subscribed,
     SubscriptionId, TargetAddArgs, TargetPulse, Theme, TokenVerified, TrayCapability,
@@ -534,6 +541,23 @@ fn preview_d5_bindings_manifest() {
         "SecretRemovePrepared.ts",
         "SecretRemoveExecuted.ts",
         "NoSecretRemove.ts",
+        // D.8d (WI-1197): SourceCredential wire
+        "SourceCredentialCondition.ts",
+        "SourceCredentialRow.ts",
+        "SourceCredentialDetail.ts",
+        "NamedSourceCredential.ts",
+        "RepoCredsAddForm.ts",
+        "RepoCredsAddPrepared.ts",
+        "RepoCredsAddExecuted.ts",
+        "NoRepoCredsAdd.ts",
+        "RepoCredsRotateForm.ts",
+        "RepoCredsRotatePrepared.ts",
+        "RepoCredsRotateExecuted.ts",
+        "NoRepoCredsRotate.ts",
+        "RepoCredsRemoveForm.ts",
+        "RepoCredsRemovePrepared.ts",
+        "RepoCredsRemoveExecuted.ts",
+        "NoRepoCredsRemove.ts",
         // WI-1089: the Add wizard's LOCAL Generate wire — the request, the
         // suggestions DTO and its closure, the held ready answer and its
         // typed refusals over the CORE's own review/refusal types, and the
@@ -2860,6 +2884,11 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         SealedSecretRow,
         SecretSealEntryForm, SecretSealForm, SecretSealPrepared, SecretSealExecuted, NoSecretSeal,
         SecretRemoveForm, SecretRemovePrepared, SecretRemoveExecuted, NoSecretRemove,
+        // D.8d (WI-1197): SourceCredential wire and closure.
+        SourceCredentialCondition, SourceCredentialRow, SourceCredentialDetail, NamedSourceCredential,
+        RepoCredsAddForm, RepoCredsAddPrepared, RepoCredsAddExecuted, NoRepoCredsAdd,
+        RepoCredsRotateForm, RepoCredsRotatePrepared, RepoCredsRotateExecuted, NoRepoCredsRotate,
+        RepoCredsRemoveForm, RepoCredsRemovePrepared, RepoCredsRemoveExecuted, NoRepoCredsRemove,
         // WI-1131 roots the Validate door's whole typed verdict beside them:
         // the selection's scope facts and the roster beside the exact
         // diagnostics, whose dependency closure (ValidationScope,

@@ -101,6 +101,8 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
     data_volume_list: () => api.dataVolumeList('prod-eu', 320),
     data_volume_status: () => api.dataVolumeStatus('prod-eu', 'media', 'uploads', 321),
     data_secret_list: () => api.dataSecretList('prod-eu', 322),
+    data_repo_creds_list: () => api.dataRepoCredsList('prod-eu', 323),
+    data_repo_creds_show: () => api.dataRepoCredsShow('prod-eu', 'gh-acme', 324),
     add_source_inspect: () => api.addSourceInspect('/picked/landing', 'origin', 306),
     app_add_hints: () => api.appAddHints('prod-eu', 312),
     app_validate: () => api.appValidate('/picked/landing', 313),
@@ -219,6 +221,33 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
         target: 'prod-eu',
         namespace: 'shop',
         name: 'worker-env',
+      }),
+    op_start_repo_creds_add_prepare: () =>
+      api.opStartRepoCredsAddPrepare(
+        {
+          target: 'prod-eu',
+          name: 'gh-added',
+          urlPrefix: 'https://github.com/acme',
+          authType: 'pat',
+          username: 'git',
+          skipValidation: false,
+        },
+        `ghp_${'a'.repeat(36)}`,
+      ),
+    op_start_repo_creds_rotate_prepare: () =>
+      api.opStartRepoCredsRotatePrepare(
+        {
+          target: 'prod-eu',
+          name: 'gh-acme',
+          skipValidation: false,
+        },
+        `ghp_${'b'.repeat(36)}`,
+      ),
+    op_start_repo_creds_remove_prepare: () =>
+      api.opStartRepoCredsRemovePrepare({
+        target: 'prod-eu',
+        name: 'gitlab-tools',
+        force: false,
       }),
     add_scaffold_suggest: () => api.addScaffoldSuggest('/picked/landing', 307),
     add_scaffold_prepare: () =>

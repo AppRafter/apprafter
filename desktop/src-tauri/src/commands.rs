@@ -23,6 +23,7 @@ use apprafter_core::apps::add_hints::AddHints;
 use apprafter_core::apps::validate::SelectedValidation;
 use apprafter_core::apps::{AppListRow, AppListScope, NamedRegistration, UnhealthyAck};
 use apprafter_core::data::db::{NamedSharedDatabase, SharedDatabaseRow};
+use apprafter_core::data::repo_creds::{NamedSourceCredential, SourceCredentialRow};
 use apprafter_core::data::secret::SealedSecretRow;
 use apprafter_core::data::volume::{NamedSharedVolume, SharedVolumeRow};
 use apprafter_core::migration::{MigrationPlanRow, NamedPlan};
@@ -43,6 +44,7 @@ use apprafter_desktop_ipc::{
     OpId, OpSummary, PlanView, ReadId, Settings, StandaloneScaffoldArgs, StandaloneScaffoldPlanned,
     Subscribed, SubscriptionId, TargetAddArgs, Theme, TrayInfo, TrayNoticeChoice,
     TrayNoticeRegistration, VolumeCreateForm, VolumeRemoveForm, SecretRemoveForm, SecretSealForm,
+    RepoCredsAddForm, RepoCredsRemoveForm, RepoCredsRotateForm,
 };
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Runtime, State, Webview, WebviewWindow};
@@ -785,6 +787,33 @@ pub async fn data_secret_list(
     .await
 }
 
+/// All SourceCredentials in `apprafter-system` (D.8d, WI-1197).
+#[tauri::command]
+pub async fn data_repo_creds_list(
+    shell: ShellState<'_>,
+    target: String,
+    read_id: ReadId,
+) -> Result<LiveRead<Vec<SourceCredentialRow>>, UiError> {
+    on_shell_ui(&shell, move |shell| {
+        read_commands::data_repo_creds_list(shell, target, read_id)
+    })
+    .await
+}
+
+/// One exact SourceCredential status detail in `apprafter-system` (D.8d, WI-1197).
+#[tauri::command]
+pub async fn data_repo_creds_show(
+    shell: ShellState<'_>,
+    target: String,
+    name: String,
+    read_id: ReadId,
+) -> Result<LiveRead<NamedSourceCredential>, UiError> {
+    on_shell_ui(&shell, move |shell| {
+        read_commands::data_repo_creds_show(shell, target, name, read_id)
+    })
+    .await
+}
+
 /// The Add wizard's one local source inspection (D.6, WI-1081), owned by the
 /// page's `readId`: the chosen folder and its optional remote select the read,
 /// the two halves move back separately (Git beside manifest; an unrunnable
@@ -1210,6 +1239,39 @@ pub fn op_start_secret_remove_prepare(
     args: SecretRemoveForm,
 ) -> Result<OpId, UiError> {
     target_ops::start_secret_remove_prepare(&shell, args)
+}
+
+/// Prepare SourceCredential + client-side sealed material add on the named target (D.8d, WI-1197).
+#[tauri::command]
+pub fn op_start_repo_creds_add_prepare(
+    shell: ShellState<'_>,
+    args: RepoCredsAddForm,
+    token: String,
+) -> Result<OpId, UiError> {
+    let token = Zeroizing::new(token);
+    let input = target_ops::ZeroizedRepoCredsAddInput::from((args, token));
+    target_ops::start_repo_creds_add_prepare(&shell, input)
+}
+
+/// Prepare SourceCredential material in-place rotation on the named target (D.8d, WI-1197).
+#[tauri::command]
+pub fn op_start_repo_creds_rotate_prepare(
+    shell: ShellState<'_>,
+    args: RepoCredsRotateForm,
+    token: String,
+) -> Result<OpId, UiError> {
+    let token = Zeroizing::new(token);
+    let input = target_ops::ZeroizedRepoCredsRotateInput::from((args, token));
+    target_ops::start_repo_creds_rotate_prepare(&shell, input)
+}
+
+/// Prepare SourceCredential + sealed material removal on the named target (D.8d, WI-1197).
+#[tauri::command]
+pub fn op_start_repo_creds_remove_prepare(
+    shell: ShellState<'_>,
+    args: RepoCredsRemoveForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_repo_creds_remove_prepare(&shell, args)
 }
 
 // D.6 (WI-1089): the Add wizard's LOCAL Generate surface. Both are ASYNC and

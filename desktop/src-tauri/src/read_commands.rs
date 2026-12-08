@@ -27,6 +27,7 @@ use apprafter_core::apps::validate::SelectedValidation;
 use apprafter_core::apps::{AppListRow, AppListScope, NamedRegistration};
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::data::db::{NamedSharedDatabase, SharedDatabaseRow};
+use apprafter_core::data::repo_creds::{NamedSourceCredential, SourceCredentialRow};
 use apprafter_core::data::secret::SealedSecretRow;
 use apprafter_core::data::volume::{NamedSharedVolume, SharedVolumeRow};
 use apprafter_core::error::CoreError;
@@ -221,6 +222,9 @@ fn read_proves_contact(answer: &ReadAnswer) -> bool {
         ReadAnswer::DataVolumeStatus(NamedSharedVolume::Found { .. }) => true,
         ReadAnswer::DataVolumeStatus(NamedSharedVolume::Missing) => false,
         ReadAnswer::DataSecretList(_) => true,
+        ReadAnswer::DataRepoCredsList(_) => true,
+        ReadAnswer::DataRepoCredsShow(NamedSourceCredential::Found { .. }) => true,
+        ReadAnswer::DataRepoCredsShow(NamedSourceCredential::Missing) => false,
         // The Add-source inspection answers about a LOCAL folder (WI-1081):
         // git children and a cue evaluation over the chosen directory — the
         // cluster is never asked, so it never counts as contacted.
@@ -574,6 +578,47 @@ pub(crate) fn data_secret_list(
             _ => None,
         })
     })
+}
+
+/// All SourceCredentials in `apprafter-system` (D.8d, WI-1197).
+pub(crate) fn data_repo_creds_list(
+    shell: &Shell,
+    target: String,
+    read_id: ReadId,
+) -> Result<LiveRead<Vec<SourceCredentialRow>>, UiError> {
+    live_read(
+        shell,
+        &target,
+        ReadKind::DataRepoCredsList,
+        read_id,
+        |ans, at| {
+            reached_envelope(ans, at, |a| match a {
+                ReadAnswer::DataRepoCredsList(rows) => Some(rows),
+                _ => None,
+            })
+        },
+    )
+}
+
+/// One exact SourceCredential status detail in `apprafter-system` (D.8d, WI-1197).
+pub(crate) fn data_repo_creds_show(
+    shell: &Shell,
+    target: String,
+    name: String,
+    read_id: ReadId,
+) -> Result<LiveRead<NamedSourceCredential>, UiError> {
+    live_read(
+        shell,
+        &target,
+        ReadKind::DataRepoCredsShow { name },
+        read_id,
+        |ans, at| {
+            reached_envelope(ans, at, |a| match a {
+                ReadAnswer::DataRepoCredsShow(named) => Some(named),
+                _ => None,
+            })
+        },
+    )
 }
 
 /// The Add-source inspection's envelope (D.6, WI-1081): the whole typed answer

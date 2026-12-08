@@ -2489,6 +2489,11 @@ fn db_prepare_and_read_commands_are_refused_from_a_foreign_webview() {
         ("op_start_secret_seal_prepare", json!({ "args": { "target": "prod", "namespace": "shop", "name": "app-env", "entries": [{ "key": "TOKEN", "value": "x" }], "createNamespace": false } }), "allow-op-start-secret-seal-prepare"),
         ("op_start_secret_remove_prepare", json!({ "args": { "target": "prod", "namespace": "shop", "name": "app-env" } }), "allow-op-start-secret-remove-prepare"),
         ("data_secret_list", json!({ "target": "prod", "readId": 5 }), "allow-data-secret-list"),
+        ("data_repo_creds_list", json!({ "target": "prod", "readId": 6 }), "allow-data-repo-creds-list"),
+        ("data_repo_creds_show", json!({ "target": "prod", "name": "gh-main", "readId": 7 }), "allow-data-repo-creds-show"),
+        ("op_start_repo_creds_add_prepare", json!({ "args": { "target": "prod", "name": "gh-main", "urlPrefix": "https://github.com/acme", "authType": "pat", "username": "git", "skipValidation": false }, "token": "tok" }), "allow-op-start-repo-creds-add-prepare"),
+        ("op_start_repo_creds_rotate_prepare", json!({ "args": { "target": "prod", "name": "gh-main", "skipValidation": false }, "token": "tok" }), "allow-op-start-repo-creds-rotate-prepare"),
+        ("op_start_repo_creds_remove_prepare", json!({ "args": { "target": "prod", "name": "gh-main", "force": false } }), "allow-op-start-repo-creds-remove-prepare"),
     ] {
         match invoke_on(&foreign, cmd, args) {
             Err(Value::String(error)) => {

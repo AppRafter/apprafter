@@ -10,7 +10,17 @@ import type { DbRemovePrepared } from '../generated/DbRemovePrepared';
 import { D5_FIXTURES } from '../generated/fixtures/d5-reports';
 import type { NamedSharedDatabase } from '../generated/NamedSharedDatabase';
 import type { NamedSharedVolume } from '../generated/NamedSharedVolume';
+import type { NamedSourceCredential } from '../generated/NamedSourceCredential';
 import type { PlanView } from '../generated/PlanView';
+import type { RepoCredsAddExecuted } from '../generated/RepoCredsAddExecuted';
+import type { RepoCredsAddForm } from '../generated/RepoCredsAddForm';
+import type { RepoCredsAddPrepared } from '../generated/RepoCredsAddPrepared';
+import type { RepoCredsRemoveExecuted } from '../generated/RepoCredsRemoveExecuted';
+import type { RepoCredsRemoveForm } from '../generated/RepoCredsRemoveForm';
+import type { RepoCredsRemovePrepared } from '../generated/RepoCredsRemovePrepared';
+import type { RepoCredsRotateExecuted } from '../generated/RepoCredsRotateExecuted';
+import type { RepoCredsRotateForm } from '../generated/RepoCredsRotateForm';
+import type { RepoCredsRotatePrepared } from '../generated/RepoCredsRotatePrepared';
 import type { SealedSecretRow } from '../generated/SealedSecretRow';
 import type { SecretRemoveExecuted } from '../generated/SecretRemoveExecuted';
 import type { SecretRemoveForm } from '../generated/SecretRemoveForm';
@@ -22,6 +32,9 @@ import type { SharedDatabaseDetail } from '../generated/SharedDatabaseDetail';
 import type { SharedDatabaseRow } from '../generated/SharedDatabaseRow';
 import type { SharedVolumeDetail } from '../generated/SharedVolumeDetail';
 import type { SharedVolumeRow } from '../generated/SharedVolumeRow';
+import type { SourceCredentialCondition } from '../generated/SourceCredentialCondition';
+import type { SourceCredentialDetail } from '../generated/SourceCredentialDetail';
+import type { SourceCredentialRow } from '../generated/SourceCredentialRow';
 import type { JsonValue } from '../generated/serde_json/JsonValue';
 import type { UiError } from '../generated/UiError';
 import type { VolumeCreateExecuted } from '../generated/VolumeCreateExecuted';
@@ -453,6 +466,244 @@ const secretRemoveArgsOf = (args: unknown): { args: SecretRemoveForm } | { inval
   return { args: { target: f.target, namespace: f.namespace, name: f.name } };
 };
 
+interface StoredRepoCred {
+  name: string;
+  namespace: string;
+  repoPrefixes: string[];
+  registryHosts: string[];
+  status: string;
+  authType: string;
+  username: string;
+  materialRef: string;
+  conditions: SourceCredentialCondition[];
+  dependentApps: string[];
+}
+
+const seedRepoCreds = (): Map<string, StoredRepoCred[]> =>
+  new Map([
+    [
+      'prod-eu',
+      [
+        {
+          name: 'gh-acme',
+          namespace: 'apprafter-system',
+          repoPrefixes: ['github.com/acme/'],
+          registryHosts: ['ghcr.io/acme/'],
+          status: 'git:True registry:True',
+          authType: 'pat',
+          username: 'git',
+          materialRef: 'srccred-gh-acme-material',
+          conditions: [
+            {
+              kind: 'GitPresent',
+              status: 'True',
+              reason: 'Reconciled',
+              message: 'Derived Argo CD repo-cred secret ready.',
+            },
+            {
+              kind: 'RegistryPresent',
+              status: 'True',
+              reason: 'Reconciled',
+              message: 'Derived image pull-secret ready for ghcr.io/acme/.',
+            },
+          ],
+          dependentApps: ['shop-prod'],
+        },
+        {
+          name: 'gitlab-tools',
+          namespace: 'apprafter-system',
+          repoPrefixes: ['gitlab.com/tools/'],
+          registryHosts: [],
+          status: 'git:True',
+          authType: 'pat',
+          username: 'deploy',
+          materialRef: 'srccred-gitlab-tools-material',
+          conditions: [
+            {
+              kind: 'GitPresent',
+              status: 'True',
+              reason: 'Reconciled',
+              message: 'Derived Argo CD repo-cred secret ready.',
+            },
+          ],
+          dependentApps: [],
+        },
+      ],
+    ],
+    ['staging', []],
+  ]);
+
+const credRowOf = (c: StoredRepoCred): SourceCredentialRow => ({
+  name: c.name,
+  namespace: c.namespace,
+  repoPrefixes: [...c.repoPrefixes],
+  registryHosts: [...c.registryHosts],
+  status: c.status,
+  authType: c.authType,
+  username: c.username,
+});
+
+const credDetailOf = (c: StoredRepoCred): SourceCredentialDetail => ({
+  ...credRowOf(c),
+  materialRef: c.materialRef,
+  conditions: c.conditions.map((cond) => ({ ...cond })),
+});
+
+const normalizeGitPrefix = (raw: string): string => {
+  const trimmed = raw.trim();
+  const idx = trimmed.indexOf('://');
+  const noScheme = idx >= 0 ? trimmed.slice(idx + 3) : trimmed;
+  return `${noScheme.replace(/\/+$/, '')}/`;
+};
+
+const inferRegistryHost = (gitPrefix: string): string | null => {
+  if (!gitPrefix.startsWith('github.com/')) return null;
+  const org = gitPrefix.slice('github.com/'.length).split('/')[0];
+  if (!org) return null;
+  return `ghcr.io/${org.toLowerCase()}/`;
+};
+
+const validateRepoCredToken = (
+  token: string,
+  authType: string,
+  skipValidation: boolean,
+): { empty?: boolean; error?: string } => {
+  if (token.length === 0) return { empty: true, error: 'Token cannot be empty.' };
+  if (skipValidation) return {};
+  if (/\s/.test(token)) {
+    return { error: 'Token cannot contain whitespace; check for copied spaces or newlines.' };
+  }
+  if (authType === 'basic') return {};
+  if (token.startsWith('github_pat_')) {
+    if (token.length < 80) {
+      return {
+        error: `GitHub fine-grained PAT length ${token.length} is too short — expected 80+ characters. Enable "Skip token format validation" if you are sure it is valid.`,
+      };
+    }
+    return {};
+  }
+  if (token.startsWith('ghp_')) {
+    if (token.length !== 40) {
+      return {
+        error: `GitHub classic PAT length ${token.length} != 40 (expected 'ghp_' + 36 alphanumeric characters).`,
+      };
+    }
+    return {};
+  }
+  if (token.startsWith('glpat-')) {
+    if (token.length < 20) {
+      return {
+        error: `GitLab PAT length ${token.length} is too short — expected 'glpat-' + 20+ characters.`,
+      };
+    }
+    return {};
+  }
+  if (token.length < 20) {
+    return {
+      error: `Token shape not recognised and length ${token.length} < 20. Enable "Skip token format validation" for custom self-hosted providers.`,
+    };
+  }
+  return {};
+};
+
+const repoCredsAddArgsOf = (
+  args: unknown,
+): { args: RepoCredsAddForm; token: string } | { invalid: string } => {
+  const a = (args ?? {}) as { args?: unknown; token?: unknown };
+  if (typeof a.args !== 'object' || a.args === null || Array.isArray(a.args)) {
+    return { invalid: 'invalid args "args": the repo creds add form is required' };
+  }
+  if (typeof a.token !== 'string') {
+    return { invalid: 'invalid args "token": a string token is required' };
+  }
+  const f = a.args as Record<string, unknown>;
+  const allowed = ['target', 'name', 'urlPrefix', 'authType', 'username', 'skipValidation'];
+  const extra = Object.keys(f).filter((k) => !allowed.includes(k));
+  if (extra.length > 0) {
+    return { invalid: `invalid args "args.${extra[0]}": an unknown field` };
+  }
+  if (
+    typeof f.target !== 'string' ||
+    f.target.length === 0 ||
+    typeof f.name !== 'string' ||
+    typeof f.urlPrefix !== 'string' ||
+    typeof f.authType !== 'string' ||
+    typeof f.username !== 'string' ||
+    typeof f.skipValidation !== 'boolean'
+  ) {
+    return { invalid: 'invalid args "args": missing or invalid repo creds add fields' };
+  }
+  return {
+    args: {
+      target: f.target,
+      name: f.name,
+      urlPrefix: f.urlPrefix,
+      authType: f.authType,
+      username: f.username,
+      skipValidation: f.skipValidation,
+    },
+    token: a.token,
+  };
+};
+
+const repoCredsRotateArgsOf = (
+  args: unknown,
+): { args: RepoCredsRotateForm; token: string } | { invalid: string } => {
+  const a = (args ?? {}) as { args?: unknown; token?: unknown };
+  if (typeof a.args !== 'object' || a.args === null || Array.isArray(a.args)) {
+    return { invalid: 'invalid args "args": the repo creds rotate form is required' };
+  }
+  if (typeof a.token !== 'string') {
+    return { invalid: 'invalid args "token": a string token is required' };
+  }
+  const f = a.args as Record<string, unknown>;
+  const allowed = ['target', 'name', 'skipValidation'];
+  const extra = Object.keys(f).filter((k) => !allowed.includes(k));
+  if (extra.length > 0) {
+    return { invalid: `invalid args "args.${extra[0]}": an unknown field` };
+  }
+  if (
+    typeof f.target !== 'string' ||
+    f.target.length === 0 ||
+    typeof f.name !== 'string' ||
+    typeof f.skipValidation !== 'boolean'
+  ) {
+    return { invalid: 'invalid args "args": missing or invalid repo creds rotate fields' };
+  }
+  return {
+    args: {
+      target: f.target,
+      name: f.name,
+      skipValidation: f.skipValidation,
+    },
+    token: a.token,
+  };
+};
+
+const repoCredsRemoveArgsOf = (
+  args: unknown,
+): { args: RepoCredsRemoveForm } | { invalid: string } => {
+  const a = (args ?? {}) as { args?: unknown };
+  if (typeof a.args !== 'object' || a.args === null || Array.isArray(a.args)) {
+    return { invalid: 'invalid args "args": the repo creds remove form is required' };
+  }
+  const f = a.args as Record<string, unknown>;
+  const allowed = ['target', 'name', 'force'];
+  const extra = Object.keys(f).filter((k) => !allowed.includes(k));
+  if (extra.length > 0) {
+    return { invalid: `invalid args "args.${extra[0]}": an unknown field` };
+  }
+  if (
+    typeof f.target !== 'string' ||
+    f.target.length === 0 ||
+    typeof f.name !== 'string' ||
+    typeof f.force !== 'boolean'
+  ) {
+    return { invalid: 'invalid args "args": target, name and force are required' };
+  }
+  return { args: { target: f.target, name: f.name, force: f.force } };
+};
+
 export interface DataMockContext {
   readonly engine: MockOps;
   readonly live: (
@@ -463,6 +714,11 @@ export interface DataMockContext {
   readonly liveNamed: (
     args: unknown,
     answer: (target: string, namespace: string, name: string) => unknown,
+    kind: string,
+  ) => Promise<unknown>;
+  readonly liveByName: (
+    args: unknown,
+    answer: (target: string, name: string) => unknown,
     kind: string,
   ) => Promise<unknown>;
   readonly hasTarget: (target: string) => boolean;
@@ -477,6 +733,8 @@ export function dataHandlers(ctx: DataMockContext): Record<string, Handler> {
   const volListFor = (target: string): StoredVolume[] => volumes.get(target) ?? [];
   const secrets = seedSecrets();
   const secretListFor = (target: string): StoredSecret[] => secrets.get(target) ?? [];
+  const repoCreds = seedRepoCreds();
+  const repoCredListFor = (target: string): StoredRepoCred[] => repoCreds.get(target) ?? [];
 
   return {
     data_db_list: (args) =>
@@ -1133,6 +1391,339 @@ export function dataHandlers(ctx: DataMockContext): Record<string, Handler> {
         },
       });
       ctx.trace('secret-remove-start', String(opId));
+      return Promise.resolve(opId);
+    },
+    data_repo_creds_list: (args) =>
+      ctx.live(
+        args,
+        (target) => ({
+          reach: { status: 'reached' },
+          report: repoCredListFor(target).map(credRowOf),
+          at: D5_FIXTURES.at,
+        }),
+        'data-repo-creds',
+      ),
+    data_repo_creds_show: (args) =>
+      ctx.liveByName(
+        args,
+        (target, name) => {
+          const found = repoCredListFor(target).find((c) => c.name === name);
+          const report: NamedSourceCredential = found
+            ? { credential: 'found', detail: credDetailOf(found) }
+            : { credential: 'missing' };
+          return {
+            reach: { status: 'reached' },
+            report,
+            at: D5_FIXTURES.at,
+          };
+        },
+        'data-repo-creds-detail',
+      ),
+    op_start_repo_creds_add_prepare: (args) => {
+      const parsed = repoCredsAddArgsOf(args);
+      if ('invalid' in parsed) return Promise.reject(parsed.invalid);
+      const form = parsed.args;
+      const suppliedToken = parsed.token;
+      const target = form.target.trim();
+      const name = form.name.trim();
+      const opId = ctx.engine.startRead(`Add source credential · ${name}`, target, {
+        end: () => {
+          if (!ctx.hasTarget(target)) {
+            return { error: ctx.storeRefusal(target) };
+          }
+          if (!DNS_1123.test(name)) {
+            const refused: RepoCredsAddPrepared = {
+              prepare: 'refused',
+              why: {
+                why: 'invalid_name',
+                name,
+                message: 'Must be DNS-1123 lowercase alphanumeric.',
+              },
+            };
+            return { result: refused as unknown as JsonValue };
+          }
+          const trimmedUrl = form.urlPrefix.trim();
+          if (trimmedUrl.length === 0 || /\s/.test(trimmedUrl)) {
+            const refused: RepoCredsAddPrepared = {
+              prepare: 'refused',
+              why: {
+                why: 'invalid_url_prefix',
+                urlPrefix: trimmedUrl,
+                message: 'Repository URL prefix must be a non-empty host path without whitespace.',
+              },
+            };
+            return { result: refused as unknown as JsonValue };
+          }
+          const gitPrefix = normalizeGitPrefix(trimmedUrl);
+          if (form.authType !== 'pat' && form.authType !== 'basic') {
+            const refused: RepoCredsAddPrepared = {
+              prepare: 'refused',
+              why: {
+                why: 'unsupported_auth_type',
+                authType: form.authType,
+                message:
+                  form.authType === 'ssh'
+                    ? "SSH-key auth is not supported yet — choose 'pat' or 'basic' for now."
+                    : `Unknown auth type '${form.authType}' — accepted values are 'pat' or 'basic'.`,
+              },
+            };
+            return { result: refused as unknown as JsonValue };
+          }
+          const username = form.username.trim();
+          if (username.length === 0) {
+            const refused: RepoCredsAddPrepared = {
+              prepare: 'refused',
+              why: { why: 'empty_username' },
+            };
+            return { result: refused as unknown as JsonValue };
+          }
+          const tokenCheck = validateRepoCredToken(
+            suppliedToken,
+            form.authType,
+            form.skipValidation,
+          );
+          if (tokenCheck.empty) {
+            const refused: RepoCredsAddPrepared = {
+              prepare: 'refused',
+              why: { why: 'empty_token' },
+            };
+            return { result: refused as unknown as JsonValue };
+          }
+          if (tokenCheck.error !== undefined) {
+            const refused: RepoCredsAddPrepared = {
+              prepare: 'refused',
+              why: { why: 'invalid_token_format', message: tokenCheck.error },
+            };
+            return { result: refused as unknown as JsonValue };
+          }
+          if (repoCredListFor(target).some((c) => c.name === name)) {
+            const refused: RepoCredsAddPrepared = {
+              prepare: 'refused',
+              why: { why: 'already_exists', name },
+            };
+            return { result: refused as unknown as JsonValue };
+          }
+          const inferredRegistryHost = inferRegistryHost(gitPrefix);
+          const materialName = `srccred-${name}-material`;
+          const review: Review = {
+            class: 'bounded',
+            title: `Add source credential · ${name}`,
+            target,
+            changes: [
+              {
+                kind: 'SealedSecret',
+                object: `apprafter-system/${materialName}`,
+                action: 'replace',
+                detail: `Seals username '${username}' and token client-side via controller RSA-OAEP cert`,
+              },
+              {
+                kind: 'SourceCredential',
+                object: `apprafter-system/${name}`,
+                action: 'create',
+                detail:
+                  inferredRegistryHost !== null
+                    ? `Git prefix ${gitPrefix} + inferred registry ${inferredRegistryHost}`
+                    : `Git prefix ${gitPrefix} (git-only credential)`,
+              },
+            ],
+          };
+          const plan = ctx.engine.registerPlan(
+            review,
+            {
+              end: () => {
+                const list = repoCredListFor(target);
+                if (list.some((c) => c.name === name)) {
+                  const out: RepoCredsAddExecuted = { outcome: 'already_exists', name };
+                  return { result: out as unknown as JsonValue };
+                }
+                const next: StoredRepoCred = {
+                  name,
+                  namespace: 'apprafter-system',
+                  repoPrefixes: [gitPrefix],
+                  registryHosts: inferredRegistryHost !== null ? [inferredRegistryHost] : [],
+                  status: inferredRegistryHost !== null ? 'git:True registry:True' : 'git:True',
+                  authType: form.authType,
+                  username,
+                  materialRef: materialName,
+                  conditions: [
+                    {
+                      kind: 'GitPresent',
+                      status: 'True',
+                      reason: 'Reconciled',
+                      message: 'Derived Argo CD repo-cred secret ready.',
+                    },
+                  ],
+                  dependentApps: [],
+                };
+                list.push(next);
+                repoCreds.set(target, list);
+                const out: RepoCredsAddExecuted = {
+                  outcome: 'added',
+                  name,
+                  gitPrefix,
+                  registryHost: inferredRegistryHost,
+                };
+                return { result: out as unknown as JsonValue };
+              },
+            },
+            undefined,
+          );
+          const ready: RepoCredsAddPrepared = {
+            prepare: 'ready',
+            gitPrefix,
+            inferredRegistryHost,
+            plan,
+          };
+          return { result: ready as unknown as JsonValue };
+        },
+      });
+      ctx.trace('repo-creds-add-start', String(opId));
+      return Promise.resolve(opId);
+    },
+    op_start_repo_creds_rotate_prepare: (args) => {
+      const parsed = repoCredsRotateArgsOf(args);
+      if ('invalid' in parsed) return Promise.reject(parsed.invalid);
+      const form = parsed.args;
+      const suppliedToken = parsed.token;
+      const target = form.target.trim();
+      const name = form.name.trim();
+      const opId = ctx.engine.startRead(`Rotate source credential · ${name}`, target, {
+        end: () => {
+          if (!ctx.hasTarget(target)) {
+            return { error: ctx.storeRefusal(target) };
+          }
+          const found = repoCredListFor(target).find((c) => c.name === name);
+          if (!found) {
+            const refused: RepoCredsRotatePrepared = {
+              prepare: 'refused',
+              why: { why: 'missing', name },
+            };
+            return { result: refused as unknown as JsonValue };
+          }
+          const tokenCheck = validateRepoCredToken(
+            suppliedToken,
+            found.authType,
+            form.skipValidation,
+          );
+          if (tokenCheck.empty) {
+            const refused: RepoCredsRotatePrepared = {
+              prepare: 'refused',
+              why: { why: 'empty_token' },
+            };
+            return { result: refused as unknown as JsonValue };
+          }
+          if (tokenCheck.error !== undefined) {
+            const refused: RepoCredsRotatePrepared = {
+              prepare: 'refused',
+              why: { why: 'invalid_token_format', message: tokenCheck.error },
+            };
+            return { result: refused as unknown as JsonValue };
+          }
+          const review: Review = {
+            class: 'bounded',
+            title: `Rotate source credential · ${name}`,
+            target,
+            changes: [
+              {
+                kind: 'SealedSecret',
+                object: `apprafter-system/${found.materialRef}`,
+                action: 'replace',
+                detail: `Re-seals material in place for user '${found.username}'; operator re-derives derived secrets on next reconcile`,
+              },
+            ],
+          };
+          const plan = ctx.engine.registerPlan(
+            review,
+            {
+              end: () => {
+                const exists = repoCredListFor(target).some((c) => c.name === name);
+                const out: RepoCredsRotateExecuted = exists
+                  ? { outcome: 'rotated', name }
+                  : { outcome: 'missing', name };
+                return { result: out as unknown as JsonValue };
+              },
+            },
+            undefined,
+          );
+          const ready: RepoCredsRotatePrepared = { prepare: 'ready', plan };
+          return { result: ready as unknown as JsonValue };
+        },
+      });
+      ctx.trace('repo-creds-rotate-start', String(opId));
+      return Promise.resolve(opId);
+    },
+    op_start_repo_creds_remove_prepare: (args) => {
+      const parsed = repoCredsRemoveArgsOf(args);
+      if ('invalid' in parsed) return Promise.reject(parsed.invalid);
+      const form = parsed.args;
+      const target = form.target.trim();
+      const name = form.name.trim();
+      const opId = ctx.engine.startRead(`Remove source credential · ${name}`, target, {
+        end: () => {
+          if (!ctx.hasTarget(target)) {
+            return { error: ctx.storeRefusal(target) };
+          }
+          const found = repoCredListFor(target).find((c) => c.name === name);
+          if (!found) {
+            const refused: RepoCredsRemovePrepared = {
+              prepare: 'refused',
+              why: { why: 'missing', name },
+            };
+            return { result: refused as unknown as JsonValue };
+          }
+          if (!form.force && found.dependentApps.length > 0) {
+            const refused: RepoCredsRemovePrepared = {
+              prepare: 'refused',
+              why: {
+                why: 'in_use',
+                name,
+                dependentApps: [...found.dependentApps],
+              },
+            };
+            return { result: refused as unknown as JsonValue };
+          }
+          const review: Review = {
+            class: 'destructive',
+            title: `Remove source credential · ${name}`,
+            target,
+            changes: [
+              {
+                kind: 'SourceCredential',
+                object: `apprafter-system/${name}`,
+                action: 'delete',
+                detail: 'Deletes credential registration (UID/resourceVersion guarded)',
+              },
+              {
+                kind: 'SealedSecret',
+                object: `apprafter-system/${found.materialRef}`,
+                action: 'delete',
+                detail: 'Deletes sealed material (--ignore-not-found)',
+              },
+            ],
+          };
+          const plan = ctx.engine.registerPlan(
+            review,
+            {
+              end: () => {
+                const list = repoCredListFor(target);
+                const idx = list.findIndex((c) => c.name === name);
+                if (idx === -1) {
+                  const out: RepoCredsRemoveExecuted = { outcome: 'already_gone', name };
+                  return { result: out as unknown as JsonValue };
+                }
+                list.splice(idx, 1);
+                repoCreds.set(target, list);
+                const out: RepoCredsRemoveExecuted = { outcome: 'removed', name };
+                return { result: out as unknown as JsonValue };
+              },
+            },
+            'os',
+          );
+          const ready: RepoCredsRemovePrepared = { prepare: 'ready', plan };
+          return { result: ready as unknown as JsonValue };
+        },
+      });
+      ctx.trace('repo-creds-remove-start', String(opId));
       return Promise.resolve(opId);
     },
   };
