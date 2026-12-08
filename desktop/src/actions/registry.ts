@@ -57,6 +57,11 @@ export const ACTION_IDS = [
   'db.status',
   'db.create',
   'db.remove',
+  // D.8b: SharedVolume reads, creation, and removal (WI-1195).
+  'volume.list',
+  'volume.status',
+  'volume.create',
+  'volume.remove',
 ] as const;
 
 export type ActionId = (typeof ACTION_IDS)[number];
@@ -131,6 +136,11 @@ export const ACTION_COMMANDS: { readonly [K in ActionId]: ApiCommand } = {
   'db.status': 'data_db_status',
   'db.create': 'op_start_db_create_prepare',
   'db.remove': 'op_start_db_remove_prepare',
+  // Data › Shared volumes (D.8b, WI-1195).
+  'volume.list': 'data_volume_list',
+  'volume.status': 'data_volume_status',
+  'volume.create': 'op_start_volume_create_prepare',
+  'volume.remove': 'op_start_volume_remove_prepare',
 };
 
 /**

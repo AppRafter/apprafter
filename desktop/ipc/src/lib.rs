@@ -14,6 +14,7 @@ mod app_scaffold;
 mod app_unpin;
 mod auth;
 mod data_db;
+mod data_volume;
 mod lock;
 mod migration_approve;
 mod migration_reject;
@@ -46,6 +47,9 @@ pub use app_scaffold::{
 pub use app_unpin::{AppUnpinForm, AppUnpinPrepared};
 pub use auth::{AuthInfo, AuthMethod, AuthOutcome, CancelledBy, UnavailableReason};
 pub use data_db::{DbCreateForm, DbCreatePrepared, DbRemoveForm, DbRemovePrepared};
+pub use data_volume::{
+    VolumeCreateForm, VolumeCreatePrepared, VolumeRemoveForm, VolumeRemovePrepared,
+};
 pub use commands::{ALLOWED_WHILE_LOCKED, COMMANDS};
 pub use lock::{LockOffPlan, LockOnPlan, LockReason, LockSectionInfo, LockState, LOCK_CHANGED};
 pub use migration_approve::{MigrationApproveForm, MigrationApprovePrepared};

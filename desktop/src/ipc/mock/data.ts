@@ -9,11 +9,20 @@ import type { DbRemoveForm } from '../generated/DbRemoveForm';
 import type { DbRemovePrepared } from '../generated/DbRemovePrepared';
 import { D5_FIXTURES } from '../generated/fixtures/d5-reports';
 import type { NamedSharedDatabase } from '../generated/NamedSharedDatabase';
+import type { NamedSharedVolume } from '../generated/NamedSharedVolume';
 import type { PlanView } from '../generated/PlanView';
 import type { SharedDatabaseDetail } from '../generated/SharedDatabaseDetail';
 import type { SharedDatabaseRow } from '../generated/SharedDatabaseRow';
+import type { SharedVolumeDetail } from '../generated/SharedVolumeDetail';
+import type { SharedVolumeRow } from '../generated/SharedVolumeRow';
 import type { JsonValue } from '../generated/serde_json/JsonValue';
 import type { UiError } from '../generated/UiError';
+import type { VolumeCreateExecuted } from '../generated/VolumeCreateExecuted';
+import type { VolumeCreateForm } from '../generated/VolumeCreateForm';
+import type { VolumeCreatePrepared } from '../generated/VolumeCreatePrepared';
+import type { VolumeRemoveExecuted } from '../generated/VolumeRemoveExecuted';
+import type { VolumeRemoveForm } from '../generated/VolumeRemoveForm';
+import type { VolumeRemovePrepared } from '../generated/VolumeRemovePrepared';
 import type { Handler, MockOps } from './ops';
 
 type Review = Omit<PlanView, 'opId' | 'expiresAtMs' | 'gesture'>;
@@ -119,6 +128,139 @@ const detailOf = (db: StoredDb): SharedDatabaseDetail => ({
 });
 
 const DNS_1123 = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
+const SIZE_RE = /^[1-9][0-9]*(Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)?$/;
+
+interface StoredVolume {
+  namespace: string;
+  name: string;
+  size: string;
+  ready: boolean;
+  refCount: number;
+  pvcRef: string | null;
+  usedBytes: number | null;
+  capacityBytes: number | null;
+  capacityScope: string | null;
+  capacityWarning: string | null;
+  boundApps: string[];
+}
+
+const seedVolumes = (): Map<string, StoredVolume[]> =>
+  new Map([
+    [
+      'prod-eu',
+      [
+        {
+          namespace: 'media',
+          name: 'uploads',
+          size: '20Gi',
+          ready: true,
+          refCount: 1,
+          pvcRef: 'media/pvc-uploads',
+          usedBytes: 42_949_672_960,
+          capacityBytes: 53_687_091_200,
+          capacityScope: 'host',
+          capacityWarning: 'Host disk is above 80% — shared local-path filesystem.',
+          boundApps: ['cms-web'],
+        },
+        {
+          namespace: 'media',
+          name: 'exports',
+          size: '5Gi',
+          ready: true,
+          refCount: 0,
+          pvcRef: 'media/pvc-exports',
+          usedBytes: 1_073_741_824,
+          capacityBytes: 5_368_709_120,
+          capacityScope: 'volume',
+          capacityWarning: null,
+          boundApps: [],
+        },
+      ],
+    ],
+    [
+      'staging',
+      [
+        {
+          namespace: 'default',
+          name: 'preview-cache',
+          size: '2Gi',
+          ready: true,
+          refCount: 0,
+          pvcRef: 'default/pvc-preview-cache',
+          usedBytes: null,
+          capacityBytes: null,
+          capacityScope: null,
+          capacityWarning: null,
+          boundApps: [],
+        },
+      ],
+    ],
+  ]);
+
+const volumeRowOf = (v: StoredVolume): SharedVolumeRow => ({
+  namespace: v.namespace,
+  name: v.name,
+  size: v.size,
+  ready: v.ready,
+  refCount: v.refCount,
+  pvcRef: v.pvcRef,
+  usedBytes: v.usedBytes,
+  capacityBytes: v.capacityBytes,
+  capacityScope: v.capacityScope,
+  capacityWarning: v.capacityWarning,
+  boundApps: [...v.boundApps],
+});
+
+const volumeDetailOf = (v: StoredVolume): SharedVolumeDetail => ({
+  ...volumeRowOf(v),
+});
+
+const volumeCreateArgsOf = (args: unknown): { args: VolumeCreateForm } | { invalid: string } => {
+  const a = (args ?? {}) as { args?: unknown };
+  if (typeof a.args !== 'object' || a.args === null || Array.isArray(a.args)) {
+    return { invalid: 'invalid args "args": the volume create form is required' };
+  }
+  const f = a.args as Record<string, unknown>;
+  const extra = Object.keys(f).filter(
+    (key) => !['target', 'name', 'namespace', 'size'].includes(key),
+  );
+  if (extra.length > 0) {
+    return { invalid: `invalid args "args.${extra[0]}": an unknown field` };
+  }
+  if (
+    typeof f.target !== 'string' ||
+    f.target.length === 0 ||
+    typeof f.name !== 'string' ||
+    typeof f.namespace !== 'string' ||
+    typeof f.size !== 'string'
+  ) {
+    return { invalid: 'invalid args "args": missing volume create fields' };
+  }
+  return {
+    args: { target: f.target, name: f.name, namespace: f.namespace, size: f.size },
+  };
+};
+
+const volumeRemoveArgsOf = (args: unknown): { args: VolumeRemoveForm } | { invalid: string } => {
+  const a = (args ?? {}) as { args?: unknown };
+  if (typeof a.args !== 'object' || a.args === null || Array.isArray(a.args)) {
+    return { invalid: 'invalid args "args": the volume remove form is required' };
+  }
+  const f = a.args as Record<string, unknown>;
+  const extra = Object.keys(f).filter((key) => !['target', 'namespace', 'name'].includes(key));
+  if (extra.length > 0) {
+    return { invalid: `invalid args "args.${extra[0]}": an unknown field` };
+  }
+  if (
+    typeof f.target !== 'string' ||
+    f.target.length === 0 ||
+    typeof f.namespace !== 'string' ||
+    typeof f.name !== 'string'
+  ) {
+    return { invalid: 'invalid args "args": target, namespace and name are required' };
+  }
+  return { args: { target: f.target, namespace: f.namespace, name: f.name } };
+};
 
 const dbCreateArgsOf = (args: unknown): { args: DbCreateForm } | { invalid: string } => {
   const a = (args ?? {}) as { args?: unknown };
@@ -198,6 +340,8 @@ export interface DataMockContext {
 export function dataHandlers(ctx: DataMockContext): Record<string, Handler> {
   const dbs = seedDatabases();
   const listFor = (target: string): StoredDb[] => dbs.get(target) ?? [];
+  const volumes = seedVolumes();
+  const volListFor = (target: string): StoredVolume[] => volumes.get(target) ?? [];
 
   return {
     data_db_list: (args) =>
@@ -419,6 +563,217 @@ export function dataHandlers(ctx: DataMockContext): Record<string, Handler> {
         },
       });
       ctx.trace('db-remove-start', String(opId));
+      return Promise.resolve(opId);
+    },
+    data_volume_list: (args) =>
+      ctx.live(
+        args,
+        (target) => ({
+          reach: { status: 'reached' },
+          report: volListFor(target).map(volumeRowOf),
+          at: D5_FIXTURES.at,
+        }),
+        'data-volume',
+      ),
+    data_volume_status: (args) =>
+      ctx.liveNamed(
+        args,
+        (target, namespace, name) => {
+          const found = volListFor(target).find(
+            (row) => row.namespace === namespace && row.name === name,
+          );
+          const report: NamedSharedVolume = found
+            ? { volume: 'found', detail: volumeDetailOf(found) }
+            : { volume: 'missing' };
+          return {
+            reach: { status: 'reached' },
+            report,
+            at: D5_FIXTURES.at,
+          };
+        },
+        'data-volume-status',
+      ),
+    op_start_volume_create_prepare: (args) => {
+      const parsed = volumeCreateArgsOf(args);
+      if ('invalid' in parsed) return Promise.reject(parsed.invalid);
+      const form = parsed.args;
+      const target = form.target.trim();
+      const ns = form.namespace.trim();
+      const name = form.name.trim();
+      const size = form.size.trim();
+      const opId = ctx.engine.startRead(`Create shared volume · ${ns}/${name}`, target, {
+        end: () => {
+          if (!ctx.hasTarget(target)) {
+            return { error: ctx.storeRefusal(target) };
+          }
+          if (!DNS_1123.test(name)) {
+            const refused: VolumeCreatePrepared = {
+              prepare: 'refused',
+              why: {
+                why: 'invalid_name',
+                name,
+                message: 'Must be DNS-1123 lowercase alphanumeric.',
+              },
+            };
+            return { result: refused as unknown as JsonValue };
+          }
+          if (!DNS_1123.test(ns)) {
+            const refused: VolumeCreatePrepared = {
+              prepare: 'refused',
+              why: {
+                why: 'invalid_namespace',
+                namespace: ns,
+                message: 'Must be DNS-1123 lowercase alphanumeric.',
+              },
+            };
+            return { result: refused as unknown as JsonValue };
+          }
+          if (!SIZE_RE.test(size)) {
+            const refused: VolumeCreatePrepared = {
+              prepare: 'refused',
+              why: {
+                why: 'invalid_size',
+                size,
+                message: 'Expected a Kubernetes storage quantity such as 5Gi or 100Mi.',
+              },
+            };
+            return { result: refused as unknown as JsonValue };
+          }
+          if (volListFor(target).some((v) => v.namespace === ns && v.name === name)) {
+            const refused: VolumeCreatePrepared = {
+              prepare: 'refused',
+              why: { why: 'already_exists', namespace: ns, name },
+            };
+            return { result: refused as unknown as JsonValue };
+          }
+          const review: Review = {
+            class: 'bounded',
+            title: `Create shared volume '${ns}/${name}'`,
+            target,
+            changes: [
+              {
+                kind: 'SharedVolume',
+                object: `${ns}/${name}`,
+                action: 'create',
+                detail: `size ${size} in namespace ${ns}`,
+              },
+            ],
+          };
+          const plan = ctx.engine.registerPlan(review, {
+            end: () => {
+              const items = volListFor(target);
+              if (!items.some((v) => v.namespace === ns && v.name === name)) {
+                items.push({
+                  namespace: ns,
+                  name,
+                  size,
+                  ready: true,
+                  refCount: 0,
+                  pvcRef: `${ns}/pvc-${name}`,
+                  usedBytes: null,
+                  capacityBytes: null,
+                  capacityScope: 'host',
+                  capacityWarning: null,
+                  boundApps: [],
+                });
+                volumes.set(target, items);
+              }
+              const out: VolumeCreateExecuted = { outcome: 'created', namespace: ns, name };
+              return { result: out as unknown as JsonValue };
+            },
+          });
+          const ready: VolumeCreatePrepared = { prepare: 'ready', plan };
+          return { result: ready as unknown as JsonValue };
+        },
+      });
+      ctx.trace('volume-create-start', String(opId));
+      return Promise.resolve(opId);
+    },
+    op_start_volume_remove_prepare: (args) => {
+      const parsed = volumeRemoveArgsOf(args);
+      if ('invalid' in parsed) return Promise.reject(parsed.invalid);
+      const form = parsed.args;
+      const target = form.target.trim();
+      const ns = form.namespace.trim();
+      const name = form.name.trim();
+      const opId = ctx.engine.startRead(`Remove shared volume · ${ns}/${name}`, target, {
+        end: () => {
+          if (!ctx.hasTarget(target)) {
+            return { error: ctx.storeRefusal(target) };
+          }
+          const found = volListFor(target).find((v) => v.namespace === ns && v.name === name);
+          if (!found) {
+            const refused: VolumeRemovePrepared = {
+              prepare: 'refused',
+              why: { why: 'missing', namespace: ns, name },
+            };
+            return { result: refused as unknown as JsonValue };
+          }
+          if (found.refCount > 0 || found.boundApps.length > 0) {
+            const refused: VolumeRemovePrepared = {
+              prepare: 'refused',
+              why: {
+                why: 'in_use',
+                namespace: ns,
+                name,
+                refCount: found.refCount,
+                boundApps: [...found.boundApps],
+              },
+            };
+            return { result: refused as unknown as JsonValue };
+          }
+          const detail = volumeDetailOf(found);
+          const review: Review = {
+            class: 'destructive',
+            title: `Remove shared volume '${ns}/${name}'`,
+            target,
+            changes: [
+              {
+                kind: 'SharedVolume',
+                object: `${ns}/${name}`,
+                action: 'delete',
+                detail: `${detail.size} in ${ns}`,
+              },
+            ],
+          };
+          const plan = ctx.engine.registerPlan(
+            review,
+            {
+              end: () => {
+                const current = volListFor(target);
+                const idx = current.findIndex((v) => v.namespace === ns && v.name === name);
+                if (idx === -1) {
+                  const out: VolumeRemoveExecuted = {
+                    outcome: 'already_gone',
+                    namespace: ns,
+                    name,
+                  };
+                  return { result: out as unknown as JsonValue };
+                }
+                const tv = current[idx];
+                if (tv !== undefined && (tv.refCount > 0 || tv.boundApps.length > 0)) {
+                  const out: VolumeRemoveExecuted = {
+                    outcome: 'in_use',
+                    namespace: ns,
+                    name,
+                    refCount: tv.refCount,
+                    boundApps: [...tv.boundApps],
+                  };
+                  return { result: out as unknown as JsonValue };
+                }
+                current.splice(idx, 1);
+                volumes.set(target, current);
+                const out: VolumeRemoveExecuted = { outcome: 'removed', namespace: ns, name };
+                return { result: out as unknown as JsonValue };
+              },
+            },
+            'os',
+          );
+          const ready: VolumeRemovePrepared = { prepare: 'ready', detail, plan };
+          return { result: ready as unknown as JsonValue };
+        },
+      });
+      ctx.trace('volume-remove-start', String(opId));
       return Promise.resolve(opId);
     },
   };

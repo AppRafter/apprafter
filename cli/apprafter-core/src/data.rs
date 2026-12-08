@@ -11,6 +11,7 @@ use crate::error::CoreResult;
 use crate::kube::{Kube, KubeGet, KubeScope};
 
 pub mod db;
+pub mod volume;
 
 pub(crate) fn text(object: &Value, pointer: &str) -> Option<String> {
     object

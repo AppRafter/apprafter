@@ -27,6 +27,7 @@ use apprafter_core::apps::validate::SelectedValidation;
 use apprafter_core::apps::{AppListRow, AppListScope, NamedRegistration};
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::data::db::{NamedSharedDatabase, SharedDatabaseRow};
+use apprafter_core::data::volume::{NamedSharedVolume, SharedVolumeRow};
 use apprafter_core::error::CoreError;
 use apprafter_core::migration::{MigrationPlanRow, NamedPlan};
 use apprafter_core::platform::PlatformReport;
@@ -215,6 +216,9 @@ fn read_proves_contact(answer: &ReadAnswer) -> bool {
         ReadAnswer::DataDbList(_) => true,
         ReadAnswer::DataDbStatus(NamedSharedDatabase::Found { .. }) => true,
         ReadAnswer::DataDbStatus(NamedSharedDatabase::Missing) => false,
+        ReadAnswer::DataVolumeList(_) => true,
+        ReadAnswer::DataVolumeStatus(NamedSharedVolume::Found { .. }) => true,
+        ReadAnswer::DataVolumeStatus(NamedSharedVolume::Missing) => false,
         // The Add-source inspection answers about a LOCAL folder (WI-1081):
         // git children and a cue evaluation over the chosen directory — the
         // cluster is never asked, so it never counts as contacted.
@@ -508,6 +512,48 @@ pub(crate) fn data_db_status(
         |ans, at| {
             reached_envelope(ans, at, |a| match a {
                 ReadAnswer::DataDbStatus(named) => Some(named),
+                _ => None,
+            })
+        },
+    )
+}
+
+/// All SharedVolumes visible on the named target across every namespace (D.8b, WI-1195).
+pub(crate) fn data_volume_list(
+    shell: &Shell,
+    target: String,
+    read_id: ReadId,
+) -> Result<LiveRead<Vec<SharedVolumeRow>>, UiError> {
+    live_read(
+        shell,
+        &target,
+        ReadKind::DataVolumeList,
+        read_id,
+        |ans, at| {
+            reached_envelope(ans, at, |a| match a {
+                ReadAnswer::DataVolumeList(rows) => Some(rows),
+                _ => None,
+            })
+        },
+    )
+}
+
+/// One exact SharedVolume's read-only status by namespace + name (D.8b, WI-1195).
+pub(crate) fn data_volume_status(
+    shell: &Shell,
+    target: String,
+    namespace: String,
+    name: String,
+    read_id: ReadId,
+) -> Result<LiveRead<NamedSharedVolume>, UiError> {
+    live_read(
+        shell,
+        &target,
+        ReadKind::DataVolumeStatus { namespace, name },
+        read_id,
+        |ans, at| {
+            reached_envelope(ans, at, |a| match a {
+                ReadAnswer::DataVolumeStatus(named) => Some(named),
                 _ => None,
             })
         },

@@ -23,6 +23,7 @@ use apprafter_core::apps::add_hints::AddHints;
 use apprafter_core::apps::validate::SelectedValidation;
 use apprafter_core::apps::{AppListRow, AppListScope, NamedRegistration, UnhealthyAck};
 use apprafter_core::data::db::{NamedSharedDatabase, SharedDatabaseRow};
+use apprafter_core::data::volume::{NamedSharedVolume, SharedVolumeRow};
 use apprafter_core::migration::{MigrationPlanRow, NamedPlan};
 use apprafter_core::platform::PlatformReport;
 use apprafter_core::session::WhoamiReport;
@@ -40,7 +41,7 @@ use apprafter_desktop_ipc::{
     NoticePermission, NoticePermissionIntroduction, NoticePermissionOutcome, NotifierInfo, OpEvent,
     OpId, OpSummary, PlanView, ReadId, Settings, StandaloneScaffoldArgs, StandaloneScaffoldPlanned,
     Subscribed, SubscriptionId, TargetAddArgs, Theme, TrayInfo, TrayNoticeChoice,
-    TrayNoticeRegistration,
+    TrayNoticeRegistration, VolumeCreateForm, VolumeRemoveForm,
 };
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Runtime, State, Webview, WebviewWindow};
@@ -742,6 +743,34 @@ pub async fn data_db_status(
     .await
 }
 
+/// All SharedVolumes on the named target across every namespace (D.8b, WI-1195).
+#[tauri::command]
+pub async fn data_volume_list(
+    shell: ShellState<'_>,
+    target: String,
+    read_id: ReadId,
+) -> Result<LiveRead<Vec<SharedVolumeRow>>, UiError> {
+    on_shell_ui(&shell, move |shell| {
+        read_commands::data_volume_list(shell, target, read_id)
+    })
+    .await
+}
+
+/// One exact SharedVolume status by namespace + name (D.8b, WI-1195).
+#[tauri::command]
+pub async fn data_volume_status(
+    shell: ShellState<'_>,
+    target: String,
+    namespace: String,
+    name: String,
+    read_id: ReadId,
+) -> Result<LiveRead<NamedSharedVolume>, UiError> {
+    on_shell_ui(&shell, move |shell| {
+        read_commands::data_volume_status(shell, target, namespace, name, read_id)
+    })
+    .await
+}
+
 /// The Add wizard's one local source inspection (D.6, WI-1081), owned by the
 /// page's `readId`: the chosen folder and its optional remote select the read,
 /// the two halves move back separately (Git beside manifest; an unrunnable
@@ -1130,6 +1159,24 @@ pub fn op_start_db_remove_prepare(
     args: DbRemoveForm,
 ) -> Result<OpId, UiError> {
     target_ops::start_db_remove_prepare(&shell, args)
+}
+
+/// Prepare a SharedVolume creation on the named target (D.8b, WI-1195).
+#[tauri::command]
+pub fn op_start_volume_create_prepare(
+    shell: ShellState<'_>,
+    args: VolumeCreateForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_volume_create_prepare(&shell, args)
+}
+
+/// Prepare a SharedVolume removal on the named target (D.8b, WI-1195).
+#[tauri::command]
+pub fn op_start_volume_remove_prepare(
+    shell: ShellState<'_>,
+    args: VolumeRemoveForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_volume_remove_prepare(&shell, args)
 }
 
 // D.6 (WI-1089): the Add wizard's LOCAL Generate surface. Both are ASYNC and

@@ -364,19 +364,19 @@ slice = "D.12"
 status = "unavailable"
 
 [leaf."volume create"]
-status = "planned"
+action = "volume.create"
 slice = "D.8"
 
 [leaf."volume list"]
-status = "planned"
+action = "volume.list"
 slice = "D.8"
 
 [leaf."volume rm"]
-status = "planned"
+action = "volume.remove"
 slice = "D.8"
 
 [leaf."volume status"]
-status = "planned"
+action = "volume.status"
 slice = "D.8"
 
 [leaf."whoami"]

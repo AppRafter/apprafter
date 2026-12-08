@@ -98,6 +98,8 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
     migration_plan: () => api.migrationPlan('prod-eu', 'shop', 'shop-1', 317),
     data_db_list: () => api.dataDbList('prod-eu', 318),
     data_db_status: () => api.dataDbStatus('prod-eu', 'shop', 'orders-db', 319),
+    data_volume_list: () => api.dataVolumeList('prod-eu', 320),
+    data_volume_status: () => api.dataVolumeStatus('prod-eu', 'media', 'uploads', 321),
     add_source_inspect: () => api.addSourceInspect('/picked/landing', 'origin', 306),
     app_add_hints: () => api.appAddHints('prod-eu', 312),
     app_validate: () => api.appValidate('/picked/landing', 313),
@@ -189,6 +191,19 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
         target: 'prod-eu',
         namespace: 'shop',
         name: 'session-cache',
+      }),
+    op_start_volume_create_prepare: () =>
+      api.opStartVolumeCreatePrepare({
+        target: 'prod-eu',
+        name: 'scratch',
+        namespace: 'media',
+        size: '5Gi',
+      }),
+    op_start_volume_remove_prepare: () =>
+      api.opStartVolumeRemovePrepare({
+        target: 'prod-eu',
+        namespace: 'media',
+        name: 'exports',
       }),
     add_scaffold_suggest: () => api.addScaffoldSuggest('/picked/landing', 307),
     add_scaffold_prepare: () =>

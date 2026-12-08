@@ -1997,6 +1997,8 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         commands::migration_plan,
         commands::data_db_list,
         commands::data_db_status,
+        commands::data_volume_list,
+        commands::data_volume_status,
         // D.6 (WI-1081): the Add wizard's one local source inspection — the
         // chosen folder (and its optional remote) riding the arguments, the
         // same dispatch reservation and registry interest as the reads beside
@@ -2070,6 +2072,8 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         commands::op_start_migration_reject_prepare,
         commands::op_start_db_create_prepare,
         commands::op_start_db_remove_prepare,
+        commands::op_start_volume_create_prepare,
+        commands::op_start_volume_remove_prepare,
         // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the one
         // shared runtime detection beside the registry's closed choices, and
         // the local manifest preparation holding the reviewed Generate plan
@@ -2326,7 +2330,7 @@ struct ScaffoldPrepareArgs {
 /// cannot admit the old request under a new stamp. The lock's refusal has priority
 /// over the captured fence verdict; malformed arguments never own an id.
 fn admit_command(cell: &ShellCell, command: &str, payload: &InvokeBody) -> Result<(), UiError> {
-    const RESERVED: [&str; 15] = [
+    const RESERVED: [&str; 17] = [
         "cluster_status",
         "cluster_top",
         "platform_show",
@@ -2339,6 +2343,8 @@ fn admit_command(cell: &ShellCell, command: &str, payload: &InvokeBody) -> Resul
         "migration_plan",
         "data_db_list",
         "data_db_status",
+        "data_volume_list",
+        "data_volume_status",
         "add_source_inspect",
         "app_validate",
         "add_scaffold_suggest",
@@ -2382,7 +2388,7 @@ fn admit_command(cell: &ShellCell, command: &str, payload: &InvokeBody) -> Resul
             // with (D.7, WI-1180): a parse without the namespace or the name
             // reserves nothing — the reservation can never outlive an invoke the
             // command would refuse.
-            "migration_plan" | "data_db_status" => {
+            "migration_plan" | "data_db_status" | "data_volume_status" => {
                 serde_json::from_value::<MigrationPlanArgs>(value.clone()).map(|args| {
                     LiveReadArgs {
                         read_id: args.read_id,

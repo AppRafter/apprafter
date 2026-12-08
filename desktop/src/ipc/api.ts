@@ -35,6 +35,7 @@ import type { MigrationRejectForm } from './generated/MigrationRejectForm';
 import type { NamedPlan } from './generated/NamedPlan';
 import type { NamedRegistration } from './generated/NamedRegistration';
 import type { NamedSharedDatabase } from './generated/NamedSharedDatabase';
+import type { NamedSharedVolume } from './generated/NamedSharedVolume';
 import type { NoticePermission } from './generated/NoticePermission';
 import type { NoticePermissionIntroduction } from './generated/NoticePermissionIntroduction';
 import type { NoticePermissionOutcome } from './generated/NoticePermissionOutcome';
@@ -48,6 +49,7 @@ import type { ReadId } from './generated/ReadId';
 import type { SelectedValidation } from './generated/SelectedValidation';
 import type { Settings } from './generated/Settings';
 import type { SharedDatabaseRow } from './generated/SharedDatabaseRow';
+import type { SharedVolumeRow } from './generated/SharedVolumeRow';
 import type { SshKeyCandidate } from './generated/SshKeyCandidate';
 import type { SshKeyInfo } from './generated/SshKeyInfo';
 import type { StandaloneScaffoldArgs } from './generated/StandaloneScaffoldArgs';
@@ -65,6 +67,8 @@ import type { TrayInfo } from './generated/TrayInfo';
 import type { TrayNoticeChoice } from './generated/TrayNoticeChoice';
 import type { TrayNoticeRegistration } from './generated/TrayNoticeRegistration';
 import type { UiError } from './generated/UiError';
+import type { VolumeCreateForm } from './generated/VolumeCreateForm';
+import type { VolumeRemoveForm } from './generated/VolumeRemoveForm';
 import type { WhoamiReport } from './generated/WhoamiReport';
 
 /** The commands the functions below call; api.test.ts holds it equal to Rust's COMMANDS. */
@@ -141,6 +145,9 @@ export const API_COMMANDS = [
   // D.8a (WI-1194): SharedDatabase reads and prepare operations.
   'data_db_list',
   'data_db_status',
+  // D.8b (WI-1195): SharedVolume reads and prepare operations.
+  'data_volume_list',
+  'data_volume_status',
   'read_cancel',
   'op_start_node_status',
   // D.6 (WI-1065): one exact registration's streamed logs, the operation lifecycle.
@@ -192,6 +199,9 @@ export const API_COMMANDS = [
   // D.8a (WI-1194): SharedDatabase creation & removal prepare.
   'op_start_db_create_prepare',
   'op_start_db_remove_prepare',
+  // D.8b (WI-1195): SharedVolume creation & removal prepare.
+  'op_start_volume_create_prepare',
+  'op_start_volume_remove_prepare',
   // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the one shared
   // runtime detection of the chosen folder beside the registry's closed
   // choices, and the local manifest preparation holding the reviewed
@@ -559,6 +569,12 @@ export const dataDbList = (target: string, readId: ReadId) =>
 /** Read one SharedDatabase's full status by exact namespace + name (D.8a, WI-1194). */
 export const dataDbStatus = (target: string, namespace: string, name: string, readId: ReadId) =>
   call<LiveRead<NamedSharedDatabase>>('data_db_status', { target, namespace, name, readId });
+/** List all SharedVolumes across all namespaces on the named target (D.8b, WI-1195). */
+export const dataVolumeList = (target: string, readId: ReadId) =>
+  call<LiveRead<SharedVolumeRow[]>>('data_volume_list', { target, readId });
+/** Read one SharedVolume's full status by exact namespace + name (D.8b, WI-1195). */
+export const dataVolumeStatus = (target: string, namespace: string, name: string, readId: ReadId) =>
+  call<LiveRead<NamedSharedVolume>>('data_volume_status', { target, namespace, name, readId });
 /**
  * The Add form's one target-hints read (D.6, WI-1163), owned by the page's
  * `readId`: the named target is the whole ask, and the typed answer moves back
@@ -719,6 +735,12 @@ export const opStartDbCreatePrepare = (args: DbCreateForm) =>
 /** Prepare a SharedDatabase removal on the named target (D.8a, WI-1194). */
 export const opStartDbRemovePrepare = (args: DbRemoveForm) =>
   call<OpId>('op_start_db_remove_prepare', { args });
+/** Prepare a SharedVolume creation on the named target (D.8b, WI-1195). */
+export const opStartVolumeCreatePrepare = (args: VolumeCreateForm) =>
+  call<OpId>('op_start_volume_create_prepare', { args });
+/** Prepare a SharedVolume removal on the named target (D.8b, WI-1195). */
+export const opStartVolumeRemovePrepare = (args: VolumeRemoveForm) =>
+  call<OpId>('op_start_volume_remove_prepare', { args });
 /**
  * The Add wizard's ONE shared runtime detection of the chosen folder beside
  * the shared registry's closed choices (D.6, WI-1089): what the folder's own

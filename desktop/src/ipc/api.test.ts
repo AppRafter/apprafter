@@ -223,6 +223,16 @@ describe('each function sends its command with camelCase arguments', () => {
       'data_db_status',
       { target: 'prod-eu', namespace: 'shop', name: 'orders-db', readId: 904 },
     ],
+    dataVolumeList: [
+      () => api.dataVolumeList('prod-eu', 905),
+      'data_volume_list',
+      { target: 'prod-eu', readId: 905 },
+    ],
+    dataVolumeStatus: [
+      () => api.dataVolumeStatus('prod-eu', 'media', 'uploads', 906),
+      'data_volume_status',
+      { target: 'prod-eu', namespace: 'media', name: 'uploads', readId: 906 },
+    ],
     readCancel: [() => api.readCancel(7), 'read_cancel', { readId: 7 }],
     opStartNodeStatus: [
       () => api.opStartNodeStatus('prod-eu'),
@@ -440,6 +450,40 @@ describe('each function sends its command with camelCase arguments', () => {
           target: 'prod-eu',
           namespace: 'shop',
           name: 'orders-db',
+        },
+      },
+    ],
+    opStartVolumeCreatePrepare: [
+      () =>
+        api.opStartVolumeCreatePrepare({
+          target: 'prod-eu',
+          name: 'uploads',
+          namespace: 'media',
+          size: '10Gi',
+        }),
+      'op_start_volume_create_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          name: 'uploads',
+          namespace: 'media',
+          size: '10Gi',
+        },
+      },
+    ],
+    opStartVolumeRemovePrepare: [
+      () =>
+        api.opStartVolumeRemovePrepare({
+          target: 'prod-eu',
+          namespace: 'media',
+          name: 'uploads',
+        }),
+      'op_start_volume_remove_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          namespace: 'media',
+          name: 'uploads',
         },
       },
     ],

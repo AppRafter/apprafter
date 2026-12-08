@@ -5,9 +5,11 @@ import type { UseQueryResult } from '@tanstack/react-query';
 import { useMemo } from 'react';
 import type { LiveRead } from '../ipc/generated/LiveRead';
 import type { NamedSharedDatabase } from '../ipc/generated/NamedSharedDatabase';
+import type { NamedSharedVolume } from '../ipc/generated/NamedSharedVolume';
 import type { ReadId } from '../ipc/generated/ReadId';
 import type { Refresh } from '../ipc/generated/Refresh';
 import type { SharedDatabaseRow } from '../ipc/generated/SharedDatabaseRow';
+import type { SharedVolumeRow } from '../ipc/generated/SharedVolumeRow';
 import type { WindowVisibility } from '../ipc/generated/WindowVisibility';
 import { type LiveReadHost, useD5LiveRead } from './live';
 
@@ -94,6 +96,87 @@ export function useDataDbStatusRead({
   return useD5LiveRead<NamedSharedDatabase>({
     target,
     kind: 'data-db-status',
+    identity,
+    host,
+    refresh,
+    live,
+    visibility,
+    pauseHidden,
+  });
+}
+
+export interface DataVolumeListReadOptions extends DataReadShared {
+  readonly dataVolumeList: (target: string, readId: ReadId) => Promise<LiveRead<SharedVolumeRow[]>>;
+}
+
+export function useDataVolumeListRead({
+  target,
+  dataVolumeList,
+  nextReadId,
+  readCancel,
+  onCancelError,
+  refresh,
+  live,
+  visibility,
+  pauseHidden,
+}: DataVolumeListReadOptions): UseQueryResult<LiveRead<SharedVolumeRow[]>> {
+  const host = useMemo<LiveReadHost<SharedVolumeRow[]>>(
+    () => ({
+      nextReadId,
+      read: (readTarget, id) => dataVolumeList(readTarget, id),
+      readCancel: (id) => readCancel(id),
+      onCancelError,
+    }),
+    [dataVolumeList, nextReadId, readCancel, onCancelError],
+  );
+  return useD5LiveRead<SharedVolumeRow[]>({
+    target,
+    kind: 'data-volume',
+    host,
+    refresh,
+    live,
+    visibility,
+    pauseHidden,
+  });
+}
+
+export interface DataVolumeStatusReadOptions extends DataReadShared {
+  readonly namespace: string;
+  readonly name: string;
+  readonly dataVolumeStatus: (
+    target: string,
+    namespace: string,
+    name: string,
+    readId: ReadId,
+  ) => Promise<LiveRead<NamedSharedVolume>>;
+}
+
+export function useDataVolumeStatusRead({
+  target,
+  namespace,
+  name,
+  dataVolumeStatus,
+  nextReadId,
+  readCancel,
+  onCancelError,
+  refresh,
+  live,
+  visibility,
+  pauseHidden,
+}: DataVolumeStatusReadOptions): UseQueryResult<LiveRead<NamedSharedVolume>> {
+  const host = useMemo<LiveReadHost<NamedSharedVolume>>(
+    () => ({
+      nextReadId,
+      read: (readTarget, id) => dataVolumeStatus(readTarget, namespace, name, id),
+      readCancel: (id) => readCancel(id),
+      onCancelError,
+    }),
+    [dataVolumeStatus, namespace, name, nextReadId, readCancel, onCancelError],
+  );
+  const identity = useMemo(() => [namespace, name] as const, [namespace, name]);
+  return useD5LiveRead<NamedSharedVolume>({
+    target,
+    kind: 'data-volume-status',
     identity,
     host,
     refresh,

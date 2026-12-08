@@ -9,6 +9,7 @@ import { type TabItem, Tabs } from '../../components/Tabs';
 import type { ReadTabPreviewOwner } from '../readTab/ReadTabPreview';
 import { DatabasesTab } from './DatabasesTab';
 import { DataPageFrame, useDataSectionFacts } from './dataReadChrome';
+import { VolumesTab } from './VolumesTab';
 
 export type DataSubtab = 'databases' | 'volumes' | 'secrets' | 'creds';
 
@@ -85,6 +86,16 @@ export function DataScreenHost({
         facts={facts}
         tabs={tabsBar}
         onCountChange={(count) => recordCount('databases', count)}
+      />
+    );
+  }
+
+  if (subtab === 'volumes') {
+    return (
+      <VolumesTab
+        facts={facts}
+        tabs={tabsBar}
+        onCountChange={(count) => recordCount('volumes', count)}
       />
     );
   }

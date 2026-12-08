@@ -2482,6 +2482,10 @@ fn db_prepare_and_read_commands_are_refused_from_a_foreign_webview() {
         ("op_start_db_remove_prepare", db_remove_args("prod"), "allow-op-start-db-remove-prepare"),
         ("data_db_list", json!({ "target": "prod", "readId": 1 }), "allow-data-db-list"),
         ("data_db_status", json!({ "target": "prod", "namespace": "team-a", "name": "orders-db", "readId": 2 }), "allow-data-db-status"),
+        ("op_start_volume_create_prepare", json!({ "args": { "target": "prod", "name": "uploads", "namespace": "media", "size": "10Gi" } }), "allow-op-start-volume-create-prepare"),
+        ("op_start_volume_remove_prepare", json!({ "args": { "target": "prod", "namespace": "media", "name": "uploads" } }), "allow-op-start-volume-remove-prepare"),
+        ("data_volume_list", json!({ "target": "prod", "readId": 3 }), "allow-data-volume-list"),
+        ("data_volume_status", json!({ "target": "prod", "namespace": "media", "name": "uploads", "readId": 4 }), "allow-data-volume-status"),
     ] {
         match invoke_on(&foreign, cmd, args) {
             Err(Value::String(error)) => {

@@ -236,6 +236,10 @@
     "allow-data-db-status",
     "allow-op-start-db-create-prepare",
     "allow-op-start-db-remove-prepare",
+    "allow-data-volume-list",
+    "allow-data-volume-status",
+    "allow-op-start-volume-create-prepare",
+    "allow-op-start-volume-remove-prepare",
     // D.6 (WI-1089): the Add wizard's LOCAL Generate surface in the unlocked
     // MAIN window — the one shared runtime detection of the chosen folder
     // beside the registry's closed choices, and the local manifest

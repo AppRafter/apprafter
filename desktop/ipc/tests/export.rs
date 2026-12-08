@@ -62,6 +62,10 @@ use apprafter_core::data::db::{
     DbCreateExecuted, DbRemoveExecuted, NamedSharedDatabase, NoDbCreate, NoDbRemove,
     SharedDatabaseDetail, SharedDatabaseRow,
 };
+use apprafter_core::data::volume::{
+    NamedSharedVolume, NoVolumeCreate, NoVolumeRemove, SharedVolumeDetail, SharedVolumeRow,
+    VolumeCreateExecuted, VolumeRemoveExecuted,
+};
 use apprafter_core::doctor::{
     Check, CheckFix, CheckGroup, CheckId, CheckStatus, DoctorReport, GroupId, RenewWhy,
 };
@@ -117,7 +121,8 @@ use apprafter_desktop_ipc::{
     StandaloneScaffoldIntent, StandaloneScaffoldPlanned, StandaloneScaffoldRefusal, Subscribed,
     SubscriptionId, TargetAddArgs, TargetPulse, Theme, TokenVerified, TrayCapability,
     TrayCloseNotice, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration, UiError,
-    UnavailableReason, WindowVisibility, ALLOWED_WHILE_LOCKED, COMMANDS, INBOX_CHANGED,
+    UnavailableReason, VolumeCreateForm, VolumeCreatePrepared, VolumeRemoveForm,
+    VolumeRemovePrepared, WindowVisibility, ALLOWED_WHILE_LOCKED, COMMANDS, INBOX_CHANGED,
     LOCK_CHANGED, NAVIGATE, PULSE_CHANGED, QUITTING, STORE_CHANGED, TRAY_CHANGED,
     WINDOW_VISIBILITY,
 };
@@ -269,7 +274,8 @@ fn preview_d5_bindings_manifest() {
     // prepare (WI-1185) adds one more unlocked-only command — 78 / 13.
     // The platform-scope rejection prepare (WI-1182) adds one more — 79 / 13.
     // D.8a (WI-1194) adds four unlocked-only SharedDatabase commands — 83 / 13.
-    assert_eq!(COMMANDS.len(), 83);
+    // D.8b (WI-1195) adds four unlocked-only SharedVolume commands — 87 / 13.
+    assert_eq!(COMMANDS.len(), 87);
     assert_eq!(ALLOWED_WHILE_LOCKED.len(), 13);
     assert!(COMMANDS.contains(&"app_list") && !ALLOWED_WHILE_LOCKED.contains(&"app_list"));
     assert!(COMMANDS.contains(&"app_status") && !ALLOWED_WHILE_LOCKED.contains(&"app_status"));
@@ -500,6 +506,18 @@ fn preview_d5_bindings_manifest() {
         "DbRemovePrepared.ts",
         "DbRemoveExecuted.ts",
         "NoDbRemove.ts",
+        // D.8b (WI-1195): SharedVolume wire
+        "SharedVolumeRow.ts",
+        "SharedVolumeDetail.ts",
+        "NamedSharedVolume.ts",
+        "VolumeCreateForm.ts",
+        "VolumeCreatePrepared.ts",
+        "VolumeCreateExecuted.ts",
+        "NoVolumeCreate.ts",
+        "VolumeRemoveForm.ts",
+        "VolumeRemovePrepared.ts",
+        "VolumeRemoveExecuted.ts",
+        "NoVolumeRemove.ts",
         // WI-1089: the Add wizard's LOCAL Generate wire — the request, the
         // suggestions DTO and its closure, the held ready answer and its
         // typed refusals over the CORE's own review/refusal types, and the
@@ -1164,7 +1182,7 @@ fn export_tray_commands_selective() {
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only. The approval
     // prepare's one command (WI-1185) and reject prepare (WI-1182) ride the same rule.
-    assert_eq!(COMMANDS.len(), 83, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 87, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -1401,7 +1419,7 @@ fn export_notice_readiness_selective() {
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only. The approval
     // prepare's one command (WI-1185) and reject prepare (WI-1182) ride the same rule.
-    assert_eq!(COMMANDS.len(), 83, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 87, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -2818,6 +2836,10 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         SharedDatabaseRow, SharedDatabaseDetail, NamedSharedDatabase,
         DbCreateForm, DbCreatePrepared, DbCreateExecuted, NoDbCreate,
         DbRemoveForm, DbRemovePrepared, DbRemoveExecuted, NoDbRemove,
+        // D.8b (WI-1195): SharedVolume wire and closure.
+        SharedVolumeRow, SharedVolumeDetail, NamedSharedVolume,
+        VolumeCreateForm, VolumeCreatePrepared, VolumeCreateExecuted, NoVolumeCreate,
+        VolumeRemoveForm, VolumeRemovePrepared, VolumeRemoveExecuted, NoVolumeRemove,
         // WI-1131 roots the Validate door's whole typed verdict beside them:
         // the selection's scope facts and the roster beside the exact
         // diagnostics, whose dependency closure (ValidationScope,

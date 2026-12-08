@@ -261,6 +261,10 @@ impl Dispatcher for Scripted {
             ReadKind::DataDbStatus { .. } => Ok(ReadAnswer::DataDbStatus(
                 apprafter_core::data::db::NamedSharedDatabase::Missing,
             )),
+            ReadKind::DataVolumeList => Ok(ReadAnswer::DataVolumeList(Vec::new())),
+            ReadKind::DataVolumeStatus { .. } => Ok(ReadAnswer::DataVolumeStatus(
+                apprafter_core::data::volume::NamedSharedVolume::Missing,
+            )),
         }
     }
 }

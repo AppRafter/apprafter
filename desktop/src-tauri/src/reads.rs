@@ -149,6 +149,13 @@ pub enum ReadKind {
         namespace: String,
         name: String,
     },
+    /// SharedVolume all-namespace inventory (D.8b).
+    DataVolumeList,
+    /// SharedVolume exact namespace/name detail (D.8b).
+    DataVolumeStatus {
+        namespace: String,
+        name: String,
+    },
 }
 
 /// One read's typed answer: Core's own report, carried whole — the types the frozen
@@ -209,6 +216,8 @@ pub enum ReadAnswer {
     Plan(apprafter_core::migration::NamedPlan),
     DataDbList(Vec<apprafter_core::data::db::SharedDatabaseRow>),
     DataDbStatus(apprafter_core::data::db::NamedSharedDatabase),
+    DataVolumeList(Vec<apprafter_core::data::volume::SharedVolumeRow>),
+    DataVolumeStatus(apprafter_core::data::volume::NamedSharedVolume),
 }
 
 /// The dispatch seam the read registry runs reads through: one target's read of one
@@ -529,6 +538,18 @@ impl Dispatcher for CoreReads {
                 let lease = self.shared_access(target.name(), cancel)?;
                 apprafter_core::data::db::status_with(lease.kube(), &namespace, &name, cancel)
                     .map(ReadAnswer::DataDbStatus)
+                    .map_err(Arc::new)
+            }
+            ReadKind::DataVolumeList => {
+                let lease = self.shared_access(target.name(), cancel)?;
+                apprafter_core::data::volume::list_with(lease.kube(), cancel)
+                    .map(ReadAnswer::DataVolumeList)
+                    .map_err(Arc::new)
+            }
+            ReadKind::DataVolumeStatus { namespace, name } => {
+                let lease = self.shared_access(target.name(), cancel)?;
+                apprafter_core::data::volume::status_with(lease.kube(), &namespace, &name, cancel)
+                    .map(ReadAnswer::DataVolumeStatus)
                     .map_err(Arc::new)
             }
             // Unreachable: the Add-source inspection (WI-1081) and the Validate
