@@ -80,7 +80,26 @@ describe('NetworkingScreenHost (D.9 / WI-1200)', () => {
     expect(await screen.findByText('203.0.113.42')).toBeDefined();
     expect(screen.getByText('2001:db8:42::1')).toBeDefined();
     const domainsRegion = await screen.findByRole('region', { name: 'Registered domains' });
-    expect(within(domainsRegion).getByText('apps.example.com')).toBeDefined();
+    const domainPrimary = within(domainsRegion).getByText('apps.example.com');
+    expect(domainPrimary.classList.contains('net-domain-primary')).toBe(true);
+    expect(within(domainsRegion).getByText('*.apps.example.com')).toBeDefined();
+    const certInDomain = within(domainsRegion).getByText('origin-tls');
+    expect(certInDomain.getAttribute('title')).toBe('origin-tls');
+    const domainRow = domainPrimary.closest('tr');
+    expect(domainRow?.textContent).not.toContain('2026-10-01T12:00:00Z');
+    const addedCell = within(domainsRegion).getByText('by alice').closest('td');
+    expect(addedCell?.getAttribute('title')).toContain('UTC: 2026-10-01T12:00:00Z');
+    expect(addedCell?.getAttribute('title')).toContain('by alice');
+
+    const certsRegion = screen.getByRole('region', { name: 'Imported certificates' });
+    const certSecret = within(certsRegion).getByText('origin-tls');
+    expect(certSecret.getAttribute('title')).toBe('origin-tls');
+    const certRow = certSecret.closest('tr');
+    const sanItems = certRow?.querySelectorAll('.net-san-item') ?? [];
+    expect(sanItems.length).toBe(4);
+    expect(sanItems[0]?.getAttribute('title')).toBe('example.com');
+    expect(sanItems[3]?.getAttribute('title')).toBe('*.apps.example.com');
+
     expect(screen.getAllByText('origin-tls').length).toBeGreaterThan(0);
     expect(screen.getByText('Open 80 / 443')).toBeDefined();
   });

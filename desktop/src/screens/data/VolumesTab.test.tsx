@@ -15,12 +15,16 @@ import { resetOperations } from '../../ipc/operations';
 import { resetWindowVisibility, startWindowVisibility } from '../../state/windowVisibility';
 import { renderScreen } from '../../test/screens';
 import { settleIpc } from '../../test/settle';
+import type { AppNavigationTarget } from '../apps/AppsScreenHost';
 import { createReadTabPreviewOwner } from '../readTab/ReadTabPreview';
 import { DataScreenHost } from './DataScreenHost';
 
 let stopVisibility: (() => void) | null = null;
 
-function mountDataHost(target = 'prod-eu'): void {
+function mountDataHost(
+  target = 'prod-eu',
+  onOpenApp?: (target: AppNavigationTarget) => void,
+): void {
   let nextId = 1;
   const owner = createReadTabPreviewOwner({
     scope: sessionScope(),
@@ -44,6 +48,7 @@ function mountDataHost(target = 'prod-eu'): void {
       live
       onLiveChange={() => {}}
       onOpenTarget={() => {}}
+      onOpenApp={onOpenApp}
       onSecurity={() => {}}
       blocked={false}
     />,
@@ -67,9 +72,10 @@ afterEach(async () => {
 });
 
 describe('VolumesTab flows (D.8b)', () => {
-  test('renders D29 host capacity scope and warning and disables Remove when bound', async () => {
+  test('renders D29 host capacity scope and warning, disables Remove when bound, and navigates from Bound claims', async () => {
     const user = userEvent.setup();
-    mountDataHost('prod-eu');
+    const jumped: AppNavigationTarget[] = [];
+    mountDataHost('prod-eu', (nav) => jumped.push(nav));
     await act(async () => {
       await emit(WINDOW_VISIBILITY, { visible: true, minimized: null } satisfies WindowVisibility);
     });
@@ -85,8 +91,12 @@ describe('VolumesTab flows (D.8b)', () => {
     ).toBe(true);
 
     await user.click(within(boundRow).getByRole('button', { name: 'Inspect' }));
-    expect(await screen.findByRole('region', { name: 'SharedVolume media/uploads' })).toBeDefined();
+    const detail = await screen.findByRole('region', { name: 'SharedVolume media/uploads' });
     expect(await screen.findByText(/Host disk is above 80%/)).toBeDefined();
+    await user.click(within(detail).getByRole('button', { name: 'web-prod / web' }));
+    expect(jumped).toEqual([
+      { registration: 'web-prod', workload: 'web', project: 'apps', namespace: 'media' },
+    ]);
   });
 
   test('creates a SharedVolume through bounded review and removes it with requireText', async () => {

@@ -138,3 +138,76 @@
   color: var(--fg);
   margin-bottom: 4px;
 }
+
+.net-domain-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+}
+
+.net-domain-primary {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.net-domain-wild {
+  display: block;
+  font-size: var(--fs-11);
+  color: var(--fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.net-cert-pill {
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.net-cert-pill .pill {
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.net-cert-pill-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.net-sans-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+}
+
+.net-san-item {
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.net-page .data-table thead th,
+.net-page .data-table td {
+  padding-left: 8px;
+  padding-right: 8px;
+}
+
+.net-page .data-table th:first-child,
+.net-page .data-table td:first-child {
+  padding-left: 12px;
+}
+
+.net-page .data-table th:last-child,
+.net-page .data-table td:last-child {
+  padding-right: 12px;
+}

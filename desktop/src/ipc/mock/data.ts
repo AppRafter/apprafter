@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
 // Mock handlers and stateful in-memory fixtures for the Data screen (D.8).
+import type { BoundClaimRef } from '../generated/BoundClaimRef';
 import { CORE_ERROR_CODES } from '../generated/core-errors';
 import type { DbCreateExecuted } from '../generated/DbCreateExecuted';
 import type { DbCreateForm } from '../generated/DbCreateForm';
@@ -58,6 +59,7 @@ interface StoredDb {
   refCount: number;
   backing: string;
   boundApps: string[];
+  boundClaims: BoundClaimRef[];
   notReadyReason: string | null;
   notReadyMessage: string | null;
 }
@@ -78,6 +80,22 @@ const seedDatabases = (): Map<string, StoredDb[]> =>
           refCount: 2,
           backing: 'cluster:orders-db-pg',
           boundApps: ['shop-api', 'shop-worker'],
+          boundClaims: [
+            {
+              claimName: 'shop-api-pg',
+              namespace: 'shop',
+              workload: 'api',
+              registration: 'api-prod',
+              project: 'apps',
+            },
+            {
+              claimName: 'shop-worker-pg',
+              namespace: 'shop',
+              workload: 'worker',
+              registration: 'api-prod',
+              project: 'apps',
+            },
+          ],
           notReadyReason: null,
           notReadyMessage: null,
         },
@@ -92,6 +110,7 @@ const seedDatabases = (): Map<string, StoredDb[]> =>
           refCount: 0,
           backing: 'deploy:session-cache',
           boundApps: [],
+          boundClaims: [],
           notReadyReason: null,
           notReadyMessage: null,
         },
@@ -111,6 +130,7 @@ const seedDatabases = (): Map<string, StoredDb[]> =>
           refCount: 0,
           backing: 'pending',
           boundApps: [],
+          boundClaims: [],
           notReadyReason: 'Provisioning',
           notReadyMessage: 'Waiting for CloudNativePG cluster primary pod.',
         },
@@ -129,6 +149,7 @@ const rowOf = (db: StoredDb): SharedDatabaseRow => ({
   refCount: db.refCount,
   backing: db.backing,
   boundApps: [...db.boundApps],
+  boundClaims: db.boundClaims.map((c) => ({ ...c })),
 });
 
 const detailOf = (db: StoredDb): SharedDatabaseDetail => ({
@@ -142,6 +163,7 @@ const detailOf = (db: StoredDb): SharedDatabaseDetail => ({
   refCount: db.refCount,
   backing: db.backing,
   boundApps: [...db.boundApps],
+  boundClaims: db.boundClaims.map((c) => ({ ...c })),
   extensionUnavailable: null,
   notReadyReason: db.notReadyReason,
   notReadyMessage: db.notReadyMessage,
@@ -162,6 +184,7 @@ interface StoredVolume {
   capacityScope: string | null;
   capacityWarning: string | null;
   boundApps: string[];
+  boundClaims: BoundClaimRef[];
 }
 
 const seedVolumes = (): Map<string, StoredVolume[]> =>
@@ -181,6 +204,15 @@ const seedVolumes = (): Map<string, StoredVolume[]> =>
           capacityScope: 'host',
           capacityWarning: 'Host disk is above 80% — shared local-path filesystem.',
           boundApps: ['cms-web'],
+          boundClaims: [
+            {
+              claimName: 'web-shared-disk-uploads',
+              namespace: 'media',
+              workload: 'web',
+              registration: 'web-prod',
+              project: 'apps',
+            },
+          ],
         },
         {
           namespace: 'media',
@@ -194,6 +226,7 @@ const seedVolumes = (): Map<string, StoredVolume[]> =>
           capacityScope: 'volume',
           capacityWarning: null,
           boundApps: [],
+          boundClaims: [],
         },
       ],
     ],
@@ -212,6 +245,7 @@ const seedVolumes = (): Map<string, StoredVolume[]> =>
           capacityScope: null,
           capacityWarning: null,
           boundApps: [],
+          boundClaims: [],
         },
       ],
     ],
@@ -229,6 +263,7 @@ const volumeRowOf = (v: StoredVolume): SharedVolumeRow => ({
   capacityScope: v.capacityScope,
   capacityWarning: v.capacityWarning,
   boundApps: [...v.boundApps],
+  boundClaims: v.boundClaims.map((c) => ({ ...c })),
 });
 
 const volumeDetailOf = (v: StoredVolume): SharedVolumeDetail => ({
@@ -856,6 +891,7 @@ export function dataHandlers(ctx: DataMockContext): Record<string, Handler> {
                   refCount: 0,
                   backing: form.dbType === 'pg' ? `cluster:${name}-pg` : `deploy:${name}`,
                   boundApps: [],
+                  boundClaims: [],
                   notReadyReason: null,
                   notReadyMessage: null,
                 });
@@ -1068,6 +1104,7 @@ export function dataHandlers(ctx: DataMockContext): Record<string, Handler> {
                   capacityScope: 'host',
                   capacityWarning: null,
                   boundApps: [],
+                  boundClaims: [],
                 });
                 volumes.set(target, items);
               }

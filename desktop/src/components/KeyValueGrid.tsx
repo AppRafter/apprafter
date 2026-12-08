@@ -6,7 +6,8 @@ export interface KeyValueItem {
   readonly label: string;
   readonly value: ReactNode;
   readonly mono?: boolean;
-  readonly title?: string;
+  readonly title?: string | undefined;
+  readonly wrap?: boolean;
   readonly span?: 1 | 2 | 4;
 }
 
@@ -20,14 +21,26 @@ export interface KeyValueGridProps {
 export function KeyValueGrid({ items, label, columns = 4 }: KeyValueGridProps) {
   return (
     <dl className="kv-grid" data-cols={columns} aria-label={label}>
-      {items.map((item) => (
-        <div key={item.key} className="kv-item" data-span={item.span}>
-          <dt className="kv-label">{item.label}</dt>
-          <dd className="kv-value" data-mono={item.mono || undefined} title={item.title}>
-            {item.value}
-          </dd>
-        </div>
-      ))}
+      {items.map((item) => {
+        const tooltip =
+          item.title ??
+          (typeof item.value === 'string' && item.value.length > 0 && item.value !== '—'
+            ? item.value
+            : undefined);
+        return (
+          <div key={item.key} className="kv-item" data-span={item.span}>
+            <dt className="kv-label">{item.label}</dt>
+            <dd
+              className="kv-value"
+              data-mono={item.mono || undefined}
+              data-wrap={item.wrap || undefined}
+              title={tooltip}
+            >
+              {item.value}
+            </dd>
+          </div>
+        );
+      })}
     </dl>
   );
 }

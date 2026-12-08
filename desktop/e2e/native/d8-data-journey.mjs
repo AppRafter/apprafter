@@ -1240,7 +1240,7 @@ async function main() {
       READ_BOUND,
       'source credentials list loaded',
     );
-    await clickRowButton(ui, 'gh-acme', /^Inspect$/, 'Inspect gh-acme');
+    await clickRowButton(ui, 'gh-acme', /^gh-acme$/, 'Inspect gh-acme');
     await waitFor(
       async () => ((await ui.pageText()) ?? '').includes('srccred-gh-acme-material'),
       READ_BOUND,

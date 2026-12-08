@@ -100,6 +100,13 @@ import { ValidateManifestFlow } from './validate/ValidateManifestFlow';
 /** What the gates answer while the OS has said nothing: closed, and never a claimed fact. */
 const NOT_KNOWN: WindowVisibility = { visible: false, minimized: null };
 
+export interface AppNavigationTarget {
+  readonly registration?: string | undefined;
+  readonly workload?: string | undefined;
+  readonly project?: string | undefined;
+  readonly namespace?: string | undefined;
+}
+
 export interface AppsScreenHostProps {
   /** This tab's read owner: the scope, the target, the id allocator and the cancel path. */
   readonly owner: ReadTabPreviewOwner;
@@ -112,6 +119,9 @@ export interface AppsScreenHostProps {
   readonly onSecurity: () => void;
   /** The app's overlay makes retained manual actions inert as well as the visible controls. */
   readonly blocked: boolean;
+  /** Optional one-shot deep-link target supplied when jumping from another section (e.g. Data). */
+  readonly initialTarget?: (AppNavigationTarget & { readonly nonce: number }) | null | undefined;
+  readonly onConsumeInitialTarget?: (() => void) | undefined;
 }
 
 /** True from the moment the scope has ended, re-rendering when it does (and if it did). */
@@ -284,6 +294,7 @@ function useAppsReadChrome<T>(
 function AppsListView({
   facts,
   scope,
+  initialFilter,
   onScopeChange,
   onOpenRegistration,
   onAddApplication,
@@ -292,6 +303,7 @@ function AppsListView({
 }: {
   facts: SectionFacts;
   scope: SectionScope;
+  initialFilter?: string | undefined;
   onScopeChange: (scope: SectionScope) => void;
   onOpenRegistration: (registration: string) => void;
   onAddApplication: () => void;
@@ -329,6 +341,7 @@ function AppsListView({
       onAddApplication={onAddApplication}
       onValidateManifest={onValidateManifest}
       onScaffoldProject={onScaffoldProject}
+      initialFilter={initialFilter}
       liveControl={chrome.controls}
     />
   );
@@ -549,6 +562,8 @@ export function AppsScreenHost({
   onOpenTarget,
   onSecurity,
   blocked,
+  initialTarget,
+  onConsumeInitialTarget,
 }: AppsScreenHostProps): ReactNode {
   const flows = useTargetFlows();
   const client = useQueryClient();
@@ -676,8 +691,52 @@ export function AppsScreenHost({
   // Remove overlay's state lives above this navigation (WI-1100): it is THIS host's
   // overlay, so the result stays visible past the confirm's close, past the detail page's
   // refresh, and past the row reading back missing.
-  const [open, setOpen] = useState<OpenRegistration | null>(null);
-  const [listScope, setListScope] = useState<SectionScope>(DEFAULT_APP_LIST_SCOPE);
+  const [open, setOpen] = useState<OpenRegistration | null>(() => {
+    const reg = initialTarget?.registration?.trim();
+    if (reg !== undefined && reg.length > 0) {
+      return { registration: reg, workload: initialTarget?.workload ?? null };
+    }
+    return null;
+  });
+  const [listScope, setListScope] = useState<SectionScope>(() => {
+    const project = initialTarget?.project?.trim();
+    if (project !== undefined && project.length > 0 && project !== DEFAULT_APP_LIST_SCOPE.project) {
+      return { project, allProjects: false, allManaged: false };
+    }
+    return DEFAULT_APP_LIST_SCOPE;
+  });
+  const [initialFilter, setInitialFilter] = useState<string | undefined>(() => {
+    const reg = initialTarget?.registration?.trim();
+    const wl = initialTarget?.workload?.trim();
+    if ((reg === undefined || reg.length === 0) && wl !== undefined && wl.length > 0) {
+      return wl;
+    }
+    return undefined;
+  });
+  const lastConsumedNonce = useRef<number | null>(null);
+  useEffect(() => {
+    if (initialTarget === null || initialTarget === undefined) return;
+    if (lastConsumedNonce.current === initialTarget.nonce) return;
+    lastConsumedNonce.current = initialTarget.nonce;
+    const reg = initialTarget.registration?.trim();
+    const wl = initialTarget.workload?.trim();
+    const project = initialTarget.project?.trim();
+    if (reg !== undefined && reg.length > 0) {
+      setOpen({ registration: reg, workload: wl !== undefined && wl.length > 0 ? wl : null });
+      if (
+        project !== undefined &&
+        project.length > 0 &&
+        project !== DEFAULT_APP_LIST_SCOPE.project
+      ) {
+        setListScope({ project, allProjects: false, allManaged: false });
+      }
+      setInitialFilter(undefined);
+    } else if (wl !== undefined && wl.length > 0) {
+      setOpen(null);
+      setInitialFilter(wl);
+    }
+    onConsumeInitialTarget?.();
+  }, [initialTarget, onConsumeInitialTarget]);
   // The drill-in's own query re-read (read-only, never a resend), keyed by its identity —
   // shared by every flow that hands a navigation to the section.
   const refreshStatus = useCallback(
@@ -953,6 +1012,7 @@ export function AppsScreenHost({
       key={owner.target}
       facts={facts}
       scope={listScope}
+      initialFilter={initialFilter}
       onScopeChange={setListScope}
       onOpenRegistration={(registration) => setOpen({ registration, workload: null })}
       onAddApplication={openAdd}
@@ -965,7 +1025,10 @@ export function AppsScreenHost({
       facts={facts}
       scope={listScope}
       open={open}
-      onBack={() => setOpen(null)}
+      onBack={() => {
+        setInitialFilter(undefined);
+        setOpen(null);
+      }}
       onChooseWorkload={(workload) => setOpen({ ...open, workload })}
       // A sibling's exact click (WI-1161): the same target and list scope — this host
       // holds both — with the new read identity the clicked registration names.

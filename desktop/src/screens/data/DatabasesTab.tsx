@@ -47,7 +47,9 @@ import { usePlatform } from '../../state/platform';
 import { useRead } from '../../state/read';
 import { useScope } from '../../state/scope';
 import { useShownFailure } from '../../state/shownFailure';
+import type { AppNavigationTarget } from '../apps/AppsScreenHost';
 import { plainError } from '../apps/add/words';
+import { BoundClaimsList } from './BoundClaimsList';
 import {
   DataPageFrame,
   DataReadGate,
@@ -60,6 +62,7 @@ export interface DatabasesTabProps {
   readonly facts: DataSectionFacts;
   readonly tabs: ReactNode;
   readonly onCountChange?: (count: number) => void;
+  readonly onOpenApp?: ((target: AppNavigationTarget) => void) | undefined;
   readonly prepareCreate?: (form: DbCreateForm) => Promise<OpId>;
   readonly prepareRemove?: (form: DbRemoveForm) => Promise<OpId>;
 }
@@ -110,6 +113,7 @@ export function DatabasesTab({
   facts,
   tabs,
   onCountChange,
+  onOpenApp,
   prepareCreate = opStartDbCreatePrepare,
   prepareRemove = opStartDbRemovePrepare,
 }: DatabasesTabProps): ReactNode {
@@ -217,11 +221,15 @@ export function DatabasesTab({
       id: 'boundApps',
       header: 'Bound apps',
       sortValue: (r) => r.refCount,
-      cell: (r) => {
-        const claims = r.boundApps ?? [];
-        if (claims.length === 0 && r.refCount === 0) return '0';
-        return claims.length > 0 ? claims.join(', ') : `${r.refCount} claim(s)`;
-      },
+      cell: (r) => (
+        <BoundClaimsList
+          boundClaims={r.boundClaims}
+          boundApps={r.boundApps}
+          refCount={r.refCount}
+          onOpenApp={onOpenApp}
+          mode="table"
+        />
+      ),
     },
     {
       id: 'actions',
@@ -316,6 +324,7 @@ export function DatabasesTab({
               <DatabaseDetailCard
                 facts={facts}
                 address={selected}
+                onOpenApp={onOpenApp}
                 onClose={() => setSelected(null)}
               />
             )}
@@ -359,10 +368,12 @@ export function DatabasesTab({
 function DatabaseDetailCard({
   facts,
   address,
+  onOpenApp,
   onClose,
 }: {
   readonly facts: DataSectionFacts;
   readonly address: DbAddress;
+  readonly onOpenApp?: ((target: AppNavigationTarget) => void) | undefined;
   readonly onClose: () => void;
 }): ReactNode {
   const query = useDataDbStatusRead({
@@ -441,6 +452,7 @@ function DatabaseDetailCard({
                   key: 'backing',
                   label: 'Backing',
                   value: read.value.report.detail.backing || '—',
+                  title: read.value.report.detail.backing || undefined,
                   mono: true,
                 },
                 {
@@ -450,19 +462,26 @@ function DatabaseDetailCard({
                     read.value.report.detail.extensions.length > 0
                       ? read.value.report.detail.extensions.join(', ')
                       : (read.value.report.detail.extensionUnavailable ?? '—'),
+                  title:
+                    read.value.report.detail.extensions.length > 0
+                      ? read.value.report.detail.extensions.join(', ')
+                      : (read.value.report.detail.extensionUnavailable ?? undefined),
                   mono: true,
                   span: 2,
                 },
                 {
                   key: 'claims',
                   label: 'Bound claims',
-                  value:
-                    read.value.report.detail.boundApps === null
-                      ? 'Unavailable'
-                      : read.value.report.detail.boundApps.length > 0
-                        ? read.value.report.detail.boundApps.join(', ')
-                        : '0 (unused)',
-                  mono: true,
+                  value: (
+                    <BoundClaimsList
+                      boundClaims={read.value.report.detail.boundClaims}
+                      boundApps={read.value.report.detail.boundApps}
+                      refCount={read.value.report.detail.refCount}
+                      onOpenApp={onOpenApp}
+                      mode="detail"
+                    />
+                  ),
+                  wrap: true,
                   span: 2,
                 },
               ]}

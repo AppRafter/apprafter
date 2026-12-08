@@ -23,7 +23,7 @@
 // "Add application" (WI-1086): it only OPENS the host's wizard — the page itself makes no
 // call, and without the prop it is advertised nowhere. No query, no effect, no transport,
 // no clock of its own; the optional `liveControl` is a header slot the host injects.
-import { type ReactNode, useId, useState } from 'react';
+import { type ReactNode, useEffect, useId, useState } from 'react';
 import { Button } from '../../components/Button';
 import { type DataColumn, DataTable, type SortState } from '../../components/DataTable';
 import {
@@ -117,6 +117,8 @@ export interface AppsScreenProps {
    * anywhere. It is NOT the Add registration: the wizard's entry stays its own.
    */
   readonly onScaffoldProject?: () => void;
+  /** Optional initial substring filter when navigated from another section. */
+  readonly initialFilter?: string | undefined;
   /** A header action slot the host injects; absent, it invents no Live state. */
   readonly liveControl?: ReactNode;
 }
@@ -311,11 +313,18 @@ const CLUSTER_ORDER: SortState = { column: 'registration', direction: 'ascending
 function Table({
   rows,
   onOpen,
+  initialFilter,
 }: {
   rows: readonly AppListRow[];
   onOpen: ((registration: string) => void) | undefined;
+  initialFilter?: string | undefined;
 }) {
-  const [name, setName] = useState('');
+  const [name, setName] = useState(initialFilter ?? '');
+  useEffect(() => {
+    if (initialFilter !== undefined && initialFilter.length > 0) {
+      setName(initialFilter);
+    }
+  }, [initialFilter]);
   const [env, setEnv] = useState('all');
   const [mode, setMode] = useState<AppViewFilter>('all');
   const [sort, setSort] = useState<SortState>(CLUSTER_ORDER);
@@ -406,11 +415,13 @@ function Rows({
   scope,
   onOpen,
   onAdd,
+  initialFilter,
 }: {
   rows: AppListRow[];
   scope: AppListScope;
   onOpen: ((registration: string) => void) | undefined;
   onAdd: (() => void) | undefined;
+  initialFilter?: string | undefined;
 }) {
   if (rows.length === 0) {
     // The healthy empty list — the read's own `[]`, never a filtered table and never a
@@ -430,7 +441,7 @@ function Rows({
       />
     );
   }
-  return <Table rows={rows} onOpen={onOpen} />;
+  return <Table rows={rows} onOpen={onOpen} initialFilter={initialFilter} />;
 }
 
 /** The page body, gated by the read exactly as the Overview's is by its status read. */
@@ -491,6 +502,7 @@ function Body(props: AppsScreenProps) {
       scope={props.scope}
       onOpen={props.onOpenRegistration}
       onAdd={props.onAddApplication}
+      initialFilter={props.initialFilter}
     />
   );
 }

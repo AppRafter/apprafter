@@ -78,7 +78,17 @@ describe('SecretsTab flows (D.8c)', () => {
     expect(await screen.findByText('app-env')).toBeDefined();
     expect(screen.getByText('DATABASE_URL')).toBeDefined();
     expect(screen.getByText('STRIPE_KEY')).toBeDefined();
-    expect(screen.getByText('shop-api')).toBeDefined();
+    const consumerText = screen.getByText('shop-api');
+    expect(consumerText.classList.contains('data-chip-text')).toBe(true);
+    expect(consumerText.closest('.chip')?.getAttribute('title')).toBe('shop-api');
+
+    const appEnvRow = screen.getByText('app-env').closest('tr');
+    if (appEnvRow === null) throw new Error('missing app-env row for date assertion');
+    expect(appEnvRow.textContent).not.toContain('2026-12-07T18:00:00Z');
+    const actorLine = within(appEnvRow).getByText('by apprafter-desktop');
+    const sealedCell = actorLine.closest('td');
+    expect(sealedCell?.getAttribute('title')).toContain('UTC: 2026-12-07T18:00:00Z');
+    expect(sealedCell?.getAttribute('title')).toContain('by apprafter-desktop');
 
     await user.click(screen.getByRole('button', { name: 'Seal secret' }));
     const dialog = await screen.findByRole('dialog', { name: 'Seal secret' });

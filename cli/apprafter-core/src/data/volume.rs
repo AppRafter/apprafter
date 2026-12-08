@@ -16,8 +16,12 @@ use crate::kube::{Kube, KubeCreated, KubeDeleted, KubeErrorKind, KubeGet, KubeSc
 use crate::op::{ChangeAction, Plan, PlanClass, PlannedChange};
 use crate::target_ref::TargetRef;
 
+use std::collections::BTreeMap;
+
 use super::{
-    active_claim_names_by_ref, list_resource_claims, namespace_exists, text, validate_dns_1123,
+    active_claims_for_shared_volume, active_volume_claim_names, build_bound_claims,
+    list_argo_workload_owners, list_resource_claims, namespace_exists, owner_application_name,
+    text, validate_dns_1123, ArgoWorkloadOwner, BoundClaimRef,
 };
 
 const RESOURCE: &str = "sharedvolume.apprafter.io";
@@ -41,6 +45,8 @@ pub struct SharedVolumeRow {
     pub capacity_warning: Option<String>,
     /// Active claim names in this namespace; `None` when claim list failed.
     pub bound_apps: Option<Vec<String>>,
+    /// Active claims enriched with owning workload & Argo CD registration; `None` when claim list failed.
+    pub bound_claims: Option<Vec<BoundClaimRef>>,
 }
 
 /// Full detail for one `SharedVolume` (`apprafter volume status`).
@@ -60,12 +66,18 @@ pub struct SharedVolumeDetail {
     pub capacity_warning: Option<String>,
     /// `None` when ResourceClaims could not be listed; `Some([])` when measured empty.
     pub bound_apps: Option<Vec<String>>,
+    /// Active claims enriched with owning workload & Argo CD registration; `None` when claim list failed.
+    pub bound_claims: Option<Vec<BoundClaimRef>>,
 }
 
 /// Result of querying one `SharedVolume` by exact `namespace/name`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[serde(tag = "volume", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "volume",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum NamedSharedVolume {
     Found { detail: Box<SharedVolumeDetail> },
     Missing,
@@ -109,8 +121,12 @@ pub struct VolumeCreatePayload {
     rename_all_fields = "camelCase"
 )]
 pub enum VolumeCreatePrepared {
-    Ready { plan: Box<Plan<VolumeCreatePayload>> },
-    Refused { why: NoVolumeCreate },
+    Ready {
+        plan: Box<Plan<VolumeCreatePayload>>,
+    },
+    Refused {
+        why: NoVolumeCreate,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -224,14 +240,31 @@ fn capacity_warning_message(sv: &Value) -> Option<String> {
     if cond.get("status").and_then(Value::as_str) != Some("True") {
         return None;
     }
-    cond.get("message").and_then(Value::as_str).map(str::to_string)
+    cond.get("message")
+        .and_then(Value::as_str)
+        .map(str::to_string)
 }
 
-fn parse_row(sv: &Value, all_claims: Option<&[Value]>) -> SharedVolumeRow {
+fn parse_row(
+    sv: &Value,
+    matched: Option<&[&Value]>,
+    owners: &BTreeMap<(String, String), ArgoWorkloadOwner>,
+) -> SharedVolumeRow {
     let namespace = text(sv, "/metadata/namespace").unwrap_or_default();
     let name = text(sv, "/metadata/name").unwrap_or_default();
-    let bound_apps =
-        all_claims.map(|items| active_claim_names_by_ref(items, Some(&namespace), &name));
+    let bound_apps = matched.map(|items| {
+        let mut names: Vec<String> = items
+            .iter()
+            .filter_map(|c| {
+                c.pointer("/metadata/name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+        names.sort();
+        names
+    });
+    let bound_claims = matched.map(|items| build_bound_claims(items, owners, &namespace));
     SharedVolumeRow {
         namespace,
         name,
@@ -254,10 +287,15 @@ fn parse_row(sv: &Value, all_claims: Option<&[Value]>) -> SharedVolumeRow {
         capacity_scope: text(sv, "/status/capacity/scope").filter(|s| !s.is_empty()),
         capacity_warning: capacity_warning_message(sv),
         bound_apps,
+        bound_claims,
     }
 }
 
-fn parse_detail(sv: &Value, bound_apps: Option<Vec<String>>) -> SharedVolumeDetail {
+fn parse_detail(
+    sv: &Value,
+    bound_apps: Option<Vec<String>>,
+    bound_claims: Option<Vec<BoundClaimRef>>,
+) -> SharedVolumeDetail {
     SharedVolumeDetail {
         namespace: text(sv, "/metadata/namespace").unwrap_or_default(),
         name: text(sv, "/metadata/name").unwrap_or_default(),
@@ -280,6 +318,7 @@ fn parse_detail(sv: &Value, bound_apps: Option<Vec<String>>) -> SharedVolumeDeta
         capacity_scope: text(sv, "/status/capacity/scope").filter(|s| !s.is_empty()),
         capacity_warning: capacity_warning_message(sv),
         bound_apps,
+        bound_claims,
     }
 }
 
@@ -298,9 +337,29 @@ pub fn list_with(kube: &dyn Kube, cancel: &CancellationToken) -> CoreResult<Vec<
         .map(Vec::as_slice)
         .unwrap_or_default();
     let claims = list_resource_claims(kube, KubeScope::AllNamespaces, cancel);
+    let matched_per_vol: Vec<Option<Vec<&Value>>> = items
+        .iter()
+        .map(|sv| {
+            let ns = text(sv, "/metadata/namespace").unwrap_or_default();
+            let name = text(sv, "/metadata/name").unwrap_or_default();
+            claims
+                .as_deref()
+                .map(|all| active_claims_for_shared_volume(all, Some(&ns), &name))
+        })
+        .collect();
+    let any_owned = matched_per_vol
+        .iter()
+        .flatten()
+        .any(|matched| matched.iter().any(|c| owner_application_name(c).is_some()));
+    let owners = if any_owned {
+        list_argo_workload_owners(kube, cancel)
+    } else {
+        BTreeMap::new()
+    };
     let mut rows: Vec<SharedVolumeRow> = items
         .iter()
-        .map(|sv| parse_row(sv, claims.as_deref()))
+        .zip(matched_per_vol.iter())
+        .map(|(sv, matched)| parse_row(sv, matched.as_deref(), &owners))
         .collect();
     rows.sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
     Ok(rows)
@@ -331,10 +390,33 @@ pub fn status_with(
     {
         return Ok(NamedSharedVolume::Missing);
     }
-    let claims = list_resource_claims(kube, KubeScope::Namespace(namespace), cancel)
-        .map(|items| active_claim_names_by_ref(&items, None, name));
+    let claims = list_resource_claims(kube, KubeScope::Namespace(namespace), cancel);
+    let matched = claims
+        .as_deref()
+        .map(|items| active_claims_for_shared_volume(items, None, name));
+    let owners = match matched.as_deref() {
+        Some(m) if m.iter().any(|c| owner_application_name(c).is_some()) => {
+            list_argo_workload_owners(kube, cancel)
+        }
+        _ => BTreeMap::new(),
+    };
+    let bound_apps = matched.as_deref().map(|items| {
+        let mut names: Vec<String> = items
+            .iter()
+            .filter_map(|c| {
+                c.pointer("/metadata/name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+        names.sort();
+        names
+    });
+    let bound_claims = matched
+        .as_deref()
+        .map(|items| build_bound_claims(items, &owners, namespace));
     Ok(NamedSharedVolume::Found {
-        detail: Box::new(parse_detail(&sv, claims)),
+        detail: Box::new(parse_detail(&sv, bound_apps, bound_claims)),
     })
 }
 
@@ -395,8 +477,7 @@ pub fn create_prepare_with(
         return Ok(VolumeCreatePrepared::Refused {
             why: NoVolumeCreate::InvalidSize {
                 size: size.to_string(),
-                message: "Expected a Kubernetes storage quantity such as 5Gi or 100Mi."
-                    .to_string(),
+                message: "Expected a Kubernetes storage quantity such as 5Gi or 100Mi.".to_string(),
             },
         });
     }
@@ -526,8 +607,8 @@ pub fn remove_prepare_with(
         });
     }
     let bound_apps = list_resource_claims(kube, KubeScope::Namespace(namespace), cancel)
-        .map(|items| active_claim_names_by_ref(&items, None, name));
-    let detail = parse_detail(&sv, bound_apps.clone());
+        .map(|items| active_volume_claim_names(&items, None, name));
+    let detail = parse_detail(&sv, bound_apps.clone(), None);
     if detail.ref_count > 0 {
         return Ok(VolumeRemovePrepared::Refused {
             why: NoVolumeRemove::InUse {
@@ -553,7 +634,10 @@ pub fn remove_prepare_with(
             kind: "SharedVolume".to_string(),
             object: format!("{namespace}/{name}"),
             action: ChangeAction::Delete,
-            detail: Some(format!("Deletes {} SharedVolume and its PVC data", detail.size)),
+            detail: Some(format!(
+                "Deletes {} SharedVolume and its PVC data",
+                detail.size
+            )),
         }],
         payload: VolumeRemovePayload {
             target,
@@ -597,9 +681,12 @@ pub fn remove_execute_with(
         .and_then(Value::as_i64)
         .unwrap_or(0);
     if ref_count > 0 {
-        let bound =
-            list_resource_claims(access.kube(), KubeScope::Namespace(&payload.namespace), cancel)
-                .map(|items| active_claim_names_by_ref(&items, None, &payload.name));
+        let bound = list_resource_claims(
+            access.kube(),
+            KubeScope::Namespace(&payload.namespace),
+            cancel,
+        )
+        .map(|items| active_volume_claim_names(&items, None, &payload.name));
         return Ok(VolumeRemoveExecuted::InUse {
             namespace: payload.namespace,
             name: payload.name,
@@ -761,7 +848,10 @@ mod tests {
         let rows = list_with(&kube, &CancellationToken::new()).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].capacity_scope.as_deref(), Some("host"));
-        assert_eq!(rows[0].capacity_warning.as_deref(), Some("Host disk 85% full"));
+        assert_eq!(
+            rows[0].capacity_warning.as_deref(),
+            Some("Host disk 85% full")
+        );
         assert_eq!(
             rows[0].bound_apps.as_deref(),
             Some(&["cms-uploads".to_string()][..])
@@ -827,5 +917,111 @@ mod tests {
                 why: NoVolumeRemove::InUse { ref_count: 1, .. }
             }
         ));
+    }
+
+    #[test]
+    fn matches_shared_volume_label_and_resolves_bound_claims_registration() {
+        let vol = json!({
+            "metadata": { "namespace": "media", "name": "uploads", "uid": "v-1", "resourceVersion": "2" },
+            "spec": { "size": "20Gi" },
+            "status": { "ready": true, "refCount": 1 }
+        });
+        let claims = json!({
+            "items": [{
+                "metadata": {
+                    "namespace": "media",
+                    "name": "cms-shared-disk-uploads",
+                    "labels": { "apprafter.io/shared-volume": "uploads" },
+                    "ownerReferences": [{
+                        "apiVersion": "apprafter.io/v1alpha1",
+                        "kind": "Application",
+                        "name": "cms"
+                    }]
+                },
+                "spec": { "type": "shared-disk" }
+            }]
+        });
+        let argo = json!({
+            "items": [{
+                "metadata": { "namespace": "argocd", "name": "cms-prod" },
+                "spec": {
+                    "project": "media-apps",
+                    "destination": { "namespace": "media" }
+                },
+                "status": {
+                    "resources": [{
+                        "group": "apprafter.io",
+                        "kind": "Application",
+                        "namespace": "media",
+                        "name": "cms"
+                    }]
+                }
+            }]
+        });
+        let kube = FakeKube::new()
+            .on_get(
+                &KubeGet {
+                    resource: RESOURCE,
+                    name: None,
+                    scope: KubeScope::AllNamespaces,
+                },
+                FakeReply::Out(json!({ "items": [vol] }).to_string()),
+            )
+            .on_get(
+                &KubeGet {
+                    resource: RESOURCE,
+                    name: Some("uploads"),
+                    scope: KubeScope::Namespace("media"),
+                },
+                FakeReply::Out(vol.to_string()),
+            )
+            .on_get(
+                &KubeGet {
+                    resource: "resourceclaim.apprafter.io",
+                    name: None,
+                    scope: KubeScope::AllNamespaces,
+                },
+                FakeReply::Out(claims.to_string()),
+            )
+            .on_get(
+                &KubeGet {
+                    resource: "resourceclaim.apprafter.io",
+                    name: None,
+                    scope: KubeScope::Namespace("media"),
+                },
+                FakeReply::Out(claims.to_string()),
+            )
+            .on_get(
+                &KubeGet {
+                    resource: "application.argoproj.io",
+                    name: None,
+                    scope: KubeScope::Namespace("argocd"),
+                },
+                FakeReply::Out(argo.to_string()),
+            );
+
+        let expected = BoundClaimRef {
+            claim_name: "cms-shared-disk-uploads".to_string(),
+            namespace: "media".to_string(),
+            workload: Some("cms".to_string()),
+            registration: Some("cms-prod".to_string()),
+            project: Some("media-apps".to_string()),
+        };
+        let rows = list_with(&kube, &CancellationToken::new()).unwrap();
+        assert_eq!(
+            rows[0].bound_apps.as_deref(),
+            Some(&["cms-shared-disk-uploads".to_string()][..])
+        );
+        assert_eq!(
+            rows[0].bound_claims.as_deref(),
+            Some(&[expected.clone()][..])
+        );
+
+        let NamedSharedVolume::Found { detail } =
+            status_with(&kube, "media", "uploads", &CancellationToken::new()).unwrap()
+        else {
+            panic!("expected volume");
+        };
+        assert_eq!(detail.bound_claims.as_deref(), Some(&[expected][..]));
     }
 }

@@ -42,6 +42,7 @@ import {
   useNetworkEgressRead,
   useNetworkIpRead,
 } from '../../state/networking';
+import { formatLocalTimestamp } from '../../state/timestamps';
 import {
   DataReadGate,
   dataReadView,
@@ -195,37 +196,46 @@ export function NetworkingScreenHost({
         id: 'domain',
         header: 'Domain',
         sortValue: (r) => r.domain,
+        title: (r) => `${r.domain} (*.${r.domain})`,
         cell: (r) => (
-          <div>
-            <span className="data-cell-mono">{r.domain}</span>{' '}
-            <span className="net-card-sub">· *.{r.domain}</span>
+          <div className="net-domain-cell">
+            <span className="data-cell-mono net-domain-primary">{r.domain}</span>
+            <span className="net-domain-wild">*.{r.domain}</span>
           </div>
         ),
       },
       {
         id: 'cert',
         header: 'Certificate',
+        width: '22%',
         sortValue: (r) => r.certRef,
+        title: (r) => (r.certMissing ? `${r.certRef} (missing)` : r.certRef),
         cell: (r) =>
           r.certMissing ? (
-            <StatusPill tone="warn" dot>
-              {r.certRef} (missing)
-            </StatusPill>
+            <div className="net-cert-pill">
+              <StatusPill tone="warn" dot>
+                <span className="net-cert-pill-text">{r.certRef} (missing)</span>
+              </StatusPill>
+            </div>
           ) : (
-            <span className="data-cell-mono">{r.certRef}</span>
+            <span className="data-cell-mono data-cell-truncate" title={r.certRef}>
+              {r.certRef}
+            </span>
           ),
       },
       {
         id: 'apps',
         header: 'Apps using',
+        width: '20%',
+        title: (r) => (r.apps !== null && r.apps.length > 0 ? r.apps.join(', ') : undefined),
         cell: (r) => {
           if (r.apps === null) return <span className="net-card-sub">Unavailable</span>;
           if (r.apps.length === 0) return <span className="net-card-sub">None</span>;
           return (
             <div className="data-chips">
               {r.apps.map((app) => (
-                <span key={app} className="chip">
-                  {app}
+                <span key={app} className="chip" title={app}>
+                  <span className="data-chip-text">{app}</span>
                 </span>
               ))}
             </div>
@@ -235,9 +245,27 @@ export function NetworkingScreenHost({
       {
         id: 'added',
         header: 'Added',
+        width: '175px',
+        sortValue: (r) => formatLocalTimestamp(r.addedAt)?.epochMs ?? null,
+        title: (r) => {
+          const ts = formatLocalTimestamp(r.addedAt);
+          const actor = r.addedBy !== null ? `by ${r.addedBy}` : null;
+          const full = [ts?.title, actor].filter(Boolean).join(' · ');
+          return full.length > 0 ? full : undefined;
+        },
         cell: (r) => {
-          const text = [r.addedAt, r.addedBy].filter(Boolean).join(' · ');
-          return <span>{text || '—'}</span>;
+          const ts = formatLocalTimestamp(r.addedAt);
+          if (ts === null && r.addedBy === null) return <span>—</span>;
+          return (
+            <div className="data-timestamp-cell">
+              <span className="data-timestamp-main">
+                {ts !== null ? ts.display : `by ${r.addedBy}`}
+              </span>
+              {ts !== null && r.addedBy !== null && (
+                <span className="data-timestamp-sub">by {r.addedBy}</span>
+              )}
+            </div>
+          );
         },
       },
       {
@@ -245,6 +273,7 @@ export function NetworkingScreenHost({
         header: 'Actions',
         headerHidden: true,
         align: 'end',
+        width: '108px',
         cell: (r) => (
           <div className="data-row-actions">
             <Button
@@ -267,27 +296,48 @@ export function NetworkingScreenHost({
       {
         id: 'name',
         header: 'Secret',
+        width: '22%',
         sortValue: (c) => c.name,
-        cell: (c) => <span className="data-cell-mono">{c.name}</span>,
-      },
-      {
-        id: 'namespace',
-        header: 'Namespace',
-        sortValue: (c) => c.namespace,
-        cell: (c) => <span className="data-cell-mono">{c.namespace}</span>,
-      },
-      {
-        id: 'sans',
-        header: 'SANs',
+        title: (c) => c.name,
         cell: (c) => (
-          <span className="data-cell-mono" title={c.sans.join(', ')}>
-            {c.sans.length > 0 ? c.sans.join(', ') : '—'}
+          <span className="data-cell-mono data-cell-truncate" title={c.name}>
+            {c.name}
           </span>
         ),
       },
       {
+        id: 'namespace',
+        header: 'Namespace',
+        width: '135px',
+        sortValue: (c) => c.namespace,
+        title: (c) => c.namespace,
+        cell: (c) => (
+          <span className="data-cell-mono data-cell-truncate" title={c.namespace}>
+            {c.namespace}
+          </span>
+        ),
+      },
+      {
+        id: 'sans',
+        header: 'SANs',
+        title: (c) => (c.sans.length > 0 ? c.sans.join('\n') : undefined),
+        cell: (c) =>
+          c.sans.length > 0 ? (
+            <div className="net-sans-list">
+              {c.sans.map((san) => (
+                <span key={san} className="net-san-item data-cell-mono" title={san}>
+                  {san}
+                </span>
+              ))}
+            </div>
+          ) : (
+            <span>—</span>
+          ),
+      },
+      {
         id: 'validity',
         header: 'Validity',
+        width: '145px',
         sortValue: (c) => c.daysRemaining ?? -99999,
         cell: (c) => (
           <StatusPill tone={expiryTone(c.expiry)} dot>
@@ -298,14 +348,16 @@ export function NetworkingScreenHost({
       {
         id: 'domains',
         header: 'Domains',
+        width: '18%',
+        title: (c) => (c.domains.length > 0 ? c.domains.join(', ') : undefined),
         cell: (c) =>
           c.domains.length === 0 ? (
             <span className="net-card-sub">Unused</span>
           ) : (
             <div className="data-chips">
               {c.domains.map((d) => (
-                <span key={d} className="chip">
-                  {d}
+                <span key={d} className="chip" title={d}>
+                  <span className="data-chip-text">{d}</span>
                 </span>
               ))}
             </div>
@@ -316,6 +368,7 @@ export function NetworkingScreenHost({
         header: 'Actions',
         headerHidden: true,
         align: 'end',
+        width: '108px',
         cell: (c) => (
           <div className="data-row-actions">
             <Button

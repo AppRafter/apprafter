@@ -47,7 +47,9 @@ import { usePlatform } from '../../state/platform';
 import { useRead } from '../../state/read';
 import { useScope } from '../../state/scope';
 import { useShownFailure } from '../../state/shownFailure';
+import type { AppNavigationTarget } from '../apps/AppsScreenHost';
 import { plainError } from '../apps/add/words';
+import { BoundClaimsList } from './BoundClaimsList';
 import {
   DataPageFrame,
   DataReadGate,
@@ -60,6 +62,7 @@ export interface VolumesTabProps {
   readonly facts: DataSectionFacts;
   readonly tabs: ReactNode;
   readonly onCountChange?: (count: number) => void;
+  readonly onOpenApp?: ((target: AppNavigationTarget) => void) | undefined;
   readonly prepareCreate?: (form: VolumeCreateForm) => Promise<OpId>;
   readonly prepareRemove?: (form: VolumeRemoveForm) => Promise<OpId>;
 }
@@ -124,6 +127,7 @@ export function VolumesTab({
   facts,
   tabs,
   onCountChange,
+  onOpenApp,
   prepareCreate = opStartVolumeCreatePrepare,
   prepareRemove = opStartVolumeRemovePrepare,
 }: VolumesTabProps): ReactNode {
@@ -241,11 +245,15 @@ export function VolumesTab({
       id: 'boundApps',
       header: 'Bound apps',
       sortValue: (r) => r.refCount,
-      cell: (r) => {
-        const claims = r.boundApps ?? [];
-        if (claims.length === 0 && r.refCount === 0) return '0';
-        return claims.length > 0 ? claims.join(', ') : `${r.refCount} claim(s)`;
-      },
+      cell: (r) => (
+        <BoundClaimsList
+          boundClaims={r.boundClaims}
+          boundApps={r.boundApps}
+          refCount={r.refCount}
+          onOpenApp={onOpenApp}
+          mode="table"
+        />
+      ),
     },
     {
       id: 'actions',
@@ -340,6 +348,7 @@ export function VolumesTab({
               <VolumeDetailCard
                 facts={facts}
                 address={selected}
+                onOpenApp={onOpenApp}
                 onClose={() => setSelected(null)}
               />
             )}
@@ -383,10 +392,12 @@ export function VolumesTab({
 function VolumeDetailCard({
   facts,
   address,
+  onOpenApp,
   onClose,
 }: {
   readonly facts: DataSectionFacts;
   readonly address: VolumeAddress;
+  readonly onOpenApp?: ((target: AppNavigationTarget) => void) | undefined;
   readonly onClose: () => void;
 }): ReactNode {
   const query = useDataVolumeStatusRead({
@@ -451,6 +462,7 @@ function VolumeDetailCard({
                   key: 'pvc',
                   label: 'PVC ref',
                   value: read.value.report.detail.pvcRef ?? '—',
+                  title: read.value.report.detail.pvcRef ?? undefined,
                   mono: true,
                 },
                 {
@@ -469,13 +481,16 @@ function VolumeDetailCard({
                 {
                   key: 'claims',
                   label: 'Bound claims',
-                  value:
-                    read.value.report.detail.boundApps === null
-                      ? 'Unavailable'
-                      : read.value.report.detail.boundApps.length > 0
-                        ? read.value.report.detail.boundApps.join(', ')
-                        : '0 (unused)',
-                  mono: true,
+                  value: (
+                    <BoundClaimsList
+                      boundClaims={read.value.report.detail.boundClaims}
+                      boundApps={read.value.report.detail.boundApps}
+                      refCount={read.value.report.detail.refCount}
+                      onOpenApp={onOpenApp}
+                      mode="detail"
+                    />
+                  ),
+                  wrap: true,
                   span: 4,
                 },
               ]}

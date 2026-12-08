@@ -15,12 +15,16 @@ import { resetOperations } from '../../ipc/operations';
 import { resetWindowVisibility, startWindowVisibility } from '../../state/windowVisibility';
 import { renderScreen } from '../../test/screens';
 import { settleIpc } from '../../test/settle';
+import type { AppNavigationTarget } from '../apps/AppsScreenHost';
 import { createReadTabPreviewOwner } from '../readTab/ReadTabPreview';
 import { DataScreenHost } from './DataScreenHost';
 
 let stopVisibility: (() => void) | null = null;
 
-function mountDatabases(target = 'prod-eu'): void {
+function mountDatabases(
+  target = 'prod-eu',
+  onOpenApp?: (target: AppNavigationTarget) => void,
+): void {
   let nextId = 1;
   const owner = createReadTabPreviewOwner({
     scope: sessionScope(),
@@ -44,6 +48,7 @@ function mountDatabases(target = 'prod-eu'): void {
       live
       onLiveChange={() => {}}
       onOpenTarget={() => {}}
+      onOpenApp={onOpenApp}
       onSecurity={() => {}}
       blocked={false}
     />,
@@ -67,9 +72,10 @@ afterEach(async () => {
 });
 
 describe('DatabasesTab flows (D.8a)', () => {
-  test('disables Remove when bound claims exist and allows inspecting detail', async () => {
+  test('disables Remove when bound claims exist, shows Backing title, and navigates from Bound claims', async () => {
     const user = userEvent.setup();
-    mountDatabases('prod-eu');
+    const jumped: AppNavigationTarget[] = [];
+    mountDatabases('prod-eu', (nav) => jumped.push(nav));
     await act(async () => {
       await emit(WINDOW_VISIBILITY, { visible: true, minimized: null } satisfies WindowVisibility);
     });
@@ -79,6 +85,7 @@ describe('DatabasesTab flows (D.8a)', () => {
     if (boundRow === null) throw new Error('missing bound database row');
     const boundRemove = within(boundRow).getByRole('button', { name: 'Remove' });
     expect((boundRemove as HTMLButtonElement).disabled).toBe(true);
+    expect(within(boundRow).getByRole('button', { name: 'api-prod / api' })).toBeDefined();
 
     const unboundRow = screen.getByText('session-cache').closest('tr');
     if (unboundRow === null) throw new Error('missing unbound database row');
@@ -86,10 +93,14 @@ describe('DatabasesTab flows (D.8a)', () => {
     expect((unboundRemove as HTMLButtonElement).disabled).toBe(false);
 
     await user.click(within(boundRow).getByRole('button', { name: 'Inspect' }));
-    expect(
-      await screen.findByRole('region', { name: 'SharedDatabase shop/orders-db' }),
-    ).toBeDefined();
-    expect(await screen.findByText('cluster:orders-db-pg')).toBeDefined();
+    const detail = await screen.findByRole('region', { name: 'SharedDatabase shop/orders-db' });
+    const backingEl = await within(detail).findByText('cluster:orders-db-pg');
+    expect(backingEl.getAttribute('title')).toBe('cluster:orders-db-pg');
+
+    await user.click(within(detail).getByRole('button', { name: 'api-prod / api' }));
+    expect(jumped).toEqual([
+      { registration: 'api-prod', workload: 'api', project: 'apps', namespace: 'shop' },
+    ]);
   });
 
   test('creates a SharedDatabase through bounded plan review and removes an unbound one with requireText', async () => {

@@ -16,8 +16,12 @@ use crate::kube::{Kube, KubeCreated, KubeDeleted, KubeErrorKind, KubeGet, KubeSc
 use crate::op::{ChangeAction, Plan, PlanClass, PlannedChange};
 use crate::target_ref::TargetRef;
 
+use std::collections::BTreeMap;
+
 use super::{
-    active_claim_names_by_ref, list_resource_claims, namespace_exists, text, validate_dns_1123,
+    active_claim_names_by_ref, active_claims_for_shared_db, build_bound_claims,
+    list_argo_workload_owners, list_resource_claims, namespace_exists, owner_application_name,
+    text, validate_dns_1123, ArgoWorkloadOwner, BoundClaimRef,
 };
 
 const RESOURCE: &str = "shareddatabase.apprafter.io";
@@ -39,6 +43,8 @@ pub struct SharedDatabaseRow {
     pub backing: String,
     /// Active claim names in this namespace; `None` when claim list failed.
     pub bound_apps: Option<Vec<String>>,
+    /// Active claims enriched with owning workload & Argo CD registration; `None` when claim list failed.
+    pub bound_claims: Option<Vec<BoundClaimRef>>,
 }
 
 /// Full detail for one `SharedDatabase` (`apprafter db status`).
@@ -57,6 +63,8 @@ pub struct SharedDatabaseDetail {
     pub backing: String,
     /// `None` when ResourceClaims could not be listed; `Some([])` when measured empty.
     pub bound_apps: Option<Vec<String>>,
+    /// Active claims enriched with owning workload & Argo CD registration; `None` when claim list failed.
+    pub bound_claims: Option<Vec<BoundClaimRef>>,
     pub extension_unavailable: Option<String>,
     pub not_ready_reason: Option<String>,
     pub not_ready_message: Option<String>,
@@ -256,10 +264,26 @@ fn true_condition_message(db: &Value, type_: &str) -> Option<String> {
     c.get("message").and_then(Value::as_str).map(str::to_string)
 }
 
-fn parse_row(db: &Value, claims: Option<&[Value]>) -> SharedDatabaseRow {
+fn parse_row(
+    db: &Value,
+    matched: Option<&[&Value]>,
+    owners: &BTreeMap<(String, String), ArgoWorkloadOwner>,
+) -> SharedDatabaseRow {
     let namespace = text(db, "/metadata/namespace").unwrap_or_default();
     let name = text(db, "/metadata/name").unwrap_or_default();
-    let bound_apps = claims.map(|items| active_claim_names_by_ref(items, Some(&namespace), &name));
+    let bound_apps = matched.map(|items| {
+        let mut names: Vec<String> = items
+            .iter()
+            .filter_map(|c| {
+                c.pointer("/metadata/name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+        names.sort();
+        names
+    });
+    let bound_claims = matched.map(|items| build_bound_claims(items, owners, &namespace));
     SharedDatabaseRow {
         namespace,
         name,
@@ -277,10 +301,15 @@ fn parse_row(db: &Value, claims: Option<&[Value]>) -> SharedDatabaseRow {
             .unwrap_or(0),
         backing: backing_string(db),
         bound_apps,
+        bound_claims,
     }
 }
 
-fn parse_detail(db: &Value, bound_apps: Option<Vec<String>>) -> SharedDatabaseDetail {
+fn parse_detail(
+    db: &Value,
+    bound_apps: Option<Vec<String>>,
+    bound_claims: Option<Vec<BoundClaimRef>>,
+) -> SharedDatabaseDetail {
     let ready = db
         .pointer("/status/ready")
         .and_then(Value::as_bool)
@@ -319,6 +348,7 @@ fn parse_detail(db: &Value, bound_apps: Option<Vec<String>>) -> SharedDatabaseDe
             .unwrap_or(0),
         backing: backing_string(db),
         bound_apps,
+        bound_claims,
         extension_unavailable: true_condition_message(db, "ExtensionUnavailable"),
         not_ready_reason,
         not_ready_message,
@@ -326,7 +356,10 @@ fn parse_detail(db: &Value, bound_apps: Option<Vec<String>>) -> SharedDatabaseDe
 }
 
 /// List every `SharedDatabase` across all namespaces with active claim bindings.
-pub fn list_with(kube: &dyn Kube, cancel: &CancellationToken) -> CoreResult<Vec<SharedDatabaseRow>> {
+pub fn list_with(
+    kube: &dyn Kube,
+    cancel: &CancellationToken,
+) -> CoreResult<Vec<SharedDatabaseRow>> {
     let q = KubeGet {
         resource: RESOURCE,
         name: None,
@@ -340,9 +373,29 @@ pub fn list_with(kube: &dyn Kube, cancel: &CancellationToken) -> CoreResult<Vec<
         .map(Vec::as_slice)
         .unwrap_or_default();
     let claims = list_resource_claims(kube, KubeScope::AllNamespaces, cancel);
+    let matched_per_db: Vec<Option<Vec<&Value>>> = items
+        .iter()
+        .map(|db| {
+            let ns = text(db, "/metadata/namespace").unwrap_or_default();
+            let name = text(db, "/metadata/name").unwrap_or_default();
+            claims
+                .as_deref()
+                .map(|all| active_claims_for_shared_db(all, Some(&ns), &name))
+        })
+        .collect();
+    let any_owned = matched_per_db
+        .iter()
+        .flatten()
+        .any(|matched| matched.iter().any(|c| owner_application_name(c).is_some()));
+    let owners = if any_owned {
+        list_argo_workload_owners(kube, cancel)
+    } else {
+        BTreeMap::new()
+    };
     let mut rows: Vec<SharedDatabaseRow> = items
         .iter()
-        .map(|db| parse_row(db, claims.as_deref()))
+        .zip(matched_per_db.iter())
+        .map(|(db, matched)| parse_row(db, matched.as_deref(), &owners))
         .collect();
     rows.sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
     Ok(rows)
@@ -373,10 +426,33 @@ pub fn status_with(
     {
         return Ok(NamedSharedDatabase::Missing);
     }
-    let claims = list_resource_claims(kube, KubeScope::Namespace(namespace), cancel)
-        .map(|items| active_claim_names_by_ref(&items, None, name));
+    let claims = list_resource_claims(kube, KubeScope::Namespace(namespace), cancel);
+    let matched = claims
+        .as_deref()
+        .map(|items| active_claims_for_shared_db(items, None, name));
+    let owners = match matched.as_deref() {
+        Some(m) if m.iter().any(|c| owner_application_name(c).is_some()) => {
+            list_argo_workload_owners(kube, cancel)
+        }
+        _ => BTreeMap::new(),
+    };
+    let bound_apps = matched.as_deref().map(|items| {
+        let mut names: Vec<String> = items
+            .iter()
+            .filter_map(|c| {
+                c.pointer("/metadata/name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+        names.sort();
+        names
+    });
+    let bound_claims = matched
+        .as_deref()
+        .map(|items| build_bound_claims(items, &owners, namespace));
     Ok(NamedSharedDatabase::Found {
-        detail: Box::new(parse_detail(&db, claims)),
+        detail: Box::new(parse_detail(&db, bound_apps, bound_claims)),
     })
 }
 
@@ -394,7 +470,8 @@ pub fn build_manifest(
         spec["size"] = json!(s.trim());
     }
     if !extensions.is_empty() {
-        spec["extensions"] = Value::Array(extensions.iter().map(|e| json!({ "name": e })).collect());
+        spec["extensions"] =
+            Value::Array(extensions.iter().map(|e| json!({ "name": e })).collect());
     }
     if persistent {
         spec["persistent"] = json!(true);
@@ -584,7 +661,7 @@ pub fn remove_prepare_with(
     }
     let bound_apps = list_resource_claims(kube, KubeScope::Namespace(namespace), cancel)
         .map(|items| active_claim_names_by_ref(&items, None, name));
-    let detail = parse_detail(&db, bound_apps.clone());
+    let detail = parse_detail(&db, bound_apps.clone(), None);
     if detail.ref_count > 0 {
         return Ok(DbRemovePrepared::Refused {
             why: NoDbRemove::InUse {
@@ -657,9 +734,12 @@ pub fn remove_execute_with(
         .and_then(Value::as_i64)
         .unwrap_or(0);
     if ref_count > 0 {
-        let bound_apps =
-            list_resource_claims(access.kube(), KubeScope::Namespace(&payload.namespace), cancel)
-                .map(|items| active_claim_names_by_ref(&items, None, &payload.name));
+        let bound_apps = list_resource_claims(
+            access.kube(),
+            KubeScope::Namespace(&payload.namespace),
+            cancel,
+        )
+        .map(|items| active_claim_names_by_ref(&items, None, &payload.name));
         return Ok(DbRemoveExecuted::InUse {
             namespace: payload.namespace,
             name: payload.name,
@@ -783,7 +863,14 @@ mod tests {
 
     #[test]
     fn manifest_omits_persistent_false_for_pg() {
-        let m = build_manifest("orders", "pg", Some("small"), &["vector".into()], false, "shop");
+        let m = build_manifest(
+            "orders",
+            "pg",
+            Some("small"),
+            &["vector".into()],
+            false,
+            "shop",
+        );
         assert!(m.pointer("/spec/persistent").is_none());
         assert_eq!(m["spec"]["extensions"][0]["name"], "vector");
     }
@@ -905,16 +992,164 @@ mod tests {
                     .to_string(),
                 ),
             );
-        let got = remove_prepare_with(&kube, target, "shop", "busy", &CancellationToken::new())
-            .unwrap();
+        let got =
+            remove_prepare_with(&kube, target, "shop", "busy", &CancellationToken::new()).unwrap();
         match got {
             DbRemovePrepared::Refused {
-                why: NoDbRemove::InUse { ref_count, bound_apps, .. },
+                why:
+                    NoDbRemove::InUse {
+                        ref_count,
+                        bound_apps,
+                        ..
+                    },
             } => {
                 assert_eq!(ref_count, 2);
                 assert_eq!(bound_apps, Some(vec!["api-pg".to_string()]));
             }
             other => panic!("expected InUse, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn resolves_bound_claims_workload_and_argocd_registration_with_graceful_fallback() {
+        let claim_list = json!({
+            "items": [{
+                "metadata": {
+                    "namespace": "shop",
+                    "name": "api-pg",
+                    "ownerReferences": [{
+                        "apiVersion": "apprafter.io/v1alpha1",
+                        "kind": "Application",
+                        "name": "api"
+                    }]
+                },
+                "spec": { "sharedRef": "orders" }
+            }]
+        });
+        let argo_list = json!({
+            "items": [{
+                "metadata": { "namespace": "argocd", "name": "api-prod" },
+                "spec": {
+                    "project": "commerce",
+                    "destination": { "namespace": "shop" }
+                },
+                "status": {
+                    "resources": [{
+                        "group": "apprafter.io",
+                        "kind": "Application",
+                        "namespace": "shop",
+                        "name": "api"
+                    }]
+                }
+            }]
+        });
+
+        let kube = FakeKube::new()
+            .on_get(
+                &KubeGet {
+                    resource: RESOURCE,
+                    name: None,
+                    scope: KubeScope::AllNamespaces,
+                },
+                FakeReply::Out(
+                    json!({ "items": [db_obj("shop", "orders", "pg", 1, "u1", "1")] }).to_string(),
+                ),
+            )
+            .on_get(
+                &KubeGet {
+                    resource: RESOURCE,
+                    name: Some("orders"),
+                    scope: KubeScope::Namespace("shop"),
+                },
+                FakeReply::Out(db_obj("shop", "orders", "pg", 1, "u1", "1").to_string()),
+            )
+            .on_get(
+                &KubeGet {
+                    resource: "resourceclaim.apprafter.io",
+                    name: None,
+                    scope: KubeScope::AllNamespaces,
+                },
+                FakeReply::Out(claim_list.to_string()),
+            )
+            .on_get(
+                &KubeGet {
+                    resource: "resourceclaim.apprafter.io",
+                    name: None,
+                    scope: KubeScope::Namespace("shop"),
+                },
+                FakeReply::Out(claim_list.to_string()),
+            )
+            .on_get(
+                &KubeGet {
+                    resource: "application.argoproj.io",
+                    name: None,
+                    scope: KubeScope::Namespace("argocd"),
+                },
+                FakeReply::Out(argo_list.to_string()),
+            );
+
+        let expected = BoundClaimRef {
+            claim_name: "api-pg".to_string(),
+            namespace: "shop".to_string(),
+            workload: Some("api".to_string()),
+            registration: Some("api-prod".to_string()),
+            project: Some("commerce".to_string()),
+        };
+        let rows = list_with(&kube, &CancellationToken::new()).unwrap();
+        assert_eq!(
+            rows[0].bound_claims.as_deref(),
+            Some(&[expected.clone()][..])
+        );
+
+        let NamedSharedDatabase::Found { detail } =
+            status_with(&kube, "shop", "orders", &CancellationToken::new()).unwrap()
+        else {
+            panic!("expected database");
+        };
+        assert_eq!(detail.bound_claims.as_deref(), Some(&[expected][..]));
+
+        let denied_argo = FakeKube::new()
+            .on_get(
+                &KubeGet {
+                    resource: RESOURCE,
+                    name: None,
+                    scope: KubeScope::AllNamespaces,
+                },
+                FakeReply::Out(
+                    json!({ "items": [db_obj("shop", "orders", "pg", 1, "u1", "1")] }).to_string(),
+                ),
+            )
+            .on_get(
+                &KubeGet {
+                    resource: "resourceclaim.apprafter.io",
+                    name: None,
+                    scope: KubeScope::AllNamespaces,
+                },
+                FakeReply::Out(claim_list.to_string()),
+            )
+            .on_get(
+                &KubeGet {
+                    resource: "application.argoproj.io",
+                    name: None,
+                    scope: KubeScope::Namespace("argocd"),
+                },
+                FakeReply::Fail {
+                    exit: 1,
+                    stderr: "Forbidden".into(),
+                },
+            );
+        let fallback_rows = list_with(&denied_argo, &CancellationToken::new()).unwrap();
+        assert_eq!(
+            fallback_rows[0].bound_claims.as_deref(),
+            Some(
+                &[BoundClaimRef {
+                    claim_name: "api-pg".to_string(),
+                    namespace: "shop".to_string(),
+                    workload: Some("api".to_string()),
+                    registration: None,
+                    project: None,
+                }][..]
+            )
+        );
     }
 }

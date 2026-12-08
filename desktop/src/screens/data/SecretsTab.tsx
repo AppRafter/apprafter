@@ -33,6 +33,7 @@ import { attach, discard, useOperation } from '../../ipc/operations';
 import { useDataSecretListRead } from '../../state/data';
 import { usePlatform } from '../../state/platform';
 import { useShownFailure } from '../../state/shownFailure';
+import { formatLocalTimestamp } from '../../state/timestamps';
 import {
   DataPageFrame,
   DataReadGate,
@@ -718,29 +719,32 @@ export function SecretsTab({ facts, tabs, onCountChange }: SecretsTabProps) {
       {
         id: 'name',
         header: 'Name',
+        width: '18%',
         sortValue: (row) => row.name,
         title: (row) => `${row.namespace}/${row.name}`,
-        cell: (row) => <span className="data-cell-mono">{row.name}</span>,
+        cell: (row) => <span className="data-cell-mono data-cell-truncate">{row.name}</span>,
       },
       {
         id: 'namespace',
         header: 'Namespace',
+        width: '12%',
         sortValue: (row) => row.namespace,
-        cell: (row) => <span className="data-cell-mono">{row.namespace}</span>,
+        title: (row) => row.namespace,
+        cell: (row) => <span className="data-cell-mono data-cell-truncate">{row.namespace}</span>,
       },
       {
         id: 'keys',
         header: 'Keys',
         sortValue: (row) => row.keys.length,
-        title: (row) => row.keys.join(', '),
+        title: (row) => (row.keys.length > 0 ? row.keys.join(', ') : undefined),
         cell: (row) => (
           <div className="data-chips">
             {row.keys.length === 0 ? (
               <span>0 keys</span>
             ) : (
               row.keys.map((key) => (
-                <span key={key} className="chip data-cell-mono">
-                  {key}
+                <span key={key} className="chip data-cell-mono" title={key}>
+                  <span className="data-chip-text">{key}</span>
                 </span>
               ))
             )}
@@ -750,6 +754,10 @@ export function SecretsTab({ facts, tabs, onCountChange }: SecretsTabProps) {
       {
         id: 'consumers',
         header: 'Consuming apps',
+        title: (row) =>
+          row.consumerApps !== null && row.consumerApps.length > 0
+            ? row.consumerApps.join(', ')
+            : undefined,
         cell: (row) => {
           if (row.consumerApps === null) {
             return (
@@ -760,10 +768,10 @@ export function SecretsTab({ facts, tabs, onCountChange }: SecretsTabProps) {
             return <span>None</span>;
           }
           return (
-            <div className="data-chips" title={row.consumerApps.join(', ')}>
+            <div className="data-chips">
               {row.consumerApps.map((app) => (
-                <span key={app} className="chip">
-                  {app}
+                <span key={app} className="chip" title={app}>
+                  <span className="data-chip-text">{app}</span>
                 </span>
               ))}
             </div>
@@ -773,10 +781,27 @@ export function SecretsTab({ facts, tabs, onCountChange }: SecretsTabProps) {
       {
         id: 'sealed',
         header: 'Sealed',
+        width: '175px',
+        sortValue: (row) => formatLocalTimestamp(row.sealedAt)?.epochMs ?? null,
+        title: (row) => {
+          const ts = formatLocalTimestamp(row.sealedAt);
+          const actor = row.sealedBy !== null ? `by ${row.sealedBy}` : null;
+          const full = [ts?.title, actor].filter(Boolean).join(' · ');
+          return full.length > 0 ? full : undefined;
+        },
         cell: (row) => {
-          if (row.sealedAt === null && row.sealedBy === null) return <span>—</span>;
-          const text = [row.sealedAt, row.sealedBy].filter(Boolean).join(' · ');
-          return <span title={text}>{text}</span>;
+          const ts = formatLocalTimestamp(row.sealedAt);
+          if (ts === null && row.sealedBy === null) return <span>—</span>;
+          return (
+            <div className="data-timestamp-cell">
+              <span className="data-timestamp-main">
+                {ts !== null ? ts.display : `by ${row.sealedBy}`}
+              </span>
+              {ts !== null && row.sealedBy !== null && (
+                <span className="data-timestamp-sub">by {row.sealedBy}</span>
+              )}
+            </div>
+          );
         },
       },
       {
@@ -784,6 +809,7 @@ export function SecretsTab({ facts, tabs, onCountChange }: SecretsTabProps) {
         header: 'Actions',
         headerHidden: true,
         align: 'end',
+        width: '172px',
         cell: (row) => (
           <div className="data-row-actions">
             <Button

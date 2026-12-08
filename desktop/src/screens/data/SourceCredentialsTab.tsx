@@ -232,43 +232,38 @@ function CredDetailPanel({ facts, name, onRotate, onRemove, onClose }: CredDetai
           {
             key: 'prefixes',
             label: 'Repo prefixes',
-            value: (
-              <span className="data-cell-mono">
-                {detail.repoPrefixes.length > 0 ? detail.repoPrefixes.join(', ') : '—'}
-              </span>
-            ),
+            value: detail.repoPrefixes.length > 0 ? detail.repoPrefixes.join(', ') : '—',
+            title: detail.repoPrefixes.length > 0 ? detail.repoPrefixes.join(', ') : undefined,
+            mono: true,
           },
           {
             key: 'hosts',
             label: 'Registry hosts',
-            value: (
-              <span className="data-cell-mono">
-                {detail.registryHosts.length > 0 ? detail.registryHosts.join(', ') : '— (git-only)'}
-              </span>
-            ),
+            value:
+              detail.registryHosts.length > 0 ? detail.registryHosts.join(', ') : '— (git-only)',
+            title: detail.registryHosts.length > 0 ? detail.registryHosts.join(', ') : undefined,
+            mono: true,
           },
           {
             key: 'status',
             label: 'Status',
-            value: <span className="data-cell-mono">{detail.status}</span>,
+            value: detail.status,
+            title: detail.status,
+            mono: true,
           },
           {
             key: 'auth',
             label: 'Auth / Username',
-            value: (
-              <span className="data-cell-mono">
-                {detail.authType ?? 'pat'} · {detail.username ?? 'git'}
-              </span>
-            ),
+            value: `${detail.authType ?? 'pat'} · ${detail.username ?? 'git'}`,
+            title: `${detail.authType ?? 'pat'} · ${detail.username ?? 'git'}`,
+            mono: true,
           },
           {
             key: 'material',
             label: 'Material',
-            value: (
-              <span className="data-cell-mono">
-                {detail.materialRef} · sealed — unreadable from desktop
-              </span>
-            ),
+            value: `${detail.materialRef} · sealed — unreadable from desktop`,
+            title: `${detail.materialRef} · sealed — unreadable from desktop`,
+            mono: true,
           },
         ]}
       />
@@ -1052,22 +1047,32 @@ export function SourceCredentialsTab({ facts, tabs, onCountChange }: SourceCrede
       {
         id: 'name',
         header: 'Name',
+        width: '18%',
         sortValue: (row) => row.name,
         title: (row) => `${row.namespace}/${row.name}`,
-        cell: (row) => <span className="data-cell-mono">{row.name}</span>,
+        cell: (row) => (
+          <button
+            type="button"
+            className="data-name-button"
+            title={`${row.namespace}/${row.name}`}
+            onClick={() => setSelectedName(row.name)}
+          >
+            {row.name}
+          </button>
+        ),
       },
       {
         id: 'prefixes',
         header: 'Repo prefixes',
-        title: (row) => row.repoPrefixes.join(', '),
+        title: (row) => (row.repoPrefixes.length > 0 ? row.repoPrefixes.join(', ') : undefined),
         cell: (row) =>
           row.repoPrefixes.length === 0 ? (
             <span>—</span>
           ) : (
             <div className="data-chips">
               {row.repoPrefixes.map((p) => (
-                <span key={p} className="chip data-cell-mono">
-                  {p}
+                <span key={p} className="chip data-cell-mono" title={p}>
+                  <span className="data-chip-text">{p}</span>
                 </span>
               ))}
             </div>
@@ -1076,15 +1081,15 @@ export function SourceCredentialsTab({ facts, tabs, onCountChange }: SourceCrede
       {
         id: 'hosts',
         header: 'Registry hosts',
-        title: (row) => row.registryHosts.join(', '),
+        title: (row) => (row.registryHosts.length > 0 ? row.registryHosts.join(', ') : undefined),
         cell: (row) =>
           row.registryHosts.length === 0 ? (
             <span>—</span>
           ) : (
             <div className="data-chips">
               {row.registryHosts.map((h) => (
-                <span key={h} className="chip data-cell-mono">
-                  {h}
+                <span key={h} className="chip data-cell-mono" title={h}>
+                  <span className="data-chip-text">{h}</span>
                 </span>
               ))}
             </div>
@@ -1093,19 +1098,19 @@ export function SourceCredentialsTab({ facts, tabs, onCountChange }: SourceCrede
       {
         id: 'status',
         header: 'Status',
+        width: '110px',
         sortValue: (row) => row.status,
-        cell: (row) => <span className="data-cell-mono">{row.status}</span>,
+        title: (row) => row.status,
+        cell: (row) => <span className="data-cell-mono data-cell-truncate">{row.status}</span>,
       },
       {
         id: 'actions',
         header: 'Actions',
         headerHidden: true,
         align: 'end',
+        width: '164px',
         cell: (row) => (
           <div className="data-row-actions">
-            <Button size={26} variant="secondary" onClick={() => setSelectedName(row.name)}>
-              Inspect
-            </Button>
             <Button size={26} variant="secondary" onClick={() => setRotating(row.name)}>
               Rotate
             </Button>
@@ -1175,6 +1180,7 @@ export function SourceCredentialsTab({ facts, tabs, onCountChange }: SourceCrede
                 rowKey={(row) => row.name}
                 sort={sort}
                 onSort={setSort}
+                onRowClick={(row) => setSelectedName(row.name)}
                 empty={
                   <StatePanel
                     tone="neutral"

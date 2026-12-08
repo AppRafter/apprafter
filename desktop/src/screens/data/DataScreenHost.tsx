@@ -5,6 +5,7 @@
 import { type ReactNode, useCallback, useMemo, useState } from 'react';
 import { DatabaseIcon, HardDriveIcon, KeyIcon, ShieldIcon } from '../../components/icons';
 import { type TabItem, Tabs } from '../../components/Tabs';
+import type { AppNavigationTarget } from '../apps/AppsScreenHost';
 import type { ReadTabPreviewOwner } from '../readTab/ReadTabPreview';
 import { DatabasesTab } from './DatabasesTab';
 import { useDataSectionFacts } from './dataReadChrome';
@@ -19,6 +20,7 @@ export interface DataScreenHostProps {
   readonly live: boolean;
   readonly onLiveChange: (live: boolean) => void;
   readonly onOpenTarget: () => void;
+  readonly onOpenApp?: ((target: AppNavigationTarget) => void) | undefined;
   readonly onSecurity: () => void;
   readonly blocked: boolean;
 }
@@ -28,6 +30,7 @@ export function DataScreenHost({
   live,
   onLiveChange,
   onOpenTarget,
+  onOpenApp,
   onSecurity,
   blocked,
 }: DataScreenHostProps): ReactNode {
@@ -87,6 +90,7 @@ export function DataScreenHost({
         facts={facts}
         tabs={tabsBar}
         onCountChange={(count) => recordCount('databases', count)}
+        onOpenApp={onOpenApp}
       />
     );
   }
@@ -97,6 +101,7 @@ export function DataScreenHost({
         facts={facts}
         tabs={tabsBar}
         onCountChange={(count) => recordCount('volumes', count)}
+        onOpenApp={onOpenApp}
       />
     );
   }

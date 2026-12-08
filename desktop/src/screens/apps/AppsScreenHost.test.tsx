@@ -23,7 +23,7 @@ import { resetWindowVisibility, startWindowVisibility } from '../../state/window
 import { renderScreen } from '../../test/screens';
 import { settleIpc, until } from '../../test/settle';
 import { createReadTabPreviewOwner } from '../readTab/ReadTabPreview';
-import { AppsScreenHost } from './AppsScreenHost';
+import { type AppNavigationTarget, AppsScreenHost } from './AppsScreenHost';
 
 const calls: { cmd: string; args: Record<string, unknown> | null }[] = [];
 
@@ -61,7 +61,10 @@ async function setVisible(visible: boolean): Promise<void> {
   });
 }
 
-function mountHost(): void {
+function mountHost(
+  initialTarget?: (AppNavigationTarget & { readonly nonce: number }) | null,
+  onConsumeInitialTarget?: () => void,
+): void {
   let nextId = 1;
   const owner = createReadTabPreviewOwner({
     scope: sessionScope(),
@@ -87,6 +90,8 @@ function mountHost(): void {
       onOpenTarget={() => {}}
       onSecurity={() => {}}
       blocked={false}
+      initialTarget={initialTarget}
+      onConsumeInitialTarget={onConsumeInitialTarget}
     />,
   );
 }
@@ -125,6 +130,30 @@ describe('the Applications host navigation (WI-1161)', () => {
       await userDriven();
     },
   );
+
+  test('deep-links directly to registration+workload via initialTarget and consumes once', async () => {
+    let consumed = 0;
+    mountHost({ registration: 'api-prod', workload: 'api', nonce: 1 }, () => {
+      consumed += 1;
+    });
+    await setVisible(true);
+    await until('deep-link opens api-prod directly', () => count('app_status') >= 1);
+    await settleIpc();
+    expect(appStatusSelectors()).toEqual([['prod-eu', 'api-prod', 'api']]);
+    expect(consumed).toBe(1);
+    expect(await screen.findByRole('heading', { level: 1, name: 'api-prod' })).toBeDefined();
+  });
+
+  test('pre-filters the applications list when initialTarget carries only a workload name', async () => {
+    mountHost({ workload: 'api', nonce: 2 });
+    await setVisible(true);
+    await until('list read answers', () => count('app_list') >= 1);
+    await settleIpc();
+    const filterInput = (await screen.findByLabelText('Filter by name')) as HTMLInputElement;
+    expect(filterInput.value).toBe('api');
+    expect(screen.getByRole('button', { name: 'api-prod' })).toBeDefined();
+    expect(screen.queryByRole('button', { name: 'web-prod' }) === null).toBe(true);
+  });
 });
 
 async function userDriven(): Promise<void> {

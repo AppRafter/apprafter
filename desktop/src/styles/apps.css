@@ -384,6 +384,13 @@
   font-size: var(--fs-sm);
 }
 
+.kv-value[data-wrap="true"] {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 /* --- AlertCallout --- */
 
 .callout {

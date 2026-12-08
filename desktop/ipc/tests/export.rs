@@ -74,6 +74,7 @@ use apprafter_core::data::volume::{
     NamedSharedVolume, NoVolumeCreate, NoVolumeRemove, SharedVolumeDetail, SharedVolumeRow,
     VolumeCreateExecuted, VolumeRemoveExecuted,
 };
+use apprafter_core::data::BoundClaimRef;
 use apprafter_core::doctor::{
     Check, CheckFix, CheckGroup, CheckId, CheckStatus, DoctorReport, GroupId, RenewWhy,
 };
@@ -524,6 +525,7 @@ fn preview_d5_bindings_manifest() {
         "MigrationRejectExecuted.ts",
         "MigrationRejectionFact.ts",
         "NoMigrationRejectionExecution.ts",
+        "BoundClaimRef.ts",
         "SharedDatabaseRow.ts",
         "SharedDatabaseDetail.ts",
         "NamedSharedDatabase.ts",
@@ -2982,6 +2984,7 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         MigrationRejectForm, MigrationRejectPrepared, NoMigrationRejection,
         MigrationRejectExecuted, MigrationRejectionFact, NoMigrationRejectionExecution,
         // D.8a (WI-1194): SharedDatabase wire and closure.
+        BoundClaimRef,
         SharedDatabaseRow, SharedDatabaseDetail, NamedSharedDatabase,
         DbCreateForm, DbCreatePrepared, DbCreateExecuted, NoDbCreate,
         DbRemoveForm, DbRemovePrepared, DbRemoveExecuted, NoDbRemove,

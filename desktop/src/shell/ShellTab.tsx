@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
 // The tab owns its read view even on Target or a planned section. Activity stops effects
 // without dropping node selection, cached inspection or the resource owner.
-import { Activity, type ReactNode } from 'react';
+import { Activity, type ReactNode, useCallback, useRef, useState } from 'react';
 import { ApprovalsScreenHost } from '../screens/approvals/ApprovalsScreenHost';
-import { AppsScreenHost } from '../screens/apps/AppsScreenHost';
+import { type AppNavigationTarget, AppsScreenHost } from '../screens/apps/AppsScreenHost';
 import { DataScreenHost } from '../screens/data/DataScreenHost';
 import { NetworkingScreenHost } from '../screens/networking/NetworkingScreenHost';
 import { PlannedSection } from '../screens/placeholders/PlannedSection';
@@ -33,6 +33,19 @@ export function ShellTab({
   onAction: (action: SessionAction) => void;
   onSecurity: () => void;
 }) {
+  const jumpNonce = useRef(0);
+  const [pendingAppJump, setPendingAppJump] = useState<
+    (AppNavigationTarget & { readonly nonce: number }) | null
+  >(null);
+  const openApp = useCallback(
+    (target: AppNavigationTarget) => {
+      if (owner === null || owner.scope.gone()) return;
+      jumpNonce.current += 1;
+      setPendingAppJump({ ...target, nonce: jumpNonce.current });
+      onAction({ type: 'navigate', key: tab.key, section: 'apps' });
+    },
+    [onAction, owner, tab.key],
+  );
   if (owner === null) return null;
   const readSection =
     tab.section === 'overview' || tab.section === 'nodes' || tab.section === 'platform'
@@ -84,6 +97,8 @@ export function ShellTab({
                   onOpenTarget={() => act({ type: 'navigate', key: tab.key, section: 'target' })}
                   onSecurity={onSecurity}
                   blocked={blocked}
+                  initialTarget={pendingAppJump}
+                  onConsumeInitialTarget={() => setPendingAppJump(null)}
                 />
               ) : tab.section === 'approvals' ? (
                 // D.7 (WI-1180): the real Approvals read, the owner's own scope, id
@@ -109,6 +124,7 @@ export function ShellTab({
                   live={tab.live ?? true}
                   onLiveChange={(live) => act({ type: 'setLive', key: tab.key, live })}
                   onOpenTarget={() => act({ type: 'navigate', key: tab.key, section: 'target' })}
+                  onOpenApp={openApp}
                   onSecurity={onSecurity}
                   blocked={blocked}
                 />

@@ -78,13 +78,22 @@ describe('SourceCredentialsTab flows (D.8d)', () => {
     const acmeCell = await screen.findByText('gh-acme');
     const acmeRow = acmeCell.closest('tr');
     if (acmeRow === null) throw new Error('missing gh-acme row');
-    await user.click(within(acmeRow).getByRole('button', { name: 'Inspect' }));
+    expect(within(acmeRow).queryByRole('button', { name: 'Inspect' }) === null).toBe(true);
+    expect(within(acmeRow).getByRole('button', { name: 'Rotate' })).toBeDefined();
+    expect(within(acmeRow).getByRole('button', { name: 'Remove' })).toBeDefined();
+    await user.click(acmeRow);
 
     const detailRegion = await screen.findByRole('region', {
       name: 'SourceCredential prod-eu/gh-acme',
     });
     expect(within(detailRegion).getByText(/srccred-gh-acme-material.*sealed/)).toBeDefined();
     expect(within(detailRegion).getByText(/GitPresent=True/)).toBeDefined();
+
+    // Closing detail then clicking Rotate opens the Rotate modal without opening Inspect detail.
+    await user.click(within(detailRegion).getByRole('button', { name: 'Close' }));
+    expect(
+      screen.queryByRole('region', { name: 'SourceCredential prod-eu/gh-acme' }) === null,
+    ).toBe(true);
 
     // Add flow with GHCR inference + token validation refusal -> skip opt-in -> zero token leak
     await user.click(screen.getByRole('button', { name: 'Add credential' }));
