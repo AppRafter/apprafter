@@ -62,6 +62,9 @@ use apprafter_core::data::db::{
     DbCreateExecuted, DbRemoveExecuted, NamedSharedDatabase, NoDbCreate, NoDbRemove,
     SharedDatabaseDetail, SharedDatabaseRow,
 };
+use apprafter_core::data::secret::{
+    NoSecretRemove, NoSecretSeal, SealedSecretRow, SecretRemoveExecuted, SecretSealExecuted,
+};
 use apprafter_core::data::volume::{
     NamedSharedVolume, NoVolumeCreate, NoVolumeRemove, SharedVolumeDetail, SharedVolumeRow,
     VolumeCreateExecuted, VolumeRemoveExecuted,
@@ -117,7 +120,8 @@ use apprafter_desktop_ipc::{
     MigrationApprovePrepared, MigrationRejectForm, MigrationRejectPrepared, Navigate,
     NavigationSection, NoticePermission, NoticePermissionIntroduction, NoticePermissionOutcome,
     NotifierInfo, NotifierState, OpEvent, OpId, OpState, OpSummary, Os, OutputStream, PlanView,
-    Quitting, ReadId, Refresh, SecretsInfo, SessionEvents, Settings, StandaloneScaffoldArgs,
+    Quitting, ReadId, Refresh, SecretRemoveForm, SecretRemovePrepared, SecretSealEntryForm,
+    SecretSealForm, SecretSealPrepared, SecretsInfo, SessionEvents, Settings, StandaloneScaffoldArgs,
     StandaloneScaffoldIntent, StandaloneScaffoldPlanned, StandaloneScaffoldRefusal, Subscribed,
     SubscriptionId, TargetAddArgs, TargetPulse, Theme, TokenVerified, TrayCapability,
     TrayCloseNotice, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration, UiError,
@@ -275,7 +279,8 @@ fn preview_d5_bindings_manifest() {
     // The platform-scope rejection prepare (WI-1182) adds one more — 79 / 13.
     // D.8a (WI-1194) adds four unlocked-only SharedDatabase commands — 83 / 13.
     // D.8b (WI-1195) adds four unlocked-only SharedVolume commands — 87 / 13.
-    assert_eq!(COMMANDS.len(), 87);
+    // D.8c (WI-1196) adds three unlocked-only SealedSecret commands — 90 / 13.
+    assert_eq!(COMMANDS.len(), 90);
     assert_eq!(ALLOWED_WHILE_LOCKED.len(), 13);
     assert!(COMMANDS.contains(&"app_list") && !ALLOWED_WHILE_LOCKED.contains(&"app_list"));
     assert!(COMMANDS.contains(&"app_status") && !ALLOWED_WHILE_LOCKED.contains(&"app_status"));
@@ -518,6 +523,17 @@ fn preview_d5_bindings_manifest() {
         "VolumeRemovePrepared.ts",
         "VolumeRemoveExecuted.ts",
         "NoVolumeRemove.ts",
+        // D.8c (WI-1196): SealedSecret wire
+        "SealedSecretRow.ts",
+        "SecretSealEntryForm.ts",
+        "SecretSealForm.ts",
+        "SecretSealPrepared.ts",
+        "SecretSealExecuted.ts",
+        "NoSecretSeal.ts",
+        "SecretRemoveForm.ts",
+        "SecretRemovePrepared.ts",
+        "SecretRemoveExecuted.ts",
+        "NoSecretRemove.ts",
         // WI-1089: the Add wizard's LOCAL Generate wire — the request, the
         // suggestions DTO and its closure, the held ready answer and its
         // typed refusals over the CORE's own review/refusal types, and the
@@ -1182,7 +1198,7 @@ fn export_tray_commands_selective() {
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only. The approval
     // prepare's one command (WI-1185) and reject prepare (WI-1182) ride the same rule.
-    assert_eq!(COMMANDS.len(), 87, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 90, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -1419,7 +1435,7 @@ fn export_notice_readiness_selective() {
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only. The approval
     // prepare's one command (WI-1185) and reject prepare (WI-1182) ride the same rule.
-    assert_eq!(COMMANDS.len(), 87, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 90, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -2840,6 +2856,10 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         SharedVolumeRow, SharedVolumeDetail, NamedSharedVolume,
         VolumeCreateForm, VolumeCreatePrepared, VolumeCreateExecuted, NoVolumeCreate,
         VolumeRemoveForm, VolumeRemovePrepared, VolumeRemoveExecuted, NoVolumeRemove,
+        // D.8c (WI-1196): SealedSecret wire and closure.
+        SealedSecretRow,
+        SecretSealEntryForm, SecretSealForm, SecretSealPrepared, SecretSealExecuted, NoSecretSeal,
+        SecretRemoveForm, SecretRemovePrepared, SecretRemoveExecuted, NoSecretRemove,
         // WI-1131 roots the Validate door's whole typed verdict beside them:
         // the selection's scope facts and the roster beside the exact
         // diagnostics, whose dependency closure (ValidationScope,

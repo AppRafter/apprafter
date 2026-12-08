@@ -233,6 +233,11 @@ describe('each function sends its command with camelCase arguments', () => {
       'data_volume_status',
       { target: 'prod-eu', namespace: 'media', name: 'uploads', readId: 906 },
     ],
+    dataSecretList: [
+      () => api.dataSecretList('prod-eu', 907),
+      'data_secret_list',
+      { target: 'prod-eu', readId: 907 },
+    ],
     readCancel: [() => api.readCancel(7), 'read_cancel', { readId: 7 }],
     opStartNodeStatus: [
       () => api.opStartNodeStatus('prod-eu'),
@@ -484,6 +489,42 @@ describe('each function sends its command with camelCase arguments', () => {
           target: 'prod-eu',
           namespace: 'media',
           name: 'uploads',
+        },
+      },
+    ],
+    opStartSecretSealPrepare: [
+      () =>
+        api.opStartSecretSealPrepare({
+          target: 'prod-eu',
+          namespace: 'shop',
+          name: 'app-env',
+          entries: [{ key: 'API_KEY', value: 'value-placeholder' }],
+          createNamespace: false,
+        }),
+      'op_start_secret_seal_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          namespace: 'shop',
+          name: 'app-env',
+          entries: [{ key: 'API_KEY', value: 'value-placeholder' }],
+          createNamespace: false,
+        },
+      },
+    ],
+    opStartSecretRemovePrepare: [
+      () =>
+        api.opStartSecretRemovePrepare({
+          target: 'prod-eu',
+          namespace: 'shop',
+          name: 'app-env',
+        }),
+      'op_start_secret_remove_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          namespace: 'shop',
+          name: 'app-env',
         },
       },
     ],

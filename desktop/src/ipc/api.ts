@@ -46,6 +46,9 @@ import type { OpSummary } from './generated/OpSummary';
 import type { PlanView } from './generated/PlanView';
 import type { PlatformReport } from './generated/PlatformReport';
 import type { ReadId } from './generated/ReadId';
+import type { SealedSecretRow } from './generated/SealedSecretRow';
+import type { SecretRemoveForm } from './generated/SecretRemoveForm';
+import type { SecretSealForm } from './generated/SecretSealForm';
 import type { SelectedValidation } from './generated/SelectedValidation';
 import type { Settings } from './generated/Settings';
 import type { SharedDatabaseRow } from './generated/SharedDatabaseRow';
@@ -148,6 +151,8 @@ export const API_COMMANDS = [
   // D.8b (WI-1195): SharedVolume reads and prepare operations.
   'data_volume_list',
   'data_volume_status',
+  // D.8c (WI-1196): SealedSecret reads and prepare operations.
+  'data_secret_list',
   'read_cancel',
   'op_start_node_status',
   // D.6 (WI-1065): one exact registration's streamed logs, the operation lifecycle.
@@ -202,6 +207,9 @@ export const API_COMMANDS = [
   // D.8b (WI-1195): SharedVolume creation & removal prepare.
   'op_start_volume_create_prepare',
   'op_start_volume_remove_prepare',
+  // D.8c (WI-1196): SealedSecret seal & removal prepare.
+  'op_start_secret_seal_prepare',
+  'op_start_secret_remove_prepare',
   // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the one shared
   // runtime detection of the chosen folder beside the registry's closed
   // choices, and the local manifest preparation holding the reviewed
@@ -575,6 +583,9 @@ export const dataVolumeList = (target: string, readId: ReadId) =>
 /** Read one SharedVolume's full status by exact namespace + name (D.8b, WI-1195). */
 export const dataVolumeStatus = (target: string, namespace: string, name: string, readId: ReadId) =>
   call<LiveRead<NamedSharedVolume>>('data_volume_status', { target, namespace, name, readId });
+/** List all SealedSecrets across all namespaces on the named target (D.8c, WI-1196). */
+export const dataSecretList = (target: string, readId: ReadId) =>
+  call<LiveRead<SealedSecretRow[]>>('data_secret_list', { target, readId });
 /**
  * The Add form's one target-hints read (D.6, WI-1163), owned by the page's
  * `readId`: the named target is the whole ask, and the typed answer moves back
@@ -741,6 +752,12 @@ export const opStartVolumeCreatePrepare = (args: VolumeCreateForm) =>
 /** Prepare a SharedVolume removal on the named target (D.8b, WI-1195). */
 export const opStartVolumeRemovePrepare = (args: VolumeRemoveForm) =>
   call<OpId>('op_start_volume_remove_prepare', { args });
+/** Prepare a SealedSecret sealing operation on the named target (D.8c, WI-1196). */
+export const opStartSecretSealPrepare = (args: SecretSealForm) =>
+  call<OpId>('op_start_secret_seal_prepare', { args });
+/** Prepare a SealedSecret removal on the named target (D.8c, WI-1196). */
+export const opStartSecretRemovePrepare = (args: SecretRemoveForm) =>
+  call<OpId>('op_start_secret_remove_prepare', { args });
 /**
  * The Add wizard's ONE shared runtime detection of the chosen folder beside
  * the shared registry's closed choices (D.6, WI-1089): what the folder's own

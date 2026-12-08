@@ -128,6 +128,10 @@ mod data_db;
 pub use data_db::{start_db_create_prepare, start_db_remove_prepare};
 mod data_volume;
 pub use data_volume::{start_volume_create_prepare, start_volume_remove_prepare};
+mod data_secret;
+pub use data_secret::{
+    start_secret_remove_prepare, start_secret_seal_prepare, ZeroizedSecretSealInput,
+};
 
 /// A report as the page receives it. A derived `Serialize` with string keys cannot fail; if it
 /// ever did, the panic is the operation's `internal` error.

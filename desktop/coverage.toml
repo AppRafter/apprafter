@@ -281,16 +281,13 @@ status = "planned"
 slice = "D.11"
 
 [leaf."secret list"]
-status = "planned"
-slice = "D.8"
+action = "secret.list"
 
 [leaf."secret remove"]
-status = "planned"
-slice = "D.8"
+action = "secret.remove"
 
 [leaf."secret seal"]
-status = "planned"
-slice = "D.8"
+action = "secret.seal"
 
 [leaf."status"]
 action = "cluster.status"

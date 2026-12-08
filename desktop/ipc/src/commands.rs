@@ -171,6 +171,9 @@ pub const COMMANDS: &[&str] = &[
     "data_volume_status",
     "op_start_volume_create_prepare",
     "op_start_volume_remove_prepare",
+    "data_secret_list",
+    "op_start_secret_seal_prepare",
+    "op_start_secret_remove_prepare",
     // D.6 (WI-1131): the Validate door's one local read — the explicitly
     // selected folder or `.cue` file over the same live-read path as the
     // Add-source inspection beside it: page-owned id, reservation at

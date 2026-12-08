@@ -9,6 +9,7 @@ import { type TabItem, Tabs } from '../../components/Tabs';
 import type { ReadTabPreviewOwner } from '../readTab/ReadTabPreview';
 import { DatabasesTab } from './DatabasesTab';
 import { DataPageFrame, useDataSectionFacts } from './dataReadChrome';
+import { SecretsTab } from './SecretsTab';
 import { VolumesTab } from './VolumesTab';
 
 export type DataSubtab = 'databases' | 'volumes' | 'secrets' | 'creds';
@@ -100,12 +101,22 @@ export function DataScreenHost({
     );
   }
 
+  if (subtab === 'secrets') {
+    return (
+      <SecretsTab
+        facts={facts}
+        tabs={tabsBar}
+        onCountChange={(count) => recordCount('secrets', count)}
+      />
+    );
+  }
+
   return (
     <DataPageFrame target={facts.target} controls={null} tabs={tabsBar}>
       <StatePanel
         tone="neutral"
         title="Coming in next D.8 slice"
-        text="This sub-tab is wired in subsequent D.8 slices (Shared volumes, Secrets, Source credentials)."
+        text="This sub-tab is wired in subsequent D.8 slices (Source credentials)."
       />
     </DataPageFrame>
   );

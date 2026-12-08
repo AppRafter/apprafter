@@ -88,7 +88,7 @@ describe('DataScreenHost shell (D.8a)', () => {
     });
     await screen.findByText('orders-db');
 
-    await user.click(screen.getByRole('tab', { name: /Secrets/ }));
+    await user.click(screen.getByRole('tab', { name: /Source credentials/ }));
     expect(await screen.findByText('Coming in next D.8 slice')).toBeDefined();
     expect(screen.queryByText('orders-db') === null).toBe(true);
 

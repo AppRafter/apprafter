@@ -100,6 +100,7 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
     data_db_status: () => api.dataDbStatus('prod-eu', 'shop', 'orders-db', 319),
     data_volume_list: () => api.dataVolumeList('prod-eu', 320),
     data_volume_status: () => api.dataVolumeStatus('prod-eu', 'media', 'uploads', 321),
+    data_secret_list: () => api.dataSecretList('prod-eu', 322),
     add_source_inspect: () => api.addSourceInspect('/picked/landing', 'origin', 306),
     app_add_hints: () => api.appAddHints('prod-eu', 312),
     app_validate: () => api.appValidate('/picked/landing', 313),
@@ -204,6 +205,20 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
         target: 'prod-eu',
         namespace: 'media',
         name: 'exports',
+      }),
+    op_start_secret_seal_prepare: () =>
+      api.opStartSecretSealPrepare({
+        target: 'prod-eu',
+        namespace: 'shop',
+        name: 'worker-env',
+        entries: [{ key: 'QUEUE_TOKEN', value: 'token-value' }],
+        createNamespace: false,
+      }),
+    op_start_secret_remove_prepare: () =>
+      api.opStartSecretRemovePrepare({
+        target: 'prod-eu',
+        namespace: 'shop',
+        name: 'worker-env',
       }),
     add_scaffold_suggest: () => api.addScaffoldSuggest('/picked/landing', 307),
     add_scaffold_prepare: () =>

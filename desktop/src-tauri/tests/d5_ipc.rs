@@ -2486,6 +2486,9 @@ fn db_prepare_and_read_commands_are_refused_from_a_foreign_webview() {
         ("op_start_volume_remove_prepare", json!({ "args": { "target": "prod", "namespace": "media", "name": "uploads" } }), "allow-op-start-volume-remove-prepare"),
         ("data_volume_list", json!({ "target": "prod", "readId": 3 }), "allow-data-volume-list"),
         ("data_volume_status", json!({ "target": "prod", "namespace": "media", "name": "uploads", "readId": 4 }), "allow-data-volume-status"),
+        ("op_start_secret_seal_prepare", json!({ "args": { "target": "prod", "namespace": "shop", "name": "app-env", "entries": [{ "key": "TOKEN", "value": "x" }], "createNamespace": false } }), "allow-op-start-secret-seal-prepare"),
+        ("op_start_secret_remove_prepare", json!({ "args": { "target": "prod", "namespace": "shop", "name": "app-env" } }), "allow-op-start-secret-remove-prepare"),
+        ("data_secret_list", json!({ "target": "prod", "readId": 5 }), "allow-data-secret-list"),
     ] {
         match invoke_on(&foreign, cmd, args) {
             Err(Value::String(error)) => {

@@ -62,6 +62,10 @@ export const ACTION_IDS = [
   'volume.status',
   'volume.create',
   'volume.remove',
+  // D.8c: SealedSecret reads, sealing, and removal (WI-1196).
+  'secret.list',
+  'secret.seal',
+  'secret.remove',
 ] as const;
 
 export type ActionId = (typeof ACTION_IDS)[number];
@@ -141,6 +145,10 @@ export const ACTION_COMMANDS: { readonly [K in ActionId]: ApiCommand } = {
   'volume.status': 'data_volume_status',
   'volume.create': 'op_start_volume_create_prepare',
   'volume.remove': 'op_start_volume_remove_prepare',
+  // Data › Sealed secrets (D.8c, WI-1196).
+  'secret.list': 'data_secret_list',
+  'secret.seal': 'op_start_secret_seal_prepare',
+  'secret.remove': 'op_start_secret_remove_prepare',
 };
 
 /**

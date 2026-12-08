@@ -27,6 +27,7 @@ use apprafter_core::apps::validate::SelectedValidation;
 use apprafter_core::apps::{AppListRow, AppListScope, NamedRegistration};
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::data::db::{NamedSharedDatabase, SharedDatabaseRow};
+use apprafter_core::data::secret::SealedSecretRow;
 use apprafter_core::data::volume::{NamedSharedVolume, SharedVolumeRow};
 use apprafter_core::error::CoreError;
 use apprafter_core::migration::{MigrationPlanRow, NamedPlan};
@@ -219,6 +220,7 @@ fn read_proves_contact(answer: &ReadAnswer) -> bool {
         ReadAnswer::DataVolumeList(_) => true,
         ReadAnswer::DataVolumeStatus(NamedSharedVolume::Found { .. }) => true,
         ReadAnswer::DataVolumeStatus(NamedSharedVolume::Missing) => false,
+        ReadAnswer::DataSecretList(_) => true,
         // The Add-source inspection answers about a LOCAL folder (WI-1081):
         // git children and a cue evaluation over the chosen directory — the
         // cluster is never asked, so it never counts as contacted.
@@ -558,6 +560,20 @@ pub(crate) fn data_volume_status(
             })
         },
     )
+}
+
+/// All SealedSecrets across namespaces exposing key names only (D.8c, WI-1196).
+pub(crate) fn data_secret_list(
+    shell: &Shell,
+    target: String,
+    read_id: ReadId,
+) -> Result<LiveRead<Vec<SealedSecretRow>>, UiError> {
+    live_read(shell, &target, ReadKind::DataSecretList, read_id, |ans, at| {
+        reached_envelope(ans, at, |a| match a {
+            ReadAnswer::DataSecretList(rows) => Some(rows),
+            _ => None,
+        })
+    })
 }
 
 /// The Add-source inspection's envelope (D.6, WI-1081): the whole typed answer

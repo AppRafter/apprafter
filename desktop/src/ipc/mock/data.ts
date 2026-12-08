@@ -11,6 +11,13 @@ import { D5_FIXTURES } from '../generated/fixtures/d5-reports';
 import type { NamedSharedDatabase } from '../generated/NamedSharedDatabase';
 import type { NamedSharedVolume } from '../generated/NamedSharedVolume';
 import type { PlanView } from '../generated/PlanView';
+import type { SealedSecretRow } from '../generated/SealedSecretRow';
+import type { SecretRemoveExecuted } from '../generated/SecretRemoveExecuted';
+import type { SecretRemoveForm } from '../generated/SecretRemoveForm';
+import type { SecretRemovePrepared } from '../generated/SecretRemovePrepared';
+import type { SecretSealExecuted } from '../generated/SecretSealExecuted';
+import type { SecretSealForm } from '../generated/SecretSealForm';
+import type { SecretSealPrepared } from '../generated/SecretSealPrepared';
 import type { SharedDatabaseDetail } from '../generated/SharedDatabaseDetail';
 import type { SharedDatabaseRow } from '../generated/SharedDatabaseRow';
 import type { SharedVolumeDetail } from '../generated/SharedVolumeDetail';
@@ -320,6 +327,132 @@ const dbRemoveArgsOf = (args: unknown): { args: DbRemoveForm } | { invalid: stri
   return { args: { target: f.target, namespace: f.namespace, name: f.name } };
 };
 
+interface StoredSecret {
+  namespace: string;
+  name: string;
+  keys: string[];
+  sealedAt: string | null;
+  sealedBy: string | null;
+  consumerApps: string[] | null;
+}
+
+const seedSecrets = (): Map<string, StoredSecret[]> =>
+  new Map([
+    [
+      'prod-eu',
+      [
+        {
+          namespace: 'shop',
+          name: 'app-env',
+          keys: ['DATABASE_URL', 'STRIPE_KEY'],
+          sealedAt: '2026-12-07T18:00:00Z',
+          sealedBy: 'apprafter-desktop',
+          consumerApps: ['shop-api'],
+        },
+        {
+          namespace: 'shop',
+          name: 'worker-env',
+          keys: ['QUEUE_TOKEN'],
+          sealedAt: '2026-12-06T09:30:00Z',
+          sealedBy: 'apprafter-cli',
+          consumerApps: [],
+        },
+      ],
+    ],
+    [
+      'staging',
+      [
+        {
+          namespace: 'default',
+          name: 'preview-env',
+          keys: ['API_TOKEN'],
+          sealedAt: '2026-12-05T12:15:00Z',
+          sealedBy: 'apprafter-cli',
+          consumerApps: [],
+        },
+      ],
+    ],
+  ]);
+
+const secretRowOf = (s: StoredSecret): SealedSecretRow => ({
+  namespace: s.namespace,
+  name: s.name,
+  keys: [...s.keys].sort(),
+  sealedAt: s.sealedAt,
+  sealedBy: s.sealedBy,
+  consumerApps: s.consumerApps === null ? null : [...s.consumerApps],
+});
+
+const SECRET_KEY_RE = /^[-._a-zA-Z0-9]+$/;
+
+const secretSealArgsOf = (args: unknown): { args: SecretSealForm } | { invalid: string } => {
+  const a = (args ?? {}) as { args?: unknown };
+  if (typeof a.args !== 'object' || a.args === null || Array.isArray(a.args)) {
+    return { invalid: 'invalid args "args": the secret seal form is required' };
+  }
+  const f = a.args as Record<string, unknown>;
+  const allowed = ['target', 'namespace', 'name', 'entries', 'createNamespace'];
+  const extra = Object.keys(f).filter((key) => !allowed.includes(key));
+  if (extra.length > 0) {
+    return { invalid: `invalid args "args.${extra[0]}": an unknown field` };
+  }
+  if (
+    typeof f.target !== 'string' ||
+    f.target.length === 0 ||
+    typeof f.namespace !== 'string' ||
+    typeof f.name !== 'string' ||
+    typeof f.createNamespace !== 'boolean' ||
+    !Array.isArray(f.entries)
+  ) {
+    return { invalid: 'invalid args "args": missing or invalid secret seal fields' };
+  }
+  const entries: { key: string; value: string }[] = [];
+  for (const item of f.entries) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      return { invalid: 'invalid args "args.entries": object entries required' };
+    }
+    const rec = item as Record<string, unknown>;
+    const eExtra = Object.keys(rec).filter((k) => k !== 'key' && k !== 'value');
+    if (eExtra.length > 0) {
+      return { invalid: `invalid args "args.entries[].${eExtra[0]}": an unknown field` };
+    }
+    if (typeof rec.key !== 'string' || typeof rec.value !== 'string') {
+      return { invalid: 'invalid args "args.entries": key and value strings required' };
+    }
+    entries.push({ key: rec.key, value: rec.value });
+  }
+  return {
+    args: {
+      target: f.target,
+      namespace: f.namespace,
+      name: f.name,
+      entries,
+      createNamespace: f.createNamespace,
+    },
+  };
+};
+
+const secretRemoveArgsOf = (args: unknown): { args: SecretRemoveForm } | { invalid: string } => {
+  const a = (args ?? {}) as { args?: unknown };
+  if (typeof a.args !== 'object' || a.args === null || Array.isArray(a.args)) {
+    return { invalid: 'invalid args "args": the secret remove form is required' };
+  }
+  const f = a.args as Record<string, unknown>;
+  const extra = Object.keys(f).filter((key) => !['target', 'namespace', 'name'].includes(key));
+  if (extra.length > 0) {
+    return { invalid: `invalid args "args.${extra[0]}": an unknown field` };
+  }
+  if (
+    typeof f.target !== 'string' ||
+    f.target.length === 0 ||
+    typeof f.namespace !== 'string' ||
+    typeof f.name !== 'string'
+  ) {
+    return { invalid: 'invalid args "args": target, namespace and name are required' };
+  }
+  return { args: { target: f.target, namespace: f.namespace, name: f.name } };
+};
+
 export interface DataMockContext {
   readonly engine: MockOps;
   readonly live: (
@@ -342,6 +475,8 @@ export function dataHandlers(ctx: DataMockContext): Record<string, Handler> {
   const listFor = (target: string): StoredDb[] => dbs.get(target) ?? [];
   const volumes = seedVolumes();
   const volListFor = (target: string): StoredVolume[] => volumes.get(target) ?? [];
+  const secrets = seedSecrets();
+  const secretListFor = (target: string): StoredSecret[] => secrets.get(target) ?? [];
 
   return {
     data_db_list: (args) =>
@@ -774,6 +909,230 @@ export function dataHandlers(ctx: DataMockContext): Record<string, Handler> {
         },
       });
       ctx.trace('volume-remove-start', String(opId));
+      return Promise.resolve(opId);
+    },
+    data_secret_list: (args) =>
+      ctx.live(
+        args,
+        (target) => ({
+          reach: { status: 'reached' },
+          report: secretListFor(target).map(secretRowOf),
+          at: D5_FIXTURES.at,
+        }),
+        'data-secret',
+      ),
+    op_start_secret_seal_prepare: (args) => {
+      const parsed = secretSealArgsOf(args);
+      if ('invalid' in parsed) return Promise.reject(parsed.invalid);
+      const form = parsed.args;
+      const target = form.target.trim();
+      const ns = form.namespace.trim();
+      const name = form.name.trim();
+      const opId = ctx.engine.startRead(`Seal secret · ${ns}/${name}`, target, {
+        end: () => {
+          if (!ctx.hasTarget(target)) {
+            return { error: ctx.storeRefusal(target) };
+          }
+          if (!DNS_1123.test(name)) {
+            const refused: SecretSealPrepared = {
+              prepare: 'refused',
+              why: {
+                why: 'invalid_name',
+                name,
+                message: 'Must be DNS-1123 lowercase alphanumeric.',
+              },
+            };
+            return { result: refused as unknown as JsonValue };
+          }
+          if (!DNS_1123.test(ns)) {
+            const refused: SecretSealPrepared = {
+              prepare: 'refused',
+              why: {
+                why: 'invalid_namespace',
+                namespace: ns,
+                message: 'Must be DNS-1123 lowercase alphanumeric.',
+              },
+            };
+            return { result: refused as unknown as JsonValue };
+          }
+          if (form.entries.length === 0) {
+            const refused: SecretSealPrepared = {
+              prepare: 'refused',
+              why: { why: 'empty_entries' },
+            };
+            return { result: refused as unknown as JsonValue };
+          }
+          const seen = new Set<string>();
+          const keyNames: string[] = [];
+          for (const entry of form.entries) {
+            const key = entry.key.trim();
+            if (!SECRET_KEY_RE.test(key) || key.length > 253) {
+              const refused: SecretSealPrepared = {
+                prepare: 'refused',
+                why: {
+                  why: 'invalid_key',
+                  key,
+                  message: 'Key must match ^[-._a-zA-Z0-9]+$ and be 1..253 chars.',
+                },
+              };
+              return { result: refused as unknown as JsonValue };
+            }
+            if (seen.has(key)) {
+              const refused: SecretSealPrepared = {
+                prepare: 'refused',
+                why: { why: 'duplicate_key', key },
+              };
+              return { result: refused as unknown as JsonValue };
+            }
+            seen.add(key);
+            keyNames.push(key);
+          }
+          if (ns === 'missing-ns' && !form.createNamespace) {
+            const refused: SecretSealPrepared = {
+              prepare: 'refused',
+              why: { why: 'namespace_missing', namespace: ns },
+            };
+            return { result: refused as unknown as JsonValue };
+          }
+          const existing = secretListFor(target).find((s) => s.namespace === ns && s.name === name);
+          const overwriting = existing !== undefined;
+          const existingKeys = existing ? [...existing.keys] : [];
+          const consumerApps = existing?.consumerApps ? [...existing.consumerApps] : [];
+          const changes: Review['changes'] = [];
+          if (ns === 'missing-ns') {
+            changes.push({
+              kind: 'Namespace',
+              object: ns,
+              action: 'create',
+              detail: 'Explicit opt-in: creates missing target namespace before sealing',
+            });
+          }
+          changes.push({
+            kind: 'SealedSecret',
+            object: `${ns}/${name}`,
+            action: overwriting ? 'replace' : 'create',
+            detail: `Seals key names only (${keyNames.join(', ')}) client-side via controller RSA-OAEP cert`,
+          });
+          const review: Review = {
+            class: 'bounded',
+            title: `Seal secret · ${ns}/${name}`,
+            target,
+            changes,
+          };
+          const plan = ctx.engine.registerPlan(
+            review,
+            {
+              end: () => {
+                const list = secretListFor(target);
+                const idx = list.findIndex((s) => s.namespace === ns && s.name === name);
+                const next: StoredSecret = {
+                  namespace: ns,
+                  name,
+                  keys: [...keyNames].sort(),
+                  sealedAt: new Date(D5_FIXTURES.at).toISOString(),
+                  sealedBy: 'apprafter-desktop',
+                  consumerApps: idx >= 0 ? (list[idx]?.consumerApps ?? []) : [],
+                };
+                if (idx >= 0) {
+                  list[idx] = next;
+                } else {
+                  list.push(next);
+                }
+                secrets.set(target, list);
+                const out: SecretSealExecuted = {
+                  outcome: 'sealed',
+                  namespace: ns,
+                  name,
+                  createdNamespace: ns === 'missing-ns' && form.createNamespace,
+                  consumerApps: next.consumerApps,
+                };
+                return { result: out as unknown as JsonValue };
+              },
+            },
+            undefined,
+          );
+          const ready: SecretSealPrepared = {
+            prepare: 'ready',
+            overwriting,
+            existingKeys,
+            consumerApps,
+            plan,
+          };
+          return { result: ready as unknown as JsonValue };
+        },
+      });
+      ctx.trace('secret-seal-start', String(opId));
+      return Promise.resolve(opId);
+    },
+    op_start_secret_remove_prepare: (args) => {
+      const parsed = secretRemoveArgsOf(args);
+      if ('invalid' in parsed) return Promise.reject(parsed.invalid);
+      const form = parsed.args;
+      const target = form.target.trim();
+      const ns = form.namespace.trim();
+      const name = form.name.trim();
+      const opId = ctx.engine.startRead(`Remove secret · ${ns}/${name}`, target, {
+        end: () => {
+          if (!ctx.hasTarget(target)) {
+            return { error: ctx.storeRefusal(target) };
+          }
+          const found = secretListFor(target).find((s) => s.namespace === ns && s.name === name);
+          if (!found) {
+            const refused: SecretRemovePrepared = {
+              prepare: 'refused',
+              why: { why: 'missing', namespace: ns, name },
+            };
+            return { result: refused as unknown as JsonValue };
+          }
+          const consumerApps = found.consumerApps ? [...found.consumerApps] : [];
+          const review: Review = {
+            class: 'destructive',
+            title: `Remove secret · ${ns}/${name}`,
+            target,
+            changes: [
+              {
+                kind: 'SealedSecret + Secret',
+                object: `${ns}/${name}`,
+                action: 'delete',
+                detail: 'Deletes SealedSecret and unsealed Secret (--ignore-not-found)',
+              },
+            ],
+          };
+          const plan = ctx.engine.registerPlan(
+            review,
+            {
+              end: () => {
+                const current = secretListFor(target);
+                const idx = current.findIndex((s) => s.namespace === ns && s.name === name);
+                if (idx === -1) {
+                  const out: SecretRemoveExecuted = {
+                    outcome: 'already_gone',
+                    namespace: ns,
+                    name,
+                  };
+                  return { result: out as unknown as JsonValue };
+                }
+                current.splice(idx, 1);
+                secrets.set(target, current);
+                const out: SecretRemoveExecuted = {
+                  outcome: 'removed',
+                  namespace: ns,
+                  name,
+                };
+                return { result: out as unknown as JsonValue };
+              },
+            },
+            'os',
+          );
+          const ready: SecretRemovePrepared = {
+            prepare: 'ready',
+            consumerApps,
+            plan,
+          };
+          return { result: ready as unknown as JsonValue };
+        },
+      });
+      ctx.trace('secret-remove-start', String(opId));
       return Promise.resolve(opId);
     },
   };

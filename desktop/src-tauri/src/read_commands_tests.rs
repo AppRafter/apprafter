@@ -265,6 +265,7 @@ impl Dispatcher for Scripted {
             ReadKind::DataVolumeStatus { .. } => Ok(ReadAnswer::DataVolumeStatus(
                 apprafter_core::data::volume::NamedSharedVolume::Missing,
             )),
+            ReadKind::DataSecretList => Ok(ReadAnswer::DataSecretList(Vec::new())),
         }
     }
 }

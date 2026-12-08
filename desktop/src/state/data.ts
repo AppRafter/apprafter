@@ -8,6 +8,7 @@ import type { NamedSharedDatabase } from '../ipc/generated/NamedSharedDatabase';
 import type { NamedSharedVolume } from '../ipc/generated/NamedSharedVolume';
 import type { ReadId } from '../ipc/generated/ReadId';
 import type { Refresh } from '../ipc/generated/Refresh';
+import type { SealedSecretRow } from '../ipc/generated/SealedSecretRow';
 import type { SharedDatabaseRow } from '../ipc/generated/SharedDatabaseRow';
 import type { SharedVolumeRow } from '../ipc/generated/SharedVolumeRow';
 import type { WindowVisibility } from '../ipc/generated/WindowVisibility';
@@ -178,6 +179,41 @@ export function useDataVolumeStatusRead({
     target,
     kind: 'data-volume-status',
     identity,
+    host,
+    refresh,
+    live,
+    visibility,
+    pauseHidden,
+  });
+}
+
+export interface DataSecretListReadOptions extends DataReadShared {
+  readonly dataSecretList: (target: string, readId: ReadId) => Promise<LiveRead<SealedSecretRow[]>>;
+}
+
+export function useDataSecretListRead({
+  target,
+  dataSecretList,
+  nextReadId,
+  readCancel,
+  onCancelError,
+  refresh,
+  live,
+  visibility,
+  pauseHidden,
+}: DataSecretListReadOptions): UseQueryResult<LiveRead<SealedSecretRow[]>> {
+  const host = useMemo<LiveReadHost<SealedSecretRow[]>>(
+    () => ({
+      nextReadId,
+      read: (readTarget, id) => dataSecretList(readTarget, id),
+      readCancel: (id) => readCancel(id),
+      onCancelError,
+    }),
+    [dataSecretList, nextReadId, readCancel, onCancelError],
+  );
+  return useD5LiveRead<SealedSecretRow[]>({
+    target,
+    kind: 'data-secret',
     host,
     refresh,
     live,
