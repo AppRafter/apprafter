@@ -92,6 +92,12 @@ use apprafter_core::migration::{
     MigrationRejectionFact, NamedPlan, NoMigrationApproval, NoMigrationApprovalExecution,
     NoMigrationRejection, NoMigrationRejectionExecution,
 };
+use apprafter_core::networking::{
+    CertExpiryKind, CertImportExecuted, DomainAddExecuted, DomainRemoveExecuted, DomainRow,
+    EgressProfile, EgressSetExecuted, EgressStatus, FirewallPosture, FirewallToggleOutcome,
+    ImportedCertRow, NetworkingDomainsReport, NoCertImport, NoDomainAdd, NoDomainRemove,
+    NoFirewallToggle, TargetPublicIpReport, TargetPublicIpState,
+};
 use apprafter_core::node::NodeStatus;
 use apprafter_core::platform::PlatformReport;
 use apprafter_core::provider::{SkipReason, TokenCheck, Verification, SUPPORTED_PROVIDERS};
@@ -116,8 +122,10 @@ use apprafter_desktop_ipc::{
     AppInfo, AppRemoveForm, AppRemovePrepared, AppRemoveScope, AppRestartForm, AppRestartPrepared,
     AppRestartScope, AppRollbackDestination, AppRollbackForm, AppRollbackPrepared,
     AppRollbackScope, AppUnpinForm, AppUnpinPrepared, AuthInfo, AuthMethod, AuthOutcome, AutoLock,
-    CancelledBy, CatalogueSourceArg, CheckGap, DbCreateForm, DbCreatePrepared, DbRemoveForm,
-    DbRemovePrepared, DraftId, ExtraWhy, GapReason, Gesture, HeldLocalScaffold,
+    CancelledBy, CatalogueSourceArg, CertImportForm, CertImportPrepared, CheckGap, DbCreateForm,
+    DbCreatePrepared, DbRemoveForm, DbRemovePrepared, DomainAddForm, DomainAddPrepared,
+    DomainRemoveForm, DomainRemovePrepared, DraftId, EgressSetForm, EgressSetPrepared, ExtraWhy,
+    FirewallToggleForm, FirewallTogglePrepared, GapReason, Gesture, HeldLocalScaffold,
     HeldStandaloneScaffold, InboxId, InboxItem, InboxKind, LiveRead, LocalScaffoldArgs,
     LocalScaffoldConfidence, LocalScaffoldDetection, LocalScaffoldPlanned, LocalScaffoldRefusal,
     LocalScaffoldRuntimeChoice, LocalScaffoldSuggestions, LockOffPlan, LockOnPlan, LockReason,
@@ -287,7 +295,8 @@ fn preview_d5_bindings_manifest() {
     // D.8b (WI-1195) adds four unlocked-only SharedVolume commands — 87 / 13.
     // D.8c (WI-1196) adds three unlocked-only SealedSecret commands — 90 / 13.
     // D.8d (WI-1197) adds five unlocked-only SourceCredential commands — 95 / 13.
-    assert_eq!(COMMANDS.len(), 95);
+    // D.9 (WI-1200) adds eight unlocked-only Networking commands — 103 / 13.
+    assert_eq!(COMMANDS.len(), 103);
     assert_eq!(ALLOWED_WHILE_LOCKED.len(), 13);
     assert!(COMMANDS.contains(&"app_list") && !ALLOWED_WHILE_LOCKED.contains(&"app_list"));
     assert!(COMMANDS.contains(&"app_status") && !ALLOWED_WHILE_LOCKED.contains(&"app_status"));
@@ -558,6 +567,35 @@ fn preview_d5_bindings_manifest() {
         "RepoCredsRemovePrepared.ts",
         "RepoCredsRemoveExecuted.ts",
         "NoRepoCredsRemove.ts",
+        // D.9 (WI-1200): Networking wire
+        "CertExpiryKind.ts",
+        "DomainRow.ts",
+        "ImportedCertRow.ts",
+        "FirewallPosture.ts",
+        "NetworkingDomainsReport.ts",
+        "DomainAddForm.ts",
+        "DomainAddPrepared.ts",
+        "DomainAddExecuted.ts",
+        "NoDomainAdd.ts",
+        "DomainRemoveForm.ts",
+        "DomainRemovePrepared.ts",
+        "DomainRemoveExecuted.ts",
+        "NoDomainRemove.ts",
+        "CertImportForm.ts",
+        "CertImportPrepared.ts",
+        "CertImportExecuted.ts",
+        "NoCertImport.ts",
+        "EgressProfile.ts",
+        "EgressStatus.ts",
+        "EgressSetForm.ts",
+        "EgressSetPrepared.ts",
+        "EgressSetExecuted.ts",
+        "TargetPublicIpState.ts",
+        "TargetPublicIpReport.ts",
+        "FirewallToggleForm.ts",
+        "FirewallTogglePrepared.ts",
+        "FirewallToggleOutcome.ts",
+        "NoFirewallToggle.ts",
         // WI-1089: the Add wizard's LOCAL Generate wire — the request, the
         // suggestions DTO and its closure, the held ready answer and its
         // typed refusals over the CORE's own review/refusal types, and the
@@ -1222,7 +1260,20 @@ fn export_tray_commands_selective() {
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only. The approval
     // prepare's one command (WI-1185) and reject prepare (WI-1182) ride the same rule.
-    assert_eq!(COMMANDS.len(), 95, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 103, "{COMMANDS:?}");
+    for d9 in [
+        "network_ip",
+        "network_domains_list",
+        "network_egress_show",
+        "op_start_domain_add_prepare",
+        "op_start_domain_remove_prepare",
+        "op_start_cert_import_prepare",
+        "op_start_firewall_toggle_prepare",
+        "op_start_egress_set_prepare",
+    ] {
+        assert!(COMMANDS.contains(&d9), "missing {d9}");
+        assert!(!ALLOWED_WHILE_LOCKED.contains(&d9), "locked leak {d9}");
+    }
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -1459,7 +1510,20 @@ fn export_notice_readiness_selective() {
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only. The approval
     // prepare's one command (WI-1185) and reject prepare (WI-1182) ride the same rule.
-    assert_eq!(COMMANDS.len(), 95, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 103, "{COMMANDS:?}");
+    for d9 in [
+        "network_ip",
+        "network_domains_list",
+        "network_egress_show",
+        "op_start_domain_add_prepare",
+        "op_start_domain_remove_prepare",
+        "op_start_cert_import_prepare",
+        "op_start_firewall_toggle_prepare",
+        "op_start_egress_set_prepare",
+    ] {
+        assert!(COMMANDS.contains(&d9), "missing {d9}");
+        assert!(!ALLOWED_WHILE_LOCKED.contains(&d9), "locked leak {d9}");
+    }
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -2889,6 +2953,14 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         RepoCredsAddForm, RepoCredsAddPrepared, RepoCredsAddExecuted, NoRepoCredsAdd,
         RepoCredsRotateForm, RepoCredsRotatePrepared, RepoCredsRotateExecuted, NoRepoCredsRotate,
         RepoCredsRemoveForm, RepoCredsRemovePrepared, RepoCredsRemoveExecuted, NoRepoCredsRemove,
+        // D.9 (WI-1200): Networking wire and closure.
+        CertExpiryKind, DomainRow, ImportedCertRow, FirewallPosture, NetworkingDomainsReport,
+        DomainAddForm, DomainAddPrepared, DomainAddExecuted, NoDomainAdd,
+        DomainRemoveForm, DomainRemovePrepared, DomainRemoveExecuted, NoDomainRemove,
+        CertImportForm, CertImportPrepared, CertImportExecuted, NoCertImport,
+        EgressProfile, EgressStatus, EgressSetForm, EgressSetPrepared, EgressSetExecuted,
+        TargetPublicIpState, TargetPublicIpReport,
+        FirewallToggleForm, FirewallTogglePrepared, FirewallToggleOutcome, NoFirewallToggle,
         // WI-1131 roots the Validate door's whole typed verdict beside them:
         // the selection's scope facts and the roster beside the exact
         // diagnostics, whose dependency closure (ValidationScope,

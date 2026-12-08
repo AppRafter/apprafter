@@ -1,0 +1,140 @@
+/* SPDX-License-Identifier: FSL-1.1-Apache-2.0 */
+/* Networking section summary strip, tables, and certificate/domain forms (D.9 / WI-1200). */
+
+.net-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.net-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 980px) {
+  .net-cards {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.net-card {
+  border: 1px solid var(--border);
+  border-radius: var(--r-6);
+  background: var(--surface);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.net-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.net-card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-11-5);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--fg-muted);
+}
+
+.net-ip-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.net-ip-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.net-ip-label {
+  font-size: var(--fs-11-5);
+  color: var(--fg-muted);
+  min-width: 34px;
+}
+
+.net-ip-val {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-12);
+  color: var(--fg);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.net-card-sub {
+  font-size: var(--fs-12);
+  color: var(--fg-muted);
+  line-height: 1.4;
+}
+
+.net-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: auto;
+}
+
+.net-egress-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.net-textarea {
+  width: 100%;
+  min-height: 108px;
+  padding: 8px 10px;
+  border-radius: var(--r-4);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: var(--fs-11-5);
+  resize: vertical;
+}
+
+.net-file-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.net-select {
+  width: 100%;
+  height: var(--h-32, 32px);
+  padding: 0 8px;
+  border-radius: var(--r-4);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: var(--fs-12-5);
+}
+
+.net-field-label {
+  display: block;
+  font-size: var(--fs-12);
+  font-weight: 500;
+  color: var(--fg);
+  margin-bottom: 4px;
+}

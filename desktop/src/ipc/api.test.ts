@@ -248,6 +248,21 @@ describe('each function sends its command with camelCase arguments', () => {
       'data_repo_creds_show',
       { target: 'prod-eu', name: 'gh-acme', readId: 909 },
     ],
+    networkIp: [
+      () => api.networkIp('prod-eu', 910),
+      'network_ip',
+      { target: 'prod-eu', readId: 910 },
+    ],
+    networkDomainsList: [
+      () => api.networkDomainsList('prod-eu', 911),
+      'network_domains_list',
+      { target: 'prod-eu', readId: 911 },
+    ],
+    networkEgressShow: [
+      () => api.networkEgressShow('prod-eu', 912),
+      'network_egress_show',
+      { target: 'prod-eu', readId: 912 },
+    ],
     readCancel: [() => api.readCancel(7), 'read_cancel', { readId: 7 }],
     opStartNodeStatus: [
       () => api.opStartNodeStatus('prod-eu'),
@@ -597,6 +612,90 @@ describe('each function sends its command with camelCase arguments', () => {
           target: 'prod-eu',
           name: 'gh-acme',
           force: false,
+        },
+      },
+    ],
+    opStartDomainAddPrepare: [
+      () =>
+        api.opStartDomainAddPrepare({
+          target: 'prod-eu',
+          domain: 'apps.example.com',
+          cert: 'origin-tls',
+        }),
+      'op_start_domain_add_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          domain: 'apps.example.com',
+          cert: 'origin-tls',
+        },
+      },
+    ],
+    opStartDomainRemovePrepare: [
+      () =>
+        api.opStartDomainRemovePrepare({
+          target: 'prod-eu',
+          domain: 'apps.example.com',
+          force: false,
+        }),
+      'op_start_domain_remove_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          domain: 'apps.example.com',
+          force: false,
+        },
+      },
+    ],
+    opStartCertImportPrepare: [
+      () =>
+        api.opStartCertImportPrepare(
+          {
+            target: 'prod-eu',
+            name: 'origin-tls',
+            namespace: 'apprafter-system',
+            replace: false,
+          },
+          'CERT-PEM',
+          'KEY-PEM',
+        ),
+      'op_start_cert_import_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          name: 'origin-tls',
+          namespace: 'apprafter-system',
+          replace: false,
+        },
+        certPem: 'CERT-PEM',
+        keyPem: 'KEY-PEM',
+      },
+    ],
+    opStartFirewallTogglePrepare: [
+      () =>
+        api.opStartFirewallTogglePrepare({
+          target: 'prod-eu',
+          enable: true,
+        }),
+      'op_start_firewall_toggle_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          enable: true,
+        },
+      },
+    ],
+    opStartEgressSetPrepare: [
+      () =>
+        api.opStartEgressSetPrepare({
+          target: 'prod-eu',
+          profile: 'strict',
+        }),
+      'op_start_egress_set_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          profile: 'strict',
         },
       },
     ],

@@ -137,6 +137,11 @@ mod data_secret;
 pub use data_secret::{
     start_secret_remove_prepare, start_secret_seal_prepare, ZeroizedSecretSealInput,
 };
+mod networking;
+pub use networking::{
+    start_cert_import_prepare, start_domain_add_prepare, start_domain_remove_prepare,
+    start_egress_set_prepare, start_firewall_toggle_prepare, ZeroizedCertImportInput,
+};
 
 /// A report as the page receives it. A derived `Serialize` with string keys cannot fail; if it
 /// ever did, the panic is the operation's `internal` error.

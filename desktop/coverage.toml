@@ -221,11 +221,11 @@ action = "platform.autoscale.show"
 slice = "D.5"
 
 [leaf."platform egress set"]
-status = "planned"
+action = "platform.egress.set"
 slice = "D.9"
 
 [leaf."platform egress show"]
-status = "planned"
+action = "platform.egress.show"
 slice = "D.9"
 
 [leaf."platform env set"]
@@ -301,27 +301,27 @@ action = "target.add"
 slice = "D.3"
 
 [leaf."target cert import"]
-status = "planned"
+action = "target.cert.import"
 slice = "D.9"
 
 [leaf."target domain add"]
-status = "planned"
+action = "target.domain.add"
 slice = "D.9"
 
 [leaf."target domain list"]
-status = "planned"
+action = "target.domain.list"
 slice = "D.9"
 
 [leaf."target domain remove"]
-status = "planned"
+action = "target.domain.remove"
 slice = "D.9"
 
 [leaf."target firewall cloudflare-origin"]
-status = "planned"
+action = "target.firewall.cloudflare_origin"
 slice = "D.9"
 
 [leaf."target ip"]
-status = "planned"
+action = "target.ip"
 slice = "D.9"
 
 [leaf."target list"]

@@ -103,6 +103,9 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
     data_secret_list: () => api.dataSecretList('prod-eu', 322),
     data_repo_creds_list: () => api.dataRepoCredsList('prod-eu', 323),
     data_repo_creds_show: () => api.dataRepoCredsShow('prod-eu', 'gh-acme', 324),
+    network_ip: () => api.networkIp('prod-eu', 325),
+    network_domains_list: () => api.networkDomainsList('prod-eu', 326),
+    network_egress_show: () => api.networkEgressShow('prod-eu', 327),
     add_source_inspect: () => api.addSourceInspect('/picked/landing', 'origin', 306),
     app_add_hints: () => api.appAddHints('prod-eu', 312),
     app_validate: () => api.appValidate('/picked/landing', 313),
@@ -248,6 +251,39 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
         target: 'prod-eu',
         name: 'gitlab-tools',
         force: false,
+      }),
+    op_start_domain_add_prepare: () =>
+      api.opStartDomainAddPrepare({
+        target: 'prod-eu',
+        domain: 'stage.example.com',
+        cert: 'origin-tls',
+      }),
+    op_start_domain_remove_prepare: () =>
+      api.opStartDomainRemovePrepare({
+        target: 'prod-eu',
+        domain: 'apps.example.com',
+        force: false,
+      }),
+    op_start_cert_import_prepare: () =>
+      api.opStartCertImportPrepare(
+        {
+          target: 'prod-eu',
+          name: 'cf-new',
+          namespace: 'apprafter-system',
+          replace: false,
+        },
+        '-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----',
+        '-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----',
+      ),
+    op_start_firewall_toggle_prepare: () =>
+      api.opStartFirewallTogglePrepare({
+        target: 'prod-eu',
+        enable: true,
+      }),
+    op_start_egress_set_prepare: () =>
+      api.opStartEgressSetPrepare({
+        target: 'prod-eu',
+        profile: 'strict',
       }),
     add_scaffold_suggest: () => api.addScaffoldSuggest('/picked/landing', 307),
     add_scaffold_prepare: () =>

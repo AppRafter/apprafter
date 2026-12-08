@@ -179,6 +179,16 @@ pub const COMMANDS: &[&str] = &[
     "op_start_repo_creds_add_prepare",
     "op_start_repo_creds_rotate_prepare",
     "op_start_repo_creds_remove_prepare",
+    // D.9 (WI-1200): Networking reads and mutation prepares (target ip / domain / cert /
+    // firewall cloudflare-origin, platform egress show/set).
+    "network_ip",
+    "network_domains_list",
+    "network_egress_show",
+    "op_start_domain_add_prepare",
+    "op_start_domain_remove_prepare",
+    "op_start_cert_import_prepare",
+    "op_start_firewall_toggle_prepare",
+    "op_start_egress_set_prepare",
     // D.6 (WI-1131): the Validate door's one local read — the explicitly
     // selected folder or `.cue` file over the same live-read path as the
     // Add-source inspection beside it: page-owned id, reservation at

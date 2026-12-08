@@ -72,6 +72,15 @@ export const ACTION_IDS = [
   'repo.creds.add',
   'repo.creds.rotate',
   'repo.creds.remove',
+  // D.9: Networking screen (target ip, domain, cert, firewall, platform egress).
+  'target.ip',
+  'target.domain.list',
+  'target.domain.add',
+  'target.domain.remove',
+  'target.cert.import',
+  'target.firewall.cloudflare_origin',
+  'platform.egress.show',
+  'platform.egress.set',
 ] as const;
 
 export type ActionId = (typeof ACTION_IDS)[number];
@@ -161,6 +170,15 @@ export const ACTION_COMMANDS: { readonly [K in ActionId]: ApiCommand } = {
   'repo.creds.add': 'op_start_repo_creds_add_prepare',
   'repo.creds.rotate': 'op_start_repo_creds_rotate_prepare',
   'repo.creds.remove': 'op_start_repo_creds_remove_prepare',
+  // Networking (D.9, WI-1200).
+  'target.ip': 'network_ip',
+  'target.domain.list': 'network_domains_list',
+  'target.domain.add': 'op_start_domain_add_prepare',
+  'target.domain.remove': 'op_start_domain_remove_prepare',
+  'target.cert.import': 'op_start_cert_import_prepare',
+  'target.firewall.cloudflare_origin': 'op_start_firewall_toggle_prepare',
+  'platform.egress.show': 'network_egress_show',
+  'platform.egress.set': 'op_start_egress_set_prepare',
 };
 
 /**

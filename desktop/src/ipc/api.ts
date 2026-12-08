@@ -14,11 +14,17 @@ import type { AppRestartForm } from './generated/AppRestartForm';
 import type { AppRollbackForm } from './generated/AppRollbackForm';
 import type { AppUnpinForm } from './generated/AppUnpinForm';
 import type { CatalogueSourceArg } from './generated/CatalogueSourceArg';
+import type { CertImportForm } from './generated/CertImportForm';
 import type { COMMANDS } from './generated/commands';
 import type { DbCreateForm } from './generated/DbCreateForm';
 import type { DbRemoveForm } from './generated/DbRemoveForm';
+import type { DomainAddForm } from './generated/DomainAddForm';
+import type { DomainRemoveForm } from './generated/DomainRemoveForm';
 import type { DraftId } from './generated/DraftId';
+import type { EgressSetForm } from './generated/EgressSetForm';
+import type { EgressStatus } from './generated/EgressStatus';
 import { DESKTOP_ERROR_CODES } from './generated/errors';
+import type { FirewallToggleForm } from './generated/FirewallToggleForm';
 import type { InboxId } from './generated/InboxId';
 import type { InboxItem } from './generated/InboxItem';
 import type { LiveRead } from './generated/LiveRead';
@@ -37,6 +43,7 @@ import type { NamedRegistration } from './generated/NamedRegistration';
 import type { NamedSharedDatabase } from './generated/NamedSharedDatabase';
 import type { NamedSharedVolume } from './generated/NamedSharedVolume';
 import type { NamedSourceCredential } from './generated/NamedSourceCredential';
+import type { NetworkingDomainsReport } from './generated/NetworkingDomainsReport';
 import type { NoticePermission } from './generated/NoticePermission';
 import type { NoticePermissionIntroduction } from './generated/NoticePermissionIntroduction';
 import type { NoticePermissionOutcome } from './generated/NoticePermissionOutcome';
@@ -67,6 +74,7 @@ import type { Subscribed } from './generated/Subscribed';
 import type { SubscriptionId } from './generated/SubscriptionId';
 import type { TargetAddArgs } from './generated/TargetAddArgs';
 import type { TargetListReport } from './generated/TargetListReport';
+import type { TargetPublicIpReport } from './generated/TargetPublicIpReport';
 import type { TargetReport } from './generated/TargetReport';
 import type { Theme } from './generated/Theme';
 import type { ToolchainReport } from './generated/ToolchainReport';
@@ -161,6 +169,10 @@ export const API_COMMANDS = [
   // D.8d (WI-1197): SourceCredential reads in `apprafter-system`.
   'data_repo_creds_list',
   'data_repo_creds_show',
+  // D.9 (WI-1200): Networking reads.
+  'network_ip',
+  'network_domains_list',
+  'network_egress_show',
   'read_cancel',
   'op_start_node_status',
   // D.6 (WI-1065): one exact registration's streamed logs, the operation lifecycle.
@@ -222,6 +234,12 @@ export const API_COMMANDS = [
   'op_start_repo_creds_add_prepare',
   'op_start_repo_creds_rotate_prepare',
   'op_start_repo_creds_remove_prepare',
+  // D.9 (WI-1200): Networking mutation prepares.
+  'op_start_domain_add_prepare',
+  'op_start_domain_remove_prepare',
+  'op_start_cert_import_prepare',
+  'op_start_firewall_toggle_prepare',
+  'op_start_egress_set_prepare',
   // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the one shared
   // runtime detection of the chosen folder beside the registry's closed
   // choices, and the local manifest preparation holding the reviewed
@@ -604,6 +622,15 @@ export const dataRepoCredsList = (target: string, readId: ReadId) =>
 /** Read one SourceCredential's full status in `apprafter-system` (D.8d, WI-1197). */
 export const dataRepoCredsShow = (target: string, name: string, readId: ReadId) =>
   call<LiveRead<NamedSourceCredential>>('data_repo_creds_show', { target, name, readId });
+/** Read target public IPv4/IPv6 + local Cloudflare-origin posture (`target ip`, D.9 / WI-1200). */
+export const networkIp = (target: string, readId: ReadId) =>
+  call<TargetPublicIpReport>('network_ip', { target, readId });
+/** Read allowed domains, imported certificates, and firewall posture (`target domain list`, D.9 / WI-1200). */
+export const networkDomainsList = (target: string, readId: ReadId) =>
+  call<LiveRead<NetworkingDomainsReport>>('network_domains_list', { target, readId });
+/** Read platform egress profile + Git-managed ownership (`platform egress show`, D.9 / WI-1200). */
+export const networkEgressShow = (target: string, readId: ReadId) =>
+  call<LiveRead<EgressStatus>>('network_egress_show', { target, readId });
 /**
  * The Add form's one target-hints read (D.6, WI-1163), owned by the page's
  * `readId`: the named target is the whole ask, and the typed answer moves back
@@ -785,6 +812,21 @@ export const opStartRepoCredsRotatePrepare = (args: RepoCredsRotateForm, token: 
 /** Prepare removing a SourceCredential and its sealed material (D.8d, WI-1197). */
 export const opStartRepoCredsRemovePrepare = (args: RepoCredsRemoveForm) =>
   call<OpId>('op_start_repo_creds_remove_prepare', { args });
+/** Prepare registering an apex domain on the PlatformStack Gateway (D.9, WI-1200). */
+export const opStartDomainAddPrepare = (args: DomainAddForm) =>
+  call<OpId>('op_start_domain_add_prepare', { args });
+/** Prepare removing a registered domain from the PlatformStack Gateway (D.9, WI-1200). */
+export const opStartDomainRemovePrepare = (args: DomainRemoveForm) =>
+  call<OpId>('op_start_domain_remove_prepare', { args });
+/** Prepare importing or replacing a TLS Secret with zeroized key handling (D.9, WI-1200). */
+export const opStartCertImportPrepare = (args: CertImportForm, certPem: string, keyPem: string) =>
+  call<OpId>('op_start_cert_import_prepare', { args, certPem, keyPem });
+/** Prepare toggling the Cloudflare origin firewall rule set (D.9, WI-1200). */
+export const opStartFirewallTogglePrepare = (args: FirewallToggleForm) =>
+  call<OpId>('op_start_firewall_toggle_prepare', { args });
+/** Prepare updating the platform egress profile (D.9, WI-1200). */
+export const opStartEgressSetPrepare = (args: EgressSetForm) =>
+  call<OpId>('op_start_egress_set_prepare', { args });
 /**
  * The Add wizard's ONE shared runtime detection of the chosen folder beside
  * the shared registry's closed choices (D.6, WI-1089): what the folder's own

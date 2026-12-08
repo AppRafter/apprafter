@@ -248,6 +248,15 @@
     "allow-op-start-repo-creds-add-prepare",
     "allow-op-start-repo-creds-rotate-prepare",
     "allow-op-start-repo-creds-remove-prepare",
+    // D.9 (WI-1200): Networking reads and prepares in the unlocked MAIN window.
+    "allow-network-ip",
+    "allow-network-domains-list",
+    "allow-network-egress-show",
+    "allow-op-start-domain-add-prepare",
+    "allow-op-start-domain-remove-prepare",
+    "allow-op-start-cert-import-prepare",
+    "allow-op-start-firewall-toggle-prepare",
+    "allow-op-start-egress-set-prepare",
     // D.6 (WI-1089): the Add wizard's LOCAL Generate surface in the unlocked
     // MAIN window — the one shared runtime detection of the chosen folder
     // beside the registry's closed choices, and the local manifest

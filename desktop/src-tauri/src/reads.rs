@@ -156,6 +156,12 @@ pub enum ReadKind {
     DataRepoCredsList,
     /// SourceCredential exact name detail in `apprafter-system` (D.8d).
     DataRepoCredsShow { name: String },
+    /// Public IPv4/IPv6 + local Cloudflare-origin posture (D.9).
+    NetworkIp,
+    /// Allowed domains, imported certificates, missing-cert warnings, and firewall posture (D.9).
+    NetworkDomains,
+    /// Platform egress profile + Git-ownership detection via managedFields (D.9).
+    NetworkEgress,
 }
 
 /// One read's typed answer: Core's own report, carried whole — the types the frozen
@@ -221,6 +227,9 @@ pub enum ReadAnswer {
     DataSecretList(Vec<apprafter_core::data::secret::SealedSecretRow>),
     DataRepoCredsList(Vec<apprafter_core::data::repo_creds::SourceCredentialRow>),
     DataRepoCredsShow(apprafter_core::data::repo_creds::NamedSourceCredential),
+    NetworkIp(apprafter_core::networking::TargetPublicIpReport),
+    NetworkDomains(Box<apprafter_core::networking::NetworkingDomainsReport>),
+    NetworkEgress(apprafter_core::networking::EgressStatus),
 }
 
 /// The dispatch seam the read registry runs reads through: one target's read of one
@@ -571,6 +580,31 @@ impl Dispatcher for CoreReads {
                 let lease = self.shared_access(target.name(), cancel)?;
                 apprafter_core::data::repo_creds::show_with(lease.kube(), &name, cancel)
                     .map(ReadAnswer::DataRepoCredsShow)
+                    .map_err(Arc::new)
+            }
+            ReadKind::NetworkIp => {
+                apprafter_core::networking::public_ip_read(&self.ctx, &target, cancel)
+                    .map(ReadAnswer::NetworkIp)
+                    .map_err(Arc::new)
+            }
+            ReadKind::NetworkDomains => {
+                let checked_at = (self.now)();
+                let now = DateTime::from_timestamp_millis(i64::try_from(checked_at).unwrap_or(0))
+                    .unwrap_or_default();
+                let local_cf =
+                    apprafter_core::networking::firewall::local_cloudflare_origin_setting(
+                        &self.ctx, &target,
+                    )
+                    .map_err(Arc::new)?;
+                let lease = self.shared_access(target.name(), cancel)?;
+                apprafter_core::networking::list_with(lease.kube(), local_cf, now, cancel)
+                    .map(|report| ReadAnswer::NetworkDomains(Box::new(report)))
+                    .map_err(Arc::new)
+            }
+            ReadKind::NetworkEgress => {
+                let lease = self.shared_access(target.name(), cancel)?;
+                apprafter_core::networking::show_with(lease.kube(), cancel)
+                    .map(ReadAnswer::NetworkEgress)
                     .map_err(Arc::new)
             }
             // Unreachable: the Add-source inspection (WI-1081) and the Validate

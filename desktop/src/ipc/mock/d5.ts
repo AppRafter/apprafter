@@ -76,6 +76,7 @@ import {
   seedPlanPhases,
 } from './migration-approve';
 import { migrationRejectAnswer, migrationRejectArgsOf } from './migration-reject';
+import { networkingHandlers } from './networking';
 import type { Handler, MockOps, MockRun } from './ops';
 import type { MockStore } from './targets';
 
@@ -3465,6 +3466,27 @@ export function d5Handlers(
         }
         return liveRead(d5, store, args, (_cases, target) => answer(target, name), kind);
       },
+      hasTarget: (target) => routedCasesOf(d5, store, target) !== null,
+      storeRefusal: (target) => storeRefused(store, target),
+      trace: (kind, id) => {
+        d5.trace.push({ kind, id });
+      },
+    }),
+    ...networkingHandlers({
+      engine,
+      live: (args, answer, kind) =>
+        liveRead(
+          d5,
+          store,
+          args,
+          (_cases, target) => ({
+            reach: { status: 'reached' },
+            report: answer(target),
+            at: D5_FIXTURES.at,
+          }),
+          kind,
+        ),
+      readArgs,
       hasTarget: (target) => routedCasesOf(d5, store, target) !== null,
       storeRefusal: (target) => storeRefused(store, target),
       trace: (kind, id) => {

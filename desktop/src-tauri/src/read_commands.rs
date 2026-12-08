@@ -32,6 +32,7 @@ use apprafter_core::data::secret::SealedSecretRow;
 use apprafter_core::data::volume::{NamedSharedVolume, SharedVolumeRow};
 use apprafter_core::error::CoreError;
 use apprafter_core::migration::{MigrationPlanRow, NamedPlan};
+use apprafter_core::networking::{EgressStatus, NetworkingDomainsReport, TargetPublicIpReport};
 use apprafter_core::platform::PlatformReport;
 use apprafter_core::status::StatusReport;
 use apprafter_core::target::{self};
@@ -225,6 +226,9 @@ fn read_proves_contact(answer: &ReadAnswer) -> bool {
         ReadAnswer::DataRepoCredsList(_) => true,
         ReadAnswer::DataRepoCredsShow(NamedSourceCredential::Found { .. }) => true,
         ReadAnswer::DataRepoCredsShow(NamedSourceCredential::Missing) => false,
+        ReadAnswer::NetworkIp(_) => false,
+        ReadAnswer::NetworkDomains(_) => true,
+        ReadAnswer::NetworkEgress(_) => true,
         // The Add-source inspection answers about a LOCAL folder (WI-1081):
         // git children and a cue evaluation over the chosen directory — the
         // cluster is never asked, so it never counts as contacted.
@@ -621,6 +625,69 @@ pub(crate) fn data_repo_creds_show(
         |ans, at| {
             reached_envelope(ans, at, |a| match a {
                 ReadAnswer::DataRepoCredsShow(named) => Some(named),
+                _ => None,
+            })
+        },
+    )
+}
+
+fn network_ip_envelope(answer: ReadOutcome, _at: u64) -> Result<TargetPublicIpReport, UiError> {
+    match answer {
+        Ok(ReadAnswer::NetworkIp(report)) => Ok(report),
+        Ok(_) => Err(internal("the read answered another kind than it ran")),
+        Err(shared) => Err(UiError::from(shared.as_ref())),
+    }
+}
+
+/// Target public IPv4/IPv6 + local Cloudflare-origin posture (`target ip`, D.9 / WI-1200).
+pub(crate) fn network_ip(
+    shell: &Shell,
+    target: String,
+    read_id: ReadId,
+) -> Result<TargetPublicIpReport, UiError> {
+    live_read(
+        shell,
+        &target,
+        ReadKind::NetworkIp,
+        read_id,
+        network_ip_envelope,
+    )
+}
+
+/// Allowed domains, imported certificates, and PlatformStack firewall posture (`target domain list`, D.9 / WI-1200).
+pub(crate) fn network_domains_list(
+    shell: &Shell,
+    target: String,
+    read_id: ReadId,
+) -> Result<LiveRead<NetworkingDomainsReport>, UiError> {
+    live_read(
+        shell,
+        &target,
+        ReadKind::NetworkDomains,
+        read_id,
+        |ans, at| {
+            reached_envelope(ans, at, |a| match a {
+                ReadAnswer::NetworkDomains(report) => Some(*report),
+                _ => None,
+            })
+        },
+    )
+}
+
+/// Platform egress profile + Git-managed ownership detection (`platform egress show`, D.9 / WI-1200).
+pub(crate) fn network_egress_show(
+    shell: &Shell,
+    target: String,
+    read_id: ReadId,
+) -> Result<LiveRead<EgressStatus>, UiError> {
+    live_read(
+        shell,
+        &target,
+        ReadKind::NetworkEgress,
+        read_id,
+        |ans, at| {
+            reached_envelope(ans, at, |a| match a {
+                ReadAnswer::NetworkEgress(status) => Some(status),
                 _ => None,
             })
         },

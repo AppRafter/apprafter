@@ -181,6 +181,32 @@ fn answer_of(kind: ReadKind) -> ReadAnswer {
         ReadKind::DataRepoCredsShow { .. } => ReadAnswer::DataRepoCredsShow(
             apprafter_core::data::repo_creds::NamedSourceCredential::Missing,
         ),
+        ReadKind::NetworkIp => {
+            ReadAnswer::NetworkIp(apprafter_core::networking::TargetPublicIpReport {
+                local_cloudflare_origin: false,
+                state: apprafter_core::networking::TargetPublicIpState::NotProvisioned,
+            })
+        }
+        ReadKind::NetworkDomains => ReadAnswer::NetworkDomains(Box::new(
+            apprafter_core::networking::NetworkingDomainsReport {
+                platform_stack_missing: false,
+                domains: Vec::new(),
+                certs: Vec::new(),
+                missing_certs: Vec::new(),
+                firewall: apprafter_core::networking::FirewallPosture {
+                    local_enabled: false,
+                    cluster_recorded: None,
+                },
+            },
+        )),
+        ReadKind::NetworkEgress => {
+            ReadAnswer::NetworkEgress(apprafter_core::networking::EgressStatus {
+                platform_stack_missing: false,
+                profile: apprafter_core::networking::EgressProfile::Internet,
+                explicit: false,
+                git_managed: false,
+            })
+        }
     }
 }
 

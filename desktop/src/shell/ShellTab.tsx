@@ -5,6 +5,7 @@ import { Activity, type ReactNode } from 'react';
 import { ApprovalsScreenHost } from '../screens/approvals/ApprovalsScreenHost';
 import { AppsScreenHost } from '../screens/apps/AppsScreenHost';
 import { DataScreenHost } from '../screens/data/DataScreenHost';
+import { NetworkingScreenHost } from '../screens/networking/NetworkingScreenHost';
 import { PlannedSection } from '../screens/placeholders/PlannedSection';
 import type { ReadTabPreviewOwner } from '../screens/readTab/ReadTabPreview';
 import { ReadTabView } from '../screens/readTab/ReadTabView';
@@ -103,6 +104,17 @@ export function ShellTab({
                 // D.8 (WI-1194): the real Data screen (Shared databases, Shared volumes,
                 // Secrets, Source credentials), riding the owner's scope, id allocator and cancel path.
                 <DataScreenHost
+                  key={tab.target}
+                  owner={owner}
+                  live={tab.live ?? true}
+                  onLiveChange={(live) => act({ type: 'setLive', key: tab.key, live })}
+                  onOpenTarget={() => act({ type: 'navigate', key: tab.key, section: 'target' })}
+                  onSecurity={onSecurity}
+                  blocked={blocked}
+                />
+              ) : tab.section === 'network' ? (
+                // D.9 (WI-1200): Networking screen (Public IP, Origin firewall, Egress profile, Domains, Certificates).
+                <NetworkingScreenHost
                   key={tab.target}
                   owner={owner}
                   live={tab.live ?? true}

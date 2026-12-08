@@ -3818,3 +3818,137 @@ fn the_authorization_pair_is_refused_from_a_foreign_webview_before_the_gate() {
         }
     }
 }
+
+#[test]
+fn a_locked_app_refuses_networking_commands_before_anything_runs() {
+    let rig = rig(Settings::default());
+    for (cmd, args) in [
+        ("network_ip", json!({ "target": "prod", "readId": 1 })),
+        (
+            "network_domains_list",
+            json!({ "target": "prod", "readId": 2 }),
+        ),
+        (
+            "network_egress_show",
+            json!({ "target": "prod", "readId": 3 }),
+        ),
+        (
+            "op_start_domain_add_prepare",
+            json!({ "args": { "target": "prod", "domain": "apps.example.com", "cert": "cf-tls" } }),
+        ),
+        (
+            "op_start_domain_remove_prepare",
+            json!({ "args": { "target": "prod", "domain": "apps.example.com", "force": false } }),
+        ),
+        (
+            "op_start_cert_import_prepare",
+            json!({ "args": { "target": "prod", "name": "cf-tls", "namespace": "apprafter-system", "replace": false }, "certPem": "CRT", "keyPem": "KEY" }),
+        ),
+        (
+            "op_start_firewall_toggle_prepare",
+            json!({ "args": { "target": "prod", "enable": true } }),
+        ),
+        (
+            "op_start_egress_set_prepare",
+            json!({ "args": { "target": "prod", "profile": "strict" } }),
+        ),
+    ] {
+        match invoke(&rig, cmd, args) {
+            Err(Value::Object(error)) => assert_eq!(error["code"], json!(errors::LOCKED), "{cmd}"),
+            other => panic!("locked {cmd} did not refuse: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn malformed_networking_prepare_invocations_fail_parse_and_start_nothing() {
+    let rig = rig_live_reads(lock_off());
+    for (cmd, args) in [
+        (
+            "op_start_domain_add_prepare",
+            json!({ "args": { "target": "prod", "domain": "apps.example.com", "cert": "cf-tls", "addedBy": "spoof" } }),
+        ),
+        (
+            "op_start_domain_remove_prepare",
+            json!({ "args": { "target": "prod", "domain": "apps.example.com" } }),
+        ),
+        (
+            "op_start_cert_import_prepare",
+            json!({ "args": { "target": "prod", "name": "cf-tls", "namespace": "apprafter-system", "replace": false, "keyPem": "leak" }, "certPem": "CRT", "keyPem": "KEY" }),
+        ),
+        (
+            "op_start_firewall_toggle_prepare",
+            json!({ "args": { "target": "prod", "enable": true, "ips": [] } }),
+        ),
+        (
+            "op_start_egress_set_prepare",
+            json!({ "args": { "target": "prod", "profile": "invalid" } }),
+        ),
+    ] {
+        assert!(
+            matches!(invoke(&rig, cmd, args.clone()), Err(Value::String(_))),
+            "malformed {cmd} should fail parse: {args}"
+        );
+    }
+    assert_eq!(invoke(&rig, "op_list", json!({})).unwrap(), json!([]));
+}
+
+#[test]
+fn networking_commands_are_refused_from_a_foreign_webview() {
+    let rig = rig(lock_off());
+    let foreign = WebviewWindowBuilder::new(&rig._app, "other", WebviewUrl::default())
+        .build()
+        .unwrap();
+    for (cmd, args, cap) in [
+        (
+            "network_ip",
+            json!({ "target": "prod", "readId": 10 }),
+            "allow-network-ip",
+        ),
+        (
+            "network_domains_list",
+            json!({ "target": "prod", "readId": 11 }),
+            "allow-network-domains-list",
+        ),
+        (
+            "network_egress_show",
+            json!({ "target": "prod", "readId": 12 }),
+            "allow-network-egress-show",
+        ),
+        (
+            "op_start_domain_add_prepare",
+            json!({ "args": { "target": "prod", "domain": "apps.example.com", "cert": "cf-tls" } }),
+            "allow-op-start-domain-add-prepare",
+        ),
+        (
+            "op_start_domain_remove_prepare",
+            json!({ "args": { "target": "prod", "domain": "apps.example.com", "force": false } }),
+            "allow-op-start-domain-remove-prepare",
+        ),
+        (
+            "op_start_cert_import_prepare",
+            json!({ "args": { "target": "prod", "name": "cf-tls", "namespace": "apprafter-system", "replace": false }, "certPem": "CRT", "keyPem": "KEY" }),
+            "allow-op-start-cert-import-prepare",
+        ),
+        (
+            "op_start_firewall_toggle_prepare",
+            json!({ "args": { "target": "prod", "enable": true } }),
+            "allow-op-start-firewall-toggle-prepare",
+        ),
+        (
+            "op_start_egress_set_prepare",
+            json!({ "args": { "target": "prod", "profile": "strict" } }),
+            "allow-op-start-egress-set-prepare",
+        ),
+    ] {
+        match invoke_on(&foreign, cmd, args) {
+            Err(Value::String(error)) => {
+                assert!(
+                    error.contains("not allowed on window") && error.contains(cap),
+                    "{cmd}: {error}"
+                );
+            }
+            other => panic!("foreign {cmd} answered: {other:?}"),
+        }
+    }
+}

@@ -16,19 +16,19 @@ test('a planned section has its page title and copy, and names its slice', () =>
 });
 
 test('a command that runs on the CLI’s active target says to switch to the tab’s first', () => {
-  // D.8 mounted the Data screen (WI-1194), so the still-planned Network section
+  // D.9 mounted the Networking screen (WI-1200), so the still-planned Backups section
   // carries the placeholder's contract: the design's sub, the slice's words, the
   // switch-to-this-target hint and the CLI command that does it meanwhile.
-  const { container } = render(<PlannedSection section="network" target="prod-eu" />);
+  const { container } = render(<PlannedSection section="backups" target="prod-eu" />);
   expect(
     screen.getByText(
-      'Public ingress through the platform Gateway — domains, TLS, the origin firewall — and what applications may reach outbound.',
+      'Encrypted off-site snapshots of claims data, platform objects and secrets. A restore replays one onto this or a fresh cluster.',
     ),
   ).toBeDefined();
-  expect(screen.getByRole('heading', { name: 'Networking arrives in D.9.' })).toBeDefined();
+  expect(screen.getByRole('heading', { name: 'Backups arrive in D.11.' })).toBeDefined();
   expect(container.querySelector('.state-text')?.textContent).toBe(
     'Until then the CLI does it, on its active target: run apprafter target use prod-eu first.',
   );
   expect(screen.getByText('apprafter target use prod-eu').tagName).toBe('CODE');
-  expect(container.querySelector('.state-meta')?.textContent).toBe('apprafter target domain list');
+  expect(container.querySelector('.state-meta')?.textContent).toBe('apprafter backup status');
 });

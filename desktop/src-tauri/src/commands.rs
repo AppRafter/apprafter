@@ -27,6 +27,7 @@ use apprafter_core::data::repo_creds::{NamedSourceCredential, SourceCredentialRo
 use apprafter_core::data::secret::SealedSecretRow;
 use apprafter_core::data::volume::{NamedSharedVolume, SharedVolumeRow};
 use apprafter_core::migration::{MigrationPlanRow, NamedPlan};
+use apprafter_core::networking::{EgressStatus, NetworkingDomainsReport, TargetPublicIpReport};
 use apprafter_core::platform::PlatformReport;
 use apprafter_core::session::WhoamiReport;
 use apprafter_core::ssh::{SshKeyCandidate, SshKeyInfo};
@@ -37,14 +38,15 @@ use apprafter_core::top::TopRead;
 use apprafter_core::{SecretString, UiError};
 use apprafter_desktop_ipc::{
     AddSourceRead, AppAddForm, AppInfo, AppRemoveForm, AppRestartForm, AppRollbackForm,
-    AppUnpinForm, CatalogueSourceArg, DbCreateForm, DbRemoveForm, DraftId, InboxId, InboxItem,
-    LiveRead, LocalScaffoldArgs, LocalScaffoldPlanned, LocalScaffoldSuggestions, LockOffPlan,
-    LockOnPlan, LockSectionInfo, LockState, MigrationApproveForm, MigrationRejectForm,
-    NoticePermission, NoticePermissionIntroduction, NoticePermissionOutcome, NotifierInfo, OpEvent,
-    OpId, OpSummary, PlanView, ReadId, RepoCredsAddForm, RepoCredsRemoveForm, RepoCredsRotateForm,
-    SecretRemoveForm, SecretSealForm, Settings, StandaloneScaffoldArgs, StandaloneScaffoldPlanned,
-    Subscribed, SubscriptionId, TargetAddArgs, Theme, TrayInfo, TrayNoticeChoice,
-    TrayNoticeRegistration, VolumeCreateForm, VolumeRemoveForm,
+    AppUnpinForm, CatalogueSourceArg, CertImportForm, DbCreateForm, DbRemoveForm, DomainAddForm,
+    DomainRemoveForm, DraftId, EgressSetForm, FirewallToggleForm, InboxId, InboxItem, LiveRead,
+    LocalScaffoldArgs, LocalScaffoldPlanned, LocalScaffoldSuggestions, LockOffPlan, LockOnPlan,
+    LockSectionInfo, LockState, MigrationApproveForm, MigrationRejectForm, NoticePermission,
+    NoticePermissionIntroduction, NoticePermissionOutcome, NotifierInfo, OpEvent, OpId, OpSummary,
+    PlanView, ReadId, RepoCredsAddForm, RepoCredsRemoveForm, RepoCredsRotateForm, SecretRemoveForm,
+    SecretSealForm, Settings, StandaloneScaffoldArgs, StandaloneScaffoldPlanned, Subscribed,
+    SubscriptionId, TargetAddArgs, Theme, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration,
+    VolumeCreateForm, VolumeRemoveForm,
 };
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Runtime, State, Webview, WebviewWindow};
@@ -814,6 +816,45 @@ pub async fn data_repo_creds_show(
     .await
 }
 
+/// Target public IPv4/IPv6 + local Cloudflare-origin posture (`target ip`, D.9 / WI-1200).
+#[tauri::command]
+pub async fn network_ip(
+    shell: ShellState<'_>,
+    target: String,
+    read_id: ReadId,
+) -> Result<TargetPublicIpReport, UiError> {
+    on_shell_ui(&shell, move |shell| {
+        read_commands::network_ip(shell, target, read_id)
+    })
+    .await
+}
+
+/// Allowed domains, imported certificates, and firewall posture (`target domain list`, D.9 / WI-1200).
+#[tauri::command]
+pub async fn network_domains_list(
+    shell: ShellState<'_>,
+    target: String,
+    read_id: ReadId,
+) -> Result<LiveRead<NetworkingDomainsReport>, UiError> {
+    on_shell_ui(&shell, move |shell| {
+        read_commands::network_domains_list(shell, target, read_id)
+    })
+    .await
+}
+
+/// Platform egress profile + Git-ownership detection (`platform egress show`, D.9 / WI-1200).
+#[tauri::command]
+pub async fn network_egress_show(
+    shell: ShellState<'_>,
+    target: String,
+    read_id: ReadId,
+) -> Result<LiveRead<EgressStatus>, UiError> {
+    on_shell_ui(&shell, move |shell| {
+        read_commands::network_egress_show(shell, target, read_id)
+    })
+    .await
+}
+
 /// The Add wizard's one local source inspection (D.6, WI-1081), owned by the
 /// page's `readId`: the chosen folder and its optional remote select the read,
 /// the two halves move back separately (Git beside manifest; an unrunnable
@@ -1272,6 +1313,56 @@ pub fn op_start_repo_creds_remove_prepare(
     args: RepoCredsRemoveForm,
 ) -> Result<OpId, UiError> {
     target_ops::start_repo_creds_remove_prepare(&shell, args)
+}
+
+/// Prepare apex domain registration in PlatformStack (`target domain add`, D.9 / WI-1200).
+#[tauri::command]
+pub fn op_start_domain_add_prepare(
+    shell: ShellState<'_>,
+    args: DomainAddForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_domain_add_prepare(&shell, args)
+}
+
+/// Prepare apex domain removal in PlatformStack (`target domain remove`, D.9 / WI-1200).
+#[tauri::command]
+pub fn op_start_domain_remove_prepare(
+    shell: ShellState<'_>,
+    args: DomainRemoveForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_domain_remove_prepare(&shell, args)
+}
+
+/// Prepare TLS certificate import (`target cert import`, D.9 / WI-1200) with zeroized key handling.
+#[tauri::command]
+pub fn op_start_cert_import_prepare(
+    shell: ShellState<'_>,
+    args: CertImportForm,
+    cert_pem: String,
+    key_pem: String,
+) -> Result<OpId, UiError> {
+    let cert_pem = Zeroizing::new(cert_pem);
+    let key_pem = Zeroizing::new(key_pem);
+    let input = target_ops::ZeroizedCertImportInput::from((args, cert_pem, key_pem));
+    target_ops::start_cert_import_prepare(&shell, input)
+}
+
+/// Prepare Cloudflare origin firewall toggle (`target firewall cloudflare-origin`, D.9 / WI-1200).
+#[tauri::command]
+pub fn op_start_firewall_toggle_prepare(
+    shell: ShellState<'_>,
+    args: FirewallToggleForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_firewall_toggle_prepare(&shell, args)
+}
+
+/// Prepare platform egress profile update (`platform egress set`, D.9 / WI-1200).
+#[tauri::command]
+pub fn op_start_egress_set_prepare(
+    shell: ShellState<'_>,
+    args: EgressSetForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_egress_set_prepare(&shell, args)
 }
 
 // D.6 (WI-1089): the Add wizard's LOCAL Generate surface. Both are ASYNC and

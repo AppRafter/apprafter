@@ -97,7 +97,7 @@ export const SECTIONS: readonly SectionInfo[] = [
       'Public ingress through the platform Gateway — domains, TLS, the origin firewall — and what applications may reach outbound.',
     leaf: 'target domain list',
     slice: 'D.9',
-    planned: 'Networking arrives in D.9.',
+    screen: true,
   },
   {
     id: 'platform',

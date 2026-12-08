@@ -2002,6 +2002,9 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         commands::data_secret_list,
         commands::data_repo_creds_list,
         commands::data_repo_creds_show,
+        commands::network_ip,
+        commands::network_domains_list,
+        commands::network_egress_show,
         // D.6 (WI-1081): the Add wizard's one local source inspection — the
         // chosen folder (and its optional remote) riding the arguments, the
         // same dispatch reservation and registry interest as the reads beside
@@ -2082,6 +2085,11 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         commands::op_start_repo_creds_add_prepare,
         commands::op_start_repo_creds_rotate_prepare,
         commands::op_start_repo_creds_remove_prepare,
+        commands::op_start_domain_add_prepare,
+        commands::op_start_domain_remove_prepare,
+        commands::op_start_cert_import_prepare,
+        commands::op_start_firewall_toggle_prepare,
+        commands::op_start_egress_set_prepare,
         // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the one
         // shared runtime detection beside the registry's closed choices, and
         // the local manifest preparation holding the reviewed Generate plan
@@ -2348,7 +2356,7 @@ struct ScaffoldPrepareArgs {
 /// cannot admit the old request under a new stamp. The lock's refusal has priority
 /// over the captured fence verdict; malformed arguments never own an id.
 fn admit_command(cell: &ShellCell, command: &str, payload: &InvokeBody) -> Result<(), UiError> {
-    const RESERVED: [&str; 20] = [
+    const RESERVED: [&str; 23] = [
         "cluster_status",
         "cluster_top",
         "platform_show",
@@ -2366,6 +2374,9 @@ fn admit_command(cell: &ShellCell, command: &str, payload: &InvokeBody) -> Resul
         "data_secret_list",
         "data_repo_creds_list",
         "data_repo_creds_show",
+        "network_ip",
+        "network_domains_list",
+        "network_egress_show",
         "add_source_inspect",
         "app_validate",
         "add_scaffold_suggest",

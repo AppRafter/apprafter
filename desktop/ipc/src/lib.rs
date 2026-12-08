@@ -20,6 +20,7 @@ mod data_volume;
 mod lock;
 mod migration_approve;
 mod migration_reject;
+mod networking;
 mod notice_permission;
 mod notifier;
 mod ops;
@@ -63,6 +64,11 @@ pub use data_volume::{
 pub use lock::{LockOffPlan, LockOnPlan, LockReason, LockSectionInfo, LockState, LOCK_CHANGED};
 pub use migration_approve::{MigrationApproveForm, MigrationApprovePrepared};
 pub use migration_reject::{MigrationRejectForm, MigrationRejectPrepared};
+pub use networking::{
+    CertImportForm, CertImportPrepared, DomainAddForm, DomainAddPrepared, DomainRemoveForm,
+    DomainRemovePrepared, EgressSetForm, EgressSetPrepared, FirewallToggleForm,
+    FirewallTogglePrepared,
+};
 pub use notice_permission::{
     NoticePermission, NoticePermissionIntroduction, NoticePermissionOutcome,
 };
