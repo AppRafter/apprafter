@@ -354,26 +354,28 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > grid, persistent active-forward strip with modal **Open…** configuration, and four underline tabs
 > (`Overview & Pods`, `Resources`, dark terminal `Logs` viewer, and `History & Siblings` with direct
 > rollback prefill); live kind re-walk of this refreshed UI and multi-OS packaging remain pending.
-> Each Target tab's **Approvals** section (in progress, read-only so far) lists every
-> MigrationPlan in every namespace and every phase in a Master-Detail split pane (grouped into
-> awaiting approval vs resolved) — choosing a row opens that exact namespace+name's own plan
-> detail inline in the right pane without extra navigation. The page writes nothing: there is no
-> approve and no reject anywhere in it. For a
-> plan still waiting for a decision, the page shows what its own carried scope
-> (`spec.scope.type`, never the namespace) makes of a reject, quoting the admission
-> webhook's rule verbatim as guidance rather than as any server answer: an
-> application-scope plan cannot be rejected anywhere (the webhook refuses the rejected
-> phase on every path, [ADR 0027](adr/0027-migrationplan-unification.md)) — the alternative is to revert the reviewed change in
-> the application repo and let the Application reconciler supersede the plan; a
-> SourceCredential-scope plan is not an application plan — its rule ([ADR 0039](adr/0039-source-credential.md)) is to
-> re-widen the credential's coverage in its spec and let the SourceCredential reconciler
-> supersede it, and the scope is approve-only; a platform-scope plan's approve and reject
-> both stay with the CLI; a plan whose object names no scope gets no scope-specific words
-> and no reject action; and a decided plan is not told to revert as if it were still
-> actionable. Approve from the window — the OS-protected decision gesture — is not
-> delivered yet. Mounted-screen and wire-trace regressions cover the scope-specific
-> guidance and that only reads ride the IPC, including a plan inside `apprafter-system`
-> and coinciding plan names.
+> Each Target tab's **Approvals** section (`D.7` complete and verified on Linux) lists every
+> `MigrationPlan` across every namespace and phase (`migration list`) in a Master-Detail split
+> pane grouped into awaiting approval vs. resolved — choosing a row opens that exact
+> `namespace`/`name`'s complete plan detail inline without cross-namespace or name-only
+> fallback. Pending plans expose **Approve…** (`migration approve`) with a fresh native-held
+> detail review (highlighting any drift since opening) and mandatory OS confirmation gesture
+> (`gesture: 'os'`), sending a single conditional `status` subresource merge patch pinned to
+> the reviewed `metadata.uid` and `metadata.resourceVersion` and never claiming controller
+> execution on receipt. **Reject…** (`migration reject`) is exposed strictly for
+> `pending-approval` plans whose own `spec.scope.type === 'platform'` (never inferred from
+> `apprafter-system` namespace alone), using the same OS confirmation gesture and conditional
+> `status` write. Non-platform plans send zero writes for reject and display the admission
+> webhook rules verbatim as guidance keyed strictly on `spec.scope.type`: application-scope
+> plans point to reverting the Git change so the `Application` reconciler supersedes the plan
+> ([ADR 0027](adr/0027-migrationplan-unification.md)); `SourceCredential`-scope plans point to
+> re-widening credential coverage in the spec and are approve-only
+> ([ADR 0039](adr/0039-source-credential.md)); unnamed scopes expose no reject action and decided
+> plans show no actionable revert step. Server denials (`403` Forbidden, `409` Conflict) and
+> ambiguous (`unknown`) responses never retry and offer **Check status** for a single read-only
+> inspection. Verified via CLI/core/IPC/Rust/React unit tests plus isolated real Linux WebView
+> journeys against loopback fake Kubernetes APIs and `test-build` OS confirmation (macOS and
+> Windows builds/packages remain deferred).
 > Each Target page also has a Notifications switch backed by its saved native preference;
 > native handler and mounted Shell tests cover saving and reading it back. Each target's pulse
 > is shown natively too: a status dot on the target's card and beside its tab, plus a badge

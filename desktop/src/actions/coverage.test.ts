@@ -198,23 +198,26 @@ test('all Application leaves have actions while the D.6 kind walk is open', () =
   }
 });
 
-/** D.7's three migration leaves (list, approve, platform reject) are all covered while D.7 walk closes. */
-test('migration list, approve, and reject are covered D.7 leaves', () => {
-  expect({
-    action: entries['migration list']?.action,
-    slice: entries['migration list']?.slice,
-    status: entries['migration list']?.status ?? null,
-  }).toEqual({ action: 'migration.list', slice: 'D.7', status: null });
-  expect({
-    action: entries['migration approve']?.action,
-    slice: entries['migration approve']?.slice,
-    status: entries['migration approve']?.status ?? null,
-  }).toEqual({ action: 'migration.approve', slice: 'D.7', status: null });
-  expect({
-    action: entries['migration reject']?.action,
-    slice: entries['migration reject']?.slice,
-    status: entries['migration reject']?.status ?? null,
-  }).toEqual({ action: 'migration.reject', slice: 'D.7', status: null });
+/** D.7 is closed and its three migration leaves (list, approve, platform reject) are covered actions. */
+const D7_LEAVES = [
+  ['migration list', 'migration.list'],
+  ['migration approve', 'migration.approve'],
+  ['migration reject', 'migration.reject'],
+] as const;
+
+test('D.7 is closed and all migration leaves are covered actions', () => {
+  expect(CLOSED_SLICES).toContain('D.7');
+  expect(leaves.filter((leaf) => leaf.startsWith('migration ')).sort()).toEqual(
+    D7_LEAVES.map(([leaf]) => leaf).sort(),
+  );
+  for (const [leaf, id] of D7_LEAVES) {
+    expect({
+      leaf,
+      action: entries[leaf]?.action,
+      slice: entries[leaf]?.slice,
+      status: entries[leaf]?.status ?? null,
+    }).toEqual({ leaf, action: id, slice: 'D.7', status: null });
+  }
 });
 
 test('the fixed markers stay what the spec decided', () => {

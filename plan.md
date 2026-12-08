@@ -7931,18 +7931,9 @@ D.4b — слоты ОС, управление слотами, смена клю
 > 🏁 SR: трек D
 
 - [x] **D.6** app — 11 команд, логи и port-forward как Session, мастер добавления. **L.**
-- [ ] **D.7** approvals — `migration *`, полный план, OS-жест; app-scope reject — путь git revert;
-      SourceCredential — re-widen coverage в spec (ADR 0039, не app). **В работе:** читающий срез
-      принят (WI-1180 — список всех планов/фаз/namespace и полный план ровно того адреса, что в
-      строке списка, read-only); no-write скоуп-гайденс в detail принят (WI-1187 — что делать
-      вместо reject, по `spec.scope.type` самого объекта, не по namespace: цитата правила
-      admission webhook'а дословно как guidance, не как ответ сервера; app → revert изменения в
-      репо приложения + Application reconciler supersede (ADR 0027); SourceCredential → re-widen
-      coverage в spec + SourceCredential reconciler supersede, approve-only; platform → approve
-      и reject остаются в CLI; scope не назван → никаких скоуп-слов и никакого reject-action;
-      решённый план → не «отменяемый», без actionable-шага; ни одной write-команды и Git-вызова,
-      имена/адреса точные — проверено mounted-экранами и trace IPC). Ещё не завершено: нативный
-      OS-approve, platform reject из окна, Linux walk. **M.**
+- [x] **D.7** approvals — `migration *`, полный план, OS-жест; app-scope reject — путь git revert;
+      SourceCredential — re-widen coverage в spec (ADR 0039, не app). **Закрыто (2026-12-08,
+      WI-1183 / WI-435)** на Linux (`M`).
 - [ ] **D.8** data — `db`, `volume`, `secret` (seal = все ключи), `repo creds`. **L.**
 - [ ] **D.9** networking — `target ip` / `cert` / `domain` / `firewall`, `platform egress`. **M.**
 - [ ] **D.10** platform — `upgrade` (включая re-check), `freeze` / `unfreeze` / `rescue` /
@@ -8073,6 +8064,26 @@ D.4b — слоты ОС, управление слотами, смена клю
 > до-парити сборки и на кандидата не переносится. **На момент закрытия D.6** D.7 была готова
 > к старту и не начата (её «в работе»-состояние ниже — позже этой записи); ручная приёмка
 > D.5 (WI-433) — отдельный пункт.
+>
+> ✅ **D.7 ЗАКРЫТО 2026-12-08 (WI-1183, родитель WI-435).** Реализованы и приняты на Linux все
+> три команды `migration *`: `migration list` (WI-1180 — список всех namespace и фаз в
+> Master-Detail интерфейсе с чтением карточки ровно по адресу `namespace/name` и ре-дизайном
+> split-pane), zero-write подсказки по `spec.scope.type` (WI-1187 — дословные правила admission
+> webhook'а для `application` по ADR 0027 и `sourcecredential` по ADR 0039, без привязки к
+> namespace), OS-подтверждённый `migration approve` (`WI-1185`/`WI-1186`/`WI-1181` → `5eba880c`,
+> `318f3dda`) и OS-подтверждённый `migration reject` строго для `platform`-скоупа (`WI-1182` →
+> `4143a958`) с условным `status` merge-patch (`uid` + `resourceVersion`), честной обработкой
+> `403`/`409`/`unknown` и однократным перечитыванием **Check status** без повторов записи.
+> В реальном Linux WebView под `nix develop .#desktop` пройдены:
+> `d7-approvals-journey.mjs` (`15/15`, exit `0`: список из 5 планов с одноимёнными `shop/shop-1`
+> и `other/shop-1`, `approve` с OS-подтверждением и условным PATCH `status.phase=approved`,
+> `apprafter-system/app-in-system` без `Reject…` по ADR 0027, `other/shop-1` без `Reject…` по
+> ADR 0039, `platform-upgrade` `reject` с OS-подтверждением и условным PATCH `status.phase=rejected`,
+> отказ `403` на `platform-denied` без повторов), `approval-journey.mjs` (`56/56`, exit `0`,
+> `WI-1188` → `45a5e54e`) и `approval-journey-locked.mjs` (`51/51`, exit `0`). `'D.7'` закрыта в
+> `CLOSED_SLICES`. **Ограничения проверки:** прогоны WebView выполнены в изолированном loopback
+> fake-Kubernetes API с `test-build` эмуляцией OS-подтверждения (без реальных кластеров, host
+> PAM и пользовательских хранилищ); macOS и Windows отложены по решению владельца.
 >
 > **UI/UX редизайн Этап 3a (2026-12-07, `WI-1190`, ветка `feat/desktop-d5-integration`):**
 > перевёрстаны экраны D.6 (`Applications`) и read-only D.7 (`Approvals`) поверх существующей
