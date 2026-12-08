@@ -377,6 +377,22 @@ describe('each function sends its command with camelCase arguments', () => {
         },
       },
     ],
+    opStartMigrationRejectPrepare: [
+      () =>
+        api.opStartMigrationRejectPrepare({
+          target: 'prod-eu',
+          namespace: 'apprafter-system',
+          name: 'platform-bump',
+        }),
+      'op_start_migration_reject_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          namespace: 'apprafter-system',
+          name: 'platform-bump',
+        },
+      },
+    ],
     addScaffoldSuggest: [
       () => api.addScaffoldSuggest('/picked/landing', 307),
       'add_scaffold_suggest',

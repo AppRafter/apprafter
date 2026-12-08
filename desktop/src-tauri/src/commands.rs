@@ -35,10 +35,10 @@ use apprafter_desktop_ipc::{
     AddSourceRead, AppAddForm, AppInfo, AppRemoveForm, AppRestartForm, AppRollbackForm,
     AppUnpinForm, CatalogueSourceArg, DraftId, InboxId, InboxItem, LiveRead, LocalScaffoldArgs,
     LocalScaffoldPlanned, LocalScaffoldSuggestions, LockOffPlan, LockOnPlan, LockSectionInfo,
-    LockState, MigrationApproveForm, NoticePermission, NoticePermissionIntroduction,
-    NoticePermissionOutcome, NotifierInfo, OpEvent, OpId, OpSummary, PlanView, ReadId, Settings,
-    StandaloneScaffoldArgs, StandaloneScaffoldPlanned, Subscribed, SubscriptionId, TargetAddArgs,
-    Theme, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration,
+    LockState, MigrationApproveForm, MigrationRejectForm, NoticePermission,
+    NoticePermissionIntroduction, NoticePermissionOutcome, NotifierInfo, OpEvent, OpId, OpSummary,
+    PlanView, ReadId, Settings, StandaloneScaffoldArgs, StandaloneScaffoldPlanned, Subscribed,
+    SubscriptionId, TargetAddArgs, Theme, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration,
 };
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Runtime, State, Webview, WebviewWindow};
@@ -1070,6 +1070,18 @@ pub fn op_start_migration_approve_prepare(
     args: MigrationApproveForm,
 ) -> Result<OpId, UiError> {
     target_ops::start_migration_approve_prepare(&shell, args)
+}
+
+/// Prepare a platform-scope MigrationPlan rejection review on the named target
+/// (D.7, WI-1182); requires `spec.scope.type == "platform"` and `status.phase ==
+/// "pending-approval"`, holds a bounded plan with OS gesture confirmation, and
+/// refuses non-platform scopes (`UnsupportedScope`) with nothing held runnable.
+#[tauri::command]
+pub fn op_start_migration_reject_prepare(
+    shell: ShellState<'_>,
+    args: MigrationRejectForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_migration_reject_prepare(&shell, args)
 }
 
 // D.6 (WI-1089): the Add wizard's LOCAL Generate surface. Both are ASYNC and

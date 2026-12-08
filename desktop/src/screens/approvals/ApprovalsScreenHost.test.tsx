@@ -24,6 +24,7 @@ import type { WindowVisibility } from '../../ipc/generated/WindowVisibility';
 import { sessionScope } from '../../ipc/lifecycle';
 import { installMockIpc } from '../../ipc/mock';
 import { mockD5 } from '../../ipc/mock/d5';
+import { migrationPlanKey } from '../../ipc/mock/migration-approve';
 import { resetOperations } from '../../ipc/operations';
 import { resetWindowVisibility, startWindowVisibility } from '../../state/windowVisibility';
 import { renderScreen } from '../../test/screens';
@@ -352,5 +353,51 @@ describe('the Approvals host navigation (D.7, WI-1180)', () => {
     await until('other detail loads', () => count('migration_plan') >= 3);
     await settleIpc();
     expect(screen.getByRole('button', { name: 'Approve…' })).toBeDefined();
+    expect(screen.queryByRole('button', { name: 'Reject…' }) === null).toBe(true);
+  });
+
+  test('clicking Reject… on a pending platform-scope plan prepares the held review, confirms via OS gesture, and Check status refreshes to rejected (WI-1182)', async () => {
+    mockD5().planPhases.set(
+      migrationPlanKey('prod-eu', 'apprafter-system', 'platform-bump'),
+      'pending-approval',
+    );
+    mountHost('prod-eu');
+    await setVisible(true);
+    const user = userEvent.setup();
+    await until('the list read rides the host', () => count('migration_plans') >= 1);
+    await settleIpc();
+
+    const list = await screen.findByRole('navigation', { name: 'Migration plans' });
+    await user.click(within(list).getByRole('button', { name: 'apprafter-system/platform-bump' }));
+    await until('the platform detail loads', () => count('migration_plan') === 1);
+    await settleIpc();
+
+    expect(screen.getByRole('button', { name: 'Approve…' })).toBeDefined();
+    await user.click(screen.getByRole('button', { name: 'Reject…' }));
+    const dialog = await screen.findByRole('dialog', {
+      name: "Reject migration plan 'platform-bump' in 'apprafter-system'",
+    });
+    expect(within(dialog).getByText('cilium')).toBeDefined();
+    expect(within(dialog).getByText('sha256:plat123')).toBeDefined();
+
+    await user.click(within(dialog).getByRole('button', { name: 'Reject plan' }));
+    expect(
+      (await screen.findAllByText(/status\.phase = rejected accepted by the apiserver/)).length,
+    ).toBeGreaterThanOrEqual(1);
+    expect(count('op_start_migration_reject_prepare')).toBe(1);
+    expect(count('op_execute')).toBe(1);
+
+    await user.click(screen.getByRole('button', { name: 'Check status' }));
+    await settleIpc();
+    await until(
+      'refreshed detail reports rejected',
+      () =>
+        (within(list)
+          .getByRole('button', { name: 'apprafter-system/platform-bump' })
+          .textContent?.includes('rejected') ??
+          false) &&
+        screen.queryByRole('button', { name: 'Reject…' }) === null,
+    );
+    expect(screen.queryByRole('button', { name: 'Approve…' }) === null).toBe(true);
   });
 });

@@ -350,9 +350,17 @@ describe('Approve button wiring on interactive hosts (WI-1186)', () => {
     }
   });
 
-  test('interactive Approve mode preserves WI-1187 verbatim reject rules for app and SourceCredential scopes', () => {
+  test('interactive host preserves WI-1187 verbatim reject rules and hides Reject… for app, SourceCredential, and unnamed scopes — even in apprafter-system', () => {
     const onApprove = mock();
-    const appMount = renderDetail(readOf(found(FULL_DETAIL)), { onApprove });
+    const onReject = mock();
+    const appInSystem: MigrationPlanDetail = {
+      ...FULL_DETAIL,
+      namespace: 'apprafter-system',
+      name: 'app-in-system',
+    };
+    const appMount = renderDetail(readOf(found(appInSystem)), { onApprove, onReject });
+    expect(appMount.getByRole('button', { name: 'Approve…' })).toBeTruthy();
+    expect(appMount.queryByRole('button', { name: 'Reject…' }) === null).toBe(true);
     expect(appMount.getByText(APPLICATION_REJECT_RULE)).toBeTruthy();
     expect(appMount.getByText(/Pending plans can be approved here/)).toBeTruthy();
     appMount.unmount();
@@ -361,6 +369,7 @@ describe('Approve button wiring on interactive hosts (WI-1186)', () => {
       readOf(
         found({
           ...FULL_DETAIL,
+          namespace: 'apprafter-system',
           scope: {
             scopeType: 'sourcecredential',
             application: null,
@@ -369,10 +378,73 @@ describe('Approve button wiring on interactive hosts (WI-1186)', () => {
           },
         }),
       ),
-      { onApprove },
+      { onApprove, onReject },
     );
+    expect(credMount.queryByRole('button', { name: 'Reject…' }) === null).toBe(true);
     expect(credMount.getByText(SOURCECREDENTIAL_REJECT_RULE)).toBeTruthy();
     credMount.unmount();
+
+    const unnamedMount = renderDetail(
+      readOf(
+        found({
+          ...FULL_DETAIL,
+          namespace: 'apprafter-system',
+          scope: {
+            scopeType: null,
+            application: null,
+            components: [],
+            sourceCredential: null,
+          },
+        }),
+      ),
+      { onApprove, onReject },
+    );
+    expect(unnamedMount.queryByRole('button', { name: 'Reject…' }) === null).toBe(true);
+    unnamedMount.unmount();
+  });
+
+  test('Reject… renders ONLY when onReject is provided, phase is pending-approval, AND spec.scope.type is platform (WI-1182)', () => {
+    const onApprove = mock();
+    const onReject = mock();
+    const platformPending: MigrationPlanDetail = {
+      ...FULL_DETAIL,
+      namespace: 'apprafter-system',
+      name: 'platform-bump',
+      scope: {
+        scopeType: 'platform',
+        application: null,
+        components: ['cilium', 'cert-manager'],
+        sourceCredential: null,
+      },
+    };
+    const pendingMount = renderDetail(readOf(found(platformPending)), { onApprove, onReject });
+    const rejectBtn = pendingMount.getByRole('button', { name: 'Reject…' });
+    fireEvent.click(rejectBtn);
+    expect(onReject).toHaveBeenCalledTimes(1);
+    expect(onReject).toHaveBeenCalledWith(platformPending);
+    expect(
+      pendingMount.getByText(
+        /Pending platform plans can be approved or rejected here with an OS confirmation/,
+      ),
+    ).toBeTruthy();
+    pendingMount.unmount();
+
+    const nullPhase = renderDetail(readOf(found({ ...platformPending, phase: null })), {
+      onApprove,
+      onReject,
+    });
+    expect(nullPhase.queryByRole('button', { name: 'Reject…' }) === null).toBe(true);
+    nullPhase.unmount();
+
+    for (const phase of ['approved', 'rejected', 'completed']) {
+      const m = renderDetail(readOf(found({ ...platformPending, phase })), { onApprove, onReject });
+      expect(m.queryByRole('button', { name: 'Reject…' }) === null).toBe(true);
+      m.unmount();
+    }
+
+    const readOnly = renderDetail(readOf(found(platformPending)));
+    expect(readOnly.queryByRole('button', { name: 'Reject…' }) === null).toBe(true);
+    readOnly.unmount();
   });
 });
 

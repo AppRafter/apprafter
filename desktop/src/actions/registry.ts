@@ -47,10 +47,11 @@ export const ACTION_IDS = [
   'app.unpin',
   'app.validate',
   'app.scaffold',
-  // D.7: the Approvals tab's MigrationPlans list (WI-1180) and reviewed native approval
-  // (WI-1186, OS gesture required). Reject stays CLI-only for platform scope (WI-1182).
+  // D.7: the Approvals tab's MigrationPlans list (WI-1180), reviewed native approval
+  // (WI-1186, OS gesture required), and platform-scope native rejection (WI-1182, OS gesture).
   'migration.list',
   'migration.approve',
+  'migration.reject',
 ] as const;
 
 export type ActionId = (typeof ACTION_IDS)[number];
@@ -119,6 +120,7 @@ export const ACTION_COMMANDS: { readonly [K in ActionId]: ApiCommand } = {
   // prepare (D.7, WI-1185/WI-1186, confirmed via OS gesture).
   'migration.list': 'migration_plans',
   'migration.approve': 'op_start_migration_approve_prepare',
+  'migration.reject': 'op_start_migration_reject_prepare',
 };
 
 /**

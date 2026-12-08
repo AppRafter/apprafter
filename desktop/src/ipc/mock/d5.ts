@@ -74,6 +74,7 @@ import {
   migrationPlanKey,
   seedPlanPhases,
 } from './migration-approve';
+import { migrationRejectAnswer, migrationRejectArgsOf } from './migration-reject';
 import type { Handler, MockOps, MockRun } from './ops';
 import type { MockStore } from './targets';
 
@@ -159,7 +160,8 @@ export interface MockD5 {
       | 'app-restart-start'
       | 'app-rollback-start'
       | 'app-unpin-start'
-      | 'migration-approve-start';
+      | 'migration-approve-start'
+      | 'migration-reject-start';
     id: string;
   }[];
   /** Which read kinds wait for the harness instead of answering on their macrotask. */
@@ -1275,6 +1277,108 @@ const planAnswerFor = (
           field: 'replicas',
           classification: 'breaking',
           severity: 2,
+          from: 2,
+          to: 0,
+        },
+      ],
+      planSteps: [],
+      approvers: [],
+    };
+    return { plan: 'found', detail };
+  }
+  if (
+    namespace === 'apprafter-system' &&
+    ((name === 'platform-bump' &&
+      (currentPhase === 'pending-approval' || currentPhase === 'rejected')) ||
+      name === 'platform-pending')
+  ) {
+    const phase = currentPhase === undefined ? 'pending-approval' : currentPhase;
+    const detail: MigrationPlanDetail = {
+      namespace: 'apprafter-system',
+      name,
+      created: '2026-10-16T09:30:00Z',
+      phase,
+      approvedAt: null,
+      approvedBy: null,
+      scope: {
+        scopeType: 'platform',
+        application: null,
+        components: ['cilium', 'cert-manager'],
+        sourceCredential: null,
+      },
+      trigger: {
+        triggerType: 'platform-upgrade',
+        field: 'spec.version',
+        from: '0.2.1',
+        to: '0.2.2',
+        approvedSpecHash: 'sha256:plat123',
+      },
+      risks: {
+        classification: 'requires-restart',
+        classifications: ['requires-restart'],
+        estimatedDowntime: '1m',
+        dataVolume: null,
+        reversible: true,
+        requiresFullBackup: false,
+      },
+      changes: [
+        {
+          changeType: 'version-bump',
+          field: 'spec.version',
+          classification: 'requires-restart',
+          severity: 2,
+          from: '0.2.1',
+          to: '0.2.2',
+        },
+      ],
+      planSteps: [
+        {
+          step: 1,
+          action: 'Drain node and roll platform components',
+          estimatedDuration: '2m',
+          reversible: true,
+        },
+      ],
+      approvers: [],
+    };
+    return { plan: 'found', detail };
+  }
+  if (namespace === 'apprafter-system' && name === 'app-in-system') {
+    const phase = currentPhase === undefined ? 'pending-approval' : currentPhase;
+    const detail: MigrationPlanDetail = {
+      namespace: 'apprafter-system',
+      name: 'app-in-system',
+      created: '2026-10-16T09:45:00Z',
+      phase,
+      approvedAt: null,
+      approvedBy: null,
+      scope: {
+        scopeType: 'application',
+        application: { name: 'shop', namespace: 'shop', environment: 'prod' },
+        components: [],
+        sourceCredential: null,
+      },
+      trigger: {
+        triggerType: 'destructive-field',
+        field: 'replicas',
+        from: 2,
+        to: 0,
+        approvedSpecHash: 'sha256:appsys123',
+      },
+      risks: {
+        classification: 'breaking',
+        classifications: ['breaking'],
+        estimatedDowntime: null,
+        dataVolume: null,
+        reversible: false,
+        requiresFullBackup: false,
+      },
+      changes: [
+        {
+          changeType: 'scale-to-zero',
+          field: 'replicas',
+          classification: 'breaking',
+          severity: 3,
           from: 2,
           to: 0,
         },
@@ -3220,6 +3324,44 @@ export function d5Handlers(
         },
       );
       const opId = engine.startRead(`Approve migration plan · ${form.name}`, form.target, {
+        end: () => {
+          if (answer.prepare !== 'ready') {
+            return { result: answer as unknown as JsonValue };
+          }
+          const plan = engine.registerPlan(
+            answer.review,
+            { end: () => answer.run() as unknown as { result: JsonValue } },
+            'os',
+          );
+          return {
+            result: { prepare: 'ready', detail: answer.detail, plan } as unknown as JsonValue,
+          };
+        },
+      });
+      return traced(opId);
+    },
+    op_start_migration_reject_prepare: (args) => {
+      const parsed = migrationRejectArgsOf(args);
+      if ('invalid' in parsed) return Promise.reject(parsed.invalid);
+      const form = parsed.args;
+      const traced = (opId: number) => {
+        d5.trace.push({ kind: 'migration-reject-start', id: String(opId) });
+        return Promise.resolve(opId);
+      };
+      if (routedCasesOf(d5, store, form.target) === null) {
+        const opId = engine.startRead(`Reject migration plan · ${form.name}`, form.target, {
+          end: () => ({ error: storeRefused(store, form.target) }),
+        });
+        return traced(opId);
+      }
+      const answer = migrationRejectAnswer(
+        form,
+        (target, namespace, name) => planAnswerFor(target, namespace, name, d5.planPhases),
+        (target, namespace, name) => {
+          d5.planPhases.set(migrationPlanKey(target, namespace, name), 'rejected');
+        },
+      );
+      const opId = engine.startRead(`Reject migration plan · ${form.name}`, form.target, {
         end: () => {
           if (answer.prepare !== 'ready') {
             return { result: answer as unknown as JsonValue };

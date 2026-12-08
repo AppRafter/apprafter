@@ -97,11 +97,18 @@ pub fn read_with(kube: &dyn Kube, cancel: &CancellationToken) -> CoreResult<Pend
 /// the confirmed guarded execute beside this module's reads. Its public
 /// types re-export here, beside the module's own read types.
 mod approve;
+/// The confirmed platform-scope rejection flow (D.7, WI-1182): the read-only
+/// prepare (refusing non-platform scopes) and confirmed guarded execute.
+mod reject;
 
 pub use approve::execute::{
     MigrationApprovalFact, MigrationApproveExecuted, NoMigrationApprovalExecution,
 };
 pub use approve::{ApprovePlanPayload, ApprovePrepared, NoMigrationApproval};
+pub use reject::execute::{
+    MigrationRejectExecuted, MigrationRejectionFact, NoMigrationRejectionExecution,
+};
+pub use reject::{NoMigrationRejection, RejectPlanPayload, RejectPrepared};
 
 /// The string at `pointer` in `object`, when it is one.
 fn text(object: &Value, pointer: &str) -> Option<String> {

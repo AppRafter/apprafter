@@ -228,6 +228,10 @@
     // spec, phase, hash, identity, patch or subresource permission is
     // granted here, only this one app command.
     "allow-op-start-migration-approve-prepare",
+    // D.7 (WI-1182): platform-scope MigrationPlan rejection prepare on the unlocked
+    // MAIN window; requires `spec.scope.type == "platform"`, asks the OS gesture
+    // via `op_execute`, and grants no direct patch permission.
+    "allow-op-start-migration-reject-prepare",
     // D.6 (WI-1089): the Add wizard's LOCAL Generate surface in the unlocked
     // MAIN window — the one shared runtime detection of the chosen folder
     // beside the registry's closed choices, and the local manifest

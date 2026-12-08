@@ -194,7 +194,7 @@ action = "migration.list"
 slice = "D.7"
 
 [leaf."migration reject"]
-status = "planned"
+action = "migration.reject"
 slice = "D.7"
 
 [leaf."node prep"]

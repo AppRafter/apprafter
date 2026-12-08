@@ -57,7 +57,7 @@ use serde_json::Value;
 use super::rollback::{
     body_bytes, reviewed_identity, reviewed_namespace, verdict_of, WriteVerdict,
 };
-use super::{Finished, Kube, KubeErrorKind, KubectlKube};
+use super::{Kube, KubeErrorKind, KubectlKube};
 use crate::cancel::CancellationToken;
 use crate::error::CoreResult;
 
@@ -65,6 +65,10 @@ use crate::error::CoreResult;
 /// exactly as the CLI's own approve names it
 /// (`platform-cli`'s `migration approve` body).
 pub const PHASE_APPROVED: &str = "approved";
+
+/// The phase a rejected platform plan carries — the ONE field the reject
+/// transport writes, matching `platform-cli`'s `migration reject` body.
+pub const PHASE_REJECTED: &str = "rejected";
 
 /// The ONE resource this transport writes — the MigrationPlan CRD, pinned
 /// here: no caller argument can aim the write at another kind.
@@ -128,22 +132,35 @@ pub enum KubeApprovalPatched {
     Unknown,
 }
 
-/// The MigrationPlan approval write seam (WI-1185): the ONLY write a
-/// confirmed approve executor may ask — the one guarded status-subresource
-/// patch [`KubectlKube`] owns, inverted behind a trait so the orchestration
-/// can be tested over a recording substitute without growing a second
-/// transport. The only shipping implementation is [`KubectlKube`]; nothing
-/// here widens what may be asked (arbitrary resources, phases, bodies, a
-/// reject, a retry stay impossible). It extends [`Kube`] because the
-/// confirmed execute also READS: the reviewed approval is freshly
-/// re-verified through the plain reads before the write, and a lost write
-/// reply is answered by ONE exact readback — never a re-send.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "patch", rename_all = "snake_case")]
+pub enum KubeRejectionPatched {
+    /// kubectl exited 0: the apiserver accepted the guarded status patch,
+    /// carrying the just-reverified uid and resourceVersion. The rejection is
+    /// RECORDED; the controller's rollback execution runs separately.
+    Recorded,
+    /// The apiserver's definitive 409 — the patch's identity guards refused:
+    /// the plan no longer carries the reviewed uid and resourceVersion.
+    Conflict,
+    /// The apiserver refused BEFORE any commit (401, 403, 404, 422 Invalid
+    /// such as the admission webhook refusing external status writes): the
+    /// classified kind alone — no raw stderr. Nothing was patched.
+    Refused {
+        /// The classified kind.
+        kind: KubeErrorKind,
+    },
+    /// No definitive server verdict: whether the rejection landed is NOT
+    /// known. Truthfully ambiguous, never retried.
+    Unknown,
+}
+
+/// The MigrationPlan write seam (WI-1185/WI-1182): the ONLY writes confirmed
+/// approve/reject executors may ask — guarded status-subresource patches
+/// [`KubectlKube`] owns, inverted behind a trait so orchestration can be
+/// tested over a recording substitute without growing a second transport.
+/// The only shipping implementation is [`KubectlKube`].
 pub trait KubeMigrationWrite: Kube {
-    /// Send the ONE guarded approval status patch to the named MigrationPlan
-    /// — [`KubectlKube::patch_plan_approval`]'s contract, unchanged. The
-    /// `approved` phase arrives through this transport's own body plus the
-    /// identity guards; the caller holds uid/resourceVersion from the read
-    /// it JUST re-verified.
+    /// Send the ONE guarded approval status patch to the named MigrationPlan.
     fn patch_plan_approval(
         &self,
         name: &str,
@@ -152,6 +169,17 @@ pub trait KubeMigrationWrite: Kube {
         resource_version: &str,
         cancel: &CancellationToken,
     ) -> CoreResult<KubeApprovalPatched>;
+
+    /// Send the ONE guarded rejection status patch to the named platform-scope
+    /// MigrationPlan (`status.phase = "rejected"` with uid + resourceVersion).
+    fn patch_plan_rejection(
+        &self,
+        name: &str,
+        namespace: &str,
+        uid: &str,
+        resource_version: &str,
+        cancel: &CancellationToken,
+    ) -> CoreResult<KubeRejectionPatched>;
 }
 
 impl KubeMigrationWrite for KubectlKube {
@@ -165,22 +193,47 @@ impl KubeMigrationWrite for KubectlKube {
     ) -> CoreResult<KubeApprovalPatched> {
         KubectlKube::patch_plan_approval(self, name, namespace, uid, resource_version, cancel)
     }
+
+    fn patch_plan_rejection(
+        &self,
+        name: &str,
+        namespace: &str,
+        uid: &str,
+        resource_version: &str,
+        cancel: &CancellationToken,
+    ) -> CoreResult<KubeRejectionPatched> {
+        KubectlKube::patch_plan_rejection(self, name, namespace, uid, resource_version, cancel)
+    }
 }
 
 impl KubectlKube {
+    fn patch_plan_status(
+        &self,
+        name: &str,
+        namespace: &str,
+        uid: &str,
+        resource_version: &str,
+        phase: &str,
+        cancel: &CancellationToken,
+    ) -> CoreResult<WriteVerdict> {
+        cancel.check()?;
+        let (name, uid, resource_version) = reviewed_identity(name, uid, resource_version)?;
+        let namespace = reviewed_namespace(namespace)?;
+        let body = status_patch_body(phase, uid, resource_version);
+        let bytes = body_bytes(&body)?;
+        match self.run_write(
+            &bytes,
+            |patch| plan_approval_patch_args(name, namespace, patch),
+            cancel,
+        )? {
+            Some(out) => Ok(verdict_of(&out)),
+            None => Ok(WriteVerdict::Unknown),
+        }
+    }
+
     /// The guarded approval patch (WI-1185): ONE merge patch of the status
-    /// subresource whose body is exactly `{"status":{"phase":"approved"}}`
-    /// plus the just-reverified identity as `metadata.uid` and
-    /// `metadata.resourceVersion` (the fields an update-shaped write checks:
-    /// a mismatched resourceVersion is the definitive conflict, a uid that
-    /// no longer matches refuses with it) — so a same-named replacement or a
-    /// post-review rewrite is refused on the wire, never approved. The name,
-    /// namespace, uid and resourceVersion are held to the Kubernetes
-    /// object-name / nonempty-opaque rules BEFORE anything is built or
-    /// spawned: a refused shape is a typed `Err` that proves nothing ran.
-    /// `Ok` is the apiserver's verdict or the honest
-    /// [`KubeApprovalPatched::Unknown`]; a guard conflict is the definitive
-    /// [`KubeApprovalPatched::Conflict`] — never a fallback.
+    /// subresource whose body is `{"status":{"phase":"approved"}}` plus
+    /// `metadata.uid` and `metadata.resourceVersion`.
     pub fn patch_plan_approval(
         &self,
         name: &str,
@@ -189,45 +242,60 @@ impl KubectlKube {
         resource_version: &str,
         cancel: &CancellationToken,
     ) -> CoreResult<KubeApprovalPatched> {
-        cancel.check()?;
-        let (name, uid, resource_version) = reviewed_identity(name, uid, resource_version)?;
-        let namespace = reviewed_namespace(namespace)?;
-        let body = approval_patch_body(uid, resource_version);
-        let bytes = body_bytes(&body)?;
-        match self.run_write(
-            &bytes,
-            |patch| plan_approval_patch_args(name, namespace, patch),
+        let verdict = self.patch_plan_status(
+            name,
+            namespace,
+            uid,
+            resource_version,
+            PHASE_APPROVED,
             cancel,
-        )? {
-            Some(out) => Ok(approved_of(&out)),
-            None => Ok(KubeApprovalPatched::Unknown),
-        }
+        )?;
+        Ok(match verdict {
+            WriteVerdict::Accepted => KubeApprovalPatched::Recorded,
+            WriteVerdict::Conflict => KubeApprovalPatched::Conflict,
+            WriteVerdict::Refused { kind } => KubeApprovalPatched::Refused { kind },
+            WriteVerdict::Unknown => KubeApprovalPatched::Unknown,
+        })
+    }
+
+    /// The guarded platform-scope rejection patch (WI-1182): ONE merge patch
+    /// of the status subresource whose body is `{"status":{"phase":"rejected"}}`
+    /// plus `metadata.uid` and `metadata.resourceVersion`.
+    pub fn patch_plan_rejection(
+        &self,
+        name: &str,
+        namespace: &str,
+        uid: &str,
+        resource_version: &str,
+        cancel: &CancellationToken,
+    ) -> CoreResult<KubeRejectionPatched> {
+        let verdict = self.patch_plan_status(
+            name,
+            namespace,
+            uid,
+            resource_version,
+            PHASE_REJECTED,
+            cancel,
+        )?;
+        Ok(match verdict {
+            WriteVerdict::Accepted => KubeRejectionPatched::Recorded,
+            WriteVerdict::Conflict => KubeRejectionPatched::Conflict,
+            WriteVerdict::Refused { kind } => KubeRejectionPatched::Refused { kind },
+            WriteVerdict::Unknown => KubeRejectionPatched::Unknown,
+        })
     }
 }
 
-/// The approval patch's document (WI-1185): ONLY the phase write and the
-/// identity guards. The guards are system-managed fields no field manager
-/// tracks ownership of, and the status subresource persists only `status` —
-/// so the patch changes ONLY `status.phase`, and stamps no controller field
-/// (approve attribution stays the managed track's).
-fn approval_patch_body(uid: &str, resource_version: &str) -> Value {
+/// The guarded status patch document: ONLY `status.phase` plus the two
+/// identity guards (`metadata.uid` and `metadata.resourceVersion`).
+fn status_patch_body(phase: &str, uid: &str, resource_version: &str) -> Value {
     serde_json::json!({
-        "status": { "phase": PHASE_APPROVED },
+        "status": { "phase": phase },
         "metadata": {
             "uid": uid,
             "resourceVersion": resource_version,
         },
     })
-}
-
-/// What a finished approval patch answered (WI-1185), one classification.
-fn approved_of(out: &Finished) -> KubeApprovalPatched {
-    match verdict_of(out) {
-        WriteVerdict::Accepted => KubeApprovalPatched::Recorded,
-        WriteVerdict::Conflict => KubeApprovalPatched::Conflict,
-        WriteVerdict::Refused { kind } => KubeApprovalPatched::Refused { kind },
-        WriteVerdict::Unknown => KubeApprovalPatched::Unknown,
-    }
 }
 
 #[cfg(test)]
@@ -439,5 +507,118 @@ mod tests {
             !r.bin.join("argv").exists(),
             "nothing ran: the fake was never invoked"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_rejection_patch_sends_its_exact_argv_and_guarded_body() {
+        let r = rig(Duration::from_secs(1));
+        fake_kubectl(&r.bin, DUMP_ARGV_AND_COPY_BODY);
+        let kube = r.kube();
+        match kube.patch_plan_rejection(
+            "platform-bump",
+            "apprafter-system",
+            UID,
+            RV,
+            &CancellationToken::new(),
+        ) {
+            Ok(KubeRejectionPatched::Recorded) => {}
+            other => panic!("expected Recorded, got {other:?}"),
+        }
+        let lines: Vec<String> = std::fs::read_to_string(r.bin.join("argv"))
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        let (before, marker) = lines.split_at(lines.len() - 2);
+        assert_eq!(marker, ["--cache-dir", r.marker().as_str()]);
+        assert_eq!(
+            before,
+            [
+                "--kubeconfig",
+                r.kubeconfig().as_str(),
+                "--request-timeout=1s",
+                "patch",
+                "migrationplan.apprafter.io",
+                "platform-bump",
+                "-n",
+                "apprafter-system",
+                "--subresource=status",
+                "--type=merge",
+                "--patch-file",
+                before[11].as_str(),
+            ]
+        );
+        assert!(!std::path::Path::new(&before[11]).exists());
+        let body: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(r.bin.join("body")).unwrap()).unwrap();
+        assert_eq!(body.as_object().unwrap().len(), 2, "{body}");
+        assert_eq!(
+            body["metadata"],
+            json!({ "uid": UID, "resourceVersion": RV })
+        );
+        assert_eq!(body["status"], json!({ "phase": PHASE_REJECTED }));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rejection_verdicts_classify_without_leaking_stderr_and_refuse_malformed_identity() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let cases = [
+            (
+                "Error from server (Conflict): Operation cannot be fulfilled",
+                KubeRejectionPatched::Conflict,
+            ),
+            (
+                "Error from server (Forbidden): secret-raw-token-should-not-leak",
+                KubeRejectionPatched::Refused {
+                    kind: crate::kube::KubeErrorKind::Forbidden,
+                },
+            ),
+            (
+                "error: EOF reading apiserver stream",
+                KubeRejectionPatched::Unknown,
+            ),
+        ];
+        for (stderr, want) in cases {
+            let r = rig(Duration::from_secs(1));
+            fake_kubectl(&r.bin, "");
+            let bin = r.bin.join("kubectl");
+            let body = format!(
+                "#!/bin/sh\ncase \"$1\" in __probe) exit 0;; esac\nprintf '%s\\n' \"{stderr}\" >&2\nexit 1\n"
+            );
+            std::fs::write(&bin, body).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let kube = r.kube();
+            let got = kube
+                .patch_plan_rejection(
+                    "platform-bump",
+                    "apprafter-system",
+                    UID,
+                    RV,
+                    &CancellationToken::new(),
+                )
+                .unwrap();
+            assert_eq!(got, want, "{stderr}");
+        }
+
+        let r = rig(Duration::from_secs(1));
+        fake_kubectl(&r.bin, DUMP_ARGV_AND_COPY_BODY);
+        let err = r
+            .kube()
+            .patch_plan_rejection(
+                "Bad_Name",
+                "apprafter-system",
+                UID,
+                RV,
+                &CancellationToken::new(),
+            )
+            .expect_err("malformed name must fail before spawn");
+        assert!(
+            err.to_string().contains("refused before dispatch"),
+            "{err:?}"
+        );
+        assert!(!r.bin.join("argv").exists());
     }
 }

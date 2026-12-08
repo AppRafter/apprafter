@@ -80,6 +80,13 @@ export interface PlanDetailScreenProps {
    */
   readonly onApprove?: ((detail: FoundPlanDetail) => void) | undefined;
   readonly approveDisabled?: boolean | undefined;
+  /**
+   * Optional platform-scope rejection starter (D.7, WI-1182): exposed only by the
+   * interactive host and rendered STRICTLY for pending-approval plans whose own
+   * `spec.scope.type === 'platform'` (never by namespace alone).
+   */
+  readonly onReject?: ((detail: FoundPlanDetail) => void) | undefined;
+  readonly rejectDisabled?: boolean | undefined;
   /** A header action slot the host injects; absent, it invents no Live state. */
   readonly liveControl?: ReactNode;
   /** Render compactly inside the Master-Detail split pane without repeating page chrome. */
@@ -246,7 +253,15 @@ export function ChangesTable({ changes }: { changes: PlanChange[] }): ReactNode 
 }
 
 /** The found plan's body: identity, scope, trigger, risks, the whole change set, steps. */
-function PlanBody({ detail, canApprove }: { detail: FoundPlanDetail; canApprove: boolean }) {
+function PlanBody({
+  detail,
+  canApprove,
+  canReject,
+}: {
+  detail: FoundPlanDetail;
+  canApprove: boolean;
+  canReject: boolean;
+}) {
   const app = detail.scope.application;
   const credential = detail.scope.sourceCredential;
   const phaseWords = detail.phase ?? 'none recorded yet — the plan is waiting';
@@ -336,7 +351,12 @@ function PlanBody({ detail, canApprove }: { detail: FoundPlanDetail; canApprove:
         </div>
       </Card>
 
-      <InsteadOfReject standing={standing} detail={detail} canApprove={canApprove} />
+      <InsteadOfReject
+        standing={standing}
+        detail={detail}
+        canApprove={canApprove}
+        canReject={canReject}
+      />
 
       <Card
         title="Changes"
@@ -454,7 +474,7 @@ function PlanBody({ detail, canApprove }: { detail: FoundPlanDetail; canApprove:
       </Card>
 
       <p className="approvals-footer-note" style={{ margin: 0 }} role="note">
-        {readNoteWords(standing, canApprove)}
+        {readNoteWords(standing, canApprove, canReject)}
       </p>
     </div>
   );
@@ -469,10 +489,12 @@ function InsteadOfReject({
   standing,
   detail,
   canApprove,
+  canReject,
 }: {
   standing: RejectStanding;
   detail: FoundPlanDetail;
   canApprove: boolean;
+  canReject: boolean;
 }): ReactNode {
   if (standing.kind === 'decided') {
     return (
@@ -490,7 +512,13 @@ function InsteadOfReject({
       <section style={{ display: 'grid', gap: 6 }}>
         <h2 style={{ margin: 0, fontSize: 16 }}>Rejection for a platform-scope plan</h2>
         <p style={{ margin: 0 }} role="note">
-          {canApprove ? (
+          {canReject && canApprove ? (
+            <>
+              This plan waits for a decision and targets <code>platform</code> scope: it can be
+              approved or rejected above via OS confirmation (the admission webhook or RBAC still
+              governs external status writes).
+            </>
+          ) : canApprove ? (
             <>
               This plan waits for a decision, and reject is not refused for platform scope: reject
               stays with the CLI (<code>apprafter migration reject …</code>). Pending plans can be
@@ -585,10 +613,16 @@ function InsteadOfReject({
   );
 }
 
-function readNoteWords(standing: RejectStanding, canApprove: boolean): ReactNode {
-  if (canApprove) {
+function readNoteWords(
+  standing: RejectStanding,
+  canApprove: boolean,
+  canReject: boolean,
+): ReactNode {
+  if (canApprove || canReject) {
     if (standing.kind === 'platform') {
-      return 'Pending platform plans can be approved here with an OS confirmation; reject stays with the CLI (`apprafter migration reject …`).';
+      return canReject
+        ? 'Pending platform plans can be approved or rejected here with an OS confirmation (webhook writer rules and RBAC still apply).'
+        : 'Pending platform plans can be approved here with an OS confirmation; reject stays with the CLI (`apprafter migration reject …`).';
     }
     if (standing.kind === 'application') {
       return 'Pending plans can be approved here with an OS confirmation; an application-scope plan cannot be rejected anywhere — its rule above says what to do instead.';
@@ -706,11 +740,26 @@ function Body(props: PlanDetailScreenProps) {
       />
     );
   }
-  return <PlanBody detail={value.report.detail} canApprove={props.onApprove !== undefined} />;
+  return (
+    <PlanBody
+      detail={value.report.detail}
+      canApprove={props.onApprove !== undefined}
+      canReject={props.onReject !== undefined}
+    />
+  );
 }
 
 export function PlanDetailScreen(props: PlanDetailScreenProps): ReactNode {
-  const { liveControl, embedded = false, onApprove, approveDisabled = false, read } = props;
+  const {
+    liveControl,
+    embedded = false,
+    onApprove,
+    approveDisabled = false,
+    onReject,
+    rejectDisabled = false,
+    read,
+  } = props;
+  const interactive = onApprove !== undefined || onReject !== undefined;
   const foundDetail =
     read.status === 'ready' &&
     read.value.reach.status === 'reached' &&
@@ -724,6 +773,15 @@ export function PlanDetailScreen(props: PlanDetailScreenProps): ReactNode {
         Approve…
       </Button>
     ) : null;
+  const rejectButton =
+    onReject !== undefined &&
+    foundDetail !== null &&
+    foundDetail.phase === PENDING_APPROVAL &&
+    foundDetail.scope.scopeType === 'platform' ? (
+      <Button variant="danger" disabled={rejectDisabled} onClick={() => onReject(foundDetail)}>
+        Reject…
+      </Button>
+    ) : null;
   if (embedded) {
     return (
       <div className="approvals-detail-pane">
@@ -731,13 +789,14 @@ export function PlanDetailScreen(props: PlanDetailScreenProps): ReactNode {
           <div>
             <h2 className="approvals-detail-title">{`${props.namespace}/${props.name}`}</h2>
             <p className="page-sub" style={{ margin: '2px 0 0' }}>
-              {onApprove !== undefined
+              {interactive
                 ? `MigrationPlan details on ${props.target}.`
                 : `MigrationPlan details on ${props.target} — read only.`}
             </p>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             {approveButton}
+            {rejectButton}
             {liveControl}
           </div>
         </div>
@@ -751,7 +810,7 @@ export function PlanDetailScreen(props: PlanDetailScreenProps): ReactNode {
         title={`${props.namespace}/${props.name}`}
         size={22}
         sub={
-          onApprove !== undefined
+          interactive
             ? `The MigrationPlan's own facts, as ${props.target}'s cluster carries them.`
             : `The MigrationPlan's own facts, as ${props.target}'s cluster carries them — read only.`
         }
@@ -761,6 +820,7 @@ export function PlanDetailScreen(props: PlanDetailScreenProps): ReactNode {
               Back to the list
             </Button>
             {approveButton}
+            {rejectButton}
             {liveControl}
           </>
         }

@@ -29,6 +29,7 @@ import type { LockSectionInfo } from './generated/LockSectionInfo';
 import type { LockState } from './generated/LockState';
 import type { MigrationApproveForm } from './generated/MigrationApproveForm';
 import type { MigrationPlanRow } from './generated/MigrationPlanRow';
+import type { MigrationRejectForm } from './generated/MigrationRejectForm';
 import type { NamedPlan } from './generated/NamedPlan';
 import type { NamedRegistration } from './generated/NamedRegistration';
 import type { NoticePermission } from './generated/NoticePermission';
@@ -178,6 +179,9 @@ export const API_COMMANDS = [
   // and a ready answer holds a bounded plan whose gesture is `'os'`, confirmed
   // once by opExecute.
   'op_start_migration_approve_prepare',
+  // D.7 (WI-1182): platform-scope MigrationPlan rejection prepare — refuses
+  // non-platform scopes natively and asks OS confirmation before writing.
+  'op_start_migration_reject_prepare',
   // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the one shared
   // runtime detection of the chosen folder beside the registry's closed
   // choices, and the local manifest preparation holding the reviewed
@@ -685,6 +689,14 @@ export const opStartAppUnpinPrepare = (args: AppUnpinForm) =>
  */
 export const opStartMigrationApprovePrepare = (args: MigrationApproveForm) =>
   call<OpId>('op_start_migration_approve_prepare', { args });
+/**
+ * Prepare the platform-scope MigrationPlan rejection review on one selected target
+ * and exact `namespace`/`name` (D.7, WI-1182): refuses non-platform scopes natively
+ * (`unsupported_scope`), holds a `ready` review only for pending `platform` plans,
+ * and asks the OS gesture on `opExecute`.
+ */
+export const opStartMigrationRejectPrepare = (args: MigrationRejectForm) =>
+  call<OpId>('op_start_migration_reject_prepare', { args });
 /**
  * The Add wizard's ONE shared runtime detection of the chosen folder beside
  * the shared registry's closed choices (D.6, WI-1089): what the folder's own

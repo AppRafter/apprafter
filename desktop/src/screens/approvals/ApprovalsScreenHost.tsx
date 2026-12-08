@@ -60,6 +60,7 @@ import { useTargetFlows } from '../flows';
 import type { ReadTabPreviewOwner } from '../readTab/ReadTabPreview';
 import { ApprovalsQueue, ApprovalsScreen } from './ApprovalsScreen';
 import { MigrationApproveFlow } from './MigrationApproveFlow';
+import { MigrationRejectFlow } from './MigrationRejectFlow';
 import { PlanDetailScreen } from './PlanDetailScreen';
 
 /** What the gates answer while the OS has said nothing: closed, and never a claimed fact. */
@@ -251,6 +252,8 @@ function PlanView({
   onBack,
   onApprove,
   approveDisabled,
+  onReject,
+  rejectDisabled,
   embedded = false,
 }: {
   facts: SectionFacts;
@@ -258,6 +261,8 @@ function PlanView({
   onBack: () => void;
   onApprove: (namespace: string, name: string, detail: MigrationPlanDetail) => void;
   approveDisabled: boolean;
+  onReject: (namespace: string, name: string, detail: MigrationPlanDetail) => void;
+  rejectDisabled: boolean;
   embedded?: boolean;
 }): ReactNode {
   const { owner } = facts;
@@ -291,6 +296,8 @@ function PlanView({
       onBack={onBack}
       onApprove={(detail) => onApprove(open.namespace, open.name, detail)}
       approveDisabled={approveDisabled}
+      onReject={(detail) => onReject(open.namespace, open.name, detail)}
+      rejectDisabled={rejectDisabled}
       liveControl={chrome.controls}
       embedded={embedded}
     />
@@ -441,6 +448,7 @@ export function ApprovalsScreenHost({
   // switch, and the drill-in's identity is the row's own namespace+name, never a re-search.
   const [open, setOpen] = useState<OpenPlan | null>(null);
   const [approveAsk, setApproveAsk] = useState<ApproveAsk | null>(null);
+  const [rejectAsk, setRejectAsk] = useState<ApproveAsk | null>(null);
   const nextApproveSeq = useRef(0);
 
   const refreshApprovalReads = useCallback(
@@ -521,11 +529,18 @@ export function ApprovalsScreenHost({
             embedded
             facts={facts}
             open={open}
-            approveDisabled={blocked || closed || approveAsk !== null}
+            approveDisabled={blocked || closed || approveAsk !== null || rejectAsk !== null}
             onApprove={(namespace, name, detail) => {
               runCommand(() => {
                 nextApproveSeq.current += 1;
                 setApproveAsk({ namespace, name, detail, seq: nextApproveSeq.current });
+              });
+            }}
+            rejectDisabled={blocked || closed || approveAsk !== null || rejectAsk !== null}
+            onReject={(namespace, name, detail) => {
+              runCommand(() => {
+                nextApproveSeq.current += 1;
+                setRejectAsk({ namespace, name, detail, seq: nextApproveSeq.current });
               });
             }}
             onBack={() => {
@@ -536,7 +551,7 @@ export function ApprovalsScreenHost({
       </div>
       {approveAsk !== null && !closed && !blocked && (
         <MigrationApproveFlow
-          key={approveAsk.seq}
+          key={`approve-${approveAsk.seq}`}
           target={owner.target}
           namespace={approveAsk.namespace}
           name={approveAsk.name}
@@ -546,6 +561,20 @@ export function ApprovalsScreenHost({
             refreshApprovalReads(approveAsk.namespace, approveAsk.name);
           }}
           onClose={() => setApproveAsk(null)}
+        />
+      )}
+      {rejectAsk !== null && !closed && !blocked && (
+        <MigrationRejectFlow
+          key={`reject-${rejectAsk.seq}`}
+          target={owner.target}
+          namespace={rejectAsk.namespace}
+          name={rejectAsk.name}
+          viewedDetail={rejectAsk.detail}
+          onRan={() => refreshApprovalReads(rejectAsk.namespace, rejectAsk.name)}
+          onCheckStatus={() => {
+            refreshApprovalReads(rejectAsk.namespace, rejectAsk.name);
+          }}
+          onClose={() => setRejectAsk(null)}
         />
       )}
     </div>

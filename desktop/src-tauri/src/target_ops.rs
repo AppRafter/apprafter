@@ -122,6 +122,8 @@ pub use app_unpin::start_app_unpin_prepare;
 // (`migration_approve`).
 mod migration_approve;
 pub use migration_approve::start_migration_approve_prepare;
+mod migration_reject;
+pub use migration_reject::start_migration_reject_prepare;
 
 /// A report as the page receives it. A derived `Serialize` with string keys cannot fail; if it
 /// ever did, the panic is the operation's `internal` error.

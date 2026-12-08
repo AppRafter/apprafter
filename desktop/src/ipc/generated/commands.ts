@@ -53,6 +53,7 @@ export const COMMANDS = [
   'op_start_doctor',
   'op_start_machine_catalogue',
   'op_start_migration_approve_prepare',
+  'op_start_migration_reject_prepare',
   'op_start_node_status',
   'op_start_region_latencies',
   'op_start_verify_token',

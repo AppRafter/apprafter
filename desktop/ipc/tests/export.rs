@@ -72,8 +72,9 @@ use apprafter_core::machine::{
     DeprecationView, MachineCatalogue, MachineOfferView, RegionLatency, RegionView,
 };
 use apprafter_core::migration::{
-    MigrationApprovalFact, MigrationApproveExecuted, MigrationPlanRow, NamedPlan,
-    NoMigrationApproval, NoMigrationApprovalExecution,
+    MigrationApprovalFact, MigrationApproveExecuted, MigrationPlanRow, MigrationRejectExecuted,
+    MigrationRejectionFact, NamedPlan, NoMigrationApproval, NoMigrationApprovalExecution,
+    NoMigrationRejection, NoMigrationRejectionExecution,
 };
 use apprafter_core::node::NodeStatus;
 use apprafter_core::platform::PlatformReport;
@@ -104,15 +105,16 @@ use apprafter_desktop_ipc::{
     LocalScaffoldArgs, LocalScaffoldConfidence, LocalScaffoldDetection, LocalScaffoldPlanned,
     LocalScaffoldRefusal, LocalScaffoldRuntimeChoice, LocalScaffoldSuggestions, LockOffPlan,
     LockOnPlan, LockReason, LockSectionInfo, LockState, MigrationApproveForm,
-    MigrationApprovePrepared, Navigate, NavigationSection, NoticePermission,
-    NoticePermissionIntroduction, NoticePermissionOutcome, NotifierInfo, NotifierState, OpEvent,
-    OpId, OpState, OpSummary, Os, OutputStream, PlanView, Quitting, ReadId, Refresh, SecretsInfo,
-    SessionEvents, Settings, StandaloneScaffoldArgs, StandaloneScaffoldIntent,
-    StandaloneScaffoldPlanned, StandaloneScaffoldRefusal, Subscribed, SubscriptionId,
-    TargetAddArgs, TargetPulse, Theme, TokenVerified, TrayCapability, TrayCloseNotice, TrayInfo,
-    TrayNoticeChoice, TrayNoticeRegistration, UiError, UnavailableReason, WindowVisibility,
-    ALLOWED_WHILE_LOCKED, COMMANDS, INBOX_CHANGED, LOCK_CHANGED, NAVIGATE, PULSE_CHANGED, QUITTING,
-    STORE_CHANGED, TRAY_CHANGED, WINDOW_VISIBILITY,
+    MigrationApprovePrepared, MigrationRejectForm, MigrationRejectPrepared, Navigate,
+    NavigationSection, NoticePermission, NoticePermissionIntroduction, NoticePermissionOutcome,
+    NotifierInfo, NotifierState, OpEvent, OpId, OpState, OpSummary, Os, OutputStream, PlanView,
+    Quitting, ReadId, Refresh, SecretsInfo, SessionEvents, Settings, StandaloneScaffoldArgs,
+    StandaloneScaffoldIntent, StandaloneScaffoldPlanned, StandaloneScaffoldRefusal, Subscribed,
+    SubscriptionId, TargetAddArgs, TargetPulse, Theme, TokenVerified, TrayCapability,
+    TrayCloseNotice, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration, UiError,
+    UnavailableReason, WindowVisibility, ALLOWED_WHILE_LOCKED, COMMANDS, INBOX_CHANGED,
+    LOCK_CHANGED, NAVIGATE, PULSE_CHANGED, QUITTING, STORE_CHANGED, TRAY_CHANGED,
+    WINDOW_VISIBILITY,
 };
 use cli_core::Tier;
 use ts_rs::TS;
@@ -260,7 +262,8 @@ fn preview_d5_bindings_manifest() {
     // The Add form's one target-hints read (WI-1163) adds one more
     // unlocked-only command — 77 / 13. The MigrationPlan approval's
     // prepare (WI-1185) adds one more unlocked-only command — 78 / 13.
-    assert_eq!(COMMANDS.len(), 78);
+    // The platform-scope rejection prepare (WI-1182) adds one more — 79 / 13.
+    assert_eq!(COMMANDS.len(), 79);
     assert_eq!(ALLOWED_WHILE_LOCKED.len(), 13);
     assert!(COMMANDS.contains(&"app_list") && !ALLOWED_WHILE_LOCKED.contains(&"app_list"));
     assert!(COMMANDS.contains(&"app_status") && !ALLOWED_WHILE_LOCKED.contains(&"app_status"));
@@ -310,6 +313,12 @@ fn preview_d5_bindings_manifest() {
     assert!(
         COMMANDS.contains(&"op_start_migration_approve_prepare")
             && !ALLOWED_WHILE_LOCKED.contains(&"op_start_migration_approve_prepare")
+    );
+    // The platform-scope MigrationPlan rejection's prepare (WI-1182): unlocked-only,
+    // OS-confirmed via op_execute, never allowed while locked.
+    assert!(
+        COMMANDS.contains(&"op_start_migration_reject_prepare")
+            && !ALLOWED_WHILE_LOCKED.contains(&"op_start_migration_reject_prepare")
     );
     // The Add wizard's LOCAL Generate surface (WI-1089): both unlocked-only,
     // like every command beside them.
@@ -468,6 +477,12 @@ fn preview_d5_bindings_manifest() {
         "MigrationApproveExecuted.ts",
         "MigrationApprovalFact.ts",
         "NoMigrationApprovalExecution.ts",
+        "MigrationRejectForm.ts",
+        "MigrationRejectPrepared.ts",
+        "NoMigrationRejection.ts",
+        "MigrationRejectExecuted.ts",
+        "MigrationRejectionFact.ts",
+        "NoMigrationRejectionExecution.ts",
         // WI-1089: the Add wizard's LOCAL Generate wire — the request, the
         // suggestions DTO and its closure, the held ready answer and its
         // typed refusals over the CORE's own review/refusal types, and the
@@ -1131,13 +1146,8 @@ fn export_tray_commands_selective() {
 
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only. The approval
-    // prepare's one command (WI-1185) rode the same rule: unlocked-only.
-    assert_eq!(COMMANDS.len(), 78, "{COMMANDS:?}");
-    assert_eq!(
-        rendered_set,
-        COMMANDS.iter().map(|command| command.to_string()).collect(),
-        "commands.ts is not the crate's own registry"
-    );
+    // prepare's one command (WI-1185) and reject prepare (WI-1182) ride the same rule.
+    assert_eq!(COMMANDS.len(), 79, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -1373,8 +1383,8 @@ fn export_notice_readiness_selective() {
 
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only. The approval
-    // prepare's one command (WI-1185) rode the same rule: unlocked-only.
-    assert_eq!(COMMANDS.len(), 78, "{COMMANDS:?}");
+    // prepare's one command (WI-1185) and reject prepare (WI-1182) ride the same rule.
+    assert_eq!(COMMANDS.len(), 79, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -1661,6 +1671,13 @@ fn export_d7_approvals_wire_selective() {
         Path::new("MigrationApproveExecuted.ts"),
         Path::new("MigrationApprovalFact.ts"),
         Path::new("NoMigrationApprovalExecution.ts"),
+        // WI-1182: the platform rejection wire's own files.
+        Path::new("MigrationRejectForm.ts"),
+        Path::new("MigrationRejectPrepared.ts"),
+        Path::new("NoMigrationRejection.ts"),
+        Path::new("MigrationRejectExecuted.ts"),
+        Path::new("MigrationRejectionFact.ts"),
+        Path::new("NoMigrationRejectionExecution.ts"),
     ];
     // The render carries every approved output.
     for output in approved {
@@ -1671,13 +1688,11 @@ fn export_d7_approvals_wire_selective() {
         );
     }
 
-    // The registry's intended diff is the two D.7 read commands AND, since
-    // WI-1185, the ONE approval prepare: the rendered registry carries all
-    // three. There is still no DIRECT decision write anywhere — the
-    // approval's only path to a mutation is the prepare's held plan
-    // dispatched through the existing `op_execute` (the OS's gesture
-    // inside it): no `migration_approve` status-patch command and no
-    // reject exists.
+    // The registry's intended diff is the two D.7 read commands plus the
+    // prepare commands (`op_start_migration_approve_prepare` and
+    // `op_start_migration_reject_prepare`). There is still no DIRECT
+    // decision write anywhere — neither `migration_approve` nor
+    // `migration_reject`.
     let rendered_commands = constants_of(
         &fs::read_to_string(tmp.path().join(commands_ts)).unwrap(),
         "COMMANDS",
@@ -1686,6 +1701,7 @@ fn export_d7_approvals_wire_selective() {
         "migration_plans",
         "migration_plan",
         "op_start_migration_approve_prepare",
+        "op_start_migration_reject_prepare",
     ] {
         assert!(
             rendered_commands.iter().any(|c| c == command),
@@ -1695,7 +1711,7 @@ fn export_d7_approvals_wire_selective() {
     assert!(
         rendered_commands
             .iter()
-            .all(|c| c != "migration_approve" && !c.contains("reject")),
+            .all(|c| c != "migration_approve" && c != "migration_reject"),
         "a direct decision write leaked into the registry: {rendered_commands:?}"
     );
 
@@ -1840,6 +1856,78 @@ fn export_migration_approve_wire_selective() {
             "{}: committed bytes differ from the render",
             output.display()
         );
+    }
+}
+
+/// Selective committed writer for the platform-scope MigrationPlan rejection wire (WI-1182).
+#[test]
+fn export_migration_reject_wire_selective() {
+    let _serial = writes();
+    let tmp = tempfile::tempdir().unwrap();
+    let files = render_into(tmp.path());
+
+    let dest = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("src/ipc/generated");
+    let commands_ts = Path::new("commands.ts");
+    let approved: &[&Path] = &[
+        commands_ts,
+        Path::new("MigrationRejectForm.ts"),
+        Path::new("MigrationRejectPrepared.ts"),
+        Path::new("NoMigrationRejection.ts"),
+        Path::new("MigrationRejectExecuted.ts"),
+        Path::new("MigrationRejectionFact.ts"),
+        Path::new("NoMigrationRejectionExecution.ts"),
+    ];
+    for output in approved {
+        assert!(
+            files.contains(*output),
+            "{}: missing from the render",
+            output.display()
+        );
+    }
+
+    let registry = |path: &Path| -> (Vec<String>, Vec<String>) {
+        let text = fs::read_to_string(path).unwrap();
+        (
+            constants_of(&text, "COMMANDS"),
+            constants_of(&text, "ALLOWED_WHILE_LOCKED"),
+        )
+    };
+    let (committed_commands, committed_locked) = registry(&dest.join(commands_ts));
+    let (rendered_commands, rendered_locked) = registry(&tmp.path().join(commands_ts));
+    let committed_locked_set: BTreeSet<String> = committed_locked.iter().cloned().collect();
+    let rendered_locked_set: BTreeSet<String> = rendered_locked.iter().cloned().collect();
+    assert_eq!(rendered_locked.len(), 13, "{rendered_locked:?}");
+    assert_eq!(committed_locked_set, rendered_locked_set);
+    let committed_set: BTreeSet<String> = committed_commands.iter().cloned().collect();
+    let rendered_set: BTreeSet<String> = rendered_commands.iter().cloned().collect();
+    assert!(rendered_set.contains("op_start_migration_reject_prepare"));
+    let without_reject = |names: &BTreeSet<String>| -> BTreeSet<String> {
+        names
+            .iter()
+            .filter(|name| *name != "op_start_migration_reject_prepare")
+            .cloned()
+            .collect()
+    };
+    assert!(committed_set == without_reject(&rendered_set) || committed_set == rendered_set);
+
+    for output in approved {
+        let rendered = fs::read(tmp.path().join(output)).unwrap();
+        let committed = fs::read(dest.join(output)).unwrap_or_default();
+        if rendered != committed {
+            if let Some(parent) = dest.join(output).parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::copy(tmp.path().join(output), dest.join(output)).unwrap();
+        }
+    }
+
+    for output in approved {
+        let rendered = fs::read(tmp.path().join(output)).unwrap();
+        let written = fs::read(dest.join(output)).unwrap();
+        assert_eq!(rendered, written, "{}", output.display());
     }
 }
 
@@ -2706,6 +2794,9 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         // through the closure.
         MigrationApproveForm, MigrationApprovePrepared, NoMigrationApproval,
         MigrationApproveExecuted, MigrationApprovalFact, NoMigrationApprovalExecution,
+        // WI-1182: platform-scope rejection wire and closure.
+        MigrationRejectForm, MigrationRejectPrepared, NoMigrationRejection,
+        MigrationRejectExecuted, MigrationRejectionFact, NoMigrationRejectionExecution,
         // WI-1131 roots the Validate door's whole typed verdict beside them:
         // the selection's scope facts and the roster beside the exact
         // diagnostics, whose dependency closure (ValidationScope,

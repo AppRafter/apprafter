@@ -77,7 +77,9 @@ pub use rollback::{
 /// verdicts, no retry, no general editor, no status writer.
 pub mod migration;
 
-pub use migration::{KubeApprovalPatched, KubeMigrationWrite, MIGRATION_PLAN_RESOURCE};
+pub use migration::{
+    KubeApprovalPatched, KubeMigrationWrite, KubeRejectionPatched, MIGRATION_PLAN_RESOURCE,
+};
 
 /// How long past the request timeout kubectl may take to start, fail and exit.
 const KUBECTL_GRACE: Duration = Duration::from_secs(2);

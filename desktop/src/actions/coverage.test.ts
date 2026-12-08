@@ -198,9 +198,8 @@ test('all Application leaves have actions while the D.6 kind walk is open', () =
   }
 });
 
-/** D.7's read and OS-confirmed approval leaves are covered; reject stays planned. */
-test('migration list and approve are covered D.7 leaves while reject stays planned', () => {
-  expect(CLOSED_SLICES).not.toContain('D.7');
+/** D.7's three migration leaves (list, approve, platform reject) are all covered while D.7 walk closes. */
+test('migration list, approve, and reject are covered D.7 leaves', () => {
   expect({
     action: entries['migration list']?.action,
     slice: entries['migration list']?.slice,
@@ -212,14 +211,10 @@ test('migration list and approve are covered D.7 leaves while reject stays plann
     status: entries['migration approve']?.status ?? null,
   }).toEqual({ action: 'migration.approve', slice: 'D.7', status: null });
   expect({
-    leaf: 'migration reject',
-    status: entries['migration reject']?.status ?? null,
     action: entries['migration reject']?.action,
-  }).toEqual({
-    leaf: 'migration reject',
-    status: 'planned',
-    action: undefined,
-  });
+    slice: entries['migration reject']?.slice,
+    status: entries['migration reject']?.status ?? null,
+  }).toEqual({ action: 'migration.reject', slice: 'D.7', status: null });
 });
 
 test('the fixed markers stay what the spec decided', () => {

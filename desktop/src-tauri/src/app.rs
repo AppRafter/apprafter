@@ -2065,6 +2065,7 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         // (its gesture is the OS's, kept even when the store's secret is
         // offered), while every typed refusal holds nothing runnable.
         commands::op_start_migration_approve_prepare,
+        commands::op_start_migration_reject_prepare,
         // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the one
         // shared runtime detection beside the registry's closed choices, and
         // the local manifest preparation holding the reviewed Generate plan

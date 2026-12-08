@@ -25,7 +25,7 @@ use crate::cancel::CancellationToken;
 use crate::error::CoreResult;
 use crate::kube::{
     FakeKube, FakeReply, KubeApprovalPatched, KubeErrorKind, KubeGet, KubeList, KubeMigrationWrite,
-    KubeScope, KubeVersion,
+    KubeRejectionPatched, KubeScope, KubeVersion,
 };
 use crate::target_ref::TargetRef;
 
@@ -248,6 +248,17 @@ impl KubeMigrationWrite for ApprovalRig {
             .unwrap()
             .pop_front()
             .expect("a patch was dispatched with no scripted verdict")
+    }
+
+    fn patch_plan_rejection(
+        &self,
+        _name: &str,
+        _namespace: &str,
+        _uid: &str,
+        _resource_version: &str,
+        _cancel: &CancellationToken,
+    ) -> CoreResult<KubeRejectionPatched> {
+        unreachable!("unexpected rejection patch on ApprovalRig")
     }
 }
 

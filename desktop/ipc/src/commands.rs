@@ -158,6 +158,10 @@ pub const COMMANDS: &[&str] = &[
     // Never on the locked allowlist: an approval belongs to the unlocked
     // main window, like the reads beside it.
     "op_start_migration_approve_prepare",
+    // D.7 (WI-1182): platform-scope MigrationPlan rejection prepare — refuses
+    // any non-platform `spec.scope.type` (even inside `apprafter-system`),
+    // holds no runnable plan on refusal, and asks OS confirmation before writing.
+    "op_start_migration_reject_prepare",
     // D.6 (WI-1131): the Validate door's one local read — the explicitly
     // selected folder or `.cue` file over the same live-read path as the
     // Add-source inspection beside it: page-owned id, reservation at

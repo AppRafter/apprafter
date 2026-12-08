@@ -328,7 +328,7 @@ pub(crate) fn execute_migration_approval(
 /// own namespace, name and uid), `None` on every other end — gone,
 /// replaced, or the read itself failed (a cancel among them). A reading,
 /// never a verdict, and the patch is never re-sent on any of these ends.
-fn readback_phase(
+pub(in crate::migration) fn readback_phase(
     kube: &dyn KubeMigrationWrite,
     namespace: &str,
     name: &str,

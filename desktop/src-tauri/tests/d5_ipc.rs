@@ -2304,6 +2304,106 @@ fn a_malformed_migration_approve_invocation_starts_nothing_and_the_parser_refuse
     );
 }
 
+fn migration_reject_args(target: &str) -> Value {
+    json!({
+        "args": {
+            "target": target,
+            "namespace": "apprafter-system",
+            "name": "platform-bump",
+        }
+    })
+}
+
+#[test]
+fn the_migration_reject_prepare_starts_on_the_main_window_and_answers_the_store_s_verdict() {
+    let rig = rig_live_reads(lock_off());
+    let op_id = invoke(
+        &rig,
+        "op_start_migration_reject_prepare",
+        migration_reject_args("ghost"),
+    )
+    .expect("well-formed reject prepare start");
+    let id = op_id.as_u64().expect("OpId is a bare number");
+    let events = follow_to_end(&rig, OpId(id));
+    assert_eq!(events.len(), 1);
+    match events.first() {
+        Some(OpEvent::Failed { error }) => {
+            assert_eq!(error.code.as_deref(), Some("apprafter::target::not_found"));
+            assert_eq!(error.fields["name"], json!("ghost"));
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    assert_eq!(
+        invoke(&rig, "op_cancel", json!({ "opId": id })),
+        Ok(Value::Null)
+    );
+}
+
+#[test]
+fn a_locked_app_refuses_the_migration_reject_prepare_before_anything_runs() {
+    let rig = rig(Settings::default());
+    assert_eq!(
+        invoke(&rig, "lock_status", json!({})).unwrap()["locked"],
+        true
+    );
+    match invoke(
+        &rig,
+        "op_start_migration_reject_prepare",
+        migration_reject_args("prod"),
+    ) {
+        Err(Value::Object(error)) => assert_eq!(error["code"], json!(errors::LOCKED)),
+        other => panic!("locked reject prepare did not refuse: {other:?}"),
+    }
+}
+
+#[test]
+fn a_malformed_migration_reject_invocation_starts_nothing_and_the_parser_refuses_it() {
+    let rig = rig_live_reads(lock_off());
+    let malformed = [
+        json!({}),
+        json!({ "args": { "namespace": "apprafter-system", "name": "platform-bump" } }),
+        json!({ "args": { "target": "prod", "name": "platform-bump" } }),
+        json!({ "args": { "target": "prod", "namespace": "apprafter-system" } }),
+        json!({ "args": { "target": "prod", "namespace": null, "name": "platform-bump" } }),
+        json!({ "args": { "target": "prod", "namespace": "apprafter-system", "name": "platform-bump", "phase": "rejected" } }),
+        json!({ "args": { "target": "prod", "namespace": "apprafter-system", "name": "platform-bump", "scope": "platform" } }),
+        json!({ "args": { "target": "prod", "namespace": "apprafter-system", "name": "platform-bump", "uid": "u", "resourceVersion": "42" } }),
+    ];
+    for args in malformed {
+        match invoke(&rig, "op_start_migration_reject_prepare", args.clone()) {
+            Err(Value::String(error)) => {
+                assert!(
+                    error.contains("invalid args")
+                        && error.contains("command `op_start_migration_reject_prepare`"),
+                    "{args}: {error}"
+                );
+            }
+            other => panic!("{args}: malformed reject started: {other:?}"),
+        }
+    }
+    assert_eq!(invoke(&rig, "op_list", json!({})).unwrap(), json!([]));
+}
+
+#[test]
+fn the_migration_reject_prepare_is_refused_from_a_foreign_webview_before_the_gate() {
+    let rig = rig(lock_off());
+    let foreign = WebviewWindowBuilder::new(&rig._app, "other", WebviewUrl::default())
+        .build()
+        .unwrap();
+    match invoke_on(
+        &foreign,
+        "op_start_migration_reject_prepare",
+        migration_reject_args("prod"),
+    ) {
+        Err(Value::String(error)) => {
+            assert!(error.contains("not allowed on window") && error.contains("\"other\""));
+            assert!(error.contains("allow-op-start-migration-reject-prepare"));
+        }
+        other => panic!("foreign reject prepare answered: {other:?}"),
+    }
+    assert_eq!(invoke(&rig, "op_list", json!({})).unwrap(), json!([]));
+}
+
 #[test]
 fn the_migration_approve_prepare_is_refused_from_a_foreign_webview_before_the_gate() {
     let rig = rig(lock_off());
