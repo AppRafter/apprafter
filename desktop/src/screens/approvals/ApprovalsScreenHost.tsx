@@ -42,6 +42,7 @@ import {
   migrationPlan as migrationPlanWire,
 } from '../../ipc/api';
 import type { LiveRead } from '../../ipc/generated/LiveRead';
+import type { MigrationPlanDetail } from '../../ipc/generated/MigrationPlanDetail';
 import type { NotifierInfo } from '../../ipc/generated/NotifierInfo';
 import type { Refresh } from '../../ipc/generated/Refresh';
 import type { UiError } from '../../ipc/generated/UiError';
@@ -58,6 +59,7 @@ import type { AccessActions } from '../access/AccessState';
 import { useTargetFlows } from '../flows';
 import type { ReadTabPreviewOwner } from '../readTab/ReadTabPreview';
 import { ApprovalsQueue, ApprovalsScreen } from './ApprovalsScreen';
+import { MigrationApproveFlow } from './MigrationApproveFlow';
 import { PlanDetailScreen } from './PlanDetailScreen';
 
 /** What the gates answer while the OS has said nothing: closed, and never a claimed fact. */
@@ -90,6 +92,14 @@ function useScopeGone(scope: Scope): boolean {
 interface OpenPlan {
   readonly namespace: string;
   readonly name: string;
+}
+
+/** The active approval request anchored to the exact selected namespace/name and viewed detail. */
+interface ApproveAsk {
+  readonly namespace: string;
+  readonly name: string;
+  readonly detail: MigrationPlanDetail;
+  readonly seq: number;
 }
 
 /** Facts every page of this section shares: the owner, the gates, the clocks, the Shell's
@@ -239,11 +249,15 @@ function PlanView({
   facts,
   open,
   onBack,
+  onApprove,
+  approveDisabled,
   embedded = false,
 }: {
   facts: SectionFacts;
   open: OpenPlan;
   onBack: () => void;
+  onApprove: (namespace: string, name: string, detail: MigrationPlanDetail) => void;
+  approveDisabled: boolean;
   embedded?: boolean;
 }): ReactNode {
   const { owner } = facts;
@@ -275,6 +289,8 @@ function PlanView({
       lastReadAt={chrome.lastReadAt}
       refreshOpen={chrome.refreshOpen}
       onBack={onBack}
+      onApprove={(detail) => onApprove(open.namespace, open.name, detail)}
+      approveDisabled={approveDisabled}
       liveControl={chrome.controls}
       embedded={embedded}
     />
@@ -424,6 +440,16 @@ export function ApprovalsScreenHost({
   // and a new mount starts at the list — a stale row's address can never survive a target
   // switch, and the drill-in's identity is the row's own namespace+name, never a re-search.
   const [open, setOpen] = useState<OpenPlan | null>(null);
+  const [approveAsk, setApproveAsk] = useState<ApproveAsk | null>(null);
+  const nextApproveSeq = useRef(0);
+
+  const refreshApprovalReads = useCallback(
+    (namespace: string, name: string): void => {
+      void client.invalidateQueries({ queryKey: ['live', owner.target, 'approvals'] });
+      void client.invalidateQueries({ queryKey: ['live', owner.target, 'plan', namespace, name] });
+    },
+    [client, owner.target],
+  );
 
   const listQuery = useMigrationPlansRead({
     target: owner.target,
@@ -495,12 +521,33 @@ export function ApprovalsScreenHost({
             embedded
             facts={facts}
             open={open}
+            approveDisabled={blocked || closed || approveAsk !== null}
+            onApprove={(namespace, name, detail) => {
+              runCommand(() => {
+                nextApproveSeq.current += 1;
+                setApproveAsk({ namespace, name, detail, seq: nextApproveSeq.current });
+              });
+            }}
             onBack={() => {
               if (!owner.scope.gone()) setOpen(null);
             }}
           />
         )}
       </div>
+      {approveAsk !== null && !closed && !blocked && (
+        <MigrationApproveFlow
+          key={approveAsk.seq}
+          target={owner.target}
+          namespace={approveAsk.namespace}
+          name={approveAsk.name}
+          viewedDetail={approveAsk.detail}
+          onRan={() => refreshApprovalReads(approveAsk.namespace, approveAsk.name)}
+          onCheckStatus={() => {
+            refreshApprovalReads(approveAsk.namespace, approveAsk.name);
+          }}
+          onClose={() => setApproveAsk(null)}
+        />
+      )}
     </div>
   );
 }

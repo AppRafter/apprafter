@@ -15,7 +15,13 @@ import type { MigrationPlanDetail } from '../../ipc/generated/MigrationPlanDetai
 import type { NamedPlan } from '../../ipc/generated/NamedPlan';
 import type { UiError } from '../../ipc/generated/UiError';
 import type { AccessActions } from '../access/AccessState';
-import { PlanDetailScreen, type PlanDetailScreenProps, renderValue } from './PlanDetailScreen';
+import {
+  APPLICATION_REJECT_RULE,
+  PlanDetailScreen,
+  type PlanDetailScreenProps,
+  renderValue,
+  SOURCECREDENTIAL_REJECT_RULE,
+} from './PlanDetailScreen';
 
 const pack = H1_ACCESS_FIXTURES;
 const NOW = pack.at + 90_000;
@@ -316,6 +322,58 @@ test('back returns to the list and no decision control exists anywhere', () => {
   // The stale generic wording — "Approve and reject stay with the CLI" — names a
   // reject the webhook would refuse here; it must not survive on this plan.
   expect(screen.queryByText(/Approve and reject stay with the CLI/)).toBeNull();
+});
+
+describe('Approve button wiring on interactive hosts (WI-1186)', () => {
+  test('Approve… renders ONLY when onApprove is provided AND phase is literally pending-approval', () => {
+    const onApprove = mock();
+    // 1. Literal pending-approval -> Approve… button is shown and invokes onApprove(detail).
+    const pendingMount = renderDetail(readOf(found(FULL_DETAIL)), { onApprove });
+    const btn = pendingMount.getByRole('button', { name: 'Approve…' });
+    fireEvent.click(btn);
+    expect(onApprove).toHaveBeenCalledTimes(1);
+    expect(onApprove).toHaveBeenCalledWith(FULL_DETAIL);
+    pendingMount.unmount();
+
+    // 2. Null phase (no status recorded yet) -> hidden so UI stays aligned with Rust's literal gate.
+    const unrecorded: MigrationPlanDetail = { ...FULL_DETAIL, phase: null };
+    const nullMount = renderDetail(readOf(found(unrecorded)), { onApprove });
+    expect(nullMount.queryByRole('button', { name: 'Approve…' })).toBeNull();
+    nullMount.unmount();
+
+    // 3. Decided phases -> hidden.
+    for (const phase of ['approved', 'completed', 'executing', 'rejected']) {
+      const decided: MigrationPlanDetail = { ...FULL_DETAIL, phase };
+      const m = renderDetail(readOf(found(decided)), { onApprove });
+      expect(m.queryByRole('button', { name: 'Approve…' })).toBeNull();
+      m.unmount();
+    }
+  });
+
+  test('interactive Approve mode preserves WI-1187 verbatim reject rules for app and SourceCredential scopes', () => {
+    const onApprove = mock();
+    const appMount = renderDetail(readOf(found(FULL_DETAIL)), { onApprove });
+    expect(appMount.getByText(APPLICATION_REJECT_RULE)).toBeTruthy();
+    expect(appMount.getByText(/Pending plans can be approved here/)).toBeTruthy();
+    appMount.unmount();
+
+    const credMount = renderDetail(
+      readOf(
+        found({
+          ...FULL_DETAIL,
+          scope: {
+            scopeType: 'sourcecredential',
+            application: null,
+            components: [],
+            sourceCredential: { name: 'upstream', namespace: 'apprafter-system' },
+          },
+        }),
+      ),
+      { onApprove },
+    );
+    expect(credMount.getByText(SOURCECREDENTIAL_REJECT_RULE)).toBeTruthy();
+    credMount.unmount();
+  });
 });
 
 describe('scope facts', () => {

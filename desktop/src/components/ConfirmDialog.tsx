@@ -61,6 +61,8 @@ export interface ConfirmDialogProps {
   gesture?: Gesture;
   /** AppInfo.auth: names the prompt, or asks for the password here (`passwordField`). */
   auth: AuthInfo | null;
+  /** Optional modal width override; defaults to 460px. */
+  width?: number | undefined;
   /**
    * The dialog closes once this resolves; a rejection is shown inline and it stays open.
    * `password`: given only when the dialog asked for it (a gesture, where the OS cannot
@@ -86,6 +88,7 @@ export function ConfirmDialog({
   osGesture = planClass === 'destructive',
   gesture,
   auth,
+  width = 460,
   onConfirm,
   onClose,
 }: ConfirmDialogProps) {
@@ -155,7 +158,7 @@ export function ConfirmDialog({
     <ModalFrame
       labelledBy={`${id}-title`}
       describedBy={`${id}-body`}
-      width={460}
+      width={width}
       layer="confirm"
       variant="alert"
       onClose={onClose}

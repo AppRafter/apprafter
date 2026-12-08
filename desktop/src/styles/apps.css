@@ -891,6 +891,31 @@
   color: var(--fg-muted);
 }
 
+.approve-review-body {
+  display: grid;
+  gap: 10px;
+  max-height: 55vh;
+  overflow: auto;
+  padding-right: 4px;
+}
+
+.approve-review-meta {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-control);
+  background: var(--surface-2);
+  font-size: var(--fs-sm);
+}
+
+.approve-review-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  align-items: center;
+}
+
 @media (max-width: 960px) {
   .app-split-cols,
   .approvals-split {

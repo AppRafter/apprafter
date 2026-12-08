@@ -186,7 +186,7 @@ slice = "D.4a"
 status = "unavailable"
 
 [leaf."migration approve"]
-status = "planned"
+action = "migration.approve"
 slice = "D.7"
 
 [leaf."migration list"]

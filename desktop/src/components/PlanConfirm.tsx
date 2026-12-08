@@ -39,6 +39,7 @@ export interface PlanConfirmProps {
   /** Destructive: the text to type first (the target's name). */
   readonly requireText?: string;
   readonly icon?: Icon;
+  readonly width?: number | undefined;
   readonly auth: AuthInfo | null;
   /**
    * It ran: what the run changed for the whole app, done the moment it ends whether its screen
@@ -64,6 +65,7 @@ export function PlanConfirm({
   confirmLabel,
   requireText,
   icon,
+  width,
   auth,
   onRan,
   onDone,
@@ -153,6 +155,7 @@ export function PlanConfirm({
       {...(destructive && { plan: changes })}
       {...(requireText !== undefined && { requireText })}
       {...(icon !== undefined && { icon })}
+      {...(width !== undefined && { width })}
       gesture={view.gesture}
       auth={auth}
       onConfirm={confirm}

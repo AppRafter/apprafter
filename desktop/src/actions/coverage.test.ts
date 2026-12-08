@@ -198,23 +198,28 @@ test('all Application leaves have actions while the D.6 kind walk is open', () =
   }
 });
 
-/** D.7's read leaf is covered only once actually mounted; its decision leaves stay planned. */
-test('migration list is the one covered D.7 leaf and the decisions stay planned', () => {
+/** D.7's read and OS-confirmed approval leaves are covered; reject stays planned. */
+test('migration list and approve are covered D.7 leaves while reject stays planned', () => {
   expect(CLOSED_SLICES).not.toContain('D.7');
-  // The list view is mounted (sections.ts carries the screen), so its leaf is an action.
   expect({
     action: entries['migration list']?.action,
     slice: entries['migration list']?.slice,
     status: entries['migration list']?.status ?? null,
   }).toEqual({ action: 'migration.list', slice: 'D.7', status: null });
-  // No decision command exists in the desktop: approve/reject stay planned D.7.
-  for (const leaf of ['migration approve', 'migration reject']) {
-    expect({ leaf, status: entries[leaf]?.status ?? null, action: entries[leaf]?.action }).toEqual({
-      leaf,
-      status: 'planned',
-      action: undefined,
-    });
-  }
+  expect({
+    action: entries['migration approve']?.action,
+    slice: entries['migration approve']?.slice,
+    status: entries['migration approve']?.status ?? null,
+  }).toEqual({ action: 'migration.approve', slice: 'D.7', status: null });
+  expect({
+    leaf: 'migration reject',
+    status: entries['migration reject']?.status ?? null,
+    action: entries['migration reject']?.action,
+  }).toEqual({
+    leaf: 'migration reject',
+    status: 'planned',
+    action: undefined,
+  });
 });
 
 test('the fixed markers stay what the spec decided', () => {

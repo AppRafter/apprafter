@@ -155,7 +155,7 @@ describe('the Approvals host navigation (D.7, WI-1180)', () => {
       // The app-scope plan's own page names its scope's rule, and approve — never the
       // generic "approve and reject stay with the CLI" (WI-1187).
       expect(screen.getByText(/Reject is refused for application scope/)).toBeDefined();
-      expect(screen.getByText(/Approve stays with the CLI/)).toBeDefined();
+      expect(screen.getByText(/Pending plans can be approved here/)).toBeDefined();
       expect(screen.queryByText(/Approve and reject stay with the CLI/)).toBeNull();
       expect(count('migration_plans')).toBeGreaterThanOrEqual(plansBefore);
 
@@ -306,5 +306,51 @@ describe('the Approvals host navigation (D.7, WI-1180)', () => {
     // No second plan ask rode the switch or the late answer.
     expect(count('migration_plan')).toBe(1);
     expect(planSelectors()).toEqual([['prod-eu', 'shop', 'shop-1']]);
+  });
+
+  test('clicking Approve… on shop/shop-1 prepares the held review, confirms via OS gesture, and Check status refreshes shop/shop-1 to approved without touching other/shop-1 (WI-1186)', async () => {
+    mountHost('prod-eu');
+    await setVisible(true);
+    const user = userEvent.setup();
+    await until('the list read rides the host', () => count('migration_plans') >= 1);
+    await settleIpc();
+
+    const list = await screen.findByRole('navigation', { name: 'Migration plans' });
+    await user.click(within(list).getByRole('button', { name: 'shop/shop-1' }));
+    await until('the shop detail loads', () => count('migration_plan') === 1);
+    await settleIpc();
+
+    await user.click(screen.getByRole('button', { name: 'Approve…' }));
+    const dialog = await screen.findByRole('dialog', {
+      name: "Approve migration plan 'shop-1' in 'shop'",
+    });
+    expect(within(dialog).getByText("Approve migration plan 'shop-1' in 'shop'")).toBeDefined();
+    expect(within(dialog).getByText('sha256:abc123')).toBeDefined();
+
+    await user.click(within(dialog).getByRole('button', { name: 'Approve plan' }));
+    expect(
+      (await screen.findAllByText(/status\.phase = approved accepted by the apiserver/)).length,
+    ).toBeGreaterThanOrEqual(1);
+    expect(count('op_start_migration_approve_prepare')).toBe(1);
+    expect(count('op_execute')).toBe(1);
+
+    await user.click(screen.getByRole('button', { name: 'Check status' }));
+    await settleIpc();
+    await until(
+      'refreshed detail reports approved',
+      () =>
+        (within(list)
+          .getByRole('button', { name: 'shop/shop-1' })
+          .textContent?.includes('approved') ??
+          false) &&
+        screen.queryByRole('button', { name: 'Approve…' }) === null,
+    );
+    expect(screen.queryByRole('button', { name: 'Approve…' }) === null).toBe(true);
+
+    // Switching to other/shop-1 shows it was untouched and still pending-approval.
+    await user.click(within(list).getByRole('button', { name: 'other/shop-1' }));
+    await until('other detail loads', () => count('migration_plan') >= 3);
+    await settleIpc();
+    expect(screen.getByRole('button', { name: 'Approve…' })).toBeDefined();
   });
 });
