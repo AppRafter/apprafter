@@ -7938,8 +7938,8 @@ D.4b — слоты ОС, управление слотами, смена клю
       (2026-12-08, WI-1198 / WI-436)** на Linux (`L`).
 - [x] **D.9** networking — `target ip` / `cert` / `domain` / `firewall`, `platform egress`. **Закрыто
       (2026-12-08, WI-1201 / WI-437)** на Linux (`M`).
-- [ ] **D.10** platform — `upgrade` (включая re-check), `freeze` / `unfreeze` / `rescue` /
-      `autoscale set` / `env set`. **M.**
+- [x] **D.10** platform — `upgrade` (включая re-check), `freeze` / `unfreeze` / `rescue` /
+      `autoscale set` / `env set`. **Закрыто (2026-12-08, WI-1204 / WI-438)** на Linux (`M`).
 - [ ] **D.11** backups — `backup *`, `export`, `restore`; токен в `backup-core` + перепин раннера. **L.**
 - [ ] **D.12** lifecycle — `up`, `apply`, `destroy`, `import`, `cluster-bootstrap`, `kubeconfig`,
       `argocd-password`, `open argocd`, `node prep`; about-текст `init`; честные заглушки. **L.**

@@ -412,6 +412,19 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > and an isolated real Linux WebView acceptance journey against loopback Kubernetes and
 > Hetzner/Cloudflare APIs with `test-build` OS auth (macOS and Windows packages remain
 > deferred).
+> Each Target tab's **Platform** section (`D.10` complete and verified on Linux) extends the
+> D.5 read-only facts view with live control-plane operations over `PlatformStack/default`
+> and Argo CD: **Check updates** (`apprafter.io/recheck-requested` annotation + bounded poll on
+> `status.lastChecked`), **Upgrade** (`--to` pin or channel-latest auto-upgrade reset, optional
+> `--cached` bypass, upstream recheck before patching), **Freeze** / **Unfreeze** per-component
+> version pins (explicit or resolved from live `status.componentVersions` / Argo CD),
+> **Autoscaling** (`full` / `up-only` / `off`) and **Default environment** setters, and OS-confirmed
+> destructive **Rescue** running the 6-stage Cilium, Argo CD, root `Application`, and
+> `PlatformStack` loader via `ToolResolver` (`kubectl`/`helm`). Verified on Linux via core,
+> Rust IPC, React/coverage unit tests (`PlatformScreenHost.test.tsx`, `coverage.test.ts` with
+> `D.10` closed) and an isolated real Linux WebView acceptance journey (`check:d10:platform`)
+> against loopback Kubernetes and Hetzner APIs, an executable `helm` shim, and `test-build` OS
+> confirmation (macOS and Windows packages remain deferred).
 > Each Target page also has a Notifications switch backed by its saved native preference;
 > native handler and mounted Shell tests cover saving and reading it back. Each target's pulse
 > is shown natively too: a status dot on the target's card and beside its tab, plus a badge

@@ -18,6 +18,7 @@
     "check:d7:approvals": "bash e2e/native/run-d7-approvals-journey.sh",
     "check:d8:data": "bash e2e/native/run-d8-data-journey.sh",
     "check:d9:network": "bash e2e/native/run-d9-networking-journey.sh",
+    "check:d10:platform": "bash e2e/native/run-d10-platform-journey.sh",
     "tauri": "tauri"
   },
   "dependencies": {

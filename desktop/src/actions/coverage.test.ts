@@ -299,6 +299,28 @@ test('D.9 is closed and all 8 Networking leaves are covered actions', () => {
   }
 });
 
+/** D.10 is closed and all 6 mutating Platform leaves are covered actions (`status`/`autoscale show`/`env show` remain on D.5). */
+const D10_LEAVES = [
+  ['platform autoscale set', 'platform.autoscale.set'],
+  ['platform env set', 'platform.env.set'],
+  ['platform freeze', 'platform.freeze'],
+  ['platform rescue', 'platform.rescue'],
+  ['platform unfreeze', 'platform.unfreeze'],
+  ['platform upgrade', 'platform.upgrade'],
+] as const;
+
+test('D.10 is closed and all 6 mutating Platform leaves are covered actions', () => {
+  expect(CLOSED_SLICES).toContain('D.10');
+  for (const [leaf, id] of D10_LEAVES) {
+    expect({
+      leaf,
+      action: entries[leaf]?.action,
+      slice: entries[leaf]?.slice,
+      status: entries[leaf]?.status ?? null,
+    }).toEqual({ leaf, action: id, slice: 'D.10', status: null });
+  }
+});
+
 test('the fixed markers stay what the spec decided', () => {
   expect(entries.completion?.status).toBe('cli-only');
   for (const leaf of ['plan', 'login', 'upgrade-tier']) {
