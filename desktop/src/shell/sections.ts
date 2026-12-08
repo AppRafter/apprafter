@@ -86,7 +86,7 @@ export const SECTIONS: readonly SectionInfo[] = [
       'Databases, volumes, secrets and repository credentials that live beside your applications. Apps can only bind what sits in their own namespace.',
     leaf: 'db list',
     slice: 'D.8',
-    planned: 'Data arrives in D.8.',
+    screen: true,
   },
   {
     id: 'network',

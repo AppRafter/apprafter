@@ -58,6 +58,10 @@ use apprafter_core::apps::{
     AppListRow, AppLogs, AppOpen, NamedRegistration, RegistrationApplied, UnhealthyAck,
 };
 use apprafter_core::cluster::ClusterReach;
+use apprafter_core::data::db::{
+    DbCreateExecuted, DbRemoveExecuted, NamedSharedDatabase, NoDbCreate, NoDbRemove,
+    SharedDatabaseDetail, SharedDatabaseRow,
+};
 use apprafter_core::doctor::{
     Check, CheckFix, CheckGroup, CheckId, CheckStatus, DoctorReport, GroupId, RenewWhy,
 };
@@ -100,7 +104,8 @@ use apprafter_desktop_ipc::{
     AppInfo, AppRemoveForm, AppRemovePrepared, AppRemoveScope, AppRestartForm, AppRestartPrepared,
     AppRestartScope, AppRollbackDestination, AppRollbackForm, AppRollbackPrepared,
     AppRollbackScope, AppUnpinForm, AppUnpinPrepared, AuthInfo, AuthMethod, AuthOutcome, AutoLock,
-    CancelledBy, CatalogueSourceArg, CheckGap, DraftId, ExtraWhy, GapReason, Gesture,
+    CancelledBy, CatalogueSourceArg, CheckGap, DbCreateForm, DbCreatePrepared, DbRemoveForm,
+    DbRemovePrepared, DraftId, ExtraWhy, GapReason, Gesture,
     HeldLocalScaffold, HeldStandaloneScaffold, InboxId, InboxItem, InboxKind, LiveRead,
     LocalScaffoldArgs, LocalScaffoldConfidence, LocalScaffoldDetection, LocalScaffoldPlanned,
     LocalScaffoldRefusal, LocalScaffoldRuntimeChoice, LocalScaffoldSuggestions, LockOffPlan,
@@ -263,7 +268,8 @@ fn preview_d5_bindings_manifest() {
     // unlocked-only command — 77 / 13. The MigrationPlan approval's
     // prepare (WI-1185) adds one more unlocked-only command — 78 / 13.
     // The platform-scope rejection prepare (WI-1182) adds one more — 79 / 13.
-    assert_eq!(COMMANDS.len(), 79);
+    // D.8a (WI-1194) adds four unlocked-only SharedDatabase commands — 83 / 13.
+    assert_eq!(COMMANDS.len(), 83);
     assert_eq!(ALLOWED_WHILE_LOCKED.len(), 13);
     assert!(COMMANDS.contains(&"app_list") && !ALLOWED_WHILE_LOCKED.contains(&"app_list"));
     assert!(COMMANDS.contains(&"app_status") && !ALLOWED_WHILE_LOCKED.contains(&"app_status"));
@@ -483,6 +489,17 @@ fn preview_d5_bindings_manifest() {
         "MigrationRejectExecuted.ts",
         "MigrationRejectionFact.ts",
         "NoMigrationRejectionExecution.ts",
+        "SharedDatabaseRow.ts",
+        "SharedDatabaseDetail.ts",
+        "NamedSharedDatabase.ts",
+        "DbCreateForm.ts",
+        "DbCreatePrepared.ts",
+        "DbCreateExecuted.ts",
+        "NoDbCreate.ts",
+        "DbRemoveForm.ts",
+        "DbRemovePrepared.ts",
+        "DbRemoveExecuted.ts",
+        "NoDbRemove.ts",
         // WI-1089: the Add wizard's LOCAL Generate wire — the request, the
         // suggestions DTO and its closure, the held ready answer and its
         // typed refusals over the CORE's own review/refusal types, and the
@@ -1147,7 +1164,7 @@ fn export_tray_commands_selective() {
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only. The approval
     // prepare's one command (WI-1185) and reject prepare (WI-1182) ride the same rule.
-    assert_eq!(COMMANDS.len(), 79, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 83, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -1384,7 +1401,7 @@ fn export_notice_readiness_selective() {
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only. The approval
     // prepare's one command (WI-1185) and reject prepare (WI-1182) ride the same rule.
-    assert_eq!(COMMANDS.len(), 79, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 83, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -2797,6 +2814,10 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         // WI-1182: platform-scope rejection wire and closure.
         MigrationRejectForm, MigrationRejectPrepared, NoMigrationRejection,
         MigrationRejectExecuted, MigrationRejectionFact, NoMigrationRejectionExecution,
+        // D.8a (WI-1194): SharedDatabase wire and closure.
+        SharedDatabaseRow, SharedDatabaseDetail, NamedSharedDatabase,
+        DbCreateForm, DbCreatePrepared, DbCreateExecuted, NoDbCreate,
+        DbRemoveForm, DbRemovePrepared, DbRemoveExecuted, NoDbRemove,
         // WI-1131 roots the Validate door's whole typed verdict beside them:
         // the selection's scope facts and the roster beside the exact
         // diagnostics, whose dependency closure (ValidationScope,

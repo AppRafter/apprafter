@@ -257,6 +257,10 @@ impl Dispatcher for Scripted {
                     .clone();
                 Ok(ReadAnswer::Plan(answer?))
             }
+            ReadKind::DataDbList => Ok(ReadAnswer::DataDbList(Vec::new())),
+            ReadKind::DataDbStatus { .. } => Ok(ReadAnswer::DataDbStatus(
+                apprafter_core::data::db::NamedSharedDatabase::Missing,
+            )),
         }
     }
 }

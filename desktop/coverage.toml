@@ -108,19 +108,19 @@ slice = "D.12"
 status = "cli-only"
 
 [leaf."db create"]
-status = "planned"
+action = "db.create"
 slice = "D.8"
 
 [leaf."db list"]
-status = "planned"
+action = "db.list"
 slice = "D.8"
 
 [leaf."db rm"]
-status = "planned"
+action = "db.remove"
 slice = "D.8"
 
 [leaf."db status"]
-status = "planned"
+action = "db.status"
 slice = "D.8"
 
 [leaf."destroy"]

@@ -68,6 +68,7 @@ import {
   type TopFixtureId,
   topFixture,
 } from './d5-fixtures';
+import { dataHandlers } from './data';
 import {
   migrationApproveAnswer,
   migrationApproveArgsOf,
@@ -161,7 +162,8 @@ export interface MockD5 {
       | 'app-rollback-start'
       | 'app-unpin-start'
       | 'migration-approve-start'
-      | 'migration-reject-start';
+      | 'migration-reject-start'
+      | (string & {});
     id: string;
   }[];
   /** Which read kinds wait for the harness instead of answering on their macrotask. */
@@ -176,6 +178,7 @@ export interface MockD5 {
     | 'add-source'
     | 'add-hints'
     | 'validate'
+    | (string & {})
   >;
   /** The harness's per-target case override; genuine pack answers, routed, never rebuilt. */
   readonly cases: Map<string, Cases>;
@@ -301,7 +304,7 @@ const liveRead = (
   store: MockStore,
   args: unknown,
   answer: (cases: Cases, target: string) => unknown,
-  kind: 'status' | 'top' | 'platform' | 'apps' | 'app-status' | 'approvals' | 'plan',
+  kind: string,
 ): Promise<unknown> => {
   // A read that cannot name its target is refused as its arguments are — exactly
   // what Tauri's own parser refuses, before any read exists.
@@ -3438,6 +3441,27 @@ export function d5Handlers(
       void emit(INBOX_CHANGED);
       return null;
     },
+    ...dataHandlers({
+      engine,
+      live: (args, answer, kind) =>
+        liveRead(d5, store, args, (_cases, target) => answer(target), kind),
+      liveNamed: (args, answer, kind) => {
+        const parsed = planArgsOf(args);
+        if ('invalid' in parsed) return Promise.reject(parsed.invalid);
+        return liveRead(
+          d5,
+          store,
+          args,
+          (_cases, target) => answer(target, parsed.namespace, parsed.name),
+          kind,
+        );
+      },
+      hasTarget: (target) => routedCasesOf(d5, store, target) !== null,
+      storeRefusal: (target) => storeRefused(store, target),
+      trace: (kind, id) => {
+        d5.trace.push({ kind, id });
+      },
+    }),
   };
   return handlers;
 }

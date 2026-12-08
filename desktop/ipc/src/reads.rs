@@ -93,6 +93,10 @@ impl<T> LiveRead<T> {
             at,
         })
     }
+
+    pub fn from_reached(result: CoreResult<T>, at: u64) -> CoreResult<Self> {
+        projected(result, at, |_| ClusterReach::Reached)
+    }
 }
 
 impl LiveRead<StatusReport> {

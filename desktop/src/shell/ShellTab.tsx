@@ -4,6 +4,7 @@
 import { Activity, type ReactNode } from 'react';
 import { ApprovalsScreenHost } from '../screens/approvals/ApprovalsScreenHost';
 import { AppsScreenHost } from '../screens/apps/AppsScreenHost';
+import { DataScreenHost } from '../screens/data/DataScreenHost';
 import { PlannedSection } from '../screens/placeholders/PlannedSection';
 import type { ReadTabPreviewOwner } from '../screens/readTab/ReadTabPreview';
 import { ReadTabView } from '../screens/readTab/ReadTabView';
@@ -90,6 +91,18 @@ export function ShellTab({
                 // stale row's address cannot survive a target switch. Read-only: the
                 // section exposes no decision control.
                 <ApprovalsScreenHost
+                  key={tab.target}
+                  owner={owner}
+                  live={tab.live ?? true}
+                  onLiveChange={(live) => act({ type: 'setLive', key: tab.key, live })}
+                  onOpenTarget={() => act({ type: 'navigate', key: tab.key, section: 'target' })}
+                  onSecurity={onSecurity}
+                  blocked={blocked}
+                />
+              ) : tab.section === 'data' ? (
+                // D.8 (WI-1194): the real Data screen (Shared databases, Shared volumes,
+                // Secrets, Source credentials), riding the owner's scope, id allocator and cancel path.
+                <DataScreenHost
                   key={tab.target}
                   owner={owner}
                   live={tab.live ?? true}

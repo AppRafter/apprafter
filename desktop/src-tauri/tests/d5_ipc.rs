@@ -2404,6 +2404,94 @@ fn the_migration_reject_prepare_is_refused_from_a_foreign_webview_before_the_gat
     assert_eq!(invoke(&rig, "op_list", json!({})).unwrap(), json!([]));
 }
 
+fn db_create_args(target: &str) -> Value {
+    json!({
+        "args": {
+            "target": target,
+            "name": "orders-db",
+            "namespace": "team-a",
+            "dbType": "pg",
+            "size": "small",
+            "extensions": [],
+            "persistent": false,
+        }
+    })
+}
+
+fn db_remove_args(target: &str) -> Value {
+    json!({
+        "args": {
+            "target": target,
+            "namespace": "team-a",
+            "name": "orders-db",
+        }
+    })
+}
+
+#[test]
+fn a_locked_app_refuses_db_prepare_commands_before_anything_runs() {
+    let rig = rig(Settings::default());
+    for (cmd, args) in [
+        ("op_start_db_create_prepare", db_create_args("prod")),
+        ("op_start_db_remove_prepare", db_remove_args("prod")),
+    ] {
+        match invoke(&rig, cmd, args) {
+            Err(Value::Object(error)) => assert_eq!(error["code"], json!(errors::LOCKED), "{cmd}"),
+            other => panic!("locked {cmd} did not refuse: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn malformed_db_prepare_invocations_start_nothing_and_the_parser_refuses_them() {
+    let rig = rig_live_reads(lock_off());
+    let bad_create = [
+        json!({}),
+        json!({ "args": { "target": "prod", "namespace": "team-a", "name": "orders-db" } }),
+        json!({ "args": { "target": "prod", "name": "orders-db", "namespace": "team-a", "dbType": "pg", "size": "small", "extensions": [], "persistent": false, "extra": 1 } }),
+    ];
+    for args in bad_create {
+        assert!(
+            matches!(invoke(&rig, "op_start_db_create_prepare", args), Err(Value::String(_))),
+            "malformed db create should fail parse"
+        );
+    }
+    let bad_remove = [
+        json!({}),
+        json!({ "args": { "target": "prod", "namespace": "team-a" } }),
+        json!({ "args": { "target": "prod", "namespace": "team-a", "name": "orders-db", "uid": "u", "resourceVersion": "1" } }),
+        json!({ "args": { "target": "prod", "namespace": "team-a", "name": "orders-db", "force": true } }),
+    ];
+    for args in bad_remove {
+        assert!(
+            matches!(invoke(&rig, "op_start_db_remove_prepare", args), Err(Value::String(_))),
+            "malformed db remove should fail parse"
+        );
+    }
+    assert_eq!(invoke(&rig, "op_list", json!({})).unwrap(), json!([]));
+}
+
+#[test]
+fn db_prepare_and_read_commands_are_refused_from_a_foreign_webview() {
+    let rig = rig(lock_off());
+    let foreign = WebviewWindowBuilder::new(&rig._app, "other", WebviewUrl::default())
+        .build()
+        .unwrap();
+    for (cmd, args, cap) in [
+        ("op_start_db_create_prepare", db_create_args("prod"), "allow-op-start-db-create-prepare"),
+        ("op_start_db_remove_prepare", db_remove_args("prod"), "allow-op-start-db-remove-prepare"),
+        ("data_db_list", json!({ "target": "prod", "readId": 1 }), "allow-data-db-list"),
+        ("data_db_status", json!({ "target": "prod", "namespace": "team-a", "name": "orders-db", "readId": 2 }), "allow-data-db-status"),
+    ] {
+        match invoke_on(&foreign, cmd, args) {
+            Err(Value::String(error)) => {
+                assert!(error.contains("not allowed on window") && error.contains(cap), "{cmd}: {error}");
+            }
+            other => panic!("foreign {cmd} answered: {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn the_migration_approve_prepare_is_refused_from_a_foreign_webview_before_the_gate() {
     let rig = rig(lock_off());

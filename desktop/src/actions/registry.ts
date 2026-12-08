@@ -52,6 +52,11 @@ export const ACTION_IDS = [
   'migration.list',
   'migration.approve',
   'migration.reject',
+  // D.8a: SharedDatabase reads, creation, and removal (WI-1194).
+  'db.list',
+  'db.status',
+  'db.create',
+  'db.remove',
 ] as const;
 
 export type ActionId = (typeof ACTION_IDS)[number];
@@ -121,6 +126,11 @@ export const ACTION_COMMANDS: { readonly [K in ActionId]: ApiCommand } = {
   'migration.list': 'migration_plans',
   'migration.approve': 'op_start_migration_approve_prepare',
   'migration.reject': 'op_start_migration_reject_prepare',
+  // Data › Shared databases (D.8a, WI-1194).
+  'db.list': 'data_db_list',
+  'db.status': 'data_db_status',
+  'db.create': 'op_start_db_create_prepare',
+  'db.remove': 'op_start_db_remove_prepare',
 };
 
 /**

@@ -96,6 +96,8 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
       api.appStatus('prod-eu', 'web-prod', null, undefined, undefined, undefined, 305),
     migration_plans: () => api.migrationPlans('prod-eu', 316),
     migration_plan: () => api.migrationPlan('prod-eu', 'shop', 'shop-1', 317),
+    data_db_list: () => api.dataDbList('prod-eu', 318),
+    data_db_status: () => api.dataDbStatus('prod-eu', 'shop', 'orders-db', 319),
     add_source_inspect: () => api.addSourceInspect('/picked/landing', 'origin', 306),
     app_add_hints: () => api.appAddHints('prod-eu', 312),
     app_validate: () => api.appValidate('/picked/landing', 313),
@@ -171,6 +173,22 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
         target: 'prod-eu',
         namespace: 'apprafter-system',
         name: 'platform-pending',
+      }),
+    op_start_db_create_prepare: () =>
+      api.opStartDbCreatePrepare({
+        target: 'prod-eu',
+        name: 'cache',
+        namespace: 'shop',
+        dbType: 'redis',
+        size: 'small',
+        extensions: [],
+        persistent: false,
+      }),
+    op_start_db_remove_prepare: () =>
+      api.opStartDbRemovePrepare({
+        target: 'prod-eu',
+        namespace: 'shop',
+        name: 'session-cache',
       }),
     add_scaffold_suggest: () => api.addScaffoldSuggest('/picked/landing', 307),
     add_scaffold_prepare: () =>

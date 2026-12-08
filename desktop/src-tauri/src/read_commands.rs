@@ -26,6 +26,7 @@ use apprafter_core::apps::add_hints::AddHints;
 use apprafter_core::apps::validate::SelectedValidation;
 use apprafter_core::apps::{AppListRow, AppListScope, NamedRegistration};
 use apprafter_core::cluster::ClusterReach;
+use apprafter_core::data::db::{NamedSharedDatabase, SharedDatabaseRow};
 use apprafter_core::error::CoreError;
 use apprafter_core::migration::{MigrationPlanRow, NamedPlan};
 use apprafter_core::platform::PlatformReport;
@@ -211,6 +212,9 @@ fn read_proves_contact(answer: &ReadAnswer) -> bool {
         // registration drill-in's.
         ReadAnswer::Plan(apprafter_core::migration::NamedPlan::Found { .. }) => true,
         ReadAnswer::Plan(apprafter_core::migration::NamedPlan::Missing) => false,
+        ReadAnswer::DataDbList(_) => true,
+        ReadAnswer::DataDbStatus(NamedSharedDatabase::Found { .. }) => true,
+        ReadAnswer::DataDbStatus(NamedSharedDatabase::Missing) => false,
         // The Add-source inspection answers about a LOCAL folder (WI-1081):
         // git children and a cue evaluation over the chosen directory — the
         // cluster is never asked, so it never counts as contacted.
@@ -457,6 +461,56 @@ pub(crate) fn migration_plan(
         ReadKind::MigrationPlan { namespace, name },
         read_id,
         plan_envelope,
+    )
+}
+
+fn reached_envelope<T>(
+    answer: ReadOutcome,
+    at: u64,
+    extract: impl FnOnce(ReadAnswer) -> Option<T>,
+) -> Result<LiveRead<T>, UiError> {
+    match answer {
+        Ok(ans) => match extract(ans) {
+            Some(v) => LiveRead::from_reached(Ok(v), at).map_err(|e| UiError::from(&e)),
+            None => Err(internal("the read answered another kind than it ran")),
+        },
+        Err(shared) => LiveRead::from_error_ref(&shared, at).map_err(|e| UiError::from(&e)),
+    }
+}
+
+/// All SharedDatabases visible on the named target across every namespace (D.8a, WI-1194).
+pub(crate) fn data_db_list(
+    shell: &Shell,
+    target: String,
+    read_id: ReadId,
+) -> Result<LiveRead<Vec<SharedDatabaseRow>>, UiError> {
+    live_read(shell, &target, ReadKind::DataDbList, read_id, |ans, at| {
+        reached_envelope(ans, at, |a| match a {
+            ReadAnswer::DataDbList(rows) => Some(rows),
+            _ => None,
+        })
+    })
+}
+
+/// One exact SharedDatabase's read-only status by namespace + name (D.8a, WI-1194).
+pub(crate) fn data_db_status(
+    shell: &Shell,
+    target: String,
+    namespace: String,
+    name: String,
+    read_id: ReadId,
+) -> Result<LiveRead<NamedSharedDatabase>, UiError> {
+    live_read(
+        shell,
+        &target,
+        ReadKind::DataDbStatus { namespace, name },
+        read_id,
+        |ans, at| {
+            reached_envelope(ans, at, |a| match a {
+                ReadAnswer::DataDbStatus(named) => Some(named),
+                _ => None,
+            })
+        },
     )
 }
 

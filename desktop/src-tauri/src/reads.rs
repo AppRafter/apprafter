@@ -142,6 +142,13 @@ pub enum ReadKind {
         /// The exact plan name, as the list row carried it.
         name: String,
     },
+    /// SharedDatabase all-namespace inventory (D.8a).
+    DataDbList,
+    /// SharedDatabase exact namespace/name detail (D.8a).
+    DataDbStatus {
+        namespace: String,
+        name: String,
+    },
 }
 
 /// One read's typed answer: Core's own report, carried whole — the types the frozen
@@ -200,6 +207,8 @@ pub enum ReadAnswer {
     /// detail. Absent fields inside a found plan stay absent, exactly as the
     /// object carried them.
     Plan(apprafter_core::migration::NamedPlan),
+    DataDbList(Vec<apprafter_core::data::db::SharedDatabaseRow>),
+    DataDbStatus(apprafter_core::data::db::NamedSharedDatabase),
 }
 
 /// The dispatch seam the read registry runs reads through: one target's read of one
@@ -508,6 +517,18 @@ impl Dispatcher for CoreReads {
                 let lease = self.shared_access(target.name(), cancel)?;
                 apprafter_core::migration::read_plan_with(lease.kube(), &namespace, &name, cancel)
                     .map(ReadAnswer::Plan)
+                    .map_err(Arc::new)
+            }
+            ReadKind::DataDbList => {
+                let lease = self.shared_access(target.name(), cancel)?;
+                apprafter_core::data::db::list_with(lease.kube(), cancel)
+                    .map(ReadAnswer::DataDbList)
+                    .map_err(Arc::new)
+            }
+            ReadKind::DataDbStatus { namespace, name } => {
+                let lease = self.shared_access(target.name(), cancel)?;
+                apprafter_core::data::db::status_with(lease.kube(), &namespace, &name, cancel)
+                    .map(ReadAnswer::DataDbStatus)
                     .map_err(Arc::new)
             }
             // Unreachable: the Add-source inspection (WI-1081) and the Validate

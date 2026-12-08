@@ -1,0 +1,147 @@
+/* SPDX-License-Identifier: FSL-1.1-Apache-2.0 */
+/* Data section layout and form styles using tokens.css */
+
+.data-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.data-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.data-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 220px;
+  max-width: 300px;
+  min-width: 180px;
+}
+
+.data-search-icon {
+  position: absolute;
+  left: 10px;
+  color: var(--fg-faint);
+  font-size: 13px;
+  pointer-events: none;
+}
+
+.data-search-input {
+  width: 100%;
+  height: var(--h-30, 30px);
+  padding: 0 10px 0 30px;
+  border-radius: var(--r-4, 4px);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: var(--fs-12);
+}
+
+.data-search-input::placeholder {
+  color: var(--fg-faint);
+}
+
+.data-cell-mono {
+  font-family: var(--font-mono);
+  font-size: var(--fs-11-5);
+}
+
+.data-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.data-row-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.data-detail-card {
+  border: 1px solid var(--border);
+  border-radius: var(--r-6);
+  background: var(--surface);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.data-detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.data-detail-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  font-size: var(--fs-14);
+}
+
+.data-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.data-form-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.data-segment {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.data-segment-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.data-checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-12);
+  color: var(--fg-muted);
+  cursor: pointer;
+}
+
+.data-note-box {
+  border: 1px solid var(--border);
+  border-radius: var(--r-4);
+  background: var(--surface-2);
+  padding: 10px 12px;
+  font-size: var(--fs-12);
+  color: var(--fg-muted);
+}
+
+.data-dynamic-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.data-kv-row {
+  display: grid;
+  grid-template-columns: 1fr 1.2fr auto;
+  gap: 8px;
+  align-items: end;
+}

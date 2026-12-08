@@ -81,6 +81,11 @@ pub use migration::{
     KubeApprovalPatched, KubeMigrationWrite, KubeRejectionPatched, MIGRATION_PLAN_RESOURCE,
 };
 
+/// Narrow Data-slice write and controller-cert read seam (D.8).
+pub mod data;
+
+pub use data::{KubeDataApplied, KubeDataDeleteOutcome, KubeDataWrite};
+
 /// How long past the request timeout kubectl may take to start, fail and exit.
 const KUBECTL_GRACE: Duration = Duration::from_secs(2);
 /// kubectl can print a whole HTML page through a misbehaving proxy; a detail is one short line.
@@ -339,6 +344,10 @@ pub trait Kube: Send + Sync {
     /// write behind the ONE narrow [`KubeMigrationWrite`] seam rather than
     /// a status writer.
     fn migration_writes(&self) -> Option<&dyn KubeMigrationWrite> {
+        None
+    }
+
+    fn data_writes(&self) -> Option<&dyn KubeDataWrite> {
         None
     }
 }
@@ -603,6 +612,10 @@ impl Kube for KubectlKube {
     }
 
     fn migration_writes(&self) -> Option<&dyn KubeMigrationWrite> {
+        Some(self)
+    }
+
+    fn data_writes(&self) -> Option<&dyn KubeDataWrite> {
         Some(self)
     }
 
@@ -871,11 +884,11 @@ pub(crate) mod tests {
     use cli_core::target::{Target, TargetConfig, TargetCredentials};
     use cli_state::{HetznerCloudState, State, StatePaths};
 
-    struct Setup {
+    pub(crate) struct Setup {
         _dir: tempfile::TempDir,
-        bin: PathBuf,
-        ctx: Context,
-        target: TargetRef,
+        pub(crate) bin: PathBuf,
+        pub(crate) ctx: Context,
+        pub(crate) target: TargetRef,
     }
 
     impl Setup {
@@ -891,7 +904,7 @@ pub(crate) mod tests {
 
     /// Target `prod` caching a plaintext kubeconfig (no key needed), and a context whose only
     /// tool directory is `bin`.
-    fn setup(timeout: Duration) -> Setup {
+    pub(crate) fn setup(timeout: Duration) -> Setup {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();

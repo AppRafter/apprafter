@@ -124,6 +124,8 @@ mod migration_approve;
 pub use migration_approve::start_migration_approve_prepare;
 mod migration_reject;
 pub use migration_reject::start_migration_reject_prepare;
+mod data_db;
+pub use data_db::{start_db_create_prepare, start_db_remove_prepare};
 
 /// A report as the page receives it. A derived `Serialize` with string keys cannot fail; if it
 /// ever did, the panic is the operation's `internal` error.

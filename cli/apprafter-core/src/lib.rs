@@ -43,6 +43,7 @@ pub mod apps;
 pub mod cancel;
 pub mod cluster;
 pub mod context;
+pub mod data;
 pub mod doctor;
 pub mod env;
 pub mod error;

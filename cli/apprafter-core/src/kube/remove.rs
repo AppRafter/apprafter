@@ -288,7 +288,7 @@ impl KubectlKube {
     /// is `Ok(None)`: dispatched-or-not unknown, `Unknown` at the verdicts, never a
     /// claimed non-write, never a retry. `Ok(Some)` is a finished child whose verdict
     /// the caller classifies.
-    fn run_conditional(
+    pub(super) fn run_conditional(
         &self,
         body: &[u8],
         args_for: impl FnOnce(&Path) -> Vec<String>,
@@ -415,7 +415,7 @@ fn refused_at_the_door(detail: &str) -> CoreError {
 /// A built body's exact bytes, pretty-serialised as the create-only write's tempfile
 /// body is. A serialisation failure is impossible for the bodies this module builds —
 /// and is still a typed `Err` fired before any tempfile or child, never a panic.
-fn body_bytes(body: &Value, what: &str) -> CoreResult<Vec<u8>> {
+pub(super) fn body_bytes(body: &Value, what: &str) -> CoreResult<Vec<u8>> {
     serde_json::to_vec_pretty(body)
         .map_err(|e| refused_at_the_door(&format!("serialise {what}: {e}")))
 }
@@ -425,7 +425,7 @@ fn body_bytes(body: &Value, what: &str) -> CoreResult<Vec<u8>> {
 /// them against the object under that name and refuses with a 409 when either no longer
 /// matches. Built here alone: no caller body, and no grace or propagation decisions
 /// beyond Argo CD's own defaults.
-fn delete_options(uid: &str, resource_version: &str) -> Value {
+pub(super) fn delete_options(uid: &str, resource_version: &str) -> Value {
     serde_json::json!({
         "apiVersion": "v1",
         "kind": "DeleteOptions",
@@ -457,7 +457,7 @@ fn finalizers_patch(uid: &str, resource_version: &str, finalizers: &[String]) ->
 /// does; kubectl streams the file's bytes as the DELETE's own body (WI-1093's
 /// loopback-verified shape). The no-cache pair is appended later, LAST, by the marker
 /// decoration.
-fn delete_args(url: &str, body: &Path) -> Vec<String> {
+pub(super) fn delete_args(url: &str, body: &Path) -> Vec<String> {
     vec![
         "delete".to_string(),
         "--raw".to_string(),
@@ -500,7 +500,7 @@ fn patch_args(name: &str, patch: &Path) -> Vec<String> {
 /// dispatched, a signal — is [`KubeDeleted::Unknown`]: kubectl exiting nonzero does
 /// NOT prove no delete, because the connection may have died after the apiserver
 /// accepted it. No raw stderr text ever leaves this function.
-fn deleted_of(out: &Finished) -> KubeDeleted {
+pub(super) fn deleted_of(out: &Finished) -> KubeDeleted {
     if out.success {
         return KubeDeleted::Deleted;
     }
@@ -570,7 +570,7 @@ fn finalizers_patched_of(
 /// in a generic 422 — proves nothing and is never classified. The prefixes are matched
 /// exactly as kubectl prints them; the first line that names a nonempty reason wins.
 /// `None` when kubectl named no reason.
-fn status_reason(stderr: &str) -> Option<&str> {
+pub(super) fn status_reason(stderr: &str) -> Option<&str> {
     const SERVER: &str = "Error from server (";
     const MUST_LOGIN: &str = "error: You must be logged in to the server (";
     for line in stderr.lines() {

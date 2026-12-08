@@ -56,8 +56,8 @@ test('the four frozen D5 event names are exactly the generated frozen ones', () 
 });
 
 // Add's target hints, like the other target reads, require an unlocked store.
-test('the generated surface is 79 commands with 13 locked, and holds exactly the ten D5 commands — none answered while locked', () => {
-  expect(COMMANDS).toHaveLength(79);
+test('the generated surface is 83 commands with 13 locked, and holds exactly the ten D5 commands — none answered while locked', () => {
+  expect(COMMANDS).toHaveLength(83);
   expect(ALLOWED_WHILE_LOCKED).toHaveLength(13);
   for (const command of D5_COMMANDS) {
     expect(COMMANDS, command).toContain(command);
@@ -161,6 +161,15 @@ test('the generated surface is 79 commands with 13 locked, and holds exactly the
   expect(ALLOWED_WHILE_LOCKED, 'op_start_migration_reject_prepare').not.toContain(
     'op_start_migration_reject_prepare',
   );
+  for (const cmd of [
+    'data_db_list',
+    'data_db_status',
+    'op_start_db_create_prepare',
+    'op_start_db_remove_prepare',
+  ] as const) {
+    expect(COMMANDS, cmd).toContain(cmd);
+    expect(ALLOWED_WHILE_LOCKED, cmd).not.toContain(cmd);
+  }
 });
 
 // --- Compile-only witnesses. Type facts, erased before any run: the project's own

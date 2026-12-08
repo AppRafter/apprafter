@@ -232,6 +232,10 @@
     // MAIN window; requires `spec.scope.type == "platform"`, asks the OS gesture
     // via `op_execute`, and grants no direct patch permission.
     "allow-op-start-migration-reject-prepare",
+    "allow-data-db-list",
+    "allow-data-db-status",
+    "allow-op-start-db-create-prepare",
+    "allow-op-start-db-remove-prepare",
     // D.6 (WI-1089): the Add wizard's LOCAL Generate surface in the unlocked
     // MAIN window — the one shared runtime detection of the chosen folder
     // beside the registry's closed choices, and the local manifest

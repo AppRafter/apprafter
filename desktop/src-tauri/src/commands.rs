@@ -22,6 +22,7 @@ use std::sync::Arc;
 use apprafter_core::apps::add_hints::AddHints;
 use apprafter_core::apps::validate::SelectedValidation;
 use apprafter_core::apps::{AppListRow, AppListScope, NamedRegistration, UnhealthyAck};
+use apprafter_core::data::db::{NamedSharedDatabase, SharedDatabaseRow};
 use apprafter_core::migration::{MigrationPlanRow, NamedPlan};
 use apprafter_core::platform::PlatformReport;
 use apprafter_core::session::WhoamiReport;
@@ -33,12 +34,13 @@ use apprafter_core::top::TopRead;
 use apprafter_core::{SecretString, UiError};
 use apprafter_desktop_ipc::{
     AddSourceRead, AppAddForm, AppInfo, AppRemoveForm, AppRestartForm, AppRollbackForm,
-    AppUnpinForm, CatalogueSourceArg, DraftId, InboxId, InboxItem, LiveRead, LocalScaffoldArgs,
-    LocalScaffoldPlanned, LocalScaffoldSuggestions, LockOffPlan, LockOnPlan, LockSectionInfo,
-    LockState, MigrationApproveForm, MigrationRejectForm, NoticePermission,
-    NoticePermissionIntroduction, NoticePermissionOutcome, NotifierInfo, OpEvent, OpId, OpSummary,
-    PlanView, ReadId, Settings, StandaloneScaffoldArgs, StandaloneScaffoldPlanned, Subscribed,
-    SubscriptionId, TargetAddArgs, Theme, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration,
+    AppUnpinForm, CatalogueSourceArg, DbCreateForm, DbRemoveForm, DraftId, InboxId, InboxItem,
+    LiveRead, LocalScaffoldArgs, LocalScaffoldPlanned, LocalScaffoldSuggestions, LockOffPlan,
+    LockOnPlan, LockSectionInfo, LockState, MigrationApproveForm, MigrationRejectForm,
+    NoticePermission, NoticePermissionIntroduction, NoticePermissionOutcome, NotifierInfo, OpEvent,
+    OpId, OpSummary, PlanView, ReadId, Settings, StandaloneScaffoldArgs, StandaloneScaffoldPlanned,
+    Subscribed, SubscriptionId, TargetAddArgs, Theme, TrayInfo, TrayNoticeChoice,
+    TrayNoticeRegistration,
 };
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Runtime, State, Webview, WebviewWindow};
@@ -712,6 +714,34 @@ pub async fn migration_plan(
     .await
 }
 
+/// All SharedDatabases on the named target across every namespace (D.8a, WI-1194).
+#[tauri::command]
+pub async fn data_db_list(
+    shell: ShellState<'_>,
+    target: String,
+    read_id: ReadId,
+) -> Result<LiveRead<Vec<SharedDatabaseRow>>, UiError> {
+    on_shell_ui(&shell, move |shell| {
+        read_commands::data_db_list(shell, target, read_id)
+    })
+    .await
+}
+
+/// One exact SharedDatabase status by namespace + name (D.8a, WI-1194).
+#[tauri::command]
+pub async fn data_db_status(
+    shell: ShellState<'_>,
+    target: String,
+    namespace: String,
+    name: String,
+    read_id: ReadId,
+) -> Result<LiveRead<NamedSharedDatabase>, UiError> {
+    on_shell_ui(&shell, move |shell| {
+        read_commands::data_db_status(shell, target, namespace, name, read_id)
+    })
+    .await
+}
+
 /// The Add wizard's one local source inspection (D.6, WI-1081), owned by the
 /// page's `readId`: the chosen folder and its optional remote select the read,
 /// the two halves move back separately (Git beside manifest; an unrunnable
@@ -1082,6 +1112,24 @@ pub fn op_start_migration_reject_prepare(
     args: MigrationRejectForm,
 ) -> Result<OpId, UiError> {
     target_ops::start_migration_reject_prepare(&shell, args)
+}
+
+/// Prepare a SharedDatabase creation on the named target (D.8a, WI-1194).
+#[tauri::command]
+pub fn op_start_db_create_prepare(
+    shell: ShellState<'_>,
+    args: DbCreateForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_db_create_prepare(&shell, args)
+}
+
+/// Prepare a SharedDatabase removal on the named target (D.8a, WI-1194).
+#[tauri::command]
+pub fn op_start_db_remove_prepare(
+    shell: ShellState<'_>,
+    args: DbRemoveForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_db_remove_prepare(&shell, args)
 }
 
 // D.6 (WI-1089): the Add wizard's LOCAL Generate surface. Both are ASYNC and

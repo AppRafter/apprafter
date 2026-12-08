@@ -213,6 +213,16 @@ describe('each function sends its command with camelCase arguments', () => {
       'migration_plan',
       { target: 'prod-eu', namespace: 'shop', name: 'shop-1', readId: 902 },
     ],
+    dataDbList: [
+      () => api.dataDbList('prod-eu', 903),
+      'data_db_list',
+      { target: 'prod-eu', readId: 903 },
+    ],
+    dataDbStatus: [
+      () => api.dataDbStatus('prod-eu', 'shop', 'orders-db', 904),
+      'data_db_status',
+      { target: 'prod-eu', namespace: 'shop', name: 'orders-db', readId: 904 },
+    ],
     readCancel: [() => api.readCancel(7), 'read_cancel', { readId: 7 }],
     opStartNodeStatus: [
       () => api.opStartNodeStatus('prod-eu'),
@@ -390,6 +400,46 @@ describe('each function sends its command with camelCase arguments', () => {
           target: 'prod-eu',
           namespace: 'apprafter-system',
           name: 'platform-bump',
+        },
+      },
+    ],
+    opStartDbCreatePrepare: [
+      () =>
+        api.opStartDbCreatePrepare({
+          target: 'prod-eu',
+          name: 'orders-db',
+          namespace: 'shop',
+          dbType: 'pg',
+          size: 'small',
+          extensions: ['pgvector'],
+          persistent: false,
+        }),
+      'op_start_db_create_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          name: 'orders-db',
+          namespace: 'shop',
+          dbType: 'pg',
+          size: 'small',
+          extensions: ['pgvector'],
+          persistent: false,
+        },
+      },
+    ],
+    opStartDbRemovePrepare: [
+      () =>
+        api.opStartDbRemovePrepare({
+          target: 'prod-eu',
+          namespace: 'shop',
+          name: 'orders-db',
+        }),
+      'op_start_db_remove_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          namespace: 'shop',
+          name: 'orders-db',
         },
       },
     ],

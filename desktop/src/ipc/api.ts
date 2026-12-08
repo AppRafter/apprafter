@@ -15,6 +15,8 @@ import type { AppRollbackForm } from './generated/AppRollbackForm';
 import type { AppUnpinForm } from './generated/AppUnpinForm';
 import type { CatalogueSourceArg } from './generated/CatalogueSourceArg';
 import type { COMMANDS } from './generated/commands';
+import type { DbCreateForm } from './generated/DbCreateForm';
+import type { DbRemoveForm } from './generated/DbRemoveForm';
 import type { DraftId } from './generated/DraftId';
 import { DESKTOP_ERROR_CODES } from './generated/errors';
 import type { InboxId } from './generated/InboxId';
@@ -32,6 +34,7 @@ import type { MigrationPlanRow } from './generated/MigrationPlanRow';
 import type { MigrationRejectForm } from './generated/MigrationRejectForm';
 import type { NamedPlan } from './generated/NamedPlan';
 import type { NamedRegistration } from './generated/NamedRegistration';
+import type { NamedSharedDatabase } from './generated/NamedSharedDatabase';
 import type { NoticePermission } from './generated/NoticePermission';
 import type { NoticePermissionIntroduction } from './generated/NoticePermissionIntroduction';
 import type { NoticePermissionOutcome } from './generated/NoticePermissionOutcome';
@@ -44,6 +47,7 @@ import type { PlatformReport } from './generated/PlatformReport';
 import type { ReadId } from './generated/ReadId';
 import type { SelectedValidation } from './generated/SelectedValidation';
 import type { Settings } from './generated/Settings';
+import type { SharedDatabaseRow } from './generated/SharedDatabaseRow';
 import type { SshKeyCandidate } from './generated/SshKeyCandidate';
 import type { SshKeyInfo } from './generated/SshKeyInfo';
 import type { StandaloneScaffoldArgs } from './generated/StandaloneScaffoldArgs';
@@ -134,6 +138,9 @@ export const API_COMMANDS = [
   // detail at its exact namespace+name. No decision command exists here.
   'migration_plans',
   'migration_plan',
+  // D.8a (WI-1194): SharedDatabase reads and prepare operations.
+  'data_db_list',
+  'data_db_status',
   'read_cancel',
   'op_start_node_status',
   // D.6 (WI-1065): one exact registration's streamed logs, the operation lifecycle.
@@ -182,6 +189,9 @@ export const API_COMMANDS = [
   // D.7 (WI-1182): platform-scope MigrationPlan rejection prepare — refuses
   // non-platform scopes natively and asks OS confirmation before writing.
   'op_start_migration_reject_prepare',
+  // D.8a (WI-1194): SharedDatabase creation & removal prepare.
+  'op_start_db_create_prepare',
+  'op_start_db_remove_prepare',
   // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the one shared
   // runtime detection of the chosen folder beside the registry's closed
   // choices, and the local manifest preparation holding the reviewed
@@ -543,6 +553,12 @@ export const migrationPlans = (target: string, readId: ReadId) =>
  */
 export const migrationPlan = (target: string, namespace: string, name: string, readId: ReadId) =>
   call<LiveRead<NamedPlan>>('migration_plan', { target, namespace, name, readId });
+/** List all SharedDatabases across all namespaces on the named target (D.8a, WI-1194). */
+export const dataDbList = (target: string, readId: ReadId) =>
+  call<LiveRead<SharedDatabaseRow[]>>('data_db_list', { target, readId });
+/** Read one SharedDatabase's full status by exact namespace + name (D.8a, WI-1194). */
+export const dataDbStatus = (target: string, namespace: string, name: string, readId: ReadId) =>
+  call<LiveRead<NamedSharedDatabase>>('data_db_status', { target, namespace, name, readId });
 /**
  * The Add form's one target-hints read (D.6, WI-1163), owned by the page's
  * `readId`: the named target is the whole ask, and the typed answer moves back
@@ -697,6 +713,12 @@ export const opStartMigrationApprovePrepare = (args: MigrationApproveForm) =>
  */
 export const opStartMigrationRejectPrepare = (args: MigrationRejectForm) =>
   call<OpId>('op_start_migration_reject_prepare', { args });
+/** Prepare a SharedDatabase creation on the named target (D.8a, WI-1194). */
+export const opStartDbCreatePrepare = (args: DbCreateForm) =>
+  call<OpId>('op_start_db_create_prepare', { args });
+/** Prepare a SharedDatabase removal on the named target (D.8a, WI-1194). */
+export const opStartDbRemovePrepare = (args: DbRemoveForm) =>
+  call<OpId>('op_start_db_remove_prepare', { args });
 /**
  * The Add wizard's ONE shared runtime detection of the chosen folder beside
  * the shared registry's closed choices (D.6, WI-1089): what the folder's own

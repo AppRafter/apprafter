@@ -16,19 +16,19 @@ test('a planned section has its page title and copy, and names its slice', () =>
 });
 
 test('a command that runs on the CLI’s active target says to switch to the tab’s first', () => {
-  // D.7 mounted the Approvals screen (WI-1180), so the still-planned Data section
+  // D.8 mounted the Data screen (WI-1194), so the still-planned Network section
   // carries the placeholder's contract: the design's sub, the slice's words, the
   // switch-to-this-target hint and the CLI command that does it meanwhile.
-  const { container } = render(<PlannedSection section="data" target="prod-eu" />);
+  const { container } = render(<PlannedSection section="network" target="prod-eu" />);
   expect(
     screen.getByText(
-      'Databases, volumes, secrets and repository credentials that live beside your applications. Apps can only bind what sits in their own namespace.',
+      'Public ingress through the platform Gateway — domains, TLS, the origin firewall — and what applications may reach outbound.',
     ),
   ).toBeDefined();
-  expect(screen.getByRole('heading', { name: 'Data arrives in D.8.' })).toBeDefined();
+  expect(screen.getByRole('heading', { name: 'Networking arrives in D.9.' })).toBeDefined();
   expect(container.querySelector('.state-text')?.textContent).toBe(
     'Until then the CLI does it, on its active target: run apprafter target use prod-eu first.',
   );
   expect(screen.getByText('apprafter target use prod-eu').tagName).toBe('CODE');
-  expect(container.querySelector('.state-meta')?.textContent).toBe('apprafter db list');
+  expect(container.querySelector('.state-meta')?.textContent).toBe('apprafter target domain list');
 });

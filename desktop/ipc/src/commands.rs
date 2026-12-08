@@ -162,6 +162,11 @@ pub const COMMANDS: &[&str] = &[
     // any non-platform `spec.scope.type` (even inside `apprafter-system`),
     // holds no runnable plan on refusal, and asks OS confirmation before writing.
     "op_start_migration_reject_prepare",
+    // D.8a (WI-1194): SharedDatabase reads and bounded create / destructive rm prepares.
+    "data_db_list",
+    "data_db_status",
+    "op_start_db_create_prepare",
+    "op_start_db_remove_prepare",
     // D.6 (WI-1131): the Validate door's one local read — the explicitly
     // selected folder or `.cue` file over the same live-read path as the
     // Add-source inspection beside it: page-owned id, reservation at
