@@ -86,6 +86,11 @@ pub mod data;
 
 pub use data::{KubeDataApplied, KubeDataDeleteOutcome, KubeDataWrite};
 
+/// Narrow Networking-slice PlatformStack read/patch and SSA write seam (D.9).
+pub mod networking;
+
+pub use networking::{platformstack_managed_fields_args, KubeNetworkingRead, KubeNetworkingWrite};
+
 /// How long past the request timeout kubectl may take to start, fail and exit.
 const KUBECTL_GRACE: Duration = Duration::from_secs(2);
 /// kubectl can print a whole HTML page through a misbehaving proxy; a detail is one short line.
@@ -348,6 +353,14 @@ pub trait Kube: Send + Sync {
     }
 
     fn data_writes(&self) -> Option<&dyn KubeDataWrite> {
+        None
+    }
+
+    fn networking_reads(&self) -> Option<&dyn KubeNetworkingRead> {
+        None
+    }
+
+    fn networking_writes(&self) -> Option<&dyn KubeNetworkingWrite> {
         None
     }
 }
@@ -616,6 +629,14 @@ impl Kube for KubectlKube {
     }
 
     fn data_writes(&self) -> Option<&dyn KubeDataWrite> {
+        Some(self)
+    }
+
+    fn networking_reads(&self) -> Option<&dyn KubeNetworkingRead> {
+        Some(self)
+    }
+
+    fn networking_writes(&self) -> Option<&dyn KubeNetworkingWrite> {
         Some(self)
     }
 

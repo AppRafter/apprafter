@@ -12,6 +12,9 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use super::networking::{
+    platformstack_managed_fields_args, KubeNetworkingRead, PLATFORMSTACK_RESOURCE,
+};
 use super::rollback::{workload_cr_managed_fields_args, WORKLOAD_CR_RESOURCE};
 use super::{
     create_of, get_of, list_of, no_answer, raw_args, raw_of, version_of, Finished, Kube,
@@ -187,6 +190,10 @@ impl Kube for FakeKube {
         Some(self)
     }
 
+    fn networking_reads(&self) -> Option<&dyn KubeNetworkingRead> {
+        Some(self)
+    }
+
     fn server_version(&self, cancel: &CancellationToken) -> CoreResult<KubeVersion> {
         version_of(&self.answer(raw_args("/version"), cancel)?, 0)
     }
@@ -220,6 +227,18 @@ impl KubeRollback for FakeKube {
         get_of(
             WORKLOAD_CR_RESOURCE,
             &self.answer(workload_cr_managed_fields_args(name, namespace), cancel)?,
+        )
+    }
+}
+
+impl KubeNetworkingRead for FakeKube {
+    fn get_platformstack_with_managed_fields(
+        &self,
+        cancel: &CancellationToken,
+    ) -> CoreResult<Option<Value>> {
+        get_of(
+            PLATFORMSTACK_RESOURCE,
+            &self.answer(platformstack_managed_fields_args(), cancel)?,
         )
     }
 }

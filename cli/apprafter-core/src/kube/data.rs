@@ -47,8 +47,11 @@ pub enum KubeDataDeleteOutcome {
 
 /// Narrow Data-slice write + controller-cert read seam over [`Kube`].
 pub trait KubeDataWrite: Kube {
-    fn create_manifest(&self, manifest: &Value, cancel: &CancellationToken)
-        -> CoreResult<KubeCreated>;
+    fn create_manifest(
+        &self,
+        manifest: &Value,
+        cancel: &CancellationToken,
+    ) -> CoreResult<KubeCreated>;
 
     fn apply_manifest(
         &self,
@@ -166,7 +169,10 @@ impl KubeDataWrite for KubectlKube {
         if group_version != DATA_GROUP_VERSION {
             return Err(refused_before_dispatch("unsupported API group/version"));
         }
-        if !matches!(plural, "shareddatabases" | "sharedvolumes" | "sourcecredentials") {
+        if !matches!(
+            plural,
+            "shareddatabases" | "sharedvolumes" | "sourcecredentials"
+        ) {
             return Err(refused_before_dispatch("unsupported Data resource plural"));
         }
         if !is_dns_subdomain(namespace) || !is_dns_subdomain(name) {
@@ -185,7 +191,10 @@ impl KubeDataWrite for KubectlKube {
             ));
         }
         let url = format!("/apis/{group_version}/namespaces/{namespace}/{plural}/{name}");
-        let bytes = body_bytes(&delete_options(uid, resource_version), "the DeleteOptions body")?;
+        let bytes = body_bytes(
+            &delete_options(uid, resource_version),
+            "the DeleteOptions body",
+        )?;
         match self.run_conditional(&bytes, |body| delete_args(&url, body), cancel)? {
             Some(out) => Ok(deleted_of(&out)),
             None => Ok(KubeDeleted::Unknown),
@@ -259,7 +268,7 @@ impl KubeDataWrite for KubectlKube {
 }
 
 impl KubectlKube {
-    fn run_write_args(
+    pub(super) fn run_write_args(
         &self,
         args: &[String],
         cancel: &CancellationToken,
@@ -291,14 +300,14 @@ impl KubectlKube {
     }
 }
 
-fn refused_before_dispatch(detail: &str) -> CoreError {
+pub(super) fn refused_before_dispatch(detail: &str) -> CoreError {
     CoreError::Kube {
         kind: KubeErrorKind::Other,
         detail: format!("data write refused before dispatch: {detail}"),
     }
 }
 
-fn applied_of(out: &Finished) -> KubeDataApplied {
+pub(super) fn applied_of(out: &Finished) -> KubeDataApplied {
     use cli_core::diagnose::KubectlFailure as F;
     if out.success {
         return KubeDataApplied::Applied;
@@ -374,7 +383,9 @@ exit 1"#,
                 body_file.display()
             ),
         );
-        let access = crate::cluster::ClusterAccess::open(&s.ctx, &s.target, &CancellationToken::new()).unwrap();
+        let access =
+            crate::cluster::ClusterAccess::open(&s.ctx, &s.target, &CancellationToken::new())
+                .unwrap();
         let got = access
             .kube()
             .data_writes()
@@ -391,7 +402,9 @@ exit 1"#,
             .unwrap();
         assert_eq!(got, KubeDeleted::Deleted);
         let argv = fs::read_to_string(&argv_file).unwrap();
-        assert!(argv.contains("/apis/apprafter.io/v1alpha1/namespaces/shop/shareddatabases/orders-db"));
+        assert!(
+            argv.contains("/apis/apprafter.io/v1alpha1/namespaces/shop/shareddatabases/orders-db")
+        );
         let sent: Value = serde_json::from_str(&fs::read_to_string(&body_file).unwrap()).unwrap();
         assert_eq!(sent["preconditions"]["uid"], "uid-1");
         assert_eq!(sent["preconditions"]["resourceVersion"], "42");
@@ -404,24 +417,62 @@ exit 1"#,
             &s,
             r#"printf '%s\n' 'Error from server (Conflict): object modified' >&2; exit 1"#,
         );
-        let access = crate::cluster::ClusterAccess::open(&s.ctx, &s.target, &CancellationToken::new()).unwrap();
+        let access =
+            crate::cluster::ClusterAccess::open(&s.ctx, &s.target, &CancellationToken::new())
+                .unwrap();
         let w = access.kube().data_writes().unwrap();
         assert_eq!(
-            w.delete_conditional(DATA_GROUP_VERSION, "sharedvolumes", "shop", "vol", "u1", "7", &CancellationToken::new()).unwrap(),
+            w.delete_conditional(
+                DATA_GROUP_VERSION,
+                "sharedvolumes",
+                "shop",
+                "vol",
+                "u1",
+                "7",
+                &CancellationToken::new()
+            )
+            .unwrap(),
             KubeDeleted::Conflict
         );
-        assert!(w.delete_conditional(DATA_GROUP_VERSION, "secrets", "shop", "x", "u1", "7", &CancellationToken::new()).is_err());
-        assert!(w.delete_conditional(DATA_GROUP_VERSION, "sharedvolumes", "BAD", "vol", "u1", "7", &CancellationToken::new()).is_err());
+        assert!(w
+            .delete_conditional(
+                DATA_GROUP_VERSION,
+                "secrets",
+                "shop",
+                "x",
+                "u1",
+                "7",
+                &CancellationToken::new()
+            )
+            .is_err());
+        assert!(w
+            .delete_conditional(
+                DATA_GROUP_VERSION,
+                "sharedvolumes",
+                "BAD",
+                "vol",
+                "u1",
+                "7",
+                &CancellationToken::new()
+            )
+            .is_err());
     }
 
     #[test]
     fn get_raw_text_pins_controller_cert_path() {
         let s = setup(Duration::from_secs(10));
         script_kubectl(&s, r#"printf '%s' 'PEM-DATA'"#);
-        let access = crate::cluster::ClusterAccess::open(&s.ctx, &s.target, &CancellationToken::new()).unwrap();
+        let access =
+            crate::cluster::ClusterAccess::open(&s.ctx, &s.target, &CancellationToken::new())
+                .unwrap();
         let w = access.kube().data_writes().unwrap();
-        assert!(w.get_raw_text("/apis/other", &CancellationToken::new()).is_err());
-        let got = w.get_raw_text(&controller_cert_raw_path(), &CancellationToken::new()).unwrap().unwrap();
+        assert!(w
+            .get_raw_text("/apis/other", &CancellationToken::new())
+            .is_err());
+        let got = w
+            .get_raw_text(&controller_cert_raw_path(), &CancellationToken::new())
+            .unwrap()
+            .unwrap();
         assert_eq!(got, "PEM-DATA");
     }
 }
