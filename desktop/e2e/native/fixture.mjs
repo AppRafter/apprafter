@@ -44,6 +44,22 @@
 //! served MigrationPlanList; the plan's identity bytes are phase-invariant
 //! once pending and never mutated across reads.
 //!
+//! WI-1188 adds three synthetic facts to the SAME one-waiting-plan contract,
+//! so the real plan page has a complete card to show and an exactness twin:
+//! the waiting plan's spec carries the facts verbatim (an application scope,
+//! a trigger with an approvedSpecHash, risk facts, two recorded changes and
+//! two steps — none of it `status`, so the notifier's count, body, dedup and
+//! the durable Inbox contract are untouched); the pending list ALSO carries
+//! one TERMINAL comparison row (shop-alt/shop-1, phase "completed" — core's
+//! pending_plans drops terminal plans, so D.5's exactly-one-notify counts
+//! stand, while the all-phase list shows TWO rows with the same name); and
+//! the point GET at /apis/apprafter.io/v1alpha1/namespaces/<ns>/migrationplans/<name>
+//! (`get migrationplan <name> -n <namespace> -o json`, the plan page's one
+//! request) answers only at an exact address of a plan the CURRENT phase
+//! holds — the empty phase holds no plan at all, and there is no name-only
+//! search route to fall back to. Every request, point GETs included, lands
+//! in the routes ledger (method, path, status).
+//!
 //! WI-999 adds the same shape for the ACCESS walk on the one PlatformStack
 //! GET (`kubectl get platformstack default -n apprafter-system -o json`,
 //! the status read's first cluster request): platformState starts "ok" (the
@@ -151,13 +167,83 @@ const MIGRATION_PLANS = list('apprafter.io', 'MigrationPlanList', []);
 // core's pending_plans() takes it as `pending-approval`. The identity a B36
 // subject needs is exactly namespace/name/creationTimestamp, all present
 // and phase-invariant; the classification rides spec verbatim.
+//
+// WI-1188 fills the spec with the plan's OWN facts, verbatim, so the real
+// plan page has a complete card: an application scope (type + the shop-1 in
+// shop application ref, environment production), a trigger whose
+// approvedSpecHash is present (the page's "available hash" fact), the risk
+// facts, two recorded changes — the first carrying an explicit JSON `null`
+// `to`, the second OMITTING both halves, so the page's null-vs-omitted
+// rendering is observable — and two ordered steps. None of it is `status`:
+// the waiting shape (and every notification/inbox count built on it) is
+// exactly what it always was.
+const APPROVED_SPEC_HASH =
+  'sha256:0f2c7a9f01d53b8e6a4c6f0b9d2e5a8c1f4b7d0e3a6c9f2b5e8d1a4c7f0b3e6d';
 const PENDING_MIGRATION_PLAN = {
   apiVersion: `apprafter.io/${VERSION}`,
   kind: 'MigrationPlan',
   metadata: { name: 'shop-1', namespace: 'shop', creationTimestamp: FIXTURE_TIME },
-  spec: { risks: { classification: 'destructive' } },
+  spec: {
+    scope: {
+      type: 'application',
+      application: { ref: { name: 'shop-1', namespace: 'shop' }, environment: 'production' },
+    },
+    trigger: {
+      type: 'application-source-change',
+      field: 'application.spec.source.targetRevision',
+      from: 'main',
+      to: 'release/2',
+      approvedSpecHash: APPROVED_SPEC_HASH,
+    },
+    risks: {
+      classification: 'destructive',
+      classifications: ['destructive', 'schema-changing'],
+      estimatedDowntime: '5m',
+      dataVolume: '12GiB',
+      reversible: false,
+      requiresFullBackup: true,
+    },
+    changes: [
+      {
+        type: 'DatabaseColumnDrop',
+        field: 'orders.legacy_note',
+        classification: 'destructive',
+        severity: 2,
+        from: 'text',
+        to: null,
+      },
+      {
+        type: 'DatabaseIndexCreate',
+        field: 'orders.placed_at',
+        classification: 'additive',
+        severity: 0,
+      },
+    ],
+    plan: [
+      { step: 1, action: 'Back up the orders database', estimatedDuration: '2m', reversible: true },
+      { step: 2, action: 'Drop orders.legacy_note', estimatedDuration: '1m', reversible: false },
+    ],
+  },
 };
-const PENDING_MIGRATION_PLANS = list('apprafter.io', 'MigrationPlanList', [PENDING_MIGRATION_PLAN]);
+// WI-1188's terminal comparison row: the SAME name in ANOTHER namespace,
+// already `completed`. Terminal plans are dropped from the notifier's
+// pending set (core's pending_plans), so the D.5 notification counts are
+// untouched, while the desktop's all-phase list shows TWO rows with one
+// name — opening shop/shop-1 must address exactly that row.
+const TERMINAL_MIGRATION_PLAN = {
+  apiVersion: `apprafter.io/${VERSION}`,
+  kind: 'MigrationPlan',
+  metadata: { name: 'shop-1', namespace: 'shop-alt', creationTimestamp: FIXTURE_TIME },
+  status: { phase: 'completed' },
+};
+const PENDING_MIGRATION_PLANS = list('apprafter.io', 'MigrationPlanList', [
+  PENDING_MIGRATION_PLAN,
+  TERMINAL_MIGRATION_PLAN,
+]);
+// The plan objects the CURRENT phase holds, by exact address. The empty
+// phase holds none — a point GET there is a real 404 NotFound.
+const plansOfPhase = (state) =>
+  state === 'pending' ? [PENDING_MIGRATION_PLAN, TERMINAL_MIGRATION_PLAN] : [];
 const MIGRATION_PLAN_LISTS = {
   empty: MIGRATION_PLANS,
   pending: PENDING_MIGRATION_PLANS,
@@ -222,6 +308,12 @@ const RESOURCES = {
 };
 const APPLICATION_READ_PATH = '/apis/apprafter.io/v1alpha1/applications';
 const MIGRATION_PLAN_READ_PATH = '/apis/apprafter.io/v1alpha1/migrationplans';
+// WI-1188: the point GET's exact-address shape (`get migrationplan <name> -n
+// <namespace> -o json`, the plan page's ONE request). Answered below only for
+// a plan the CURRENT phase holds; there is deliberately no bare-name search
+// route — a lookalike can never answer for another namespace's plan.
+const MIGRATION_PLAN_POINT =
+  /^\/apis\/apprafter\.io\/v1alpha1\/namespaces\/([^/]+)\/migrationplans\/([^/]+)$/;
 const VERSION_INFO = { major: '1', minor: '31', gitVersion: 'v1.31.0-fixture' };
 
 const apiGroup = (group) => ({
@@ -378,6 +470,21 @@ export async function createFixture({
       platformReads.push({ state: platform, ordinal: platformReads.length + 1 });
       res.writeHead(response.code, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(response.body));
+      return;
+    }
+    // WI-1188's point GET: only the EXACT namespaced address answers, and only
+    // with a plan the current phase actually holds at that address (the empty
+    // phase answers a real 404 NotFound). Recorded in the routes ledger like
+    // every other request, so a walk can prove WHERE its plan read went.
+    const point = MIGRATION_PLAN_POINT.exec(pathname);
+    if (point !== null) {
+      const item = plansOfPhase(planState).find(
+        (plan) => plan.metadata.namespace === point[1] && plan.metadata.name === point[2],
+      );
+      const code = item === undefined ? 404 : 200;
+      routes.push({ method: req.method ?? 'GET', path: pathname, status: code });
+      res.writeHead(code, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(item ?? kubernetesFailure()));
       return;
     }
     const body = servedBody(

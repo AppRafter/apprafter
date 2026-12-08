@@ -24,17 +24,26 @@
 // receives EXACTLY ONE generic Notify with the B100 words for that target,
 // the click file becomes one real ActionInvoked, and the app's own
 // reveal-first commit opens THAT target's Approvals section in the actual
-// WebView ( asserted on the DOM: the selected tab, the section's page title,
-// the planned-section words naming this target). The tray's KSNI output is
-// recorded throughout. No host display, no host session bus, no ambient
-// credentials, no network beyond the owned loopback listener.
+// WebView. WI-1188 walks the REAL section (the placeholder words died with
+// the placeholder): the tab's own list shows the all-phase rows — the
+// waiting shop/shop-1 plan beside a terminal twin of the SAME name at
+// shop-alt/shop-1, which the notifier's pending set drops, so the D.5
+// counts stand — and the walk clicks the waiting row's exact-address button
+// and asserts the real card: identity, scope, the app-scope reject-refusal
+// with the webhook rule VERBATIM, the trigger's available hash, the risk
+// facts, the whole change set (an explicit null half and an omitted pair)
+// and the steps; on the wire, the point GET went to exactly that address,
+// the twin never, and the whole session wrote nothing (GETs only). The
+// tray's KSNI output is recorded throughout. No host display, no host
+// session bus, no ambient credentials, no network beyond the owned loopback
+// listener.
 //
 // Usage (from desktop/, in the nix devshell):
 //   bun e2e/native/approval-journey.mjs --application <abs built binary>
 //        [--bus-helper <abs wi989-bus>]
 // Exits 0 passed · 1 assertion/scenario failure · 2 usage · 3 startup/cleanup failure.
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -70,7 +79,45 @@ const TOOLS = [
 const LOCK_TITLE_TEXT = 'AppRafter is locked';
 const TARGETS_TITLE_TEXT = 'Open a cluster';
 const APPROVALS_TITLE_TEXT = 'Approvals';
-const APPROVALS_PLANNED_TEXT = 'Approvals arrive in D.7.';
+// WI-1188 — the real D.7 card the walk must land on. The placeholder words
+// ('Approvals arrive in D.7.' and the `apprafter target use` hint) died with
+// the placeholder section. The fixture (e2e/native/fixture.mjs) holds ONE
+// waiting application-scope plan at shop/shop-1 beside a TERMINAL twin of the
+// same name at shop-alt/shop-1 — the twin is dropped from the notifier's
+// pending set, so the D.5 exactly-one-notify contract stands — and answers
+// the exact-address point GET and nothing looser.
+const PLAN_NAMESPACE = 'shop';
+const PLAN_NAME = 'shop-1';
+const PLAN_ADDRESS = `${PLAN_NAMESPACE}/${PLAN_NAME}`;
+const TWIN_NAMESPACE = 'shop-alt';
+const PLAN_COLLECTION_PATH = '/apis/apprafter.io/v1alpha1/migrationplans';
+const PLAN_POINT_PATH = `/apis/apprafter.io/v1alpha1/namespaces/${PLAN_NAMESPACE}/migrationplans/${PLAN_NAME}`;
+const TWIN_POINT_PATH = `/apis/apprafter.io/v1alpha1/namespaces/${TWIN_NAMESPACE}/migrationplans/${PLAN_NAME}`;
+// The waiting plan's own synthetic facts (verbatim fixture bytes).
+const FIXTURE_TIME_MARK = '2026-01-01T00:00:00Z';
+const APPROVED_SPEC_HASH =
+  'sha256:0f2c7a9f01d53b8e6a4c6f0b9d2e5a8c1f4b7d0e3a6c9f2b5e8d1a4c7f0b3e6d';
+const NO_PHASE_WORDS = 'none recorded yet — the plan is waiting';
+const REJECT_HEADING = 'Reject is refused for application scope — what to do instead';
+// The admission webhook's application-scope rule, verbatim — the words the
+// plan page quotes as guidance (PlanDetailScreen's APPLICATION_REJECT_RULE,
+// operator/admission-webhook/src/validator_migrationplan.rs).
+const APPLICATION_REJECT_RULE =
+  'application-scope MigrationPlans cannot be rejected; revert the Git commit in your application repo and let the Application reconciler supersede this plan (ADR 0027)';
+// The two recorded changes' cells: the whole rows the card's table shows,
+// including the explicit `null` half and the second change's `0` severity.
+const CHANGE_CELL_WORDS = [
+  'DatabaseColumnDrop',
+  'orders.legacy_note',
+  'destructive',
+  '2',
+  'text',
+  'null',
+  'DatabaseIndexCreate',
+  'orders.placed_at',
+  'additive',
+  '0',
+];
 const NOTICE_TITLE = 'Approval needed';
 const NOTICE_BODY = `${TARGET}: 1 change waits for your approval`;
 const ADDRESS_BOUND = 15_000;
@@ -78,6 +125,8 @@ const HELPER_BOUND = 10_000;
 const COLD_START_BOUND = 90_000; // the first WebKitGTK paint under a fresh Xvfb
 const TRAY_BOUND = 60_000; // the watcher polls the menu every 5 s
 const NOOP_BOUND = 240_000; // the next cycle: the 60 s spacing + the read
+const LIST_BOUND = 30_000; // the section's own first read after the reveal
+const DETAIL_BOUND = 30_000; // the exact-plan point GET and the card's render
 // The tray status line's own words (tray/model.rs's running_line and
 // STARTING): the dbusmenu header carries them verbatim, and they are the
 // 0→1 oracle's discriminating facts — a "?" (starting unknown) can never
@@ -127,6 +176,62 @@ function parseArgs(argv) {
   return { application, busHelper };
 }
 
+/** The worktree's HEAD: the product code this walk exercised (the harness
+    files themselves are the working tree, not that commit). */
+function gitSha() {
+  const ran = spawnSync('git', ['rev-parse', 'HEAD'], {
+    cwd: path.join(HERE, '..', '..'),
+    encoding: 'utf8',
+  });
+  return ran.status === 0 ? ran.stdout.trim() : `unavailable: ${String(ran.stderr).trim()}`;
+}
+
+/** What the shown tab's panel ACTUALLY renders — visible elements only (a
+    hidden Activity view keeps its DOM and display:none makes offsetParent
+    null there): the selected tabs, the page title(s), the nav, the section
+    headings, every code value, the verbatim quotes, the read-only notes,
+    the table cells and the panel's whole words. */
+async function visiblePanelView(app) {
+  const probe = await app.query('POST', '/execute/sync', {
+    script: `const visible = (el) => !!(el && el.offsetParent !== null);
+const texts = (sel, root = document) => [...root.querySelectorAll(sel)].filter(visible).map((e) => e.textContent.trim());
+const tabs = [...document.querySelectorAll('button[role="tab"][aria-selected="true"]')]
+  .filter(visible)
+  .map((b) => b.getAttribute('aria-label'));
+const panel = [...document.querySelectorAll('[id^="tabpanel-"]')].filter(visible)[0] ?? null;
+const detailPane = panel === null ? null : [...panel.querySelectorAll('.approvals-detail-pane')].filter(visible)[0] ?? null;
+const queueItems = panel === null ? [] : [...panel.querySelectorAll('nav[aria-label="Migration plans"] button.approvals-item')]
+  .filter(visible)
+  .map((b) => ({ label: b.getAttribute('aria-label'), text: b.textContent.trim() }));
+return JSON.stringify({
+  selectedTabs: tabs,
+  titles: texts('[id^="tabpanel-"] h1.page-title'),
+  navCurrent: texts('button[aria-current="page"]'),
+  queueItems,
+  detailTitle: detailPane === null ? null : texts('.approvals-detail-title', detailPane)[0] ?? null,
+  h2s: detailPane === null ? [] : texts('h2', detailPane),
+  calloutTitles: detailPane === null ? [] : texts('.callout-title', detailPane),
+  codes: detailPane === null ? [] : texts('code', detailPane),
+  quotes: detailPane === null ? [] : texts('blockquote', detailPane),
+  notes: detailPane === null ? [] : texts('p[role="note"]', detailPane),
+  buttons: detailPane === null ? [] : texts('button', detailPane),
+  cells: detailPane === null ? [] : texts('td', detailPane),
+  detailText: detailPane === null ? '' : detailPane.textContent,
+  panelText: panel === null ? null : panel.textContent,
+});`,
+    args: [],
+  });
+  return JSON.parse(probe ?? '{}');
+}
+
+/** One click on the page's own event path: a visible element found by
+    selector, clicked in the page (never a synthetic NAVIGATE). Returns what
+    the script answered ('clicked'), so a missing/disabled item is the
+    journey's honest failure, not a silent skip. */
+async function clickVisible(app, script) {
+  return await app.query('POST', '/execute/sync', { script, args: [] });
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args === null) process.exit(2);
@@ -161,9 +266,14 @@ async function main() {
     console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${shown ? ` — ${shown}` : ''}`);
   };
   const results = {
-    scope: 'WI-989 native approval journey: one real test-build window on owned Xvfb + private bus',
+    scope:
+      'WI-989 native approval journey (WI-1188 walks on to the real plan card): one real test-build window on owned Xvfb + private bus',
     application: args.application,
     busHelper: args.busHelper,
+    // Attribution: the PRODUCT code is the worktree's HEAD below; the HARNESS
+    // is these working-tree files, which belong to no commit.
+    harness: 'e2e/native/approval-journey.mjs + e2e/native/fixture.mjs (working tree)',
+    productSha: gitSha(),
     evidenceDir: evidence,
     busDir,
     attempts: [],
@@ -467,86 +577,226 @@ async function main() {
     );
 
     // The app's own commit: the tab for THIS target, at the Approvals
-    // section. The reads go through the page's own DOM over execute, keeping
-    // only VISIBLE elements (offsetParent non-null): hidden Activity views
-    // keep their DOM, and WebDriver text() of a hidden element is "" — the
-    // document-order element find alone answered with hidden views' text.
+    // section — the REAL D.7 list now. The reads go through the page's own
+    // DOM over execute, keeping only VISIBLE elements (offsetParent non-null):
+    // hidden Activity views keep their DOM, and WebDriver text() of a hidden
+    // element is "" — the document-order element find alone answered with
+    // hidden views' text.
+    const listFacets = (view) => {
+      const items = view.queueItems ?? [];
+      const waitingRow = items.find((item) => item.label === PLAN_ADDRESS);
+      const twinRow = items.find((item) => item.label === `${TWIN_NAMESPACE}/${PLAN_NAME}`);
+      return [
+        [
+          `the selected tab is ${TARGET}\u2019s and only tab`,
+          Array.isArray(view.selectedTabs) &&
+            view.selectedTabs.length === 1 &&
+            view.selectedTabs[0] === TARGET,
+          JSON.stringify(view.selectedTabs),
+        ],
+        [
+          `the panel's page title is ${APPROVALS_TITLE_TEXT}`,
+          (view.titles ?? []).includes(APPROVALS_TITLE_TEXT),
+          JSON.stringify(view.titles),
+        ],
+        [
+          'the section nav marks Approvals current',
+          (view.navCurrent ?? []).includes(APPROVALS_TITLE_TEXT),
+          JSON.stringify(view.navCurrent),
+        ],
+        [
+          'the real all-phase list shows the waiting plan\u2019s row (namespace/name/scope/classification/phase)',
+          waitingRow !== undefined &&
+            [PLAN_NAMESPACE, PLAN_NAME, 'application', 'destructive', 'pending-approval'].every(
+              (word) => waitingRow.text.includes(word),
+            ),
+          JSON.stringify(items),
+        ],
+        [
+          `the list shows the terminal twin\u2019s row beside the SAME name (${TWIN_NAMESPACE}, completed)`,
+          twinRow !== undefined &&
+            [TWIN_NAMESPACE, PLAN_NAME, 'completed'].every((word) => twinRow.text.includes(word)) &&
+            items.filter((item) => item.text.includes(PLAN_NAME)).length >= 2,
+          JSON.stringify(items),
+        ],
+      ];
+    };
     await waitFor(
       async () => {
-        const probe = await app.query('POST', '/execute/sync', {
-          script: `const visible = (el) => !!(el && el.offsetParent !== null);
-const texts = (sel) => [...document.querySelectorAll(sel)].filter(visible).map((e) => e.textContent.trim());
-const tabs = [...document.querySelectorAll('button[role="tab"][aria-selected="true"]')]
-  .filter(visible)
-  .map((b) => b.getAttribute('aria-label'));
-return JSON.stringify({
-  selectedTabs: tabs,
-  titles: texts('[id^="tabpanel-"] h1.page-title'),
-  states: texts('[id^="tabpanel-"] h2.state-title'),
-  hints: texts('[id^="tabpanel-"] code'),
-  navCurrent: texts('button[aria-current="page"]'),
-});`,
-          args: [],
-        });
-        const view = JSON.parse(probe ?? '{}');
+        const view = await visiblePanelView(app);
         results.navigation = view;
-        const tabOk =
-          Array.isArray(view.selectedTabs) &&
-          view.selectedTabs.length === 1 &&
-          view.selectedTabs[0] === TARGET;
-        const titleOk = (view.titles ?? []).includes(APPROVALS_TITLE_TEXT);
-        const stateOk = (view.states ?? []).includes(APPROVALS_PLANNED_TEXT);
-        const hintOk = (view.hints ?? []).some((hint) =>
-          hint.includes(`apprafter target use ${TARGET}`),
-        );
-        const navOk = (view.navCurrent ?? []).includes(APPROVALS_TITLE_TEXT);
-        if (!(tabOk && titleOk && stateOk && hintOk)) return false; // keep waiting
-        say(
-          `the selected tab is ${TARGET}\u2019s and only tab`,
-          tabOk,
-          JSON.stringify(view.selectedTabs),
-        );
-        say(
-          `the panel's page title is ${APPROVALS_TITLE_TEXT}`,
-          titleOk,
-          JSON.stringify(view.titles),
-        );
-        say(
-          `the approvals section's own words name the planned screen: ${APPROVALS_PLANNED_TEXT}`,
-          stateOk,
-          JSON.stringify(view.states),
-        );
-        say(
-          `the section hint points at this target: apprafter target use ${TARGET}`,
-          hintOk,
-          JSON.stringify(view.hints),
-        );
-        say('the section nav marks Approvals current', navOk, JSON.stringify(view.navCurrent));
+        const rows = listFacets(view);
+        if (!rows.every(([, ok]) => ok)) return false; // keep waiting
+        for (const [name, ok, detail] of rows) say(name, ok, detail);
         return true;
       },
-      CLICK_BOUND,
-      `the ${TARGET} tab at the Approvals section after the click`,
+      LIST_BOUND,
+      `the ${TARGET} tab at the real Approvals list after the click`,
     ).catch(() => {
       const view = results.navigation ?? {};
-      say(
-        `the selected tab is ${TARGET}\u2019s and only tab`,
-        false,
-        JSON.stringify(view.selectedTabs),
-      );
-      say(`the panel's page title is ${APPROVALS_TITLE_TEXT}`, false, JSON.stringify(view.titles));
-      say(
-        `the approvals section's own words name the planned screen: ${APPROVALS_PLANNED_TEXT}`,
-        false,
-        JSON.stringify(view.states),
-      );
-      say(
-        `the section hint points at this target: apprafter target use ${TARGET}`,
-        false,
-        JSON.stringify(view.hints),
-      );
-      say('the section nav marks Approvals current', false, JSON.stringify(view.navCurrent));
+      for (const [name] of listFacets(view)) say(name, false, 'the list never landed');
     });
-    await app.captureTo(path.join(evidence, 'approvals-section.png'));
+    await app.captureTo(path.join(evidence, 'approvals-list.png'));
+
+    // The list's ONE affordance: the exact-address name button of the
+    // WAITING plan (its accessible name is the row's whole address), clicked
+    // on the page's own event path.
+    const openClick = await clickVisible(
+      app,
+      `const visible = (el) => !!(el && el.offsetParent !== null);
+const row = [...document.querySelectorAll('button[aria-label="${PLAN_ADDRESS}"]')]
+  .filter(visible)[0];
+if (!row) return 'missing';
+if (row.disabled) return 'disabled';
+row.click();
+return 'clicked';`,
+    );
+    say(
+      `the waiting row's exact-address button was clicked (${PLAN_ADDRESS})`,
+      openClick === 'clicked',
+      openClick,
+    );
+    if (openClick !== 'clicked')
+      throw new Error(`the exact-address button did not click: ${openClick}`);
+
+    // The real card: every fact the fixture's plan carries, observed on the
+    // page — and the exactness facts (the twin's namespace never appears).
+    const cardFacets = (view) => {
+      const h2s = view.h2s ?? [];
+      const callouts = view.calloutTitles ?? [];
+      const codes = view.codes ?? [];
+      const cells = view.cells ?? [];
+      const notes = view.notes ?? [];
+      const quotes = view.quotes ?? [];
+      const buttons = view.buttons ?? [];
+      const detail = view.detailText ?? '';
+      return [
+        [
+          `the card's title is the exact plan address ${PLAN_ADDRESS}`,
+          view.detailTitle === PLAN_ADDRESS,
+          JSON.stringify({ detailTitle: view.detailTitle, titles: view.titles }),
+        ],
+        [
+          `the card kept ${TARGET}\u2019s tab and the Approvals nav`,
+          (view.selectedTabs ?? []).includes(TARGET) &&
+            (view.navCurrent ?? []).includes(APPROVALS_TITLE_TEXT),
+          JSON.stringify({ tabs: view.selectedTabs, nav: view.navCurrent }),
+        ],
+        [
+          `the identity is the addressed plan (phase words "${NO_PHASE_WORDS}", created at the fixture mark)`,
+          detail.includes(PLAN_ADDRESS) &&
+            detail.includes(FIXTURE_TIME_MARK) &&
+            detail.includes(NO_PHASE_WORDS),
+          JSON.stringify(detail.slice(0, 200)),
+        ],
+        [
+          `the card nowhere shows the twin's namespace ${TWIN_NAMESPACE} (exact, no lookalike)`,
+          !detail.includes(TWIN_NAMESPACE),
+          `twin namespace shown in detail pane: ${detail.includes(TWIN_NAMESPACE)}`,
+        ],
+        [
+          'the scope facts are the plan\u2019s own (application, production environment)',
+          h2s.includes('Scope') &&
+            codes.includes('application') &&
+            codes.includes('production') &&
+            codes.includes(PLAN_NAME),
+          JSON.stringify(codes),
+        ],
+        [
+          `the reject heading is the app-scope refusal: ${REJECT_HEADING}`,
+          callouts.includes(REJECT_HEADING),
+          JSON.stringify({ callouts, h2s }),
+        ],
+        [
+          'the webhook rule is quoted verbatim as guidance (nothing was sent)',
+          quotes.length === 1 && quotes[0] === APPLICATION_REJECT_RULE,
+          JSON.stringify(quotes),
+        ],
+        [
+          'the trigger names its change and carries the available approval-content hash',
+          [
+            'application-source-change',
+            'application.spec.source.targetRevision',
+            'main',
+            'release/2',
+            APPROVED_SPEC_HASH,
+          ].every((word) => codes.includes(word)) &&
+            detail.includes('the approval content hash this plan was cut for'),
+          JSON.stringify(codes),
+        ],
+        [
+          'the changes table shows both recorded entries (an explicit null half, an omitted pair)',
+          h2s.includes('Changes') &&
+            detail.includes('2 entries, in controller order') &&
+            CHANGE_CELL_WORDS.every((word) => cells.includes(word)) &&
+            codes.every((code) => code !== 'undefined'),
+          JSON.stringify(cells),
+        ],
+        [
+          'the risk facts are the plan\u2019s own (no/yes, 5m, 12GiB, the roll-up pills)',
+          codes.includes('no') &&
+            codes.includes('yes') &&
+            codes.includes('5m') &&
+            codes.includes('12GiB') &&
+            detail.includes('schema-changing'),
+          JSON.stringify(codes),
+        ],
+        [
+          'the plan steps are the recorded order with reversibility',
+          detail.includes('Back up the orders database') &&
+            detail.includes('Drop orders.legacy_note') &&
+            detail.includes('· reversible') &&
+            detail.includes('· not reversible'),
+          JSON.stringify(detail.slice(0, 400)),
+        ],
+        [
+          'the page shows zero write buttons (absent status.phase, application scope) and honest app-scope no-reject note',
+          notes.some(
+            (note) =>
+              note.includes('application-scope plan cannot be rejected anywhere') ||
+              note.includes('Nothing here writes.'),
+          ) && !buttons.some((label) => /approve|reject/i.test(label)),
+          JSON.stringify({ notes, buttons }),
+        ],
+      ];
+    };
+    await waitFor(
+      async () => {
+        const view = await visiblePanelView(app);
+        results.planCard = view;
+        const rows = cardFacets(view);
+        if (!rows.every(([, ok]) => ok)) return false; // keep waiting
+        for (const [name, ok, detail] of rows) say(name, ok, detail);
+        return true;
+      },
+      DETAIL_BOUND,
+      `the exact plan card (${PLAN_ADDRESS}) after the list button`,
+    ).catch(() => {
+      const view = results.planCard ?? {};
+      for (const [name] of cardFacets(view)) say(name, false, 'the card never landed');
+    });
+    await app.captureTo(path.join(evidence, 'plan-detail.png'));
+
+    // The wire side of the exactness: the app asked the owned cluster for the
+    // EXACT plan address and nothing looser — no twin fetch, no name-only
+    // search route exists to fall back to.
+    const planRoutes = fixture.routes.filter((route) => route.path.includes('/migrationplans'));
+    const pointRoutes = fixture.routes.filter((route) => route.path === PLAN_POINT_PATH);
+    say(
+      `the plan page's read went to the EXACT address ${PLAN_POINT_PATH}`,
+      pointRoutes.length >= 1 && pointRoutes.every((r) => r.method === 'GET' && r.status === 200),
+      JSON.stringify(pointRoutes),
+    );
+    say(
+      `the twin's address was never fetched (${TWIN_POINT_PATH})`,
+      fixture.routes.every((route) => route.path !== TWIN_POINT_PATH),
+      JSON.stringify(planRoutes),
+    );
+    say(
+      'the plan reads asked for no address beyond the collection list and the exact plan',
+      planRoutes.every((route) => [PLAN_COLLECTION_PATH, PLAN_POINT_PATH].includes(route.path)),
+      JSON.stringify(planRoutes),
+    );
     results.appPidAliveBeforeClose = app.appAlive();
 
     // STAGE 4 — the no-op re-read: a LATER cycle reads the UNCHANGED pending
@@ -693,6 +943,18 @@ return JSON.stringify({
       'the tray never fell back to the zero status line after the flip',
       backToZero.length === 0,
       `${backToZero.length} post-flip zero layouts`,
+    );
+
+    // WI-1188's zero-write evidence, over the WHOLE session: every request
+    // the app made to the owned cluster was a GET. Approve/reject would need
+    // a write somewhere; the card's guidance stayed guidance and the walk
+    // never wrote anything.
+    say(
+      'the whole session wrote nothing: every cluster request was a GET',
+      fixture.routes.length >= 1 && fixture.routes.every((route) => route.method === 'GET'),
+      `${fixture.routes.length} routes, methods ${JSON.stringify([
+        ...new Set(fixture.routes.map((route) => route.method)),
+      ])}`,
     );
 
     const ok = assertions.every((a) => a.ok);

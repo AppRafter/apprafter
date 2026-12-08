@@ -9,7 +9,10 @@
 //! same identity/mark across healthy→held→held. WI-989 then reads the
 //! MigrationPlanList as the known-empty baseline, flips
 //! setMigrationPlanState("pending") and asserts the one waiting plan's
-//! identity and the phase-preservation rule the same way. The kubectl
+//! identity and the phase-preservation rule the same way (WI-1188: the
+//! pending list now also carries the terminal shop-alt/shop-1 comparison
+//! row beside the waiting plan, and the point GET answers at an exact
+//! address only). The kubectl
 //! children are ASYNC owned spawns — the accepted fixture-check pattern,
 //! copied here, not generalized (the fake API shares this event loop;
 //! spawnSync would deadlock) — with SIGTERM→SIGKILL bounds, capped streams
@@ -180,11 +183,20 @@ function assertApplication(checks, label, body, healthyMetadata) {
 // the stable FIXTURE_TIME mark and NO status — the shape core's pending_plans()
 // reads as still waiting (`status.phase` absent). `identityJson` pins the whole
 // identity across reads when given (the application metadata's rule).
+// WI-1188: the pending list ALSO carries the terminal comparison row
+// (shop-alt/shop-1, completed) BESIDE the waiting plan — dropped from the
+// notifier's pending set, listed by the all-phase list — asserted verbatim
+// in items[1]; items[0] stays the one waiting plan.
 function assertPendingPlan(checks, label, body, identityJson) {
   const plan = body?.items?.[0];
   eq(checks, body?.apiVersion, 'v1', `${label} envelope is kubectl-flattened v1`);
   eq(checks, body?.kind, 'List', `${label} envelope kind`);
-  eq(checks, body?.items?.length, 1, `${label} exactly one migration plan`);
+  eq(
+    checks,
+    body?.items?.length,
+    2,
+    `${label} exactly the waiting plan plus the terminal comparison row`,
+  );
   eq(checks, plan?.kind, 'MigrationPlan', `${label} plan kind`);
   eq(checks, plan?.apiVersion, `apprafter.io/${VERSION}`, `${label} plan apiVersion`);
   eq(checks, plan?.metadata?.name, 'shop-1', `${label} plan name`);
@@ -203,6 +215,10 @@ function assertPendingPlan(checks, label, body, identityJson) {
     `${label} plan classification rides spec verbatim`,
   );
   eq(checks, plan?.status, undefined, `${label} plan carries no status (still waiting)`);
+  const twin = body?.items?.[1];
+  eq(checks, twin?.metadata?.name, 'shop-1', `${label} terminal twin name (equal names)`);
+  eq(checks, twin?.metadata?.namespace, 'shop-alt', `${label} terminal twin namespace`);
+  eq(checks, twin?.status?.phase, 'completed', `${label} terminal twin is completed`);
   if (identityJson !== undefined) {
     eq(
       checks,
