@@ -251,9 +251,11 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > discloses, in every store state, what the notifier keeps at rest — target, application and
 > approval names and the heads of failure messages, in an owner-only unencrypted file that
 > holds no credential — and the lock screen adds the store's standing notification policy
-> beside its unlock line. The remaining target commands
-> (`target ip`, `target domain`, `target cert import` and `target firewall`) and the CLI's other
-> commands arrive with later releases, except shell completion, which stays in the CLI; `init`,
+> beside its unlock line. All shipped target management and networking commands
+> (`target add`, `list`, `show`, `use`, `rename`, `remove`, `machine`, `ip`, `domain`,
+> `cert import`, and `firewall`) are now in Desktop; the CLI's other commands (remaining
+> platform controls, backups, and cluster lifecycle) arrive with later releases, except shell
+> completion, which stays in the CLI; `init`,
 > which adding a target and provisioning it replace; and `plan`, `login` and `upgrade-tier`, which the CLI itself does not
 > implement yet. The Notifications view and unread bell are connected to the native inbox,
 > including read/unread controls and filters. Target tabs now show Overview, Nodes and Platform
@@ -393,6 +395,22 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > core/IPC/Rust/React unit tests (`secrets.test.ts` + `coverage.test.ts`) and an isolated real
 > Linux WebView acceptance journey against a loopback Kubernetes API server decrypting real
 > sealed payloads with the fixture's RSA-2048 private key (macOS and Windows packages remain
+> deferred).
+> Each Target tab's **Networking** section (`D.9` complete and verified on Linux) surfaces
+> public IPv4/IPv6 addresses (`target ip`), registered gateway domains and imported TLS
+> Secrets (`target domain {list,add,remove}`, `target cert import`), Hetzner Cloudflare-origin
+> firewall posture (`target firewall cloudflare-origin`), and platform egress posture
+> (`platform egress {show,set}`) across three header cards plus Domains and TLS certificates
+> tables. Certificate import validates keypairs in core memory, previews SANs and expiry,
+> excludes private key bytes from IPC prepare forms and review dialogs, and applies
+> `kubernetes.io/tls` Secrets via server-side apply (`apprafter-cli`). Domain removal blocks
+> on dependent `Application` hostnames unless explicitly forced with OS confirmation while
+> leaving the imported Secret intact; enabling the origin firewall fetches Cloudflare IP
+> ranges only on enable (never on disable), saves locally first, and updates Hetzner rules
+> plus `PlatformStack`; egress switches warn on Argo CD `managedFields` ownership and write
+> via `apprafter-cli-egress`. Verified on Linux via core, Rust IPC, React/coverage unit tests
+> and an isolated real Linux WebView acceptance journey against loopback Kubernetes and
+> Hetzner/Cloudflare APIs with `test-build` OS auth (macOS and Windows packages remain
 > deferred).
 > Each Target page also has a Notifications switch backed by its saved native preference;
 > native handler and mounted Shell tests cover saving and reading it back. Each target's pulse

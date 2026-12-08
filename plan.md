@@ -7936,7 +7936,8 @@ D.4b — слоты ОС, управление слотами, смена клю
       WI-1183 / WI-435)** на Linux (`M`).
 - [x] **D.8** data — `db`, `volume`, `secret` (seal = все ключи), `repo creds`. **Закрыто
       (2026-12-08, WI-1198 / WI-436)** на Linux (`L`).
-- [ ] **D.9** networking — `target ip` / `cert` / `domain` / `firewall`, `platform egress`. **M.**
+- [x] **D.9** networking — `target ip` / `cert` / `domain` / `firewall`, `platform egress`. **Закрыто
+      (2026-12-08, WI-1201 / WI-437)** на Linux (`M`).
 - [ ] **D.10** platform — `upgrade` (включая re-check), `freeze` / `unfreeze` / `rescue` /
       `autoscale set` / `env set`. **M.**
 - [ ] **D.11** backups — `backup *`, `export`, `restore`; токен в `backup-core` + перепин раннера. **L.**

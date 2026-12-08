@@ -263,6 +263,42 @@ test('D.8 is closed and all 16 Data leaves are covered actions', () => {
   }
 });
 
+/** D.9 is closed and all 8 Networking leaves (`target ip/domain/cert/firewall`, `platform egress`) are covered actions. */
+const D9_LEAVES = [
+  ['target ip', 'target.ip'],
+  ['target domain list', 'target.domain.list'],
+  ['target domain add', 'target.domain.add'],
+  ['target domain remove', 'target.domain.remove'],
+  ['target cert import', 'target.cert.import'],
+  ['target firewall cloudflare-origin', 'target.firewall.cloudflare_origin'],
+  ['platform egress show', 'platform.egress.show'],
+  ['platform egress set', 'platform.egress.set'],
+] as const;
+
+test('D.9 is closed and all 8 Networking leaves are covered actions', () => {
+  expect(CLOSED_SLICES).toContain('D.9');
+  expect(
+    leaves
+      .filter(
+        (leaf) =>
+          leaf === 'target ip' ||
+          leaf.startsWith('target domain ') ||
+          leaf === 'target cert import' ||
+          leaf === 'target firewall cloudflare-origin' ||
+          leaf.startsWith('platform egress '),
+      )
+      .sort(),
+  ).toEqual(D9_LEAVES.map(([leaf]) => leaf).sort());
+  for (const [leaf, id] of D9_LEAVES) {
+    expect({
+      leaf,
+      action: entries[leaf]?.action,
+      slice: entries[leaf]?.slice,
+      status: entries[leaf]?.status ?? null,
+    }).toEqual({ leaf, action: id, slice: 'D.9', status: null });
+  }
+});
+
 test('the fixed markers stay what the spec decided', () => {
   expect(entries.completion?.status).toBe('cli-only');
   for (const leaf of ['plan', 'login', 'upgrade-tier']) {
