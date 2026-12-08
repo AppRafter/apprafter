@@ -99,7 +99,11 @@ use apprafter_core::networking::{
     NoFirewallToggle, TargetPublicIpReport, TargetPublicIpState,
 };
 use apprafter_core::node::NodeStatus;
-use apprafter_core::platform::PlatformReport;
+use apprafter_core::platform::{
+    AutoscaleMode, PlatformAutoscaleExecuted, PlatformEnvExecuted, PlatformFreezeExecuted,
+    PlatformRecheckExecuted, PlatformReport, PlatformUnfreezeExecuted, PlatformUpgradeExecuted,
+    RecheckOutcome, RescueExecuted,
+};
 use apprafter_core::provider::{SkipReason, TokenCheck, Verification, SUPPORTED_PROVIDERS};
 use apprafter_core::secrets::{CacheKeyView, LockSlotKind, SecretsMode, SlotInfo};
 use apprafter_core::session::{CliDefaultTarget, Identity, WhoamiReport, WhoamiTarget};
@@ -132,17 +136,20 @@ use apprafter_desktop_ipc::{
     LockSectionInfo, LockState, MigrationApproveForm, MigrationApprovePrepared,
     MigrationRejectForm, MigrationRejectPrepared, Navigate, NavigationSection, NoticePermission,
     NoticePermissionIntroduction, NoticePermissionOutcome, NotifierInfo, NotifierState, OpEvent,
-    OpId, OpState, OpSummary, Os, OutputStream, PlanView, Quitting, ReadId, Refresh,
-    RepoCredsAddForm, RepoCredsAddPrepared, RepoCredsRemoveForm, RepoCredsRemovePrepared,
-    RepoCredsRotateForm, RepoCredsRotatePrepared, SecretRemoveForm, SecretRemovePrepared,
-    SecretSealEntryForm, SecretSealForm, SecretSealPrepared, SecretsInfo, SessionEvents, Settings,
-    StandaloneScaffoldArgs, StandaloneScaffoldIntent, StandaloneScaffoldPlanned,
-    StandaloneScaffoldRefusal, Subscribed, SubscriptionId, TargetAddArgs, TargetPulse, Theme,
-    TokenVerified, TrayCapability, TrayCloseNotice, TrayInfo, TrayNoticeChoice,
-    TrayNoticeRegistration, UiError, UnavailableReason, VolumeCreateForm, VolumeCreatePrepared,
-    VolumeRemoveForm, VolumeRemovePrepared, WindowVisibility, ALLOWED_WHILE_LOCKED, COMMANDS,
-    INBOX_CHANGED, LOCK_CHANGED, NAVIGATE, PULSE_CHANGED, QUITTING, STORE_CHANGED, TRAY_CHANGED,
-    WINDOW_VISIBILITY,
+    OpId, OpState, OpSummary, Os, OutputStream, PlanView, PlatformAutoscaleSetForm,
+    PlatformAutoscaleSetPrepared, PlatformEnvSetForm, PlatformEnvSetPrepared, PlatformFreezeForm,
+    PlatformFreezePrepared, PlatformRecheckArgs, PlatformRescueForm, PlatformRescuePrepared,
+    PlatformUnfreezeForm, PlatformUnfreezePrepared, PlatformUpgradeForm, PlatformUpgradePrepared,
+    Quitting, ReadId, Refresh, RepoCredsAddForm, RepoCredsAddPrepared, RepoCredsRemoveForm,
+    RepoCredsRemovePrepared, RepoCredsRotateForm, RepoCredsRotatePrepared, SecretRemoveForm,
+    SecretRemovePrepared, SecretSealEntryForm, SecretSealForm, SecretSealPrepared, SecretsInfo,
+    SessionEvents, Settings, StandaloneScaffoldArgs, StandaloneScaffoldIntent,
+    StandaloneScaffoldPlanned, StandaloneScaffoldRefusal, Subscribed, SubscriptionId,
+    TargetAddArgs, TargetPulse, Theme, TokenVerified, TrayCapability, TrayCloseNotice, TrayInfo,
+    TrayNoticeChoice, TrayNoticeRegistration, UiError, UnavailableReason, VolumeCreateForm,
+    VolumeCreatePrepared, VolumeRemoveForm, VolumeRemovePrepared, WindowVisibility,
+    ALLOWED_WHILE_LOCKED, COMMANDS, INBOX_CHANGED, LOCK_CHANGED, NAVIGATE, PULSE_CHANGED, QUITTING,
+    STORE_CHANGED, TRAY_CHANGED, WINDOW_VISIBILITY,
 };
 use cli_core::Tier;
 use ts_rs::TS;
@@ -296,7 +303,8 @@ fn preview_d5_bindings_manifest() {
     // D.8c (WI-1196) adds three unlocked-only SealedSecret commands — 90 / 13.
     // D.8d (WI-1197) adds five unlocked-only SourceCredential commands — 95 / 13.
     // D.9 (WI-1200) adds eight unlocked-only Networking commands — 103 / 13.
-    assert_eq!(COMMANDS.len(), 103);
+    // D.10 (WI-1203) adds seven unlocked-only Platform commands — 110 / 13.
+    assert_eq!(COMMANDS.len(), 110);
     assert_eq!(ALLOWED_WHILE_LOCKED.len(), 13);
     assert!(COMMANDS.contains(&"app_list") && !ALLOWED_WHILE_LOCKED.contains(&"app_list"));
     assert!(COMMANDS.contains(&"app_status") && !ALLOWED_WHILE_LOCKED.contains(&"app_status"));
@@ -596,6 +604,29 @@ fn preview_d5_bindings_manifest() {
         "FirewallTogglePrepared.ts",
         "FirewallToggleOutcome.ts",
         "NoFirewallToggle.ts",
+        // D.10 (WI-1203): Platform operations & rescue wire contracts.
+        "AutoscaleMode.ts",
+        "RecheckOutcome.ts",
+        "PlatformRecheckArgs.ts",
+        "PlatformRecheckExecuted.ts",
+        "PlatformUpgradeForm.ts",
+        "PlatformUpgradePrepared.ts",
+        "PlatformUpgradeExecuted.ts",
+        "PlatformFreezeForm.ts",
+        "PlatformFreezePrepared.ts",
+        "PlatformFreezeExecuted.ts",
+        "PlatformUnfreezeForm.ts",
+        "PlatformUnfreezePrepared.ts",
+        "PlatformUnfreezeExecuted.ts",
+        "PlatformRescueForm.ts",
+        "PlatformRescuePrepared.ts",
+        "RescueExecuted.ts",
+        "PlatformAutoscaleSetForm.ts",
+        "PlatformAutoscaleSetPrepared.ts",
+        "PlatformAutoscaleExecuted.ts",
+        "PlatformEnvSetForm.ts",
+        "PlatformEnvSetPrepared.ts",
+        "PlatformEnvExecuted.ts",
         // WI-1089: the Add wizard's LOCAL Generate wire — the request, the
         // suggestions DTO and its closure, the held ready answer and its
         // typed refusals over the CORE's own review/refusal types, and the
@@ -1260,7 +1291,7 @@ fn export_tray_commands_selective() {
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only. The approval
     // prepare's one command (WI-1185) and reject prepare (WI-1182) ride the same rule.
-    assert_eq!(COMMANDS.len(), 103, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 110, "{COMMANDS:?}");
     for d9 in [
         "network_ip",
         "network_domains_list",
@@ -1270,6 +1301,13 @@ fn export_tray_commands_selective() {
         "op_start_cert_import_prepare",
         "op_start_firewall_toggle_prepare",
         "op_start_egress_set_prepare",
+        "op_start_platform_recheck",
+        "op_start_platform_upgrade_prepare",
+        "op_start_platform_freeze_prepare",
+        "op_start_platform_unfreeze_prepare",
+        "op_start_platform_rescue_prepare",
+        "op_start_platform_autoscale_set_prepare",
+        "op_start_platform_env_set_prepare",
     ] {
         assert!(COMMANDS.contains(&d9), "missing {d9}");
         assert!(!ALLOWED_WHILE_LOCKED.contains(&d9), "locked leak {d9}");
@@ -1510,7 +1548,7 @@ fn export_notice_readiness_selective() {
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only. The approval
     // prepare's one command (WI-1185) and reject prepare (WI-1182) ride the same rule.
-    assert_eq!(COMMANDS.len(), 103, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 110, "{COMMANDS:?}");
     for d9 in [
         "network_ip",
         "network_domains_list",
@@ -1520,6 +1558,13 @@ fn export_notice_readiness_selective() {
         "op_start_cert_import_prepare",
         "op_start_firewall_toggle_prepare",
         "op_start_egress_set_prepare",
+        "op_start_platform_recheck",
+        "op_start_platform_upgrade_prepare",
+        "op_start_platform_freeze_prepare",
+        "op_start_platform_unfreeze_prepare",
+        "op_start_platform_rescue_prepare",
+        "op_start_platform_autoscale_set_prepare",
+        "op_start_platform_env_set_prepare",
     ] {
         assert!(COMMANDS.contains(&d9), "missing {d9}");
         assert!(!ALLOWED_WHILE_LOCKED.contains(&d9), "locked leak {d9}");
@@ -2961,6 +3006,14 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         EgressProfile, EgressStatus, EgressSetForm, EgressSetPrepared, EgressSetExecuted,
         TargetPublicIpState, TargetPublicIpReport,
         FirewallToggleForm, FirewallTogglePrepared, FirewallToggleOutcome, NoFirewallToggle,
+        // D.10 (WI-1203): Platform operations & rescue wire and closure.
+        AutoscaleMode, RecheckOutcome, PlatformRecheckArgs, PlatformRecheckExecuted,
+        PlatformUpgradeForm, PlatformUpgradePrepared, PlatformUpgradeExecuted,
+        PlatformFreezeForm, PlatformFreezePrepared, PlatformFreezeExecuted,
+        PlatformUnfreezeForm, PlatformUnfreezePrepared, PlatformUnfreezeExecuted,
+        PlatformRescueForm, PlatformRescuePrepared, RescueExecuted,
+        PlatformAutoscaleSetForm, PlatformAutoscaleSetPrepared, PlatformAutoscaleExecuted,
+        PlatformEnvSetForm, PlatformEnvSetPrepared, PlatformEnvExecuted,
         // WI-1131 roots the Validate door's whole typed verdict beside them:
         // the selection's scope facts and the roster beside the exact
         // diagnostics, whose dependency closure (ValidationScope,

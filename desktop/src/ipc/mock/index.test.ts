@@ -285,6 +285,22 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
         target: 'prod-eu',
         profile: 'strict',
       }),
+    op_start_platform_recheck: () => api.opStartPlatformRecheck({ target: 'prod-eu' }),
+    op_start_platform_upgrade_prepare: () =>
+      api.opStartPlatformUpgradePrepare({ target: 'prod-eu', to: null, cached: false }),
+    op_start_platform_freeze_prepare: () =>
+      api.opStartPlatformFreezePrepare({
+        target: 'prod-eu',
+        component: 'cilium',
+        version: null,
+      }),
+    op_start_platform_unfreeze_prepare: () =>
+      api.opStartPlatformUnfreezePrepare({ target: 'prod-eu', component: 'cilium' }),
+    op_start_platform_rescue_prepare: () => api.opStartPlatformRescuePrepare({ target: 'prod-eu' }),
+    op_start_platform_autoscale_set_prepare: () =>
+      api.opStartPlatformAutoscaleSetPrepare({ target: 'prod-eu', mode: 'up-only' }),
+    op_start_platform_env_set_prepare: () =>
+      api.opStartPlatformEnvSetPrepare({ target: 'prod-eu', env: 'staging' }),
     add_scaffold_suggest: () => api.addScaffoldSuggest('/picked/landing', 307),
     add_scaffold_prepare: () =>
       api.addScaffoldPrepare(

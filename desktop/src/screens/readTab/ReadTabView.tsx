@@ -174,6 +174,7 @@ export function ReadTabView({
       pauseHidden={pauseHidden}
       interactionBlocked={blocked}
       machineSku={machineSku}
+      enablePlatformMutations
     />
   );
 }

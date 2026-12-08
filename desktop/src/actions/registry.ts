@@ -81,6 +81,13 @@ export const ACTION_IDS = [
   'target.firewall.cloudflare_origin',
   'platform.egress.show',
   'platform.egress.set',
+  // D.10: Platform screen controls (upgrade, freeze, unfreeze, rescue, autoscale, env).
+  'platform.autoscale.set',
+  'platform.env.set',
+  'platform.freeze',
+  'platform.rescue',
+  'platform.unfreeze',
+  'platform.upgrade',
 ] as const;
 
 export type ActionId = (typeof ACTION_IDS)[number];
@@ -179,6 +186,12 @@ export const ACTION_COMMANDS: { readonly [K in ActionId]: ApiCommand } = {
   'target.firewall.cloudflare_origin': 'op_start_firewall_toggle_prepare',
   'platform.egress.show': 'network_egress_show',
   'platform.egress.set': 'op_start_egress_set_prepare',
+  'platform.autoscale.set': 'op_start_platform_autoscale_set_prepare',
+  'platform.env.set': 'op_start_platform_env_set_prepare',
+  'platform.freeze': 'op_start_platform_freeze_prepare',
+  'platform.rescue': 'op_start_platform_rescue_prepare',
+  'platform.unfreeze': 'op_start_platform_unfreeze_prepare',
+  'platform.upgrade': 'op_start_platform_upgrade_prepare',
 };
 
 /**

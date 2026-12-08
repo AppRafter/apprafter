@@ -52,7 +52,14 @@ import type { OpEvent } from './generated/OpEvent';
 import type { OpId } from './generated/OpId';
 import type { OpSummary } from './generated/OpSummary';
 import type { PlanView } from './generated/PlanView';
+import type { PlatformAutoscaleSetForm } from './generated/PlatformAutoscaleSetForm';
+import type { PlatformEnvSetForm } from './generated/PlatformEnvSetForm';
+import type { PlatformFreezeForm } from './generated/PlatformFreezeForm';
+import type { PlatformRecheckArgs } from './generated/PlatformRecheckArgs';
 import type { PlatformReport } from './generated/PlatformReport';
+import type { PlatformRescueForm } from './generated/PlatformRescueForm';
+import type { PlatformUnfreezeForm } from './generated/PlatformUnfreezeForm';
+import type { PlatformUpgradeForm } from './generated/PlatformUpgradeForm';
 import type { ReadId } from './generated/ReadId';
 import type { RepoCredsAddForm } from './generated/RepoCredsAddForm';
 import type { RepoCredsRemoveForm } from './generated/RepoCredsRemoveForm';
@@ -240,6 +247,14 @@ export const API_COMMANDS = [
   'op_start_cert_import_prepare',
   'op_start_firewall_toggle_prepare',
   'op_start_egress_set_prepare',
+  // D.10 (WI-1203): Platform control-plane operations and upstream recheck.
+  'op_start_platform_recheck',
+  'op_start_platform_upgrade_prepare',
+  'op_start_platform_freeze_prepare',
+  'op_start_platform_unfreeze_prepare',
+  'op_start_platform_rescue_prepare',
+  'op_start_platform_autoscale_set_prepare',
+  'op_start_platform_env_set_prepare',
   // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the one shared
   // runtime detection of the chosen folder beside the registry's closed
   // choices, and the local manifest preparation holding the reviewed
@@ -827,6 +842,27 @@ export const opStartFirewallTogglePrepare = (args: FirewallToggleForm) =>
 /** Prepare updating the platform egress profile (D.9, WI-1200). */
 export const opStartEgressSetPrepare = (args: EgressSetForm) =>
   call<OpId>('op_start_egress_set_prepare', { args });
+/** Trigger an upstream chart index recheck on PlatformStack/default (D.10, WI-1203). */
+export const opStartPlatformRecheck = (args: PlatformRecheckArgs) =>
+  call<OpId>('op_start_platform_recheck', { args });
+/** Prepare pinning or auto-upgrading PlatformStack/default (D.10, WI-1203). */
+export const opStartPlatformUpgradePrepare = (args: PlatformUpgradeForm) =>
+  call<OpId>('op_start_platform_upgrade_prepare', { args });
+/** Prepare freezing a platform component version (D.10, WI-1203). */
+export const opStartPlatformFreezePrepare = (args: PlatformFreezeForm) =>
+  call<OpId>('op_start_platform_freeze_prepare', { args });
+/** Prepare removing a component pin override (D.10, WI-1203). */
+export const opStartPlatformUnfreezePrepare = (args: PlatformUnfreezeForm) =>
+  call<OpId>('op_start_platform_unfreeze_prepare', { args });
+/** Prepare destructive platform rescue bootstrap (D.10, WI-1203). */
+export const opStartPlatformRescuePrepare = (args: PlatformRescueForm) =>
+  call<OpId>('op_start_platform_rescue_prepare', { args });
+/** Prepare setting platform autoscale mode (D.10, WI-1203). */
+export const opStartPlatformAutoscaleSetPrepare = (args: PlatformAutoscaleSetForm) =>
+  call<OpId>('op_start_platform_autoscale_set_prepare', { args });
+/** Prepare setting PlatformStack defaultEnvironment (D.10, WI-1203). */
+export const opStartPlatformEnvSetPrepare = (args: PlatformEnvSetForm) =>
+  call<OpId>('op_start_platform_env_set_prepare', { args });
 /**
  * The Add wizard's ONE shared runtime detection of the chosen folder beside
  * the shared registry's closed choices (D.6, WI-1089): what the folder's own

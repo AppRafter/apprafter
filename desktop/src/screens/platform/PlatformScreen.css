@@ -162,3 +162,48 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+.platform-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.platform-card-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  padding: 0 0 8px;
+}
+
+.platform-row-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.platform-modal-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.platform-radio-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.platform-choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.platform-choice-sub {
+  display: block;
+  color: var(--ink-muted);
+  font-size: 12px;
+  margin-top: 2px;
+}

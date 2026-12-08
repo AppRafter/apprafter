@@ -24,6 +24,7 @@ mod networking;
 mod notice_permission;
 mod notifier;
 mod ops;
+mod platform_ops;
 mod quit;
 mod reads;
 mod settings;
@@ -79,6 +80,12 @@ pub use notifier::{
 };
 pub use ops::{
     Gesture, OpEvent, OpId, OpState, OpSummary, OutputStream, PlanView, Subscribed, SubscriptionId,
+};
+pub use platform_ops::{
+    PlatformAutoscaleSetForm, PlatformAutoscaleSetPrepared, PlatformEnvSetForm,
+    PlatformEnvSetPrepared, PlatformFreezeForm, PlatformFreezePrepared, PlatformRecheckArgs,
+    PlatformRescueForm, PlatformRescuePrepared, PlatformUnfreezeForm, PlatformUnfreezePrepared,
+    PlatformUpgradeForm, PlatformUpgradePrepared,
 };
 pub use quit::{Quitting, QUITTING};
 pub use reads::{

@@ -2090,6 +2090,13 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         commands::op_start_cert_import_prepare,
         commands::op_start_firewall_toggle_prepare,
         commands::op_start_egress_set_prepare,
+        commands::op_start_platform_recheck,
+        commands::op_start_platform_upgrade_prepare,
+        commands::op_start_platform_freeze_prepare,
+        commands::op_start_platform_unfreeze_prepare,
+        commands::op_start_platform_rescue_prepare,
+        commands::op_start_platform_autoscale_set_prepare,
+        commands::op_start_platform_env_set_prepare,
         // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the one
         // shared runtime detection beside the registry's closed choices, and
         // the local manifest preparation holding the reviewed Generate plan

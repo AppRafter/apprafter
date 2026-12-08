@@ -189,6 +189,14 @@ pub const COMMANDS: &[&str] = &[
     "op_start_cert_import_prepare",
     "op_start_firewall_toggle_prepare",
     "op_start_egress_set_prepare",
+    // D.10 (WI-1203): Platform control-plane mutations & upstream recheck.
+    "op_start_platform_recheck",
+    "op_start_platform_upgrade_prepare",
+    "op_start_platform_freeze_prepare",
+    "op_start_platform_unfreeze_prepare",
+    "op_start_platform_rescue_prepare",
+    "op_start_platform_autoscale_set_prepare",
+    "op_start_platform_env_set_prepare",
     // D.6 (WI-1131): the Validate door's one local read — the explicitly
     // selected folder or `.cue` file over the same live-read path as the
     // Add-source inspection beside it: page-owned id, reservation at

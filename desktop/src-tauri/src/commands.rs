@@ -43,10 +43,12 @@ use apprafter_desktop_ipc::{
     LocalScaffoldArgs, LocalScaffoldPlanned, LocalScaffoldSuggestions, LockOffPlan, LockOnPlan,
     LockSectionInfo, LockState, MigrationApproveForm, MigrationRejectForm, NoticePermission,
     NoticePermissionIntroduction, NoticePermissionOutcome, NotifierInfo, OpEvent, OpId, OpSummary,
-    PlanView, ReadId, RepoCredsAddForm, RepoCredsRemoveForm, RepoCredsRotateForm, SecretRemoveForm,
-    SecretSealForm, Settings, StandaloneScaffoldArgs, StandaloneScaffoldPlanned, Subscribed,
-    SubscriptionId, TargetAddArgs, Theme, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration,
-    VolumeCreateForm, VolumeRemoveForm,
+    PlanView, PlatformAutoscaleSetForm, PlatformEnvSetForm, PlatformFreezeForm,
+    PlatformRecheckArgs, PlatformRescueForm, PlatformUnfreezeForm, PlatformUpgradeForm, ReadId,
+    RepoCredsAddForm, RepoCredsRemoveForm, RepoCredsRotateForm, SecretRemoveForm, SecretSealForm,
+    Settings, StandaloneScaffoldArgs, StandaloneScaffoldPlanned, Subscribed, SubscriptionId,
+    TargetAddArgs, Theme, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration, VolumeCreateForm,
+    VolumeRemoveForm,
 };
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Runtime, State, Webview, WebviewWindow};
@@ -1363,6 +1365,69 @@ pub fn op_start_egress_set_prepare(
     args: EgressSetForm,
 ) -> Result<OpId, UiError> {
     target_ops::start_egress_set_prepare(&shell, args)
+}
+
+/// Start an upstream chart index recheck on `PlatformStack/default` (D.10 / WI-1203).
+#[tauri::command]
+pub fn op_start_platform_recheck(
+    shell: ShellState<'_>,
+    args: PlatformRecheckArgs,
+) -> Result<OpId, UiError> {
+    target_ops::start_platform_recheck(&shell, args)
+}
+
+/// Prepare `platform upgrade` (`spec.pin` or `autoUpgrade: true`) (D.10 / WI-1203).
+#[tauri::command]
+pub fn op_start_platform_upgrade_prepare(
+    shell: ShellState<'_>,
+    args: PlatformUpgradeForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_platform_upgrade_prepare(&shell, args)
+}
+
+/// Prepare `platform freeze` (`spec.overrides.<component>.pin`) (D.10 / WI-1203).
+#[tauri::command]
+pub fn op_start_platform_freeze_prepare(
+    shell: ShellState<'_>,
+    args: PlatformFreezeForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_platform_freeze_prepare(&shell, args)
+}
+
+/// Prepare `platform unfreeze` (`spec.overrides.<component>: null`) (D.10 / WI-1203).
+#[tauri::command]
+pub fn op_start_platform_unfreeze_prepare(
+    shell: ShellState<'_>,
+    args: PlatformUnfreezeForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_platform_unfreeze_prepare(&shell, args)
+}
+
+/// Prepare destructive `platform rescue` (re-bootstrap Cilium, Argo CD, and PlatformStack) (D.10 / WI-1203).
+#[tauri::command]
+pub fn op_start_platform_rescue_prepare(
+    shell: ShellState<'_>,
+    args: PlatformRescueForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_platform_rescue_prepare(&shell, args)
+}
+
+/// Prepare `platform autoscale set` (`spec.resources.autoscale.mode`) (D.10 / WI-1203).
+#[tauri::command]
+pub fn op_start_platform_autoscale_set_prepare(
+    shell: ShellState<'_>,
+    args: PlatformAutoscaleSetForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_platform_autoscale_set_prepare(&shell, args)
+}
+
+/// Prepare `platform env set` (`spec.defaultEnvironment`) (D.10 / WI-1203).
+#[tauri::command]
+pub fn op_start_platform_env_set_prepare(
+    shell: ShellState<'_>,
+    args: PlatformEnvSetForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_platform_env_set_prepare(&shell, args)
 }
 
 // D.6 (WI-1089): the Add wizard's LOCAL Generate surface. Both are ASYNC and

@@ -78,6 +78,11 @@ import {
 import { migrationRejectAnswer, migrationRejectArgsOf } from './migration-reject';
 import { networkingHandlers } from './networking';
 import type { Handler, MockOps, MockRun } from './ops';
+import {
+  applyPlatformOverlay,
+  type PlatformMutationOverlay,
+  platformOpsHandlers,
+} from './platform_ops';
 import type { MockStore } from './targets';
 
 /** The named target's generated cases: one id per read family. */
@@ -2439,6 +2444,8 @@ export function d5Handlers(
   };
   current = d5;
 
+  const overlays = new Map<string, PlatformMutationOverlay>();
+
   const targetOf = (args: unknown): string | null => {
     const { target } = (args ?? {}) as { target?: string };
     return target ?? null;
@@ -2449,7 +2456,13 @@ export function d5Handlers(
       liveRead(d5, store, args, (cases) => statusFixture(cases.status), 'status'),
     cluster_top: (args) => liveRead(d5, store, args, (cases) => topFixture(cases.top), 'top'),
     platform_show: (args) =>
-      liveRead(d5, store, args, (cases) => platformFixture(cases.platform), 'platform'),
+      liveRead(
+        d5,
+        store,
+        args,
+        (cases, target) => applyPlatformOverlay(platformFixture(cases.platform), overlays, target),
+        'platform',
+      ),
     // The D.6 app list (WI-1053) rides the same shared machinery: the page's
     // read id, the duplicate refusal, `read_cancel`, and the lock/quit
     // cancellation are all the liveRead discipline the other three reads use.
@@ -3489,6 +3502,13 @@ export function d5Handlers(
       readArgs,
       hasTarget: (target) => routedCasesOf(d5, store, target) !== null,
       storeRefusal: (target) => storeRefused(store, target),
+      trace: (kind, id) => {
+        d5.trace.push({ kind, id });
+      },
+    }),
+    ...platformOpsHandlers({
+      engine,
+      overlays,
       trace: (kind, id) => {
         d5.trace.push({ kind, id });
       },

@@ -213,7 +213,7 @@ slice = "D.12"
 status = "unavailable"
 
 [leaf."platform autoscale set"]
-status = "planned"
+action = "platform.autoscale.set"
 slice = "D.10"
 
 [leaf."platform autoscale show"]
@@ -229,7 +229,7 @@ action = "platform.egress.show"
 slice = "D.9"
 
 [leaf."platform env set"]
-status = "planned"
+action = "platform.env.set"
 slice = "D.10"
 
 [leaf."platform env show"]
@@ -237,11 +237,11 @@ action = "platform.env.show"
 slice = "D.5"
 
 [leaf."platform freeze"]
-status = "planned"
+action = "platform.freeze"
 slice = "D.10"
 
 [leaf."platform rescue"]
-status = "planned"
+action = "platform.rescue"
 slice = "D.10"
 
 [leaf."platform status"]
@@ -249,11 +249,11 @@ action = "platform.status"
 slice = "D.5"
 
 [leaf."platform unfreeze"]
-status = "planned"
+action = "platform.unfreeze"
 slice = "D.10"
 
 [leaf."platform upgrade"]
-status = "planned"
+action = "platform.upgrade"
 slice = "D.10"
 
 [leaf."repo creds add"]

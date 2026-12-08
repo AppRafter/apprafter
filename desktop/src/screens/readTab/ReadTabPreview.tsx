@@ -54,6 +54,7 @@ import type { AccessActions } from '../access/AccessState';
 import { NodesScreen } from '../nodes/NodesScreen';
 import { OverviewScreen } from '../overview/OverviewScreen';
 import { PlatformScreen } from '../platform/PlatformScreen';
+import { PlatformScreenHost } from '../platform/PlatformScreenHost';
 
 /**
  * The wire the owner reads and starts through: the four frozen D5 read methods this state leaf
@@ -179,6 +180,8 @@ export interface ReadTabPreviewProps {
   readonly machineSku?: string | null;
   /** Rendered instead of the tab while locked or provisional; absent, nothing at all. */
   readonly lockedFallback?: ReactNode;
+  /** Enable interactive D.10 platform controls (used by live Shell ReadTabView, omitted in D.5 tests). */
+  readonly enablePlatformMutations?: boolean;
 }
 
 /**
@@ -221,6 +224,7 @@ function ReadTabPreviewTab({
   pauseHidden,
   interactionBlocked = false,
   machineSku = null,
+  enablePlatformMutations = false,
 }: ReadTabPreviewTabProps) {
   // The read owner, once at tab level across every section change: one shared Top, one status
   // and one platform query, section-masked live switches, and the guarded section refresh.
@@ -428,6 +432,16 @@ function ReadTabPreviewTab({
       inspectionStarting={inspection.starting}
       onRefreshInspection={refreshInspection}
       liveControl={controls}
+    />
+  ) : enablePlatformMutations ? (
+    <PlatformScreenHost
+      target={owner.target}
+      now={now}
+      lastContact={lastContact}
+      actions={accessActions}
+      read={read.platformRead}
+      liveControl={controls}
+      onRefreshPlatform={refreshRead}
     />
   ) : (
     <PlatformScreen

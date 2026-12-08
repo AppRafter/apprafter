@@ -3952,3 +3952,139 @@ fn networking_commands_are_refused_from_a_foreign_webview() {
         }
     }
 }
+
+#[test]
+fn a_locked_app_refuses_platform_commands_before_anything_runs() {
+    let rig = rig(Settings::default());
+    for (cmd, args) in [
+        (
+            "op_start_platform_recheck",
+            json!({ "args": { "target": "prod" } }),
+        ),
+        (
+            "op_start_platform_upgrade_prepare",
+            json!({ "args": { "target": "prod", "to": null, "cached": false } }),
+        ),
+        (
+            "op_start_platform_freeze_prepare",
+            json!({ "args": { "target": "prod", "component": "cilium", "version": null } }),
+        ),
+        (
+            "op_start_platform_unfreeze_prepare",
+            json!({ "args": { "target": "prod", "component": "cilium" } }),
+        ),
+        (
+            "op_start_platform_rescue_prepare",
+            json!({ "args": { "target": "prod" } }),
+        ),
+        (
+            "op_start_platform_autoscale_set_prepare",
+            json!({ "args": { "target": "prod", "mode": "up-only" } }),
+        ),
+        (
+            "op_start_platform_env_set_prepare",
+            json!({ "args": { "target": "prod", "env": "staging" } }),
+        ),
+    ] {
+        match invoke(&rig, cmd, args) {
+            Err(Value::Object(error)) => assert_eq!(error["code"], json!(errors::LOCKED), "{cmd}"),
+            other => panic!("locked {cmd} did not refuse: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn malformed_platform_invocations_fail_parse_and_start_nothing() {
+    let rig = rig_live_reads(lock_off());
+    for (cmd, args) in [
+        (
+            "op_start_platform_recheck",
+            json!({ "args": { "target": "prod", "force": true } }),
+        ),
+        (
+            "op_start_platform_upgrade_prepare",
+            json!({ "args": { "target": "prod", "to": null, "cached": false, "yes": true } }),
+        ),
+        (
+            "op_start_platform_freeze_prepare",
+            json!({ "args": { "target": "prod", "component": "cilium", "version": 123 } }),
+        ),
+        (
+            "op_start_platform_unfreeze_prepare",
+            json!({ "args": { "target": "prod", "component": "cilium", "extra": 1 } }),
+        ),
+        (
+            "op_start_platform_rescue_prepare",
+            json!({ "args": { "target": "prod", "skipCilium": true } }),
+        ),
+        (
+            "op_start_platform_autoscale_set_prepare",
+            json!({ "args": { "target": "prod", "mode": "bogus" } }),
+        ),
+        (
+            "op_start_platform_env_set_prepare",
+            json!({ "args": { "target": "prod", "env": "staging", "extra": true } }),
+        ),
+    ] {
+        assert!(
+            matches!(invoke(&rig, cmd, args.clone()), Err(Value::String(_))),
+            "malformed {cmd} should fail parse: {args}"
+        );
+    }
+    assert_eq!(invoke(&rig, "op_list", json!({})).unwrap(), json!([]));
+}
+
+#[test]
+fn platform_commands_are_refused_from_a_foreign_webview() {
+    let rig = rig(lock_off());
+    let foreign = WebviewWindowBuilder::new(&rig._app, "other", WebviewUrl::default())
+        .build()
+        .unwrap();
+    for (cmd, args, cap) in [
+        (
+            "op_start_platform_recheck",
+            json!({ "args": { "target": "prod" } }),
+            "allow-op-start-platform-recheck",
+        ),
+        (
+            "op_start_platform_upgrade_prepare",
+            json!({ "args": { "target": "prod", "to": null, "cached": false } }),
+            "allow-op-start-platform-upgrade-prepare",
+        ),
+        (
+            "op_start_platform_freeze_prepare",
+            json!({ "args": { "target": "prod", "component": "cilium", "version": null } }),
+            "allow-op-start-platform-freeze-prepare",
+        ),
+        (
+            "op_start_platform_unfreeze_prepare",
+            json!({ "args": { "target": "prod", "component": "cilium" } }),
+            "allow-op-start-platform-unfreeze-prepare",
+        ),
+        (
+            "op_start_platform_rescue_prepare",
+            json!({ "args": { "target": "prod" } }),
+            "allow-op-start-platform-rescue-prepare",
+        ),
+        (
+            "op_start_platform_autoscale_set_prepare",
+            json!({ "args": { "target": "prod", "mode": "up-only" } }),
+            "allow-op-start-platform-autoscale-set-prepare",
+        ),
+        (
+            "op_start_platform_env_set_prepare",
+            json!({ "args": { "target": "prod", "env": "staging" } }),
+            "allow-op-start-platform-env-set-prepare",
+        ),
+    ] {
+        match invoke_on(&foreign, cmd, args) {
+            Err(Value::String(error)) => {
+                assert!(
+                    error.contains("not allowed on window") && error.contains(cap),
+                    "{cmd}: {error}"
+                );
+            }
+            other => panic!("foreign {cmd} answered: {other:?}"),
+        }
+    }
+}

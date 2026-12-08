@@ -13,6 +13,7 @@
 // keeps the stack's held overrides visible when versions were not reported, saying which is
 // which.
 import type { ReactNode } from 'react';
+import { Button } from '../../components/Button';
 import { Card } from '../../components/Card';
 import { SpinnerGapIcon } from '../../components/icons';
 import { PageHeader } from '../../components/PageHeader';
@@ -46,6 +47,20 @@ export interface PlatformScreenProps {
     | { readonly status: 'ready'; readonly value: LiveRead<PlatformReport> };
   /** A header action slot the host injects; absent, it invents no Live state. */
   readonly liveControl?: ReactNode;
+  /** Optional interactive D.10 controls; when omitted, PlatformScreen stays strictly read-only. */
+  readonly mutations?: PlatformMutationsProps | undefined;
+}
+
+export interface PlatformMutationsProps {
+  readonly rechecking?: boolean | undefined;
+  readonly banner?: ReactNode | undefined;
+  readonly onCheckUpdates: () => void;
+  readonly onOpenUpgrade: () => void;
+  readonly onOpenRescue: () => void;
+  readonly onOpenAutoscale: () => void;
+  readonly onOpenEnv: () => void;
+  readonly onOpenFreeze: (component: string) => void;
+  readonly onOpenUnfreeze: (component: string) => void;
 }
 
 const NOT_REPORTED = 'Not reported';
@@ -171,11 +186,37 @@ function UpstreamCheckCard({ stack, now }: { stack: PlatformDetail; now: number 
   );
 }
 
-function DefaultsCard({ stack }: { stack: PlatformDetail }) {
+function DefaultsCard({
+  stack,
+  mutations,
+}: {
+  stack: PlatformDetail;
+  mutations?: PlatformMutationsProps | undefined;
+}) {
   return (
     <Card title="Defaults">
-      <CardRow label="Autoscaling" value={stack.defaults.autoscale ?? 'Full (default)'} />
-      <CardRow label="Default environment" value={stack.defaults.defaultEnvironment ?? 'Unset'} />
+      <CardRow
+        label="Autoscaling"
+        value={stack.defaults.autoscale ?? 'Full (default)'}
+        control={
+          mutations !== undefined && (
+            <Button size={26} onClick={mutations.onOpenAutoscale}>
+              Change
+            </Button>
+          )
+        }
+      />
+      <CardRow
+        label="Default environment"
+        value={stack.defaults.defaultEnvironment ?? 'Unset'}
+        control={
+          mutations !== undefined && (
+            <Button size={26} onClick={mutations.onOpenEnv}>
+              Change
+            </Button>
+          )
+        }
+      />
       <CardRow label="Channel" value={reported(stack.channel)} />
       <CardRow label="Auto-upgrade" value={autoUpgradeText(stack.autoUpgrade)} />
       <CardRow label="Tier" value={tierText(stack.tier)} />
@@ -225,7 +266,13 @@ function ConditionsCard({ stack, now }: { stack: PlatformDetail; now: number }) 
   );
 }
 
-function ComponentsCard({ stack }: { stack: PlatformDetail }) {
+function ComponentsCard({
+  stack,
+  mutations,
+}: {
+  stack: PlatformDetail;
+  mutations?: PlatformMutationsProps | undefined;
+}) {
   const { rows, versionsReported } = stack.components;
   // Two honest absences stay apart: the operator named no versions, and where rows still
   // exist they are the stack's own held overrides — visible, never absorbed into a blank.
@@ -234,26 +281,36 @@ function ComponentsCard({ stack }: { stack: PlatformDetail }) {
     : rows.length === 0
       ? 'Not reported by the operator'
       : 'Versions were not reported by the operator; the rows below are the stack’s own overrides';
+  const colSpan = mutations !== undefined ? 4 : 3;
   return (
     <Card title="Components" note={note}>
+      {mutations !== undefined && (
+        <div className="platform-card-toolbar">
+          <Button size={26} onClick={() => mutations.onOpenFreeze('')}>
+            Freeze component
+          </Button>
+        </div>
+      )}
       <div className="data-table-scroll">
         <table className="data-table platform-table-compact" aria-label="Components">
           <colgroup>
             <col />
             <col style={{ width: '140px' }} />
             <col style={{ width: '170px' }} />
+            {mutations !== undefined && <col style={{ width: '132px' }} />}
           </colgroup>
           <thead>
             <tr>
               <th scope="col">Component</th>
               <th scope="col">Version</th>
               <th scope="col">Frozen at</th>
+              {mutations !== undefined && <th scope="col">Actions</th>}
             </tr>
           </thead>
           <tbody>
             {rows.length === 0 ? (
               <EmptyRow
-                span={3}
+                span={colSpan}
                 text="No components were reported: the operator named no versions and no overrides are held."
               />
             ) : (
@@ -273,6 +330,19 @@ function ComponentsCard({ stack }: { stack: PlatformDetail }) {
                         </Tag>
                       )}
                     </td>
+                    {mutations !== undefined && (
+                      <td className="platform-row-actions">
+                        {row.frozenAt === null ? (
+                          <Button size={26} onClick={() => mutations.onOpenFreeze(row.name)}>
+                            Freeze
+                          </Button>
+                        ) : (
+                          <Button size={26} onClick={() => mutations.onOpenUnfreeze(row.name)}>
+                            Unfreeze
+                          </Button>
+                        )}
+                      </td>
+                    )}
                   </tr>
                 );
               })
@@ -333,7 +403,15 @@ function HistoryCard({ stack, now }: { stack: PlatformDetail; now: number }) {
   );
 }
 
-function Facts({ stack, now }: { stack: PlatformDetail; now: number }) {
+function Facts({
+  stack,
+  now,
+  mutations,
+}: {
+  stack: PlatformDetail;
+  now: number;
+  mutations?: PlatformMutationsProps | undefined;
+}) {
   return (
     <div className="platform-layout">
       <div className="platform-kpi-strip">
@@ -344,11 +422,11 @@ function Facts({ stack, now }: { stack: PlatformDetail; now: number }) {
       </div>
       <div className="platform-main-split">
         <div className="platform-main-col">
-          <ComponentsCard stack={stack} />
+          <ComponentsCard stack={stack} mutations={mutations} />
           <HistoryCard stack={stack} now={now} />
         </div>
         <div className="platform-side-col">
-          <DefaultsCard stack={stack} />
+          <DefaultsCard stack={stack} mutations={mutations} />
           <ConditionsCard stack={stack} now={now} />
         </div>
       </div>
@@ -356,7 +434,7 @@ function Facts({ stack, now }: { stack: PlatformDetail; now: number }) {
   );
 }
 
-function ReadBody({ target, now, lastContact, actions, read }: PlatformScreenProps) {
+function ReadBody({ target, now, lastContact, actions, read, mutations }: PlatformScreenProps) {
   if (read.status === 'pending') {
     return <StatePanel icon={SpinnerGapIcon} spin title="Reading platform…" />;
   }
@@ -394,18 +472,40 @@ function ReadBody({ target, now, lastContact, actions, read }: PlatformScreenPro
       />
     );
   }
-  return <Facts stack={value.report.stack} now={now} />;
+  return <Facts stack={value.report.stack} now={now} mutations={mutations} />;
 }
 
 export function PlatformScreen(props: PlatformScreenProps) {
+  const { mutations } = props;
+  const headerActions =
+    mutations === undefined ? (
+      props.liveControl
+    ) : (
+      <div className="platform-header-actions">
+        {props.liveControl}
+        <Button size={28} onClick={mutations.onOpenRescue} variant="danger">
+          Rescue
+        </Button>
+        <Button
+          size={28}
+          onClick={mutations.onCheckUpdates}
+          pending={Boolean(mutations.rechecking)}
+        >
+          {mutations.rechecking ? 'Checking…' : 'Check updates'}
+        </Button>
+        <Button size={28} variant="primary" onClick={mutations.onOpenUpgrade}>
+          Upgrade
+        </Button>
+      </div>
+    );
+  const sub =
+    mutations === undefined
+      ? 'What the platform stack reports, as it reports it. The page is read-only: nothing here changes the stack.'
+      : 'Platform stack version, component overrides, defaults, and control-plane lifecycle.';
   return (
     <div className="page">
-      <PageHeader
-        title="Platform"
-        size={22}
-        sub="What the platform stack reports, as it reports it. The page is read-only: nothing here changes the stack."
-        actions={props.liveControl}
-      />
+      <PageHeader title="Platform" size={22} sub={sub} actions={headerActions} />
+      {mutations?.banner}
       <ReadBody {...props} />
     </div>
   );

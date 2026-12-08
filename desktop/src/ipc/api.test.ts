@@ -699,6 +699,100 @@ describe('each function sends its command with camelCase arguments', () => {
         },
       },
     ],
+    opStartPlatformRecheck: [
+      () =>
+        api.opStartPlatformRecheck({
+          target: 'prod-eu',
+        }),
+      'op_start_platform_recheck',
+      { args: { target: 'prod-eu' } },
+    ],
+    opStartPlatformUpgradePrepare: [
+      () =>
+        api.opStartPlatformUpgradePrepare({
+          target: 'prod-eu',
+          to: '0.2.90',
+          cached: false,
+        }),
+      'op_start_platform_upgrade_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          to: '0.2.90',
+          cached: false,
+        },
+      },
+    ],
+    opStartPlatformFreezePrepare: [
+      () =>
+        api.opStartPlatformFreezePrepare({
+          target: 'prod-eu',
+          component: 'cilium',
+          version: null,
+        }),
+      'op_start_platform_freeze_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          component: 'cilium',
+          version: null,
+        },
+      },
+    ],
+    opStartPlatformUnfreezePrepare: [
+      () =>
+        api.opStartPlatformUnfreezePrepare({
+          target: 'prod-eu',
+          component: 'cilium',
+        }),
+      'op_start_platform_unfreeze_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          component: 'cilium',
+        },
+      },
+    ],
+    opStartPlatformRescuePrepare: [
+      () =>
+        api.opStartPlatformRescuePrepare({
+          target: 'prod-eu',
+        }),
+      'op_start_platform_rescue_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+        },
+      },
+    ],
+    opStartPlatformAutoscaleSetPrepare: [
+      () =>
+        api.opStartPlatformAutoscaleSetPrepare({
+          target: 'prod-eu',
+          mode: 'up-only',
+        }),
+      'op_start_platform_autoscale_set_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          mode: 'up-only',
+        },
+      },
+    ],
+    opStartPlatformEnvSetPrepare: [
+      () =>
+        api.opStartPlatformEnvSetPrepare({
+          target: 'prod-eu',
+          env: 'staging',
+        }),
+      'op_start_platform_env_set_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          env: 'staging',
+        },
+      },
+    ],
     addScaffoldSuggest: [
       () => api.addScaffoldSuggest('/picked/landing', 307),
       'add_scaffold_suggest',

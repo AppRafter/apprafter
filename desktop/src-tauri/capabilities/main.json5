@@ -257,6 +257,14 @@
     "allow-op-start-cert-import-prepare",
     "allow-op-start-firewall-toggle-prepare",
     "allow-op-start-egress-set-prepare",
+    // D.10 (WI-1203): Platform control-plane ops and upstream recheck in the unlocked MAIN window.
+    "allow-op-start-platform-recheck",
+    "allow-op-start-platform-upgrade-prepare",
+    "allow-op-start-platform-freeze-prepare",
+    "allow-op-start-platform-unfreeze-prepare",
+    "allow-op-start-platform-rescue-prepare",
+    "allow-op-start-platform-autoscale-set-prepare",
+    "allow-op-start-platform-env-set-prepare",
     // D.6 (WI-1089): the Add wizard's LOCAL Generate surface in the unlocked
     // MAIN window — the one shared runtime detection of the chosen folder
     // beside the registry's closed choices, and the local manifest

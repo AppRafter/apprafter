@@ -142,6 +142,12 @@ pub use networking::{
     start_cert_import_prepare, start_domain_add_prepare, start_domain_remove_prepare,
     start_egress_set_prepare, start_firewall_toggle_prepare, ZeroizedCertImportInput,
 };
+mod platform;
+pub use platform::{
+    start_platform_autoscale_set_prepare, start_platform_env_set_prepare,
+    start_platform_freeze_prepare, start_platform_recheck, start_platform_rescue_prepare,
+    start_platform_unfreeze_prepare, start_platform_upgrade_prepare,
+};
 
 /// A report as the page receives it. A derived `Serialize` with string keys cannot fail; if it
 /// ever did, the panic is the operation's `internal` error.
