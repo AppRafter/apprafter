@@ -47,6 +47,7 @@ pub struct VolumeRemoveForm {
     rename_all = "snake_case",
     rename_all_fields = "camelCase"
 )]
+#[allow(clippy::large_enum_variant)]
 pub enum VolumeRemovePrepared {
     Ready {
         detail: apprafter_core::data::volume::SharedVolumeDetail,

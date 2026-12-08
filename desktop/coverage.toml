@@ -258,18 +258,23 @@ slice = "D.10"
 
 [leaf."repo creds add"]
 action = "repo.creds.add"
+slice = "D.8"
 
 [leaf."repo creds list"]
 action = "repo.creds.list"
+slice = "D.8"
 
 [leaf."repo creds remove"]
 action = "repo.creds.remove"
+slice = "D.8"
 
 [leaf."repo creds rotate"]
 action = "repo.creds.rotate"
+slice = "D.8"
 
 [leaf."repo creds show"]
 action = "repo.creds.show"
+slice = "D.8"
 
 [leaf."restore"]
 status = "planned"
@@ -277,12 +282,15 @@ slice = "D.11"
 
 [leaf."secret list"]
 action = "secret.list"
+slice = "D.8"
 
 [leaf."secret remove"]
 action = "secret.remove"
+slice = "D.8"
 
 [leaf."secret seal"]
 action = "secret.seal"
+slice = "D.8"
 
 [leaf."status"]
 action = "cluster.status"

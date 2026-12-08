@@ -500,7 +500,8 @@ esac"#;
             "{ev:?}"
         );
         assert!(matches!(
-            fix2.shell.execute(OpId(prep_id2.0 + 1), Arc::new(Recorder::default())),
+            fix2.shell
+                .execute(OpId(prep_id2.0 + 1), Arc::new(Recorder::default())),
             Err(crate::errors::DesktopError::PlanNotFound { .. })
         ));
         assert_eq!(fix2.patches(), 0);

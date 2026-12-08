@@ -572,12 +572,18 @@ pub(crate) fn data_secret_list(
     target: String,
     read_id: ReadId,
 ) -> Result<LiveRead<Vec<SealedSecretRow>>, UiError> {
-    live_read(shell, &target, ReadKind::DataSecretList, read_id, |ans, at| {
-        reached_envelope(ans, at, |a| match a {
-            ReadAnswer::DataSecretList(rows) => Some(rows),
-            _ => None,
-        })
-    })
+    live_read(
+        shell,
+        &target,
+        ReadKind::DataSecretList,
+        read_id,
+        |ans, at| {
+            reached_envelope(ans, at, |a| match a {
+                ReadAnswer::DataSecretList(rows) => Some(rows),
+                _ => None,
+            })
+        },
+    )
 }
 
 /// All SourceCredentials in `apprafter-system` (D.8d, WI-1197).

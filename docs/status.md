@@ -376,6 +376,24 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > inspection. Verified via CLI/core/IPC/Rust/React unit tests plus isolated real Linux WebView
 > journeys against loopback fake Kubernetes APIs and `test-build` OS confirmation (macOS and
 > Windows builds/packages remain deferred).
+> Each Target tab's **Data** section (`D.8` complete and verified on Linux) delivers four live-read
+> and guarded-write tabs (`db`, `volume`, `secret`, `repo creds` — 16 CLI leaves): **Shared
+> databases** lists `SharedDatabase` resources across namespaces with inline `data_db_status`
+> inspection, bounded `Create database` (`pg`/`redis`, extensions, persistence), and active
+> `ResourceClaim`-guarded destructive `Remove` (`requireText` + OS gesture); **Shared volumes**
+> lists `SharedVolume` resources with honest D29 host-vs-volume capacity labels (`host disk`),
+> `CapacityWarning` callouts, `Create volume`, and claim-guarded `Remove`; **Secrets** seals
+> key/value pairs client-side against the cluster sealed-secrets controller X.509 cert (RSA-OAEP
+> SHA-256 + AES-256-GCM) with full-secret replacement warnings, consuming-app restart advisories,
+> zero plaintext in plans or cluster reads, and `requireText` + OS-confirmed removal; and **Source
+> credentials** manages `SourceCredential` resources in `apprafter-system` with automatic
+> `github.com/<org>/` → `ghcr.io/<org>/` inference, PAT/basic format validation (with explicit
+> bypass), in-place `srccred-<name>-material` rotation, zero token exposure in DTOs or plans, and
+> Argo CD dependent-application gating with explicit force opt-in on removal. Verified on Linux via
+> core/IPC/Rust/React unit tests (`secrets.test.ts` + `coverage.test.ts`) and an isolated real
+> Linux WebView acceptance journey against a loopback Kubernetes API server decrypting real
+> sealed payloads with the fixture's RSA-2048 private key (macOS and Windows packages remain
+> deferred).
 > Each Target page also has a Notifications switch backed by its saved native preference;
 > native handler and mounted Shell tests cover saving and reading it back. Each target's pulse
 > is shown natively too: a status dot on the target's card and beside its tab, plus a badge

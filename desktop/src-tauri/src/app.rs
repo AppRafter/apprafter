@@ -2417,14 +2417,11 @@ fn admit_command(cell: &ShellCell, command: &str, payload: &InvokeBody) -> Resul
                     }
                 })
             }
-            "data_repo_creds_show" => {
-                serde_json::from_value::<RepoCredsShowArgs>(value.clone()).map(|args| {
-                    LiveReadArgs {
-                        read_id: args.read_id,
-                        _target: args._target,
-                    }
-                })
-            }
+            "data_repo_creds_show" => serde_json::from_value::<RepoCredsShowArgs>(value.clone())
+                .map(|args| LiveReadArgs {
+                    read_id: args.read_id,
+                    _target: args._target,
+                }),
             // The chosen folder is part of the shape the command will run with
             // (WI-1081): a parse without it reserves nothing.
             "add_source_inspect" => serde_json::from_value::<AddSourceInspectArgs>(value.clone())

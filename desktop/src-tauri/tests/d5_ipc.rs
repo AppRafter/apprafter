@@ -2452,7 +2452,10 @@ fn malformed_db_prepare_invocations_start_nothing_and_the_parser_refuses_them() 
     ];
     for args in bad_create {
         assert!(
-            matches!(invoke(&rig, "op_start_db_create_prepare", args), Err(Value::String(_))),
+            matches!(
+                invoke(&rig, "op_start_db_create_prepare", args),
+                Err(Value::String(_))
+            ),
             "malformed db create should fail parse"
         );
     }
@@ -2464,7 +2467,10 @@ fn malformed_db_prepare_invocations_start_nothing_and_the_parser_refuses_them() 
     ];
     for args in bad_remove {
         assert!(
-            matches!(invoke(&rig, "op_start_db_remove_prepare", args), Err(Value::String(_))),
+            matches!(
+                invoke(&rig, "op_start_db_remove_prepare", args),
+                Err(Value::String(_))
+            ),
             "malformed db remove should fail parse"
         );
     }
@@ -2478,26 +2484,93 @@ fn db_prepare_and_read_commands_are_refused_from_a_foreign_webview() {
         .build()
         .unwrap();
     for (cmd, args, cap) in [
-        ("op_start_db_create_prepare", db_create_args("prod"), "allow-op-start-db-create-prepare"),
-        ("op_start_db_remove_prepare", db_remove_args("prod"), "allow-op-start-db-remove-prepare"),
-        ("data_db_list", json!({ "target": "prod", "readId": 1 }), "allow-data-db-list"),
-        ("data_db_status", json!({ "target": "prod", "namespace": "team-a", "name": "orders-db", "readId": 2 }), "allow-data-db-status"),
-        ("op_start_volume_create_prepare", json!({ "args": { "target": "prod", "name": "uploads", "namespace": "media", "size": "10Gi" } }), "allow-op-start-volume-create-prepare"),
-        ("op_start_volume_remove_prepare", json!({ "args": { "target": "prod", "namespace": "media", "name": "uploads" } }), "allow-op-start-volume-remove-prepare"),
-        ("data_volume_list", json!({ "target": "prod", "readId": 3 }), "allow-data-volume-list"),
-        ("data_volume_status", json!({ "target": "prod", "namespace": "media", "name": "uploads", "readId": 4 }), "allow-data-volume-status"),
-        ("op_start_secret_seal_prepare", json!({ "args": { "target": "prod", "namespace": "shop", "name": "app-env", "entries": [{ "key": "TOKEN", "value": "x" }], "createNamespace": false } }), "allow-op-start-secret-seal-prepare"),
-        ("op_start_secret_remove_prepare", json!({ "args": { "target": "prod", "namespace": "shop", "name": "app-env" } }), "allow-op-start-secret-remove-prepare"),
-        ("data_secret_list", json!({ "target": "prod", "readId": 5 }), "allow-data-secret-list"),
-        ("data_repo_creds_list", json!({ "target": "prod", "readId": 6 }), "allow-data-repo-creds-list"),
-        ("data_repo_creds_show", json!({ "target": "prod", "name": "gh-main", "readId": 7 }), "allow-data-repo-creds-show"),
-        ("op_start_repo_creds_add_prepare", json!({ "args": { "target": "prod", "name": "gh-main", "urlPrefix": "https://github.com/acme", "authType": "pat", "username": "git", "skipValidation": false }, "token": "tok" }), "allow-op-start-repo-creds-add-prepare"),
-        ("op_start_repo_creds_rotate_prepare", json!({ "args": { "target": "prod", "name": "gh-main", "skipValidation": false }, "token": "tok" }), "allow-op-start-repo-creds-rotate-prepare"),
-        ("op_start_repo_creds_remove_prepare", json!({ "args": { "target": "prod", "name": "gh-main", "force": false } }), "allow-op-start-repo-creds-remove-prepare"),
+        (
+            "op_start_db_create_prepare",
+            db_create_args("prod"),
+            "allow-op-start-db-create-prepare",
+        ),
+        (
+            "op_start_db_remove_prepare",
+            db_remove_args("prod"),
+            "allow-op-start-db-remove-prepare",
+        ),
+        (
+            "data_db_list",
+            json!({ "target": "prod", "readId": 1 }),
+            "allow-data-db-list",
+        ),
+        (
+            "data_db_status",
+            json!({ "target": "prod", "namespace": "team-a", "name": "orders-db", "readId": 2 }),
+            "allow-data-db-status",
+        ),
+        (
+            "op_start_volume_create_prepare",
+            json!({ "args": { "target": "prod", "name": "uploads", "namespace": "media", "size": "10Gi" } }),
+            "allow-op-start-volume-create-prepare",
+        ),
+        (
+            "op_start_volume_remove_prepare",
+            json!({ "args": { "target": "prod", "namespace": "media", "name": "uploads" } }),
+            "allow-op-start-volume-remove-prepare",
+        ),
+        (
+            "data_volume_list",
+            json!({ "target": "prod", "readId": 3 }),
+            "allow-data-volume-list",
+        ),
+        (
+            "data_volume_status",
+            json!({ "target": "prod", "namespace": "media", "name": "uploads", "readId": 4 }),
+            "allow-data-volume-status",
+        ),
+        (
+            "op_start_secret_seal_prepare",
+            json!({ "args": { "target": "prod", "namespace": "shop", "name": "app-env", "entries": [{ "key": "TOKEN", "value": "x" }], "createNamespace": false } }),
+            "allow-op-start-secret-seal-prepare",
+        ),
+        (
+            "op_start_secret_remove_prepare",
+            json!({ "args": { "target": "prod", "namespace": "shop", "name": "app-env" } }),
+            "allow-op-start-secret-remove-prepare",
+        ),
+        (
+            "data_secret_list",
+            json!({ "target": "prod", "readId": 5 }),
+            "allow-data-secret-list",
+        ),
+        (
+            "data_repo_creds_list",
+            json!({ "target": "prod", "readId": 6 }),
+            "allow-data-repo-creds-list",
+        ),
+        (
+            "data_repo_creds_show",
+            json!({ "target": "prod", "name": "gh-main", "readId": 7 }),
+            "allow-data-repo-creds-show",
+        ),
+        (
+            "op_start_repo_creds_add_prepare",
+            json!({ "args": { "target": "prod", "name": "gh-main", "urlPrefix": "https://github.com/acme", "authType": "pat", "username": "git", "skipValidation": false }, "token": "tok" }),
+            "allow-op-start-repo-creds-add-prepare",
+        ),
+        (
+            "op_start_repo_creds_rotate_prepare",
+            json!({ "args": { "target": "prod", "name": "gh-main", "skipValidation": false }, "token": "tok" }),
+            "allow-op-start-repo-creds-rotate-prepare",
+        ),
+        (
+            "op_start_repo_creds_remove_prepare",
+            json!({ "args": { "target": "prod", "name": "gh-main", "force": false } }),
+            "allow-op-start-repo-creds-remove-prepare",
+        ),
     ] {
         match invoke_on(&foreign, cmd, args) {
             Err(Value::String(error)) => {
-                assert!(error.contains("not allowed on window") && error.contains(cap), "{cmd}: {error}");
+                assert!(
+                    error.contains("not allowed on window") && error.contains(cap),
+                    "{cmd}: {error}"
+                );
             }
             other => panic!("foreign {cmd} answered: {other:?}"),
         }

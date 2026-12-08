@@ -168,5 +168,6 @@ export const ACTION_COMMANDS: { readonly [K in ActionId]: ApiCommand } = {
  * D.3: the target commands, doctor and whoami.
  * D.4a: the target-store lock (the Security page, Settings › Lock, the lock screen's field).
  * D.7: the approvals slice (migration list, reviewed OS-confirmed approve, platform-scope reject).
+ * D.8: the data slice (db, volume, secret, repo creds).
  */
-export const CLOSED_SLICES: readonly string[] = ['D.3', 'D.4a', 'D.7'];
+export const CLOSED_SLICES: readonly string[] = ['D.3', 'D.4a', 'D.7', 'D.8'];

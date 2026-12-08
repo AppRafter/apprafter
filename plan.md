@@ -7934,7 +7934,8 @@ D.4b — слоты ОС, управление слотами, смена клю
 - [x] **D.7** approvals — `migration *`, полный план, OS-жест; app-scope reject — путь git revert;
       SourceCredential — re-widen coverage в spec (ADR 0039, не app). **Закрыто (2026-12-08,
       WI-1183 / WI-435)** на Linux (`M`).
-- [ ] **D.8** data — `db`, `volume`, `secret` (seal = все ключи), `repo creds`. **L.**
+- [x] **D.8** data — `db`, `volume`, `secret` (seal = все ключи), `repo creds`. **Закрыто
+      (2026-12-08, WI-1198 / WI-436)** на Linux (`L`).
 - [ ] **D.9** networking — `target ip` / `cert` / `domain` / `firewall`, `platform egress`. **M.**
 - [ ] **D.10** platform — `upgrade` (включая re-check), `freeze` / `unfreeze` / `rescue` /
       `autoscale set` / `env set`. **M.**
@@ -8084,6 +8085,23 @@ D.4b — слоты ОС, управление слотами, смена клю
 > `CLOSED_SLICES`. **Ограничения проверки:** прогоны WebView выполнены в изолированном loopback
 > fake-Kubernetes API с `test-build` эмуляцией OS-подтверждения (без реальных кластеров, host
 > PAM и пользовательских хранилищ); macOS и Windows отложены по решению владельца.
+>
+> ✅ **D.8 ЗАКРЫТО 2026-12-08 (WI-1198, родитель WI-436).** Реализованы и приняты на Linux все 4
+> вкладки раздела **Data** (16 CLI-листьев): `db` (`WI-1194` → `c02430d5`, `SharedDatabase`
+> list/status/create/rm с проверкой `ResourceClaim` и `requireText` + OS-жестом), `volume`
+> (`WI-1195` → `6a7e7e39`, `SharedVolume` с честной маркировкой D29 `host disk`,
+> `CapacityWarning`, create/rm), `secret` (`WI-1196` → `fe683e6e`, `SealedSecret` с клиентским
+> шифрованием RSA-OAEP SHA-256 + AES-256-GCM, полным предупреждением о замене всех ключей,
+> нулевым plaintext в планах/чтениях и удалением с `requireText`) и `repo creds` (`WI-1197` →
+> `b3310990`, `SourceCredential` в `apprafter-system`, автоинференция `github.com/<org>/` →
+> `ghcr.io/<org>/`, валидация формата токена с явным skip, ротация `srccred-*-material`, защита
+> от зависимых приложений Argo CD с явным `force`), а также финальный WebView-прогон
+> (`WI-1198`: `d8-data-journey.mjs` — `12/12` pass на реальном Linux WebView с loopback
+> Kubernetes API и расшифровкой реальных SealedSecret / srccred payload-ов ключевой парой RSA-2048;
+> `'D.8'` закрыта в `CLOSED_SLICES`, все 16 листьев проверены `coverage.test.ts`). **Ограничения
+> проверки:** прогон WebView выполнен на Linux в изолированном loopback fake-Kubernetes API с
+> `test-build` OS-подтверждением (без реальных кластеров, host PAM и пользовательских хранилищ);
+> macOS и Windows отложены по решению владельца.
 >
 > **UI/UX редизайн Этап 3a (2026-12-07, `WI-1190`, ветка `feat/desktop-d5-integration`):**
 > перевёрстаны экраны D.6 (`Applications`) и read-only D.7 (`Approvals`) поверх существующей

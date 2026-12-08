@@ -117,24 +117,23 @@ use apprafter_desktop_ipc::{
     AppRestartScope, AppRollbackDestination, AppRollbackForm, AppRollbackPrepared,
     AppRollbackScope, AppUnpinForm, AppUnpinPrepared, AuthInfo, AuthMethod, AuthOutcome, AutoLock,
     CancelledBy, CatalogueSourceArg, CheckGap, DbCreateForm, DbCreatePrepared, DbRemoveForm,
-    DbRemovePrepared, DraftId, ExtraWhy, GapReason, Gesture,
-    HeldLocalScaffold, HeldStandaloneScaffold, InboxId, InboxItem, InboxKind, LiveRead,
-    LocalScaffoldArgs, LocalScaffoldConfidence, LocalScaffoldDetection, LocalScaffoldPlanned,
-    LocalScaffoldRefusal, LocalScaffoldRuntimeChoice, LocalScaffoldSuggestions, LockOffPlan,
-    LockOnPlan, LockReason, LockSectionInfo, LockState, MigrationApproveForm,
-    MigrationApprovePrepared, MigrationRejectForm, MigrationRejectPrepared, Navigate,
-    NavigationSection, NoticePermission, NoticePermissionIntroduction, NoticePermissionOutcome,
-    NotifierInfo, NotifierState, OpEvent, OpId, OpState, OpSummary, Os, OutputStream, PlanView,
-    Quitting, ReadId, Refresh, RepoCredsAddForm, RepoCredsAddPrepared, RepoCredsRemoveForm,
-    RepoCredsRemovePrepared, RepoCredsRotateForm, RepoCredsRotatePrepared, SecretRemoveForm,
-    SecretRemovePrepared, SecretSealEntryForm,
-    SecretSealForm, SecretSealPrepared, SecretsInfo, SessionEvents, Settings, StandaloneScaffoldArgs,
-    StandaloneScaffoldIntent, StandaloneScaffoldPlanned, StandaloneScaffoldRefusal, Subscribed,
-    SubscriptionId, TargetAddArgs, TargetPulse, Theme, TokenVerified, TrayCapability,
-    TrayCloseNotice, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration, UiError,
-    UnavailableReason, VolumeCreateForm, VolumeCreatePrepared, VolumeRemoveForm,
-    VolumeRemovePrepared, WindowVisibility, ALLOWED_WHILE_LOCKED, COMMANDS, INBOX_CHANGED,
-    LOCK_CHANGED, NAVIGATE, PULSE_CHANGED, QUITTING, STORE_CHANGED, TRAY_CHANGED,
+    DbRemovePrepared, DraftId, ExtraWhy, GapReason, Gesture, HeldLocalScaffold,
+    HeldStandaloneScaffold, InboxId, InboxItem, InboxKind, LiveRead, LocalScaffoldArgs,
+    LocalScaffoldConfidence, LocalScaffoldDetection, LocalScaffoldPlanned, LocalScaffoldRefusal,
+    LocalScaffoldRuntimeChoice, LocalScaffoldSuggestions, LockOffPlan, LockOnPlan, LockReason,
+    LockSectionInfo, LockState, MigrationApproveForm, MigrationApprovePrepared,
+    MigrationRejectForm, MigrationRejectPrepared, Navigate, NavigationSection, NoticePermission,
+    NoticePermissionIntroduction, NoticePermissionOutcome, NotifierInfo, NotifierState, OpEvent,
+    OpId, OpState, OpSummary, Os, OutputStream, PlanView, Quitting, ReadId, Refresh,
+    RepoCredsAddForm, RepoCredsAddPrepared, RepoCredsRemoveForm, RepoCredsRemovePrepared,
+    RepoCredsRotateForm, RepoCredsRotatePrepared, SecretRemoveForm, SecretRemovePrepared,
+    SecretSealEntryForm, SecretSealForm, SecretSealPrepared, SecretsInfo, SessionEvents, Settings,
+    StandaloneScaffoldArgs, StandaloneScaffoldIntent, StandaloneScaffoldPlanned,
+    StandaloneScaffoldRefusal, Subscribed, SubscriptionId, TargetAddArgs, TargetPulse, Theme,
+    TokenVerified, TrayCapability, TrayCloseNotice, TrayInfo, TrayNoticeChoice,
+    TrayNoticeRegistration, UiError, UnavailableReason, VolumeCreateForm, VolumeCreatePrepared,
+    VolumeRemoveForm, VolumeRemovePrepared, WindowVisibility, ALLOWED_WHILE_LOCKED, COMMANDS,
+    INBOX_CHANGED, LOCK_CHANGED, NAVIGATE, PULSE_CHANGED, QUITTING, STORE_CHANGED, TRAY_CHANGED,
     WINDOW_VISIBILITY,
 };
 use cli_core::Tier;
@@ -287,7 +286,8 @@ fn preview_d5_bindings_manifest() {
     // D.8a (WI-1194) adds four unlocked-only SharedDatabase commands — 83 / 13.
     // D.8b (WI-1195) adds four unlocked-only SharedVolume commands — 87 / 13.
     // D.8c (WI-1196) adds three unlocked-only SealedSecret commands — 90 / 13.
-    assert_eq!(COMMANDS.len(), 90);
+    // D.8d (WI-1197) adds five unlocked-only SourceCredential commands — 95 / 13.
+    assert_eq!(COMMANDS.len(), 95);
     assert_eq!(ALLOWED_WHILE_LOCKED.len(), 13);
     assert!(COMMANDS.contains(&"app_list") && !ALLOWED_WHILE_LOCKED.contains(&"app_list"));
     assert!(COMMANDS.contains(&"app_status") && !ALLOWED_WHILE_LOCKED.contains(&"app_status"));
@@ -1222,7 +1222,7 @@ fn export_tray_commands_selective() {
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only. The approval
     // prepare's one command (WI-1185) and reject prepare (WI-1182) ride the same rule.
-    assert_eq!(COMMANDS.len(), 90, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 95, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),
@@ -1459,7 +1459,7 @@ fn export_notice_readiness_selective() {
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only. The approval
     // prepare's one command (WI-1185) and reject prepare (WI-1182) ride the same rule.
-    assert_eq!(COMMANDS.len(), 90, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 95, "{COMMANDS:?}");
     assert_eq!(
         rendered_set,
         COMMANDS.iter().map(|command| command.to_string()).collect(),

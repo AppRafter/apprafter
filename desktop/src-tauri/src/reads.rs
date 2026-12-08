@@ -145,25 +145,17 @@ pub enum ReadKind {
     /// SharedDatabase all-namespace inventory (D.8a).
     DataDbList,
     /// SharedDatabase exact namespace/name detail (D.8a).
-    DataDbStatus {
-        namespace: String,
-        name: String,
-    },
+    DataDbStatus { namespace: String, name: String },
     /// SharedVolume all-namespace inventory (D.8b).
     DataVolumeList,
     /// SharedVolume exact namespace/name detail (D.8b).
-    DataVolumeStatus {
-        namespace: String,
-        name: String,
-    },
+    DataVolumeStatus { namespace: String, name: String },
     /// SealedSecret all-namespace inventory of key names (D.8c).
     DataSecretList,
     /// SourceCredential inventory in `apprafter-system` (D.8d).
     DataRepoCredsList,
     /// SourceCredential exact name detail in `apprafter-system` (D.8d).
-    DataRepoCredsShow {
-        name: String,
-    },
+    DataRepoCredsShow { name: String },
 }
 
 /// One read's typed answer: Core's own report, carried whole — the types the frozen

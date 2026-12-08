@@ -9,8 +9,8 @@ use apprafter_core::data::db::{
     DbRemovePrepared as CoreRemovePrepared,
 };
 use apprafter_core::{CancellationToken, CoreError, Outcome, TargetRef, UiError};
-pub use apprafter_desktop_ipc::{DbCreateForm, DbCreatePrepared, DbRemoveForm, DbRemovePrepared};
 use apprafter_desktop_ipc::OpId;
+pub use apprafter_desktop_ipc::{DbCreateForm, DbCreatePrepared, DbRemoveForm, DbRemovePrepared};
 
 use crate::app::Shell;
 use crate::ops::{Executor, OperationManager, PlanParts};
@@ -94,7 +94,11 @@ pub fn start_db_create_prepare(shell: &Shell, form: DbCreateForm) -> Result<OpId
     let ops = Arc::clone(&shell.ops);
     let context = shell.tool_context_later();
     let op_target = form.target.trim().to_string();
-    let title = format!("Create shared database · {}/{}", form.namespace.trim(), form.name.trim());
+    let title = format!(
+        "Create shared database · {}/{}",
+        form.namespace.trim(),
+        form.name.trim()
+    );
     let listed = op_target.clone();
     let req = DbCreateRequest {
         name: form.name,

@@ -6,9 +6,8 @@ use std::sync::Arc;
 use apprafter_core::cluster::ClusterAccess;
 use apprafter_core::data::repo_creds::{
     RepoCredsAddPayload, RepoCredsAddPrepared as CoreAddPrepared, RepoCredsAddRequest,
-    RepoCredsRemovePayload, RepoCredsRemovePrepared as CoreRemovePrepared,
-    RepoCredsRotatePayload, RepoCredsRotatePrepared as CoreRotatePrepared,
-    RepoCredsRotateRequest,
+    RepoCredsRemovePayload, RepoCredsRemovePrepared as CoreRemovePrepared, RepoCredsRotatePayload,
+    RepoCredsRotatePrepared as CoreRotatePrepared, RepoCredsRotateRequest,
 };
 use apprafter_core::{CancellationToken, CoreError, Outcome, SecretString, TargetRef, UiError};
 use apprafter_desktop_ipc::OpId;

@@ -220,6 +220,49 @@ test('D.7 is closed and all migration leaves are covered actions', () => {
   }
 });
 
+/** D.8 is closed and all 16 Data leaves (`db`, `volume`, `secret`, `repo creds`) are covered actions. */
+const D8_LEAVES = [
+  ['db create', 'db.create'],
+  ['db list', 'db.list'],
+  ['db rm', 'db.remove'],
+  ['db status', 'db.status'],
+  ['volume create', 'volume.create'],
+  ['volume list', 'volume.list'],
+  ['volume rm', 'volume.remove'],
+  ['volume status', 'volume.status'],
+  ['secret list', 'secret.list'],
+  ['secret remove', 'secret.remove'],
+  ['secret seal', 'secret.seal'],
+  ['repo creds add', 'repo.creds.add'],
+  ['repo creds list', 'repo.creds.list'],
+  ['repo creds remove', 'repo.creds.remove'],
+  ['repo creds rotate', 'repo.creds.rotate'],
+  ['repo creds show', 'repo.creds.show'],
+] as const;
+
+test('D.8 is closed and all 16 Data leaves are covered actions', () => {
+  expect(CLOSED_SLICES).toContain('D.8');
+  expect(
+    leaves
+      .filter(
+        (leaf) =>
+          leaf.startsWith('db ') ||
+          leaf.startsWith('volume ') ||
+          leaf.startsWith('secret ') ||
+          leaf.startsWith('repo creds '),
+      )
+      .sort(),
+  ).toEqual(D8_LEAVES.map(([leaf]) => leaf).sort());
+  for (const [leaf, id] of D8_LEAVES) {
+    expect({
+      leaf,
+      action: entries[leaf]?.action,
+      slice: entries[leaf]?.slice,
+      status: entries[leaf]?.status ?? null,
+    }).toEqual({ leaf, action: id, slice: 'D.8', status: null });
+  }
+});
+
 test('the fixed markers stay what the spec decided', () => {
   expect(entries.completion?.status).toBe('cli-only');
   for (const leaf of ['plan', 'login', 'upgrade-tier']) {

@@ -50,6 +50,7 @@ pub struct DbRemoveForm {
     rename_all = "snake_case",
     rename_all_fields = "camelCase"
 )]
+#[allow(clippy::large_enum_variant)]
 pub enum DbRemovePrepared {
     Ready {
         detail: apprafter_core::data::db::SharedDatabaseDetail,

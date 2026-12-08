@@ -41,10 +41,10 @@ use apprafter_desktop_ipc::{
     LiveRead, LocalScaffoldArgs, LocalScaffoldPlanned, LocalScaffoldSuggestions, LockOffPlan,
     LockOnPlan, LockSectionInfo, LockState, MigrationApproveForm, MigrationRejectForm,
     NoticePermission, NoticePermissionIntroduction, NoticePermissionOutcome, NotifierInfo, OpEvent,
-    OpId, OpSummary, PlanView, ReadId, Settings, StandaloneScaffoldArgs, StandaloneScaffoldPlanned,
+    OpId, OpSummary, PlanView, ReadId, RepoCredsAddForm, RepoCredsRemoveForm, RepoCredsRotateForm,
+    SecretRemoveForm, SecretSealForm, Settings, StandaloneScaffoldArgs, StandaloneScaffoldPlanned,
     Subscribed, SubscriptionId, TargetAddArgs, Theme, TrayInfo, TrayNoticeChoice,
-    TrayNoticeRegistration, VolumeCreateForm, VolumeRemoveForm, SecretRemoveForm, SecretSealForm,
-    RepoCredsAddForm, RepoCredsRemoveForm, RepoCredsRotateForm,
+    TrayNoticeRegistration, VolumeCreateForm, VolumeRemoveForm,
 };
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Runtime, State, Webview, WebviewWindow};

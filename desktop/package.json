@@ -16,6 +16,7 @@
     "check:d5:approvals:protected": "bash e2e/native/run-approval-journey.sh protected",
     "check:d5:access": "bash e2e/native/run-access-journey.sh",
     "check:d7:approvals": "bash e2e/native/run-d7-approvals-journey.sh",
+    "check:d8:data": "bash e2e/native/run-d8-data-journey.sh",
     "tauri": "tauri"
   },
   "dependencies": {
