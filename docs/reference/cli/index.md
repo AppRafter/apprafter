@@ -63,7 +63,7 @@ specific release rather than scraping these pages.
 | [`apprafter doctor`](doctor.md) | — | Self-diagnostic over the active target's config and credentials, its cluster (the cached kubeconfig, the Kubernetes API, the node's SSH port) and this computer (restic, kubectl, helm, git, ssh, cue, DNS). |
 | [`apprafter export`](export.md) | — | Native data export (Kind 1) — pull pg dumps, volume tars, persistent-redis snapshots and JetStream stream snapshots to a plain local folder + `manifest.json`. |
 | [`apprafter import`](import.md) | — | Rebuild local state from live Hetzner Cloud resources tagged with `apprafter=true`. |
-| [`apprafter init`](init.md) | — | Bootstrap a fresh cluster on the given provider/tier |
+| [`apprafter init`](init.md) | — | Write provider, tier, region, and cluster name into target state (legacy; superseded by target add + apply) |
 | [`apprafter kubeconfig`](kubeconfig.md) | `kc` | Print the cached k3s kubeconfig (decrypted), fetching it over SSH on first use. |
 | [`apprafter lock`](lock.md) | — | Lock this target store's secrets in an encrypted vault, or put them back in files. |
 | [`apprafter login`](login.md) | — | Obtain an OIDC-backed kubeconfig — NOT IMPLEMENTED, it prints what it would do and writes nothing. |

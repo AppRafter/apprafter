@@ -109,7 +109,7 @@ pub enum Commands {
         #[arg(long, value_name = "MINUTES", value_parser = clap::value_parser!(u32).range(1..=1440))]
         timeout: Option<u32>,
     },
-    /// Bootstrap a fresh cluster on the given provider/tier.
+    /// Write provider, tier, region, and cluster name into target state (legacy; superseded by target add + apply).
     Init {
         /// Infrastructure provider identifier.
         #[arg(long)]

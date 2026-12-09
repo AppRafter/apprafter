@@ -52,6 +52,7 @@ pub mod error;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixtures;
 pub mod kube;
+pub mod lifecycle;
 pub mod lock;
 pub mod machine;
 pub mod migration;

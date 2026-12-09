@@ -351,6 +351,10 @@ impl ClusterAccess {
         &self.kube
     }
 
+    pub(crate) fn kubectl_kube(&self) -> &KubectlKube {
+        &self.kube
+    }
+
     /// The copy's path: the CLI's `platform status` re-check borrows it until D.10 (B14, B60).
     pub fn kubeconfig_path(&self) -> &Path {
         self.file.path()

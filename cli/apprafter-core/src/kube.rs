@@ -595,7 +595,7 @@ pub struct StreamedRun {
 /// umask is never read or changed; the seeded archive history of this correction is retained
 /// externally, unchanged.
 #[cfg(unix)]
-fn child_umask(cmd: &mut Command) {
+pub(crate) fn child_umask(cmd: &mut Command) {
     use std::os::unix::process::CommandExt;
     // SAFETY: `umask(2)` is async-signal-safe and cannot fail; the closure touches nothing
     // else of this process — no allocation, no locks, no environment.
@@ -609,7 +609,7 @@ fn child_umask(cmd: &mut Command) {
 
 /// Not Unix: nothing to restrict — the tree's lifetime is the Job Object's there.
 #[cfg(not(unix))]
-fn child_umask(_cmd: &mut Command) {}
+pub(crate) fn child_umask(_cmd: &mut Command) {}
 
 impl Kube for KubectlKube {
     /// The overrides of the transport hooks: the shipping seam carries the

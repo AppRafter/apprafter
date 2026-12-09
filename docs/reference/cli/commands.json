@@ -2285,7 +2285,7 @@
         "init"
       ],
       "aliases": [],
-      "about": "Bootstrap a fresh cluster on the given provider/tier",
+      "about": "Write provider, tier, region, and cluster name into target state (legacy; superseded by target add + apply)",
       "long_about": null,
       "usage": "Usage: apprafter init --provider <PROVIDER> --tier <TIER> --region <REGION>",
       "hidden": false,

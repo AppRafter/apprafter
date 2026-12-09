@@ -192,13 +192,13 @@ pub trait RescueTools {
     ) -> CoreResult<Value>;
 }
 
-struct CoreRescueTools<'a> {
+pub(crate) struct CoreRescueTools<'a> {
     ctx: &'a Context,
     kubeconfig: PathBuf,
 }
 
 impl<'a> CoreRescueTools<'a> {
-    fn new(ctx: &'a Context, kubeconfig: PathBuf) -> Self {
+    pub(crate) fn new(ctx: &'a Context, kubeconfig: PathBuf) -> Self {
         Self { ctx, kubeconfig }
     }
 
