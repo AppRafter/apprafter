@@ -36,6 +36,8 @@ insecure-fast-kdf = []
 cli-core      = { path = "../cli-core" }
 cli-providers = { path = "../cli-providers" }
 cli-state     = { path = "../cli-state" }
+backup-core   = { path = "../backup-core" }
+base64        = { workspace = true }
 # Times in the reports and their fixtures (D.5: the history's order, and B62's `now` for the
 # reads that filter or age). Already in both locks through cli-core: an edge, no package.
 chrono        = { workspace = true }
