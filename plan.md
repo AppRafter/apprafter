@@ -7940,7 +7940,7 @@ D.4b — слоты ОС, управление слотами, смена клю
       (2026-12-08, WI-1201 / WI-437)** на Linux (`M`).
 - [x] **D.10** platform — `upgrade` (включая re-check), `freeze` / `unfreeze` / `rescue` /
       `autoscale set` / `env set`. **Закрыто (2026-12-08, WI-1204 / WI-438)** на Linux (`M`).
-- [ ] **D.11** backups — `backup *`, `export`, `restore`; токен в `backup-core` + перепин раннера. **L.**
+- [x] **D.11** backups — `backup *`, `export`, `restore`; токен в `backup-core` + перепин раннера *(перепин/GOTCHA-68 в `backup-core` отложены, см. запись ниже)*. **Закрыто (2026-12-09, WI-1208 / WI-439)** на Linux (`L`).
 - [ ] **D.12** lifecycle — `up`, `apply`, `destroy`, `import`, `cluster-bootstrap`, `kubeconfig`,
       `argocd-password`, `open argocd`, `node prep`; about-текст `init`; честные заглушки. **L.**
 
@@ -8103,6 +8103,22 @@ D.4b — слоты ОС, управление слотами, смена клю
 > проверки:** прогон WebView выполнен на Linux в изолированном loopback fake-Kubernetes API с
 > `test-build` OS-подтверждением (без реальных кластеров, host PAM и пользовательских хранилищ);
 > macOS и Windows отложены по решению владельца.
+>
+> ✅ **D.11 ЗАКРЫТО 2026-12-09 (WI-1208, родитель WI-439).** Реализованы и приняты на Linux все
+> 13 CLI-листьев раздела **Backups** (`backup status`, `list`, `show`, `enable`, `disable`, `set`,
+> `run`, `create`, `prune`, `check`, `unlock`, `export`, `restore`): домен в `cli/apprafter-core`
+> (`WI-1206` → `38799e97`, включая `SecretString`-креденшалы, `KubeBackup`, единую
+> `redact_secrets` и `RestoreMode::IntoRunning` с явным `ReprovisionDeferred`), Desktop IPC +
+> Tauri + mock + UI (`WI-1207` → `d1e6ed39`: `BackupCredsInput` вынесен за пределы сгенерированных
+> TS-форм и передаётся отдельным аргументом в `ZeroizedBackupCreds`, `'D.11'` закрыта в
+> `CLOSED_SLICES`, `coverage.test.ts` + `secrets.test.ts` + `BackupsScreenHost.test.tsx` зелёные)
+> и изолированный Linux WebView-прогон (`WI-1208`: `bun run check:d11:backups` — `13/13` pass с
+> loopback Kubernetes API, fake `restic`-шимом, клиентским шифрованием RSA-2048 при `enable`,
+> проверкой DR-подтверждения, деструктивными `prune`/`restore` с `requireText` + `test-build`
+> OS-жестом и проверкой отсутствия утечки секретов, `unhandled=[]`). **Ограничения проверки:**
+> проверка выполнена на Linux в изолированном контуре (без реальных кластеров, host PAM и
+> пользовательских хранилищ); macOS и Windows, а также доработка апстримного `cli/backup-core`
+> (GOTCHA-68 и перепин раннера) отложены по решению владельца.
 >
 > **UI/UX редизайн Этап 3a (2026-12-07, `WI-1190`, ветка `feat/desktop-d5-integration`):**
 > перевёрстаны экраны D.6 (`Applications`) и read-only D.7 (`Approvals`) поверх существующей

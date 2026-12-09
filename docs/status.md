@@ -425,6 +425,23 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > `D.10` closed) and an isolated real Linux WebView acceptance journey (`check:d10:platform`)
 > against loopback Kubernetes and Hetzner APIs, an executable `helm` shim, and `test-build` OS
 > confirmation (macOS and Windows packages remain deferred).
+> Each Target tab's **Backups** section (`D.11` complete and verified on Linux across all 13
+> CLI leaves: `backup status`, `enable`, `disable`, `set`, `run`, `list`, `show`, `create`,
+> `check`, `unlock`, `prune`, `export`, `restore`) provides three tabs (**Schedule & Status**,
+> **Snapshots**, and **Maintenance & Restore**): live CronJob/job/repository status and retention
+> policy alerts, `backup set`/`run`/`disable` schedule mutations, `backup enable` with mandatory
+> DR passphrase confirmation and client-side RSA-OAEP credential sealing into `apprafter-system`,
+> repository snapshot listing (`Cluster S3`, `Local backups`, `Custom repo`, cluster-UID filtering),
+> manifest resource inspection (`backup show`), on-demand local/custom snapshot creation
+> (`backup create`), plaintext cluster export (`export`), and repository maintenance
+> (`backup check`, `unlock`, OS-confirmed destructive `prune`, and `RestoreMode::IntoRunning`
+> cluster/data-only `restore` with target-name confirmation, OS gesture, and `ReprovisionDeferred`
+> refusal on `--reprovision`). Restics/S3 credentials stay outside generated IPC types and are
+> passed separately into `ZeroizedBackupCreds` (`secrets.test.ts` passes cleanly). Verified on
+> Linux via `apprafter-core`, Rust IPC, and React/coverage unit tests (`coverage.test.ts` with
+> `D.11` closed) plus an isolated real Linux WebView acceptance journey (`check:d11:backups`)
+> against a loopback Kubernetes API server, fake `restic` shim, and `test-build` OS confirmation
+> (macOS, Windows, and upstream `cli/backup-core` runner changes remain deferred).
 > Each Target page also has a Notifications switch backed by its saved native preference;
 > native handler and mounted Shell tests cover saving and reading it back. Each target's pulse
 > is shown natively too: a status dot on the target's card and beside its tab, plus a badge
