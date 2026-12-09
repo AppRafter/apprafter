@@ -7941,8 +7941,8 @@ D.4b — слоты ОС, управление слотами, смена клю
 - [x] **D.10** platform — `upgrade` (включая re-check), `freeze` / `unfreeze` / `rescue` /
       `autoscale set` / `env set`. **Закрыто (2026-12-08, WI-1204 / WI-438)** на Linux (`M`).
 - [x] **D.11** backups — `backup *`, `export`, `restore`; токен в `backup-core` + перепин раннера *(перепин/GOTCHA-68 в `backup-core` отложены, см. запись ниже)*. **Закрыто (2026-12-09, WI-1208 / WI-439)** на Linux (`L`).
-- [ ] **D.12** lifecycle — `up`, `apply`, `destroy`, `import`, `cluster-bootstrap`, `kubeconfig`,
-      `argocd-password`, `open argocd`, `node prep`; about-текст `init`; честные заглушки. **L.**
+- [x] **D.12** lifecycle — `up`, `apply`, `destroy`, `import`, `cluster-bootstrap`, `kubeconfig`,
+      `argocd-password`, `open argocd`, `node prep`; about-текст `init`; честные заглушки. **Закрыто (2026-12-09, WI-1211 / WI-440)** на Linux (`L`).
 
 **Acceptance (каждого):** команды группы в GUI, golden совпадают, walk зелёный.
 **Зависит от:** по цепочке D.5 → D.6 → … → D.12.
@@ -8119,6 +8119,29 @@ D.4b — слоты ОС, управление слотами, смена клю
 > проверка выполнена на Linux в изолированном контуре (без реальных кластеров, host PAM и
 > пользовательских хранилищ); macOS и Windows, а также доработка апстримного `cli/backup-core`
 > (GOTCHA-68 и перепин раннера) отложены по решению владельца.
+>
+> **Запись о завершении D.12 (`WI-440`: `WI-1209`, `WI-1210`, `WI-1211`, коммиты `c50ef647` и
+> `42081e8b` + финализация `WI-1211`)** — **закрыто (2026-12-09) на Linux**. В
+> `cli/apprafter-core/src/lifecycle/` реализованы и переиспользованы из Tauri (`target_ops/lifecycle.rs`)
+> все 9 CLI-веток `slice = "D.12"`: `up`, `apply`, `destroy`, `import`, `cluster-bootstrap`,
+> `kubeconfig`, `argocd-password`, `open argocd` и `node prep` (`coverage.toml` и
+> `CLOSED_SLICES` в `desktop/src/actions/registry.ts` закрыты с нулём `planned`-записей в `D.12`).
+> Секретные материалы (`kubeconfig` YAML и пароль администратора Argo CD) никогда не
+> передаются в DOM/WebView: `SecretClipboard` удерживает их только в памяти с автоочисткой
+> через 60с и кнопкой `Clear clipboard`. Обновлён clap about-текст команды `init` (`superseded`)
+> с перегенерацией `docs/reference/cli/`; в интерфейсе добавлены честные индикаторы
+> нереализованных команд `plan`, `upgrade-tier` (на экране `Target`) и `login` (в `Settings`).
+> Верифицировано на Linux модульными тестами (`apprafter-core` `lifecycle::` `11/11`, `guards`
+> `88/88`, `apprafter-desktop-ipc` `93/93` + `export` `49/49`, `src-tauri` `ipc_mock` `28/28` +
+> `plugin_guard` `3/3` + `token_secrecy` `2/2`, `bun test` `2444/2444`) и изолированным нативным
+> Linux WebView-сценарием `bun run check:d12:lifecycle` (`11/11` pass: `Settings` › `login`,
+> `Target` карточки + `plan`/`upgrade-tier`, `Apply`, `Copy kubeconfig` SSH→кэш, 6-этапный
+> `Bootstrap cluster`, `Copy Argo CD password` + `Clear clipboard`, `Open Argo CD` + `Stop tunnel`,
+> `Import state`, `Nodes` › `Prepare node`, `Danger zone` › `Destroy` с вводом имени и
+> `test-build` OS-жестом, `unhandled=0`). **Ограничения проверки:** сценарий выполнен на Linux в
+> изолированном контуре (loopback Hetzner Cloud & K8s API + fake `ssh`/`helm`/`kubectl
+> port-forward`/`xdg-open` шимы); macOS и Windows отложены по решению владельца (`2026-12-07`),
+> а реальный облачный прогон Hetzner (`up -> destroy`) оставлен владельцу.
 >
 > **UI/UX редизайн Этап 3a (2026-12-07, `WI-1190`, ветка `feat/desktop-d5-integration`):**
 > перевёрстаны экраны D.6 (`Applications`) и read-only D.7 (`Approvals`) поверх существующей

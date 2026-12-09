@@ -20,6 +20,7 @@
     "check:d9:network": "bash e2e/native/run-d9-networking-journey.sh",
     "check:d10:platform": "bash e2e/native/run-d10-platform-journey.sh",
     "check:d11:backups": "bash e2e/native/run-d11-backups-journey.sh",
+    "check:d12:lifecycle": "bash e2e/native/run-d12-lifecycle-journey.sh",
     "tauri": "tauri"
   },
   "dependencies": {

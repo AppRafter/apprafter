@@ -442,6 +442,20 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > `D.11` closed) plus an isolated real Linux WebView acceptance journey (`check:d11:backups`)
 > against a loopback Kubernetes API server, fake `restic` shim, and `test-build` OS confirmation
 > (macOS, Windows, and upstream `cli/backup-core` runner changes remain deferred).
+> **Lifecycle** (`D.12`, Linux-verified; macOS/Windows deferred): `Target` (**Cluster lifecycle**
+> and **Cluster access** cards), **Danger zone** (`Destroy`), and **Nodes** (`Prepare node`)
+> cover all 9 `D.12` CLI leaves (`up`, `apply`, `destroy`, `import`, `cluster-bootstrap`,
+> `kubeconfig`, `argocd-password`, `open argocd`, and `node prep`), closing the `'D.12'` slice in
+> `desktop/coverage.toml` and `coverage.test.ts` with zero `planned` entries remaining in `D.12`.
+> `Copy kubeconfig` and `Copy Argo CD password` place sensitive material directly into `SecretClipboard`
+> in Rust memory (60s auto-clear + `Clear clipboard` button) without ever exposing raw secrets over
+> IPC/DOM; `Destroy` enforces exact target-name confirmation plus an OS gesture; `init` clap help
+> text and `docs/reference/cli/` were updated (`superseded`); and honest unavailable indicators cover
+> `plan`, `upgrade-tier`, and `login`. Verified on Linux via `apprafter-core`, Rust IPC/desktop,
+> and React/coverage unit tests plus an isolated real Linux WebView acceptance journey
+> (`check:d12:lifecycle`) against loopback Hetzner Cloud & Kubernetes API servers and fake
+> `ssh`/`helm`/`kubectl port-forward`/`xdg-open` shims (macOS, Windows, and owner-run real
+> Hetzner `up -> destroy` smoke walk remain outside automated execution scope).
 > Each Target page also has a Notifications switch backed by its saved native preference;
 > native handler and mounted Shell tests cover saving and reading it back. Each target's pulse
 > is shown natively too: a status dot on the target's card and beside its tab, plus a badge
