@@ -385,6 +385,40 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
         reprovision: false,
         schedulePolicy: null,
       }),
+    target_access_status: () => api.targetAccessStatus({ target: 'prod-eu' }),
+    op_start_lifecycle_up_prepare: () =>
+      api.opStartLifecycleUpPrepare({ target: 'prod-eu', serverType: null }),
+    op_start_lifecycle_apply_prepare: () =>
+      api.opStartLifecycleApplyPrepare({ target: 'prod-eu', serverType: null }),
+    op_start_lifecycle_destroy_prepare: () =>
+      api.opStartLifecycleDestroyPrepare({ target: 'prod-eu' }),
+    op_start_lifecycle_import_prepare: () =>
+      api.opStartLifecycleImportPrepare({ target: 'prod-eu', force: true }),
+    op_start_lifecycle_bootstrap_prepare: () =>
+      api.opStartLifecycleBootstrapPrepare({
+        target: 'prod-eu',
+        skipCilium: null,
+        ciliumIpv4Only: null,
+        platformVersion: null,
+      }),
+    op_start_lifecycle_kubeconfig: () =>
+      api.opStartLifecycleKubeconfig({
+        target: 'prod-eu',
+        refresh: false,
+        replaceLostKey: false,
+      }),
+    op_start_lifecycle_argocd_creds: () =>
+      api.opStartLifecycleArgocdCreds({ target: 'prod-eu', refresh: false }),
+    op_start_lifecycle_open_argocd: () =>
+      api.opStartLifecycleOpenArgocd({
+        target: 'prod-eu',
+        allProjects: false,
+        localPort: 9443,
+        openBrowser: false,
+        copyCredentials: false,
+      }),
+    op_start_node_prep_prepare: () => api.opStartNodePrepPrepare({ target: 'prod-eu' }),
+    clear_secret_clipboard: () => api.clearSecretClipboard(),
     add_scaffold_suggest: () => api.addScaffoldSuggest('/picked/landing', 307),
     add_scaffold_prepare: () =>
       api.addScaffoldPrepare(

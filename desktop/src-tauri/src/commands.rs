@@ -27,6 +27,7 @@ use apprafter_core::data::db::{NamedSharedDatabase, SharedDatabaseRow};
 use apprafter_core::data::repo_creds::{NamedSourceCredential, SourceCredentialRow};
 use apprafter_core::data::secret::SealedSecretRow;
 use apprafter_core::data::volume::{NamedSharedVolume, SharedVolumeRow};
+use apprafter_core::lifecycle::ClusterAccessStatus;
 use apprafter_core::migration::{MigrationPlanRow, NamedPlan};
 use apprafter_core::networking::{EgressStatus, NetworkingDomainsReport, TargetPublicIpReport};
 use apprafter_core::platform::PlatformReport;
@@ -43,16 +44,18 @@ use apprafter_desktop_ipc::{
     BackupEnableForm, BackupExportForm, BackupListForm, BackupPruneForm, BackupRestoreForm,
     BackupRunForm, BackupSetForm, BackupShowForm, BackupUnlockForm, CatalogueSourceArg,
     CertImportForm, DbCreateForm, DbRemoveForm, DomainAddForm, DomainRemoveForm, DraftId,
-    EgressSetForm, FirewallToggleForm, InboxId, InboxItem, LiveRead, LocalScaffoldArgs,
+    EgressSetForm, FirewallToggleForm, InboxId, InboxItem, LifecycleApplyForm,
+    LifecycleArgocdCredsForm, LifecycleBootstrapForm, LifecycleDestroyForm, LifecycleImportForm,
+    LifecycleKubeconfigForm, LifecycleOpenArgocdForm, LifecycleUpForm, LiveRead, LocalScaffoldArgs,
     LocalScaffoldPlanned, LocalScaffoldSuggestions, LockOffPlan, LockOnPlan, LockSectionInfo,
-    LockState, MigrationApproveForm, MigrationRejectForm, NoticePermission,
+    LockState, MigrationApproveForm, MigrationRejectForm, NodePrepForm, NoticePermission,
     NoticePermissionIntroduction, NoticePermissionOutcome, NotifierInfo, OpEvent, OpId, OpSummary,
     PlanView, PlatformAutoscaleSetForm, PlatformEnvSetForm, PlatformFreezeForm,
     PlatformRecheckArgs, PlatformRescueForm, PlatformUnfreezeForm, PlatformUpgradeForm, ReadId,
     RepoCredsAddForm, RepoCredsRemoveForm, RepoCredsRotateForm, SecretRemoveForm, SecretSealForm,
     Settings, StandaloneScaffoldArgs, StandaloneScaffoldPlanned, Subscribed, SubscriptionId,
-    TargetAddArgs, Theme, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration, VolumeCreateForm,
-    VolumeRemoveForm,
+    TargetAccessForm, TargetAddArgs, Theme, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration,
+    VolumeCreateForm, VolumeRemoveForm,
 };
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Runtime, State, Webview, WebviewWindow};
@@ -1561,6 +1564,113 @@ pub fn op_start_backup_restore_prepare(
     creds: Option<BackupCredsInput>,
 ) -> Result<OpId, UiError> {
     target_ops::start_backup_restore_prepare(&shell, args, creds)
+}
+
+/// Read-only metadata summary for a target's provisioning and cached-access state (D.12 / WI-440).
+#[tauri::command]
+pub async fn target_access_status(
+    shell: ShellState<'_>,
+    args: TargetAccessForm,
+) -> Result<ClusterAccessStatus, UiError> {
+    on_shell(&shell, move |shell| {
+        target_ops::target_access_status(shell, args)
+    })
+    .await
+}
+
+/// Prepare 3-phase provisioning & bootstrap (`up`, D.12 / WI-440).
+#[tauri::command]
+pub fn op_start_lifecycle_up_prepare(
+    shell: ShellState<'_>,
+    args: LifecycleUpForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_lifecycle_up_prepare(&shell, args)
+}
+
+/// Prepare Hetzner Cloud infrastructure reconciliation (`apply`, D.12 / WI-440).
+#[tauri::command]
+pub fn op_start_lifecycle_apply_prepare(
+    shell: ShellState<'_>,
+    args: LifecycleApplyForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_lifecycle_apply_prepare(&shell, args)
+}
+
+/// Prepare project-wide destructive Hetzner Cloud teardown (`destroy`, D.12 / WI-440).
+#[tauri::command]
+pub fn op_start_lifecycle_destroy_prepare(
+    shell: ShellState<'_>,
+    args: LifecycleDestroyForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_lifecycle_destroy_prepare(&shell, args)
+}
+
+/// Prepare rebuilding local state from live `apprafter=true` Hetzner resources (`import`, D.12 / WI-440).
+#[tauri::command]
+pub fn op_start_lifecycle_import_prepare(
+    shell: ShellState<'_>,
+    args: LifecycleImportForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_lifecycle_import_prepare(&shell, args)
+}
+
+/// Prepare 6-stage GitOps control-plane bootstrap (`cluster-bootstrap`, D.12 / WI-440).
+#[tauri::command]
+pub fn op_start_lifecycle_bootstrap_prepare(
+    shell: ShellState<'_>,
+    args: LifecycleBootstrapForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_lifecycle_bootstrap_prepare(&shell, args)
+}
+
+/// Fetch or read cached kubeconfig and copy directly into concealed clipboard (D.12 / WI-440).
+#[tauri::command]
+pub fn op_start_lifecycle_kubeconfig(
+    shell: ShellState<'_>,
+    args: LifecycleKubeconfigForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_lifecycle_kubeconfig(&shell, args)
+}
+
+/// Fetch or read cached Argo CD admin password and copy directly into concealed clipboard (D.12 / WI-440).
+#[tauri::command]
+pub fn op_start_lifecycle_argocd_creds(
+    shell: ShellState<'_>,
+    args: LifecycleArgocdCredsForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_lifecycle_argocd_creds(&shell, args)
+}
+
+/// Open (port-forward) Argo CD server UI on a loopback port (D.12 / WI-440).
+#[tauri::command]
+pub fn op_start_lifecycle_open_argocd<R: Runtime>(
+    app: AppHandle<R>,
+    shell: ShellState<'_>,
+    args: LifecycleOpenArgocdForm,
+) -> Result<OpId, UiError> {
+    let launch: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>> = if args.open_browser {
+        Some(Arc::new(move |url: &str| {
+            crate::app::open_local_url(&app, url)
+        }))
+    } else {
+        None
+    };
+    target_ops::start_lifecycle_open_argocd(&shell, args, launch)
+}
+
+/// Prepare node reservation + conditional NoSwap host-swap retrofit (`node prep`, D.12 / WI-440).
+#[tauri::command]
+pub fn op_start_node_prep_prepare(
+    shell: ShellState<'_>,
+    args: NodePrepForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_node_prep_prepare(&shell, args)
+}
+
+/// Immediately clear any secret copied to the concealed clipboard (D.12 / WI-440).
+#[tauri::command]
+pub async fn clear_secret_clipboard(shell: ShellState<'_>) -> Result<(), UiError> {
+    on_shell_ok(&shell, |shell| target_ops::clear_secret_clipboard(shell)).await
 }
 
 // D.6 (WI-1089): the Add wizard's LOCAL Generate surface. Both are ASYNC and

@@ -27,7 +27,10 @@ import { useShownFailure } from '../../state/shownFailure';
 import { useTargetReport } from '../../state/targets';
 import { useTargetFlows } from '../flows';
 import { useTargetActions } from './actions';
+import { ClusterAccessCard } from './ClusterAccessCard';
+import { ClusterLifecycleCard } from './ClusterLifecycleCard';
 import { DangerZone } from './DangerZone';
+import { LifecycleModalHost, useTargetLifecycle } from './LifecycleModals';
 import { TargetDetails } from './TargetDetails';
 import { TargetNotifications } from './TargetNotifications';
 
@@ -59,6 +62,7 @@ export function TargetScreen({ name, onRenamed, onRemoved, onChangeMachine }: Ta
   const [shown, showFailure] = useShownFailure();
   const failure = shown?.error ?? null;
   const actions = useTargetActions({ name, onRenamed, onRemoved, onFailed: showFailure });
+  const lifecycle = useTargetLifecycle(name, loaded?.serverType ?? null, showFailure);
   /** An action starting again: what failed last is not the news any more. */
   const fresh = useCallback(
     (run: () => void) => () => {
@@ -102,30 +106,83 @@ export function TargetScreen({ name, onRenamed, onRemoved, onChangeMachine }: Ta
       ) : report.isError ? (
         <Unreadable error={uiErrorOf(report.error)} name={name} onRemove={fresh(actions.remove)} />
       ) : (
-        // The design's side column holds Cluster access (D.11) above the Danger zone. Until that
-        // card exists the Danger zone follows the Target card in one column, and the card keeps
-        // the page's width (plan deviation 8).
-        <PageGrid
-          main={
-            <>
-              <TargetDetails
-                report={report.data}
-                os={info.os}
-                secretsMode={info.secrets.mode}
-                secretsProblem={storeProblemOf(info.secrets.problem)}
-                actions={{
-                  rename: fresh(actions.rename),
-                  renew: fresh(actions.renew),
-                  makeDefault: fresh(actions.makeDefault),
-                  changeSshKey: fresh(actions.changeSshKey),
-                }}
-                onChangeMachine={changeMachine === undefined ? null : fresh(changeMachine)}
-              />
-              <TargetNotifications key={name} target={name} secretsMode={info.secrets.mode} />
-              <DangerZone onRemove={fresh(actions.remove)} />
-            </>
-          }
-        />
+        <>
+          <PageGrid
+            main={
+              <>
+                <TargetDetails
+                  report={report.data}
+                  os={info.os}
+                  secretsMode={info.secrets.mode}
+                  secretsProblem={storeProblemOf(info.secrets.problem)}
+                  actions={{
+                    rename: fresh(actions.rename),
+                    renew: fresh(actions.renew),
+                    makeDefault: fresh(actions.makeDefault),
+                    changeSshKey: fresh(actions.changeSshKey),
+                  }}
+                  onChangeMachine={changeMachine === undefined ? null : fresh(changeMachine)}
+                />
+                <TargetNotifications key={name} target={name} secretsMode={info.secrets.mode} />
+              </>
+            }
+            side={
+              <>
+                <ClusterLifecycleCard
+                  access={lifecycle.access}
+                  accessError={lifecycle.accessError}
+                  serverType={report.data.serverType}
+                  onUp={fresh(() => lifecycle.setModal({ kind: 'up' }))}
+                  onApply={fresh(() => lifecycle.setModal({ kind: 'apply' }))}
+                  onBootstrap={fresh(() => lifecycle.setModal({ kind: 'bootstrap' }))}
+                  onImport={fresh(() => lifecycle.setModal({ kind: 'import' }))}
+                />
+                <ClusterAccessCard
+                  access={lifecycle.access}
+                  kubeconfigCopying={lifecycle.kubeconfigCopying}
+                  argocdCopying={lifecycle.argocdCopying}
+                  kubeconfigCopyNotice={lifecycle.kubeconfigCopyNotice}
+                  argocdCopyNotice={lifecycle.argocdCopyNotice}
+                  hasCopiedSecret={lifecycle.hasCopiedSecret}
+                  tunnel={lifecycle.tunnel}
+                  onCopyKubeconfig={(refresh) =>
+                    fresh(() => {
+                      void lifecycle.copyKubeconfig(refresh, false);
+                    })()
+                  }
+                  onCopyArgocdPassword={(refresh) =>
+                    fresh(() => {
+                      void lifecycle.copyArgocdPassword(refresh);
+                    })()
+                  }
+                  onClearClipboard={() => {
+                    void lifecycle.clearClipboard();
+                  }}
+                  onOpenArgocd={fresh(() => lifecycle.setModal({ kind: 'open-argocd' }))}
+                  onStopArgocd={() => {
+                    void lifecycle.stopArgocd();
+                  }}
+                />
+                <DangerZone
+                  onRemove={fresh(actions.remove)}
+                  onDestroy={fresh(() => lifecycle.setModal({ kind: 'destroy' }))}
+                />
+              </>
+            }
+          />
+          <LifecycleModalHost
+            target={name}
+            defaultServerType={lifecycle.defaultServerType}
+            modal={lifecycle.modal}
+            onClose={() => lifecycle.setModal(null)}
+            onMutated={lifecycle.onMutated}
+            onFailed={lifecycle.onFailed}
+            onReplaceLostKey={() => {
+              void lifecycle.copyKubeconfig(true, true);
+            }}
+            onTunnelStarted={lifecycle.startArgocdTunnel}
+          />
+        </>
       )}
     </div>
   );

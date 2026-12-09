@@ -339,5 +339,17 @@
     // window only; it touches no OS service — the app's own settings
     // store answers.
     "allow-notice-permission-introduction-take",
+    // D.12 (WI-440): Cluster & node lifecycle — unlocked MAIN window only.
+    "allow-target-access-status",
+    "allow-op-start-lifecycle-up-prepare",
+    "allow-op-start-lifecycle-apply-prepare",
+    "allow-op-start-lifecycle-destroy-prepare",
+    "allow-op-start-lifecycle-import-prepare",
+    "allow-op-start-lifecycle-bootstrap-prepare",
+    "allow-op-start-lifecycle-kubeconfig",
+    "allow-op-start-lifecycle-argocd-creds",
+    "allow-op-start-lifecycle-open-argocd",
+    "allow-op-start-node-prep-prepare",
+    "allow-clear-secret-clipboard",
   ],
 }

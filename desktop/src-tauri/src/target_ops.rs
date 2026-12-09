@@ -155,6 +155,13 @@ pub use backup::{
     start_backup_prune_prepare, start_backup_restore_prepare, start_backup_run_prepare,
     start_backup_set_prepare, start_backup_show, start_backup_unlock_prepare,
 };
+mod lifecycle;
+pub use lifecycle::{
+    clear_secret_clipboard, start_lifecycle_apply_prepare, start_lifecycle_argocd_creds,
+    start_lifecycle_bootstrap_prepare, start_lifecycle_destroy_prepare,
+    start_lifecycle_import_prepare, start_lifecycle_kubeconfig, start_lifecycle_open_argocd,
+    start_lifecycle_up_prepare, start_node_prep_prepare, target_access_status,
+};
 
 /// A report as the page receives it. A derived `Serialize` with string keys cannot fail; if it
 /// ever did, the panic is the operation's `internal` error.

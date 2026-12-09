@@ -49,11 +49,11 @@ action = "app.validate"
 slice = "D.6"
 
 [leaf."apply"]
-status = "planned"
+action = "lifecycle.apply"
 slice = "D.12"
 
 [leaf."argocd-password"]
-status = "planned"
+action = "lifecycle.argocd_password"
 slice = "D.12"
 
 [leaf."backup check"]
@@ -101,7 +101,7 @@ action = "backup.unlock"
 slice = "D.11"
 
 [leaf."cluster-bootstrap"]
-status = "planned"
+action = "lifecycle.cluster_bootstrap"
 slice = "D.12"
 
 [leaf."completion"]
@@ -124,7 +124,7 @@ action = "db.status"
 slice = "D.8"
 
 [leaf."destroy"]
-status = "planned"
+action = "lifecycle.destroy"
 slice = "D.12"
 
 [leaf."doctor"]
@@ -136,14 +136,14 @@ action = "backup.export"
 slice = "D.11"
 
 [leaf."import"]
-status = "planned"
+action = "lifecycle.import"
 slice = "D.12"
 
 [leaf."init"]
 status = "superseded"
 
 [leaf."kubeconfig"]
-status = "planned"
+action = "lifecycle.kubeconfig"
 slice = "D.12"
 
 [leaf."lock off"]
@@ -198,7 +198,7 @@ action = "migration.reject"
 slice = "D.7"
 
 [leaf."node prep"]
-status = "planned"
+action = "node.prep"
 slice = "D.12"
 
 [leaf."node status"]
@@ -206,7 +206,7 @@ action = "node.status"
 slice = "D.5"
 
 [leaf."open argocd"]
-status = "planned"
+action = "lifecycle.open_argocd"
 slice = "D.12"
 
 [leaf."plan"]
@@ -357,7 +357,7 @@ action = "lock.unlock"
 slice = "D.4a"
 
 [leaf."up"]
-status = "planned"
+action = "lifecycle.up"
 slice = "D.12"
 
 [leaf."upgrade-tier"]

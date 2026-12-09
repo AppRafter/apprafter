@@ -1097,6 +1097,90 @@ describe('each function sends its command with camelCase arguments', () => {
       'notice_permission_introduction_take',
       {},
     ],
+    targetAccessStatus: [
+      () => api.targetAccessStatus({ target: 'prod-eu' }),
+      'target_access_status',
+      { args: { target: 'prod-eu' } },
+    ],
+    opStartLifecycleUpPrepare: [
+      () => api.opStartLifecycleUpPrepare({ target: 'prod-eu', serverType: null }),
+      'op_start_lifecycle_up_prepare',
+      { args: { target: 'prod-eu', serverType: null } },
+    ],
+    opStartLifecycleApplyPrepare: [
+      () => api.opStartLifecycleApplyPrepare({ target: 'prod-eu', serverType: 'cpx22' }),
+      'op_start_lifecycle_apply_prepare',
+      { args: { target: 'prod-eu', serverType: 'cpx22' } },
+    ],
+    opStartLifecycleDestroyPrepare: [
+      () => api.opStartLifecycleDestroyPrepare({ target: 'prod-eu' }),
+      'op_start_lifecycle_destroy_prepare',
+      { args: { target: 'prod-eu' } },
+    ],
+    opStartLifecycleImportPrepare: [
+      () => api.opStartLifecycleImportPrepare({ target: 'prod-eu', force: false }),
+      'op_start_lifecycle_import_prepare',
+      { args: { target: 'prod-eu', force: false } },
+    ],
+    opStartLifecycleBootstrapPrepare: [
+      () =>
+        api.opStartLifecycleBootstrapPrepare({
+          target: 'prod-eu',
+          skipCilium: null,
+          ciliumIpv4Only: null,
+          platformVersion: null,
+        }),
+      'op_start_lifecycle_bootstrap_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          skipCilium: null,
+          ciliumIpv4Only: null,
+          platformVersion: null,
+        },
+      },
+    ],
+    opStartLifecycleKubeconfig: [
+      () =>
+        api.opStartLifecycleKubeconfig({
+          target: 'prod-eu',
+          refresh: false,
+          replaceLostKey: false,
+        }),
+      'op_start_lifecycle_kubeconfig',
+      { args: { target: 'prod-eu', refresh: false, replaceLostKey: false } },
+    ],
+    opStartLifecycleArgocdCreds: [
+      () => api.opStartLifecycleArgocdCreds({ target: 'prod-eu', refresh: false }),
+      'op_start_lifecycle_argocd_creds',
+      { args: { target: 'prod-eu', refresh: false } },
+    ],
+    opStartLifecycleOpenArgocd: [
+      () =>
+        api.opStartLifecycleOpenArgocd({
+          target: 'prod-eu',
+          allProjects: false,
+          localPort: null,
+          openBrowser: false,
+          copyCredentials: null,
+        }),
+      'op_start_lifecycle_open_argocd',
+      {
+        args: {
+          target: 'prod-eu',
+          allProjects: false,
+          localPort: null,
+          openBrowser: false,
+          copyCredentials: null,
+        },
+      },
+    ],
+    opStartNodePrepPrepare: [
+      () => api.opStartNodePrepPrepare({ target: 'prod-eu' }),
+      'op_start_node_prep_prepare',
+      { args: { target: 'prod-eu' } },
+    ],
+    clearSecretClipboard: [() => api.clearSecretClipboard(), 'clear_secret_clipboard', {}],
   });
 
   test('every exported function is covered, and together they call every command', async () => {

@@ -28,6 +28,7 @@ import type { BackupStatusReport } from './generated/BackupStatusReport';
 import type { BackupUnlockForm } from './generated/BackupUnlockForm';
 import type { CatalogueSourceArg } from './generated/CatalogueSourceArg';
 import type { CertImportForm } from './generated/CertImportForm';
+import type { ClusterAccessStatus } from './generated/ClusterAccessStatus';
 import type { COMMANDS } from './generated/commands';
 import type { DbCreateForm } from './generated/DbCreateForm';
 import type { DbRemoveForm } from './generated/DbRemoveForm';
@@ -40,6 +41,14 @@ import { DESKTOP_ERROR_CODES } from './generated/errors';
 import type { FirewallToggleForm } from './generated/FirewallToggleForm';
 import type { InboxId } from './generated/InboxId';
 import type { InboxItem } from './generated/InboxItem';
+import type { LifecycleApplyForm } from './generated/LifecycleApplyForm';
+import type { LifecycleArgocdCredsForm } from './generated/LifecycleArgocdCredsForm';
+import type { LifecycleBootstrapForm } from './generated/LifecycleBootstrapForm';
+import type { LifecycleDestroyForm } from './generated/LifecycleDestroyForm';
+import type { LifecycleImportForm } from './generated/LifecycleImportForm';
+import type { LifecycleKubeconfigForm } from './generated/LifecycleKubeconfigForm';
+import type { LifecycleOpenArgocdForm } from './generated/LifecycleOpenArgocdForm';
+import type { LifecycleUpForm } from './generated/LifecycleUpForm';
 import type { LiveRead } from './generated/LiveRead';
 import type { LocalScaffoldArgs } from './generated/LocalScaffoldArgs';
 import type { LocalScaffoldPlanned } from './generated/LocalScaffoldPlanned';
@@ -57,6 +66,7 @@ import type { NamedSharedDatabase } from './generated/NamedSharedDatabase';
 import type { NamedSharedVolume } from './generated/NamedSharedVolume';
 import type { NamedSourceCredential } from './generated/NamedSourceCredential';
 import type { NetworkingDomainsReport } from './generated/NetworkingDomainsReport';
+import type { NodePrepForm } from './generated/NodePrepForm';
 import type { NoticePermission } from './generated/NoticePermission';
 import type { NoticePermissionIntroduction } from './generated/NoticePermissionIntroduction';
 import type { NoticePermissionOutcome } from './generated/NoticePermissionOutcome';
@@ -92,6 +102,7 @@ import type { StandaloneScaffoldPlanned } from './generated/StandaloneScaffoldPl
 import type { StatusReport } from './generated/StatusReport';
 import type { Subscribed } from './generated/Subscribed';
 import type { SubscriptionId } from './generated/SubscriptionId';
+import type { TargetAccessForm } from './generated/TargetAccessForm';
 import type { TargetAddArgs } from './generated/TargetAddArgs';
 import type { TargetListReport } from './generated/TargetListReport';
 import type { TargetPublicIpReport } from './generated/TargetPublicIpReport';
@@ -318,6 +329,18 @@ export const API_COMMANDS = [
   'notice_permission_request',
   // The first-unlock introduction's once-per-installation offer (WI-997).
   'notice_permission_introduction_take',
+  // D.12 (WI-440): Cluster & node lifecycle.
+  'target_access_status',
+  'op_start_lifecycle_up_prepare',
+  'op_start_lifecycle_apply_prepare',
+  'op_start_lifecycle_destroy_prepare',
+  'op_start_lifecycle_import_prepare',
+  'op_start_lifecycle_bootstrap_prepare',
+  'op_start_lifecycle_kubeconfig',
+  'op_start_lifecycle_argocd_creds',
+  'op_start_lifecycle_open_argocd',
+  'op_start_node_prep_prepare',
+  'clear_secret_clipboard',
 ] as const satisfies readonly (typeof COMMANDS)[number][];
 
 export type ApiCommand = (typeof API_COMMANDS)[number];
@@ -950,6 +973,41 @@ export const opStartBackupRestorePrepare = (
   args: BackupRestoreForm,
   creds?: BackupCredsParam | null,
 ) => call<OpId>('op_start_backup_restore_prepare', { args, creds: creds ?? null });
+
+// D.12 (WI-440): Cluster & node lifecycle.
+
+/** Read-only local metadata summary for a target's provisioning & cache state. */
+export const targetAccessStatus = (args: TargetAccessForm) =>
+  call<ClusterAccessStatus>('target_access_status', { args });
+/** Prepare 3-phase provisioning & bootstrap (`up`). */
+export const opStartLifecycleUpPrepare = (args: LifecycleUpForm) =>
+  call<OpId>('op_start_lifecycle_up_prepare', { args });
+/** Prepare Hetzner Cloud infrastructure reconciliation (`apply`). */
+export const opStartLifecycleApplyPrepare = (args: LifecycleApplyForm) =>
+  call<OpId>('op_start_lifecycle_apply_prepare', { args });
+/** Prepare project-wide destructive Hetzner Cloud teardown (`destroy`). */
+export const opStartLifecycleDestroyPrepare = (args: LifecycleDestroyForm) =>
+  call<OpId>('op_start_lifecycle_destroy_prepare', { args });
+/** Prepare rebuilding local state from live `apprafter=true` Hetzner resources (`import`). */
+export const opStartLifecycleImportPrepare = (args: LifecycleImportForm) =>
+  call<OpId>('op_start_lifecycle_import_prepare', { args });
+/** Prepare 6-stage GitOps control-plane bootstrap (`cluster-bootstrap`). */
+export const opStartLifecycleBootstrapPrepare = (args: LifecycleBootstrapForm) =>
+  call<OpId>('op_start_lifecycle_bootstrap_prepare', { args });
+/** Fetch or read cached kubeconfig and copy directly into Rust concealed clipboard. */
+export const opStartLifecycleKubeconfig = (args: LifecycleKubeconfigForm) =>
+  call<OpId>('op_start_lifecycle_kubeconfig', { args });
+/** Fetch or read cached Argo CD admin password and copy directly into Rust concealed clipboard. */
+export const opStartLifecycleArgocdCreds = (args: LifecycleArgocdCredsForm) =>
+  call<OpId>('op_start_lifecycle_argocd_creds', { args });
+/** Start loopback `kubectl port-forward` for Argo CD UI (`open argocd`). */
+export const opStartLifecycleOpenArgocd = (args: LifecycleOpenArgocdForm) =>
+  call<OpId>('op_start_lifecycle_open_argocd', { args });
+/** Prepare node reservations & conditional NoSwap swap retrofit (`node prep`). */
+export const opStartNodePrepPrepare = (args: NodePrepForm) =>
+  call<OpId>('op_start_node_prep_prepare', { args });
+/** Immediately clear any secret copied to AppRafter's concealed clipboard. */
+export const clearSecretClipboard = () => call<void>('clear_secret_clipboard');
 /**
  * The Add wizard's ONE shared runtime detection of the chosen folder beside
  * the shared registry's closed choices (D.6, WI-1089): what the folder's own

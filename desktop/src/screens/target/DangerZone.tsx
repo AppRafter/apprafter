@@ -6,7 +6,13 @@ import { Card } from '../../components/Card';
 import { TrashIcon } from '../../components/icons';
 import { CardRow } from '../../components/SettingRow';
 
-export function DangerZone({ onRemove }: { onRemove: () => void }) {
+export function DangerZone({
+  onRemove,
+  onDestroy,
+}: {
+  onRemove: () => void;
+  onDestroy?: () => void;
+}) {
   return (
     <Card title="Danger zone" tone="danger">
       <CardRow
@@ -18,6 +24,17 @@ export function DangerZone({ onRemove }: { onRemove: () => void }) {
           </Button>
         }
       />
+      {onDestroy !== undefined && (
+        <CardRow
+          label="Destroy infrastructure"
+          sub="Deletes every apprafter=true Hetzner Cloud resource across this project (servers, networks, firewalls, floating IPs) and clears local provisioned state."
+          control={
+            <Button size={26} variant="danger" icon={TrashIcon} onClick={onDestroy}>
+              Destroy…
+            </Button>
+          }
+        />
+      )}
     </Card>
   );
 }

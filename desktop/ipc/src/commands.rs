@@ -295,6 +295,18 @@ pub const COMMANDS: &[&str] = &[
     "op_start_backup_unlock_prepare",
     "op_start_backup_prune_prepare",
     "op_start_backup_restore_prepare",
+    // D.12 (WI-440): Cluster & node lifecycle — all unlocked-only.
+    "target_access_status",
+    "op_start_lifecycle_up_prepare",
+    "op_start_lifecycle_apply_prepare",
+    "op_start_lifecycle_destroy_prepare",
+    "op_start_lifecycle_import_prepare",
+    "op_start_lifecycle_bootstrap_prepare",
+    "op_start_lifecycle_kubeconfig",
+    "op_start_lifecycle_argocd_creds",
+    "op_start_lifecycle_open_argocd",
+    "op_start_node_prep_prepare",
+    "clear_secret_clipboard",
 ];
 
 /// What a locked app still answers; everything else is `apprafter::desktop::locked`.

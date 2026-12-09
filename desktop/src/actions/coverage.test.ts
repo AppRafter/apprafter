@@ -355,6 +355,31 @@ test('D.11 is closed and all 13 Backups leaves are covered actions', () => {
   }
 });
 
+/** D.12 is closed and all 9 Lifecycle & node prep leaves are covered actions. */
+const D12_LEAVES = [
+  ['up', 'lifecycle.up'],
+  ['apply', 'lifecycle.apply'],
+  ['destroy', 'lifecycle.destroy'],
+  ['import', 'lifecycle.import'],
+  ['cluster-bootstrap', 'lifecycle.cluster_bootstrap'],
+  ['kubeconfig', 'lifecycle.kubeconfig'],
+  ['argocd-password', 'lifecycle.argocd_password'],
+  ['open argocd', 'lifecycle.open_argocd'],
+  ['node prep', 'node.prep'],
+] as const;
+
+test('D.12 is closed and all 9 Lifecycle leaves are covered actions', () => {
+  expect(CLOSED_SLICES).toContain('D.12');
+  for (const [leaf, id] of D12_LEAVES) {
+    expect({
+      leaf,
+      action: entries[leaf]?.action,
+      slice: entries[leaf]?.slice,
+      status: entries[leaf]?.status ?? null,
+    }).toEqual({ leaf, action: id, slice: 'D.12', status: null });
+  }
+});
+
 test('the fixed markers stay what the spec decided', () => {
   expect(entries.completion?.status).toBe('cli-only');
   for (const leaf of ['plan', 'login', 'upgrade-tier']) {

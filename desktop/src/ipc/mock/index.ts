@@ -44,6 +44,7 @@ import type { UiError } from '../generated/UiError';
 import type { UnavailableReason } from '../generated/UnavailableReason';
 import { type Cases, cancelAllReads, d5Handlers, mockD5, PROD_EU_CASES } from './d5';
 import { flowHandlers, MOCK_TOOLCHAIN_FOUND } from './flows';
+import { lifecycleHandlers } from './lifecycle';
 import { mockLock } from './lock';
 import { createMockOps, type Handler, type MockOps } from './ops';
 import { type MockStore, mockStore, namesIn, targetHandlers } from './targets';
@@ -681,6 +682,8 @@ export function installMockIpc(options: MockOptions = {}): void {
     ...d5Handlers(engine, store, options.holdReads ?? []),
     // Replaces exactly four of D.3d's read answers and adds the clipboard (flows.ts).
     ...flowHandlers(engine, store, d3),
+    // D.12 (WI-440): Cluster & node lifecycle handlers sharing MockStore + MockOps.
+    ...lifecycleHandlers(engine, store),
     // The tray (WI-951): the cached read answers the harness's state — no probe — and the
     // reply behaves as the harness tells it; see MockTrayHarness.
     tray_info: () => structuredClone(tray),

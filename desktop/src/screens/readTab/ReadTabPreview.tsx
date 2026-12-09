@@ -30,8 +30,10 @@
 // itself starts at most once per lifetime and ignores every later ask.
 
 import type { ReactNode } from 'react';
-import { useEffect, useId, useRef, useSyncExternalStore } from 'react';
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
+import { AlertCallout } from '../../components/AlertCallout';
 import { Button } from '../../components/Button';
+import { ErrorPanel } from '../../components/ErrorPanel';
 import { PageHeader } from '../../components/PageHeader';
 import { StatePanel } from '../../components/StatePanel';
 import { StatusPill } from '../../components/StatusPill';
@@ -49,8 +51,10 @@ import { createNodeInspectionHost, type NodeInspectionHost } from '../../state/n
 import { createNodeInspectionPort } from '../../state/nodeInspectionOperations';
 import { type D5ReadTabApi, type D5ReadTabSection, useD5ReadTab } from '../../state/readTab';
 import { ScopeContext } from '../../state/scope';
+import { useShownFailure } from '../../state/shownFailure';
 import { useTabActive } from '../../state/tab';
 import type { AccessActions } from '../access/AccessState';
+import { NodePrepModal } from '../nodes/NodePrepModal';
 import { NodesScreen } from '../nodes/NodesScreen';
 import { OverviewScreen } from '../overview/OverviewScreen';
 import { PlatformScreen } from '../platform/PlatformScreen';
@@ -243,6 +247,9 @@ function ReadTabPreviewTab({
   // The host's stable snapshot; the controller notifies only on real updates, and after the
   // scope's end it answers the reset idle view — no old facts survive a closed lifetime here.
   const inspection = useSyncExternalStoreSafe(owner.nodeHost);
+  const [nodePrepOpen, setNodePrepOpen] = useState(false);
+  const [nodePrepDone, setNodePrepDone] = useState<string | null>(null);
+  const [nodePrepShown, showNodePrepFailure] = useShownFailure();
   const active = useTabActive();
 
   // Only an actually shown Nodes page asks the host to open: the Nodes section shown, this
@@ -418,21 +425,57 @@ function ReadTabPreviewTab({
       liveControl={controls}
     />
   ) : section === 'nodes' ? (
-    <NodesScreen
-      target={owner.target}
-      now={now}
-      lastContact={lastContact}
-      actions={accessActions}
-      topRead={read.topRead}
-      machineSku={machineSku}
-      cachedStatus={read.cachedStatus}
-      selectedNode={selectedNode}
-      onSelectNode={onSelectNode}
-      inspection={inspection.inspection}
-      inspectionStarting={inspection.starting}
-      onRefreshInspection={refreshInspection}
-      liveControl={controls}
-    />
+    <>
+      {nodePrepShown !== null && (
+        <ErrorPanel error={nodePrepShown.error} onAction={() => showNodePrepFailure(null)} />
+      )}
+      {nodePrepDone !== null && (
+        <AlertCallout
+          tone="ok"
+          title="Node preparation completed"
+          actions={
+            <Button size={26} onClick={() => setNodePrepDone(null)}>
+              Dismiss
+            </Button>
+          }
+        >
+          {nodePrepDone}
+        </AlertCallout>
+      )}
+      <NodesScreen
+        target={owner.target}
+        now={now}
+        lastContact={lastContact}
+        actions={accessActions}
+        topRead={read.topRead}
+        machineSku={machineSku}
+        cachedStatus={read.cachedStatus}
+        selectedNode={selectedNode}
+        onSelectNode={onSelectNode}
+        inspection={inspection.inspection}
+        inspectionStarting={inspection.starting}
+        onRefreshInspection={refreshInspection}
+        liveControl={controls}
+        {...(enablePlatformMutations && {
+          onPrepareNode: () => {
+            showNodePrepFailure(null);
+            setNodePrepDone(null);
+            setNodePrepOpen(true);
+          },
+        })}
+      />
+      {enablePlatformMutations && nodePrepOpen && (
+        <NodePrepModal
+          target={owner.target}
+          onDone={(summary) => {
+            setNodePrepDone(summary);
+            refreshInspection();
+          }}
+          onFailed={(error, change) => showNodePrepFailure(error, change)}
+          onClose={() => setNodePrepOpen(false)}
+        />
+      )}
+    </>
   ) : enablePlatformMutations ? (
     <PlatformScreenHost
       target={owner.target}

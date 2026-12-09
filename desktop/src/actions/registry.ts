@@ -102,6 +102,16 @@ export const ACTION_IDS = [
   'backup.unlock',
   'backup.export',
   'backup.restore',
+  // Cluster & node lifecycle (D.12, WI-440).
+  'lifecycle.up',
+  'lifecycle.apply',
+  'lifecycle.destroy',
+  'lifecycle.import',
+  'lifecycle.cluster_bootstrap',
+  'lifecycle.kubeconfig',
+  'lifecycle.argocd_password',
+  'lifecycle.open_argocd',
+  'node.prep',
 ] as const;
 
 export type ActionId = (typeof ACTION_IDS)[number];
@@ -220,6 +230,16 @@ export const ACTION_COMMANDS: { readonly [K in ActionId]: ApiCommand } = {
   'backup.unlock': 'op_start_backup_unlock_prepare',
   'backup.export': 'op_start_backup_export_prepare',
   'backup.restore': 'op_start_backup_restore_prepare',
+  // Cluster & node lifecycle (D.12, WI-440).
+  'lifecycle.up': 'op_start_lifecycle_up_prepare',
+  'lifecycle.apply': 'op_start_lifecycle_apply_prepare',
+  'lifecycle.destroy': 'op_start_lifecycle_destroy_prepare',
+  'lifecycle.import': 'op_start_lifecycle_import_prepare',
+  'lifecycle.cluster_bootstrap': 'op_start_lifecycle_bootstrap_prepare',
+  'lifecycle.kubeconfig': 'op_start_lifecycle_kubeconfig',
+  'lifecycle.argocd_password': 'op_start_lifecycle_argocd_creds',
+  'lifecycle.open_argocd': 'op_start_lifecycle_open_argocd',
+  'node.prep': 'op_start_node_prep_prepare',
 };
 
 /**
@@ -231,6 +251,7 @@ export const ACTION_COMMANDS: { readonly [K in ActionId]: ApiCommand } = {
  * D.9: the networking slice (ip, domain, cert, firewall, egress).
  * D.10: the platform slice (upgrade, recheck, freeze, unfreeze, rescue, autoscale, env).
  * D.11: the backups slice (backup status/list/show/enable/disable/set/run/create/prune/check/unlock, export, restore).
+ * D.12: the lifecycle slice (up, apply, destroy, import, cluster-bootstrap, kubeconfig, argocd-password, open argocd, node prep).
  */
 export const CLOSED_SLICES: readonly string[] = [
   'D.3',
@@ -240,4 +261,5 @@ export const CLOSED_SLICES: readonly string[] = [
   'D.9',
   'D.10',
   'D.11',
+  'D.12',
 ];

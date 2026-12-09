@@ -535,6 +535,8 @@ pub struct Shell {
     pub lock_ons: LockOnTable,
     /// The recovery key's Copy (D.4a O12, `secret_clip`).
     pub clipboard: Arc<SecretClipboard>,
+    /// Active mutating lifecycle targets so concurrent writes to the same target are refused (D.12).
+    pub lifecycle_busy: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Lock flows of the app's own while they run ([`FlowGuard`]).
     flows: Arc<AtomicUsize>,
     /// Re-reads asked of [`Shell::recheck_later`] that its thread has not answered yet; 0
@@ -934,6 +936,7 @@ impl Shell {
             vault,
             lock_ons: LockOnTable::default(),
             clipboard,
+            lifecycle_busy: Arc::new(Mutex::new(std::collections::HashSet::new())),
             flows: Arc::default(),
             recheck_asks: AtomicUsize::new(0),
             rechecks: Mutex::new(()),
@@ -2110,6 +2113,17 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         commands::op_start_backup_unlock_prepare,
         commands::op_start_backup_prune_prepare,
         commands::op_start_backup_restore_prepare,
+        commands::target_access_status,
+        commands::op_start_lifecycle_up_prepare,
+        commands::op_start_lifecycle_apply_prepare,
+        commands::op_start_lifecycle_destroy_prepare,
+        commands::op_start_lifecycle_import_prepare,
+        commands::op_start_lifecycle_bootstrap_prepare,
+        commands::op_start_lifecycle_kubeconfig,
+        commands::op_start_lifecycle_argocd_creds,
+        commands::op_start_lifecycle_open_argocd,
+        commands::op_start_node_prep_prepare,
+        commands::clear_secret_clipboard,
         // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the one
         // shared runtime detection beside the registry's closed choices, and
         // the local manifest preparation holding the reviewed Generate plan

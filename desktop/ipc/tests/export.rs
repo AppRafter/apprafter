@@ -91,6 +91,11 @@ use apprafter_core::doctor::{
 };
 use apprafter_core::error::codes;
 use apprafter_core::kube::{KubeErrorKind, KubeVersion};
+use apprafter_core::lifecycle::{
+    ApplyExecuted, ArgocdOpenOutcome, ClusterAccessStatus, ClusterBootstrapExecuted,
+    DestroyExecuted, DestroyResourceSummary, ImportExecuted, NoApply, NoDestroy, NoImport,
+    NoNodePrep, NoUp, NodePrepExecuted, SecretFetchSource, UpExecuted,
+};
 use apprafter_core::lock::{
     HolderBase, HolderBaseSource, HolderHardening, HolderUnavailableReason, LockReport,
     MachineLimit, PasswordAdvice, SlotRefusalView, SlotView, UnlockWindow,
@@ -147,11 +152,16 @@ use apprafter_desktop_ipc::{
     DbCreatePrepared, DbRemoveForm, DbRemovePrepared, DomainAddForm, DomainAddPrepared,
     DomainRemoveForm, DomainRemovePrepared, DraftId, EgressSetForm, EgressSetPrepared, ExtraWhy,
     FirewallToggleForm, FirewallTogglePrepared, GapReason, Gesture, HeldLocalScaffold,
-    HeldStandaloneScaffold, InboxId, InboxItem, InboxKind, LiveRead, LocalScaffoldArgs,
-    LocalScaffoldConfidence, LocalScaffoldDetection, LocalScaffoldPlanned, LocalScaffoldRefusal,
-    LocalScaffoldRuntimeChoice, LocalScaffoldSuggestions, LockOffPlan, LockOnPlan, LockReason,
-    LockSectionInfo, LockState, MigrationApproveForm, MigrationApprovePrepared,
-    MigrationRejectForm, MigrationRejectPrepared, Navigate, NavigationSection, NoticePermission,
+    HeldStandaloneScaffold, InboxId, InboxItem, InboxKind, LifecycleApplyForm,
+    LifecycleApplyPrepared, LifecycleArgocdCredsForm, LifecycleArgocdCredsOutcome,
+    LifecycleBootstrapForm, LifecycleBootstrapPrepared, LifecycleDestroyForm,
+    LifecycleDestroyPrepared, LifecycleImportForm, LifecycleImportPrepared,
+    LifecycleKubeconfigForm, LifecycleKubeconfigOutcome, LifecycleOpenArgocdForm, LifecycleUpForm,
+    LifecycleUpPrepared, LiveRead, LocalScaffoldArgs, LocalScaffoldConfidence,
+    LocalScaffoldDetection, LocalScaffoldPlanned, LocalScaffoldRefusal, LocalScaffoldRuntimeChoice,
+    LocalScaffoldSuggestions, LockOffPlan, LockOnPlan, LockReason, LockSectionInfo, LockState,
+    MigrationApproveForm, MigrationApprovePrepared, MigrationRejectForm, MigrationRejectPrepared,
+    Navigate, NavigationSection, NodePrepForm, NodePrepPrepared, NoticePermission,
     NoticePermissionIntroduction, NoticePermissionOutcome, NotifierInfo, NotifierState, OpEvent,
     OpId, OpState, OpSummary, Os, OutputStream, PlanView, PlatformAutoscaleSetForm,
     PlatformAutoscaleSetPrepared, PlatformEnvSetForm, PlatformEnvSetPrepared, PlatformFreezeForm,
@@ -162,11 +172,12 @@ use apprafter_desktop_ipc::{
     SecretRemovePrepared, SecretSealEntryForm, SecretSealForm, SecretSealPrepared, SecretsInfo,
     SessionEvents, Settings, StandaloneScaffoldArgs, StandaloneScaffoldIntent,
     StandaloneScaffoldPlanned, StandaloneScaffoldRefusal, Subscribed, SubscriptionId,
-    TargetAddArgs, TargetPulse, Theme, TokenVerified, TrayCapability, TrayCloseNotice, TrayInfo,
-    TrayNoticeChoice, TrayNoticeRegistration, UiError, UnavailableReason, VolumeCreateForm,
-    VolumeCreatePrepared, VolumeRemoveForm, VolumeRemovePrepared, WindowVisibility,
-    ALLOWED_WHILE_LOCKED, COMMANDS, INBOX_CHANGED, LOCK_CHANGED, NAVIGATE, PULSE_CHANGED, QUITTING,
-    STORE_CHANGED, TRAY_CHANGED, WINDOW_VISIBILITY,
+    TargetAccessForm, TargetAddArgs, TargetPulse, Theme, TokenVerified, TrayCapability,
+    TrayCloseNotice, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration, UiError,
+    UnavailableReason, VolumeCreateForm, VolumeCreatePrepared, VolumeRemoveForm,
+    VolumeRemovePrepared, WindowVisibility, ALLOWED_WHILE_LOCKED, COMMANDS, INBOX_CHANGED,
+    LOCK_CHANGED, NAVIGATE, PULSE_CHANGED, QUITTING, STORE_CHANGED, TRAY_CHANGED,
+    WINDOW_VISIBILITY,
 };
 use cli_core::Tier;
 use ts_rs::TS;
@@ -322,7 +333,8 @@ fn preview_d5_bindings_manifest() {
     // D.9 (WI-1200) adds eight unlocked-only Networking commands — 103 / 13.
     // D.10 (WI-1203) adds seven unlocked-only Platform commands — 110 / 13.
     // D.11 (WI-1207) adds thirteen unlocked-only Backup/Export/Restore commands — 123 / 13.
-    assert_eq!(COMMANDS.len(), 123);
+    // D.12 (WI-440 / WI-1210) adds eleven unlocked-only Lifecycle & Node Prep commands — 134 / 13.
+    assert_eq!(COMMANDS.len(), 134);
     assert_eq!(ALLOWED_WHILE_LOCKED.len(), 13);
     assert!(COMMANDS.contains(&"app_list") && !ALLOWED_WHILE_LOCKED.contains(&"app_list"));
     assert!(COMMANDS.contains(&"app_status") && !ALLOWED_WHILE_LOCKED.contains(&"app_status"));
@@ -1369,7 +1381,7 @@ fn export_tray_commands_selective() {
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only. The approval
     // prepare's one command (WI-1185) and reject prepare (WI-1182) ride the same rule.
-    assert_eq!(COMMANDS.len(), 123, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 134, "{COMMANDS:?}");
     for d9 in [
         "network_ip",
         "network_domains_list",
@@ -1399,6 +1411,17 @@ fn export_tray_commands_selective() {
         "op_start_backup_unlock_prepare",
         "op_start_backup_prune_prepare",
         "op_start_backup_restore_prepare",
+        "target_access_status",
+        "op_start_lifecycle_up_prepare",
+        "op_start_lifecycle_apply_prepare",
+        "op_start_lifecycle_destroy_prepare",
+        "op_start_lifecycle_import_prepare",
+        "op_start_lifecycle_bootstrap_prepare",
+        "op_start_lifecycle_kubeconfig",
+        "op_start_lifecycle_argocd_creds",
+        "op_start_lifecycle_open_argocd",
+        "op_start_node_prep_prepare",
+        "clear_secret_clipboard",
     ] {
         assert!(COMMANDS.contains(&d9), "missing {d9}");
         assert!(!ALLOWED_WHILE_LOCKED.contains(&d9), "locked leak {d9}");
@@ -1639,7 +1662,7 @@ fn export_notice_readiness_selective() {
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only. The approval
     // prepare's one command (WI-1185) and reject prepare (WI-1182) ride the same rule.
-    assert_eq!(COMMANDS.len(), 123, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 134, "{COMMANDS:?}");
     for d9 in [
         "network_ip",
         "network_domains_list",
@@ -1669,6 +1692,17 @@ fn export_notice_readiness_selective() {
         "op_start_backup_unlock_prepare",
         "op_start_backup_prune_prepare",
         "op_start_backup_restore_prepare",
+        "target_access_status",
+        "op_start_lifecycle_up_prepare",
+        "op_start_lifecycle_apply_prepare",
+        "op_start_lifecycle_destroy_prepare",
+        "op_start_lifecycle_import_prepare",
+        "op_start_lifecycle_bootstrap_prepare",
+        "op_start_lifecycle_kubeconfig",
+        "op_start_lifecycle_argocd_creds",
+        "op_start_lifecycle_open_argocd",
+        "op_start_node_prep_prepare",
+        "clear_secret_clipboard",
     ] {
         assert!(COMMANDS.contains(&d9), "missing {d9}");
         assert!(!ALLOWED_WHILE_LOCKED.contains(&d9), "locked leak {d9}");
@@ -3137,6 +3171,17 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         BackupPruneForm, BackupPrunePrepared, BackupPruneExecuted, NoBackupPrune,
         RestoreSchedulePolicy, BackupRestoreForm, BackupRestorePrepared, BackupRestoreExecuted,
         NoBackupRestore,
+        // D.12 (WI-440): Cluster & node lifecycle wire and closure.
+        ClusterAccessStatus, SecretFetchSource, TargetAccessForm,
+        NoUp, UpExecuted, LifecycleUpForm, LifecycleUpPrepared,
+        NoApply, ApplyExecuted, LifecycleApplyForm, LifecycleApplyPrepared,
+        DestroyResourceSummary, NoDestroy, DestroyExecuted, LifecycleDestroyForm, LifecycleDestroyPrepared,
+        NoImport, ImportExecuted, LifecycleImportForm, LifecycleImportPrepared,
+        ClusterBootstrapExecuted, LifecycleBootstrapForm, LifecycleBootstrapPrepared,
+        LifecycleKubeconfigForm, LifecycleKubeconfigOutcome,
+        LifecycleArgocdCredsForm, LifecycleArgocdCredsOutcome,
+        ArgocdOpenOutcome, LifecycleOpenArgocdForm,
+        NoNodePrep, NodePrepExecuted, NodePrepForm, NodePrepPrepared,
         // WI-1131 roots the Validate door's whole typed verdict beside them:
         // the selection's scope facts and the roster beside the exact
         // diagnostics, whose dependency closure (ValidationScope,

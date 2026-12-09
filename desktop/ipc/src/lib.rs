@@ -18,6 +18,7 @@ mod data_db;
 mod data_repo_creds;
 mod data_secret;
 mod data_volume;
+mod lifecycle;
 mod lock;
 mod migration_approve;
 mod migration_reject;
@@ -69,6 +70,13 @@ pub use data_secret::{
 };
 pub use data_volume::{
     VolumeCreateForm, VolumeCreatePrepared, VolumeRemoveForm, VolumeRemovePrepared,
+};
+pub use lifecycle::{
+    LifecycleApplyForm, LifecycleApplyPrepared, LifecycleArgocdCredsForm,
+    LifecycleArgocdCredsOutcome, LifecycleBootstrapForm, LifecycleBootstrapPrepared,
+    LifecycleDestroyForm, LifecycleDestroyPrepared, LifecycleImportForm, LifecycleImportPrepared,
+    LifecycleKubeconfigForm, LifecycleKubeconfigOutcome, LifecycleOpenArgocdForm, LifecycleUpForm,
+    LifecycleUpPrepared, NodePrepForm, NodePrepPrepared, TargetAccessForm,
 };
 pub use lock::{LockOffPlan, LockOnPlan, LockReason, LockSectionInfo, LockState, LOCK_CHANGED};
 pub use migration_approve::{MigrationApproveForm, MigrationApprovePrepared};

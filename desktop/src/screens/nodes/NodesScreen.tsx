@@ -94,6 +94,8 @@ export interface NodesScreenProps {
   readonly onRefreshInspection: () => void;
   /** A header action slot the host injects; absent, it invents no Live state. */
   readonly liveControl?: ReactNode;
+  /** Optional D.12 action to prepare node reservations/swap (`node prep`). */
+  readonly onPrepareNode?: () => void;
 }
 
 /**
@@ -874,7 +876,18 @@ export function NodesScreen(props: NodesScreenProps) {
         title="Nodes"
         size={22}
         sub="The node and resource read, one node at a time, with the target’s cached pressure signal and its own inspection. Facts only: every number, verdict and reason is the read’s or the inspection’s own."
-        actions={props.liveControl}
+        actions={
+          props.onPrepareNode !== undefined ? (
+            <div className="read-tab-preview-controls">
+              <Button size={28} onClick={props.onPrepareNode}>
+                Prepare node…
+              </Button>
+              {props.liveControl}
+            </div>
+          ) : (
+            props.liveControl
+          )
+        }
       />
       <NodesBody {...props} />
     </div>

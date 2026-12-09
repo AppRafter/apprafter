@@ -132,6 +132,9 @@ export function ThisComputerRow() {
           <span>{cliDefaultLine(report.cliDefault)}</span>
           {found !== null && <span className="this-computer-machine">{machineLine(found)}</span>}
           {line !== null && <span data-tone={line.tone}>{line.text}</span>}
+          <span data-tone="neutral">
+            Managed login (apprafter login) is not implemented yet in this self-hosted build.
+          </span>
           {verify.state.status === 'failed' && <ErrorLines error={verify.state.error} />}
           {verify.state.status === 'cancelled' && (
             <span data-tone="neutral">The check was cancelled.</span>
