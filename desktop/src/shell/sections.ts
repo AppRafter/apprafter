@@ -75,7 +75,7 @@ export const SECTIONS: readonly SectionInfo[] = [
       'Encrypted off-site snapshots of claims data, platform objects and secrets. A restore replays one onto this or a fresh cluster.',
     leaf: 'backup status',
     slice: 'D.11',
-    planned: 'Backups arrive in D.11.',
+    screen: true,
   },
   {
     id: 'data',

@@ -88,6 +88,20 @@ export const ACTION_IDS = [
   'platform.rescue',
   'platform.unfreeze',
   'platform.upgrade',
+  // Backups, export, and restore (D.11, WI-1207).
+  'backup.status',
+  'backup.list',
+  'backup.show',
+  'backup.enable',
+  'backup.disable',
+  'backup.set',
+  'backup.run',
+  'backup.create',
+  'backup.prune',
+  'backup.check',
+  'backup.unlock',
+  'backup.export',
+  'backup.restore',
 ] as const;
 
 export type ActionId = (typeof ACTION_IDS)[number];
@@ -192,6 +206,20 @@ export const ACTION_COMMANDS: { readonly [K in ActionId]: ApiCommand } = {
   'platform.rescue': 'op_start_platform_rescue_prepare',
   'platform.unfreeze': 'op_start_platform_unfreeze_prepare',
   'platform.upgrade': 'op_start_platform_upgrade_prepare',
+  // Backups, export, and restore (D.11, WI-1207).
+  'backup.status': 'backup_status',
+  'backup.list': 'op_start_backup_list',
+  'backup.show': 'op_start_backup_show',
+  'backup.enable': 'op_start_backup_enable_prepare',
+  'backup.disable': 'op_start_backup_disable_prepare',
+  'backup.set': 'op_start_backup_set_prepare',
+  'backup.run': 'op_start_backup_run_prepare',
+  'backup.create': 'op_start_backup_create_prepare',
+  'backup.prune': 'op_start_backup_prune_prepare',
+  'backup.check': 'op_start_backup_check_prepare',
+  'backup.unlock': 'op_start_backup_unlock_prepare',
+  'backup.export': 'op_start_backup_export_prepare',
+  'backup.restore': 'op_start_backup_restore_prepare',
 };
 
 /**
@@ -202,5 +230,14 @@ export const ACTION_COMMANDS: { readonly [K in ActionId]: ApiCommand } = {
  * D.8: the data slice (db, volume, secret, repo creds).
  * D.9: the networking slice (ip, domain, cert, firewall, egress).
  * D.10: the platform slice (upgrade, recheck, freeze, unfreeze, rescue, autoscale, env).
+ * D.11: the backups slice (backup status/list/show/enable/disable/set/run/create/prune/check/unlock, export, restore).
  */
-export const CLOSED_SLICES: readonly string[] = ['D.3', 'D.4a', 'D.7', 'D.8', 'D.9', 'D.10'];
+export const CLOSED_SLICES: readonly string[] = [
+  'D.3',
+  'D.4a',
+  'D.7',
+  'D.8',
+  'D.9',
+  'D.10',
+  'D.11',
+];

@@ -57,6 +57,17 @@ use apprafter_core::apps::validate::SelectedValidation;
 use apprafter_core::apps::{
     AppListRow, AppLogs, AppOpen, NamedRegistration, RegistrationApplied, UnhealthyAck,
 };
+use apprafter_core::backup::{
+    BackupCheckExecuted, BackupConditionView, BackupCreateExecuted, BackupDisableExecuted,
+    BackupEnableExecuted, BackupExportExecuted, BackupJobKind, BackupJobOutcomeKind,
+    BackupJobSummary, BackupListReport, BackupPruneExecuted, BackupRepoSource,
+    BackupRestoreExecuted, BackupRunExecuted, BackupRunnerStatus, BackupScheduleConfig,
+    BackupSetExecuted, BackupSnapshotDetail, BackupSnapshotRow, BackupSnapshotSummaryMeta,
+    BackupStagingMode, BackupStatusReport, BackupUnlockExecuted, NoBackupCreate, NoBackupDisable,
+    NoBackupEnable, NoBackupExport, NoBackupMaintenance, NoBackupPrune, NoBackupRestore,
+    NoBackupRun, NoBackupSet, RestoreSchedulePolicy, SnapshotManifestResource, SnapshotOriginKind,
+    SnapshotUnfinishedRun,
+};
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::data::db::{
     DbCreateExecuted, DbRemoveExecuted, NamedSharedDatabase, NoDbCreate, NoDbRemove,
@@ -127,7 +138,12 @@ use apprafter_desktop_ipc::{
     AppInfo, AppRemoveForm, AppRemovePrepared, AppRemoveScope, AppRestartForm, AppRestartPrepared,
     AppRestartScope, AppRollbackDestination, AppRollbackForm, AppRollbackPrepared,
     AppRollbackScope, AppUnpinForm, AppUnpinPrepared, AuthInfo, AuthMethod, AuthOutcome, AutoLock,
-    CancelledBy, CatalogueSourceArg, CertImportForm, CertImportPrepared, CheckGap, DbCreateForm,
+    BackupCheckForm, BackupCheckPrepared, BackupCreateForm, BackupCreatePrepared,
+    BackupDisableForm, BackupDisablePrepared, BackupEnableForm, BackupEnablePrepared,
+    BackupExportForm, BackupExportPrepared, BackupListForm, BackupPruneForm, BackupPrunePrepared,
+    BackupRestoreForm, BackupRestorePrepared, BackupRunForm, BackupRunPrepared, BackupSetForm,
+    BackupSetPrepared, BackupShowForm, BackupUnlockForm, BackupUnlockPrepared, CancelledBy,
+    CatalogueSourceArg, CertImportForm, CertImportPrepared, CheckGap, DbCreateForm,
     DbCreatePrepared, DbRemoveForm, DbRemovePrepared, DomainAddForm, DomainAddPrepared,
     DomainRemoveForm, DomainRemovePrepared, DraftId, EgressSetForm, EgressSetPrepared, ExtraWhy,
     FirewallToggleForm, FirewallTogglePrepared, GapReason, Gesture, HeldLocalScaffold,
@@ -305,7 +321,8 @@ fn preview_d5_bindings_manifest() {
     // D.8d (WI-1197) adds five unlocked-only SourceCredential commands — 95 / 13.
     // D.9 (WI-1200) adds eight unlocked-only Networking commands — 103 / 13.
     // D.10 (WI-1203) adds seven unlocked-only Platform commands — 110 / 13.
-    assert_eq!(COMMANDS.len(), 110);
+    // D.11 (WI-1207) adds thirteen unlocked-only Backup/Export/Restore commands — 123 / 13.
+    assert_eq!(COMMANDS.len(), 123);
     assert_eq!(ALLOWED_WHILE_LOCKED.len(), 13);
     assert!(COMMANDS.contains(&"app_list") && !ALLOWED_WHILE_LOCKED.contains(&"app_list"));
     assert!(COMMANDS.contains(&"app_status") && !ALLOWED_WHILE_LOCKED.contains(&"app_status"));
@@ -629,6 +646,65 @@ fn preview_d5_bindings_manifest() {
         "PlatformEnvSetForm.ts",
         "PlatformEnvSetPrepared.ts",
         "PlatformEnvExecuted.ts",
+        // D.11 (WI-1207): Backups, export, and restore wire contracts.
+        "BackupJobKind.ts",
+        "BackupJobOutcomeKind.ts",
+        "BackupScheduleConfig.ts",
+        "BackupJobSummary.ts",
+        "BackupRunnerStatus.ts",
+        "BackupConditionView.ts",
+        "BackupStatusReport.ts",
+        "BackupRepoSource.ts",
+        "BackupListForm.ts",
+        "SnapshotOriginKind.ts",
+        "BackupSnapshotSummaryMeta.ts",
+        "BackupSnapshotRow.ts",
+        "BackupListReport.ts",
+        "BackupShowForm.ts",
+        "SnapshotUnfinishedRun.ts",
+        "SnapshotManifestResource.ts",
+        "BackupSnapshotDetail.ts",
+        "BackupEnableForm.ts",
+        "BackupEnablePrepared.ts",
+        "BackupEnableExecuted.ts",
+        "NoBackupEnable.ts",
+        "BackupDisableForm.ts",
+        "BackupDisablePrepared.ts",
+        "BackupDisableExecuted.ts",
+        "NoBackupDisable.ts",
+        "BackupSetForm.ts",
+        "BackupSetPrepared.ts",
+        "BackupSetExecuted.ts",
+        "NoBackupSet.ts",
+        "BackupRunForm.ts",
+        "BackupRunPrepared.ts",
+        "BackupRunExecuted.ts",
+        "NoBackupRun.ts",
+        "BackupStagingMode.ts",
+        "BackupCreateForm.ts",
+        "BackupCreatePrepared.ts",
+        "BackupCreateExecuted.ts",
+        "NoBackupCreate.ts",
+        "BackupExportForm.ts",
+        "BackupExportPrepared.ts",
+        "BackupExportExecuted.ts",
+        "NoBackupExport.ts",
+        "BackupCheckForm.ts",
+        "BackupCheckPrepared.ts",
+        "BackupCheckExecuted.ts",
+        "NoBackupMaintenance.ts",
+        "BackupUnlockForm.ts",
+        "BackupUnlockPrepared.ts",
+        "BackupUnlockExecuted.ts",
+        "BackupPruneForm.ts",
+        "BackupPrunePrepared.ts",
+        "BackupPruneExecuted.ts",
+        "NoBackupPrune.ts",
+        "RestoreSchedulePolicy.ts",
+        "BackupRestoreForm.ts",
+        "BackupRestorePrepared.ts",
+        "BackupRestoreExecuted.ts",
+        "NoBackupRestore.ts",
         // WI-1089: the Add wizard's LOCAL Generate wire — the request, the
         // suggestions DTO and its closure, the held ready answer and its
         // typed refusals over the CORE's own review/refusal types, and the
@@ -1293,7 +1369,7 @@ fn export_tray_commands_selective() {
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only. The approval
     // prepare's one command (WI-1185) and reject prepare (WI-1182) ride the same rule.
-    assert_eq!(COMMANDS.len(), 110, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 123, "{COMMANDS:?}");
     for d9 in [
         "network_ip",
         "network_domains_list",
@@ -1310,6 +1386,19 @@ fn export_tray_commands_selective() {
         "op_start_platform_rescue_prepare",
         "op_start_platform_autoscale_set_prepare",
         "op_start_platform_env_set_prepare",
+        "backup_status",
+        "op_start_backup_list",
+        "op_start_backup_show",
+        "op_start_backup_enable_prepare",
+        "op_start_backup_disable_prepare",
+        "op_start_backup_set_prepare",
+        "op_start_backup_run_prepare",
+        "op_start_backup_create_prepare",
+        "op_start_backup_export_prepare",
+        "op_start_backup_check_prepare",
+        "op_start_backup_unlock_prepare",
+        "op_start_backup_prune_prepare",
+        "op_start_backup_restore_prepare",
     ] {
         assert!(COMMANDS.contains(&d9), "missing {d9}");
         assert!(!ALLOWED_WHILE_LOCKED.contains(&d9), "locked leak {d9}");
@@ -1550,7 +1639,7 @@ fn export_notice_readiness_selective() {
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only. The approval
     // prepare's one command (WI-1185) and reject prepare (WI-1182) ride the same rule.
-    assert_eq!(COMMANDS.len(), 110, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 123, "{COMMANDS:?}");
     for d9 in [
         "network_ip",
         "network_domains_list",
@@ -1567,6 +1656,19 @@ fn export_notice_readiness_selective() {
         "op_start_platform_rescue_prepare",
         "op_start_platform_autoscale_set_prepare",
         "op_start_platform_env_set_prepare",
+        "backup_status",
+        "op_start_backup_list",
+        "op_start_backup_show",
+        "op_start_backup_enable_prepare",
+        "op_start_backup_disable_prepare",
+        "op_start_backup_set_prepare",
+        "op_start_backup_run_prepare",
+        "op_start_backup_create_prepare",
+        "op_start_backup_export_prepare",
+        "op_start_backup_check_prepare",
+        "op_start_backup_unlock_prepare",
+        "op_start_backup_prune_prepare",
+        "op_start_backup_restore_prepare",
     ] {
         assert!(COMMANDS.contains(&d9), "missing {d9}");
         assert!(!ALLOWED_WHILE_LOCKED.contains(&d9), "locked leak {d9}");
@@ -3017,6 +3119,24 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         PlatformRescueForm, PlatformRescuePrepared, RescueExecuted,
         PlatformAutoscaleSetForm, PlatformAutoscaleSetPrepared, PlatformAutoscaleExecuted,
         PlatformEnvSetForm, PlatformEnvSetPrepared, PlatformEnvExecuted,
+        // D.11 (WI-1207): Backups, export, and restore wire and closure.
+        BackupJobKind, BackupJobOutcomeKind, BackupScheduleConfig, BackupJobSummary,
+        BackupRunnerStatus, BackupConditionView, BackupStatusReport, LiveRead<BackupStatusReport>,
+        BackupRepoSource, BackupListForm, SnapshotOriginKind,
+        BackupSnapshotSummaryMeta, BackupSnapshotRow, BackupListReport,
+        BackupShowForm, SnapshotUnfinishedRun, SnapshotManifestResource, BackupSnapshotDetail,
+        BackupEnableForm, BackupEnablePrepared, BackupEnableExecuted, NoBackupEnable,
+        BackupDisableForm, BackupDisablePrepared, BackupDisableExecuted, NoBackupDisable,
+        BackupSetForm, BackupSetPrepared, BackupSetExecuted, NoBackupSet,
+        BackupRunForm, BackupRunPrepared, BackupRunExecuted, NoBackupRun,
+        BackupStagingMode, BackupCreateForm, BackupCreatePrepared, BackupCreateExecuted,
+        NoBackupCreate,
+        BackupExportForm, BackupExportPrepared, BackupExportExecuted, NoBackupExport,
+        BackupCheckForm, BackupCheckPrepared, BackupCheckExecuted, NoBackupMaintenance,
+        BackupUnlockForm, BackupUnlockPrepared, BackupUnlockExecuted,
+        BackupPruneForm, BackupPrunePrepared, BackupPruneExecuted, NoBackupPrune,
+        RestoreSchedulePolicy, BackupRestoreForm, BackupRestorePrepared, BackupRestoreExecuted,
+        NoBackupRestore,
         // WI-1131 roots the Validate door's whole typed verdict beside them:
         // the selection's scope facts and the roster beside the exact
         // diagnostics, whose dependency closure (ValidationScope,

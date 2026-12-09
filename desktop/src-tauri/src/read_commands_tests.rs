@@ -296,6 +296,21 @@ impl Dispatcher for Scripted {
                     git_managed: false,
                 },
             )),
+            ReadKind::BackupStatus => Ok(ReadAnswer::BackupStatus(Box::new(
+                apprafter_core::backup::BackupStatusReport {
+                    configured: false,
+                    enabled: false,
+                    config: None,
+                    last_backup_job: None,
+                    last_check_job: None,
+                    active_job_name: None,
+                    runner_status: None,
+                    last_external_prune: None,
+                    healthy_condition: None,
+                    retention_condition: None,
+                    cluster_uid: None,
+                },
+            ))),
         }
     }
 }

@@ -321,6 +321,40 @@ test('D.10 is closed and all 6 mutating Platform leaves are covered actions', ()
   }
 });
 
+/** D.11 is closed and all 13 Backups / export / restore leaves are covered actions. */
+const D11_LEAVES = [
+  ['backup check', 'backup.check'],
+  ['backup create', 'backup.create'],
+  ['backup disable', 'backup.disable'],
+  ['backup enable', 'backup.enable'],
+  ['backup list', 'backup.list'],
+  ['backup prune', 'backup.prune'],
+  ['backup run', 'backup.run'],
+  ['backup set', 'backup.set'],
+  ['backup show', 'backup.show'],
+  ['backup status', 'backup.status'],
+  ['backup unlock', 'backup.unlock'],
+  ['export', 'backup.export'],
+  ['restore', 'backup.restore'],
+] as const;
+
+test('D.11 is closed and all 13 Backups leaves are covered actions', () => {
+  expect(CLOSED_SLICES).toContain('D.11');
+  expect(
+    leaves
+      .filter((leaf) => leaf.startsWith('backup ') || leaf === 'export' || leaf === 'restore')
+      .sort(),
+  ).toEqual(D11_LEAVES.map(([leaf]) => leaf).sort());
+  for (const [leaf, id] of D11_LEAVES) {
+    expect({
+      leaf,
+      action: entries[leaf]?.action,
+      slice: entries[leaf]?.slice,
+      status: entries[leaf]?.status ?? null,
+    }).toEqual({ leaf, action: id, slice: 'D.11', status: null });
+  }
+});
+
 test('the fixed markers stay what the spec decided', () => {
   expect(entries.completion?.status).toBe('cli-only');
   for (const leaf of ['plan', 'login', 'upgrade-tier']) {

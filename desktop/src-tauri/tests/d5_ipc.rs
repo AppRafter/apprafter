@@ -4088,3 +4088,164 @@ fn platform_commands_are_refused_from_a_foreign_webview() {
         }
     }
 }
+
+#[test]
+fn a_locked_app_refuses_backup_commands_before_anything_runs() {
+    let rig = rig(Settings::default());
+    for (cmd, args) in [
+        ("backup_status", json!({ "target": "prod", "readId": 1 })),
+        (
+            "op_start_backup_list",
+            json!({ "args": { "target": "prod", "source": { "kind": "cluster" }, "details": false, "allClusters": false }, "creds": null }),
+        ),
+        (
+            "op_start_backup_show",
+            json!({ "args": { "target": "prod", "source": { "kind": "cluster" }, "snapshot": null }, "creds": null }),
+        ),
+        (
+            "op_start_backup_enable_prepare",
+            json!({ "args": {
+                "target": "prod", "bucket": "b", "endpoint": "https://s3.example",
+                "prefix": null, "credentialName": null, "clusterName": null,
+                "at": "03:00", "check": "06:00", "timezone": "UTC",
+                "keepDaily": 7, "keepWeekly": 4, "keepMonthly": 6,
+                "enforce": null, "stagingMode": null, "failureWebhook": null,
+                "iHaveSavedCredentials": false, "runInitialBackup": false
+            }, "creds": null }),
+        ),
+        (
+            "op_start_backup_disable_prepare",
+            json!({ "args": { "target": "prod" } }),
+        ),
+        (
+            "op_start_backup_set_prepare",
+            json!({ "args": { "target": "prod", "key": "keep-daily", "value": "14" } }),
+        ),
+        (
+            "op_start_backup_run_prepare",
+            json!({ "args": { "target": "prod", "wait": false, "timeoutMinutes": null } }),
+        ),
+        (
+            "op_start_backup_create_prepare",
+            json!({ "args": { "target": "prod", "namespaces": [], "select": false, "repo": null, "stagingMode": "sequential" }, "creds": null }),
+        ),
+        (
+            "op_start_backup_export_prepare",
+            json!({ "args": { "target": "prod", "namespaces": [], "select": false, "outDir": null } }),
+        ),
+        (
+            "op_start_backup_check_prepare",
+            json!({ "args": { "target": "prod", "source": { "kind": "cluster" }, "readData": false }, "creds": null }),
+        ),
+        (
+            "op_start_backup_unlock_prepare",
+            json!({ "args": { "target": "prod", "source": { "kind": "cluster" } }, "creds": null }),
+        ),
+        (
+            "op_start_backup_prune_prepare",
+            json!({ "args": {
+                "target": "prod", "source": { "kind": "cluster" },
+                "keepDaily": 7, "keepWeekly": 4, "keepMonthly": 6,
+                "timezone": "UTC", "clusterUidOverride": null
+            }, "creds": null }),
+        ),
+        (
+            "op_start_backup_restore_prepare",
+            json!({ "args": {
+                "target": "prod", "source": { "kind": "cluster" },
+                "snapshot": null, "dataOnly": true, "reprovision": false,
+                "schedulePolicy": null
+            }, "creds": null }),
+        ),
+    ] {
+        match invoke(&rig, cmd, args) {
+            Err(Value::Object(error)) => assert_eq!(error["code"], json!(errors::LOCKED), "{cmd}"),
+            other => panic!("locked {cmd} did not refuse: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn malformed_backup_invocations_fail_parse_and_start_nothing() {
+    let rig = rig_live_reads(lock_off());
+    for (cmd, args) in [
+        (
+            "op_start_backup_list",
+            json!({ "args": { "target": "prod", "source": { "kind": "cluster" }, "details": false, "allClusters": false, "extra": 1 }, "creds": null }),
+        ),
+        (
+            "op_start_backup_disable_prepare",
+            json!({ "args": { "target": "prod", "force": true } }),
+        ),
+        (
+            "op_start_backup_set_prepare",
+            json!({ "args": { "target": "prod", "key": "keep-daily" } }),
+        ),
+        (
+            "op_start_backup_create_prepare",
+            json!({ "args": { "target": "prod", "namespaces": [], "select": false, "repo": null, "stagingMode": "bogus" }, "creds": null }),
+        ),
+        (
+            "op_start_backup_restore_prepare",
+            json!({ "args": {
+                "target": "prod", "source": { "kind": "cluster" },
+                "snapshot": null, "dataOnly": true, "reprovision": false,
+                "schedulePolicy": "invalid"
+            }, "creds": null }),
+        ),
+    ] {
+        assert!(
+            matches!(invoke(&rig, cmd, args.clone()), Err(Value::String(_))),
+            "malformed {cmd} should fail parse: {args}"
+        );
+    }
+    assert_eq!(invoke(&rig, "op_list", json!({})).unwrap(), json!([]));
+}
+
+#[test]
+fn backup_commands_are_refused_from_a_foreign_webview() {
+    let rig = rig(lock_off());
+    let foreign = WebviewWindowBuilder::new(&rig._app, "other", WebviewUrl::default())
+        .build()
+        .unwrap();
+    for (cmd, args, cap) in [
+        (
+            "backup_status",
+            json!({ "target": "prod", "readId": 20 }),
+            "allow-backup-status",
+        ),
+        (
+            "op_start_backup_disable_prepare",
+            json!({ "args": { "target": "prod" } }),
+            "allow-op-start-backup-disable-prepare",
+        ),
+        (
+            "op_start_backup_prune_prepare",
+            json!({ "args": {
+                "target": "prod", "source": { "kind": "cluster" },
+                "keepDaily": null, "keepWeekly": null, "keepMonthly": null,
+                "timezone": null, "clusterUidOverride": null
+            }, "creds": null }),
+            "allow-op-start-backup-prune-prepare",
+        ),
+        (
+            "op_start_backup_restore_prepare",
+            json!({ "args": {
+                "target": "prod", "source": { "kind": "cluster" },
+                "snapshot": null, "dataOnly": false, "reprovision": true,
+                "schedulePolicy": null
+            }, "creds": null }),
+            "allow-op-start-backup-restore-prepare",
+        ),
+    ] {
+        match invoke_on(&foreign, cmd, args) {
+            Err(Value::String(error)) => {
+                assert!(
+                    error.contains("not allowed on window") && error.contains(cap),
+                    "{cmd}: {error}"
+                );
+            }
+            other => panic!("foreign {cmd} answered: {other:?}"),
+        }
+    }
+}

@@ -281,6 +281,20 @@ pub const COMMANDS: &[&str] = &[
     // unlocked-only like the pair above (the offer belongs to the same
     // mounted, unlocked window), never on the locked allowlist.
     "notice_permission_introduction_take",
+    // D.11 (WI-1207): Backups, export, and restore — all unlocked-only.
+    "backup_status",
+    "op_start_backup_list",
+    "op_start_backup_show",
+    "op_start_backup_enable_prepare",
+    "op_start_backup_disable_prepare",
+    "op_start_backup_set_prepare",
+    "op_start_backup_run_prepare",
+    "op_start_backup_create_prepare",
+    "op_start_backup_export_prepare",
+    "op_start_backup_check_prepare",
+    "op_start_backup_unlock_prepare",
+    "op_start_backup_prune_prepare",
+    "op_start_backup_restore_prepare",
 ];
 
 /// What a locked app still answers; everything else is `apprafter::desktop::locked`.

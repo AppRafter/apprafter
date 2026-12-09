@@ -47,6 +47,7 @@ test("each section's slice is coverage.toml's for its command; a screen's leaf i
     'overview',
     'apps',
     'approvals',
+    'backups',
     'data',
     'network',
     'platform',

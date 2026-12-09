@@ -25,6 +25,7 @@ use std::sync::Arc;
 use apprafter_core::apps::add_hints::AddHints;
 use apprafter_core::apps::validate::SelectedValidation;
 use apprafter_core::apps::{AppListRow, AppListScope, NamedRegistration};
+use apprafter_core::backup::BackupStatusReport;
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::data::db::{NamedSharedDatabase, SharedDatabaseRow};
 use apprafter_core::data::repo_creds::{NamedSourceCredential, SourceCredentialRow};
@@ -229,6 +230,7 @@ fn read_proves_contact(answer: &ReadAnswer) -> bool {
         ReadAnswer::NetworkIp(_) => false,
         ReadAnswer::NetworkDomains(_) => true,
         ReadAnswer::NetworkEgress(_) => true,
+        ReadAnswer::BackupStatus(_) => true,
         // The Add-source inspection answers about a LOCAL folder (WI-1081):
         // git children and a cue evaluation over the chosen directory — the
         // cluster is never asked, so it never counts as contacted.
@@ -688,6 +690,26 @@ pub(crate) fn network_egress_show(
         |ans, at| {
             reached_envelope(ans, at, |a| match a {
                 ReadAnswer::NetworkEgress(status) => Some(status),
+                _ => None,
+            })
+        },
+    )
+}
+
+/// Backup schedule, jobs, runner status, and conditions (`backup status`, D.11 / WI-1207).
+pub(crate) fn backup_status(
+    shell: &Shell,
+    target: String,
+    read_id: ReadId,
+) -> Result<LiveRead<BackupStatusReport>, UiError> {
+    live_read(
+        shell,
+        &target,
+        ReadKind::BackupStatus,
+        read_id,
+        |ans, at| {
+            reached_envelope(ans, at, |a| match a {
+                ReadAnswer::BackupStatus(report) => Some(*report),
                 _ => None,
             })
         },

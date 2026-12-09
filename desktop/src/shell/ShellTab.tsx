@@ -4,6 +4,7 @@
 import { Activity, type ReactNode, useCallback, useRef, useState } from 'react';
 import { ApprovalsScreenHost } from '../screens/approvals/ApprovalsScreenHost';
 import { type AppNavigationTarget, AppsScreenHost } from '../screens/apps/AppsScreenHost';
+import { BackupsScreenHost } from '../screens/backups/BackupsScreenHost';
 import { DataScreenHost } from '../screens/data/DataScreenHost';
 import { NetworkingScreenHost } from '../screens/networking/NetworkingScreenHost';
 import { PlannedSection } from '../screens/placeholders/PlannedSection';
@@ -131,6 +132,17 @@ export function ShellTab({
               ) : tab.section === 'network' ? (
                 // D.9 (WI-1200): Networking screen (Public IP, Origin firewall, Egress profile, Domains, Certificates).
                 <NetworkingScreenHost
+                  key={tab.target}
+                  owner={owner}
+                  live={tab.live ?? true}
+                  onLiveChange={(live) => act({ type: 'setLive', key: tab.key, live })}
+                  onOpenTarget={() => act({ type: 'navigate', key: tab.key, section: 'target' })}
+                  onSecurity={onSecurity}
+                  blocked={blocked}
+                />
+              ) : tab.section === 'backups' ? (
+                // D.11 (WI-1207): Backups, export, and restore screen.
+                <BackupsScreenHost
                   key={tab.target}
                   owner={owner}
                   live={tab.live ?? true}

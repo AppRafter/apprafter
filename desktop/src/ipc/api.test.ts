@@ -263,6 +263,11 @@ describe('each function sends its command with camelCase arguments', () => {
       'network_egress_show',
       { target: 'prod-eu', readId: 912 },
     ],
+    backupStatus: [
+      () => api.backupStatus('prod-eu', 913),
+      'backup_status',
+      { target: 'prod-eu', readId: 913 },
+    ],
     readCancel: [() => api.readCancel(7), 'read_cancel', { readId: 7 }],
     opStartNodeStatus: [
       () => api.opStartNodeStatus('prod-eu'),
@@ -791,6 +796,221 @@ describe('each function sends its command with camelCase arguments', () => {
           target: 'prod-eu',
           env: 'staging',
         },
+      },
+    ],
+    opStartBackupList: [
+      () =>
+        api.opStartBackupList({
+          target: 'prod-eu',
+          source: { kind: 'cluster' },
+          details: false,
+          allClusters: false,
+        }),
+      'op_start_backup_list',
+      {
+        args: {
+          target: 'prod-eu',
+          source: { kind: 'cluster' },
+          details: false,
+          allClusters: false,
+        },
+        creds: null,
+      },
+    ],
+    opStartBackupShow: [
+      () =>
+        api.opStartBackupShow({
+          target: 'prod-eu',
+          source: { kind: 'cluster' },
+          snapshot: null,
+        }),
+      'op_start_backup_show',
+      {
+        args: {
+          target: 'prod-eu',
+          source: { kind: 'cluster' },
+          snapshot: null,
+        },
+        creds: null,
+      },
+    ],
+    opStartBackupEnablePrepare: [
+      () =>
+        api.opStartBackupEnablePrepare({
+          target: 'prod-eu',
+          bucket: 'my-bucket',
+          endpoint: 'nbg1.your-objectstorage.com',
+          prefix: null,
+          credentialName: null,
+          clusterName: null,
+          at: '03:00',
+          check: '06:00',
+          timezone: 'UTC',
+          keepDaily: 7,
+          keepWeekly: 4,
+          keepMonthly: 6,
+          enforce: null,
+          stagingMode: null,
+          failureWebhook: null,
+          iHaveSavedCredentials: true,
+          runInitialBackup: false,
+        }),
+      'op_start_backup_enable_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          bucket: 'my-bucket',
+          endpoint: 'nbg1.your-objectstorage.com',
+          prefix: null,
+          credentialName: null,
+          clusterName: null,
+          at: '03:00',
+          check: '06:00',
+          timezone: 'UTC',
+          keepDaily: 7,
+          keepWeekly: 4,
+          keepMonthly: 6,
+          enforce: null,
+          stagingMode: null,
+          failureWebhook: null,
+          iHaveSavedCredentials: true,
+          runInitialBackup: false,
+        },
+        creds: null,
+      },
+    ],
+    opStartBackupDisablePrepare: [
+      () => api.opStartBackupDisablePrepare({ target: 'prod-eu' }),
+      'op_start_backup_disable_prepare',
+      { args: { target: 'prod-eu' } },
+    ],
+    opStartBackupSetPrepare: [
+      () => api.opStartBackupSetPrepare({ target: 'prod-eu', key: 'keep-daily', value: '14' }),
+      'op_start_backup_set_prepare',
+      { args: { target: 'prod-eu', key: 'keep-daily', value: '14' } },
+    ],
+    opStartBackupRunPrepare: [
+      () => api.opStartBackupRunPrepare({ target: 'prod-eu', wait: false, timeoutMinutes: null }),
+      'op_start_backup_run_prepare',
+      { args: { target: 'prod-eu', wait: false, timeoutMinutes: null } },
+    ],
+    opStartBackupCreatePrepare: [
+      () =>
+        api.opStartBackupCreatePrepare({
+          target: 'prod-eu',
+          namespaces: [],
+          select: false,
+          repo: null,
+          stagingMode: 'sequential',
+        }),
+      'op_start_backup_create_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          namespaces: [],
+          select: false,
+          repo: null,
+          stagingMode: 'sequential',
+        },
+        creds: null,
+      },
+    ],
+    opStartBackupExportPrepare: [
+      () =>
+        api.opStartBackupExportPrepare({
+          target: 'prod-eu',
+          namespaces: [],
+          select: false,
+          outDir: null,
+        }),
+      'op_start_backup_export_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          namespaces: [],
+          select: false,
+          outDir: null,
+        },
+      },
+    ],
+    opStartBackupCheckPrepare: [
+      () =>
+        api.opStartBackupCheckPrepare({
+          target: 'prod-eu',
+          source: { kind: 'cluster' },
+          readData: false,
+        }),
+      'op_start_backup_check_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          source: { kind: 'cluster' },
+          readData: false,
+        },
+        creds: null,
+      },
+    ],
+    opStartBackupUnlockPrepare: [
+      () =>
+        api.opStartBackupUnlockPrepare({
+          target: 'prod-eu',
+          source: { kind: 'cluster' },
+        }),
+      'op_start_backup_unlock_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          source: { kind: 'cluster' },
+        },
+        creds: null,
+      },
+    ],
+    opStartBackupPrunePrepare: [
+      () =>
+        api.opStartBackupPrunePrepare({
+          target: 'prod-eu',
+          source: { kind: 'cluster' },
+          keepDaily: 7,
+          keepWeekly: 4,
+          keepMonthly: 6,
+          timezone: 'UTC',
+          clusterUidOverride: null,
+        }),
+      'op_start_backup_prune_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          source: { kind: 'cluster' },
+          keepDaily: 7,
+          keepWeekly: 4,
+          keepMonthly: 6,
+          timezone: 'UTC',
+          clusterUidOverride: null,
+        },
+        creds: null,
+      },
+    ],
+    opStartBackupRestorePrepare: [
+      () =>
+        api.opStartBackupRestorePrepare({
+          target: 'prod-eu',
+          source: { kind: 'cluster' },
+          snapshot: null,
+          dataOnly: true,
+          reprovision: false,
+          schedulePolicy: null,
+        }),
+      'op_start_backup_restore_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          source: { kind: 'cluster' },
+          snapshot: null,
+          dataOnly: true,
+          reprovision: false,
+          schedulePolicy: null,
+        },
+        creds: null,
       },
     ],
     addScaffoldSuggest: [

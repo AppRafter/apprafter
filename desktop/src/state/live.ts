@@ -58,7 +58,8 @@ export type LiveKind =
   | 'data-repo-creds'
   | 'data-repo-creds-detail'
   | 'network-domains'
-  | 'network-egress';
+  | 'network-egress'
+  | 'backup-status';
 
 /**
  * One read under a query's signal: the signal is this wrapper's local state alone — never an

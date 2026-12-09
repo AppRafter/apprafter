@@ -265,6 +265,20 @@
     "allow-op-start-platform-rescue-prepare",
     "allow-op-start-platform-autoscale-set-prepare",
     "allow-op-start-platform-env-set-prepare",
+    // D.11 (WI-1207): Backups, export, and restore ops in the unlocked MAIN window.
+    "allow-backup-status",
+    "allow-op-start-backup-list",
+    "allow-op-start-backup-show",
+    "allow-op-start-backup-enable-prepare",
+    "allow-op-start-backup-disable-prepare",
+    "allow-op-start-backup-set-prepare",
+    "allow-op-start-backup-run-prepare",
+    "allow-op-start-backup-create-prepare",
+    "allow-op-start-backup-export-prepare",
+    "allow-op-start-backup-check-prepare",
+    "allow-op-start-backup-unlock-prepare",
+    "allow-op-start-backup-prune-prepare",
+    "allow-op-start-backup-restore-prepare",
     // D.6 (WI-1089): the Add wizard's LOCAL Generate surface in the unlocked
     // MAIN window — the one shared runtime detection of the chosen folder
     // beside the registry's closed choices, and the local manifest

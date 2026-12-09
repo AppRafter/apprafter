@@ -1,0 +1,109 @@
+/* SPDX-License-Identifier: FSL-1.1-Apache-2.0 */
+/* Backups section layout, cards, snapshot table, and maintenance/restore panels (D.11 / WI-1207). */
+
+.bak-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.bak-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 980px) {
+  .bak-cards {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.bak-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+  font-size: var(--fs-12);
+}
+
+.bak-kv-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.bak-kv-label {
+  font-size: var(--fs-11);
+  color: var(--fg-muted);
+}
+
+.bak-kv-val {
+  color: var(--fg);
+  font-size: var(--fs-12);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bak-kv-mono {
+  font-family: var(--font-mono);
+  font-size: var(--fs-11-5);
+}
+
+.bak-actions-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.bak-source-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-6);
+  background: var(--surface);
+}
+
+.bak-source-custom {
+  flex: 1 1 240px;
+  min-width: 180px;
+}
+
+.bak-maint-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 980px) {
+  .bak-maint-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.bak-snapshot-steps {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--fs-12);
+  color: var(--fg-muted);
+}
+
+.bak-detail-meta {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 720px) {
+  .bak-detail-meta {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

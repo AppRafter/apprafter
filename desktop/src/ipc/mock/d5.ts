@@ -58,6 +58,7 @@ import type { WorkloadDetail } from '../generated/WorkloadDetail';
 import type { WorkloadRef } from '../generated/WorkloadRef';
 import { appRollbackAnswer, appRollbackArgsOf, ROLLBACKS } from './app-rollback';
 import { appUnpinAnswer, appUnpinArgsOf, type PinFact } from './app-unpin';
+import { backupHandlers } from './backup';
 import {
   type NodeFixtureId,
   nodeOutcome,
@@ -3509,6 +3510,26 @@ export function d5Handlers(
     ...platformOpsHandlers({
       engine,
       overlays,
+      trace: (kind, id) => {
+        d5.trace.push({ kind, id });
+      },
+    }),
+    ...backupHandlers({
+      engine,
+      live: (args, answer, kind) =>
+        liveRead(
+          d5,
+          store,
+          args,
+          (_cases, target) => ({
+            reach: { status: 'reached' },
+            report: answer(target),
+            at: D5_FIXTURES.at,
+          }),
+          kind,
+        ),
+      hasTarget: (target) => routedCasesOf(d5, store, target) !== null,
+      storeRefusal: (target) => storeRefused(store, target),
       trace: (kind, id) => {
         d5.trace.push({ kind, id });
       },

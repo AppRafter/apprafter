@@ -13,6 +13,7 @@ mod app_rollback;
 mod app_scaffold;
 mod app_unpin;
 mod auth;
+mod backup_ops;
 mod data_db;
 mod data_repo_creds;
 mod data_secret;
@@ -50,6 +51,13 @@ pub use app_scaffold::{
 };
 pub use app_unpin::{AppUnpinForm, AppUnpinPrepared};
 pub use auth::{AuthInfo, AuthMethod, AuthOutcome, CancelledBy, UnavailableReason};
+pub use backup_ops::{
+    BackupCheckForm, BackupCheckPrepared, BackupCreateForm, BackupCreatePrepared, BackupCredsInput,
+    BackupDisableForm, BackupDisablePrepared, BackupEnableForm, BackupEnablePrepared,
+    BackupExportForm, BackupExportPrepared, BackupListForm, BackupPruneForm, BackupPrunePrepared,
+    BackupRestoreForm, BackupRestorePrepared, BackupRunForm, BackupRunPrepared, BackupSetForm,
+    BackupSetPrepared, BackupShowForm, BackupUnlockForm, BackupUnlockPrepared,
+};
 pub use commands::{ALLOWED_WHILE_LOCKED, COMMANDS};
 pub use data_db::{DbCreateForm, DbCreatePrepared, DbRemoveForm, DbRemovePrepared};
 pub use data_repo_creds::{

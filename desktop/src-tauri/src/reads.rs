@@ -162,6 +162,8 @@ pub enum ReadKind {
     NetworkDomains,
     /// Platform egress profile + Git-ownership detection via managedFields (D.9).
     NetworkEgress,
+    /// `backup status` report over PlatformStack, Jobs, Pods, and Conditions (D.11).
+    BackupStatus,
 }
 
 /// One read's typed answer: Core's own report, carried whole — the types the frozen
@@ -230,6 +232,7 @@ pub enum ReadAnswer {
     NetworkIp(apprafter_core::networking::TargetPublicIpReport),
     NetworkDomains(Box<apprafter_core::networking::NetworkingDomainsReport>),
     NetworkEgress(apprafter_core::networking::EgressStatus),
+    BackupStatus(Box<apprafter_core::backup::BackupStatusReport>),
 }
 
 /// The dispatch seam the read registry runs reads through: one target's read of one
@@ -605,6 +608,12 @@ impl Dispatcher for CoreReads {
                 let lease = self.shared_access(target.name(), cancel)?;
                 apprafter_core::networking::show_with(lease.kube(), cancel)
                     .map(ReadAnswer::NetworkEgress)
+                    .map_err(Arc::new)
+            }
+            ReadKind::BackupStatus => {
+                let lease = self.shared_access(target.name(), cancel)?;
+                apprafter_core::backup::status_with(lease.kube(), cancel)
+                    .map(|report| ReadAnswer::BackupStatus(Box::new(report)))
                     .map_err(Arc::new)
             }
             // Unreachable: the Add-source inspection (WI-1081) and the Validate

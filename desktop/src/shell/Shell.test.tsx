@@ -182,7 +182,9 @@ describe('Shell', () => {
     await user.click(screen.getByRole('button', { name: 'Open a cluster' }));
     await user.click(screen.getByRole('button', { name: 'Switch to prod-eu' }));
     expect(tab('prod-eu').getAttribute('aria-selected')).toBe('true');
-    expect(screen.getAllByRole('tab')).toHaveLength(1);
+    expect(
+      within(screen.getByRole('tablist', { name: 'Open clusters' })).getAllByRole('tab'),
+    ).toHaveLength(1);
     expect(pageTitle()).toBe('Backups');
     expect(screen.queryByRole('button', { name: 'Switch to staging' })).toBeNull();
   });

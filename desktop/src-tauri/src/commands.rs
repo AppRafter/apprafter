@@ -22,6 +22,7 @@ use std::sync::Arc;
 use apprafter_core::apps::add_hints::AddHints;
 use apprafter_core::apps::validate::SelectedValidation;
 use apprafter_core::apps::{AppListRow, AppListScope, NamedRegistration, UnhealthyAck};
+use apprafter_core::backup::BackupStatusReport;
 use apprafter_core::data::db::{NamedSharedDatabase, SharedDatabaseRow};
 use apprafter_core::data::repo_creds::{NamedSourceCredential, SourceCredentialRow};
 use apprafter_core::data::secret::SealedSecretRow;
@@ -38,10 +39,13 @@ use apprafter_core::top::TopRead;
 use apprafter_core::{SecretString, UiError};
 use apprafter_desktop_ipc::{
     AddSourceRead, AppAddForm, AppInfo, AppRemoveForm, AppRestartForm, AppRollbackForm,
-    AppUnpinForm, CatalogueSourceArg, CertImportForm, DbCreateForm, DbRemoveForm, DomainAddForm,
-    DomainRemoveForm, DraftId, EgressSetForm, FirewallToggleForm, InboxId, InboxItem, LiveRead,
-    LocalScaffoldArgs, LocalScaffoldPlanned, LocalScaffoldSuggestions, LockOffPlan, LockOnPlan,
-    LockSectionInfo, LockState, MigrationApproveForm, MigrationRejectForm, NoticePermission,
+    AppUnpinForm, BackupCheckForm, BackupCreateForm, BackupCredsInput, BackupDisableForm,
+    BackupEnableForm, BackupExportForm, BackupListForm, BackupPruneForm, BackupRestoreForm,
+    BackupRunForm, BackupSetForm, BackupShowForm, BackupUnlockForm, CatalogueSourceArg,
+    CertImportForm, DbCreateForm, DbRemoveForm, DomainAddForm, DomainRemoveForm, DraftId,
+    EgressSetForm, FirewallToggleForm, InboxId, InboxItem, LiveRead, LocalScaffoldArgs,
+    LocalScaffoldPlanned, LocalScaffoldSuggestions, LockOffPlan, LockOnPlan, LockSectionInfo,
+    LockState, MigrationApproveForm, MigrationRejectForm, NoticePermission,
     NoticePermissionIntroduction, NoticePermissionOutcome, NotifierInfo, OpEvent, OpId, OpSummary,
     PlanView, PlatformAutoscaleSetForm, PlatformEnvSetForm, PlatformFreezeForm,
     PlatformRecheckArgs, PlatformRescueForm, PlatformUnfreezeForm, PlatformUpgradeForm, ReadId,
@@ -857,6 +861,19 @@ pub async fn network_egress_show(
     .await
 }
 
+/// Backup status, schedule, jobs, runner stats, and conditions (`backup status`, D.11 / WI-1207).
+#[tauri::command]
+pub async fn backup_status(
+    shell: ShellState<'_>,
+    target: String,
+    read_id: ReadId,
+) -> Result<LiveRead<BackupStatusReport>, UiError> {
+    on_shell_ui(&shell, move |shell| {
+        read_commands::backup_status(shell, target, read_id)
+    })
+    .await
+}
+
 /// The Add wizard's one local source inspection (D.6, WI-1081), owned by the
 /// page's `readId`: the chosen folder and its optional remote select the read,
 /// the two halves move back separately (Git beside manifest; an unrunnable
@@ -1428,6 +1445,122 @@ pub fn op_start_platform_env_set_prepare(
     args: PlatformEnvSetForm,
 ) -> Result<OpId, UiError> {
     target_ops::start_platform_env_set_prepare(&shell, args)
+}
+
+/// Start listing restic backup snapshots (`backup list`, D.11 / WI-1207).
+#[tauri::command]
+pub fn op_start_backup_list(
+    shell: ShellState<'_>,
+    args: BackupListForm,
+    creds: Option<BackupCredsInput>,
+) -> Result<OpId, UiError> {
+    target_ops::start_backup_list(&shell, args, creds)
+}
+
+/// Start inspecting a single backup snapshot (`backup show`, D.11 / WI-1207).
+#[tauri::command]
+pub fn op_start_backup_show(
+    shell: ShellState<'_>,
+    args: BackupShowForm,
+    creds: Option<BackupCredsInput>,
+) -> Result<OpId, UiError> {
+    target_ops::start_backup_show(&shell, args, creds)
+}
+
+/// Prepare enabling scheduled backups (`backup enable`, D.11 / WI-1207).
+#[tauri::command]
+pub fn op_start_backup_enable_prepare(
+    shell: ShellState<'_>,
+    args: BackupEnableForm,
+    creds: Option<BackupCredsInput>,
+) -> Result<OpId, UiError> {
+    target_ops::start_backup_enable_prepare(&shell, args, creds)
+}
+
+/// Prepare disabling scheduled backups (`backup disable`, D.11 / WI-1207).
+#[tauri::command]
+pub fn op_start_backup_disable_prepare(
+    shell: ShellState<'_>,
+    args: BackupDisableForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_backup_disable_prepare(&shell, args)
+}
+
+/// Prepare updating a backup schedule/retention key (`backup set`, D.11 / WI-1207).
+#[tauri::command]
+pub fn op_start_backup_set_prepare(
+    shell: ShellState<'_>,
+    args: BackupSetForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_backup_set_prepare(&shell, args)
+}
+
+/// Prepare triggering an immediate CronJob backup run (`backup run`, D.11 / WI-1207).
+#[tauri::command]
+pub fn op_start_backup_run_prepare(
+    shell: ShellState<'_>,
+    args: BackupRunForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_backup_run_prepare(&shell, args)
+}
+
+/// Prepare creating a local/custom on-demand restic snapshot (`backup create`, D.11 / WI-1207).
+#[tauri::command]
+pub fn op_start_backup_create_prepare(
+    shell: ShellState<'_>,
+    args: BackupCreateForm,
+    creds: Option<BackupCredsInput>,
+) -> Result<OpId, UiError> {
+    target_ops::start_backup_create_prepare(&shell, args, creds)
+}
+
+/// Prepare exporting unencrypted manifests & native dumps (`export`, D.11 / WI-1207).
+#[tauri::command]
+pub fn op_start_backup_export_prepare(
+    shell: ShellState<'_>,
+    args: BackupExportForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_backup_export_prepare(&shell, args)
+}
+
+/// Prepare restic repository verification (`backup check`, D.11 / WI-1207).
+#[tauri::command]
+pub fn op_start_backup_check_prepare(
+    shell: ShellState<'_>,
+    args: BackupCheckForm,
+    creds: Option<BackupCredsInput>,
+) -> Result<OpId, UiError> {
+    target_ops::start_backup_check_prepare(&shell, args, creds)
+}
+
+/// Prepare removing stale restic locks (`backup unlock`, D.11 / WI-1207).
+#[tauri::command]
+pub fn op_start_backup_unlock_prepare(
+    shell: ShellState<'_>,
+    args: BackupUnlockForm,
+    creds: Option<BackupCredsInput>,
+) -> Result<OpId, UiError> {
+    target_ops::start_backup_unlock_prepare(&shell, args, creds)
+}
+
+/// Prepare destructive repository pruning (`backup prune`, D.11 / WI-1207).
+#[tauri::command]
+pub fn op_start_backup_prune_prepare(
+    shell: ShellState<'_>,
+    args: BackupPruneForm,
+    creds: Option<BackupCredsInput>,
+) -> Result<OpId, UiError> {
+    target_ops::start_backup_prune_prepare(&shell, args, creds)
+}
+
+/// Prepare destructive cluster/data restore (`restore`, D.11 / WI-1207).
+#[tauri::command]
+pub fn op_start_backup_restore_prepare(
+    shell: ShellState<'_>,
+    args: BackupRestoreForm,
+    creds: Option<BackupCredsInput>,
+) -> Result<OpId, UiError> {
+    target_ops::start_backup_restore_prepare(&shell, args, creds)
 }
 
 // D.6 (WI-1089): the Add wizard's LOCAL Generate surface. Both are ASYNC and

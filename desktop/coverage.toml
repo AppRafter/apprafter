@@ -57,47 +57,47 @@ status = "planned"
 slice = "D.12"
 
 [leaf."backup check"]
-status = "planned"
+action = "backup.check"
 slice = "D.11"
 
 [leaf."backup create"]
-status = "planned"
+action = "backup.create"
 slice = "D.11"
 
 [leaf."backup disable"]
-status = "planned"
+action = "backup.disable"
 slice = "D.11"
 
 [leaf."backup enable"]
-status = "planned"
+action = "backup.enable"
 slice = "D.11"
 
 [leaf."backup list"]
-status = "planned"
+action = "backup.list"
 slice = "D.11"
 
 [leaf."backup prune"]
-status = "planned"
+action = "backup.prune"
 slice = "D.11"
 
 [leaf."backup run"]
-status = "planned"
+action = "backup.run"
 slice = "D.11"
 
 [leaf."backup set"]
-status = "planned"
+action = "backup.set"
 slice = "D.11"
 
 [leaf."backup show"]
-status = "planned"
+action = "backup.show"
 slice = "D.11"
 
 [leaf."backup status"]
-status = "planned"
+action = "backup.status"
 slice = "D.11"
 
 [leaf."backup unlock"]
-status = "planned"
+action = "backup.unlock"
 slice = "D.11"
 
 [leaf."cluster-bootstrap"]
@@ -132,7 +132,7 @@ action = "doctor.run"
 slice = "D.3"
 
 [leaf."export"]
-status = "planned"
+action = "backup.export"
 slice = "D.11"
 
 [leaf."import"]
@@ -277,7 +277,7 @@ action = "repo.creds.show"
 slice = "D.8"
 
 [leaf."restore"]
-status = "planned"
+action = "backup.restore"
 slice = "D.11"
 
 [leaf."secret list"]

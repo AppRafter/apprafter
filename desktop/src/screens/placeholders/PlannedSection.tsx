@@ -4,27 +4,35 @@
 // The command must reach the tab's target, and every planned section's command runs on the
 // CLI's active target (sections.test.ts), so the hint says to switch to this one first.
 import { StatePanel } from '../../components/StatePanel';
-import { sectionInfo } from '../../shell/sections';
+import { type SectionInfo, sectionInfo } from '../../shell/sections';
 import type { Section } from '../../state/session';
 
-export function PlannedSection({ section, target }: { section: Section; target: string }) {
-  const info = sectionInfo(section);
+export function PlannedSection({
+  section,
+  target,
+  info,
+}: {
+  section: Section;
+  target: string;
+  info?: SectionInfo;
+}) {
+  const resolved = info ?? sectionInfo(section);
   return (
     <div className="page">
       <header className="page-header">
-        <h1 className="page-title">{info.label}</h1>
-        {info.sub !== undefined && <p className="page-sub">{info.sub(target)}</p>}
+        <h1 className="page-title">{resolved.label}</h1>
+        {resolved.sub !== undefined && <p className="page-sub">{resolved.sub(target)}</p>}
       </header>
       <StatePanel
-        icon={info.icon}
-        title={info.planned ?? ''}
+        icon={resolved.icon}
+        title={resolved.planned ?? ''}
         text={
           <>
             Until then the CLI does it, on its active target: run{' '}
             <code>{`apprafter target use ${target}`}</code> first.
           </>
         }
-        meta={`apprafter ${info.leaf}`}
+        meta={`apprafter ${resolved.leaf}`}
       />
     </div>
   );

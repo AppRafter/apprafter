@@ -1,10 +1,24 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
 import { expect, test } from 'bun:test';
 import { render, screen } from '@testing-library/react';
+import { ArchiveIcon } from '../../components/icons';
+import type { SectionInfo } from '../../shell/sections';
 import { PlannedSection } from './PlannedSection';
 
+const PLANNED_FIXTURE: SectionInfo = {
+  id: 'backups',
+  label: 'Backups',
+  icon: ArchiveIcon,
+  group: 'manage',
+  sub: () =>
+    'Encrypted off-site snapshots of claims data, platform objects and secrets. A restore replays one onto this or a fresh cluster.',
+  leaf: 'backup status',
+  slice: 'D.11',
+  planned: 'Backups arrive in D.11.',
+};
+
 test('a planned section has its page title and copy, and names its slice', () => {
-  render(<PlannedSection section="backups" target="prod-eu" />);
+  render(<PlannedSection section="backups" target="prod-eu" info={PLANNED_FIXTURE} />);
   expect(screen.getByRole('heading', { level: 1, name: 'Backups' })).toBeDefined();
   expect(
     screen.getByText(
@@ -16,10 +30,9 @@ test('a planned section has its page title and copy, and names its slice', () =>
 });
 
 test('a command that runs on the CLI’s active target says to switch to the tab’s first', () => {
-  // D.9 mounted the Networking screen (WI-1200), so the still-planned Backups section
-  // carries the placeholder's contract: the design's sub, the slice's words, the
-  // switch-to-this-target hint and the CLI command that does it meanwhile.
-  const { container } = render(<PlannedSection section="backups" target="prod-eu" />);
+  const { container } = render(
+    <PlannedSection section="backups" target="prod-eu" info={PLANNED_FIXTURE} />,
+  );
   expect(
     screen.getByText(
       'Encrypted off-site snapshots of claims data, platform objects and secrets. A restore replays one onto this or a fresh cluster.',

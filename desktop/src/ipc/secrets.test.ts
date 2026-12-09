@@ -89,17 +89,25 @@ test('nothing under src/ipc/mock is token-shaped', async () => {
   expect(await hits(join(import.meta.dir, 'mock'), '**/*', TOKEN_SHAPED)).toEqual([]);
 });
 
-test('no generated IPC type has a string field named like a secret, save the two WI-1160 name facts', async () => {
-  // The ONLY two permitted string-typed sensitive names, each a Kubernetes object NAME
-  // by design: `ResourceClaimFact.secretRef` is the claim CRD's `connectionSecretRef`
-  // (the connection Secret's NAME), and `SecretRefFact.secret` is a binding's
-  // SECRET/KEY names. No VALUE can ride on them: the core read makes no Secret
-  // get/list (its exact argv is asserted) and its serialization test holds a literal
-  // value marker never reaches IPC. The permit is EXACT — the whole all-properties
-  // scan must equal it, so any second sensitive field in these same two types (or
-  // anywhere else) still fails this guard.
+test('no generated IPC type has a string field named like a secret, save the explicit K8s object/namespace name metadata fields', async () => {
+  // Permitted string-typed sensitive names are strictly Kubernetes object/namespace NAME metadata
+  // (never credential values):
+  // - `Backup{EnableExecuted,EnablePrepared,ScheduleConfig}.credentialSecret`: K8s Secret NAME (e.g. `apprafter-backup-creds`)
+  // - `BackupSnapshotDetail.secretNamespaces`: namespace names list included in the snapshot manifest
+  // - `ResourceClaimFact.secretRef`: claim CRD's `connectionSecretRef` NAME (WI-1160)
+  // - `SecretRefFact.secret`: binding's Secret/Key NAME (WI-1160)
+  // Inbound restic/S3 credential inputs stay outside generated TS types (separate command arg).
+  // The permit is EXACT — the whole all-properties scan must equal it, so any second sensitive
+  // field in these types (or anywhere else) still fails this guard.
   expect(await allHits(join(import.meta.dir, 'generated'), '**/*.ts', SECRET_FIELD.source)).toEqual(
-    ['ResourceClaimFact.ts: secretRef: string', 'SecretRefFact.ts: secret: string'],
+    [
+      'BackupEnableExecuted.ts: credentialSecret: string',
+      'BackupEnablePrepared.ts: credentialSecret: string',
+      'BackupScheduleConfig.ts: credentialSecret: string',
+      'BackupSnapshotDetail.ts: secretNamespaces: Array<string',
+      'ResourceClaimFact.ts: secretRef: string',
+      'SecretRefFact.ts: secret: string',
+    ],
   );
 });
 

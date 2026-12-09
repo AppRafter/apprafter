@@ -148,6 +148,13 @@ pub use platform::{
     start_platform_freeze_prepare, start_platform_recheck, start_platform_rescue_prepare,
     start_platform_unfreeze_prepare, start_platform_upgrade_prepare,
 };
+mod backup;
+pub use backup::{
+    start_backup_check_prepare, start_backup_create_prepare, start_backup_disable_prepare,
+    start_backup_enable_prepare, start_backup_export_prepare, start_backup_list,
+    start_backup_prune_prepare, start_backup_restore_prepare, start_backup_run_prepare,
+    start_backup_set_prepare, start_backup_show, start_backup_unlock_prepare,
+};
 
 /// A report as the page receives it. A derived `Serialize` with string keys cannot fail; if it
 /// ever did, the panic is the operation's `internal` error.

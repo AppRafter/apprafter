@@ -13,6 +13,19 @@ import type { AppRemoveForm } from './generated/AppRemoveForm';
 import type { AppRestartForm } from './generated/AppRestartForm';
 import type { AppRollbackForm } from './generated/AppRollbackForm';
 import type { AppUnpinForm } from './generated/AppUnpinForm';
+import type { BackupCheckForm } from './generated/BackupCheckForm';
+import type { BackupCreateForm } from './generated/BackupCreateForm';
+import type { BackupDisableForm } from './generated/BackupDisableForm';
+import type { BackupEnableForm } from './generated/BackupEnableForm';
+import type { BackupExportForm } from './generated/BackupExportForm';
+import type { BackupListForm } from './generated/BackupListForm';
+import type { BackupPruneForm } from './generated/BackupPruneForm';
+import type { BackupRestoreForm } from './generated/BackupRestoreForm';
+import type { BackupRunForm } from './generated/BackupRunForm';
+import type { BackupSetForm } from './generated/BackupSetForm';
+import type { BackupShowForm } from './generated/BackupShowForm';
+import type { BackupStatusReport } from './generated/BackupStatusReport';
+import type { BackupUnlockForm } from './generated/BackupUnlockForm';
 import type { CatalogueSourceArg } from './generated/CatalogueSourceArg';
 import type { CertImportForm } from './generated/CertImportForm';
 import type { COMMANDS } from './generated/commands';
@@ -180,6 +193,8 @@ export const API_COMMANDS = [
   'network_ip',
   'network_domains_list',
   'network_egress_show',
+  // D.11 (WI-1207): Backups status live read.
+  'backup_status',
   'read_cancel',
   'op_start_node_status',
   // D.6 (WI-1065): one exact registration's streamed logs, the operation lifecycle.
@@ -255,6 +270,19 @@ export const API_COMMANDS = [
   'op_start_platform_rescue_prepare',
   'op_start_platform_autoscale_set_prepare',
   'op_start_platform_env_set_prepare',
+  // D.11 (WI-1207): Backups, export, and restore operations.
+  'op_start_backup_list',
+  'op_start_backup_show',
+  'op_start_backup_enable_prepare',
+  'op_start_backup_disable_prepare',
+  'op_start_backup_set_prepare',
+  'op_start_backup_run_prepare',
+  'op_start_backup_create_prepare',
+  'op_start_backup_export_prepare',
+  'op_start_backup_check_prepare',
+  'op_start_backup_unlock_prepare',
+  'op_start_backup_prune_prepare',
+  'op_start_backup_restore_prepare',
   // D.6 (WI-1089): the Add wizard's LOCAL Generate surface — the one shared
   // runtime detection of the chosen folder beside the registry's closed
   // choices, and the local manifest preparation holding the reviewed
@@ -646,6 +674,9 @@ export const networkDomainsList = (target: string, readId: ReadId) =>
 /** Read platform egress profile + Git-managed ownership (`platform egress show`, D.9 / WI-1200). */
 export const networkEgressShow = (target: string, readId: ReadId) =>
   call<LiveRead<EgressStatus>>('network_egress_show', { target, readId });
+/** Read backup schedule, jobs, runner stats, and conditions (`backup status`, D.11 / WI-1207). */
+export const backupStatus = (target: string, readId: ReadId) =>
+  call<LiveRead<BackupStatusReport>>('backup_status', { target, readId });
 /**
  * The Add form's one target-hints read (D.6, WI-1163), owned by the page's
  * `readId`: the named target is the whole ask, and the typed answer moves back
@@ -863,6 +894,62 @@ export const opStartPlatformAutoscaleSetPrepare = (args: PlatformAutoscaleSetFor
 /** Prepare setting PlatformStack defaultEnvironment (D.10, WI-1203). */
 export const opStartPlatformEnvSetPrepare = (args: PlatformEnvSetForm) =>
   call<OpId>('op_start_platform_env_set_prepare', { args });
+/**
+ * Inbound restic/S3 credential override (D.11, WI-1207). Passed outside generated form types
+ * directly into Rust zeroized holders (`ZeroizedBackupCreds`) and never echoed by IPC.
+ */
+export interface BackupCredsParam {
+  readonly passphrase: string | null;
+  readonly s3AccessKeyId: string | null;
+  readonly s3SecretAccessKey: string | null;
+  readonly s3Region: string | null;
+  readonly credentialFile: string | null;
+}
+
+/** Start listing restic backup snapshots (D.11, WI-1207). */
+export const opStartBackupList = (args: BackupListForm, creds?: BackupCredsParam | null) =>
+  call<OpId>('op_start_backup_list', { args, creds: creds ?? null });
+/** Start inspecting a single restic backup snapshot (D.11, WI-1207). */
+export const opStartBackupShow = (args: BackupShowForm, creds?: BackupCredsParam | null) =>
+  call<OpId>('op_start_backup_show', { args, creds: creds ?? null });
+/** Prepare enabling scheduled backups (D.11, WI-1207). */
+export const opStartBackupEnablePrepare = (
+  args: BackupEnableForm,
+  creds?: BackupCredsParam | null,
+) => call<OpId>('op_start_backup_enable_prepare', { args, creds: creds ?? null });
+/** Prepare disabling scheduled backups (D.11, WI-1207). */
+export const opStartBackupDisablePrepare = (args: BackupDisableForm) =>
+  call<OpId>('op_start_backup_disable_prepare', { args });
+/** Prepare updating one backup schedule/retention field (D.11, WI-1207). */
+export const opStartBackupSetPrepare = (args: BackupSetForm) =>
+  call<OpId>('op_start_backup_set_prepare', { args });
+/** Prepare triggering an immediate scheduled backup run (D.11, WI-1207). */
+export const opStartBackupRunPrepare = (args: BackupRunForm) =>
+  call<OpId>('op_start_backup_run_prepare', { args });
+/** Prepare creating an on-demand local or custom restic snapshot (D.11, WI-1207). */
+export const opStartBackupCreatePrepare = (
+  args: BackupCreateForm,
+  creds?: BackupCredsParam | null,
+) => call<OpId>('op_start_backup_create_prepare', { args, creds: creds ?? null });
+/** Prepare exporting unencrypted manifests and data dumps (D.11, WI-1207). */
+export const opStartBackupExportPrepare = (args: BackupExportForm) =>
+  call<OpId>('op_start_backup_export_prepare', { args });
+/** Prepare verifying repository integrity (D.11, WI-1207). */
+export const opStartBackupCheckPrepare = (args: BackupCheckForm, creds?: BackupCredsParam | null) =>
+  call<OpId>('op_start_backup_check_prepare', { args, creds: creds ?? null });
+/** Prepare removing stale restic locks (D.11, WI-1207). */
+export const opStartBackupUnlockPrepare = (
+  args: BackupUnlockForm,
+  creds?: BackupCredsParam | null,
+) => call<OpId>('op_start_backup_unlock_prepare', { args, creds: creds ?? null });
+/** Prepare destructive retention pruning (D.11, WI-1207). */
+export const opStartBackupPrunePrepare = (args: BackupPruneForm, creds?: BackupCredsParam | null) =>
+  call<OpId>('op_start_backup_prune_prepare', { args, creds: creds ?? null });
+/** Prepare destructive cluster or data-only restore (D.11, WI-1207). */
+export const opStartBackupRestorePrepare = (
+  args: BackupRestoreForm,
+  creds?: BackupCredsParam | null,
+) => call<OpId>('op_start_backup_restore_prepare', { args, creds: creds ?? null });
 /**
  * The Add wizard's ONE shared runtime detection of the chosen folder beside
  * the shared registry's closed choices (D.6, WI-1089): what the folder's own

@@ -14,6 +14,7 @@ import './screens/overview/OverviewScreen.css';
 import './screens/platform/PlatformScreen.css';
 import './screens/data/DataScreen.css';
 import './screens/networking/NetworkingScreen.css';
+import './screens/backups/BackupsScreen.css';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
