@@ -19,13 +19,19 @@
 #   GITHUB_TOKEN           optional, only to raise the anonymous rate limit
 #
 # WHY THIS RESOLVES THE VERSION THE LONG WAY:
-# this is a monorepo and five workflows publish GitHub Releases into it
+# this is a monorepo and six workflows publish GitHub Releases into it
 # (`v0.*` for the CLI, plus `platform-stack/v*`, `operator/v*`,
-# `apprafter-backup/v*` and `argocd-cue-cmp/v*`). GitHub's
+# `apprafter-backup/v*`, `argocd-cue-cmp/v*`, and `desktop/v*`). GitHub's
 # `/releases/latest` returns the newest non-prerelease across ALL of them,
-# so it can hand back `operator/v0.1.134` — and the download URL built
-# from that 404s. The CLI itself learned this the hard way; see
-# `pick_canonical_cli_tag` in cli/platform-cli/src/commands/version_check.rs.
+# so it can hand back `operator/v0.1.134` or `desktop/v0.1.0` — and the
+# download URL built from that 404s. The CLI itself learned this the hard
+# way; see `pick_canonical_cli_tag` in
+# `cli/platform-cli/src/commands/version_check.rs`.
+#
+# Because bursts in other tag streams can push the newest CLI release
+# past the first page, both this installer and Download.astro paginate
+# `/releases?per_page=100&page=N` instead of hardcoding a 30-release
+# window.
 #
 # The filter below is deliberately STRICTER than that Rust function. It
 # strips a leading `v` and accepts semver, which also accepts a
@@ -37,6 +43,8 @@
 set -eu
 
 REPO="AppRafter/apprafter"
+API_BASE="${APPRAFTER_GITHUB_API_URL:-https://api.github.com}"
+DOWNLOAD_BASE="${APPRAFTER_GITHUB_DOWNLOAD_URL:-https://github.com/$REPO/releases/download}"
 INSTALL_DIR="${APPRAFTER_INSTALL_DIR:-/usr/local/bin}"
 
 die() {
@@ -93,34 +101,47 @@ else
         auth="Authorization: Bearer $GITHUB_TOKEN"
     fi
 
-    # 30 is generous: the CLI series is the busiest of the five, so even a
-    # burst of chart releases cannot push the newest CLI tag off the page.
-    if [ -n "$auth" ]; then
-        releases="$(curl -fsSL -H "$auth" \
-            "https://api.github.com/repos/$REPO/releases?per_page=30")" \
-            || die "could not reach the GitHub releases API.
+    # Walk paginated GitHub Releases newest-first so bursts in other
+    # monorepo streams (chart/operator/desktop) cannot push the newest CLI
+    # release out of a fixed window. `vMAJOR.MINOR.PATCH` exactly: no prefix
+    # (that is another series) and no suffix (e.g. `v0.1.0-mvp`).
+    VERSION=""
+    page=1
+    max_pages=20
+    while [ "$page" -le "$max_pages" ]; do
+        url="$API_BASE/repos/$REPO/releases?per_page=100&page=$page"
+        if [ -n "$auth" ]; then
+            releases="$(curl -fsSL -H "$auth" "$url")" \
+                || die "could not reach the GitHub releases API.
   Pin a version instead:  APPRAFTER_VERSION=v0.2.60 sh install.sh
   Or download by hand:    https://apprafter.dev/download/"
-    else
-        releases="$(curl -fsSL \
-            "https://api.github.com/repos/$REPO/releases?per_page=30")" \
-            || die "could not reach the GitHub releases API.
+        else
+            releases="$(curl -fsSL "$url")" \
+                || die "could not reach the GitHub releases API.
   If this is a rate limit, set GITHUB_TOKEN and retry.
   Pin a version instead:  APPRAFTER_VERSION=v0.2.60 sh install.sh
   Or download by hand:    https://apprafter.dev/download/"
-    fi
+        fi
 
-    # Releases come back newest-first, so the first tag that survives the
-    # filter is the newest CLI release. `vMAJOR.MINOR.PATCH` exactly: no
-    # prefix (that is another series) and no suffix (that is a milestone
-    # tag like v0.1.0-mvp).
-    VERSION="$(printf '%s\n' "$releases" \
-        | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-        | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
-        | head -n 1)"
+        tags="$(printf '%s\n' "$releases" \
+            | tr ',{' '\n\n' \
+            | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+        VERSION="$(printf '%s\n' "$tags" \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+            | head -n 1 || true)"
+        if [ -n "$VERSION" ]; then
+            break
+        fi
 
-    [ -n "$VERSION" ] || die "no CLI release found in the 30 most recent releases.
-  This repository publishes five tag series and only 'vX.Y.Z' is the CLI.
+        count="$(printf '%s\n' "$tags" | grep -c . || true)"
+        if [ "$count" -lt 100 ]; then
+            break
+        fi
+        page=$((page + 1))
+    done
+
+    [ -n "$VERSION" ] || die "no CLI release found across published releases.
+  This repository publishes six tag series and only 'vX.Y.Z' is the CLI.
   Pick one by hand at https://github.com/$REPO/releases and re-run with
   APPRAFTER_VERSION=<tag>."
     note "apprafter install: newest CLI release is $VERSION"
@@ -128,7 +149,7 @@ fi
 
 # --- 3. Download, verify, install ------------------------------------------
 ARCHIVE="apprafter-${VERSION}-${TARGET}.tar.gz"
-BASE="https://github.com/$REPO/releases/download/${VERSION}"
+BASE="${DOWNLOAD_BASE}/${VERSION}"
 
 workdir="$(mktemp -d)"
 # `set -eu` plus a trap: the temp directory goes away on every exit path,

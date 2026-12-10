@@ -10,17 +10,13 @@
 //! warning prints once per shell session (cache hit on
 //! subsequent calls).
 //!
-//! Walk-fix #4 post-B.1.79a (v0.1.151): the `/releases/latest`
-//! endpoint returns the most recently CREATED release across
-//! every tag series the repo ships, not just the canonical CLI
-//! tag stream. The monorepo also publishes `platform-stack/v*`,
-//! `landing-v*`, `argocd-cue-cmp/v*` releases — these often
-//! land out of step with CLI tags and were silently
-//! short-circuiting the banner. Fix: GET `/releases?per_page=30`
-//! and walk newest-first looking for the first tag whose
-//! stripped form parses as a canonical semver
-//! (`X.Y.Z[-prerelease]`). All four prefix-tagged series fail
-//! `Version::parse` and get skipped.
+//! Every monorepo stream (`v0.*`, `platform-stack/v*`, `operator/v*`,
+//! `apprafter-backup/v*`, `argocd-cue-cmp/v*`, `desktop/v*`, `landing-v*`)
+//! shares GitHub Releases, so `/releases/latest` is short-circuited by
+//! non-CLI tags. Walk `/releases?per_page=100&page=N` newest-first across
+//! pages (bounded at `MAX_RELEASE_PAGES`) until a canonical non-draft CLI
+//! semver tag (`X.Y.Z[-prerelease]`) matches, so bursts of desktop or chart
+//! releases can never push the CLI out of a fixed 30-release window.
 //!
 //! 2.23a/b: the same endpoint was still in the printed banner, which
 //! sent a reader to a page that redirects by the same broken rule the
@@ -45,9 +41,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
-const RELEASES_URL: &str = "https://api.github.com/repos/apprafter/apprafter/releases?per_page=30";
+const RELEASES_PAGE_SIZE: usize = 100;
+const MAX_RELEASE_PAGES: usize = 20;
 const CACHE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn releases_page_url(page: usize) -> String {
+    format!(
+        "https://api.github.com/repos/apprafter/apprafter/releases?per_page={RELEASES_PAGE_SIZE}&page={page}"
+    )
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct CachedCheck {
@@ -140,26 +143,46 @@ fn resolve_latest_tag_with(
 
 fn fetch_latest_tag() -> Result<String, String> {
     let agent = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).build();
-    let body: serde_json::Value = agent
-        .get(RELEASES_URL)
-        .set("User-Agent", "apprafter-cli")
-        .set("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| format!("HTTP: {e}"))?
-        .into_json()
-        .map_err(|e| format!("JSON: {e}"))?;
-    pick_canonical_cli_tag(&body)
-        .ok_or_else(|| "no canonical CLI release tag in the most recent 30 releases".into())
+    resolve_latest_tag_from_pages(|page| {
+        let url = releases_page_url(page);
+        agent
+            .get(&url)
+            .set("User-Agent", "apprafter-cli")
+            .set("Accept", "application/vnd.github+json")
+            .call()
+            .map_err(|e| format!("HTTP: {e}"))?
+            .into_json()
+            .map_err(|e| format!("JSON: {e}"))
+    })
+}
+
+fn resolve_latest_tag_from_pages<F>(mut fetch_page: F) -> Result<String, String>
+where
+    F: FnMut(usize) -> Result<serde_json::Value, String>,
+{
+    for page in 1..=MAX_RELEASE_PAGES {
+        let body = fetch_page(page)?;
+        let Some(arr) = body.as_array() else {
+            return Err("unexpected /releases response shape (expected array)".into());
+        };
+        if let Some(tag) = pick_canonical_cli_tag(&body) {
+            return Ok(tag);
+        }
+        if arr.len() < RELEASES_PAGE_SIZE {
+            break;
+        }
+    }
+    Err("no canonical CLI release tag found across published releases".into())
 }
 
 /// Pull the first canonical CLI tag from a `/releases` array.
 /// GitHub returns releases newest-first, so walking in order
 /// yields the latest CLI release.
 ///
-/// "Canonical CLI tag" = `tag_name` whose stripped form
+/// "Canonical CLI tag" = non-draft `tag_name` whose stripped form
 /// (leading `v` removed) parses as a `semver::Version`. The
 /// monorepo's other tag series (`platform-stack/v*`,
-/// `landing-v*`, `argocd-cue-cmp/v*`) all fail this filter
+/// `desktop/v*`, `landing-v*`, `argocd-cue-cmp/v*`) all fail this filter
 /// because the prefix isn't strippable by `trim_start_matches`
 /// and the resulting string isn't valid semver.
 ///
@@ -168,6 +191,9 @@ fn fetch_latest_tag() -> Result<String, String> {
 pub(crate) fn pick_canonical_cli_tag(releases: &serde_json::Value) -> Option<String> {
     let arr = releases.as_array()?;
     for release in arr {
+        if release.get("draft").and_then(serde_json::Value::as_bool) == Some(true) {
+            continue;
+        }
         let tag = release
             .get("tag_name")
             .and_then(serde_json::Value::as_str)
@@ -482,5 +508,71 @@ mod tests {
         // breaks that contract the resolver fails quiet.
         let single_object = json!({ "tag_name": "v0.1.150" });
         assert_eq!(pick_canonical_cli_tag(&single_object), None);
+    }
+
+    #[test]
+    fn pick_canonical_cli_tag_skips_draft_releases() {
+        let releases = json!([
+            { "tag_name": "v0.3.0", "draft": true },
+            { "tag_name": "desktop/v0.1.0", "draft": false },
+            { "tag_name": "v0.2.80", "draft": false },
+        ]);
+        assert_eq!(
+            pick_canonical_cli_tag(&releases),
+            Some("0.2.80".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_from_pages_walks_past_full_page_of_non_cli_releases() {
+        let page1: Vec<serde_json::Value> = (0..super::RELEASES_PAGE_SIZE)
+            .map(|i| {
+                let tag = if i % 2 == 0 {
+                    format!("desktop/v0.1.{i}")
+                } else {
+                    format!("platform-stack/v0.2.{i}")
+                };
+                json!({ "tag_name": tag, "draft": false })
+            })
+            .collect();
+        let mut seen_pages = Vec::new();
+        let got = super::resolve_latest_tag_from_pages(|page| {
+            seen_pages.push(page);
+            match page {
+                1 => Ok(serde_json::Value::Array(page1.clone())),
+                2 => Ok(json!([{ "tag_name": "v0.2.80", "draft": false }])),
+                other => panic!("unexpected page {other}"),
+            }
+        });
+        assert_eq!(got.as_deref(), Ok("0.2.80"));
+        assert_eq!(seen_pages, vec![1, 2]);
+    }
+
+    #[test]
+    fn resolve_from_pages_stops_early_on_short_page() {
+        let mut calls = 0;
+        let got = super::resolve_latest_tag_from_pages(|_page| {
+            calls += 1;
+            Ok(json!([
+                { "tag_name": "desktop/v0.1.0" },
+                { "tag_name": "operator/v0.2.60" },
+            ]))
+        });
+        assert!(got.is_err());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn resolve_from_pages_respects_max_page_bound() {
+        let full_non_cli: Vec<serde_json::Value> = (0..super::RELEASES_PAGE_SIZE)
+            .map(|i| json!({ "tag_name": format!("desktop/v0.1.{i}") }))
+            .collect();
+        let mut calls = 0;
+        let got = super::resolve_latest_tag_from_pages(|_page| {
+            calls += 1;
+            Ok(serde_json::Value::Array(full_non_cli.clone()))
+        });
+        assert!(got.is_err());
+        assert_eq!(calls, super::MAX_RELEASE_PAGES);
     }
 }

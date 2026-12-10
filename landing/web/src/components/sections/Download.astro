@@ -130,10 +130,12 @@ const inspectFirst = 'curl -fsSL https://apprafter.dev/install.sh -o install.sh'
   // Resolve the newest CLI release and point the asset links at it.
   //
   // The same filter the installer and the CLI itself use, and for the
-  // same reason: this monorepo publishes five release series, so
-  // `/releases/latest` can return `operator/v0.1.134` and every URL
-  // built from it 404s. Stricter than the CLI's semver check, which
-  // accepts a prerelease — `v0.1.0-mvp` is a real tag here.
+  // same reason: this monorepo publishes six release series (`v0.*`,
+  // `platform-stack/v*`, `operator/v*`, `apprafter-backup/v*`,
+  // `argocd-cue-cmp/v*`, and `desktop/v*`), so `/releases/latest` can
+  // return `operator/v0.1.134` or `desktop/v0.1.0` and every URL built
+  // from it 404s. Paginate rather than assuming the newest CLI tag sits
+  // inside a fixed 30-release window.
   //
   // Failure is silent BY DESIGN, and only here: the links already point
   // at the releases page, so a rate-limited or offline visitor keeps a
@@ -142,14 +144,25 @@ const inspectFirst = 'curl -fsSL https://apprafter.dev/install.sh -o install.sh'
     const rows = document.querySelectorAll('#download a.asset');
     if (!rows.length) return;
     try {
-      const res = await fetch(
-        'https://api.github.com/repos/AppRafter/apprafter/releases?per_page=30',
-      );
-      if (!res.ok) return;
-      const releases = await res.json();
-      const tag = releases
-        .map((r) => r.tag_name)
-        .find((t) => /^v\d+\.\d+\.\d+$/.test(t));
+      const perPage = 100;
+      const maxPages = 20;
+      let tag = null;
+      for (let page = 1; page <= maxPages; page += 1) {
+        const res = await fetch(
+          `https://api.github.com/repos/AppRafter/apprafter/releases?per_page=${perPage}&page=${page}`,
+        );
+        if (!res.ok) return;
+        const releases = await res.json();
+        if (!Array.isArray(releases) || releases.length === 0) break;
+        const match = releases.find(
+          (r) => !r?.draft && !r?.prerelease && /^v\d+\.\d+\.\d+$/.test(r?.tag_name ?? ''),
+        );
+        if (match) {
+          tag = match.tag_name;
+          break;
+        }
+        if (releases.length < perPage) break;
+      }
       if (!tag) return;
       const base = `https://github.com/AppRafter/apprafter/releases/download/${tag}`;
       for (const a of rows) {
