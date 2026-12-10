@@ -57,6 +57,10 @@ pub enum UnavailableReason {
     #[serde(rename = "auth_backend_error")]
     PamSystemError,
     NoPamService,
+    /// Linux: the process runs with `no_new_privs` (a sandbox such as Flatpak or bubblewrap, or
+    /// `NoNewPrivileges=yes`), under which the set-gid password helper `unix_chkpwd` cannot read
+    /// `/etc/shadow` and may refuse even the right password and count it as a failed login.
+    NoNewPrivs,
     NotInteractive,
     NoBackend,
 }
@@ -175,6 +179,7 @@ mod tests {
             (UnavailableReason::PasswordExpired, "password_expired"),
             (UnavailableReason::PamSystemError, "auth_backend_error"),
             (UnavailableReason::NoPamService, "no_pam_service"),
+            (UnavailableReason::NoNewPrivs, "no_new_privs"),
             (UnavailableReason::NotInteractive, "not_interactive"),
             (UnavailableReason::NoBackend, "no_backend"),
         ] {

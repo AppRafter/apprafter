@@ -140,6 +140,8 @@ pub struct Pam {
     library: Box<dyn Library>,
     /// The account a check is for: [`current_user`], or a test's.
     account: fn() -> Option<OsString>,
+    /// Whether this process runs with `no_new_privs` (Flatpak, bubblewrap, `NoNewPrivileges=`).
+    no_new_privs: fn() -> bool,
     backoff: Mutex<Backoff>,
 }
 
@@ -152,25 +154,41 @@ impl Default for Pam {
 impl Pam {
     /// The system's PAM, for the user running the app.
     pub fn new() -> Self {
-        Self::with(Path::new("/"), Box::new(LibPam), current_user)
+        Self::with_no_new_privs(
+            Path::new("/"),
+            Box::new(LibPam),
+            current_user,
+            system_no_new_privs,
+        )
     }
 
-    fn with(root: &Path, library: Box<dyn Library>, account: fn() -> Option<OsString>) -> Self {
+    fn with_no_new_privs(
+        root: &Path,
+        library: Box<dyn Library>,
+        account: fn() -> Option<OsString>,
+        no_new_privs: fn() -> bool,
+    ) -> Self {
         Self {
             root: root.to_owned(),
             library,
             account,
+            no_new_privs,
             backoff: Mutex::default(),
         }
     }
 
-    /// Whether a check could run here: a service, and an account to check. Asks PAM nothing.
+    /// Whether a check could run here: not under `no_new_privs`, a service, and an account.
+    /// Asks PAM nothing.
     pub fn available(&self) -> Result<(), UnavailableReason> {
         self.target().map(drop)
     }
 
-    /// The service and the account a check uses.
+    /// The service and the account a check uses. Refuses `no_new_privs` before asking PAM so
+    /// set-gid `unix_chkpwd` never rejects the right password and counts it as a failed login.
     fn target(&self) -> Result<(&'static str, OsString), UnavailableReason> {
+        if (self.no_new_privs)() {
+            return Err(UnavailableReason::NoNewPrivs);
+        }
         let service = find_service(&self.root).ok_or(UnavailableReason::NoPamService)?;
         // No passwd entry for the running uid: there is no account to authenticate.
         let user = (self.account)().ok_or(UnavailableReason::NotConfigured)?;
@@ -225,6 +243,35 @@ impl Pam {
         };
         PasswordCheck { outcome, messages }
     }
+}
+
+/// Whether this process runs with `no_new_privs` (Linux 3.5+): reads `/proc/self/status`
+/// `NoNewPrivs:` first, falling back to `prctl(PR_GET_NO_NEW_PRIVS)` where `/proc` is absent
+/// or omits the line.
+pub(crate) fn system_no_new_privs() -> bool {
+    let status = std::fs::read_to_string("/proc/self/status").ok();
+    no_new_privs_from(status.as_deref(), prctl_no_new_privs)
+}
+
+fn no_new_privs_from(status: Option<&str>, prctl: impl FnOnce() -> bool) -> bool {
+    status.and_then(parse_no_new_privs).unwrap_or_else(prctl)
+}
+
+fn parse_no_new_privs(status: &str) -> Option<bool> {
+    status.lines().find_map(|line| {
+        let value = line.strip_prefix("NoNewPrivs:")?.trim();
+        match value {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        }
+    })
+}
+
+fn prctl_no_new_privs() -> bool {
+    let zero: libc::c_ulong = 0;
+    // SAFETY: `PR_GET_NO_NEW_PRIVS` queries the thread's own no_new_privs bit; takes no pointers.
+    unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, zero, zero, zero, zero) == 1 }
 }
 
 /// The first of [`SERVICES`] that is a file (or a link to one) in one of [`SERVICE_DIRS`] under
@@ -471,7 +518,9 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use UnavailableReason::{NoPamService, NotConfigured, NotInteractive, PamSystemError};
+    use UnavailableReason::{
+        NoNewPrivs, NoPamService, NotConfigured, NotInteractive, PamSystemError,
+    };
 
     const RIGHT: &str = "correct horse battery staple";
     const WRONG: &str = "not the password";
@@ -723,12 +772,21 @@ mod tests {
             root: tempfile::TempDir,
             account: fn() -> Option<OsString>,
         ) -> Pam {
+            self.pam_with(root, account, || false)
+        }
+
+        fn pam_with(
+            self: &Arc<Self>,
+            root: tempfile::TempDir,
+            account: fn() -> Option<OsString>,
+            no_new_privs: fn() -> bool,
+        ) -> Pam {
             let path = root.path().to_owned();
             let library = Shared {
                 fake: Arc::clone(self),
                 _root: root,
             };
-            Pam::with(&path, Box::new(library), account)
+            Pam::with_no_new_privs(&path, Box::new(library), account, no_new_privs)
         }
     }
 
@@ -1158,5 +1216,58 @@ mod tests {
         };
         // SAFETY: getuid cannot fail.
         assert_eq!(uid, unsafe { libc::getuid() });
+    }
+
+    #[test]
+    fn parse_no_new_privs_variants() {
+        assert_eq!(
+            parse_no_new_privs("Name:\tapp\nNoNewPrivs:\t1\n"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_no_new_privs("Name:\tapp\nNoNewPrivs:   0\n"),
+            Some(false)
+        );
+        assert_eq!(parse_no_new_privs("Name:\tapp\nNoNewPrivs:\t2\n"), None);
+        assert_eq!(parse_no_new_privs("Name:\tapp\n"), None);
+    }
+
+    #[test]
+    fn no_new_privs_falls_back_to_prctl() {
+        assert!(no_new_privs_from(Some("NoNewPrivs:\t1\n"), || panic!(
+            "not called"
+        )));
+        assert!(!no_new_privs_from(Some("NoNewPrivs:\t0\n"), || panic!(
+            "not called"
+        )));
+        assert!(no_new_privs_from(Some("Name:\tapp\n"), || true));
+        assert!(!no_new_privs_from(None, || false));
+    }
+
+    #[test]
+    fn system_no_new_privs_agrees_with_proc_and_prctl() {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let from_proc = parse_no_new_privs(&status).expect("NoNewPrivs line in /proc/self/status");
+        assert_eq!(prctl_no_new_privs(), from_proc);
+        assert_eq!(system_no_new_privs(), from_proc);
+    }
+
+    #[test]
+    fn under_no_new_privs_pam_is_unavailable_and_never_asks_or_counts() {
+        let fake = Fake::script(&[Step::Hidden], Code::Right);
+        let pam = fake.pam_with(
+            root_with(&["etc/pam.d/common-auth", "etc/pam.d/login"]),
+            owner,
+            || true,
+        );
+        assert_eq!(pam.available(), Err(NoNewPrivs));
+        for now in 0..5 {
+            assert_eq!(check(&pam, RIGHT, now), unavailable(NoNewPrivs));
+        }
+        assert_eq!(
+            fake.calls(),
+            [],
+            "under no_new_privs PAM must never be invoked or count failures"
+        );
     }
 }

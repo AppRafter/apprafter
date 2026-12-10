@@ -276,6 +276,13 @@ describe('authRefusal, for either way', () => {
       expect(authRefusal(error, false)).toEqual({ lines: [error.message], retryInMs: null });
     }
   });
+
+  test('no_new_privs explains why PAM cannot verify under a restricted sandbox', () => {
+    const error = refused(DESKTOP_ERROR_CODES.AUTH_UNAVAILABLE, { reason: 'no_new_privs' });
+    expect(authRefusal(error, false).lines).toEqual([
+      'AppRafter cannot check your account password safely here because it runs under no_new_privs (such as Flatpak or bubblewrap).',
+    ]);
+  });
 });
 
 describe("the store's secret (D.4a T75, D19)", () => {

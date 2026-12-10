@@ -179,6 +179,9 @@ pre-commit:
     - name: cli-version-bump
       glob: "cli/**"
       run: ./scripts/check-cli-version-bump.sh
+    - name: desktop-version-bump
+      glob: "desktop/**"
+      run: ./scripts/check-desktop-version-bump.sh
     - name: backup-runner-pin
       glob: "{cli/apprafter-backup/**,cli/backup-core/**,cli/Cargo.toml,platform-stack/cue/platform.cue}"
       run: ./scripts/check-backup-runner-pin.sh

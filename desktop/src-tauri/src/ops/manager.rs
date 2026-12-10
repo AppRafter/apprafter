@@ -1586,6 +1586,7 @@ mod tests {
             UnavailableReason::PolicyMissing,
             UnavailableReason::ImplicitGrant,
             UnavailableReason::NoPamService,
+            UnavailableReason::NoNewPrivs,
             UnavailableReason::NotInteractive,
             UnavailableReason::NoBackend,
         ] {

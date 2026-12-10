@@ -1,0 +1,471 @@
+# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+name: release-desktop
+
+# Builds and packages AppRafter Desktop (`desktop/src-tauri`) for Linux
+# (deb, rpm, AppImage), macOS (universal dmg), and Windows (msi, nsis), signs
+# release artifacts with keyless cosign, and publishes GitHub Releases tagged
+# `desktop/v<version>` with `--latest=false` (so Desktop never hijacks
+# `/releases/latest`, which belongs to the `apprafter` CLI stream).
+#
+# Notes on deferred prerequisites:
+# - `tauri-plugin-updater` (`latest.json` signing) is deferred until the owner
+#   generates and configures the updater signing keypair.
+# - Until `desktop/coverage.toml` has zero `status = "planned"` entries AND
+#   Apple/Windows signing secrets are populated, pushes to master and PRs run
+#   in `dry_run` mode (building, verifying, and uploading run artifacts only).
+# - All dynamic inputs flow through `env:` bindings; no workflow expressions
+#   are interpolated inside `run:` scripts.
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - 'desktop/**'
+      - 'cli/apprafter-core/**'
+      - 'cli/cli-core/**'
+      - 'cli/cli-providers/**'
+      - 'cli/backup-core/**'
+      - 'cli/Cargo.toml'
+      - 'cli/Cargo.lock'
+      - 'platform-stack/cue/**'
+      - 'cue.mod/**'
+      - 'operator/charts/*/Chart.yaml'
+      - 'scripts/check-desktop-release-binary.sh'
+      - 'scripts/check-desktop-core-lock.sh'
+      - 'scripts/check-desktop-ipc-types.sh'
+      - 'scripts/test-desktop-packages.sh'
+      - '.github/workflows/release-desktop.yml'
+  pull_request:
+    paths:
+      - 'desktop/**'
+      - 'cli/apprafter-core/**'
+      - 'cli/cli-core/**'
+      - 'cli/cli-providers/**'
+      - 'cli/backup-core/**'
+      - 'cli/Cargo.toml'
+      - 'cli/Cargo.lock'
+      - 'platform-stack/cue/**'
+      - 'cue.mod/**'
+      - 'operator/charts/*/Chart.yaml'
+      - 'scripts/check-desktop-release-binary.sh'
+      - 'scripts/check-desktop-core-lock.sh'
+      - 'scripts/check-desktop-ipc-types.sh'
+      - 'scripts/test-desktop-packages.sh'
+      - '.github/workflows/release-desktop.yml'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build packages as run artifacts without creating a tag or GitHub Release.'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-desktop-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    name: resolve version & release readiness
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      mode: ${{ steps.plan.outputs.mode }}
+      signing_ready: ${{ steps.plan.outputs.signing_ready }}
+      coverage_ready: ${{ steps.plan.outputs.coverage_ready }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Decide build / publish mode
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          WINDOWS_SIGNING_CERT: ${{ secrets.WINDOWS_SIGNING_CERT }}
+        run: |
+          set -euo pipefail
+
+          version="$(awk '/^\[package\]/{f=1} f && /^version[ \t]*=/{gsub(/[" ]/,"",$3); print $3; exit}' desktop/src-tauri/Cargo.toml)"
+          semver='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+          if ! [[ "$version" =~ $semver ]]; then
+            echo "::error::could not read semver [package] version from desktop/src-tauri/Cargo.toml (got '$version')" >&2
+            exit 1
+          fi
+          tag="desktop/v${version}"
+
+          if git rev-parse --verify --quiet "refs/tags/${tag}" >/dev/null; then
+            tag_exists=true
+          else
+            tag_exists=false
+          fi
+
+          if grep -Eq 'status[[:space:]]*=[[:space:]]*"planned"' desktop/coverage.toml; then
+            coverage_ready=false
+          else
+            coverage_ready=true
+          fi
+
+          if [[ -n "${APPLE_CERTIFICATE:-}" \
+            && -n "${APPLE_CERTIFICATE_PASSWORD:-}" \
+            && -n "${APPLE_SIGNING_IDENTITY:-}" \
+            && -n "${APPLE_ID:-}" \
+            && -n "${APPLE_PASSWORD:-}" \
+            && -n "${APPLE_TEAM_ID:-}" \
+            && -n "${WINDOWS_SIGNING_CERT:-}" ]]; then
+            signing_ready=true
+          else
+            signing_ready=false
+          fi
+
+          blockers=""
+          if [[ "$coverage_ready" != "true" ]]; then
+            blockers="${blockers} remaining status=\"planned\" entries in desktop/coverage.toml;"
+          fi
+          if [[ "$signing_ready" != "true" ]]; then
+            blockers="${blockers} missing Apple/Windows signing secrets;"
+          fi
+
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            mode=dry_run
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" && "${INPUT_DRY_RUN:-true}" == "true" ]]; then
+            mode=dry_run
+          elif [[ "$tag_exists" == "true" ]]; then
+            mode=skip
+            echo "::notice::Tag ${tag} already exists; skipping desktop release build."
+          elif [[ "$coverage_ready" != "true" || "$signing_ready" != "true" ]]; then
+            mode=dry_run
+            echo "::notice::Desktop release switched to dry_run (${blockers# } ) — building unsigned/verification artifacts only."
+          else
+            mode=publish
+          fi
+
+          echo "Desktop release plan: version=${version} tag=${tag} mode=${mode} coverage_ready=${coverage_ready} signing_ready=${signing_ready}"
+          {
+            echo "version=${version}"
+            echo "tag=${tag}"
+            echo "mode=${mode}"
+            echo "signing_ready=${signing_ready}"
+            echo "coverage_ready=${coverage_ready}"
+          } >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    name: build Linux (deb, rpm, AppImage)
+    needs: detect
+    if: needs.detect.outputs.mode != 'skip'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install system build & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config file rpm libfuse2 \
+            libwebkit2gtk-4.1-dev librsvg2-dev libpam0g-dev podman
+
+      - uses: cue-lang/setup-cue@b0e30e540a2dae47304ebf16586a5b2db023b61c # v2.0.0
+        with:
+          version: v0.17.1
+
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # v1
+        with:
+          toolchain: "1.98"
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.x"
+
+      - name: Verify shared core lock & IPC types
+        run: |
+          bash scripts/check-desktop-core-lock.sh
+          bash scripts/check-desktop-ipc-types.sh
+
+      - name: Build release bundles (deb, rpm, AppImage)
+        working-directory: desktop
+        run: |
+          bun install --frozen-lockfile
+          bun run tauri build --bundles deb,rpm,appimage
+
+      - name: Verify release binary excludes test-build markers
+        run: bash scripts/check-desktop-release-binary.sh desktop/target/release/apprafter-desktop
+
+      - name: Install-test .deb and .rpm packages in containers
+        run: |
+          PODMAN="sudo podman" bash scripts/test-desktop-packages.sh \
+            desktop/target/release/bundle/deb/*.deb \
+            desktop/target/release/bundle/rpm/*.rpm
+
+      - name: Stage Linux bundles and SHA-256 sidecars
+        run: |
+          set -euo pipefail
+          mkdir -p dist-linux
+          find desktop/target/release/bundle -type f \
+            \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) \
+            -exec cp -v {} dist-linux/ \;
+          (
+            cd dist-linux
+            shopt -s nullglob
+            count=0
+            for f in *.deb *.rpm *.AppImage; do
+              sha256sum "$f" > "${f}.sha256"
+              sha256sum -c "${f}.sha256"
+              count=$((count + 1))
+            done
+            if [[ "$count" -eq 0 ]]; then
+              echo "::error::no Linux bundle files collected in dist-linux/" >&2
+              exit 1
+            fi
+          )
+
+      - name: Upload Linux desktop artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: desktop-linux
+          path: dist-linux/
+          retention-days: 7
+
+  build-macos:
+    name: build macOS (universal dmg)
+    needs: detect
+    if: needs.detect.outputs.mode != 'skip'
+    runs-on: macos-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: cue-lang/setup-cue@b0e30e540a2dae47304ebf16586a5b2db023b61c # v2.0.0
+        with:
+          version: v0.17.1
+
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # v1
+        with:
+          toolchain: "1.98"
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.x"
+
+      - name: Build universal macOS dmg bundle
+        working-directory: desktop
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          bun install --frozen-lockfile
+          bun run tauri build --target universal-apple-darwin --bundles dmg
+
+      - name: Verify release binary excludes test-build markers
+        run: bash scripts/check-desktop-release-binary.sh desktop/target/universal-apple-darwin/release/apprafter-desktop
+
+      - name: Stage macOS dmg bundle and SHA-256 sidecar
+        run: |
+          set -euo pipefail
+          mkdir -p dist-macos
+          find desktop/target/universal-apple-darwin/release/bundle/dmg -type f -name '*.dmg' \
+            -exec cp -v {} dist-macos/ \;
+          (
+            cd dist-macos
+            shopt -s nullglob
+            count=0
+            for f in *.dmg; do
+              shasum -a 256 "$f" > "${f}.sha256"
+              shasum -a 256 -c "${f}.sha256"
+              count=$((count + 1))
+            done
+            if [[ "$count" -eq 0 ]]; then
+              echo "::error::no macOS .dmg collected in dist-macos/" >&2
+              exit 1
+            fi
+          )
+
+      - name: Upload macOS desktop artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: desktop-macos
+          path: dist-macos/
+          retention-days: 7
+
+  build-windows:
+    name: build Windows (msi, nsis)
+    needs: detect
+    if: needs.detect.outputs.mode != 'skip'
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: cue-lang/setup-cue@b0e30e540a2dae47304ebf16586a5b2db023b61c # v2.0.0
+        with:
+          version: v0.17.1
+
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # v1
+        with:
+          toolchain: "1.98"
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.x"
+
+      - name: Build Windows msi & nsis bundles
+        working-directory: desktop
+        shell: bash
+        run: |
+          bun install --frozen-lockfile
+          bun run tauri build --bundles msi,nsis
+
+      - name: Verify release binary excludes test-build markers
+        shell: bash
+        run: bash scripts/check-desktop-release-binary.sh desktop/target/release/apprafter-desktop.exe
+
+      - name: Stage Windows bundles and SHA-256 sidecars
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-windows
+          find desktop/target/release/bundle/msi -type f -name '*.msi' -exec cp -v {} dist-windows/ \;
+          find desktop/target/release/bundle/nsis -type f -name '*.exe' -exec cp -v {} dist-windows/ \;
+          (
+            cd dist-windows
+            shopt -s nullglob
+            count=0
+            for f in *.msi *.exe; do
+              sum="$(sha256sum "$f" | cut -d' ' -f1)"
+              printf '%s  %s\n' "$sum" "$f" > "${f}.sha256"
+              sha256sum -c "${f}.sha256"
+              count=$((count + 1))
+            done
+            if [[ "$count" -eq 0 ]]; then
+              echo "::error::no Windows bundles collected in dist-windows/" >&2
+              exit 1
+            fi
+          )
+
+      - name: Upload Windows desktop artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: desktop-windows
+          path: dist-windows/
+          retention-days: 7
+
+  publish:
+    name: sign & publish desktop release
+    needs: [detect, build-linux, build-macos, build-windows]
+    if: needs.detect.outputs.mode == 'publish'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        with:
+          cosign-release: v2.4.1
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: desktop-linux
+          path: release-assets
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: desktop-macos
+          path: release-assets
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: desktop-windows
+          path: release-assets
+
+      - name: Verify checksums & sign bundles with cosign
+        run: |
+          set -euo pipefail
+          cd release-assets
+          shopt -s nullglob
+
+          sums=(*.sha256)
+          if [[ ${#sums[@]} -lt 3 ]]; then
+            echo "::error::expected checksums from all 3 OS legs, found ${#sums[@]}" >&2
+            exit 1
+          fi
+          for sum in "${sums[@]}"; do
+            sha256sum -c "$sum"
+          done
+
+          bundles=(*.deb *.rpm *.AppImage *.dmg *.msi *.exe)
+          if [[ ${#bundles[@]} -eq 0 ]]; then
+            echo "::error::no bundle assets found in release-assets/" >&2
+            exit 1
+          fi
+          for f in "${bundles[@]}"; do
+            cosign sign-blob --yes \
+              --output-signature "${f}.sig" \
+              --output-certificate "${f}.pem" \
+              "$f"
+          done
+
+      - name: Extract Desktop release notes & publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.detect.outputs.version }}
+          TAG: ${{ needs.detect.outputs.tag }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          notes_file="/tmp/desktop-release-notes.md"
+          awk -v ver="$VERSION" '
+            BEGIN {
+              gsub(/\./, "\\.", ver)
+              re = "(^|[^0-9A-Za-z.])desktop[[:space:]]+" ver "([^0-9A-Za-z.]|$)"
+              capture = 0
+            }
+            /^## / {
+              if (capture) exit
+              head = $0
+              sub(/ (—|-) .*$/, "", head)
+              if (head ~ re) capture = 1
+            }
+            capture { print }
+          ' CHANGELOG.md > "$notes_file"
+
+          if [[ ! -s "$notes_file" ]]; then
+            echo "::error::No CHANGELOG.md section matches desktop ${VERSION}." >&2
+            exit 1
+          fi
+
+          gh release create "$TAG" \
+            --target "$TARGET_SHA" \
+            --title "AppRafter Desktop ${VERSION}" \
+            --notes-file "$notes_file" \
+            --latest=false \
+            release-assets/*

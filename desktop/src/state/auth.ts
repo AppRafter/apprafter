@@ -49,6 +49,10 @@ const UNAVAILABLE: Partial<Record<UnavailableReason, string>> = {
   // The field was used where the OS prompts itself (a stale field, or a lock in between): the
   // re-read app_info then takes the field away, and the OS's prompt is the way.
   use_system_prompt: 'The system asks for your password itself now. Try again.',
+  // Linux: polkit could not prompt and the process runs under no_new_privs (Flatpak, bubblewrap,
+  // NoNewPrivileges=yes), so set-gid unix_chkpwd cannot verify the password safely.
+  no_new_privs:
+    'AppRafter cannot check your account password safely here because it runs under no_new_privs (such as Flatpak or bubblewrap).',
   // The mirror (Linux): polkit refused outside an active session, where the app's own field is
   // the way; the re-read app_info then brings the field.
   use_password_field: 'Use your system password here instead.',

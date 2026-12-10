@@ -1555,6 +1555,7 @@ mod tests {
         for reason in [
             UnavailableReason::NotPermittedHere,
             UnavailableReason::NoPamService,
+            UnavailableReason::NoNewPrivs,
             UnavailableReason::NotConfigured,
         ] {
             let (auth, _) = os(os_unavailable(reason), AuthOutcome::Unavailable { reason });

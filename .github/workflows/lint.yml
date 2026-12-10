@@ -165,6 +165,10 @@ jobs:
       - name: check-argocd-cue-cmp-drift.sh
         if: ${{ !cancelled() }}
         run: ./scripts/check-argocd-cue-cmp-drift.sh
+      # NOTE: scripts/check-desktop-version-bump.sh runs warn-only via lefthook
+      # until desktop/v0.1.0 is published on origin; add it here in the first
+      # commit after desktop/v0.1.0 ships (VERSION_GUARD_STRICT=1 fails while
+      # zero desktop/v* tags exist).
       # scripts/check-workflows.sh needs an actionlint binary and falls back to
       # `nix run`, which no runner here has. A release tarball, verified
       # against a pinned SHA-256: the version below is a pin like any other

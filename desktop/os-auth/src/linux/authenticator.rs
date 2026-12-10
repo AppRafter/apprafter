@@ -304,8 +304,8 @@ mod tests {
 
     use super::*;
     use UnavailableReason::{
-        ImplicitGrant, NoAgent, NoBackend, NoPamService, NotConfigured, NotPermittedHere,
-        PolicyMissing, UsePasswordField, UseSystemPrompt,
+        ImplicitGrant, NoAgent, NoBackend, NoNewPrivs, NoPamService, NotConfigured,
+        NotPermittedHere, PolicyMissing, UsePasswordField, UseSystemPrompt,
     };
 
     const SECRET: &str = "hunter2 but longer";
@@ -828,6 +828,7 @@ mod tests {
         for (probe, pam) in [
             (Err(unavailable(PolicyMissing)), NoPamService),
             (Err(unavailable(NoBackend)), NoPamService),
+            (Err(unavailable(PolicyMissing)), NoNewPrivs),
             (Err(unavailable(ImplicitGrant)), NotConfigured),
         ] {
             let (auth, _) = authenticator(probe, &[], Err(pam));
