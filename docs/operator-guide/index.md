@@ -28,6 +28,9 @@ Guide](../dev-guide/index.md) is the shorter path.
   locking a target store's tokens and cached credentials in an encrypted
   vault, so that an AI agent that oversteps cannot read or use them without
   you; what the lock does not stop; and giving an agent a store of its own.
+- [AppRafter Desktop](desktop-app.md) — operating clusters, applications,
+  approvals, data, backups, and lifecycle from the native GUI sharing the
+  CLI's target store and lock posture.
 - [Private repos & registries](../dev-guide/private-repos-and-registries.md)
   — `apprafter repo creds add` registers one credential that Argo CD
   clones private repositories with and the node pulls private images

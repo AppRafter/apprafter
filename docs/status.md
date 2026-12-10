@@ -227,9 +227,9 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 
 | Phase | Status | Feature | Documentation |
 |---|---|---|---|
-| Post-launch | 🚧 | A desktop app for Linux, macOS and Windows that works with the same targets as the CLI | — |
-| Post-launch | 🚧 | The desktop app locks itself, and unlocks with the operating system's own sign-in — Windows Hello or the Windows password, Touch ID or the Mac password, the Linux system password; on a target store whose secrets are protected — from the app's Security page or with `apprafter lock on` — it unlocks with the store's lock password or recovery key | — |
-| Post-launch | 🚧 | Every CLI command available from the desktop app | — |
+| Post-launch | 🚧 | A desktop app for Linux, macOS and Windows that works with the same targets as the CLI | [Desktop app](operator-guide/desktop-app.md) · [How Desktop and core work](how-it-works/desktop-and-core.md) |
+| Post-launch | 🚧 | The desktop app locks itself, and unlocks with the operating system's own sign-in — Windows Hello or the Windows password, Touch ID or the Mac password, the Linux system password; on a target store whose secrets are protected — from the app's Security page or with `apprafter lock on` — it unlocks with the store's lock password or recovery key | [Desktop app](operator-guide/desktop-app.md) · [How the store lock works](how-it-works/the-store-lock.md) |
+| Post-launch | 🚧 | Every CLI command available from the desktop app | [Desktop app](operator-guide/desktop-app.md) · [How Desktop and core work](how-it-works/desktop-and-core.md) |
 
 > The macOS and Windows tray uses Tauri’s native tray icon. In controller tests,
 > a newer approval count arriving during registration or repaint replaces the
@@ -537,6 +537,22 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > machines. Where a computer does not report screen locks or
 > sleep — Windows Subsystem for Linux, or a Linux desktop without a screen saver or logind —
 > the app's settings say so next to the lock-on-sleep option.
+>
+> **Release engineering (`D.13`):** Fixed-page GitHub API window limits were removed across
+> CLI `version_check` (paginated `/releases`), `channel_latest` (Git `matching-refs` for
+> `platform-stack` version tags), `install.sh`, and the landing Download component (covered by loopback
+> smoke tests). On Linux, `os-auth` checks `no_new_privs` (`/proc/self/status` + `prctl`)
+> before invoking PAM and surfaces `no_new_privs` cleanly rather than spending attempts or
+> hanging on blocked setuid helpers. Packaging, checksum, cosign keyless signing,
+> `--latest=false` GitHub Release creation for the Desktop stream, release binary test-build marker
+> verification (`check-desktop-release-binary.sh`), and the `check-desktop-version-bump.sh`
+> version guard are wired in `.github/workflows/release-desktop.yml` (pull requests and
+> missing signing/coverage prerequisites run safely in `dry_run` mode) alongside
+> [the desktop operator guide](operator-guide/desktop-app.md) and
+> [Desktop architecture guide](how-it-works/desktop-and-core.md). Publishing Desktop 0.1.0
+> still waits on closing the five remaining `D.4b` store-lock management actions
+> (`lock slot` / `rekey` / `recovery`), Apple/Windows signing credentials, the updater
+> signing keypair, and the three-OS release walk.
 
 ---
 

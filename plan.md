@@ -8162,16 +8162,29 @@ D.4b — слоты ОС, управление слотами, смена клю
 > 🏁 SR: трек D
 
 - [ ] `release-desktop.yml` (тег `desktop/v*` создаёт workflow), матрица deb / rpm / AppImage +
-      universal dmg + MSI / NSIS, подпись и нотаризация, cosign, апдейтер (не `/releases/latest`).
-- [ ] Окно релизов: `version_check.rs`, `install.sh`, `Download.astro`, `channel_latest.rs`
-      перестают зависеть от окна последних N релизов; smoke-тесты лендинга.
-- [ ] `check-desktop-version-bump.sh` (warn-only до первого релиза), поток в `CHANGELOG.md`
-      (преамбула) и `CONTRIBUTING.md`, гайды, строки `docs/status.md`.
+      universal dmg + MSI / NSIS, подпись и нотаризация, cosign, апдейтер (`--latest=false` не перебивает `/releases/latest`) — workflow, `check-desktop-release-binary.sh` и `no_new_privs` PAM guard добавлены (`WI-1213`); секреты подписи Apple/Windows, ключ апдейтера, 5 веток `D.4b` и публикация `desktop/v0.1.0` **отложены** (ждут предусловий от владельца).
+- [x] Окно релизов: `version_check.rs`, `install.sh`, `Download.astro`, `channel_latest.rs`
+      перестают зависеть от окна последних N релизов; smoke-тесты лендинга (`WI-1212`, `3596dd3a`).
+- [x] `check-desktop-version-bump.sh` (warn-only до первого релиза), поток в `CHANGELOG.md`
+      (преамбула) и `CONTRIBUTING.md`, гайды (`desktop-app.md`, `desktop-and-core.md`), строки `docs/status.md` (`WI-1213` / `WI-1214`).
 
 **Acceptance:** `desktop/v0.1.0` опубликован, артефакты подписаны; в гейте покрытия ноль
 `planned`; walk на трёх ОС зелёный; баннер обновления CLI и `install.sh` не ломаются.
 **Зависит от:** D.12, D.4. **Размер:** M–L. **Предусловие от владельца:** сертификаты подписи
 Apple / Windows и ключ апдейтера.
+
+> **Прогресс D.13 (`WI-441`, 2026-12-10, ветка `feat/desktop-d5-integration`):**
+> Выполнена и локально закоммичена релизная инженерия (`D.13a` `WI-1212` `3596dd3a`,
+> `D.13b` `WI-1213` `b4429718`, `D.13c` `WI-1214`): пагинация/refs в `version_check.rs`,
+> `channel_latest.rs`, `install.sh` и `Download.astro`; `UnavailableReason::NoNewPrivs` в
+> `desktop/os-auth/src/linux/pam.rs` + IPC-кодоген; `scripts/check-desktop-version-bump.sh` +
+> `lefthook.yml`; `scripts/check-desktop-release-binary.sh`; 3-OS `.github/workflows/release-desktop.yml`
+> в режиме `dry_run` до закрытия блоккеров; преамбула `CHANGELOG.md`, `CONTRIBUTING.md`,
+> `docs/operator-guide/desktop-app.md`, `docs/how-it-works/desktop-and-core.md` и `docs/status.md`.
+> **До публикации `desktop/v0.1.0` остаётся:** 1) закрыть 5 `planned`-веток `D.4b` в
+> `desktop/coverage.toml`; 2) настроить секреты подписи Apple/Windows и ключ `tauri-plugin-updater`;
+> 3) пройти 3-OS release walk и выпустить `desktop/v0.1.0`; 4) включить `check-desktop-version-bump.sh`
+> в `version-guards` в `.github/workflows/lint.yml` первым коммитом после выхода `desktop/v0.1.0`.
 
 ---
 

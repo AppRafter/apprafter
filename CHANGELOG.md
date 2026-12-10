@@ -24,6 +24,7 @@ line below.
 
 ```
  ## cli v0.2.75 — …                              a CLI-only release
+ ## desktop 0.1.0 — …                             a Desktop-only release
  ## platform-stack 0.2.77 / cli v0.2.74 — …      both moved
  ## platform-stack 0.2.69 / operator v0.2.49 — … no CLI change, so no CLI tag
 ```
@@ -31,11 +32,13 @@ line below.
 A CLI-only release carries no chart number because no chart was cut — the most common
 shape in this repository's history, not an edge case. The CLI is written with its `v`,
 identically to its git tag, which is what lets `release-cli.yml` find a release's notes
-by tag alone. Only two of the numbers are chosen by a human — the chart train and the
-CLI; the operator and cue-cmp versions cannot move without forcing a chart bump.
-`CLAUDE.md` § "Releases and version streams" holds the full map, and each chart
-release's record in `platform-stack/cue/compatibility.cue` carries its paired
-`operatorVersion` and change class.
+by tag alone. Desktop is written without a `v` (`desktop 0.1.0`) so `release-cli.yml`
+never treats a Desktop heading as a CLI release, while `.github/workflows/release-desktop.yml`
+matches `desktop <version>` for `desktop/v<version>` tags. Three of the numbers are chosen by
+a human — the chart train, the CLI, and Desktop (`desktop/src-tauri/Cargo.toml`); the
+operator and cue-cmp versions cannot move without forcing a chart bump. `CLAUDE.md` §
+"Releases and version streams" holds the full map, and each chart release's record in
+`platform-stack/cue/compatibility.cue` carries its paired `operatorVersion` and change class.
 
 Everything from before ATM is frozen in `docs/changelog/history.md` — 237 sections of
 already-shipped work, kept because `release-cli.yml` still reads it for tags cut before
