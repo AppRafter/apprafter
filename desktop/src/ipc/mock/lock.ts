@@ -19,6 +19,7 @@ import type { OpId } from '../generated/OpId';
 import type { PlanView } from '../generated/PlanView';
 import type { SecretsInfo } from '../generated/SecretsInfo';
 import type { SecretsMode } from '../generated/SecretsMode';
+import type { SlotView } from '../generated/SlotView';
 import type { UiError } from '../generated/UiError';
 import type { Handler, MockOps } from './ops';
 
@@ -28,6 +29,12 @@ export const MOCK_STORE_PASSWORD = 'correct horse battery staple';
 /** T24's first test vector (c1): the mock store's recovery key, and every new one the mock shows. */
 export const MOCK_RECOVERY_KEY =
   'APPRAFTER-RECOVERY-KEY-1\nQQQSY-QCYQ5-RQWZQ-FPG9S-CRGWP-UGPZY-SNZS2-3V9CC-RYDPK-8QARC-0SY3K-4UK';
+
+/** The mock store's lock password slot id (32 hex chars; D.4b-g1a). */
+export const MOCK_PASSWORD_SLOT_ID = '1a2b3c4d00112233445566778899aabb';
+
+/** The mock store's account-password slot id (32 hex chars; D.4b-g1a). */
+export const MOCK_OS_PASSWORD_SLOT_ID = '2a3b4c5d00112233445566778899aabb';
 
 /** The mock store's recovery slot id (32 hex chars; D.4b B80). */
 export const MOCK_RECOVERY_SLOT_ID = '3a4b5c6d00112233445566778899aabb';
@@ -114,6 +121,22 @@ export function mockLock(
       opId: opId as OpId,
     });
   const protectedNow = () => mode !== 'files' && !lost();
+  let mockSlots: SlotView[] = [
+    {
+      id: MOCK_PASSWORD_SLOT_ID,
+      kind: 'password',
+      label: 'lock password',
+      refused: null,
+      notes: [],
+    },
+    {
+      id: MOCK_RECOVERY_SLOT_ID,
+      kind: 'recovery_key',
+      label: 'recovery key',
+      refused: null,
+      notes: [],
+    },
+  ];
   const opens = (secret: unknown) =>
     typeof secret === 'string' &&
     (secret === MOCK_STORE_PASSWORD || canonical(secret) === canonical(MOCK_RECOVERY_KEY));
@@ -124,12 +147,11 @@ export function mockLock(
     // As Rust lists them (list_target_names): every name in the store, unreadable ones too, sorted.
     targets: [...names()],
     mode,
-    slots: protectedNow()
-      ? [
-          { id: null, kind: 'password', label: 'lock password', refused: null, notes: [] },
-          { id: null, kind: 'recovery_key', label: 'recovery key', refused: null, notes: [] },
-        ]
-      : [],
+    slots: !protectedNow()
+      ? []
+      : mode === 'locking' || mode === 'unlocking'
+        ? mockSlots.map((slot) => ({ ...slot, id: null, refused: null, notes: [] }))
+        : mockSlots,
     windowMinutes: 5,
     window: protectedNow() ? { status: 'app' } : { status: 'closed' },
     // What detect_limits reports on Linux (critic A finding 15): scope 0 is the limit (1 to 3 are
@@ -339,12 +361,84 @@ export function mockLock(
       );
       return { plan, needsKey: false };
     },
+    op_plan_slot_remove: (args) => {
+      const { given } = argsOf(args);
+      if (mode !== 'locked' || lost()) {
+        return Promise.reject(
+          uiError(
+            null,
+            `the target store at ${STORE} is not locked, so it has no ways in to change`,
+          ),
+        );
+      }
+      if (typeof given !== 'string' || given.trim() === '') {
+        return Promise.reject(uiError(null, 'choose a way in to remove'));
+      }
+      const match = mockSlots.find(
+        (slot) => slot.id === given || (slot.id?.startsWith(given) ?? false) || slot.kind === given,
+      );
+      if (match === undefined) {
+        return Promise.reject(uiError(null, `no way in matched "${given}"`));
+      }
+      if (match.kind === 'recovery_key') {
+        return Promise.reject(
+          uiError(null, 'a recovery key cannot be removed — New recovery key replaces it'),
+        );
+      }
+      if (mockSlots.filter((s) => s.id !== match.id && s.refused === null).length === 0) {
+        return Promise.reject(
+          uiError(null, 'removing that way in leaves nothing that opens this store here'),
+        );
+      }
+      return engine.registerPlan(
+        {
+          class: 'destructive',
+          title: `Remove ${match.label} (${match.id?.slice(0, 8) ?? match.kind})`,
+          changes: [
+            {
+              kind: 'Vault',
+              object: `${STORE}/vault`,
+              action: 'update',
+              detail: `remove ${match.label} (${match.id?.slice(0, 8) ?? ''})`,
+            },
+          ],
+          target: null,
+        },
+        {
+          end: () => {
+            mockSlots = mockSlots.filter((slot) => slot.id !== match.id);
+            const removed = {
+              id: match.id ?? MOCK_PASSWORD_SLOT_ID,
+              kind: match.kind,
+              label: match.label,
+            };
+            const remains = mockSlots
+              .filter((s): s is SlotView & { id: string } => s.id !== null)
+              .map((s) => ({ id: s.id, kind: s.kind, label: s.label }));
+            return {
+              result: {
+                store: STORE,
+                storeId: STORE_ID,
+                removed,
+                remains,
+                openedWith: {
+                  id: MOCK_RECOVERY_SLOT_ID,
+                  kind: 'recovery_key',
+                  label: 'recovery key',
+                },
+              },
+            };
+          },
+        },
+        'store_secret',
+      );
+    },
   };
 
   return {
     secrets: () => ({
       mode,
-      slots: protectedNow() || lost() ? ['password', 'recovery_key'] : [],
+      slots: protectedNow() || lost() ? mockSlots.map((slot) => slot.kind) : [],
       protected: protectedNow(),
       store: STORE,
       problem: lost() ? vaultMissing() : null,

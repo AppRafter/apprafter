@@ -164,6 +164,11 @@ describe('each function sends its command with camelCase arguments', () => {
       { password: 'a lock password', recovery: 'a key' },
     ],
     opPlanLockOff: [() => api.opPlanLockOff(), 'op_plan_lock_off', {}],
+    opPlanSlotRemove: [
+      () => api.opPlanSlotRemove('1a2b3c4d'),
+      'op_plan_slot_remove',
+      { given: '1a2b3c4d' },
+    ],
     clusterStatus: [
       () => api.clusterStatus('prod-eu', 7),
       'cluster_status',

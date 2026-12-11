@@ -1022,11 +1022,18 @@ impl Shell {
                 if now.protected {
                     let id = now.id.clone();
                     let vault_id = now.vault_id;
-                    self.lock
-                        .lock_unlocked_unless(LockReason::SecretsLocked, || {
-                            id.as_ref()
-                                .is_some_and(|id| self.vault.keep_only(id, vault_id))
-                        });
+                    self.lock.lock_unlocked_with(|| match id.as_ref() {
+                        Some(id) => match self.vault.keep_only(id, vault_id) {
+                            crate::vault_access::KeepOutcome::Kept => None,
+                            crate::vault_access::KeepOutcome::KeyChanged => {
+                                Some(LockReason::KeyChanged)
+                            }
+                            crate::vault_access::KeepOutcome::NoKey => {
+                                Some(LockReason::SecretsLocked)
+                            }
+                        },
+                        None => Some(LockReason::SecretsLocked),
+                    });
                 } else {
                     self.vault.drop_key();
                 }
@@ -1982,6 +1989,7 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         commands::op_recovery_key_saved,
         commands::op_plan_lock_finish,
         commands::op_plan_lock_off,
+        commands::op_plan_slot_remove,
         // D.5 live reads (WI-813): the page's own reads and their cancels.
         // WI-1053 adds the D.6 app list beside them, the same path; WI-1057
         // adds one exact registration's status (an optional workload pick),
@@ -4539,6 +4547,41 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(r.shell.lock.state().reason, Some(LockReason::SecretsLocked));
+    }
+
+    /// D.4b F16: when another process replaces the vault under the same `store_id` (a key
+    /// change), `recheck()` drops the held key and locks with `LockReason::KeyChanged`.
+    #[test]
+    fn recheck_locks_with_key_changed_when_vault_id_rotates() {
+        let dir_old = tempfile::tempdir().unwrap();
+        let store_old = locked_store(dir_old.path(), &[]);
+        let r = rig(unlocked_at_start(), Arc::new(NoAuthenticator));
+        let root = r.shell.context.config_root();
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::copy(
+            dir_old.path().join(super::STORE_FILE),
+            root.join(super::STORE_FILE),
+        )
+        .unwrap();
+        std::fs::copy(dir_old.path().join(VAULT_FILE), root.join(VAULT_FILE)).unwrap();
+        let opened = r
+            .shell
+            .vault
+            .open_typed(root, &store_old.store_id, secret(&store_old).into())
+            .unwrap();
+        r.shell.vault.keep(store_old.store_id.clone(), opened);
+        r.shell.recheck();
+        assert!(!r.shell.lock.state().locked);
+        assert!(r.shell.vault.holds(&store_old.store_id));
+
+        // Write a different vault (new vault_id) while keeping the same store_id in store.yaml.
+        let dir_new = tempfile::tempdir().unwrap();
+        let _store_new = locked_store(dir_new.path(), &[]);
+        std::fs::copy(dir_new.path().join(VAULT_FILE), root.join(VAULT_FILE)).unwrap();
+        r.shell.recheck();
+        assert!(r.shell.lock.state().locked);
+        assert_eq!(r.shell.lock.state().reason, Some(LockReason::KeyChanged));
+        assert!(!r.shell.vault.holds(&store_old.store_id));
     }
 
     /// The final verifier's finding 10: during a lock flow the re-read still follows

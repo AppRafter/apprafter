@@ -16,12 +16,13 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef } from 'react';
 import { PageHeader } from '../../components/PageHeader';
 import { uiErrorOf } from '../../ipc/api';
+import type { SlotView } from '../../ipc/generated/SlotView';
 import { useAppOverlay } from '../../shell/AppOverlays';
-import { useLockInfo } from '../../state/lockInfo';
+import { rereadLock, useLockInfo } from '../../state/lockInfo';
 import { type ProtectAction, SECURITY_SUB, SECURITY_TITLE } from '../../state/lockText';
 import { rereadAppInfo, usePlatform } from '../../state/platform';
 import { storeTargetNames, useTargetList } from '../../state/targets';
-import { LockFlow } from './LockFlow';
+import { LockFlow, RemoveSlotFlow } from './LockFlow';
 import { StoreProtection, StoreScope } from './StoreProtection';
 
 export function SecurityPage() {
@@ -37,6 +38,10 @@ export function SecurityPage() {
   }, []);
   const open = (action: ProtectAction) =>
     showApp((close) => <LockFlow action={action} onClose={close} />);
+  const openRemove = (slot: SlotView) =>
+    showApp((close) => (
+      <RemoveSlotFlow slot={slot} onDone={() => rereadLock(client)} onClose={close} />
+    ));
   return (
     <div className="page" ref={page}>
       <PageHeader title={SECURITY_TITLE} size={22} sub={SECURITY_SUB} />
@@ -50,10 +55,12 @@ export function SecurityPage() {
           os={info.os}
           mode={info.secrets.mode}
           protectedStore={info.secrets.protected}
+          onlyRecoveryHere={info.secrets.onlyRecoveryHere}
           problem={info.secrets.problem}
           info={report.data ?? null}
           error={report.isError ? uiErrorOf(report.error) : null}
           onAction={open}
+          onRemoveSlot={openRemove}
         />
       </div>
     </div>

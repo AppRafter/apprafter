@@ -152,6 +152,16 @@ impl AllowListEnv {
             None
         }
     }
+
+    /// Raw `APPRAFTER_SANDBOX` for `apprafter_os_slots::fence::admit` in every build (D.4b B82).
+    pub(crate) fn sandbox_for_os_slots(&self) -> Option<OsString> {
+        (self.lookup)(SANDBOX_ENV)
+    }
+
+    /// Whether `WSL_INTEROP` is present in the environment (D.4b B76).
+    pub(crate) fn wsl_interop(&self) -> bool {
+        (self.lookup)("WSL_INTEROP").is_some()
+    }
 }
 
 /// Whether `key` is on the allow-list for a view with `test_build`, on macOS or not. `PATH` is

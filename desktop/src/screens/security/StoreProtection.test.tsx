@@ -2,11 +2,12 @@
 // The store half of what was Settings › Lock (d4a-g Task 4's tests, moved with their code by
 // WI-476): where the secrets are and each state's way on, the notes, the slots, this computer.
 import { describe, expect, mock, test } from 'bun:test';
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { HolderHardening } from '../../ipc/generated/HolderHardening';
 import type { LockReport } from '../../ipc/generated/LockReport';
 import type { LockSectionInfo } from '../../ipc/generated/LockSectionInfo';
+import { LIMITS_TITLE } from '../../state/lockText';
 import { StoreProtection, type StoreProtectionProps, StoreScope } from './StoreProtection';
 
 const HARDENED: HolderHardening = {
@@ -95,9 +96,13 @@ describe('StoreProtection', () => {
     expect(
       screen.getByText('Terminals: each one unlocks on its own with apprafter unlock, for 5 min.'),
     ).toBeDefined();
-    expect(screen.getByText(/Lock password — refused by this build/)).toBeDefined();
+    expect(screen.getByText('Lock password')).toBeDefined();
+    expect(
+      screen.getByText(
+        'refused by this build: its key derivation is weaker than a release accepts',
+      ),
+    ).toBeDefined();
     expect(screen.getByText('Recovery key')).toBeDefined();
-    expect(screen.getByText('Changing them comes in a later version.')).toBeDefined();
     await user.click(screen.getByRole('button', { name: 'Stop protecting…' }));
     expect(onAction).toHaveBeenCalledWith('stop');
   });
@@ -119,7 +124,7 @@ describe('StoreProtection', () => {
       protectedStore: true,
       info: section(report(), { ...HARDENED, memoryLocked: false }),
     });
-    const lines = screen
+    const lines = within(screen.getByRole('list', { name: LIMITS_TITLE }))
       .getAllByRole('listitem')
       .map((li) => [li.getAttribute('data-tone'), li.textContent]);
     expect(lines.map(([tone]) => tone)).toEqual(['warn', 'neutral', 'neutral']);
@@ -137,7 +142,9 @@ describe('StoreProtection', () => {
         { ...HARDENED, memoryLocked: false },
       ),
     });
-    expect(screen.getAllByRole('listitem').length).toBeGreaterThan(0);
+    expect(
+      within(screen.getByRole('list', { name: LIMITS_TITLE })).getAllByRole('listitem').length,
+    ).toBeGreaterThan(0);
     expect(screen.queryByText(/While AppRafter is unlocked it holds/)).toBeNull();
     // No key held: its memory is not measured, so nothing is said of it (critic A finding 6).
     expect(screen.queryByText(/the key's memory may be paged to disk/)).toBeNull();
@@ -182,13 +189,15 @@ describe('StoreProtection', () => {
     expect(screen.getAllByText('the vault at ~/.config/apprafter/vault is missing')).toHaveLength(
       1,
     );
-    const lines = screen.getAllByRole('listitem').map((li) => li.textContent ?? '');
+    const lines = within(screen.getByRole('list', { name: LIMITS_TITLE }))
+      .getAllByRole('listitem')
+      .map((li) => li.textContent ?? '');
     expect(lines.some((text) => text.includes('AppRafter runs as an X11 program here'))).toBe(true);
     expect(lines.some((text) => text.includes('sets out to get past the lock'))).toBe(true);
     expect(screen.getByText(/The lock protects secrets at rest\./)).toBeDefined();
     // The terminals line and the slots come with a report: there is none.
     expect(screen.queryByText(/Terminals: each one unlocks on its own/)).toBeNull();
-    expect(screen.queryByText('Changing them comes in a later version.')).toBeNull();
+    expect(screen.queryByText('Opened by')).toBeNull();
   });
 
   test('a report still being read says so; one that failed shows its error, and Protect still works', async () => {

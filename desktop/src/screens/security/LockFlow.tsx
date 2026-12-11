@@ -10,13 +10,24 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { ErrorPanel } from '../../components/ErrorPanel';
 import { Modal } from '../../components/Modal';
+import { PlanConfirm } from '../../components/PlanConfirm';
 import { useToast } from '../../components/Toast';
 import * as api from '../../ipc/api';
 import { uiErrorOf } from '../../ipc/api';
 import type { PlanView } from '../../ipc/generated/PlanView';
+import type { SlotView } from '../../ipc/generated/SlotView';
 import { holdPlan } from '../../ipc/heldPlans';
 import { rereadLock } from '../../state/lockInfo';
-import { type ProtectAction, STOP_TITLE, stopOutcome, stoppedSummary } from '../../state/lockText';
+import {
+  type ProtectAction,
+  REMOVE_SLOT_KEEPS,
+  REMOVE_SLOT_TITLE,
+  removeSlotConfirmTitle,
+  STOP_TITLE,
+  slotRemovedSummary,
+  stopOutcome,
+  stoppedSummary,
+} from '../../state/lockText';
 import { usePlatform } from '../../state/platform';
 import { useScope } from '../../state/scope';
 import { useShownFailure } from '../../state/shownFailure';
@@ -135,6 +146,70 @@ function StopFlow({
       }}
       onClose={() => {
         // A run that failed shows why, in the dialog's place.
+        if (!failed.current) onClose();
+      }}
+    />
+  );
+}
+
+/** Remove one way to open secrets: destructive confirm with a fresh store secret (D.4b-g1a/b). */
+export function RemoveSlotFlow({
+  slot,
+  onDone,
+  onClose,
+}: {
+  readonly slot: SlotView;
+  readonly onDone: () => void;
+  readonly onClose: () => void;
+}) {
+  const scope = useScope();
+  const info = usePlatform();
+  const toast = useToast();
+  const [view, setView] = useState<PlanView | null>(null);
+  const [failure, showFailure] = useShownFailure();
+  const failed = useRef(false);
+  const asked = useRef(false);
+  const given = slot.id ?? slot.kind;
+  useEffect(() => {
+    if (asked.current) return;
+    asked.current = true;
+    api.opPlanSlotRemove(given).then(
+      (plan) => {
+        if (scope.gone()) {
+          api.opDiscard(plan.opId).catch((e: unknown) => console.error('op_discard failed:', e));
+          return;
+        }
+        holdPlan(scope, plan.opId);
+        setView(plan);
+      },
+      (reason: unknown) => showFailure(uiErrorOf(reason)),
+    );
+  }, [given, scope, showFailure]);
+  if (failure !== null) {
+    return (
+      <Modal title={REMOVE_SLOT_TITLE} width={520} onClose={onClose}>
+        <ErrorPanel error={failure.error} />
+      </Modal>
+    );
+  }
+  if (view === null) return null;
+  return (
+    <PlanConfirm
+      view={view}
+      title={removeSlotConfirmTitle(slot)}
+      body={<p className="lock-notes">{REMOVE_SLOT_KEEPS}</p>}
+      confirmLabel="Remove"
+      auth={info.auth}
+      onDone={(result) => {
+        toast({ message: slotRemovedSummary(result), end: 'done' });
+        onDone();
+      }}
+      onFailed={(error, change) => {
+        failed.current = true;
+        showFailure(error, change);
+        onDone();
+      }}
+      onClose={() => {
         if (!failed.current) onClose();
       }}
     />

@@ -13,6 +13,7 @@ import type { LockReport } from '../../ipc/generated/LockReport';
 import type { MachineLimit } from '../../ipc/generated/MachineLimit';
 import type { Os } from '../../ipc/generated/Os';
 import type { SecretsMode } from '../../ipc/generated/SecretsMode';
+import type { SlotView } from '../../ipc/generated/SlotView';
 import type { UiError } from '../../ipc/generated/UiError';
 import {
   ACTION_LABELS,
@@ -28,10 +29,6 @@ import {
   type ProtectAction,
   protectSub,
   READING,
-  SLOT_NAMES,
-  SLOT_REFUSALS,
-  SLOTS_LABEL,
-  SLOTS_LATER,
   storeLine,
   storeProblemOf,
   storeProblemSub,
@@ -39,6 +36,7 @@ import {
   unlockNote,
 } from '../../state/lockText';
 import { NOTIFICATION_PRIVACY } from '../../state/notifierCopy';
+import { OpenedBy } from './OpenedBy';
 
 /**
  * What lock_info answers (the IPC type `LockSectionInfo`, d4a-g Task 11): the report, this
@@ -66,8 +64,11 @@ export interface StoreProtectionProps {
    * lost vault; critic B finding 8), or other accounts can change the store (WI-475; WI-476):
    * said, with why and the fix, in place of the state line and its actions.
    */
+  /** True when only the recovery key opens this store on this computer (B76). */
+  readonly onlyRecoveryHere?: boolean;
   readonly problem: UiError | null;
   readonly onAction: (action: ProtectAction) => void;
+  readonly onRemoveSlot?: ((slot: SlotView) => void) | undefined;
 }
 
 export interface StoreScopeProps {
@@ -123,20 +124,11 @@ export function StoreProtection(p: StoreProtectionProps) {
         </div>
       )}
       {report !== null && p.mode !== 'files' && report.slots.length > 0 && (
-        <SettingRow
-          label={SLOTS_LABEL}
-          sub={
-            <span className="lock-slots">
-              {report.slots.map((slot) => (
-                <span key={`${slot.kind}:${slot.label}`}>
-                  {slot.refused === null
-                    ? SLOT_NAMES[slot.kind]
-                    : `${SLOT_NAMES[slot.kind]} — ${SLOT_REFUSALS[slot.refused]}`}
-                </span>
-              ))}
-              <span>{SLOTS_LATER}</span>
-            </span>
-          }
+        <OpenedBy
+          slots={report.slots}
+          mode={p.mode}
+          onlyRecoveryHere={p.onlyRecoveryHere ?? false}
+          onRemove={p.onRemoveSlot}
         />
       )}
 
@@ -179,7 +171,7 @@ function Limits({ info, holdsKey }: { info: LockInfoView; holdsKey: boolean }) {
   const hardening = hardeningLine(info.app, holdsKey);
   return (
     <div className="lock-notes">
-      <ul className="lock-limits">
+      <ul className="lock-limits" aria-label={LIMITS_TITLE}>
         {ordered.map((line) => (
           <li key={line.text} data-tone={line.warn ? 'warn' : 'neutral'}>
             {line.text}

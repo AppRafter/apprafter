@@ -48,6 +48,7 @@ export const COMMANDS = [
   'op_plan_lock_finish',
   'op_plan_lock_off',
   'op_plan_lock_on',
+  'op_plan_slot_remove',
   'op_plan_target_add',
   'op_plan_target_machine',
   'op_plan_target_remove',

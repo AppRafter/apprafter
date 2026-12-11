@@ -42,6 +42,8 @@ apprafter-core        = { workspace = true }
 apprafter-desktop-ipc = { path = "../ipc" }
 # Device-owner authentication through the OS, and its lock and sleep signals.
 apprafter-os-auth     = { path = "../os-auth" }
+# OS account-password & host facts for D.4b slots, fenced via APPRAFTER_SANDBOX.
+apprafter-os-slots    = { workspace = true }
 # `atomic_replace` for settings.json, the helper the CLI writes its own files with.
 cli-core              = { workspace = true }
 # The notifier's time bridge (WI-712): turns an explicitly injected epoch into `DateTime<Utc>`

@@ -216,6 +216,7 @@ dependencies = [
  "apprafter-core",
  "apprafter-desktop-ipc",
  "apprafter-os-auth",
+ "apprafter-os-slots",
  "arboard",
  "async-io",
  "block2",
@@ -293,6 +294,14 @@ dependencies = [
  "windows-future",
  "zbus",
  "zbus_polkit",
+ "zeroize",
+]
+
+[[package]]
+name = "apprafter-os-slots"
+version = "0.2.80"
+dependencies = [
+ "libc",
  "zeroize",
 ]
 

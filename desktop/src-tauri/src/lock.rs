@@ -664,12 +664,20 @@ impl LockMachine {
     /// nor locks the app that unlock just opened (the final verifier's finding 8). `keep`
     /// runs on a locked app too (it drops a key that is not the store's).
     pub fn lock_unlocked_unless(&self, reason: LockReason, keep: impl FnOnce() -> bool) {
+        self.lock_unlocked_with(|| (!keep()).then_some(reason));
+    }
+
+    /// Ask `decide` under the machine's lock: `None` keeps the app unlocked (and drops no
+    /// held key unnecessarily), `Some(reason)` locks an unlocked in-effect app with `reason`.
+    pub fn lock_unlocked_with(&self, decide: impl FnOnce() -> Option<LockReason>) {
         let info = self.auth.info();
         let mut inner = self.lock_inner();
-        let stays = keep();
-        if !stays && inner.reason.is_none() && in_effect(&inner.settings, &info, inner.protected) {
-            let now = self.clock.now_ms();
-            self.enter(&mut inner, &info, Some(reason), now);
+        let lock_with = decide();
+        if let Some(reason) = lock_with {
+            if inner.reason.is_none() && in_effect(&inner.settings, &info, inner.protected) {
+                let now = self.clock.now_ms();
+                self.enter(&mut inner, &info, Some(reason), now);
+            }
         }
     }
 

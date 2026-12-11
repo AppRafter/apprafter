@@ -514,6 +514,49 @@ pub fn plan_lock_off(shell: &Arc<Shell>) -> Result<LockOffPlan, DesktopError> {
     Ok(LockOffPlan { plan, needs_key })
 }
 
+/// Plan removing one way to open a locked store (Destructive; D.4b-g1b): its gesture is a
+/// fresh secret of the store (`StoreSecret`, B60), never the held key.
+pub fn plan_slot_remove(shell: &Arc<Shell>, given: String) -> Result<PlanView, DesktopError> {
+    let facts = crate::vault_access::slot_facts();
+    let plan = lock::plan_slot_remove(&shell.context, &given, &*facts)?;
+    let slot: OpenedSlot = Arc::default();
+    let secret: Arc<dyn SecretGesture> = Arc::new(StoreSecretGesture::new(
+        shell.vault.clone(),
+        shell.context.config_root().to_path_buf(),
+        plan.payload.store_id().clone(),
+        Some(slot.clone()),
+    ));
+    let parts = PlanParts {
+        changes: plan.changes.clone(),
+        ..PlanParts::new(
+            plan.class,
+            plan.title.clone(),
+            "remove this way to open secrets of",
+        )
+    };
+    let ctx = shell.context.clone();
+    let weak = Arc::downgrade(shell);
+    let exec: Executor = Box::new(move |reporter, cancel| {
+        let guard = weak.upgrade().map(|shell| shell.flow());
+        let opened = slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| {
+                CoreError::Cli(cli_core::CliError::Other(
+                    "slot remove plan missing confirmed opener slot".into(),
+                ))
+            })?;
+        let result = lock::execute_slot_remove(&ctx, plan, opened, reporter, cancel);
+        drop(guard);
+        if let Some(shell) = weak.upgrade() {
+            shell.recheck();
+        }
+        result.map(json_outcome)
+    });
+    Ok(shell.register_plan_with(parts, exec, Some(secret)))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -1313,5 +1356,26 @@ mod tests {
             matches!(e, DesktopError::PlanNotFound { op_id: OpId(7) }),
             "{e:?}"
         );
+    }
+
+    #[test]
+    fn slot_remove_plans_destructive_store_secret_and_refuses_recovery_key() {
+        let r = rig();
+        let on = plan_lock_on(&r.shell, SecretString::new(PASSWORD), None).unwrap();
+        let on_id = on.plan.op_id;
+        recovery_key_saved(&r.shell, on_id).unwrap();
+        confirm_recovery_key(&r.shell, on_id, SecretString::new(on.recovery_key.clone())).unwrap();
+        completed(run(&r.shell, &on.plan, None));
+
+        // Removing the recovery key itself is refused before confirmation.
+        assert!(plan_slot_remove(&r.shell, "recovery-key".into()).is_err());
+
+        // Removing the lock password plans Destructive + StoreSecret gesture and succeeds once confirmed.
+        let rm = plan_slot_remove(&r.shell, "password".into()).unwrap();
+        assert_eq!(rm.class, PlanClass::Destructive);
+        assert_eq!(rm.gesture, Gesture::StoreSecret);
+        let outcome = run(&r.shell, &rm, Some(&on.recovery_key));
+        let res = completed(outcome);
+        assert_eq!(res["removed"]["kind"], "password");
     }
 }

@@ -164,6 +164,7 @@ export const API_COMMANDS = [
   'op_recovery_key_saved',
   'op_plan_lock_finish',
   'op_plan_lock_off',
+  'op_plan_slot_remove',
   // D.5: live reads, node status, notifier and inbox (overview §4.12; WI-813).
   'cluster_status',
   'cluster_top',
@@ -548,6 +549,12 @@ export const opPlanLockFinish = (password: string, recovery: string) =>
  * `needsKey` whether it uses the shared age key (only for a cache).
  */
 export const opPlanLockOff = () => call<LockOffPlan>('op_plan_lock_off');
+
+/**
+ * Plan removing one way to open a locked store (Destructive; D.4b-g1b): its gesture is a fresh
+ * secret of the store (`StoreSecret`).
+ */
+export const opPlanSlotRemove = (given: string) => call<PlanView>('op_plan_slot_remove', { given });
 
 // D.5: live reads, node status, notifier and inbox (overview §4.12, §4.6). A live read names its
 // target and its own `readId`, and answers the read's `LiveRead` — a read that failed (an

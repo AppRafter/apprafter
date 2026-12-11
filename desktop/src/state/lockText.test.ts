@@ -225,6 +225,22 @@ describe("this computer's limits (rule 1)", () => {
       }),
       stopOutcome({ setAside: [1, { where: '/e/v' }, true, ['x']], orphans: 'malformed' }),
     ],
+    shortSlotId: () => [lockText.shortSlotId('1a2b3c4d00112233445566778899aabb')],
+    removeSlotConfirmTitle: () => [
+      lockText.removeSlotConfirmTitle({
+        id: '1a2b3c4d00112233445566778899aabb',
+        kind: 'os_password',
+        label: 'alex on box',
+        refused: null,
+        notes: [],
+      }),
+    ],
+    slotRemovedSummary: () => [
+      lockText.slotRemovedSummary({
+        removed: { id: '1a2b3c4d00112233445566778899aabb', label: 'alex on box' },
+      }),
+      lockText.slotRemovedSummary({}),
+    ],
     stoppedSummary: () => [
       stoppedSummary({
         notLocked: true,
@@ -588,5 +604,27 @@ describe('the Security page’s words (WI-476)', () => {
       'Locked: other accounts on this computer can change this target store.',
     );
     expect(storeProblemReason('lock_state')).toBe(STORE_PROBLEM_REASON);
+  });
+
+  test('D.4b Opened by slot notes, short id, and slot removal copy cover all variants cleanly', () => {
+    expect(lockText.shortSlotId('1a2b3c4d00112233445566778899aabb')).toBe('1a2b3c4d');
+    expect(Object.keys(lockText.SLOT_NOTE_LINES).sort()).toEqual([
+      'account_password_changed',
+      'account_password_offline',
+      'hello_key_missing',
+      'hello_other_computer',
+      'hello_prompt_unnamed',
+      'hello_software_key',
+      'machine_id_may_change',
+      'manages_store',
+      'no_machine_id',
+      'not_checked_here',
+      'os_password_other_computer',
+    ]);
+    for (const line of Object.values(lockText.SLOT_NOTE_LINES)) {
+      expect(line).not.toContain('OS password');
+    }
+    expect(lockText.KEY_CHANGED_REASON).toContain('key was changed elsewhere');
+    expect(lockText.ONLY_RECOVERY_HERE).toContain('only the recovery key');
   });
 });

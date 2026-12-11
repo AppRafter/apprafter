@@ -26,7 +26,12 @@ import { uiErrorOf } from '../ipc/api';
 import type { LockState } from '../ipc/generated/LockState';
 import { authPrompt, authRefusal, retryLine, useRetryCountdown } from '../state/auth';
 import { useLockActions } from '../state/lock';
-import { lockFooter, storeProblemOf, storeProblemReason } from '../state/lockText';
+import {
+  KEY_CHANGED_REASON,
+  lockFooter,
+  storeProblemOf,
+  storeProblemReason,
+} from '../state/lockText';
 import { notifierLockPolicyCopy } from '../state/notifierCopy';
 import { osName, usePlatform } from '../state/platform';
 import { StoreSecretForm } from './StoreSecretForm';
@@ -46,7 +51,7 @@ function reasonLine({ reason, autoLockMinutes: minutes }: LockState): string {
     case 'secrets_locked':
       return "Locked: this target store's secrets were locked from a terminal.";
     case 'key_changed':
-      return "Locked: this target store's key was changed elsewhere. Unlock with its current secret.";
+      return KEY_CHANGED_REASON;
     case 'manual':
     case null:
       return 'Locked.';

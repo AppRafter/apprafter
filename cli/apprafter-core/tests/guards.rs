@@ -4024,6 +4024,8 @@ const ADMIT_WRAPPERS: &[(&str, &str)] = &[
     // d4b-e1a: the CLI's glue — the process's backend through the fence; this crate's tests pass
     // the `OsSlots` they mean and never call it.
     ("cli/platform-cli/src/os_slots.rs", "admit_real"),
+    // d4b-g1b: the desktop's glue — the process's backend through the fence.
+    ("desktop/src-tauri/src/os_slots.rs", "admit_real"),
 ];
 
 /// G-OS5: one thing that builds a real backend in production code, and the one `(file,

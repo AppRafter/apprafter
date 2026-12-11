@@ -23,6 +23,7 @@ pub mod native_ui;
 pub mod notice_permission;
 pub mod notifier;
 pub mod ops;
+pub mod os_slots;
 pub mod protection;
 pub mod read_admission;
 pub mod read_commands;

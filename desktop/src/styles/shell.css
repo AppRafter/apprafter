@@ -804,6 +804,59 @@
   gap: 2px;
 }
 
+.lock-slots-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+}
+
+.lock-slot-row {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+
+.lock-slot-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.lock-slot-title {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--fs-13);
+}
+
+.lock-slot-label {
+  color: var(--fg-muted);
+}
+
+.lock-slot-id {
+  font-family: var(--mono);
+  font-size: var(--fs-12);
+  color: var(--fg-muted);
+}
+
+.lock-slot-refusal {
+  margin: 4px 0 0;
+  color: var(--warn);
+  font-size: var(--fs-12-5);
+}
+
+.lock-slot-notes {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  color: var(--fg-muted);
+  font-size: var(--fs-12-5);
+}
+
 .lock-limits-head {
   padding: 10px 0 4px;
   color: var(--fg);

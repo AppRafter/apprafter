@@ -89,6 +89,7 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
     op_recovery_key_saved: () => api.opRecoveryKeySaved(1),
     op_plan_lock_finish: () => api.opPlanLockFinish('a lock password', 'a key'),
     op_plan_lock_off: () => api.opPlanLockOff(),
+    op_plan_slot_remove: () => api.opPlanSlotRemove('password'),
     cluster_status: () => api.clusterStatus('prod-eu', 301),
     cluster_top: () => api.clusterTop('prod-eu', 302),
     platform_show: () => api.platformShow('prod-eu', 303),

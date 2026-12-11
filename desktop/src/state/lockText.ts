@@ -20,7 +20,9 @@ import { RECOMMENDED_PASSWORD_CHARS } from '../ipc/generated/lock';
 import type { MachineLimit } from '../ipc/generated/MachineLimit';
 import type { Os } from '../ipc/generated/Os';
 import type { SecretsMode } from '../ipc/generated/SecretsMode';
+import type { SlotNote } from '../ipc/generated/SlotNote';
 import type { SlotRefusalView } from '../ipc/generated/SlotRefusalView';
+import type { SlotView } from '../ipc/generated/SlotView';
 import type { JsonValue } from '../ipc/generated/serde_json/JsonValue';
 import type { UiError } from '../ipc/generated/UiError';
 
@@ -96,6 +98,8 @@ export function terminalsLine(minutes: number): string {
 
 /** D9: the slots, read-only in D.4a. */
 export const SLOTS_LABEL = 'Opened by';
+export const ONLY_RECOVERY_HERE =
+  'On this computer only the recovery key opens this store: none of its other ways in opens here.';
 export const SLOT_NAMES: Record<LockSlotKind, string> = {
   password: 'Lock password',
   recovery_key: 'Recovery key',
@@ -111,7 +115,53 @@ export const SLOT_REFUSALS: Record<SlotRefusalView, string> = {
   newer_kind: 'made by a newer AppRafter: this one cannot open it',
   second_of_kind: 'a second one of its kind, never tried: the vault header was damaged or forged',
 };
-export const SLOTS_LATER = 'Changing them comes in a later version.';
+export const SLOT_NOTE_LINES: Record<SlotNote['kind'], string> = {
+  account_password_offline:
+    'Opens only on the computer that added it. Anyone with a copy of the vault and that computer id can test guesses offline.',
+  account_password_changed:
+    'Your account password changed after this way in was added: add it again if the old password still opens the vault.',
+  os_password_other_computer:
+    'Added on another computer (or before this computer id changed): not tried here.',
+  no_machine_id:
+    'This computer has no machine id, so an account password cannot open this store here.',
+  manages_store: 'Whoever opens the store with this way in can also change how secrets open.',
+  hello_prompt_unnamed: 'The Windows Hello prompt does not name AppRafter when it asks.',
+  hello_other_computer: 'Added on another computer: not tried here.',
+  hello_key_missing: 'This computer key for Windows Hello is missing.',
+  hello_software_key: 'Kept in software on this computer rather than in a TPM.',
+  not_checked_here: 'Not checked on this computer because this build runs under a sandbox.',
+  machine_id_may_change:
+    'This computer looks like a container or WSL: its machine id may change if it is rebuilt, leaving only a lock password or recovery key able to open the store.',
+};
+export const KEY_CHANGED_REASON =
+  "Locked: this target store's key was changed elsewhere. Unlock with its current secret.";
+export const REMOVE_SLOT_TITLE = 'Remove way to open secrets';
+export const REMOVE_SLOT_KEEPS =
+  'Removing a way in never changes the vault data key or the store key: copies of the vault made before this still open with that secret. Replace keys if you think a secret leaked.';
+
+export function shortSlotId(id: string): string {
+  return id.slice(0, 8);
+}
+
+export function removeSlotConfirmTitle(slot: SlotView): string {
+  const name = SLOT_NAMES[slot.kind];
+  const short = slot.id === null ? '' : ` (${shortSlotId(slot.id)})`;
+  return `Remove ${name}${short}`;
+}
+
+export function slotRemovedSummary(result: JsonValue): string {
+  const obj = typeof result === 'object' && result !== null && !Array.isArray(result) ? result : {};
+  const removed =
+    'removed' in obj && typeof obj.removed === 'object' && obj.removed !== null
+      ? (obj.removed as Record<string, unknown>)
+      : {};
+  const label = typeof removed.label === 'string' && removed.label !== '' ? removed.label : null;
+  const id = typeof removed.id === 'string' && removed.id !== '' ? shortSlotId(removed.id) : null;
+  if (label !== null && id !== null) {
+    return `Removed ${label} (${id}). Its secrets still keep the same vault key.`;
+  }
+  return 'Removed that way in. Secrets still keep the same vault key.';
+}
 
 /** One limit as the app states it: a warning or a fact. */
 export interface LimitText {

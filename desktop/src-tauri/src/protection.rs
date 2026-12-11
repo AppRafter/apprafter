@@ -23,11 +23,11 @@
 use std::io;
 use std::path::Path;
 
-use apprafter_core::lock::{probe_key_change_state, KeyChangeState};
+use apprafter_core::lock::{probe_key_change_state, prompt_slots, KeyChangeState};
 use apprafter_core::secrets::{
     read_store_file, vault_id_on_disk, LockSlotKind, SecretsMode, StoreId,
 };
-use apprafter_core::vault::{VaultId, VAULT_FILE};
+use apprafter_core::vault::{KdfPolicy, VaultId, VAULT_FILE};
 use apprafter_core::{CoreError, UiError};
 use apprafter_desktop_ipc::SecretsInfo;
 use cli_core::{store_privacy, CliError, TargetStorePaths, VaultProblem};
@@ -55,6 +55,8 @@ pub struct Protection {
     pub id: Option<StoreId>,
     /// The vault's own generation id state (D.4b F16).
     pub vault_id: VaultHeaderId,
+    /// True while only the recovery key can open this store on this computer (D.4b B76).
+    pub only_recovery_here: bool,
     /// True while `mode` is `rotating` and another AppRafter process holds the store write lock.
     pub rotation_running: bool,
     /// The root, home-abbreviated.
@@ -86,6 +88,7 @@ impl Protection {
                 protected: false,
                 id: None,
                 vault_id: VaultHeaderId::Absent,
+                only_recovery_here: false,
                 rotation_running: false,
                 store,
                 problem: None,
@@ -131,12 +134,24 @@ impl Protection {
                 } else {
                     false
                 };
+                let only_recovery_here =
+                    if file.secrets == SecretsMode::Locked && vault && problem.is_none() {
+                        id.as_ref().is_some_and(|store_id| {
+                            let facts = crate::vault_access::slot_facts();
+                            prompt_slots(root, store_id, KdfPolicy::active(), &*facts)
+                                .map(|ps| ps.only_the_recovery_key_here())
+                                .unwrap_or(false)
+                        })
+                    } else {
+                        false
+                    };
                 Protection {
                     mode: file.secrets,
                     slots: file.slots.iter().map(|s| s.kind).collect(),
                     protected: id.is_some(),
                     id,
                     vault_id,
+                    only_recovery_here,
                     rotation_running,
                     store,
                     problem,
@@ -150,6 +165,7 @@ impl Protection {
                     protected: true,
                     id: None,
                     vault_id: VaultHeaderId::Absent,
+                    only_recovery_here: false,
                     rotation_running: false,
                     store,
                     problem: Some(UiError::from(&CoreError::from(e))),
@@ -167,7 +183,7 @@ impl Protection {
             store: self.store.clone(),
             problem: self.problem.clone(),
             hello_here: false,
-            only_recovery_here: false,
+            only_recovery_here: self.only_recovery_here,
             rotation_running: self.rotation_running,
         }
     }

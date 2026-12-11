@@ -593,6 +593,19 @@ pub async fn op_plan_lock_off(shell: ShellState<'_>) -> Result<LockOffPlan, UiEr
     on_shell(&shell, lock_ops::plan_lock_off).await
 }
 
+/// Plan removing one way to open the store (Destructive; D.4b-g1b): its gesture is a fresh
+/// secret of the store (`StoreSecret`), given to `op_execute` as `password`.
+#[tauri::command]
+pub async fn op_plan_slot_remove(
+    shell: ShellState<'_>,
+    given: String,
+) -> Result<PlanView, UiError> {
+    on_shell(&shell, move |shell| {
+        lock_ops::plan_slot_remove(shell, given)
+    })
+    .await
+}
+
 // D.5 live reads (overview §4.12). The page's ownership was reserved at dispatch
 // (app.rs, before the async command could be polled); each read claims it, joins the
 // shell's ONE registry as the page's foreground interest, and waits on the blocking

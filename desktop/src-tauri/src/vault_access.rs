@@ -44,7 +44,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak};
 use std::time::Duration;
 
-use apprafter_core::lock::{self, OpenedVault, SlotFacts, SlotOpened, UnknownFacts};
+use apprafter_core::lock::{self, OpenedVault, SlotFacts, SlotOpened};
 use apprafter_core::secrets::{
     KeySession, LockSlotKind, StoreId, VaultAccess, VaultRequest, VaultSession,
 };
@@ -58,11 +58,22 @@ use crate::errors::{DesktopError, Refusal};
 use crate::harden;
 use crate::ops::{Clock, SecretGesture};
 
-/// What this computer tells the lock (D.4b B30): every fact unknown until d4b-g1b answers
-/// them over `apprafter-os-slots` — so a typed secret tries the lock-password slot only, as
-/// before (B81).
+/// What this computer tells the lock (D.4b B30, B82): the process's `apprafter-os-slots`
+/// backend admitted through `fence::admit` (absent in unit tests or under an untrusted
+/// `APPRAFTER_SANDBOX`).
 pub fn slot_facts() -> Arc<dyn SlotFacts> {
-    Arc::new(UnknownFacts)
+    crate::os_slots::process()
+}
+
+/// Outcome of re-checking the held key against the store on disk (D.4b F16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepOutcome {
+    /// Held key still matches the store and its current vault generation (or header is unreadable).
+    Kept,
+    /// Same `store_id`, but a key change minted a new `vault_id`: held key dropped.
+    KeyChanged,
+    /// No key was held, or the store changed / is no longer protected: held key dropped.
+    NoKey,
 }
 
 /// How far `forget` has moved on: a key opened before a lock is not kept after it.
@@ -135,6 +146,8 @@ struct Shared {
     /// O4 between ticks (Task 15: the lock machine's `check_sleep`): asked before every
     /// session's use, holding nothing of this access's.
     before_use: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// What a read that finds no key (or a stale vault key) calls, once locks are released.
+    on_missing: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// The desktop's `VaultAccess` (module docs).
@@ -146,7 +159,6 @@ pub struct DesktopVaultAccess {
     shared: Arc<Shared>,
     gate: VaultGate,
     pager: Arc<dyn Pager>,
-    on_missing: OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// Tests: every ask of the core's (T-lazy-3).
     #[cfg(test)]
     pub(crate) asks: std::sync::atomic::AtomicUsize,
@@ -170,7 +182,6 @@ impl DesktopVaultAccess {
             shared: Arc::default(),
             gate: VaultGate::new(clock),
             pager,
-            on_missing: OnceLock::new(),
             #[cfg(test)]
             asks: std::sync::atomic::AtomicUsize::new(0),
             may_wait: OnceLock::new(),
@@ -187,7 +198,7 @@ impl DesktopVaultAccess {
     /// What a read that finds no key calls, once this access's lock is released: the shell's
     /// re-read of the store. Set once, by the shell; a second call changes nothing.
     pub fn on_missing(&self, hook: impl Fn() + Send + Sync + 'static) {
-        let _ = self.on_missing.set(Box::new(hook));
+        let _ = self.shared.on_missing.set(Box::new(hook));
     }
 
     /// What every session asks before each use, and every new session before it is made: the
@@ -244,24 +255,38 @@ impl DesktopVaultAccess {
         &self,
         store_id: &StoreId,
         vault_id: crate::protection::VaultHeaderId,
-    ) -> bool {
+    ) -> KeepOutcome {
         let mut held = self.lock();
-        let keep = held.as_ref().is_some_and(|k| {
-            &k.store_id == store_id
-                && match vault_id {
-                    crate::protection::VaultHeaderId::Known(v) => k.vault_id == v,
-                    crate::protection::VaultHeaderId::Unreadable => true,
-                    crate::protection::VaultHeaderId::Absent => false,
+        let Some(current) = held.as_ref() else {
+            return KeepOutcome::NoKey;
+        };
+        if &current.store_id != store_id {
+            if let Some(old) = held.take() {
+                self.shared.epoch.fetch_add(1, SeqCst);
+                self.release(old);
+            }
+            return KeepOutcome::NoKey;
+        }
+        match vault_id {
+            crate::protection::VaultHeaderId::Known(v) if current.vault_id == v => {
+                KeepOutcome::Kept
+            }
+            crate::protection::VaultHeaderId::Unreadable => KeepOutcome::Kept,
+            crate::protection::VaultHeaderId::Known(_) => {
+                if let Some(old) = held.take() {
+                    self.shared.epoch.fetch_add(1, SeqCst);
+                    self.release(old);
                 }
-        });
-        if keep {
-            return true;
+                KeepOutcome::KeyChanged
+            }
+            crate::protection::VaultHeaderId::Absent => {
+                if let Some(old) = held.take() {
+                    self.shared.epoch.fetch_add(1, SeqCst);
+                    self.release(old);
+                }
+                KeepOutcome::NoKey
+            }
         }
-        if let Some(old) = held.take() {
-            self.shared.epoch.fetch_add(1, SeqCst);
-            self.release(old);
-        }
-        false
     }
 
     /// The shell's re-read found the store changed or no longer protected: the key held goes,
@@ -349,7 +374,7 @@ impl DesktopVaultAccess {
 
     /// No key for `req`'s store: the shell hears of it, holding nothing of ours.
     fn missing(&self, req: &VaultRequest<'_>) -> cli_core::CliError {
-        if let Some(hook) = self.on_missing.get() {
+        if let Some(hook) = self.shared.on_missing.get() {
             hook();
         }
         store_locked(req.store_root)
@@ -586,11 +611,23 @@ impl EpochSession {
         }
         Ok(KeySession::new(key, self.vault_id, self.root.clone()))
     }
+
+    fn map_stale<T>(&self, res: cli_core::Result<T>) -> cli_core::Result<T> {
+        match res {
+            Err(cli_core::CliError::StoreChanged { .. }) => {
+                if let Some(hook) = self.shared.on_missing.get() {
+                    hook();
+                }
+                Err(store_locked(&self.root))
+            }
+            other => other,
+        }
+    }
 }
 
 impl VaultSession for EpochSession {
     fn hetzner_token(&self, vault: &[u8], target: &str) -> cli_core::Result<Option<SecretString>> {
-        self.current()?.hetzner_token(vault, target)
+        self.map_stale(self.current()?.hetzner_token(vault, target))
     }
 
     fn open_cache(
@@ -600,11 +637,11 @@ impl VaultSession for EpochSession {
         target: &str,
         armored: &str,
     ) -> cli_core::Result<Zeroizing<String>> {
-        self.current()?.open_cache(vault, secret, target, armored)
+        self.map_stale(self.current()?.open_cache(vault, secret, target, armored))
     }
 
     fn recipient(&self, vault: &[u8]) -> cli_core::Result<Recipient> {
-        self.current()?.recipient(vault)
+        self.map_stale(self.current()?.recipient(vault))
     }
 }
 
@@ -1175,13 +1212,14 @@ mod tests {
         let id = store.store_id.clone();
         let vid = crate::protection::VaultHeaderId::Known(store.vault_id);
         let before = a.epoch();
-        assert!(!a.keep_only(&id, vid));
+        assert_eq!(a.keep_only(&id, vid), super::KeepOutcome::NoKey);
         assert_eq!(a.epoch(), before, "nothing held, nothing moved");
         let opened = a.open_typed(dir.path(), &id, key(&store)).unwrap();
         a.keep(id.clone(), opened);
-        assert!(a.keep_only(&id, vid) && a.holds(&id));
+        assert_eq!(a.keep_only(&id, vid), super::KeepOutcome::Kept);
+        assert!(a.holds(&id));
         assert_eq!(a.epoch(), before);
-        assert!(!a.keep_only(&other_id(), vid));
+        assert_eq!(a.keep_only(&other_id(), vid), super::KeepOutcome::NoKey);
         assert!(!a.holds(&id) && a.epoch() != before);
     }
 
@@ -1199,17 +1237,26 @@ mod tests {
         let before = a.epoch();
         let rotated = apprafter_core::vault::VaultId([0xff; 16]);
         assert_ne!(rotated, store.vault_id);
-        assert!(!a.keep_only(&id, crate::protection::VaultHeaderId::Known(rotated)));
+        assert_eq!(
+            a.keep_only(&id, crate::protection::VaultHeaderId::Known(rotated)),
+            super::KeepOutcome::KeyChanged
+        );
         assert!(!a.holds(&id));
         assert_ne!(a.epoch(), before);
         let second = a.open_typed(dir.path(), &id, key(&store)).unwrap();
         a.keep(id.clone(), second);
         let before_unreadable = a.epoch();
-        assert!(a.keep_only(&id, crate::protection::VaultHeaderId::Unreadable));
+        assert_eq!(
+            a.keep_only(&id, crate::protection::VaultHeaderId::Unreadable),
+            super::KeepOutcome::Kept
+        );
         assert!(a.holds(&id));
         assert_eq!(a.epoch(), before_unreadable);
         let before_missing = a.epoch();
-        assert!(!a.keep_only(&id, crate::protection::VaultHeaderId::Absent));
+        assert_eq!(
+            a.keep_only(&id, crate::protection::VaultHeaderId::Absent),
+            super::KeepOutcome::NoKey
+        );
         assert!(!a.holds(&id));
         assert_ne!(a.epoch(), before_missing);
     }
@@ -1284,5 +1331,38 @@ mod tests {
         unlocked.store(false, SeqCst);
         let e = a.keep_waiting(root).unwrap_err();
         assert!(matches!(e, cli_core::CliError::StoreLocked { .. }), "{e:?}");
+    }
+
+    /// D.4b F16: a `VaultSession` holding a stale vault generation maps `StoreChanged` from a
+    /// freshly rotated vault on disk to `StoreLocked` and fires `on_missing` for the shell.
+    #[test]
+    fn epoch_session_maps_store_changed_to_store_locked_and_notifies() {
+        let dir_old = tempfile::tempdir().unwrap();
+        let store_old = locked_store(dir_old.path(), &[]);
+        let dir_new = tempfile::tempdir().unwrap();
+        let _store_new = locked_store(dir_new.path(), &[]);
+        let (_, a) = access();
+        let missing_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let missing_calls = missing_calls.clone();
+            a.on_missing(move || {
+                missing_calls.fetch_add(1, SeqCst);
+            });
+        }
+        let opened = a
+            .open_typed(dir_old.path(), &store_old.store_id, key(&store_old))
+            .unwrap();
+        a.keep(store_old.store_id.clone(), opened);
+        let session = a
+            .session(&req(dir_old.path(), &store_old.store_id))
+            .unwrap();
+        let new_vault_bytes =
+            std::fs::read(dir_new.path().join(apprafter_core::vault::VAULT_FILE)).unwrap();
+        let err = session.recipient(&new_vault_bytes).unwrap_err();
+        assert!(
+            matches!(err, cli_core::CliError::StoreLocked { .. }),
+            "{err:?}"
+        );
+        assert_eq!(missing_calls.load(SeqCst), 1);
     }
 }

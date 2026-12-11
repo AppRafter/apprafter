@@ -133,6 +133,8 @@
     "allow-op-plan-lock-finish",
     // Stop protecting (Destructive: the store's secret is its gesture).
     "allow-op-plan-lock-off",
+    // Remove one way to open secrets (Destructive: a fresh store secret is its gesture; D.4b-g1b).
+    "allow-op-plan-slot-remove",
     // D.5 live reads (overview §4.12). None is answered while locked.
     // The read screens' own status/top/platform reads, each owned by its ReadId.
     "allow-cluster-status",
