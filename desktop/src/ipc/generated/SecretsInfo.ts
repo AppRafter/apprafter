@@ -32,6 +32,19 @@ store: string,
  * in place of either, a folder of the store another account owns or can write
  * (`store_not_private`, WI-475; WI-476): the core then uses and writes none of its
  * secrets, and the rest of this report stays as read. Never shown as "encrypted". `None`
+ * never shown as "encrypted". `None`
  * otherwise, an interrupted run included.
  */
-problem: UiError | null, };
+problem: UiError | null, 
+/**
+ * A Windows Hello slot on this computer can open it (`false` until d4b-w3).
+ */
+helloHere: boolean, 
+/**
+ * Only the recovery key opens this store on this computer (`false` until d4b-g1b).
+ */
+onlyRecoveryHere: boolean, 
+/**
+ * `true` while `mode` is `rotating` and another AppRafter process holds the store write lock.
+ */
+rotationRunning: boolean, };

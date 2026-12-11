@@ -45,8 +45,15 @@ pub struct SecretsInfo {
     /// in place of either, a folder of the store another account owns or can write
     /// (`store_not_private`, WI-475; WI-476): the core then uses and writes none of its
     /// secrets, and the rest of this report stays as read. Never shown as "encrypted". `None`
+    /// never shown as "encrypted". `None`
     /// otherwise, an interrupted run included.
     pub problem: Option<UiError>,
+    /// A Windows Hello slot on this computer can open it (`false` until d4b-w3).
+    pub hello_here: bool,
+    /// Only the recovery key opens this store on this computer (`false` until d4b-g1b).
+    pub only_recovery_here: bool,
+    /// `true` while `mode` is `rotating` and another AppRafter process holds the store write lock.
+    pub rotation_running: bool,
 }
 
 /// Which of the OS session's signals the app hears, so `lockOnSleep` has something to follow:
@@ -106,6 +113,9 @@ mod tests {
                 protected: false,
                 store: "~/.config/apprafter".into(),
                 problem: None,
+                hello_here: false,
+                only_recovery_here: false,
+                rotation_running: false,
             },
             account: "rem".into(),
             host: "box".into(),
@@ -125,7 +135,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&info).unwrap(),
-            r#"{"os":"linux","desktopVersion":"0.1.0","coreVersion":"0.2.80","secrets":{"mode":"files","slots":[],"protected":false,"store":"~/.config/apprafter","problem":null},"account":"rem","host":"box","auth":{"available":false,"method":null,"unavailable":"no_backend","biometricsChoice":false,"passwordField":false},"sessionEvents":{"lock":true,"sleep":false},"testBuild":false,"settingsNotice":null}"#
+            r#"{"os":"linux","desktopVersion":"0.1.0","coreVersion":"0.2.80","secrets":{"mode":"files","slots":[],"protected":false,"store":"~/.config/apprafter","problem":null,"helloHere":false,"onlyRecoveryHere":false,"rotationRunning":false},"account":"rem","host":"box","auth":{"available":false,"method":null,"unavailable":"no_backend","biometricsChoice":false,"passwordField":false},"sessionEvents":{"lock":true,"sleep":false},"testBuild":false,"settingsNotice":null}"#
         );
     }
 
@@ -146,9 +156,12 @@ mod tests {
                 protected: true,
                 store: "~/s".into(),
                 problem: None,
+                hello_here: true,
+                only_recovery_here: false,
+                rotation_running: true,
             })
             .unwrap(),
-            serde_json::json!({"mode": "locked", "slots": ["password", "recovery_key"], "protected": true, "store": "~/s", "problem": null})
+            serde_json::json!({"mode": "locked", "slots": ["password", "recovery_key"], "protected": true, "store": "~/s", "problem": null, "helloHere": true, "onlyRecoveryHere": false, "rotationRunning": true})
         );
     }
 }

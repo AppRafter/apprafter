@@ -211,6 +211,7 @@ pub trait HelloKeys: Send + Sync + fmt::Debug {
 /// What became of this computer's key of one Windows Hello slot (D.4b B25): `lock off`
 /// lists each.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(
     tag = "kind",
     rename_all = "snake_case",

@@ -229,6 +229,7 @@ impl LockedOff {
 /// What `lock off` did with this computer's key of one Windows Hello slot (D.4b B25).
 /// `Serialize` with `LockedOff`; its TypeScript export is d4b-c4's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct HelloKeyGone {
     /// The slot's id, 32 hex characters (surfaces show the first 8).

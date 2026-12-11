@@ -36,6 +36,9 @@ const INFO: AppInfo = {
     protected: false,
     store: '~/.config/apprafter',
     problem: null,
+    helloHere: false,
+    onlyRecoveryHere: false,
+    rotationRunning: false,
   },
   account: 'alex',
   host: 'workstation',
@@ -231,6 +234,9 @@ describe('Shell', () => {
         protected: true,
         store: '~/.config/apprafter',
         problem: null,
+        helloHere: false,
+        onlyRecoveryHere: false,
+        rotationRunning: false,
       },
     });
     expect(screen.getByText(NO_AUTH_PROTECTED_NOTICE)).toBeDefined();

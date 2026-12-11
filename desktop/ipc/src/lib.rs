@@ -30,6 +30,7 @@ mod platform_ops;
 mod quit;
 mod reads;
 mod settings;
+mod slots;
 mod standalone_scaffold;
 mod targets;
 mod tray;
@@ -78,7 +79,10 @@ pub use lifecycle::{
     LifecycleKubeconfigForm, LifecycleKubeconfigOutcome, LifecycleOpenArgocdForm, LifecycleUpForm,
     LifecycleUpPrepared, NodePrepForm, NodePrepPrepared, TargetAccessForm,
 };
-pub use lock::{LockOffPlan, LockOnPlan, LockReason, LockSectionInfo, LockState, LOCK_CHANGED};
+pub use lock::{
+    LockOffPlan, LockOnPlan, LockOnWayArg, LockOnWays, LockReason, LockSectionInfo, LockState,
+    LOCK_CHANGED,
+};
 pub use migration_approve::{MigrationApproveForm, MigrationApprovePrepared};
 pub use migration_reject::{MigrationRejectForm, MigrationRejectPrepared};
 pub use networking::{
@@ -108,6 +112,9 @@ pub use reads::{
     AddSourceManifest, AddSourceRead, LiveRead, ManifestReadUnavailable, NodeStatusOutcome, ReadId,
 };
 pub use settings::{AutoLock, Refresh, Settings, Theme};
+pub use slots::{
+    NewRecoveryKeyView, RotateAgain, RotateAnswered, RotatePlan, RotateQuestionView, SlotAddPlan,
+};
 pub use standalone_scaffold::{
     HeldStandaloneScaffold, StandaloneScaffoldArgs, StandaloneScaffoldIntent,
     StandaloneScaffoldPlanned, StandaloneScaffoldRefusal,

@@ -115,6 +115,7 @@ impl FinishRotatePayload {
 /// store went back as it was; `already_finished` writes nothing — another finisher
 /// completed the change after this one planned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum FinishWhat {
     Finished,
@@ -129,6 +130,7 @@ pub enum FinishWhat {
 /// What a finish of an interrupted key change did. `Serialize` for the desktop's flow (its
 /// TypeScript export is d4b-c4's); the CLI words it (d4b-e2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct KeyChangeFinished {
     pub store: String,

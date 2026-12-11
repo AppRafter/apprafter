@@ -230,6 +230,18 @@ pub fn plan_lock_on(
             ))
         }
     }
+    let recovery_slot_id = plan
+        .payload
+        .recovery_slot_id()
+        .ok_or_else(|| {
+            refused(
+                "Protect's plan has no recovery slot id",
+                "Start Protect again.",
+            )
+        })?
+        .to_string();
+    let way = plan.payload.way().unwrap_or(lock::LockOnWay::LockPassword);
+    let fallback = plan.payload.fallback();
     // D.4b B56: the lock password checked as the first slot, and the recovery key drawn
     // only then — the same two steps Protect has always taken (until d4b-g2b's ways).
     let step = lock::first_slot(&mut plan, lock::FirstSecret::LockPassword(password))?;
@@ -244,6 +256,7 @@ pub fn plan_lock_on(
             ));
         }
     };
+    let advice = first.advice();
     let shown = key.to_display();
     let new_key = NewKey::new(key);
     let epoch = shell.vault.epoch();
@@ -284,6 +297,10 @@ pub fn plan_lock_on(
     Ok(LockOnPlan {
         plan: view,
         recovery_key: shown.expose().to_string(),
+        recovery_slot_id,
+        way,
+        fallback,
+        advice,
     })
 }
 

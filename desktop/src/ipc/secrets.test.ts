@@ -17,18 +17,26 @@ const SECRET_FIELD =
   /["']?[A-Za-z0-9_]*(?:token|password|secret)[A-Za-z0-9_]*["']?\??\s*:\s*[^,;}\n]*\bstring\b/i;
 /**
  * A property named for a recovery key whose type has a `string` in it (D.4a T79). Kept apart from
- * SECRET_FIELD: one generated type carries the new recovery key to the page on purpose, once
- * (`LockOnPlan`), and the test below holds it the only one.
+ * SECRET_FIELD: a new recovery key reaches the page on purpose, once, in the generated types the
+ * test below lists, and every field the rule matches there is listed too — so a new one fails it.
  */
 const RECOVERY_FIELD = /["']?[A-Za-z0-9_]*recovery[A-Za-z0-9_]*["']?\??\s*:\s*[^,;}\n]*\bstring\b/i;
 
+/** Every match of `rule` in `text`, in order (a global copy of the rule). */
+function matchesIn(text: string, rule: RegExp): string[] {
+  const every = new RegExp(rule.source, rule.flags.includes('g') ? rule.flags : `${rule.flags}g`);
+  return [...text.matchAll(every)].map((m) => m[0]);
+}
+
+/** `file: match` for every match of `rule` in the files `pattern` names under `dir`, sorted. */
 async function hits(dir: string, pattern: string, rule: RegExp): Promise<string[]> {
   const found: string[] = [];
   for await (const file of new Bun.Glob(pattern).scan({ cwd: dir })) {
-    const match = (await Bun.file(join(dir, file)).text()).match(rule);
-    if (match !== null) found.push(`${file}: ${match[0]}`);
+    for (const match of matchesIn(await Bun.file(join(dir, file)).text(), rule)) {
+      found.push(`${file}: ${match}`);
+    }
   }
-  return found;
+  return found.sort();
 }
 
 /** EVERY match of `rule` (as a global, case-form-preserving scan) in every file
@@ -64,6 +72,11 @@ test('the rules see what they look for', () => {
     expect(leak).toMatch(RECOVERY_FIELD);
   }
   expect('recoveryKeyShape: boolean,').not.toMatch(RECOVERY_FIELD);
+  // Every match in a file counts, not only the first (D.4b-c4).
+  expect(matchesIn('recoveryKey: string, recoverySlotId: string, ', RECOVERY_FIELD)).toEqual([
+    'recoveryKey: string',
+    'recoverySlotId: string',
+  ]);
   for (const fine of [
     '  token: TokenPresence;',
     'passwordField: boolean, };',
@@ -79,6 +92,8 @@ test('the rules see what they look for', () => {
 test('the scan reads the files it names', async () => {
   const mock = join(import.meta.dir, 'mock');
   expect(await hits(mock, '**/*', /MOCK_REPORTS/)).toContain('fixtures.ts: MOCK_REPORTS');
+  // Every match of a file, not its first only (D.4b-c4).
+  expect((await hits(mock, 'lock.ts', /MOCK_RECOVERY_KEY/)).length).toBeGreaterThan(1);
   const generated = join(import.meta.dir, 'generated');
   expect(await hits(generated, '**/*.ts', /export type TokenPresence/)).toContain(
     'TokenPresence.ts: export type TokenPresence',
@@ -136,9 +151,11 @@ test('the permit scan reads every sensitive property, not just the first per fil
   }
 });
 
-test('the one generated type that carries a recovery key is LockOnPlan, by design (D.4a T79)', async () => {
+test('a recovery-key field reaches the page only in the types listed here, by design (D.4a T79; D.4b B36, B80)', async () => {
   const generated = join(import.meta.dir, 'generated');
   expect(await hits(generated, '**/*.ts', RECOVERY_FIELD)).toEqual([
     'LockOnPlan.ts: recoveryKey: string',
+    'LockOnPlan.ts: recoverySlotId: string',
+    'NewRecoveryKeyView.ts: recoveryKey: string',
   ]);
 });

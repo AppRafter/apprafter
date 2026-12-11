@@ -45,6 +45,8 @@ function reasonLine({ reason, autoLockMinutes: minutes }: LockState): string {
       return 'Locked when the computer locked or slept.';
     case 'secrets_locked':
       return "Locked: this target store's secrets were locked from a terminal.";
+    case 'key_changed':
+      return "Locked: this target store's key was changed elsewhere. Unlock with its current secret.";
     case 'manual':
     case null:
       return 'Locked.';

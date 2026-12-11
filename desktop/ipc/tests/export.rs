@@ -97,9 +97,11 @@ use apprafter_core::lifecycle::{
     NoNodePrep, NoUp, NodePrepExecuted, SecretFetchSource, UpExecuted,
 };
 use apprafter_core::lock::{
-    HolderBase, HolderBaseSource, HolderHardening, HolderUnavailableReason, LockReport,
-    MachineLimit, PasswordAdvice, SlotRefusalView, SlotView, UnlockWindow,
-    RECOMMENDED_PASSWORD_CHARS,
+    DropWhy, DroppedCache, DroppedSlot, FinishWhat, HelloKeyDeleted, HelloKeyGone, HolderBase,
+    HolderBaseSource, HolderHardening, HolderUnavailableReason, KeyChangeFinished, KeysRotated,
+    LockOnWay, LockReport, MachineLimit, PasswordAdvice, RotateKind, RotateRow, SlotAdded,
+    SlotFate, SlotRef, SlotRefusalView, SlotRemoved, SlotView, StoreKeyLine, UnlockWindow,
+    WayFallback, RECOMMENDED_PASSWORD_CHARS,
 };
 use apprafter_core::machine::{
     DeprecationView, MachineCatalogue, MachineOfferView, RegionLatency, RegionView,
@@ -159,24 +161,25 @@ use apprafter_desktop_ipc::{
     LifecycleKubeconfigForm, LifecycleKubeconfigOutcome, LifecycleOpenArgocdForm, LifecycleUpForm,
     LifecycleUpPrepared, LiveRead, LocalScaffoldArgs, LocalScaffoldConfidence,
     LocalScaffoldDetection, LocalScaffoldPlanned, LocalScaffoldRefusal, LocalScaffoldRuntimeChoice,
-    LocalScaffoldSuggestions, LockOffPlan, LockOnPlan, LockReason, LockSectionInfo, LockState,
-    MigrationApproveForm, MigrationApprovePrepared, MigrationRejectForm, MigrationRejectPrepared,
-    Navigate, NavigationSection, NodePrepForm, NodePrepPrepared, NoticePermission,
-    NoticePermissionIntroduction, NoticePermissionOutcome, NotifierInfo, NotifierState, OpEvent,
-    OpId, OpState, OpSummary, Os, OutputStream, PlanView, PlatformAutoscaleSetForm,
-    PlatformAutoscaleSetPrepared, PlatformEnvSetForm, PlatformEnvSetPrepared, PlatformFreezeForm,
-    PlatformFreezePrepared, PlatformRecheckArgs, PlatformRescueForm, PlatformRescuePrepared,
-    PlatformUnfreezeForm, PlatformUnfreezePrepared, PlatformUpgradeForm, PlatformUpgradePrepared,
-    Quitting, ReadId, Refresh, RepoCredsAddForm, RepoCredsAddPrepared, RepoCredsRemoveForm,
-    RepoCredsRemovePrepared, RepoCredsRotateForm, RepoCredsRotatePrepared, SecretRemoveForm,
-    SecretRemovePrepared, SecretSealEntryForm, SecretSealForm, SecretSealPrepared, SecretsInfo,
-    SessionEvents, Settings, StandaloneScaffoldArgs, StandaloneScaffoldIntent,
-    StandaloneScaffoldPlanned, StandaloneScaffoldRefusal, Subscribed, SubscriptionId,
-    TargetAccessForm, TargetAddArgs, TargetPulse, Theme, TokenVerified, TrayCapability,
-    TrayCloseNotice, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration, UiError,
-    UnavailableReason, VolumeCreateForm, VolumeCreatePrepared, VolumeRemoveForm,
-    VolumeRemovePrepared, WindowVisibility, ALLOWED_WHILE_LOCKED, COMMANDS, INBOX_CHANGED,
-    LOCK_CHANGED, NAVIGATE, PULSE_CHANGED, QUITTING, STORE_CHANGED, TRAY_CHANGED,
+    LocalScaffoldSuggestions, LockOffPlan, LockOnPlan, LockOnWayArg, LockOnWays, LockReason,
+    LockSectionInfo, LockState, MigrationApproveForm, MigrationApprovePrepared,
+    MigrationRejectForm, MigrationRejectPrepared, Navigate, NavigationSection, NewRecoveryKeyView,
+    NodePrepForm, NodePrepPrepared, NoticePermission, NoticePermissionIntroduction,
+    NoticePermissionOutcome, NotifierInfo, NotifierState, OpEvent, OpId, OpState, OpSummary, Os,
+    OutputStream, PlanView, PlatformAutoscaleSetForm, PlatformAutoscaleSetPrepared,
+    PlatformEnvSetForm, PlatformEnvSetPrepared, PlatformFreezeForm, PlatformFreezePrepared,
+    PlatformRecheckArgs, PlatformRescueForm, PlatformRescuePrepared, PlatformUnfreezeForm,
+    PlatformUnfreezePrepared, PlatformUpgradeForm, PlatformUpgradePrepared, Quitting, ReadId,
+    Refresh, RepoCredsAddForm, RepoCredsAddPrepared, RepoCredsRemoveForm, RepoCredsRemovePrepared,
+    RepoCredsRotateForm, RepoCredsRotatePrepared, RotateAgain, RotateAnswered, RotatePlan,
+    RotateQuestionView, SecretRemoveForm, SecretRemovePrepared, SecretSealEntryForm,
+    SecretSealForm, SecretSealPrepared, SecretsInfo, SessionEvents, Settings, SlotAddPlan,
+    StandaloneScaffoldArgs, StandaloneScaffoldIntent, StandaloneScaffoldPlanned,
+    StandaloneScaffoldRefusal, Subscribed, SubscriptionId, TargetAccessForm, TargetAddArgs,
+    TargetPulse, Theme, TokenVerified, TrayCapability, TrayCloseNotice, TrayInfo, TrayNoticeChoice,
+    TrayNoticeRegistration, UiError, UnavailableReason, VolumeCreateForm, VolumeCreatePrepared,
+    VolumeRemoveForm, VolumeRemovePrepared, WindowVisibility, ALLOWED_WHILE_LOCKED, COMMANDS,
+    INBOX_CHANGED, LOCK_CHANGED, NAVIGATE, PULSE_CHANGED, QUITTING, STORE_CHANGED, TRAY_CHANGED,
     WINDOW_VISIBILITY,
 };
 use cli_core::Tier;
@@ -3002,8 +3005,13 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
     export_all!(&cfg;
         // settings.rs
         Settings, Theme, AutoLock, Refresh,
-        // lock.rs
-        LockState, LockReason, LockOnPlan, LockSectionInfo, LockOffPlan,
+        // lock.rs + slots.rs (D.4a + D.4b WI-503)
+        LockState, LockReason, LockOnWayArg, LockOnWays, LockOnPlan, LockSectionInfo, LockOffPlan,
+        SlotAddPlan, RotatePlan, RotateQuestionView, RotateAnswered, RotateAgain, NewRecoveryKeyView,
+        // D.4b core lock exports (WI-503)
+        SlotRef, SlotAdded, SlotRemoved, LockOnWay, WayFallback, HelloKeyDeleted, HelloKeyGone,
+        DroppedCache, RotateKind, DropWhy, SlotFate, RotateRow, StoreKeyLine, KeysRotated,
+        DroppedSlot, FinishWhat, KeyChangeFinished,
         // auth.rs
         AuthInfo, AuthOutcome, AuthMethod, CancelledBy, UnavailableReason,
         // app_info.rs

@@ -53,6 +53,10 @@ function planOf(opId: OpId): LockOnPlan {
       gesture: 'none',
     },
     recoveryKey: KEY,
+    recoverySlotId: '3a4b5c6d00112233445566778899aabb',
+    way: 'lock_password',
+    fallback: null,
+    advice: null,
   };
 }
 

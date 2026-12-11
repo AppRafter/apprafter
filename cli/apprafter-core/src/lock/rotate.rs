@@ -99,6 +99,7 @@ pub use finish::{
 
 /// Which key change (B68; ADR 0069 §2 reading 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum RotateKind {
     /// `lock rekey`: a new lock password, where the store has one; the recovery key kept if
@@ -110,6 +111,7 @@ pub enum RotateKind {
 
 /// Why a key change drops a slot (B68, B87), said in its plan and its outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum DropWhy {
     /// The person typed `drop` at its question.
@@ -131,6 +133,7 @@ pub enum DropWhy {
 
 /// A slot's fate in a key change, listed before anything is asked (B68, B87).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(
     tag = "fate",
     rename_all = "snake_case",
@@ -152,6 +155,7 @@ pub enum SlotFate {
 
 /// One slot of the vault and its fate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct RotateRow {
     pub slot: SlotRef,
@@ -162,6 +166,7 @@ pub struct RotateRow {
 /// to a key, the targets whose state folders hold them, and the folders no target uses that
 /// hold them (B85).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct StoreKeyLine {
     pub caches: u32,
@@ -946,6 +951,7 @@ impl RotateMaterial {
 /// is d4b-c4's; the CLI words it (d4b-e2), `text::KEY_CHANGE_LEAVES` (B65) and
 /// `text::KEEP_PREVIOUS_RECOVERY_KEY` (B51) after it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct KeysRotated {
     pub store: String,
@@ -977,6 +983,7 @@ pub struct KeysRotated {
 
 /// A slot a key change dropped, and why (B68).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct DroppedSlot {
     pub slot: SlotRef,

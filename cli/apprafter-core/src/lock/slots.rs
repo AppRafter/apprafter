@@ -133,6 +133,7 @@ impl SlotAddPayload {
 /// What a run of `lock slot add` did. `Serialize` for the desktop's flow (its TypeScript
 /// export is d4b-c4's); the CLI prints text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct SlotAdded {
     pub store: String,
@@ -569,6 +570,11 @@ pub fn key_change_state(report: &LockReport, store: &TargetStorePaths) -> Option
     (report.mode == SecretsMode::Rotating).then(|| observed(store))
 }
 
+/// [`KeyChangeState`] without a report at hand: probes the store write lock without waiting.
+pub fn probe_key_change_state(store: &TargetStorePaths) -> KeyChangeState {
+    observed(store)
+}
+
 /// [`KeyChangeState`] without a report at hand: [`key_change_running`]'s answer, typed.
 /// The bool probe stays the one reader of the sentinel — this classifies, it never asks
 /// again (WI-1024).
@@ -641,6 +647,7 @@ impl SlotRemovePayload {
 /// What a run of `lock slot remove` did. `Serialize` for the desktop's flow (its TypeScript
 /// export is d4b-c4's); the CLI prints text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct SlotRemoved {
     pub store: String,

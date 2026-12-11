@@ -68,8 +68,8 @@ pub use rotate::{
 };
 pub use slots::{
     account_password_label, check_account_password, execute_slot_add, execute_slot_remove,
-    key_change_refusal, key_change_state, plan_slot_add, plan_slot_remove, KeyChangeState,
-    SlotAddKind, SlotAddPayload, SlotAdded, SlotRemovePayload, SlotRemoved,
+    key_change_refusal, key_change_state, plan_slot_add, plan_slot_remove, probe_key_change_state,
+    KeyChangeState, SlotAddKind, SlotAddPayload, SlotAdded, SlotRemovePayload, SlotRemoved,
 };
 pub use ways::{first_slot, FirstSecret, FirstSlot, FirstStep};
 pub use ways::{AccountChecked, AccountPasswordCheck};
@@ -271,6 +271,7 @@ pub enum SlotNote {
 /// the vault with (D.4b B60), the one a `lock slot add` made or replaced, the one a removal
 /// took out. `Serialize` for the desktop's flows (their TypeScript export is d4b-c4's).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct SlotRef {
     /// 32 hex characters (surfaces show the first 8).

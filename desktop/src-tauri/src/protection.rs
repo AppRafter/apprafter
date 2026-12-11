@@ -23,6 +23,7 @@
 use std::io;
 use std::path::Path;
 
+use apprafter_core::lock::{probe_key_change_state, KeyChangeState};
 use apprafter_core::secrets::{
     read_store_file, vault_id_on_disk, LockSlotKind, SecretsMode, StoreId,
 };
@@ -54,6 +55,8 @@ pub struct Protection {
     pub id: Option<StoreId>,
     /// The vault's own generation id state (D.4b F16).
     pub vault_id: VaultHeaderId,
+    /// True while `mode` is `rotating` and another AppRafter process holds the store write lock.
+    pub rotation_running: bool,
     /// The root, home-abbreviated.
     pub store: String,
     /// Why the lock state cannot be used (see the module docs); `None` otherwise.
@@ -83,6 +86,7 @@ impl Protection {
                 protected: false,
                 id: None,
                 vault_id: VaultHeaderId::Absent,
+                rotation_running: false,
                 store,
                 problem: None,
             },
@@ -106,19 +110,34 @@ impl Protection {
                 // O8's lost vault: a lock nothing opens, said in the core's words. An
                 // interrupted run without its vault (`locking`, `unlocking`) is no problem.
                 let lost = file.secrets == SecretsMode::Locked && !vault;
-                let problem = lost.then(|| {
+                let mut problem = lost.then(|| {
                     UiError::from(&CoreError::Cli(CliError::VaultUnreadable {
                         path: root.join(VAULT_FILE),
                         problem: VaultProblem::Missing,
                         detail: String::new(),
                     }))
                 });
+                let rotation_running = if file.secrets == SecretsMode::Rotating {
+                    match probe_key_change_state(&TargetStorePaths::for_root(root.into())) {
+                        KeyChangeState::Running => true,
+                        KeyChangeState::Interrupted => false,
+                        KeyChangeState::Uncheckable(e) => {
+                            if problem.is_none() {
+                                problem = Some(UiError::from(&CoreError::Cli(e)));
+                            }
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
                 Protection {
                     mode: file.secrets,
                     slots: file.slots.iter().map(|s| s.kind).collect(),
                     protected: id.is_some(),
                     id,
                     vault_id,
+                    rotation_running,
                     store,
                     problem,
                 }
@@ -131,6 +150,7 @@ impl Protection {
                     protected: true,
                     id: None,
                     vault_id: VaultHeaderId::Absent,
+                    rotation_running: false,
                     store,
                     problem: Some(UiError::from(&CoreError::from(e))),
                 }
@@ -146,6 +166,9 @@ impl Protection {
             protected: self.protected,
             store: self.store.clone(),
             problem: self.problem.clone(),
+            hello_here: false,
+            only_recovery_here: false,
+            rotation_running: self.rotation_running,
         }
     }
 }
@@ -314,5 +337,69 @@ mod tests {
             p.store,
             format!("~/{}", Path::new("cfg").join("apprafter").display())
         );
+    }
+
+    fn rotating(root: &Path) {
+        let file = root.join("store.yaml");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("secrets: locked"), "{text}");
+        std::fs::write(
+            &file,
+            text.replace(
+                "secrets: locked",
+                "secrets: rotating\nrotating_to: a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_key_change_another_process_runs_is_told_from_one_that_did_not_finish() {
+        use cli_core::{StoreLock, TargetStorePaths};
+
+        let dir = tempfile::tempdir().unwrap();
+        locked_store(dir.path(), &[]);
+        assert!(
+            !Protection::read(dir.path(), None).rotation_running,
+            "locked"
+        );
+        rotating(dir.path());
+        let free = Protection::read(dir.path(), None);
+        assert_eq!(free.mode, SecretsMode::Rotating);
+        assert!(free.protected && free.problem.is_none(), "{free:?}");
+        assert!(!free.rotation_running && !free.info().rotation_running);
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (end_tx, end_rx) = std::sync::mpsc::channel::<()>();
+        let root = dir.path().to_path_buf();
+        let holder = std::thread::spawn(move || {
+            let lock = StoreLock::exclusive(&TargetStorePaths::for_root(root)).unwrap();
+            held_tx.send(()).unwrap();
+            end_rx.recv().unwrap();
+            drop(lock);
+        });
+        held_rx.recv().unwrap();
+        let running = Protection::read(dir.path(), None);
+        assert!(running.rotation_running && running.problem.is_none());
+        assert!(running.info().rotation_running);
+        end_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(!Protection::read(dir.path(), None).rotation_running);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rotating_store_whose_lock_cannot_be_probed_surfaces_a_problem() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        locked_store(dir.path(), &[]);
+        rotating(dir.path());
+        let lock_file = dir.path().join(".lock");
+        std::fs::set_permissions(&lock_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let p = Protection::read(dir.path(), None);
+        let _ = std::fs::set_permissions(&lock_file, std::fs::Permissions::from_mode(0o600));
+        assert!(!p.rotation_running);
+        assert!(p.problem.is_some());
     }
 }

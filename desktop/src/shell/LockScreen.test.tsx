@@ -230,6 +230,9 @@ describe('LockScreen', () => {
           protected: true,
           store: '~/.config/apprafter',
           problem: null,
+          helloHere: false,
+          onlyRecoveryHere: false,
+          rotationRunning: false,
         },
       }),
     );
@@ -477,6 +480,9 @@ describe('LockScreen of a protected store: the store field (D.4a T75)', () => {
         protected: true,
         store: '~/.config/apprafter',
         problem,
+        helloHere: false,
+        onlyRecoveryHere: false,
+        rotationRunning: false,
       },
     });
 
@@ -532,6 +538,9 @@ describe('LockScreen of a protected store: the store field (D.4a T75)', () => {
           protected: true,
           store: '~/.config/apprafter',
           problem: null,
+          helloHere: false,
+          onlyRecoveryHere: false,
+          rotationRunning: false,
         },
       }),
     );
@@ -600,6 +609,9 @@ describe('a store locked from a terminal opens in the app, on every route (D.4a 
           protected: true,
           store: '~/.config/apprafter',
           problem: null,
+          helloHere: false,
+          onlyRecoveryHere: false,
+          rotationRunning: false,
         },
       }),
     );
@@ -617,5 +629,14 @@ describe('a store locked from a terminal opens in the app, on every route (D.4a 
     expect(calls).toEqual([
       { cmd: 'unlock_with_password', args: { password: 'the lock password' } },
     ]);
+  });
+
+  test('a key change elsewhere states the key_changed reason line (D.4b-c4)', () => {
+    lockScreen(lockState({ reason: 'key_changed' }));
+    expect(
+      screen.getByText(
+        "Locked: this target store's key was changed elsewhere. Unlock with its current secret.",
+      ),
+    ).toBeDefined();
   });
 });

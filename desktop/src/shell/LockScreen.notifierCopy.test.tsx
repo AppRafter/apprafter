@@ -49,6 +49,9 @@ const secrets = (mode: SecretsMode, problem: AppInfo['secrets']['problem'] = nul
     protected: mode === 'locked',
     store: '~/.config/apprafter',
     problem,
+    helloHere: false,
+    onlyRecoveryHere: false,
+    rotationRunning: false,
   }) as AppInfo['secrets'];
 
 function lockScreen(

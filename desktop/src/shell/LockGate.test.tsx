@@ -362,6 +362,9 @@ describe('LockGate: the lock screen follows the target store', () => {
       protected: true,
       store: '~/.config/apprafter',
       problem: null,
+      helloHere: false,
+      onlyRecoveryHere: false,
+      rotationRunning: false,
     },
   });
 

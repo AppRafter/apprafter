@@ -1152,3 +1152,16 @@ fn each_reseal_reads_the_state_again_under_the_held_lock_and_keeps_the_rest() {
         Some(cli_state::SealedTo::StoreVault { .. })
     ));
 }
+
+#[cfg(feature = "ts")]
+#[test]
+fn dropped_cache_decl_exports_literal_union_for_secret() {
+    use ts_rs::TS;
+    let decl = DroppedCache::decl(&ts_rs::Config::new());
+    assert!(
+        decl.contains(CachedSecret::Kubeconfig.as_str())
+            && decl.contains(CachedSecret::ArgocdPassword.as_str()),
+        "{decl}"
+    );
+    assert!(!decl.contains("secret: string"), "{decl}");
+}

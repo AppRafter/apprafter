@@ -255,10 +255,12 @@ impl fmt::Debug for LockOnInput {
 /// adds its TypeScript export, as it does `LockedOn`'s; the CLI prints text (T60: no `--json`
 /// in D.4a).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct DroppedCache {
     pub target: String,
     /// `kubeconfig` or `argocd_password`.
+    #[cfg_attr(feature = "ts", ts(type = "\"kubeconfig\" | \"argocd_password\""))]
     pub secret: String,
     pub why: String,
 }

@@ -29,6 +29,9 @@ export const MOCK_STORE_PASSWORD = 'correct horse battery staple';
 export const MOCK_RECOVERY_KEY =
   'APPRAFTER-RECOVERY-KEY-1\nQQQSY-QCYQ5-RQWZQ-FPG9S-CRGWP-UGPZY-SNZS2-3V9CC-RYDPK-8QARC-0SY3K-4UK';
 
+/** The mock store's recovery slot id (32 hex chars; D.4b B80). */
+export const MOCK_RECOVERY_SLOT_ID = '3a4b5c6d00112233445566778899aabb';
+
 const STORE = '~/.config/apprafter';
 const STORE_ID = '3f9c0a1b7d2e4c56';
 
@@ -204,7 +207,14 @@ export function mockLock(
         },
       );
       keys.set(plan.opId, entry);
-      return { plan, recoveryKey: MOCK_RECOVERY_KEY };
+      return {
+        plan,
+        recoveryKey: MOCK_RECOVERY_KEY,
+        recoverySlotId: MOCK_RECOVERY_SLOT_ID,
+        way: 'lock_password',
+        fallback: null,
+        advice: null,
+      };
     },
     op_confirm_recovery_key: (args) => {
       const { opId, typed } = argsOf(args);
@@ -338,6 +348,9 @@ export function mockLock(
       protected: protectedNow(),
       store: STORE,
       problem: lost() ? vaultMissing() : null,
+      helloHere: false,
+      onlyRecoveryHere: false,
+      rotationRunning: false,
     }),
     opens,
     handlers,

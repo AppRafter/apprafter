@@ -604,6 +604,9 @@ describe('the Security page (WI-476)', () => {
         protected: false,
         store: '~/.config/apprafter',
         problem: null,
+        helloHere: false,
+        onlyRecoveryHere: false,
+        rotationRunning: false,
       },
     });
     render(

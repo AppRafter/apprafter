@@ -42,6 +42,7 @@ pub enum WayAsked<'a> {
 
 /// The way a new vault's first slot takes (B55).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum LockOnWay {
     /// This computer's account password, checked with the system once, bound to it.
@@ -59,6 +60,7 @@ pub enum LockOnWay {
 /// WI-545 read them. Never
 /// `backoff`: a back-off in force refuses (B74).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum WayFallback {
     /// (1) `APPRAFTER_SANDBOX`'s fence: the OS is asked nothing (B82).

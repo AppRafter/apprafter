@@ -3241,6 +3241,9 @@ mod tests {
                 protected: false,
                 store: r.shell.context.config_root().display().to_string(),
                 problem: None,
+                hello_here: false,
+                only_recovery_here: false,
+                rotation_running: false,
             }
         );
     }
