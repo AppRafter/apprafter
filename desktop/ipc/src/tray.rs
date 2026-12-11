@@ -208,7 +208,7 @@ mod tests {
         let notice = TrayCloseNotice { request_id: 7 };
         let wire = serde_json::to_string(&notice).unwrap();
         assert_eq!(wire, r#"{"requestId":7}"#);
-        let json: serde_json::Value = serde_json::to_value(&notice).unwrap();
+        let json: serde_json::Value = serde_json::to_value(notice).unwrap();
         let fields = json.as_object().unwrap();
         assert_eq!(fields.len(), 1, "{json}");
         assert!(fields.contains_key("requestId"), "{json}");
@@ -243,7 +243,7 @@ mod tests {
             );
             // A bare word on the wire: no payload that could read as a hide
             // permission or carry anything sensitive.
-            assert!(serde_json::to_value(&choice).unwrap().is_string());
+            assert!(serde_json::to_value(choice).unwrap().is_string());
         }
     }
 

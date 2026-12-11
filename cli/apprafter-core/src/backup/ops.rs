@@ -16,7 +16,9 @@ use backup_core::helper_pod::run_deadline_of_spec_backup;
 use backup_core::images::pg_helper_image;
 use backup_core::manifest::{BackupManifest, MANIFEST_VERSION_CURRENT};
 use backup_core::prune::{plan_prune, run_prune, PruneOutcome, RetentionPolicy, SnapshotMeta, Tz};
-use backup_core::restic::{restic_check_argv, restic_snapshots_argv, restic_stats_argv, restic_unlock_argv};
+use backup_core::restic::{
+    restic_check_argv, restic_snapshots_argv, restic_stats_argv, restic_unlock_argv,
+};
 use backup_core::{ResticRunner, StagingMode};
 use cli_core::CliError;
 use serde::{Deserialize, Serialize};
@@ -458,7 +460,12 @@ pub fn export_prepare(
 ) -> CoreResult<BackupExportPrepared> {
     let ctx = access_context(access)?;
     ctx.tools().resolve(ToolId::Kubectl)?;
-    let out_dir = match req.out_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let out_dir = match req
+        .out_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw) => PathBuf::from(raw),
         None => default_local_repo_path(ctx, access.target().name())
             .with_file_name(format!("{}-export", access.target().name())),
@@ -1002,7 +1009,12 @@ pub fn prune_prepare(
     let ctx = access_context(access)?;
     ctx.tools().resolve(ToolId::Restic)?;
 
-    if let Some(uid) = req.cluster_uid_override.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(uid) = req
+        .cluster_uid_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if !is_uuid(uid) {
             return Ok(BackupPrunePrepared::Refused {
                 why: NoBackupPrune::InvalidInput {
@@ -1069,16 +1081,17 @@ pub fn prune_prepare(
         zone,
     };
 
-    let (repo, creds) = match resolve_target_repo_and_creds(access, &req.source, creds_input, cancel) {
-        Ok(pair) => pair,
-        Err(err) => {
-            return Ok(BackupPrunePrepared::Refused {
-                why: NoBackupPrune::RepoOrCredsMissing {
-                    detail: err.to_string(),
-                },
-            });
-        }
-    };
+    let (repo, creds) =
+        match resolve_target_repo_and_creds(access, &req.source, creds_input, cancel) {
+            Ok(pair) => pair,
+            Err(err) => {
+                return Ok(BackupPrunePrepared::Refused {
+                    why: NoBackupPrune::RepoOrCredsMissing {
+                        detail: err.to_string(),
+                    },
+                });
+            }
+        };
     let pass = creds
         .passphrase()
         .ok_or_else(|| CoreError::from(CliError::Other("missing restic passphrase".into())))?
@@ -1301,8 +1314,8 @@ fn maybe_stamp_last_prune(
     own_uid: Option<&str>,
     cancel: &CancellationToken,
 ) -> CoreResult<Result<Option<String>, crate::kube::KubeErrorKind>> {
-    let same_repo = configured_repo
-        .is_some_and(|c| c.trim_end_matches('/') == repo.trim_end_matches('/'));
+    let same_repo =
+        configured_repo.is_some_and(|c| c.trim_end_matches('/') == repo.trim_end_matches('/'));
     if !same_repo || own_uid != Some(pruned_uid) {
         return Ok(Ok(None));
     }

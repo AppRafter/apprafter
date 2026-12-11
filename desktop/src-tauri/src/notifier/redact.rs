@@ -11,10 +11,10 @@
 //! `use super::super::redact::{…}`): the names below are the same surface this module
 //! always had.
 
-#[cfg(test)]
-pub(crate) use apprafter_core::redact::MAX_OUTPUT_BYTES;
 pub(crate) use apprafter_core::redact::{message_head, redact};
-pub(crate) use apprafter_core::redact::{HEAD_MAX_CHARS, MAX_INPUT_BYTES, REDACTED};
+pub(crate) use apprafter_core::redact::{HEAD_MAX_CHARS, REDACTED};
+#[cfg(test)]
+pub(crate) use apprafter_core::redact::{MAX_INPUT_BYTES, MAX_OUTPUT_BYTES};
 
 #[cfg(test)]
 #[path = "redact_tests.rs"]

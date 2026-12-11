@@ -14,6 +14,7 @@ fn stack_argv() -> Vec<String> {
 }
 
 /// The namespace list's argv — the hints read's own unfiltered collection shape.
+#[allow(dead_code)]
 fn namespaces_argv() -> Vec<String> {
     NAMESPACES.args()
 }

@@ -114,6 +114,7 @@ pub(crate) struct Core {
 
 impl Core {
     /// Assembles the core over explicit inputs; nothing happens yet.
+    #[allow(dead_code)]
     pub(crate) fn new(
         ownership: Ownership,
         initial: Option<Presentation>,
@@ -648,7 +649,7 @@ impl WorkerCell {
     /// thread can end, so only a lost race with a panicked worker can
     /// land here — and the safe reading is the true one).
     pub(crate) fn state(&self) -> WorkerState {
-        if let Some(terminal) = self.terminal.lock().unwrap().clone() {
+        if let Some(terminal) = *self.terminal.lock().unwrap() {
             return WorkerState::Ended(terminal);
         }
         if !self.started.load(Ordering::Acquire) {

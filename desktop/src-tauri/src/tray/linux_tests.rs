@@ -287,6 +287,7 @@ impl DoubleFace {
         }
     }
 
+    #[allow(dead_code)]
     fn push_proofs(&self, proofs: &[ProofOutcome]) {
         self.proofs.lock().unwrap().extend(proofs.iter().cloned());
     }
@@ -367,7 +368,7 @@ impl Face for DoubleFace {
 
     async fn preflight(&mut self, _budget: Duration) -> PreflightFact {
         self.record("preflight");
-        self.preflight.clone()
+        self.preflight
     }
 
     async fn own_item_proof(&mut self, _budget: Duration) -> ProofOutcome {
@@ -1760,7 +1761,7 @@ fn a_panicking_worker_invalidates_and_reveals_without_a_shell_read() {
         shutdown_barrier: Some(Arc::clone(&cleanup_barrier)),
         ..Default::default()
     };
-    let calls = Arc::clone(&face.calls);
+    let _calls = Arc::clone(&face.calls);
     let (done, done_rx) = channel::<()>();
     let shared = shared_of(&core, &mailbox);
     thread::spawn(move || {
@@ -2031,7 +2032,7 @@ fn an_expiry_during_proof_refuses_the_late_answer_without_promoting() {
         recorded_sink(),
         None,
     );
-    let mut face = DoubleFace::scripted(
+    let face = DoubleFace::scripted(
         Some(TestObserver::new()),
         vec![
             ProofOutcome::Anchored(ProofFact::Proved), // startup refresh
@@ -2132,7 +2133,7 @@ fn a_new_valid_proof_is_not_damaged_by_an_old_cancellation() {
         recorded_sink(),
         None,
     );
-    let mut face = DoubleFace::scripted(
+    let face = DoubleFace::scripted(
         Some(TestObserver::new()),
         vec![
             ProofOutcome::Anchored(ProofFact::Proved), // startup refresh
@@ -2348,7 +2349,7 @@ fn a_close_whose_install_is_held_past_its_deadline_refuses_and_never_promotes() 
         recorded_sink(),
         None,
     );
-    let mut face = DoubleFace::scripted(
+    let face = DoubleFace::scripted(
         Some(TestObserver::new()),
         vec![
             ProofOutcome::Anchored(ProofFact::Proved), // startup refresh

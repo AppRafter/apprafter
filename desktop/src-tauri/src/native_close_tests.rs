@@ -17,7 +17,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::settings::TrayCloseSettings;
-use apprafter_desktop_ipc::{Settings, TrayCapability, STORE_CHANGED, WINDOW_VISIBILITY};
+use apprafter_desktop_ipc::{Settings, TrayCapability, WINDOW_VISIBILITY};
 use tauri::{Listener, Runtime};
 use zeroize::Zeroizing;
 
@@ -271,6 +271,7 @@ struct Rig {
     seam: Arc<InstalledSeam>,
     coordinator: Arc<CloseCoordinator>,
     window: Option<tauri::WebviewWindow<tauri::test::MockRuntime>>,
+    #[allow(dead_code)]
     hide_completed: Arc<AtomicUsize>,
     hide_ok: Arc<AtomicUsize>,
     /// The REAL store-change notice counter, wired as the shell's
@@ -292,6 +293,7 @@ enum RecoverySetup {
 
 impl Rig {
     /// The observed REAL adapter hide completions (not mock visibility).
+    #[allow(dead_code)]
     fn hide_completed(&self) -> usize {
         self.hide_completed.load(SeqCst)
     }

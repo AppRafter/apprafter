@@ -268,7 +268,7 @@ async fn unique_owner(
     budget: &Budget,
     name: &BusName<'_>,
 ) -> Result<Option<OwnedUniqueName>, Uncertain> {
-    match bounded(budget, dbus.get_name_owner(name.to_owned().into())).await {
+    match bounded(budget, dbus.get_name_owner(name.to_owned())).await {
         Answer::Reply(owner) => Ok(Some(owner)),
         Answer::Failure(zbus::fdo::Error::NameHasNoOwner(_)) => Ok(None),
         Answer::Failure(_) => Err(Uncertain::BusError),
@@ -498,7 +498,7 @@ pub async fn own_item_proof(
         let unique: OwnedUniqueName = match &*item.service {
             BusName::Unique(name) => OwnedUniqueName::from(name.clone()),
             BusName::WellKnown(_) => {
-                match unique_owner(&dbus, &budget, &*item.service).await {
+                match unique_owner(&dbus, &budget, &item.service).await {
                     Ok(Some(owner)) => owner,
                     // Nothing lives behind the alias right now: an unrelated
                     // empty shape to skip within the bounds, not a claim.
@@ -565,7 +565,7 @@ pub async fn own_item_proof(
         }
         // Before the proof is kept, the listed service must still name the
         // same unique connection the queries just addressed.
-        match unique_owner(&dbus, &budget, &*item.service).await {
+        match unique_owner(&dbus, &budget, &item.service).await {
             Ok(Some(current)) if current.as_ref() == unique.as_ref() => {
                 proven.push((unique, item.path.to_owned()))
             }

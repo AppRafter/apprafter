@@ -364,12 +364,7 @@ impl Leaf {
         let dispatched_demand_seq = occupied.demand_seq;
         self.job = None;
         self.dispatch_failures = 0;
-        let Phase::Episode {
-            attempts,
-            next_due: _,
-            ..
-        } = self.phase
-        else {
+        let Phase::Episode { attempts, .. } = self.phase else {
             return true;
         };
         if outcome.recovered() && self.demand_seq == dispatched_demand_seq {

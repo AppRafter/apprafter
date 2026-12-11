@@ -159,6 +159,7 @@ pub fn rig_with_tools(settings: Settings, route: Route, tools: ToolSearchPath) -
 /// git and cue links in an owned bin dir — answered by the real adapter over
 /// the real registry, the way the started app's registry does when the startup
 /// fence passes.
+#[allow(dead_code)]
 pub fn rig_with_tools_live_reads(settings: Settings, tools: ToolSearchPath) -> Rig {
     rig_on_with(
         settings,

@@ -529,7 +529,7 @@ fn shell_world_of(kind: ShellKind, targets: &[&str], start: bool, hold_gate: boo
     }
 }
 
-/// ── 1: construction starts nothing ──────────────────────────────────────
+// ── 1: construction starts nothing ──────────────────────────────────────
 
 /// The shell's constructor (and the bare handle's) stays side-effect free
 /// for the notifier: no thread has started anything, the info answers the
@@ -551,7 +551,7 @@ fn d5_notifier_runtime_the_shell_and_the_handle_construct_nothing() {
     assert!(bare.info().is_err() && bare.service().is_err());
 }
 
-/// ── 2: the explicit start opens the canonical layout and persists ───────
+// ── 2: the explicit start opens the canonical layout and persists ───────
 
 /// The start opens the exclusive service on the app-data root under the
 /// CONFIG root's canonical identity (never the app-data identity), and the
@@ -608,7 +608,7 @@ fn d5_notifier_runtime_the_start_opens_the_canonical_layout_and_persists_the_inb
     );
 }
 
-/// ── 3: the second instance stands down ──────────────────────────────────
+// ── 3: the second instance stands down ──────────────────────────────────
 
 /// While the first runtime holds the exclusive lock, a second runtime on the
 /// same app-data root answers `SecondInstance`, runs no read, exposes no
@@ -654,7 +654,7 @@ fn d5_notifier_runtime_a_busy_lock_makes_the_second_instance_stand_down() {
     assert!(again.is_err(), "a started runtime refuses a second start");
 }
 
-/// ── 4: a files-store lock keeps the cycles running ──────────────────────
+// ── 4: a files-store lock keeps the cycles running ──────────────────────
 
 /// A files-store app lock closes the foreground class only; the runtime's
 /// cycles — notifier class — keep running: an aged cadence plus a wake makes
@@ -684,7 +684,7 @@ fn d5_notifier_runtime_a_files_lock_keeps_the_cycles_running() {
     assert!(world.shell.lock.state().locked, "the lock still stands");
 }
 
-/// ── 5: born-locked starts ───────────────────────────────────────────────
+// ── 5: born-locked starts ───────────────────────────────────────────────
 
 /// Born locked on a protected store: the retained fact replays at attach,
 /// the first cycle pauses without enumerating, and no read runs.
@@ -715,7 +715,7 @@ fn d5_notifier_runtime_a_born_locked_files_start_reads() {
     await_calls("the born-locked files start reads", &world.dispatcher, 1);
 }
 
-/// ── 6: the protected pause and its catch-up ─────────────────────────────
+// ── 6: the protected pause and its catch-up ─────────────────────────────
 
 /// Born locked protected, the unlock forces one catch-up read regardless of
 /// freshness, and the runtime comes back Running.
@@ -733,7 +733,7 @@ fn d5_notifier_runtime_an_unlock_after_a_protected_pause_forces_one_catch_up() {
         .expect("the recovery key unlocks");
     await_calls("the catch-up read", &world.dispatcher, 1);
     await_info("running again", &world.runtime, |info| {
-        matches!(info.state, NotifierState::Running { .. })
+        matches!(info.state, NotifierState::Running)
     });
 }
 
@@ -782,7 +782,7 @@ fn d5_notifier_runtime_a_protected_flip_during_a_read_pauses_and_the_unlock_catc
         .expect("the recovery key unlocks");
     await_calls("the catch-up read", &world.dispatcher, 2);
     await_info("running again", &world.runtime, |info| {
-        matches!(info.state, NotifierState::Running { .. })
+        matches!(info.state, NotifierState::Running)
     });
     let events = lock(&world.events);
     let last_pulse = events
@@ -825,7 +825,7 @@ fn d5_notifier_runtime_a_files_lock_preserves_the_in_flight_read() {
     );
 }
 
-/// ── 7: honest refusals, and the store-change retry ──────────────────────
+// ── 7: honest refusals, and the store-change retry ──────────────────────
 
 /// A missing CONFIG store is an explicit refusal — the shell goes on — and a
 /// store-change wake makes the runtime retry, open and read once the store
@@ -1056,7 +1056,7 @@ fn d5_notifier_runtime_a_refused_fence_is_carried_exactly_and_the_shell_stays_us
     let _ = world.shell.recheck();
 }
 
-/// ── 8: the sink, the no-targets honesty, quit ───────────────────────────
+// ── 8: the sink, the no-targets honesty, quit ───────────────────────────
 
 /// An empty store is a real answer only once a cycle answered: before the
 /// start the info refuses; after it, the honest NoTargets — and the sink
@@ -1143,7 +1143,7 @@ fn d5_notifier_runtime_a_quit_during_a_read_cancels_it_and_releases_without_a_la
     );
 }
 
-/// ── 9: vanished targets leave the retained pulses too ───────────────────
+// ── 9: vanished targets leave the retained pulses too ───────────────────
 
 /// A target removed from the store leaves the retained pulses as well as the
 /// targets, so a paused snapshot taken afterwards cannot resurrect it.
@@ -1176,7 +1176,7 @@ fn d5_notifier_runtime_vanished_targets_leave_the_retained_pulses_too() {
     );
 }
 
-/// ── 10: the control's own semantics ─────────────────────────────────────
+// ── 10: the control's own semantics ─────────────────────────────────────
 
 /// A wake that lands between the generation read and the wait is observed —
 /// `Signal`, never a lost sleep; a past deadline answers at once (checked
@@ -1613,9 +1613,8 @@ fn d5_notifier_runtime_wait_budget_counts_monotonic_time_and_suspend() {
         let answer = rx.recv_timeout(LONG);
         runtime.quit(); // A broken wait is released before the hang guard fails.
         thread.join().unwrap();
-        assert_eq!(
-            answer.unwrap(),
-            false,
+        assert!(
+            !answer.unwrap(),
             "elapsed budget ends in Deadline, not Quit"
         );
     }
@@ -1638,11 +1637,7 @@ fn d5_notifier_runtime_b24_a_foreground_contact_reenters_service_and_hints_once(
         let runtime = Arc::clone(&runtime);
         move || runtime.record_contact("prod", 9_000_000_000_000)
     });
-    assert_eq!(
-        recorded.expect("recorded"),
-        true,
-        "the presented contact changed"
-    );
+    assert!(recorded.expect("recorded"), "the presented contact changed");
     let info = runtime.info().expect("published");
     let row = info
         .targets
@@ -1657,12 +1652,9 @@ fn d5_notifier_runtime_b24_a_foreground_contact_reenters_service_and_hints_once(
         "exactly one payloadless pulse hint: {events_after} after {before}"
     );
     // An older stamp is a monotone no-op: no rewind, no second hint.
-    assert_eq!(
-        runtime
-            .record_contact("prod", 8_000_000_000_000)
-            .expect("recorded"),
-        false
-    );
+    assert!(!runtime
+        .record_contact("prod", 8_000_000_000_000)
+        .expect("recorded"),);
     let events_after = lock(&pieces.events).len();
     assert_eq!(events_after, before + 1);
     runtime.quit();
@@ -1746,12 +1738,9 @@ fn d5_notifier_runtime_b24_sequential_quit_admission_evidence_for_the_contact_wr
             .is_ok_and(|info| info.targets.iter().any(|row| row.target == TARGET))
     });
     let service = runtime.service().expect("the exclusive service");
-    assert_eq!(
-        runtime
-            .record_contact(TARGET, 9_000_000_000_000)
-            .expect("recorded"),
-        true
-    );
+    assert!(runtime
+        .record_contact(TARGET, 9_000_000_000_000)
+        .expect("recorded"),);
     runtime.quit();
     // Past the quit's own verdict no call attempts a lookup or IO: the
     // typed refusal answers and the durable frame holds exactly the

@@ -133,6 +133,7 @@ pub(super) struct ReadWork {
     pub(super) cadence_ms: u64,
 }
 impl super::NotifierCycle {
+    #[allow(clippy::type_complexity)]
     pub(super) fn read_and_observe(
         &self,
         work: &ReadWork,
@@ -173,6 +174,7 @@ impl super::NotifierCycle {
         };
         Ok(sample)
     }
+    #[allow(clippy::type_complexity)]
     pub(super) fn observe_sample(
         &self,
         name: &str,

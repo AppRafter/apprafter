@@ -27,8 +27,8 @@ use crate::apps::is_dns_label;
 use crate::cancel::CancellationToken;
 use crate::cluster::ClusterAccess;
 use crate::error::{CoreError, CoreResult};
-use crate::kube::{KubeCreated, KubeErrorKind, KubeGet, KubeList, KubeScope};
 use crate::kube::data::KubeDataApplied;
+use crate::kube::{KubeCreated, KubeErrorKind, KubeGet, KubeList, KubeScope};
 use crate::op::{ChangeAction, Plan, PlanClass, PlannedChange};
 use crate::report::{Event, Reporter};
 use crate::target_ref::TargetRef;
@@ -148,7 +148,9 @@ pub fn is_read_data_subset(raw: &str) -> bool {
             .zip(b.parse::<u64>().ok())
             .is_some_and(|(n, d)| d > 0 && n > 0 && n <= d);
     }
-    let trimmed = raw.trim_end_matches(|c: char| matches!(c, 'B' | 'K' | 'M' | 'G' | 'T' | 'k' | 'm' | 'g' | 't'));
+    let trimmed = raw.trim_end_matches(|c: char| {
+        matches!(c, 'B' | 'K' | 'M' | 'G' | 'T' | 'k' | 'm' | 'g' | 't')
+    });
     !trimmed.is_empty() && trimmed.parse::<u64>().is_ok_and(|v| v > 0)
 }
 
@@ -352,7 +354,10 @@ impl fmt::Debug for BackupEnablePayload {
             .field("target", &self.target)
             .field("bucket", &self.bucket)
             .field("credential_secret", &self.credential_secret)
-            .field("seal_creds", &self.seal_creds.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "seal_creds",
+                &self.seal_creds.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("cluster_name", &self.cluster_name)
             .finish()
     }
@@ -418,18 +423,15 @@ pub fn enable_prepare(
         });
     }
 
-    let bucket = match construct_repo_url(
-        &req.bucket,
-        req.endpoint.as_deref(),
-        req.prefix.as_deref(),
-    ) {
-        Ok(b) => b,
-        Err(detail) => {
-            return Ok(BackupEnablePrepared::Refused {
-                why: NoBackupEnable::InvalidInput { detail },
-            });
-        }
-    };
+    let bucket =
+        match construct_repo_url(&req.bucket, req.endpoint.as_deref(), req.prefix.as_deref()) {
+            Ok(b) => b,
+            Err(detail) => {
+                return Ok(BackupEnablePrepared::Refused {
+                    why: NoBackupEnable::InvalidInput { detail },
+                });
+            }
+        };
 
     if let Err(detail) = validate_timezone(&req.timezone) {
         return Ok(BackupEnablePrepared::Refused {
@@ -449,7 +451,12 @@ pub fn enable_prepare(
         None => (3, 0),
     };
     let schedule = compose_daily(h, m);
-    let check_schedule = match req.check.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let check_schedule = match req
+        .check
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(v) if v.eq_ignore_ascii_case("off") => String::new(),
         Some(raw) => match parse_at(raw) {
             Ok((ch, cm)) => compose_weekly_sunday(ch, cm),
@@ -487,7 +494,9 @@ pub fn enable_prepare(
     if !matches!(enforce.as_str(), "check" | "cluster" | "operator") {
         return Ok(BackupEnablePrepared::Refused {
             why: NoBackupEnable::InvalidInput {
-                detail: format!("invalid enforce '{enforce}': expected check, cluster, or operator"),
+                detail: format!(
+                    "invalid enforce '{enforce}': expected check, cluster, or operator"
+                ),
             },
         });
     }
@@ -690,7 +699,9 @@ pub fn enable_execute(
     let mut sealed_secret = false;
     if let Some(creds) = payload.seal_creds {
         let data_writes = access.kube().data_writes().ok_or_else(|| {
-            CoreError::from(CliError::Other("data write transport unavailable".to_string()))
+            CoreError::from(CliError::Other(
+                "data write transport unavailable".to_string(),
+            ))
         })?;
         reporter.report(Event::Notice {
             message: format!(
@@ -768,8 +779,11 @@ pub fn enable_execute(
     }
 
     if !payload.time_zone.is_empty() {
-        let stored = spec_backup_from_cluster(access.kube(), cancel)?
-            .and_then(|s| s.get("timeZone").and_then(Value::as_str).map(str::to_string));
+        let stored = spec_backup_from_cluster(access.kube(), cancel)?.and_then(|s| {
+            s.get("timeZone")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
         if stored.as_deref() != Some(payload.time_zone.as_str()) {
             return Ok(BackupEnableExecuted::TimeZonePrunedByCluster {
                 expected: payload.time_zone,
@@ -782,7 +796,8 @@ pub fn enable_execute(
     let mut initial_backup_note = None;
     if payload.run_initial_backup {
         reporter.report(Event::Notice {
-            message: "Waiting briefly for backup CronJob to sync before triggering initial backup".to_string(),
+            message: "Waiting briefly for backup CronJob to sync before triggering initial backup"
+                .to_string(),
         });
         let started = Instant::now();
         let mut synced_cj = None;
@@ -930,7 +945,10 @@ pub fn disable_prepare(
                 kind: "PlatformStack".to_string(),
                 object: format!("{APPRAFTER_SYSTEM_NAMESPACE}/{PLATFORMSTACK_NAME}"),
                 action: ChangeAction::Update,
-                detail: Some("Set spec.backup.enabled = false (retaining bucket, schedule, and retention)".to_string()),
+                detail: Some(
+                    "Set spec.backup.enabled = false (retaining bucket, schedule, and retention)"
+                        .to_string(),
+                ),
             }],
             payload: BackupDisablePayload {
                 target: access.target().clone(),
@@ -1349,7 +1367,9 @@ fn instantiate_manual_job(
     let job_name = format!("apprafter-backup-manual-{stamp}");
     let manifest = build_manual_job_manifest(cronjob, &job_name)?;
     let data_writes = access.kube().data_writes().ok_or_else(|| {
-        CoreError::from(CliError::Other("data write transport unavailable".to_string()))
+        CoreError::from(CliError::Other(
+            "data write transport unavailable".to_string(),
+        ))
     })?;
     match data_writes.create_manifest(&manifest, cancel)? {
         KubeCreated::Created | KubeCreated::AlreadyExists => {}
@@ -1395,7 +1415,8 @@ fn instantiate_manual_job(
                             });
                         }
                         Some("Failed") => {
-                            let reason = c.get("reason").and_then(Value::as_str).unwrap_or("Failed");
+                            let reason =
+                                c.get("reason").and_then(Value::as_str).unwrap_or("Failed");
                             let msg = c.get("message").and_then(Value::as_str).unwrap_or("");
                             return Ok(BackupRunExecuted::Triggered {
                                 job_name,

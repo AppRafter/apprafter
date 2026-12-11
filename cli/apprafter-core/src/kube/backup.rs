@@ -114,7 +114,12 @@ impl KubectlKube {
         Ok(cmd)
     }
 
-    fn delete_pod_wait_gone(&self, name: &str, ns: &str, cancel: &CancellationToken) -> CoreResult<()> {
+    fn delete_pod_wait_gone(
+        &self,
+        name: &str,
+        ns: &str,
+        cancel: &CancellationToken,
+    ) -> CoreResult<()> {
         cancel.check()?;
         let bound = backup_core::helper_pod::STALE_POD_GONE_WITHIN.as_secs();
         let args = vec![
@@ -159,7 +164,11 @@ impl KubectlKube {
         Ok(())
     }
 
-    fn apply_helper_pod(&self, spec: &Value, cancel: &CancellationToken) -> CoreResult<KubeDataApplied> {
+    fn apply_helper_pod(
+        &self,
+        spec: &Value,
+        cancel: &CancellationToken,
+    ) -> CoreResult<KubeDataApplied> {
         cancel.check()?;
         let body = serde_json::to_vec(spec).map_err(|e| CoreError::Kube {
             kind: KubeErrorKind::Other,
@@ -225,12 +234,8 @@ impl KubeBackup for KubectlKube {
             scope: KubeScope::Namespace(ns),
         };
         if let Some(existing) = self.get(&pod_q, cancel)? {
-            if backup_core::helper_pod::stale_helper_reason(
-                &existing,
-                spec,
-                chrono::Utc::now(),
-            )
-            .is_some()
+            if backup_core::helper_pod::stale_helper_reason(&existing, spec, chrono::Utc::now())
+                .is_some()
             {
                 self.delete_pod_wait_gone(name, ns, cancel)?;
                 match KubeCreate::create(self, spec, cancel)? {
@@ -273,7 +278,9 @@ impl KubeBackup for KubectlKube {
                             super::KubeCreated::Unknown => {
                                 return Err(CoreError::Kube {
                                     kind: KubeErrorKind::Other,
-                                    detail: format!("helper pod {ns}/{name} create outcome unknown"),
+                                    detail: format!(
+                                        "helper pod {ns}/{name} create outcome unknown"
+                                    ),
                                 });
                             }
                         }
@@ -648,9 +655,8 @@ impl KubeBackup for KubectlKube {
             kind: KubeErrorKind::Other,
             detail: format!("serialise merge patch: {e}"),
         })?;
-        let file =
-            cli_core::owner_only::write_temp_file("apprafter-bk-patch-", ".json", &body)
-                .map_err(io_error)?;
+        let file = cli_core::owner_only::write_temp_file("apprafter-bk-patch-", ".json", &body)
+            .map_err(io_error)?;
         let args = vec![
             "patch".to_string(),
             resource.to_string(),
@@ -799,7 +805,12 @@ printf 'ok'"#,
                 .unwrap();
         let b = access.kube().backup_transport().unwrap();
         assert!(b
-            .exec_probe("pg-pod", "demo", &["psql", "-c", "SELECT 1"], &CancellationToken::new())
+            .exec_probe(
+                "pg-pod",
+                "demo",
+                &["psql", "-c", "SELECT 1"],
+                &CancellationToken::new()
+            )
             .unwrap()
             .is_ok());
 

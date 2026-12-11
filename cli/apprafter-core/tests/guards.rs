@@ -46,13 +46,13 @@
 //!    write goes through `cli_state::State::update`, which reads the file again under the
 //!    store's write lock, so no writer saves a copy it read before the lock.
 //! 10. **The interrupted key-change store (D.4b-e2 Task 1).** `lock::testing`'s
-//!    `stopped_key_change` and its `KeyChangeStop` cuts live behind
-//!    `apprafter-core/test-support`, which no manifest under `cli/` or `desktop/` turns on
-//!    outside `[dev-dependencies]` ([`LOCK_FIXTURE`]): the fixture and the fault injection
-//!    it arms are in no shipped build. L6 keeps the knob names out of the clients
-//!    ([`TEST_ONLY_LOCK_KNOBS`]), and L6b keeps the fixture's symbols out of every
-//!    client's `src` — `cfg(test)` modules included, integration `tests/` permitted
-//!    ([`FIXTURE_SYMBOLS`]).
+//!     `stopped_key_change` and its `KeyChangeStop` cuts live behind
+//!     `apprafter-core/test-support`, which no manifest under `cli/` or `desktop/` turns on
+//!     outside `[dev-dependencies]` ([`LOCK_FIXTURE`]): the fixture and the fault injection
+//!     it arms are in no shipped build. L6 keeps the knob names out of the clients
+//!     ([`TEST_ONLY_LOCK_KNOBS`]), and L6b keeps the fixture's symbols out of every
+//!     client's `src` — `cfg(test)` modules included, integration `tests/` permitted
+//!     ([`FIXTURE_SYMBOLS`]).
 //!
 //! The scan reads syntax trees (`syn`), not text, so neither a comment nor
 //! a string can hide or fake a hit, and nothing depends on where an item

@@ -50,6 +50,7 @@ pub(crate) struct QuitGrant {
 #[derive(Debug)]
 pub(crate) enum AskOutcome {
     Asked {
+        #[allow(dead_code)]
         pipeline: Pipeline,
         handle: OpHandle,
         deadline: Instant,
@@ -144,6 +145,7 @@ impl CloseCore {
     /// the caller observed the explicit quit request or the tray owner
     /// loss outside the leaf; the leaf only latches the terminal
     /// admission once and answers `None` for every later event.
+    #[allow(dead_code)]
     pub(crate) fn invalidate_quit(&self) -> Option<QuitGrant> {
         let mut leaf = self.lock();
         leaf.grant_quit()

@@ -49,6 +49,7 @@ use apprafter_desktop_ipc::errors as codes;
 use apprafter_desktop_ipc::{NotifierInfo, NotifierState, TargetPulse};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+#[allow(unused_imports)]
 pub(crate) use targets::enumerate;
 
 const CADENCE_MS: u64 = 60_000;
@@ -79,6 +80,7 @@ pub struct CycleReport {
     /// — [`Freshness::Unknown`] for the paused (pre-protected-lock)
     /// answer, a `SettingsUnreadable` or `StoreRefused` word. The runtime
     /// commits it atomically beside the info.
+    #[allow(dead_code)]
     pub(crate) freshness: Freshness,
     pub deadline_ms: u64,
     pub failures: Vec<TargetFailure>,
@@ -149,6 +151,7 @@ fn plus(instant: u64, span: u64) -> u64 {
     instant.saturating_add(span)
 }
 impl CycleWork {
+    #[allow(clippy::type_complexity)]
     fn absorb(
         &mut self,
         out: Result<

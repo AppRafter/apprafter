@@ -50,6 +50,7 @@ const COPY_PATCH: &str = concat!(
 /// A context whose only tool directory is `bin`, and a kubeconfig materialised in its
 /// runtime dir; `kube()` once a kubectl is in `bin`.
 struct Rig {
+    #[allow(dead_code)]
     dir: tempfile::TempDir,
     bin: PathBuf,
     ctx: Context,

@@ -120,6 +120,7 @@ pub struct LifecycleImportForm {
     rename_all = "snake_case",
     rename_all_fields = "camelCase"
 )]
+#[allow(clippy::large_enum_variant)]
 pub enum LifecycleImportPrepared {
     Ready {
         target: String,

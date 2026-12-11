@@ -295,16 +295,19 @@ pub(crate) mod testing {
     const BEFORE_TOMBSTONE: usize = 2;
 
     /// Runs once between the preflight and the sweep — the controlled race window.
+    #[allow(dead_code)]
     pub fn once_after_preflight(hook: impl Fn() + 'static) {
         set(AFTER_PREFLIGHT, hook);
     }
 
     /// Runs once after the sweep, before the emptied root's removal.
+    #[allow(dead_code)]
     pub fn once_before_root_removal(hook: impl Fn() + 'static) {
         set(BEFORE_ROOT_REMOVAL, hook);
     }
 
     /// Runs once after the root's removal, before the tombstone's exclusive creation.
+    #[allow(dead_code)]
     pub fn once_before_tombstone(hook: impl Fn() + 'static) {
         set(BEFORE_TOMBSTONE, hook);
     }
@@ -312,11 +315,13 @@ pub(crate) mod testing {
     /// The (`successes` + 1)-th removal fails with an error of the given kind, so a
     /// test can stop a sweep mid-flight — with an honest partial count, or with the
     /// NotFound of an entry that vanished at its own removal.
+    #[allow(dead_code)]
     pub fn fail_removal_after(successes: usize, kind: io::ErrorKind) {
         FAIL_REMOVAL_AFTER.with(|cell| *cell.borrow_mut() = Some((successes, kind)));
         REMOVALS_DONE.with(|cell| *cell.borrow_mut() = 0);
     }
 
+    #[allow(dead_code)]
     fn set(phase: usize, hook: impl Fn() + 'static) {
         HOOKS.with(|slots| slots.borrow_mut()[phase] = Some(Box::new(hook)));
     }

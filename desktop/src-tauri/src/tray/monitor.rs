@@ -330,10 +330,7 @@ impl TerminalSlot {
 
     /// The recorded outcome, if the thread has left.
     fn read(&self) -> Option<MonitorTerminal> {
-        self.0
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone()
+        *self.0.lock().unwrap_or_else(|poison| poison.into_inner())
     }
 }
 

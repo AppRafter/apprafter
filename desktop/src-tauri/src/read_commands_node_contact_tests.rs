@@ -26,7 +26,7 @@ use super::{
     FakeAuthenticator, OpState, PathSource, Scripted, Settings, ShellExtras, ToolSearchPath,
 };
 use crate::app::Shell;
-use crate::notifier::runtime::{NotifierRuntime, RuntimeStart, SinkEvent};
+use crate::notifier::runtime::{RuntimeStart, SinkEvent};
 use crate::ops::test_clock::ManualClock;
 use crate::ops::{Clock, EventSink};
 use crate::read_registry::Registry;
@@ -108,7 +108,7 @@ fn d5_command_b24_a_real_node_operation_records_only_answered_api_contact() {
             .create();
         let config = root.path().join("store");
         let config_root = config.clone();
-        let context = Context::for_desktop(config.clone(), &server.url())
+        let context = Context::for_desktop(config.clone(), server.url())
             .with_home_dir(Some(root.path().join("home")))
             .with_request_timeout(Duration::from_secs(60));
         cli_core::save_target(
@@ -130,9 +130,7 @@ fn d5_command_b24_a_real_node_operation_records_only_answered_api_contact() {
         let state_body = if api {
             // The kubeconfig cached IN CLEAR: the files store opens it with
             // no key, and the kube half answers through the owned kubectl.
-            format!(
-                r#"{{"hetzner_cloud":{{"server_id":42,"server_name":"prod-node","kubeconfig_yaml":"apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: http://127.0.0.1:9\nusers:\n- name: u\n  user:\n    token: t\ncontexts:\n- name: c\n  context:\n    cluster: c\n    user: u\ncurrent-context: c\n"}}}}"#
-            )
+            r#"{"hetzner_cloud":{"server_id":42,"server_name":"prod-node","kubeconfig_yaml":"apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: http://127.0.0.1:9\nusers:\n- name: u\n  user:\n    token: t\ncontexts:\n- name: c\n  context:\n    cluster: c\n    user: u\ncurrent-context: c\n"}}"#.to_string()
         } else {
             r#"{"hetzner_cloud":{"server_id":42,"server_name":"prod-node"}}"#.to_string()
         };
@@ -177,7 +175,7 @@ fn d5_command_b24_a_real_node_operation_records_only_answered_api_contact() {
         let registry = Registry::new(Arc::new(NoCycles) as Arc<dyn Dispatcher>);
         runtime
             .start(RuntimeStart {
-                context: Context::for_desktop(config_root, &server.url())
+                context: Context::for_desktop(config_root, server.url())
                     .with_home_dir(Some(root.path().join("home"))),
                 registry,
                 app_data_root: notifier_root.path().to_path_buf(),

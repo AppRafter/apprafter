@@ -185,10 +185,7 @@ fn property_feed(message: &PropertiesChanged) -> Option<Feed> {
         // No fresh value: the entry is relevant only when the watcher
         // invalidated the host property's cached word.
         None => {
-            let invalidated = args
-                .invalidated_properties
-                .iter()
-                .any(|property| *property == HOST_REGISTERED_PROP);
+            let invalidated = args.invalidated_properties.contains(&HOST_REGISTERED_PROP);
             invalidated.then_some(Feed::HostProperty { affirmed: false })
         }
     }
@@ -429,6 +426,7 @@ pub(crate) mod fixtures {
     }
 
     /// A real `StatusNotifierHostRegistered` message from the watcher.
+    #[allow(private_interfaces)]
     pub(crate) fn host_registered_message() -> super::StatusNotifierHostRegistered {
         let message = Message::signal(WATCHER_PATH, WATCHER, "StatusNotifierHostRegistered")
             .expect("the fixed test path/interface/member must build")
@@ -439,6 +437,7 @@ pub(crate) mod fixtures {
     }
 
     /// A real `StatusNotifierHostUnregistered` message from the watcher.
+    #[allow(private_interfaces)]
     pub(crate) fn host_unregistered_message() -> super::StatusNotifierHostUnregistered {
         let message = Message::signal(WATCHER_PATH, WATCHER, "StatusNotifierHostUnregistered")
             .expect("the fixed test path/interface/member must build")

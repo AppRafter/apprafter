@@ -257,7 +257,9 @@ impl ResticRunner for CoreResticRunner<'_> {
 
     fn run_backup(&self, argv: &[String], passphrase: &str) -> CliResult<Option<String>> {
         let stdout = self.run_stdout(argv, passphrase)?;
-        Ok(backup_core::restic_runner::backup_summary_snapshot_id(&stdout))
+        Ok(backup_core::restic_runner::backup_summary_snapshot_id(
+            &stdout,
+        ))
     }
 
     fn run_capture(&self, argv: &[String], passphrase: &str) -> CliResult<ResticOutput> {
@@ -274,7 +276,12 @@ pub(crate) fn core_to_cli_error(err: CoreError) -> CliError {
     }
 }
 
-fn restic_cli_error(argv: &[String], exit: Option<i32>, stderr: &[u8], secrets: &[&str]) -> CliError {
+fn restic_cli_error(
+    argv: &[String],
+    exit: Option<i32>,
+    stderr: &[u8],
+    secrets: &[&str],
+) -> CliError {
     let raw_stderr = String::from_utf8_lossy(stderr);
     let safe_stderr = redact_secrets(&raw_stderr, secrets);
     let hint = cli_core::diagnose::classify_restic(&safe_stderr)
@@ -353,7 +360,10 @@ impl<'a> CoreKubeExec<'a> {
 
     pub fn cleanup_helpers(&self) -> (Vec<String>, Vec<String>) {
         let list = {
-            let mut guard = self.tracked_helpers.lock().unwrap_or_else(|p| p.into_inner());
+            let mut guard = self
+                .tracked_helpers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             std::mem::take(&mut *guard)
         };
         if let Some(transport) = self.access.kube().backup_transport() {
@@ -367,7 +377,10 @@ impl<'a> CoreKubeExec<'a> {
             }
         }
         (
-            self.cleaned.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            self.cleaned
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
             self.failed_cleanups
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -376,7 +389,10 @@ impl<'a> CoreKubeExec<'a> {
     }
 
     fn record_helper(&self, ns: &str, name: &str) {
-        let mut guard = self.tracked_helpers.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self
+            .tracked_helpers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let entry = (ns.to_string(), name.to_string());
         if !guard.contains(&entry) {
             guard.push(entry);
@@ -384,7 +400,10 @@ impl<'a> CoreKubeExec<'a> {
     }
 
     fn forget_helper(&self, ns: &str, name: &str) {
-        let mut guard = self.tracked_helpers.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self
+            .tracked_helpers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         guard.retain(|(n, p)| !(n == ns && p == name));
     }
 }
@@ -397,7 +416,9 @@ impl Drop for CoreKubeExec<'_> {
 
 impl KubeExec for CoreKubeExec<'_> {
     fn apply_and_wait_pod_ready(&self, spec: &Value) -> CliResult<()> {
-        self.cancel.check().map_err(|_| CliError::Other("cancelled".into()))?;
+        self.cancel
+            .check()
+            .map_err(|_| CliError::Other("cancelled".into()))?;
         let ns = spec
             .pointer("/metadata/namespace")
             .and_then(Value::as_str)
@@ -465,9 +486,13 @@ impl KubeExec for CoreKubeExec<'_> {
     }
 
     fn get_json(&self, args: &[&str]) -> CliResult<Option<Value>> {
-        self.cancel.check().map_err(|_| CliError::Other("cancelled".into()))?;
+        self.cancel
+            .check()
+            .map_err(|_| CliError::Other("cancelled".into()))?;
         let parsed = parse_get_args(args).ok_or_else(|| {
-            CliError::Other(format!("unsupported get_json argv in CoreKubeExec: {args:?}"))
+            CliError::Other(format!(
+                "unsupported get_json argv in CoreKubeExec: {args:?}"
+            ))
         })?;
         match parsed {
             ParsedGet::One { resource, name, ns } => {
@@ -578,10 +603,6 @@ pub(crate) fn write_json_file(path: &PathBuf, value: &Value) -> CoreResult<()> {
             path.display()
         )))
     })?;
-    std::fs::write(path, bytes).map_err(|e| {
-        CoreError::from(CliError::Other(format!(
-            "write {}: {e}",
-            path.display()
-        )))
-    })
+    std::fs::write(path, bytes)
+        .map_err(|e| CoreError::from(CliError::Other(format!("write {}: {e}", path.display()))))
 }

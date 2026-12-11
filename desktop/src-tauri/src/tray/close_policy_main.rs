@@ -17,8 +17,7 @@ use std::time::{Duration, Instant};
 use super::sampling::{OperationWatch, ReadyProof};
 use super::{QuitGrant, Stage};
 use crate::tray::close_core::{
-    CloseCore, ClosePhase, CloseRefusal, LeafState, MainReservation, OpHandle, OpIdentity,
-    Pipeline, SlotKind,
+    CloseCore, ClosePhase, CloseRefusal, LeafState, MainReservation, OpHandle, Pipeline, SlotKind,
 };
 
 /// Fixed by the accepted boundary: the fresh automated budget stamped once

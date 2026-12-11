@@ -205,7 +205,7 @@ struct LeafState {
 /// code ever runs under its guard, so a poison — possible only from a
 /// bug in these critical sections themselves — is recovered by taking
 /// the recorded state as-is; recovery never reopens work or busy-spins.
-struct Leaf {
+pub(crate) struct Leaf {
     state: Mutex<LeafState>,
     signal: Condvar,
 }
@@ -254,7 +254,7 @@ impl Leaf {
 /// both boxes move OUT of their slots before any guard drops, so their
 /// destructors (and the final `Arc` drop of this object) never run
 /// under a lock.
-struct Callbacks {
+pub(crate) struct Callbacks {
     drain: Mutex<Option<DrainCb>>,
     terminal: Mutex<Option<TerminalCb>>,
 }
@@ -412,6 +412,7 @@ pub struct LoopOwner {
     joined: Option<ThreadEnd>,
     interval: Duration,
     #[cfg(test)]
+    #[allow(clippy::type_complexity)]
     spawn_hook:
         Option<Box<dyn FnOnce(Arc<Leaf>, Arc<Callbacks>) -> io::Result<JoinHandle<()>> + Send>>,
 }
@@ -478,6 +479,7 @@ impl LoopOwner {
     /// handling — a failing hook exercises the real failure path; there
     /// is no parallel fake scheduler.
     #[cfg(test)]
+    #[allow(clippy::type_complexity)]
     pub(crate) fn set_spawn_hook(
         &mut self,
         hook: Box<dyn FnOnce(Arc<Leaf>, Arc<Callbacks>) -> io::Result<JoinHandle<()>> + Send>,

@@ -69,6 +69,7 @@ struct Rig {
     hooked: Arc<Hooked>,
     machine: Arc<LockMachine>,
     cache: Arc<AuthCache>,
+    #[allow(dead_code)]
     os: Arc<Steered>,
 }
 

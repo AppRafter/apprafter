@@ -1205,7 +1205,7 @@ fn flaps_replayed_postgap_input_after_departure_leaves_b_open() {
         .iter()
         .find(|item| item.id == InboxId("inbox-2".into()))
         .expect("B's row");
-    assert_eq!(b.read, false, "the fresh offline re-unread B");
+    assert!(!b.read, "the fresh offline re-unread B");
     let bytes_after = file_bytes(dir.path(), key.hex());
     let oracle_after: serde_json::Value =
         serde_json::from_slice(&bytes_after).expect("the test's independent oracle parses");
@@ -1375,7 +1375,7 @@ fn flaps_departed_episode_reentry_is_not_claimed_by_a_newer_row() {
         b.body,
         "the cluster API refused access\n2 offline episodes."
     );
-    assert_eq!(b.read, false, "the fresh offline re-unread B");
+    assert!(!b.read, "the fresh offline re-unread B");
 
     drop(store);
     let reloaded = InboxStore::new(dir.path(), key.clone()).expect("reopens");
@@ -1503,7 +1503,7 @@ fn flaps_cap_evicted_episode_reentry_is_not_claimed_by_a_newer_row() {
         .find(|item| item.id == InboxId("inbox-2002".into()))
         .expect("B's row");
     assert_eq!(b.kind, InboxKind::Offline);
-    assert_eq!(b.read, false, "the fresh offline re-unread B");
+    assert!(!b.read, "the fresh offline re-unread B");
     assert_eq!(
         b.body,
         "the cluster API refused access\n2 offline episodes."

@@ -588,7 +588,7 @@ fn dispatcher_unwind_releases_exactly_once_and_never_strands_a_reservation_or_pa
         let _owned = job;
         panic!("the dispatcher unwinds while owning its job");
     });
-    let outcome = catch_unwind(AssertUnwindSafe(|| dispatcher()));
+    let outcome = catch_unwind(AssertUnwindSafe(dispatcher));
     assert!(outcome.is_err(), "the unwind really happened");
     // The unwind's Drop consumed the live record once and released the
     // slot exactly once; a duplicate release of that stamp is a no-op.

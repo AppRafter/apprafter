@@ -1743,7 +1743,7 @@ fn d5_command_lock_and_quit_cancel_real_node_status_in_the_resolved_ssh() {
             .with_body(json!({"server": {"id":42,"name":"prod-node","status":"running","labels":{},"public_net":{"ipv4":{"ip":"203.0.113.10"},"ipv6":{"ip":"2001:db8:1::/64"}}}}).to_string())
             .expect(1).create();
         let config = root.path().join("store");
-        let context = Context::for_desktop(config.clone(), &server.url())
+        let context = Context::for_desktop(config.clone(), server.url())
             .with_home_dir(Some(root.path().join("home")))
             .with_request_timeout(Duration::from_secs(60));
         cli_core::save_target(
@@ -2573,7 +2573,7 @@ fn d6_command_an_app_status_envelope_moves_the_whole_typed_answer_bundle_include
     // beside the fold move back whole, exactly as Core answered them.
     use apprafter_core::apps::{
         BundleSummary, RegistrationStatus, SelectedWorkload, SiblingFacts, SummaryListRead,
-        WorkloadPodCounts, WorkloadSummaryRow,
+        WorkloadSummaryRow,
     };
 
     let row = AppListRow {

@@ -63,7 +63,7 @@ pub(crate) enum ContinueDecision {
 #[derive(Debug)]
 pub(crate) enum WriteDecision {
     Proof2 { handle: OpHandle, deadline: Instant },
-    Notice(NoticeToken),
+    Notice(#[allow(dead_code)] NoticeToken),
     Quit(QuitGrant),
     NotAdmitted,
     Dead,

@@ -139,6 +139,7 @@ fn ticket(shell: &Shell) -> Result<u64, UiError> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hold_lifecycle_plan<P, T>(
     ops: &Arc<OperationManager>,
     reads: &Arc<Registry>,

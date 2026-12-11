@@ -790,7 +790,7 @@ mod form_gates {
             "a",
         ] {
             let mut form = good();
-            form.project = format!(" {project} ").into();
+            form.project = format!(" {project} ");
             assert_eq!(build_proposal(&form).unwrap().project, project, "{project}");
         }
         // The object-name boundary itself passes: 63-char segments (the label bound
@@ -804,11 +804,11 @@ mod form_gates {
         );
         assert_eq!(long.len(), 253);
         let mut form = good();
-        form.project = long.into();
+        form.project = long;
         assert!(build_proposal(&form).is_ok());
         // A 64-char segment is over the label bound — refused whatever the total.
         let mut form = good();
-        form.project = format!("{}.web", "a".repeat(64)).into();
+        form.project = format!("{}.web", "a".repeat(64));
         assert_eq!(
             build_proposal(&form),
             Err(AppAddFormRefusal::InvalidIdentity {
@@ -846,7 +846,7 @@ mod form_gates {
             );
         }
         let mut form = good();
-        form.project = "a".repeat(254).into();
+        form.project = "a".repeat(254);
         assert_eq!(
             build_proposal(&form),
             Err(AppAddFormRefusal::InvalidIdentity {
@@ -974,6 +974,7 @@ mod native_tests {
         _root: cli_core::owner_only::TempDir,
         shell: Arc<Shell>,
         run_log: PathBuf,
+        #[allow(dead_code)]
         counter: PathBuf,
         extra: PathBuf,
     }

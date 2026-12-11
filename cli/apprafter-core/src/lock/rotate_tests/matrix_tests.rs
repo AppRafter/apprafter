@@ -596,6 +596,7 @@ fn cell(ending: Ending, cut: FaultPoint, cell_no: usize) {
 /// The finish endings' shared tail, cuts 2–9: the store is `locked` over the change's own
 /// vault, every cache is under the new store key alone and records it, and the hand-overs
 /// are exactly the cut's. Returns the store key the finished vault holds.
+#[allow(clippy::too_many_arguments)]
 fn assert_finished_store(
     kit: &Kit,
     ending: Ending,

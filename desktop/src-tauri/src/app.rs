@@ -490,6 +490,7 @@ pub struct Shell {
     /// never race a queued read into an empty map.
     pub page_reads: Arc<PageReads>,
     #[cfg(test)]
+    #[allow(clippy::type_complexity)]
     pub before_live_gate: Mutex<Option<Box<dyn FnOnce(&Shell) + Send>>>,
     /// The native notifier's one runtime handle (WI-812): constructed purely,
     /// driven by the hook, the store-change notice and the quit, and started
@@ -764,6 +765,7 @@ impl Shell {
         let injected = extras.dispatcher.clone();
         #[cfg(not(test))]
         let injected: Option<Arc<dyn Dispatcher>> = None;
+        #[allow(clippy::unnecessary_literal_unwrap)]
         let reads = Registry::with_live_read_permission(
             live_read_permission,
             injected.unwrap_or_else(|| {
@@ -1739,9 +1741,7 @@ impl Shell {
                 return;
             }
         }
-        let spawned = thread::Builder::new()
-            .name("close-quit".into())
-            .spawn(move || task());
+        let spawned = thread::Builder::new().name("close-quit".into()).spawn(task);
         if let Err(e) = spawned {
             tracing::warn!("no thread to run the close quit on ({e}); quitting inline");
             fallback();
@@ -2200,7 +2200,7 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
                 shell.page_reads.cancel_all();
                 // WI-953: the readiness generation retires synchronously on
                 // the SAME close leaf for the MAIN page only.
-                page_load_started(&shell, webview.label());
+                page_load_started(shell, webview.label());
             }
         }
     })
@@ -2319,6 +2319,7 @@ struct AppStatusArgs {
     read_id: ReadId,
     #[serde(rename = "target")]
     _target: String,
+    #[allow(dead_code)]
     registration: String,
     #[serde(rename = "workload")]
     _workload: Option<String>,
@@ -2333,7 +2334,9 @@ struct MigrationPlanArgs {
     read_id: ReadId,
     #[serde(rename = "target")]
     _target: String,
+    #[allow(dead_code)]
     namespace: String,
+    #[allow(dead_code)]
     name: String,
 }
 

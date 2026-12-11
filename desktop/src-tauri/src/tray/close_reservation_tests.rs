@@ -325,7 +325,7 @@ fn normal_completion_refusals_and_unwind_release_exactly_once() {
         let (reservation, _handle, _deadline) = reserve_held_main(&core, &pipeline);
         let stamp = core.test_slot_stamp(SlotKind::Main).expect("held");
         let job = queue_unwinding_job(reservation);
-        let outcome = catch_unwind(AssertUnwindSafe(|| job()));
+        let outcome = catch_unwind(AssertUnwindSafe(job));
         assert!(outcome.is_err(), "the job's panic really happened");
         assert_eq!(
             core.test_slot_stamp(SlotKind::Main),
@@ -819,7 +819,7 @@ fn a_real_destructor_reenters_the_core_outside_every_guard() {
         let _owned = reservation;
         panic!("the job unwinds while owning its reservation");
     });
-    let outcome = catch_unwind(AssertUnwindSafe(|| job()));
+    let outcome = catch_unwind(AssertUnwindSafe(job));
     assert!(outcome.is_err(), "the job's panic really happened");
     assert_eq!(
         record.get(),

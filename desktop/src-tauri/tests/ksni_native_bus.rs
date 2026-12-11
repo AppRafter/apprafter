@@ -504,6 +504,7 @@ fn a_private_bus_fixture_reaps_every_child_it_starts() {
     // paths; the report clone and the root path stay outside for the
     // post-unwind assertions (panic observed, every process confirmed
     // reaped, the root removed and really gone).
+    #[allow(clippy::type_complexity)]
     let witness: Arc<Mutex<Option<(Arc<CleanupReport>, std::path::PathBuf)>>> =
         Arc::new(Mutex::new(None));
     let witness_out = Arc::clone(&witness);

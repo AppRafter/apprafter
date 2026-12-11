@@ -758,7 +758,7 @@ pub enum TrayBackendRefusal {
 /// terminal, a quitting app) cancel the bounded wait under their own
 /// honest name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AcquireStop {
+pub(crate) enum AcquireStop {
     /// No exclusive fact yet: keep trying until the deadline.
     Pending,
     /// The typed busy lock: immediate.
@@ -771,7 +771,7 @@ enum AcquireStop {
 
 /// The bounded acquisition's honest outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AcquireOutcome {
+pub(crate) enum AcquireOutcome {
     /// A terminal fact answered immediately.
     Stopped(AcquireStop),
     /// Only `Pending` answers before the deadline.
@@ -813,6 +813,7 @@ pub(crate) fn await_owner(
 /// delivery BEFORE the start; (5) the one-shot start LAST. The boundary
 /// facts are re-gated before the wait, after it and at the effect
 /// commit; the lease drops in this frame whatever the outcome.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn install_once<R: Runtime>(
     root: Weak<NativeUiRoot<R>>,
     shell: Weak<Shell>,
@@ -906,7 +907,7 @@ pub(crate) fn install_once<R: Runtime>(
         .base()
         .map_err(|_| TrayBackendRefusal::EmblemUnavailable)?;
     let presentation = shell.tray_presentation(&base);
-    drop(base);
+    let _ = base;
     let action_sink = tray_action_sink(
         Arc::downgrade(&root),
         main_thread_dispatch(Arc::downgrade(&root)),

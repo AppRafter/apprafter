@@ -61,6 +61,7 @@ use crate::tray::runner::{
 /// `SecondInstance` answer has no view at all), the tray-badge setting
 /// and the Lock item's current truth carried verbatim.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum Sample {
     /// The fact source is gone: stop the loop, install state or not.
     SourceGone,
@@ -395,6 +396,12 @@ impl DeliveryHandle {
     /// The installed seam, if the one-time slot was ever consumed.
     pub fn installed_seam(&self) -> Option<Arc<dyn NativeSeam>> {
         self.state.installed_seam()
+    }
+}
+
+impl Default for TrayDelivery {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

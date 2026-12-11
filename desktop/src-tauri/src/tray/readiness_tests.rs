@@ -103,11 +103,7 @@ fn replacement_retires_the_old_registration_authority_atomically() {
     assert!(core.consumer_ready());
     // A page retirement with nothing current kills no pipeline but still
     // bumps the generation and fences the successor's id for good.
-    assert_eq!(
-        core.retire_readiness_page(),
-        false,
-        "nothing else was current"
-    );
+    assert!(!core.retire_readiness_page(), "nothing else was current");
     assert!(!core.consumer_ready());
     assert!(!core.ready_registration(successor));
 }

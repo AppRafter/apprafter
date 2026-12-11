@@ -374,7 +374,7 @@ fn is_bearer_stop(c: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{message_head, redact, redact_diagnostic, REDACTED};
+    use super::{redact, redact_diagnostic, REDACTED};
 
     #[test]
     fn base_redact_keeps_the_notifiers_frozen_behavior() {

@@ -244,6 +244,12 @@ fn open_refusal(error: &ServiceError) -> &'static str {
     }
 }
 
+impl Default for NotifierRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl NotifierRuntime {
     /// The shell's pure handle: nothing opens, nothing spawns, nothing
     /// enumerates. The thread is [`start`](Self::start)'s alone.
@@ -866,6 +872,7 @@ impl NotifierRuntime {
     /// (WI-980): a quit, a stale toggle verdict or a stale pause verdict
     /// refuses the info arm, and only an accepted answer's own caller
     /// hook may run.
+    #[allow(clippy::too_many_arguments)]
     fn publish(
         &self,
         clock: &Arc<dyn Clock>,

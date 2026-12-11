@@ -279,7 +279,7 @@ fn the_wire_shape_is_stable_for_the_desktop_ipc() {
         })
     );
     assert_eq!(
-        serde_json::to_value(&CheckoutSource::Unavailable(SourceUnavailable::NoGit)).unwrap(),
+        serde_json::to_value(CheckoutSource::Unavailable(SourceUnavailable::NoGit)).unwrap(),
         serde_json::json!({ "unavailable": { "kind": "no_git" } })
     );
 }
@@ -523,7 +523,7 @@ fn a_directory_in_no_work_tree_reports_absent_facts_not_an_error() {
 fn git_off_the_search_path_is_unavailable_never_an_empty_suggestion() {
     let dir = tempfile::tempdir().unwrap();
     let repo = init_repo(&dir.path().join("repo"));
-    let ctx = Context::for_desktop(dir.path().join("store").into(), "http://unused")
+    let ctx = Context::for_desktop(dir.path().join("store"), "http://unused")
         .with_tool_search_path(std::ffi::OsString::new(), PathSource::Explicit);
 
     assert_eq!(
@@ -572,7 +572,7 @@ fn the_reads_run_the_supplied_git_in_the_supplied_directory_and_are_bounded() {
     std::fs::write(&fake_git, script).unwrap();
     std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let ctx = Context::for_desktop(dir.path().join("store").into(), "http://unused")
+    let ctx = Context::for_desktop(dir.path().join("store"), "http://unused")
         .with_tool_search_path(bin.as_os_str().to_owned(), PathSource::Explicit);
 
     // Bounded: the child sleeps far past the bound, and the read reports an
@@ -641,11 +641,8 @@ fn fake_git(bin: &Path, log: &Path, behavior: &str) {
 /// A probe context whose tool search path is ONLY `bin`.
 #[cfg(unix)]
 fn probe_ctx(bin: &Path) -> crate::context::Context {
-    crate::context::Context::for_desktop(
-        bin.parent().unwrap().join("store").into(),
-        "http://unused",
-    )
-    .with_tool_search_path(bin.as_os_str().to_owned(), PathSource::Explicit)
+    crate::context::Context::for_desktop(bin.parent().unwrap().join("store"), "http://unused")
+        .with_tool_search_path(bin.as_os_str().to_owned(), PathSource::Explicit)
 }
 
 #[cfg(unix)]

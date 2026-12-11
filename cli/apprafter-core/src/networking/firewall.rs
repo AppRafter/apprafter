@@ -254,10 +254,8 @@ pub fn prepare_cloudflare_origin(
     }
 
     let cluster_name = state
-        .hetzner_cloud
-        .as_ref()
-        .and_then(|_| None::<String>)
-        .or(state.cluster_name.clone())
+        .cluster_name
+        .clone()
         .or(config.cluster_name)
         .unwrap_or_else(|| DEFAULT_CLUSTER_NAME.to_string());
     let fw_name = firewall_name(&cluster_name);
@@ -512,7 +510,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("store");
         cli_core::owner_only::create_dir_all_from(&store, &store).unwrap();
-        let ctx = Context::for_desktop(store.clone(), &s.url());
+        let ctx = Context::for_desktop(store.clone(), s.url());
         cli_core::save_target(
             &ctx.store(),
             &cli_core::Target {
@@ -563,7 +561,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("store");
         cli_core::owner_only::create_dir_all_from(&store, &store).unwrap();
-        let ctx = Context::for_desktop(store.clone(), &s.url());
+        let ctx = Context::for_desktop(store.clone(), s.url());
         cli_core::save_target(
             &ctx.store(),
             &cli_core::Target {

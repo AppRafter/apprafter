@@ -459,7 +459,7 @@ pub fn up_execute(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn up_execute_with(
     ctx: &Context,
     target: &TargetRef,

@@ -448,7 +448,7 @@ fn a_late_visibility_loss_refuses_the_ask_and_releases_the_flight() {
 /// `not_determined`, and a fact that moves after the delayed read —
 /// and claims the offer, once per installation, only when everything
 /// holds, with the osNotify fact re-read inside the store's writer lock.
-
+///
 /// A fresh store over an owned directory: the settings the decision
 /// claims into (`osNotify` on by default), and the file a restart reads.
 fn fresh_store() -> (tempfile::TempDir, SettingsStore) {
@@ -476,7 +476,7 @@ fn the_take_claims_once_for_an_eligible_not_determined_unlock_and_persists_the_c
         "THIS call durably claimed the offer"
     );
     assert!(store.notice_permission_introduction_offered());
-    assert_eq!(store.get().os_notify, true, "osNotify untouched");
+    assert!(store.get().os_notify, "osNotify untouched");
     // The restart: a fresh store over the same directory keeps the claim,
     // and the next take — same eligible facts — claims nothing.
     let reloaded = SettingsStore::load(_dir.path(), &SystemClock);

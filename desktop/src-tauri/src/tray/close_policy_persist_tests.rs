@@ -349,6 +349,7 @@ fn begin_write_admits_once_sets_the_real_mark_repeated_admission_yields_no_io_au
 fn cancellation_before_admission_performs_zero_owned_write_calls_while_cancellation_after_admission_never_rolls_back_and_the_late_finish_is_dead_with_same_core_liveness(
 ) {
     struct FakeJob {
+        #[allow(dead_code)]
         reservation: PersistReservation,
         calls: Arc<AtomicUsize>,
     }
@@ -575,7 +576,7 @@ fn finish_write_success_clears_the_mark_and_issues_genuine_fresh_proof2_with_a_n
         WriteAdmission::Admitted
     ));
     let completion = now + Duration::from_millis(250);
-    let (proof2_handle, proof2_deadline) =
+    let (proof2_handle, _proof2_deadline) =
         match core.finish_write(&handle, WriteResult::Succeeded, completion) {
             WriteDecision::Proof2 { handle, deadline } => (handle, deadline),
             _ => panic!("expected genuine Proof2"),

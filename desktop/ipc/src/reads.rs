@@ -1301,7 +1301,7 @@ mod tests {
     #[test]
     fn only_a_missing_manifest_is_scaffold_material_and_a_present_source_is_not() {
         let at = |manifest| {
-            serde_json::to_value(&add_source_read(
+            serde_json::to_value(add_source_read(
                 apprafter_core::apps::source::CheckoutSource::Unavailable(
                     apprafter_core::apps::source::SourceUnavailable::NoGit,
                 ),

@@ -39,6 +39,7 @@ pub enum Outcome {
 
 /// What an interest's wait ends with.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum Answer {
     Made(Outcome),
     Cancelled,

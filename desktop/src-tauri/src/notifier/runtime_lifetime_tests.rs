@@ -122,7 +122,7 @@ fn root() -> Root {
     }
 }
 
-fn key_of(config_root: &PathBuf) -> StoreKey {
+fn key_of(config_root: &std::path::Path) -> StoreKey {
     StoreKey::from_bytes(&config_store_identifier(config_root).expect("the root resolves"))
         .expect("a declared key")
 }
@@ -491,7 +491,7 @@ fn d5_notifier_runtime_lifetime_concurrent_bind_and_release_deliver_exactly_once
             "round {round}: terminal after both complete"
         );
         assert!(
-            matches!(binder_answer, Ok(_)),
+            binder_answer.is_ok(),
             "round {round}: the single binder is never AlreadyBound: {binder_answer:?}"
         );
         assert!(

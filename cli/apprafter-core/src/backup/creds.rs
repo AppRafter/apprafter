@@ -50,7 +50,10 @@ pub struct BackupCredentials {
 impl fmt::Debug for BackupCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BackupCredentials")
-            .field("passphrase", &self.passphrase.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "passphrase",
+                &self.passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
             .field(
                 "s3_access_key_id",
                 &self.s3_access_key_id.as_ref().map(|_| "[REDACTED]"),
@@ -166,11 +169,7 @@ pub fn validate_required_s3_creds(creds: &BTreeMap<String, SecretString>) -> Res
     let missing: Vec<&str> = REQUIRED_S3_CRED_KEYS
         .iter()
         .copied()
-        .filter(|k| {
-            creds
-                .get(*k)
-                .is_none_or(|v| v.expose().trim().is_empty())
-        })
+        .filter(|k| creds.get(*k).is_none_or(|v| v.expose().trim().is_empty()))
         .collect();
     if missing.is_empty() {
         return Ok(());

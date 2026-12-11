@@ -976,10 +976,7 @@ mod key_change_state_tests {
             SecretsMode::Locking,
             SecretsMode::Unlocking,
         ] {
-            assert!(matches!(
-                key_change_state(&report(dir.path(), mode), &store),
-                None
-            ));
+            assert!(key_change_state(&report(dir.path(), mode), &store).is_none());
         }
         assert!(matches!(
             key_change_state(&report(dir.path(), SecretsMode::Rotating), &store),

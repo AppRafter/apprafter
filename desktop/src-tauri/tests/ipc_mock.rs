@@ -991,8 +991,7 @@ fn tray_ipc_readiness_answers_locked_like_unlocked() {
     assert!(rig.shell.lock.is_locked());
     // The stale id refusal is the same either way.
     let error = invoke(&rig, "tray_notice_ready", json!({ "registration": 9 }))
-        .err()
-        .expect("the stale ready refuses");
+        .expect_err("the stale ready refuses");
     assert_eq!(
         error["message"],
         "the readiness announcement was not accepted"
@@ -1040,7 +1039,7 @@ fn tray_ipc_readiness_refuses_after_the_quit_retired_the_leaf() {
     assert_eq!(invoke(&rig, "tray_notice_prepare", json!({})), Ok(json!(1)));
     assert!(rig.shell.begin_quit(), "the quit began");
     let reply = invoke(&rig, "tray_notice_prepare", json!({}));
-    let error = reply.err().expect("the terminal leaf refuses prepare");
+    let error = reply.expect_err("the terminal leaf refuses prepare");
     assert!(
         error.is_object() && error.get("code").is_some_and(|c| c.is_null()),
         "the refusal is a codeless safe UiError: {error:?}"
@@ -1052,7 +1051,7 @@ fn tray_ipc_readiness_refuses_after_the_quit_retired_the_leaf() {
     // Ready and revoke of the dead episode: refused / no-op Ok, never a
     // revival.
     let ready = invoke(&rig, "tray_notice_ready", json!({ "registration": 1 }));
-    let ready_error = ready.err().expect("the terminal leaf refuses ready");
+    let ready_error = ready.expect_err("the terminal leaf refuses ready");
     assert_eq!(
         ready_error["message"], "the readiness announcement was not accepted",
         "{ready_error:?}"

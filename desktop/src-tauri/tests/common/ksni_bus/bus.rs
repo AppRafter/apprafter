@@ -25,7 +25,7 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How long the daemon has to print its address before the start fails.
 const ADDRESS_BOUND: Duration = Duration::from_secs(5);
@@ -466,7 +466,7 @@ impl PrivateBus {
             .truncate(true)
             .open(&stderr_path)
             .expect("the daemon's owned stderr file opens");
-        let mut daemon = Command::new("dbus-daemon")
+        let daemon = Command::new("dbus-daemon")
             .arg(format!("--config-file={}", config.display()))
             .args(["--nofork", "--print-address=1"])
             .stdout(Stdio::from(stdout))

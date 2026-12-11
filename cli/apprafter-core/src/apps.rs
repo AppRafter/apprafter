@@ -424,7 +424,7 @@ pub fn filter<'a>(items: &'a [Value], project: &str, all_projects: bool) -> Vec<
 pub fn rows(items: &[Value], project: &str, all_projects: bool) -> Vec<AppListRow> {
     filter(items, project, all_projects)
         .into_iter()
-        .map(|app| row(app))
+        .map(row)
         .collect()
 }
 
@@ -562,7 +562,7 @@ pub fn any_matched_selector(plans: &[StatusPlan]) -> bool {
 pub fn deployed_workload_names(apps: &[Value]) -> Vec<String> {
     let mut names: Vec<String> = apps
         .iter()
-        .flat_map(|app| apprafter_app_refs(app))
+        .flat_map(apprafter_app_refs)
         .map(|r| r.name)
         .collect();
     names.sort();
@@ -1141,6 +1141,7 @@ pub struct ImageStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "cr", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum CrFacts {
     /// The CR is there. `phase` is the operator's `status.phase`, verbatim — `None` when
     /// the CR has not been given one yet, a fact and never an invented word. WI-1120
@@ -1221,6 +1222,7 @@ pub struct WorkloadDetail {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "selected", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum SelectedWorkload {
     /// No drill-in was asked for — [`registration_with`]'s answer: it reads the primary
     /// and its siblings and nothing else.

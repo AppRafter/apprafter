@@ -162,6 +162,7 @@ mod tests {
     /// window-visibility facts as its last step, so a recorded publication
     /// is the reveal path's proof, never a visibility claim (the mock
     /// runtime's visibility ask answers fixed `true`).
+    #[allow(clippy::type_complexity)]
     fn window_rig() -> (
         tauri::App<tauri::test::MockRuntime>,
         tauri::WebviewWindow<tauri::test::MockRuntime>,

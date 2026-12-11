@@ -155,7 +155,7 @@ mod tests {
         assert_eq!(v["ready"]["workload"], "web", "{v}");
         assert_eq!(v["ready"]["containerPort"], 80, "{v}");
         assert!(
-            v.to_string().contains("http") == false,
+            !v.to_string().contains("http"),
             "no URL rides the typed fact: {v}"
         );
     }

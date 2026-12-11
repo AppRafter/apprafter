@@ -236,12 +236,12 @@ impl<R: Runtime> CloseEffects for NativeCloseDeps<R> {
         // nowhere else; dropping it resets no latch.
         let Some(root) = self.root() else {
             tracing::warn!("the close quit grant arrived after the root went");
-            drop(grant);
+            let _ = grant;
             return;
         };
         let Some(shell) = root.shell() else {
             tracing::warn!("the close quit grant arrived after the shell went");
-            drop(grant);
+            let _ = grant;
             return;
         };
         // WI-954: the already-minted grant routes through the app's
@@ -251,7 +251,7 @@ impl<R: Runtime> CloseEffects for NativeCloseDeps<R> {
         // honest way, off MAIN's admission path and off this actor
         // thread's guard scope alike.
         app::request_close_quit(root.app_handle(), &shell);
-        drop(grant);
+        let _ = grant;
     }
 
     fn tray_changed(&self) {

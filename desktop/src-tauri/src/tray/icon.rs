@@ -129,7 +129,9 @@ impl IconBitmap {
     /// pixel's `0xAARRGGBB` written big-endian, so the bytes are A, R, G, B.
     pub fn argb(&self) -> Vec<u8> {
         self.rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|p| [p[3], p[0], p[1], p[2]])
             .collect()
     }

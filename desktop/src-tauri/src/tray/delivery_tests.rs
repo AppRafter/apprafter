@@ -307,6 +307,7 @@ enum End {
     /// Keep answering the last instant: steady state, no new facts.
     RepeatLast,
     /// The source is gone: the next sample ends the loop.
+    #[allow(dead_code)]
     SourceGone,
 }
 
@@ -1343,7 +1344,7 @@ fn rejected_install_keeps_caller_ownership() {
             counter.bump();
         })
     };
-    let mut delivery = TrayDelivery::with_interval(IDLE_INTERVAL);
+    let delivery = TrayDelivery::with_interval(IDLE_INTERVAL);
     let handle = delivery.handle();
     delivery.stop_request();
     let seam_before = Arc::strong_count(&seam_dyn);

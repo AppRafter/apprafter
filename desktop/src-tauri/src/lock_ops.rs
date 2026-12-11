@@ -214,7 +214,7 @@ fn refused(message: &str, help: &str) -> DesktopError {
 /// back-off's refusal while waiting after failed checks (B74).
 pub fn lock_on_ways(shell: &Shell) -> Result<LockOnWays, DesktopError> {
     let slots = crate::os_slots::process();
-    lock_on_ways_with(shell, &*slots)
+    lock_on_ways_with(shell, &slots)
 }
 
 pub(crate) fn lock_on_ways_with(
@@ -309,7 +309,7 @@ pub(crate) fn plan_lock_on_with(
             "The Security page shows what opens them.",
         )),
     };
-    let (mut plan, first, key) = match way {
+    let (plan, first, key) = match way {
         LockOnWayArg::LockPassword => {
             lock::check_password(&secret)?;
             let mut plan = lock::plan_on(&shell.context, timeout_minutes, WayAsked::LockPassword)?;

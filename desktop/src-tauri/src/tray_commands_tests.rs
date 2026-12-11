@@ -927,7 +927,7 @@ fn the_settings_invalidation_callback_observes_the_token_gone_and_fires_only_on_
 
     // A committed save with a live pipeline: fired once, and the
     // callback's own cached read saw the pending token already gone.
-    let request_id = rig.reach_notice();
+    let _request_id = rig.reach_notice();
     rig.shell
         .set_settings(Settings {
             lock_on_start: false,

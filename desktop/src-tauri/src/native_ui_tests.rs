@@ -48,6 +48,7 @@ fn within(what: &str, ready: impl Fn() -> bool) {
 /// carry the default's lock_enabled with lock_on_start off).
 struct Rig {
     _dir: tempfile::TempDir,
+    #[allow(dead_code)]
     clock: Arc<ManualClock>,
     shell: Arc<Shell>,
 }
@@ -131,6 +132,7 @@ struct RecordedDispatch {
     next_index: AtomicUsize,
     ran_order: Mutex<Vec<usize>>,
     dispatches: AtomicUsize,
+    #[allow(dead_code)]
     queued_total: AtomicUsize,
 }
 
@@ -210,6 +212,7 @@ fn events_of(controller: &Arc<RecordingController>) -> Vec<&'static str> {
 
 /// The exact factory signature install_once takes, spelled out here so a
 /// fixture closure cannot drift from the production shape.
+#[allow(dead_code)]
 type Factory<'a> = &'a dyn Fn(
     Option<Presentation>,
     ActionSink,
@@ -429,7 +432,7 @@ fn failed_and_refused_starts_stay_honest_and_never_respawn() {
     let rig = rig();
     establish_rig_notifier(&rig.shell, rig._dir.path());
     let app = mock_app();
-    let (slot, root) = root_rig(&app);
+    let (_slot, root) = root_rig(&app);
     root.bind_shell(&rig.shell).expect("the shell binds once");
     start_recovery(&root).expect("recovery starts first");
     let recovery = root.recovery().expect("the recovery handle is published");
@@ -529,7 +532,7 @@ fn a_refused_start_is_typed_once_and_never_respawns() {
     let rig = rig();
     establish_rig_notifier(&rig.shell, rig._dir.path());
     let app = mock_app();
-    let (slot, root) = root_rig(&app);
+    let (_slot, root) = root_rig(&app);
     root.bind_shell(&rig.shell).expect("the shell binds once");
     start_recovery(&root).expect("recovery starts first");
     let recovery = root.recovery().expect("the recovery handle is published");

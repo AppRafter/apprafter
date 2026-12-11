@@ -133,13 +133,13 @@ impl WatcherIface {
                 .push(JournalEntry::HostFlippedFalse(service.to_owned()));
         }
         // A real watcher announces the item; best-effort, nothing subscribes.
-        let _ = self.conn.emit_signal(
+        std::mem::drop(self.conn.emit_signal(
             None::<&str>,
             WATCHER_PATH,
             WATCHER_IFACE,
             "StatusNotifierItemRegistered",
             &(service,),
-        );
+        ));
         Ok(())
     }
 
@@ -246,13 +246,13 @@ async fn serve(
                     .lock()
                     .unwrap()
                     .push(JournalEntry::Pruned(name.clone()));
-                let _ = conn.emit_signal(
+                std::mem::drop(conn.emit_signal(
                     None::<&str>,
                     WATCHER_PATH,
                     WATCHER_IFACE,
                     "StatusNotifierItemUnregistered",
                     &(name.as_str(),),
-                );
+                ));
             }
         }
     }

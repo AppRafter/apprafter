@@ -230,7 +230,7 @@ pub fn list_snapshots(
 
     let raw_json = runner
         .run_stdout(&restic_snapshots_argv(&repo), &pass)
-        .map_err(|e| CoreError::from(e))?;
+        .map_err(CoreError::from)?;
     let snapshots = parse_snapshots_array(&raw_json)?;
     let this_uid = read_cluster_uid(access.kube(), cancel).ok();
     let view = ClusterView {

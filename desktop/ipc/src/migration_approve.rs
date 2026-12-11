@@ -66,6 +66,7 @@ pub struct MigrationApproveForm {
     rename_all = "snake_case",
     rename_all_fields = "camelCase"
 )]
+#[allow(clippy::large_enum_variant)]
 pub enum MigrationApprovePrepared {
     /// The exact plan answered pending and its identity is holdable: the
     /// reviewed content is HELD in the operation manager — the whole typed

@@ -337,7 +337,7 @@ impl Drop for LinuxController {
 /// poll: the guard is constructed when the returned future is built and
 /// moved into it, so dropping the future — unpolled or mid-wait —
 /// cancels the already-enqueued request. Normal completion defuses it.
-struct CancelGuard {
+pub(crate) struct CancelGuard {
     slot: Arc<CloseSlot>,
     defused: bool,
 }

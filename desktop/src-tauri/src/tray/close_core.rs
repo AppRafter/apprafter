@@ -362,6 +362,7 @@ impl LeafState {
     /// transitions, no locking, and no Arc-owning reservation — the
     /// returned stamp is the exact successful physical-slot stamp from
     /// which the wrapper builds its owning guard outside the lock.
+    #[allow(dead_code)]
     fn reserve_persist(&mut self, pipeline: &Pipeline) -> Result<(u64, OpHandle), CloseRefusal> {
         if self.terminal {
             return Err(CloseRefusal::Closed);
@@ -399,6 +400,7 @@ impl LeafState {
     /// no locking, and no Arc-owning reservation — the returned stamp is
     /// the exact successful physical-slot stamp from which the wrapper
     /// builds its owning guard outside the lock.
+    #[allow(dead_code)]
     fn reserve_main(
         &mut self,
         pipeline: &Pipeline,
@@ -445,6 +447,7 @@ impl LeafState {
 }
 
 /// Data-only verdict for settling one [`OpHandle`].
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettleOutcome {
     /// Full match inside the deadline; consumed exactly once.
@@ -467,7 +470,7 @@ pub(crate) enum CloseRefusal {
 
 /// The dormant close core: one mutex-guarded leaf; the constructor starts
 /// nothing and every outcome is owned in-memory data.
-pub(crate) struct CloseCore {
+pub struct CloseCore {
     leaf: Mutex<LeafState>,
 }
 
@@ -519,6 +522,7 @@ impl CloseCore {
     /// Begins a new pipeline: mints the next checked epoch, publishes it
     /// as current and immediately invalidates the previous pipeline's
     /// token and expected operation; epoch exhaustion closes terminally.
+    #[allow(dead_code)]
     fn begin_pipeline(&self) -> Result<Pipeline, CloseRefusal> {
         let mut leaf = self.lock();
         leaf.begin_pipeline()
@@ -527,6 +531,7 @@ impl CloseCore {
     /// Mints — or idempotently re-returns — the current pipeline's nonzero
     /// notice token, retained at the leaf and copied FROM it into every
     /// later issue; exhaustion closes terminally instead of aliasing zero.
+    #[allow(dead_code)]
     fn mint_notice(&self, pipeline: &Pipeline) -> Result<NoticeToken, CloseRefusal> {
         let mut leaf = self.lock();
         leaf.mint_notice(pipeline)
@@ -538,6 +543,7 @@ impl CloseCore {
     /// sample and budget with checked arithmetic; any previously expected
     /// operation — even an equal retry — becomes stale, and exhaustion
     /// closes terminally instead of stamping an unusable deadline.
+    #[allow(dead_code)]
     fn issue(
         &self,
         pipeline: &Pipeline,
@@ -561,6 +567,7 @@ impl CloseCore {
     /// builds the Arc-owning reservation from the exact stamp outside
     /// that block, with no fallible step in between; the returned guard
     /// is moved into the queued job before dispatch.
+    #[allow(dead_code)]
     fn reserve_persist(
         core: &Arc<Self>,
         pipeline: &Pipeline,
@@ -590,6 +597,7 @@ impl CloseCore {
     /// Arc-owning reservation from the exact stamp outside that block,
     /// with no fallible step in between; the guard moves INTO the
     /// dispatched closure before submission.
+    #[allow(dead_code)]
     fn reserve_main(
         core: &Arc<Self>,
         pipeline: &Pipeline,
@@ -614,6 +622,7 @@ impl CloseCore {
     /// and FULL stored identity before any deadline comparison: a full
     /// match consumes the expectation exactly once, every mismatch or
     /// closed core is `Dead` that leaves the real expectation untouched.
+    #[allow(dead_code)]
     fn settle(&self, handle: &OpHandle, now: Instant) -> SettleOutcome {
         let mut leaf = self.lock();
         if leaf.terminal {
@@ -644,6 +653,7 @@ impl CloseCore {
     /// physical slot — only the owning guard's actual drop releases
     /// it. A cancellation committed after deadline observation wins by
     /// clearing the expectation this boundary then finds gone.
+    #[allow(dead_code)]
     fn admit_reserved(&self, handle: &OpHandle, kind: SlotKind, now: Instant) -> SettleOutcome {
         let mut leaf = self.lock();
         if leaf.terminal {
@@ -671,6 +681,7 @@ impl CloseCore {
 
     /// Observes the once-stamped deadline without consuming it; `None` when
     /// nothing admissible matches, inner `None` when no deadline was issued.
+    #[allow(dead_code)]
     fn observe_deadline(&self, handle: &OpHandle) -> Option<Option<Instant>> {
         let leaf = self.lock();
         let expected = leaf
@@ -724,6 +735,7 @@ impl CloseCore {
     /// Ordinarily invalidates the matching current pipeline (its identity,
     /// token and expectation), leaving the core open; a mismatch changes
     /// nothing and answers false.
+    #[allow(dead_code)]
     fn invalidate(&self, pipeline: &Pipeline) -> bool {
         let mut leaf = self.lock();
         if leaf.terminal || leaf.current_epoch != Some(pipeline.epoch) {
@@ -872,6 +884,7 @@ impl CloseCore {
     /// close-activation reads this instead of sampling any adapter —
     /// the leaf is the single authority, and a terminal leaf answers
     /// false.
+    #[allow(dead_code)]
     pub(crate) fn consumer_ready(&self) -> bool {
         self.lock().consumer_ready()
     }

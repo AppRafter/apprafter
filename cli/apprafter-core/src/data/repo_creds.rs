@@ -8,17 +8,15 @@ use cli_providers::k8s::sealing::{
     build_sealed_secret, controller_cert_raw_path, public_key_from_cert_pem,
 };
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use zeroize::Zeroize;
 
-use crate::apps::register::coverage::{
-    SOURCECRED_NAMESPACE, normalize_repo_url, repo_prefixes_of,
-};
+use crate::apps::register::coverage::{normalize_repo_url, repo_prefixes_of, SOURCECRED_NAMESPACE};
 use crate::cancel::CancellationToken;
 use crate::cluster::ClusterAccess;
 use crate::context::SecretString;
 use crate::error::{CoreError, CoreResult};
-use crate::kube::data::{DATA_GROUP_VERSION, KubeDataApplied, KubeDataDeleteOutcome};
+use crate::kube::data::{KubeDataApplied, KubeDataDeleteOutcome, DATA_GROUP_VERSION};
 use crate::kube::{Kube, KubeDeleted, KubeErrorKind, KubeGet, KubeScope};
 use crate::op::{ChangeAction, Plan, PlanClass, PlannedChange};
 use crate::target_ref::TargetRef;
@@ -69,6 +67,7 @@ pub struct SourceCredentialDetail {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "credential", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum NamedSourceCredential {
     Found { detail: SourceCredentialDetail },
     Missing,
@@ -228,9 +227,16 @@ pub enum RepoCredsRotateExecuted {
     rename_all_fields = "camelCase"
 )]
 pub enum NoRepoCredsRemove {
-    Missing { name: String },
-    InUse { name: String, dependent_apps: Vec<String> },
-    UnholdableIdentity { name: String },
+    Missing {
+        name: String,
+    },
+    InUse {
+        name: String,
+        dependent_apps: Vec<String>,
+    },
+    UnholdableIdentity {
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,16 +328,20 @@ fn parse_auth_kind(raw: &str) -> Result<AuthKind, String> {
     match raw.trim() {
         "pat" => Ok(AuthKind::Pat),
         "basic" => Ok(AuthKind::Basic),
-        "ssh" => Err(
-            "SSH-key auth is not supported yet — choose 'pat' or 'basic' for now.".to_string(),
-        ),
+        "ssh" => {
+            Err("SSH-key auth is not supported yet — choose 'pat' or 'basic' for now.".to_string())
+        }
         other => Err(format!(
             "Unknown auth type '{other}' — accepted values are 'pat' or 'basic'."
         )),
     }
 }
 
-fn validate_token(token: &str, auth: AuthKind, skip_validation: bool) -> Result<(), (bool, String)> {
+fn validate_token(
+    token: &str,
+    auth: AuthKind,
+    skip_validation: bool,
+) -> Result<(), (bool, String)> {
     if token.is_empty() {
         return Err((true, "Token cannot be empty.".to_string()));
     }
@@ -438,7 +448,12 @@ fn status_summary(cred: &Value) -> String {
     if conds.is_empty() {
         return "pending".to_string();
     }
-    let find = |kind: &str| conds.iter().find(|c| c.kind == kind).map(|c| c.status.as_str());
+    let find = |kind: &str| {
+        conds
+            .iter()
+            .find(|c| c.kind == kind)
+            .map(|c| c.status.as_str())
+    };
     let mut parts = Vec::new();
     if let Some(s) = find("GitPresent") {
         parts.push(format!("git:{s}"));
@@ -458,12 +473,16 @@ fn esc_json_pointer(key: &str) -> String {
 }
 
 fn annotation(cred: &Value, key: &str) -> Option<String> {
-    text(cred, &format!("/metadata/annotations/{}", esc_json_pointer(key)))
+    text(
+        cred,
+        &format!("/metadata/annotations/{}", esc_json_pointer(key)),
+    )
 }
 
 fn row_of(cred: &Value) -> Option<SourceCredentialRow> {
     let name = text(cred, "/metadata/name")?;
-    let namespace = text(cred, "/metadata/namespace").unwrap_or_else(|| SOURCECRED_NAMESPACE.into());
+    let namespace =
+        text(cred, "/metadata/namespace").unwrap_or_else(|| SOURCECRED_NAMESPACE.into());
     Some(SourceCredentialRow {
         name,
         namespace,
@@ -649,7 +668,8 @@ pub fn add_prepare_with(
             why: NoRepoCredsAdd::EmptyUsername,
         });
     }
-    if let Err((empty, message)) = validate_token(req.token.expose(), auth_kind, req.skip_validation)
+    if let Err((empty, message)) =
+        validate_token(req.token.expose(), auth_kind, req.skip_validation)
     {
         return Ok(RepoCredsAddPrepared::Refused {
             why: if empty {
@@ -841,7 +861,8 @@ pub fn rotate_prepare_with(
             });
         }
     };
-    if let Err((empty, message)) = validate_token(req.token.expose(), auth_kind, req.skip_validation)
+    if let Err((empty, message)) =
+        validate_token(req.token.expose(), auth_kind, req.skip_validation)
     {
         return Ok(RepoCredsRotatePrepared::Refused {
             why: if empty {
@@ -999,7 +1020,9 @@ pub fn remove_prepare_with(
                 kind: "SourceCredential".to_string(),
                 object: format!("{SOURCECRED_NAMESPACE}/{name}"),
                 action: ChangeAction::Delete,
-                detail: Some("Deletes credential registration (UID/resourceVersion guarded)".into()),
+                detail: Some(
+                    "Deletes credential registration (UID/resourceVersion guarded)".into(),
+                ),
             },
             PlannedChange {
                 kind: "SealedSecret".to_string(),
@@ -1225,7 +1248,10 @@ mod tests {
                 assert_eq!(inferred_registry_host, Some("ghcr.io/acme/".to_string()));
                 assert_eq!(plan.class, PlanClass::Bounded);
                 let plan_text = format!("{} {:?}", plan.title, plan.changes);
-                assert!(!plan_text.contains(&sentinel), "token leaked into plan review!");
+                assert!(
+                    !plan_text.contains(&sentinel),
+                    "token leaked into plan review!"
+                );
             }
             RepoCredsAddPrepared::Refused { why } => panic!("unexpected refusal: {why:?}"),
         }
@@ -1285,10 +1311,11 @@ mod tests {
             remove_prepare_with(&kube, target.clone(), "gh-main", false, &cancel).unwrap();
         match blocked {
             RepoCredsRemovePrepared::Refused {
-                why: NoRepoCredsRemove::InUse {
-                    name,
-                    dependent_apps,
-                },
+                why:
+                    NoRepoCredsRemove::InUse {
+                        name,
+                        dependent_apps,
+                    },
             } => {
                 assert_eq!(name, "gh-main");
                 assert_eq!(dependent_apps, vec!["shop-prod".to_string()]);

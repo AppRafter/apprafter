@@ -30,7 +30,9 @@ use crate::ksni_bus::protocol::{HANDSHAKE_BOUND, PROBE_ENV};
 #[derive(Debug)]
 pub struct Ended {
     pub status: Option<ExitStatus>,
+    #[allow(dead_code)]
     pub stdout: String,
+    #[allow(dead_code)]
     pub stderr: String,
 }
 
@@ -111,12 +113,12 @@ impl Probe {
         // reader clone is taken here, so nothing fallible can sit between the
         // spawn and the RAII owner.
         let reader = BufReader::new(parent_end.try_clone().expect("the socket clones"));
-        let mut child = command.spawn().expect("the probe child spawns");
+        let child = command.spawn().expect("the probe child spawns");
         let pid = child.id();
         // The RAII owner is installed IMMEDIATELY after the spawn — before any
         // reporting or handshake — so every post-spawn error path reaches the
         // owned bounded cleanup through this Drop.
-        let mut probe = Probe {
+        let probe = Probe {
             child,
             pid,
             reaped_latch: false,
@@ -200,7 +202,7 @@ impl Probe {
         let sockets = [self.writer.try_clone(), self.reader.get_ref().try_clone()];
         for socket in sockets {
             // Layer one: the clone for the shutdown handle.
-            let mut stream = match socket {
+            let stream = match socket {
                 Ok(stream) => stream,
                 Err(clone_error) => {
                     self.report.cleanup_error(&format!(

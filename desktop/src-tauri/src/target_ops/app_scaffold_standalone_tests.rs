@@ -323,7 +323,7 @@ fn the_standalone_generate_runs_once_with_the_legacy_receipt_and_reports_the_eff
     let s = store();
     let folder = project(&s, "project");
     std::fs::write(folder.join(".gitignore"), "node_modules\n").unwrap();
-    let (root, nested) = legacy_tree(&folder);
+    let (root, _nested) = legacy_tree(&folder);
     let (view, review) = ready(&s, &folder);
 
     // The review named the exact relative paths, parents before children.
@@ -737,7 +737,7 @@ fn the_standalone_outcome_crosses_whole_as_the_operation_s_result() {
     assert_eq!(wire["cleanup"]["cleanup"], "not_attempted", "{wire}");
     assert_eq!(wire["gitignore"]["gitignore"], "failed", "{wire}");
     assert_eq!(
-        serde_json::to_value(&StandaloneScaffoldRefusal::Core(
+        serde_json::to_value(StandaloneScaffoldRefusal::Core(
             apprafter_core::apps::scaffold::NoStandaloneScaffold::ReplacementChanged {
                 path: "/p".into(),
                 detail: "d".into(),

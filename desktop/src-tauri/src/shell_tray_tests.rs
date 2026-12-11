@@ -15,7 +15,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -550,9 +550,11 @@ fn settings_save_asks_a_failed_save_does_not() {
     );
     let (rx, _tap) = register_tap(&r.shell);
     r.shell.tray_start().expect("the production start");
-    let mut changed = Settings::default();
-    changed.tray_badge = false;
-    changed.lock_enabled = false;
+    let changed = Settings {
+        tray_badge: false,
+        lock_enabled: false,
+        ..Settings::default()
+    };
     r.shell.set_settings(changed).expect("the save");
     let sample = wait_sample(&rx, "the save's ask");
     let Sample::Facts { badge, menu, .. } = sample else {

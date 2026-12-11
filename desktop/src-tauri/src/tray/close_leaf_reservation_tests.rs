@@ -145,7 +145,7 @@ fn leaf_reserve_guard_composes_begin_mint_and_main_with_exact_once_stamped_deadl
 #[test]
 fn leaf_reserve_helper_persist_busy_with_held_slot_precedes_exhaustion_until_actual_drop() {
     let core = CloseCore::new();
-    let now = Instant::now();
+    let _now = Instant::now();
 
     // Hold the persist slot through the real helper under one guard.
     let (pipeline, stamp, handle) = {

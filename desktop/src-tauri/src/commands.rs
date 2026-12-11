@@ -28,7 +28,7 @@ use apprafter_core::data::repo_creds::{NamedSourceCredential, SourceCredentialRo
 use apprafter_core::data::secret::SealedSecretRow;
 use apprafter_core::data::volume::{NamedSharedVolume, SharedVolumeRow};
 use apprafter_core::lifecycle::ClusterAccessStatus;
-use apprafter_core::lock::{LockReport, PasswordAdvice, RotateKind};
+use apprafter_core::lock::{PasswordAdvice, RotateKind};
 use apprafter_core::migration::{MigrationPlanRow, NamedPlan};
 use apprafter_core::networking::{EgressStatus, NetworkingDomainsReport, TargetPublicIpReport};
 use apprafter_core::platform::PlatformReport;
@@ -39,7 +39,7 @@ use apprafter_core::status::StatusReport;
 use apprafter_core::target::{TargetListReport, TargetReport};
 use apprafter_core::tools::ToolchainReport;
 use apprafter_core::top::TopRead;
-use apprafter_core::{Event, PathSource, SecretString, UiError};
+use apprafter_core::{SecretString, UiError};
 use apprafter_desktop_ipc::{
     AddSourceRead, AppAddForm, AppInfo, AppRemoveForm, AppRestartForm, AppRollbackForm,
     AppUnpinForm, BackupCheckForm, BackupCreateForm, BackupCredsInput, BackupDisableForm,
@@ -774,6 +774,7 @@ pub async fn app_list(
 /// its Core-classified reach with no report; a cancel is the cancelled error. A wider
 /// read scope never widens a write: the operations keep their own exact checks.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn app_status(
     shell: ShellState<'_>,
     target: String,
@@ -1142,6 +1143,7 @@ pub fn op_start_app_open<R: Runtime>(
     // The browser decision lives here, at the IPC boundary: only an explicit
     // `true` builds a launcher, and the launcher is the native opener's own —
     // never a URL the page handed over.
+    #[allow(clippy::type_complexity)]
     let launch: Option<std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>> =
         if open_browser == Some(true) {
             Some(std::sync::Arc::new(move |url: &str| {
@@ -1755,6 +1757,7 @@ pub fn op_start_lifecycle_open_argocd<R: Runtime>(
     shell: ShellState<'_>,
     args: LifecycleOpenArgocdForm,
 ) -> Result<OpId, UiError> {
+    #[allow(clippy::type_complexity)]
     let launch: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>> = if args.open_browser {
         Some(Arc::new(move |url: &str| {
             crate::app::open_local_url(&app, url)

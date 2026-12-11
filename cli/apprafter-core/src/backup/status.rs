@@ -214,10 +214,10 @@ pub fn read_cluster_uid(kube: &dyn Kube, cancel: &CancellationToken) -> CoreResu
             ))
         })?;
     backup_core::cluster::cluster_uid_of(&ns).ok_or_else(|| {
-            CoreError::from(cli_core::CliError::Other(
-                backup_core::cluster::identity_read_error("kube-system namespace has no metadata.uid"),
-            ))
-        })
+        CoreError::from(cli_core::CliError::Other(
+            backup_core::cluster::identity_read_error("kube-system namespace has no metadata.uid"),
+        ))
+    })
 }
 
 pub(crate) fn build_status_report(
@@ -338,11 +338,7 @@ pub(crate) fn is_job_running(job: &Value) -> bool {
 }
 
 fn parse_schedule_config(spec: &Value) -> BackupScheduleConfig {
-    let get_str = |k: &str| {
-        spec.get(k)
-            .and_then(Value::as_str)
-            .map(|s| s.to_string())
-    };
+    let get_str = |k: &str| spec.get(k).and_then(Value::as_str).map(|s| s.to_string());
     let tz = get_str("timeZone");
     let schedule = get_str("schedule");
     let check_schedule = get_str("checkSchedule");
@@ -473,11 +469,7 @@ fn resolve_job_outcome(
             );
         }
         if let Some(wait_reason) = pod_waiting_reason(pod) {
-            return (
-                BackupJobOutcomeKind::Running,
-                Some(wait_reason),
-                None,
-            );
+            return (BackupJobOutcomeKind::Running, Some(wait_reason), None);
         }
     }
 
@@ -595,7 +587,9 @@ fn parse_conditions(
         .pointer("/status/conditions")
         .and_then(Value::as_array);
     let find = |ty: &str| -> Option<BackupConditionView> {
-        let c = conds?.iter().find(|c| c.get("type").and_then(Value::as_str) == Some(ty))?;
+        let c = conds?
+            .iter()
+            .find(|c| c.get("type").and_then(Value::as_str) == Some(ty))?;
         let status = c
             .get("status")
             .and_then(Value::as_str)
@@ -630,7 +624,8 @@ fn parse_conditions(
 
     if predates {
         let fallback_ret = runner_status.and_then(|rs| {
-            (rs.last_prune_result.as_deref() == Some("not-permitted")).then(|| BackupConditionView {
+            (rs.last_prune_result.as_deref() == Some("not-permitted")).then(|| {
+                BackupConditionView {
                 cond_type: "BackupRetention".to_string(),
                 status: "False".to_string(),
                 reason: Some("PruneNotPermitted".to_string()),
@@ -640,6 +635,7 @@ fn parse_conditions(
                 ),
                 last_transition_time: rs.last_prune.clone(),
                 not_enforced_warning: true,
+            }
             })
         });
         return (None, fallback_ret);
@@ -649,10 +645,7 @@ fn parse_conditions(
 }
 
 fn operator_predates_conditions(ps: &Value) -> bool {
-    let Some(cur) = ps
-        .pointer("/status/currentVersion")
-        .and_then(Value::as_str)
-    else {
+    let Some(cur) = ps.pointer("/status/currentVersion").and_then(Value::as_str) else {
         return false;
     };
     let Ok(cur_ver) = semver::Version::parse(cur.trim_start_matches('v')) else {

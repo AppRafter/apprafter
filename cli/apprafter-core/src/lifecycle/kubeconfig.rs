@@ -68,6 +68,7 @@ pub fn kubeconfig_fetch(
     )
 }
 
+#[allow(clippy::type_complexity)]
 pub fn kubeconfig_fetch_with(
     ctx: &Context,
     target: &TargetRef,

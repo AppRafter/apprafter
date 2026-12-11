@@ -1207,8 +1207,6 @@ impl Drop for ModeGuard {
 #[test]
 #[cfg(unix)]
 fn atomic_pre_rename_write_failure_writes_nothing_and_advances_nothing() {
-    use std::fs::Permissions;
-
     let dir = owned_root();
     let key = key_of(&KEY_A);
     let hex = key.hex().to_string();
@@ -1500,8 +1498,8 @@ fn atomic_published_frame_disciplines_the_combined_retry() {
     );
     let snap = fresh.snapshot(NOW + CADENCE).expect("reads back");
     assert_eq!(snap.items.len(), 1, "still exactly one row");
-    assert_eq!(
-        snap.items[0].read, true,
+    assert!(
+        snap.items[0].read,
         "the retry never re-unread the row the person had read"
     );
     assert_eq!(snap.unread, 0, "the count follows the read flag");

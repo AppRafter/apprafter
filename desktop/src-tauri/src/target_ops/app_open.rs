@@ -307,10 +307,11 @@ fn kubectl_forward_failed(service: &str, exit: Option<i32>, stderr: &str) -> Cor
 ///   the loopback port, the end) — the terminal event is the authority that
 ///   closes the link a ready fact once opened.
 fn finish(answer: AppOpen) -> CoreResult<Outcome<serde_json::Value>> {
-    match &answer {
-        AppOpen::Forwarded {
-            resolution, end, ..
-        } => match end {
+    if let AppOpen::Forwarded {
+        resolution, end, ..
+    } = &answer
+    {
+        match end {
             ForwardEnd::Stopped { .. } => return Err(CoreError::Cancelled),
             ForwardEnd::Exited { exit, .. } if !exit.is_some_and(|code| code == 0) => {
                 return Err(kubectl_forward_failed(&resolution.service.name, *exit, ""));
@@ -326,8 +327,7 @@ fn finish(answer: AppOpen) -> CoreResult<Outcome<serde_json::Value>> {
                 ));
             }
             _ => {}
-        },
-        _ => {}
+        }
     }
     Ok(Outcome::Completed {
         result: super::to_json(&answer),

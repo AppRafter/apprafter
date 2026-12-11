@@ -164,14 +164,14 @@ enum Signal {
     Stop,
 }
 
-/// The doorbell is a PLAIN unit wake: the semantic facts it may stand
-/// for — a recovery pending-fact change and a completed disposal — are
-/// carried DURABLY in the two wake flags the actor re-reads on every
-/// pass, so a hint dropped by coalescing (capacity one, try_send fail)
-/// can never lose eligibility or a release notification (supervisor
-/// correction v2; GOTCHA-759). What each fact may DO stays separated:
-/// a recovery fact change may re-dispatch a held job; a completion
-/// fact may only retry a retained Busy proof.
+// The doorbell is a PLAIN unit wake: the semantic facts it may stand
+// for — a recovery pending-fact change and a completed disposal — are
+// carried DURABLY in the two wake flags the actor re-reads on every
+// pass, so a hint dropped by coalescing (capacity one, try_send fail)
+// can never lose eligibility or a release notification (supervisor
+// correction v2; GOTCHA-759). What each fact may DO stays separated:
+// a recovery fact change may re-dispatch a held job; a completion
+// fact may only retry a retained Busy proof.
 
 /// The mailbox the executor owns one end of and every handler the
 /// other: the bounded signal queue plus the capacity-one doorbell whose
@@ -767,9 +767,9 @@ impl CloseCoordinator {
         }
     }
 
-    /// The fixture-only COMPLETION hint was removed with the elapsed
-    /// quiet-window proof it supported (five-part correction,
-    /// requirement 1: causal service orderings only).
+    // The fixture-only COMPLETION hint was removed with the elapsed
+    // quiet-window proof it supported (five-part correction,
+    // requirement 1: causal service orderings only).
 
     fn lock_inner(&self) -> MutexGuard<'_, Option<CoordinatorMailbox>> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
@@ -895,9 +895,8 @@ impl CloseCoordinator {
             if let Some(watch) = in_flight {
                 let (_, deadline) = watch.parts();
                 if now >= deadline {
-                    match self.core.expire(watch, now) {
-                        ExpiryDecision::Quit(grant) => self.effects.quit(grant),
-                        _ => {}
+                    if let ExpiryDecision::Quit(grant) = self.core.expire(watch, now) {
+                        self.effects.quit(grant);
                     }
                     in_flight = None;
                 }
@@ -1084,14 +1083,11 @@ impl CloseCoordinator {
         // An already-overdue deadline is ZERO: the wait returns at
         // once and the loop top revalidates — never a blocking recv on
         // expired work (NOTE-2516 finding 2).
-        match earliest {
-            Some(deadline) => Some(
-                deadline
-                    .checked_duration_since(now)
-                    .unwrap_or(Duration::ZERO),
-            ),
-            None => None,
-        }
+        earliest.map(|deadline| {
+            deadline
+                .checked_duration_since(now)
+                .unwrap_or(Duration::ZERO)
+        })
     }
 }
 
@@ -1161,6 +1157,7 @@ impl<'a> Actor<'a> {
     /// site-assigned origin classifies the settlement, and a proved
     /// answer re-validates its permit on the VERY seam that minted it.
     /// Fresh fact samples ride the assessment; nothing is cached.
+    #[allow(clippy::type_complexity)]
     fn assess(
         &self,
         deadline: Instant,

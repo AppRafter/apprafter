@@ -73,6 +73,7 @@ impl Tracked {
 
     /// How many identities the association holds now.
     #[cfg(test)]
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.by_id.len()
     }

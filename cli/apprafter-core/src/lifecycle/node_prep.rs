@@ -219,7 +219,7 @@ pub fn node_prep_prepare(
         });
     };
     let cfg = load_target_config(&ctx.store(), target.name())?;
-    let configured_key = cfg.ssh_key_path.map(std::path::PathBuf::from);
+    let configured_key = cfg.ssh_key_path;
 
     let plan = Plan {
         class: PlanClass::Bounded,

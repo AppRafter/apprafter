@@ -44,7 +44,7 @@ use std::collections::BTreeSet;
 
 use crate::notifier::cycle::freshness::NotifierSnapshot;
 use crate::tray::contract::{LockMenu, Presentation};
-use crate::tray::icon::{self, BaseImage, IconError};
+use crate::tray::icon::{BaseImage, IconError};
 use crate::tray::model::{self, TrayView};
 use crate::tray::presentation;
 

@@ -19,6 +19,7 @@ use crate::tray::close_core::{CloseCore, ClosePhase, MainReservation, OpHandle, 
 /// One wake hint: non-owning, coalesced, carries NO job/guard/identity.
 /// `Gone` = actor shut down. Hints are ACTOR-LOCAL: no exported
 /// capability, no external post-shutdown producer claimed.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HintSend {
     Signalled,
@@ -196,7 +197,9 @@ pub(crate) struct MainParking<P> {
     held: Option<MainJob<P>>,
     return_tx: mpsc::SyncSender<MainJob<P>>,
     return_rx: mpsc::Receiver<MainJob<P>>,
+    #[allow(dead_code)]
     wake_tx: mpsc::SyncSender<()>,
+    #[allow(dead_code)]
     wake_rx: mpsc::Receiver<()>,
 }
 
@@ -240,6 +243,7 @@ impl<P> MainParking<P> {
     }
 
     /// Held transfer: moves the SAME job into the channel; nonblocking.
+    #[allow(dead_code)]
     pub(super) fn send_back(&self, job: MainJob<P>) -> ReturnSend<P> {
         try_return(&self.return_tx, job)
     }
@@ -251,6 +255,7 @@ impl<P> MainParking<P> {
 
     /// ACTOR-LOCAL hint: fresh, merged (coalesced), or gone. No job at
     /// the hint site: repeated hints cannot submit a copy.
+    #[allow(dead_code)]
     pub(super) fn hint(&self) -> HintSend {
         match self.wake_tx.try_send(()) {
             Ok(()) => HintSend::Signalled,
@@ -260,6 +265,7 @@ impl<P> MainParking<P> {
     }
 
     /// Actor-side nonblocking hint drain (blocking `recv` is adapter scope).
+    #[allow(dead_code)]
     pub(super) fn take_hint(&self) -> bool {
         self.wake_rx.try_recv().is_ok()
     }

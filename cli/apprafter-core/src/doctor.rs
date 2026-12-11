@@ -6070,7 +6070,7 @@ mod tests {
             "account password",
             &[N::AccountPasswordOffline, N::ManagesStore],
         );
-        let rows = account_password_rows(&[unchecked.clone()]);
+        let rows = account_password_rows(std::slice::from_ref(&unchecked));
         assert_eq!(
             rows.iter().map(|c| c.id).collect::<Vec<_>>(),
             [CheckId::AccountPasswordSlot, CheckId::StoreManagement]

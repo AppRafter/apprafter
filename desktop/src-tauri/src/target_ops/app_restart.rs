@@ -245,7 +245,7 @@ mod native_tests {
     use std::time::{Duration, Instant};
 
     use apprafter_core::{Context, Outcome};
-    use apprafter_desktop_ipc::{AuthOutcome, CancelledBy, OpEvent, OpId};
+    use apprafter_desktop_ipc::{OpEvent, OpId};
     use serde_json::{json, Value};
 
     use super::super::start_app_restart_prepare;
@@ -377,7 +377,9 @@ mod native_tests {
         shell: Arc<Shell>,
         auth: Arc<FakeAuthenticator>,
         run_log: PathBuf,
+        #[allow(dead_code)]
         counter: PathBuf,
+        #[allow(dead_code)]
         extra: PathBuf,
     }
 
@@ -497,6 +499,7 @@ mod native_tests {
         }
 
         /// Whether any kubectl call carried `needle` in its argv.
+        #[allow(dead_code)]
         fn ran(&self, needle: &str) -> bool {
             self.runs().iter().any(|line| line.contains(needle))
         }

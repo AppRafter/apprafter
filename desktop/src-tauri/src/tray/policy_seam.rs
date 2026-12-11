@@ -139,8 +139,7 @@ impl NativeSeam for UnimplementedSeam {
             let mut policy = self.policy.lock().unwrap();
             policy
                 .close_check_requested()
-                .map(|ticket| policy.proof(ticket, fact).permit)
-                .flatten()
+                .and_then(|ticket| policy.proof(ticket, fact).permit)
         };
         Box::pin(std::future::ready(CloseCheck {
             fact,

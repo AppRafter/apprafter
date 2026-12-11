@@ -978,17 +978,16 @@ fn suspend_workloads(
                 let argo_name = cr_str(argo, "/metadata/name", "");
                 if target_ns == ns
                     && (argo_name == name || argo_name.starts_with(&format!("{name}-")))
+                    && !suspended_argo.contains(&(argo_ns.clone(), argo_name.clone()))
                 {
-                    if !suspended_argo.contains(&(argo_ns.clone(), argo_name.clone())) {
-                        let _ = transport.merge_patch_namespaced(
-                            "applications.argoproj.io",
-                            &argo_ns,
-                            &argo_name,
-                            &json!({"spec":{"syncPolicy":{"automated":null}}}),
-                            cancel,
-                        )?;
-                        suspended_argo.push((argo_ns, argo_name));
-                    }
+                    let _ = transport.merge_patch_namespaced(
+                        "applications.argoproj.io",
+                        &argo_ns,
+                        &argo_name,
+                        &json!({"spec":{"syncPolicy":{"automated":null}}}),
+                        cancel,
+                    )?;
+                    suspended_argo.push((argo_ns, argo_name));
                 }
             }
             if !app_replicas
@@ -1173,7 +1172,7 @@ fn load_all_data(
         let pod_name = format!("{instance}-0");
         transport.exec_stream_from_file(
             &pod_name,
-            &APPRAFTER_SYSTEM_NAMESPACE,
+            APPRAFTER_SYSTEM_NAMESPACE,
             &["sh", "-c", DFLY_LOAD_SCRIPT],
             &tar_path,
             cancel,

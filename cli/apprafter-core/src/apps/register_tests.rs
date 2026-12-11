@@ -185,7 +185,7 @@ fn the_review_names_the_registration_and_every_bounded_fact() {
 
 #[test]
 fn a_base_reviews_review_says_there_is_no_environment() {
-    let v = serde_json::to_value(&registration_review(&base_proposal())).unwrap();
+    let v = serde_json::to_value(registration_review(&base_proposal())).unwrap();
     let last = v["changes"].as_array().unwrap().last().unwrap();
     assert_eq!(last["action"], "keep");
     let detail = last["detail"].as_str().unwrap();
@@ -197,7 +197,7 @@ fn the_wire_review_never_carries_userinfo_query_fragment_or_a_payload() {
     let mut p = base_proposal();
     // Every shape a credential can hide behind in a repo URL.
     p.repo_url = "https://user:sekret@host.example/repo?token=a@b#frag".to_string();
-    let v = serde_json::to_value(&registration_review(&p)).unwrap();
+    let v = serde_json::to_value(registration_review(&p)).unwrap();
     let wire = serde_json::to_string(&v).unwrap();
     assert!(
         !wire.contains("sekret"),

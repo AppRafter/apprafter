@@ -277,7 +277,7 @@ impl Drop for TlsBlock {
 }
 
 thread_local! {
-    static LOOP_TLS: RefCell<Option<TlsBlock>> = RefCell::new(None);
+    static LOOP_TLS: RefCell<Option<TlsBlock>> = const { RefCell::new(None) };
 }
 
 /// Counts its own drops: captured callback state must be RECLAIMED on
@@ -1033,7 +1033,7 @@ fn drop_wakes_the_idle_loop_and_detaches_without_joining() {
 fn drop_before_start_reclaims_callbacks_and_leaf() {
     let drops = Arc::new(AtomicUsize::new(0));
     let causes = causes_recorder();
-    let mut owner = LoopOwner::with_interval(
+    let owner = LoopOwner::with_interval(
         sentinel_drain(Arc::clone(&drops)),
         sentinel_terminal(causes.clone(), Arc::clone(&drops)),
         IDLE_INTERVAL,
@@ -1063,7 +1063,7 @@ fn drop_before_start_reclaims_callbacks_and_leaf() {
 fn pre_start_stop_reclaims_callbacks_and_leaf() {
     let drops = Arc::new(AtomicUsize::new(0));
     let causes = causes_recorder();
-    let mut owner = LoopOwner::with_interval(
+    let owner = LoopOwner::with_interval(
         sentinel_drain(Arc::clone(&drops)),
         sentinel_terminal(causes.clone(), Arc::clone(&drops)),
         IDLE_INTERVAL,

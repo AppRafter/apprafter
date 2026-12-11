@@ -23,7 +23,9 @@ fn luma(pixel: [u8; 4]) -> u32 {
 /// The raster composited over one opaque panel colour, straight alpha.
 fn composite_over(raster: &[u8], panel: u8) -> Vec<u8> {
     raster
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .flat_map(|p| {
             let a = u32::from(p[3]);
             [

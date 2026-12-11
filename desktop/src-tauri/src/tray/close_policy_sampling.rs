@@ -82,7 +82,7 @@ pub(crate) enum SampleStart {
 /// consumption with no hide/quit (Superseded or failed permit); Notice/Ready advance.
 #[derive(Debug)]
 pub(crate) enum ProofDecision {
-    Notice(NoticeToken),
+    Notice(#[allow(dead_code)] NoticeToken),
     Ready(ReadyProof),
     Quit(QuitGrant),
     Settled,

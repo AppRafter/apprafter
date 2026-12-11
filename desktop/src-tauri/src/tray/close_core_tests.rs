@@ -19,7 +19,7 @@ const FUTURE_BUDGET: Duration = Duration::from_secs(60);
 
 /// Issues a Proof1 operation with a minted token and a future budget —
 /// the standard still-current fixture operation.
-fn current_operation<'core>(core: &'core CloseCore, pipeline: &super::Pipeline) -> OpHandle {
+fn current_operation(core: &CloseCore, pipeline: &super::Pipeline) -> OpHandle {
     core.mint_notice(pipeline).expect("token mints");
     core.issue(
         pipeline,

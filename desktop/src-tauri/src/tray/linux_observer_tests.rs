@@ -474,7 +474,7 @@ fn the_dead_take_hands_the_watch_to_the_caller_for_guard_free_destruction() {
 #[test]
 fn guard_tick_takes_the_dead_watch_once_and_arms_one_refresh() {
     let (hook, reveals) = reveal_counter();
-    let (core, mut state, mut face, observer) = proved_harness(Some(hook));
+    let (core, _state, _face, observer) = proved_harness(Some(hook));
     assert!(core.observer_live());
 
     core.guard_tick();

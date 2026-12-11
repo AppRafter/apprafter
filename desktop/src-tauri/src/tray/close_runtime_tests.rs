@@ -343,7 +343,7 @@ impl RecordedDispatch {
 
 impl CloseEffects for ScriptEffects {
     fn settings(&self) -> crate::settings::TrayCloseSettings {
-        if let Some(over) = self.settings_override.lock().expect("the override").clone() {
+        if let Some(over) = *self.settings_override.lock().expect("the override") {
             return over;
         }
         if let Some(store) = self.store.as_ref() {

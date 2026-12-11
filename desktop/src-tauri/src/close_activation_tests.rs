@@ -153,6 +153,7 @@ impl NativeSeam for ActivationSeam {
 /// fixtures bind it through the production entry.
 struct Rig {
     _dir: tempfile::TempDir,
+    #[allow(dead_code)]
     clock: Arc<ManualClock>,
     store_root: std::path::PathBuf,
     slot: RootSlot<tauri::test::MockRuntime>,
@@ -161,6 +162,7 @@ struct Rig {
     shell: Arc<Shell>,
     root: Arc<NativeUiRoot<tauri::test::MockRuntime>>,
     seam: Arc<ActivationSeam>,
+    #[allow(dead_code)]
     window: Option<tauri::WebviewWindow<tauri::test::MockRuntime>>,
 }
 

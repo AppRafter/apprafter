@@ -16,7 +16,7 @@ use common::{
     rig_with_tools_live_reads,
 };
 use serde_json::{json, Value};
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{WebviewUrl, WebviewWindowBuilder};
 
 /// A live read through the real ACL on an owned store that holds no target: the
 /// real adapter's named-target guard is Core's own `TargetNotFound`, and the

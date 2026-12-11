@@ -73,6 +73,7 @@ pub(crate) type WindowHook = Arc<dyn Fn() + Send + Sync>;
 /// caller is answered cancelled and no id that no longer exists is ever
 /// answered. Dismissed, cancelled, locked and quit plans go the way every
 /// plan goes.
+#[allow(clippy::too_many_arguments)]
 fn hold_plan(
     ops: &Arc<OperationManager>,
     reads: &Arc<Registry>,
@@ -355,7 +356,9 @@ mod native_tests {
         shell: Arc<Shell>,
         auth: Arc<FakeAuthenticator>,
         run_log: PathBuf,
+        #[allow(dead_code)]
         counter: PathBuf,
+        #[allow(dead_code)]
         extra: PathBuf,
     }
 

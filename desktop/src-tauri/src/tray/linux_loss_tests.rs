@@ -196,6 +196,7 @@ impl ScriptFace {
         }
     }
 
+    #[allow(dead_code)]
     fn script_proofs(&self, more: &[ProofOutcome]) {
         self.proofs.lock().unwrap().extend(more.iter().cloned());
     }
@@ -204,6 +205,7 @@ impl ScriptFace {
         self.updates.lock().unwrap().extend(more.iter().cloned());
     }
 
+    #[allow(dead_code)]
     fn count(&self, call: &str) -> usize {
         self.calls
             .lock()

@@ -147,7 +147,7 @@ pub fn read_with(kube: &dyn Kube, cancel: &CancellationToken) -> CoreResult<AddH
             },
             None => DefaultEnvironmentHint::Unset,
         },
-        Err(e) if matches!(e, CoreError::Cancelled) => return Err(CoreError::Cancelled),
+        Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
         Err(e) => match refused_or_unknown(&e) {
             Some(kind) => DefaultEnvironmentHint::Denied { kind },
             None => DefaultEnvironmentHint::Unknown,
@@ -170,7 +170,7 @@ pub fn read_with(kube: &dyn Kube, cancel: &CancellationToken) -> CoreResult<AddH
             names.dedup();
             NamespaceHint::Listed { names }
         }
-        Err(e) if matches!(e, CoreError::Cancelled) => return Err(CoreError::Cancelled),
+        Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
         Err(e) => match refused_or_unknown(&e) {
             Some(kind) => NamespaceHint::Denied { kind },
             None => NamespaceHint::Unknown,

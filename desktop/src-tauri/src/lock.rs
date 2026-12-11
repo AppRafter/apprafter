@@ -3139,7 +3139,7 @@ mod tests {
             (last.0.locked, last.0.seq, last.1, last.2),
             (true, seq, LockChange::Update, true)
         );
-        drop(last);
+        let _ = last;
         assert_eq!(machine.state().seq, seq, "no numbered change");
         assert!(machine.protected());
 
