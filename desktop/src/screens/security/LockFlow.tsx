@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
-// The store lock's flows (D.4a §3.14; WI-476): Protect, Finish and Stop protecting, on the IPC
-// calls. The Security page opens each as the app's own overlay (shell/AppOverlays.tsx): over
-// every view, outside every view's <Activity> (GOTCHA-158), under a scope its close ends — and
-// the lock, which unmounts the Shell. A plan a flow holds goes with that scope, never on an
-// effect's cleanup. A run's failure Stop protecting and Finish show in their place (WI-484 for
-// Finish) is kept for after the unlock when a lock comes while it shows (WI-483,
-// state/shownFailure.ts); Protect's is too.
+// The store lock's flows (D.4a §3.14; D.4b-g1/g2): Protect, Finish, Stop protecting, Add slot,
+// and Remove slot, over the IPC calls inside app overlays (outside <Activity>, GOTCHA-158).
 import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { ErrorPanel } from '../../components/ErrorPanel';
@@ -14,11 +9,14 @@ import { PlanConfirm } from '../../components/PlanConfirm';
 import { useToast } from '../../components/Toast';
 import * as api from '../../ipc/api';
 import { uiErrorOf } from '../../ipc/api';
+import type { LockOnWays } from '../../ipc/generated/LockOnWays';
 import type { PlanView } from '../../ipc/generated/PlanView';
 import type { SlotView } from '../../ipc/generated/SlotView';
+import type { UiError } from '../../ipc/generated/UiError';
 import { holdPlan } from '../../ipc/heldPlans';
 import { rereadLock } from '../../state/lockInfo';
 import {
+  PROTECT_TITLE,
   type ProtectAction,
   REMOVE_SLOT_KEEPS,
   REMOVE_SLOT_TITLE,
@@ -27,13 +25,16 @@ import {
   slotRemovedSummary,
   stopOutcome,
   stoppedSummary,
+  typedSlotKinds,
 } from '../../state/lockText';
 import { usePlatform } from '../../state/platform';
 import { useScope } from '../../state/scope';
 import { useShownFailure } from '../../state/shownFailure';
+import { AddSlotDialog } from './AddSlotDialog';
 import { FinishProtectDialog } from './FinishProtectDialog';
 import { ProtectDialog } from './ProtectDialog';
 import { StopProtectingDialog } from './StopProtectingDialog';
+import { type AddableSlotKind, everydayKindOf } from './ways';
 
 export interface LockFlowProps {
   readonly action: ProtectAction;
@@ -41,34 +42,28 @@ export interface LockFlowProps {
 }
 
 /**
- * The flow `action` opens: Protect (a store in files; or an interrupted Protect that wrote no
- * vault, started over — its recovery key void); Finish (an interrupted Protect with its vault:
- * both secrets); Stop protecting, or the finish of an interrupted one.
+ * The flow `action` opens: Protect (with `lock_on_ways`), Finish (with the store's everyday slot
+ * kind), Stop protecting, or the finish of an interrupted one.
  */
 export function LockFlow({ action, onClose }: LockFlowProps) {
   const info = usePlatform();
   const client = useQueryClient();
   const done = () => rereadLock(client);
-  const { mode, protected: vault, store } = info.secrets;
+  const { mode, protected: vault, store, slots, onlyRecoveryHere } = info.secrets;
+  const storeKinds = typedSlotKinds(slots, onlyRecoveryHere);
   if (action === 'protect' || (action === 'finish' && mode === 'locking' && !vault)) {
     return (
-      <ProtectDialog
-        store={store}
-        restart={action === 'finish'}
-        plan={(password, timeoutMinutes) => api.opPlanLockOn(password, timeoutMinutes ?? null)}
-        keySaved={api.opRecoveryKeySaved}
-        confirmKey={api.opConfirmRecoveryKey}
-        copyKey={api.copyRecoveryKey}
-        onDone={done}
-        onClose={onClose}
-      />
+      <ProtectFlow store={store} restart={action === 'finish'} onDone={done} onClose={onClose} />
     );
   }
   if (action === 'finish' && mode === 'locking') {
+    const everydayKind = everydayKindOf(slots.map((kind) => ({ kind })));
     return (
       <FinishProtectDialog
         store={store}
         auth={info.auth}
+        everydayKind={everydayKind}
+        storeKinds={storeKinds}
         plan={api.opPlanLockFinish}
         onDone={done}
         onClose={onClose}
@@ -78,9 +73,83 @@ export function LockFlow({ action, onClose }: LockFlowProps) {
   return <StopFlow finishing={action === 'finish'} onDone={done} onClose={onClose} />;
 }
 
+/** Loads `lock_on_ways` once before mounting `ProtectDialog`, so How it opens never flickers. */
+function ProtectFlow({
+  store,
+  restart,
+  onDone,
+  onClose,
+}: {
+  store: string;
+  restart: boolean;
+  onDone: () => void;
+  onClose: () => void;
+}) {
+  const [ways, setWays] = useState<LockOnWays | null | undefined>(undefined);
+  const [error, setError] = useState<UiError | null>(null);
+  const asked = useRef(false);
+  useEffect(() => {
+    if (asked.current) return;
+    asked.current = true;
+    api.lockOnWays().then(
+      (got) => setWays(got ?? null),
+      (reason: unknown) => setError(uiErrorOf(reason)),
+    );
+  }, []);
+  if (error !== null) {
+    return (
+      <Modal title={PROTECT_TITLE} width={520} onClose={onClose}>
+        <ErrorPanel error={error} />
+      </Modal>
+    );
+  }
+  if (ways === undefined) return null;
+  return (
+    <ProtectDialog
+      store={store}
+      restart={restart}
+      {...(ways !== null && { ways })}
+      plan={(way, secret, timeoutMinutes) => api.opPlanLockOn(way, secret, timeoutMinutes ?? null)}
+      keySaved={api.opRecoveryKeySaved}
+      confirmKey={api.opConfirmRecoveryKey}
+      copyKey={api.copyRecoveryKey}
+      onDone={onDone}
+      onClose={onClose}
+    />
+  );
+}
+
+/** Add a way to open secrets (`lock slot add`, D.4b-g2). */
+export function AddSlotFlow({
+  slots,
+  initialKind,
+  onDone,
+  onClose,
+}: {
+  readonly slots: readonly SlotView[];
+  readonly initialKind?: AddableSlotKind;
+  readonly onDone: () => void;
+  readonly onClose: () => void;
+}) {
+  const info = usePlatform();
+  return (
+    <AddSlotDialog
+      os={info.os}
+      slots={slots}
+      onlyRecoveryHere={info.secrets.onlyRecoveryHere}
+      auth={info.auth}
+      {...(initialKind !== undefined && { initialKind })}
+      plan={api.opPlanSlotAdd}
+      supplyMaterial={api.opSlotMaterial}
+      onDone={onDone}
+      onClose={onClose}
+    />
+  );
+}
+
 /**
- * Stop protecting: its plan asked once, held by its overlay's scope, confirmed with the store's
- * secret.
+ * Stop protecting: its plan asked once, held by its overlay's scope, confirmed with a fresh
+ * store secret naming the typed kinds.
  */
 function StopFlow({
   finishing,
@@ -94,14 +163,11 @@ function StopFlow({
   const scope = useScope();
   const info = usePlatform();
   const toast = useToast();
+  const storeKinds = typedSlotKinds(info.secrets.slots, info.secrets.onlyRecoveryHere);
   const [view, setView] = useState<PlanView | null>(null);
-  // The plan uses the shared age key (only for a cache, d4a-f Task 3): the dialog names it then.
   const [needsKey, setNeedsKey] = useState(false);
-  // The plan refused (nothing ran), or the run's failure, in the dialog's place.
   const [failure, showFailure] = useShownFailure();
-  // The run failed: the dialog's own close that follows leaves the failure shown.
   const failed = useRef(false);
-  // One plan, however often the effect runs (StrictMode runs it twice).
   const asked = useRef(false);
   useEffect(() => {
     if (asked.current) return;
@@ -133,9 +199,8 @@ function StopFlow({
       needsKey={needsKey}
       finishing={finishing}
       auth={info.auth}
+      storeKinds={storeKinds}
       onDone={(result) => {
-        // What really happened: another run first, a back-out, a token kept, the key used (UI
-        // verifier M3; d4a-f Task 3).
         toast({ message: stoppedSummary(stopOutcome(result)), end: 'done' });
         onDone();
       }}
@@ -145,7 +210,6 @@ function StopFlow({
         onDone();
       }}
       onClose={() => {
-        // A run that failed shows why, in the dialog's place.
         if (!failed.current) onClose();
       }}
     />
@@ -165,6 +229,7 @@ export function RemoveSlotFlow({
   const scope = useScope();
   const info = usePlatform();
   const toast = useToast();
+  const storeKinds = typedSlotKinds(info.secrets.slots, info.secrets.onlyRecoveryHere);
   const [view, setView] = useState<PlanView | null>(null);
   const [failure, showFailure] = useShownFailure();
   const failed = useRef(false);
@@ -200,6 +265,7 @@ export function RemoveSlotFlow({
       body={<p className="lock-notes">{REMOVE_SLOT_KEEPS}</p>}
       confirmLabel="Remove"
       auth={info.auth}
+      storeKinds={storeKinds}
       onDone={(result) => {
         toast({ message: slotRemovedSummary(result), end: 'done' });
         onDone();

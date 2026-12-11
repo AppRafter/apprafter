@@ -146,10 +146,11 @@ describe('each function sends its command with camelCase arguments', () => {
     ],
     targetDraftDiscard: [() => api.targetDraftDiscard(3), 'target_draft_discard', { draftId: 3 }],
     lockInfo: [() => api.lockInfo(), 'lock_info', {}],
+    lockOnWays: [() => api.lockOnWays(), 'lock_on_ways', {}],
     opPlanLockOn: [
-      () => api.opPlanLockOn('a lock password', null),
+      () => api.opPlanLockOn('lock_password', 'a lock password', null),
       'op_plan_lock_on',
-      { password: 'a lock password', timeoutMinutes: null },
+      { way: 'lock_password', secret: 'a lock password', timeoutMinutes: null },
     ],
     opConfirmRecoveryKey: [
       () => api.opConfirmRecoveryKey(7, 'typed'),
@@ -168,6 +169,12 @@ describe('each function sends its command with camelCase arguments', () => {
       () => api.opPlanSlotRemove('1a2b3c4d'),
       'op_plan_slot_remove',
       { given: '1a2b3c4d' },
+    ],
+    opPlanSlotAdd: [() => api.opPlanSlotAdd('password'), 'op_plan_slot_add', { kind: 'password' }],
+    opSlotMaterial: [
+      () => api.opSlotMaterial(7, 'secret'),
+      'op_slot_material',
+      { opId: 7, secret: 'secret' },
     ],
     clusterStatus: [
       () => api.clusterStatus('prod-eu', 7),

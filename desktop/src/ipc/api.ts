@@ -55,7 +55,10 @@ import type { LocalScaffoldPlanned } from './generated/LocalScaffoldPlanned';
 import type { LocalScaffoldSuggestions } from './generated/LocalScaffoldSuggestions';
 import type { LockOffPlan } from './generated/LockOffPlan';
 import type { LockOnPlan } from './generated/LockOnPlan';
+import type { LockOnWayArg } from './generated/LockOnWayArg';
+import type { LockOnWays } from './generated/LockOnWays';
 import type { LockSectionInfo } from './generated/LockSectionInfo';
+import type { LockSlotKind } from './generated/LockSlotKind';
 import type { LockState } from './generated/LockState';
 import type { MigrationApproveForm } from './generated/MigrationApproveForm';
 import type { MigrationPlanRow } from './generated/MigrationPlanRow';
@@ -74,6 +77,7 @@ import type { NotifierInfo } from './generated/NotifierInfo';
 import type { OpEvent } from './generated/OpEvent';
 import type { OpId } from './generated/OpId';
 import type { OpSummary } from './generated/OpSummary';
+import type { PasswordAdvice } from './generated/PasswordAdvice';
 import type { PlanView } from './generated/PlanView';
 import type { PlatformAutoscaleSetForm } from './generated/PlatformAutoscaleSetForm';
 import type { PlatformEnvSetForm } from './generated/PlatformEnvSetForm';
@@ -94,6 +98,7 @@ import type { SelectedValidation } from './generated/SelectedValidation';
 import type { Settings } from './generated/Settings';
 import type { SharedDatabaseRow } from './generated/SharedDatabaseRow';
 import type { SharedVolumeRow } from './generated/SharedVolumeRow';
+import type { SlotAddPlan } from './generated/SlotAddPlan';
 import type { SourceCredentialRow } from './generated/SourceCredentialRow';
 import type { SshKeyCandidate } from './generated/SshKeyCandidate';
 import type { SshKeyInfo } from './generated/SshKeyInfo';
@@ -165,6 +170,9 @@ export const API_COMMANDS = [
   'op_plan_lock_finish',
   'op_plan_lock_off',
   'op_plan_slot_remove',
+  'lock_on_ways',
+  'op_plan_slot_add',
+  'op_slot_material',
   // D.5: live reads, node status, notifier and inbox (overview §4.12; WI-813).
   'cluster_status',
   'cluster_top',
@@ -531,9 +539,11 @@ export const targetDraftDiscard = (draftId: DraftId) =>
 
 /** Where the store keeps its secrets, its slots, this computer's limits and the app's protections. */
 export const lockInfo = () => call<LockSectionInfo>('lock_info');
-/** Plan Protect: the lock password checked in Rust, a new recovery key shown once. */
-export const opPlanLockOn = (password: string, timeoutMinutes: number | null) =>
-  call<LockOnPlan>('op_plan_lock_on', { password, timeoutMinutes });
+/** What Protect's "How it opens" step offers before anything is asked (D.4b §7.2). */
+export const lockOnWays = () => call<LockOnWays>('lock_on_ways');
+/** Plan Protect: the chosen way's secret checked in Rust, a new recovery key shown once. */
+export const opPlanLockOn = (way: LockOnWayArg, secret: string, timeoutMinutes: number | null) =>
+  call<LockOnPlan>('op_plan_lock_on', { way, secret, timeoutMinutes });
 /** The recovery key typed back in full, compared in Rust; the plan runs only once it matches. */
 export const opConfirmRecoveryKey = (opId: OpId, typed: string) =>
   call<void>('op_confirm_recovery_key', { opId, typed });
@@ -555,6 +565,18 @@ export const opPlanLockOff = () => call<LockOffPlan>('op_plan_lock_off');
  * secret of the store (`StoreSecret`).
  */
 export const opPlanSlotRemove = (given: string) => call<PlanView>('op_plan_slot_remove', { given });
+
+/**
+ * Plan adding a way to open a locked store (`password` or `os_password`; Bounded + `StoreSecret`).
+ */
+export const opPlanSlotAdd = (kind: LockSlotKind) =>
+  call<SlotAddPlan>('op_plan_slot_add', { kind });
+
+/**
+ * Supply and check the new slot's secret for a pending `op_plan_slot_add` plan.
+ */
+export const opSlotMaterial = (opId: OpId, secret: string) =>
+  call<PasswordAdvice | null>('op_slot_material', { opId, secret });
 
 // D.5: live reads, node status, notifier and inbox (overview §4.12, §4.6). A live read names its
 // target and its own `readId`, and answers the read's `LiveRead` — a read that failed (an

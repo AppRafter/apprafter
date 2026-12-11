@@ -28,16 +28,18 @@ use apprafter_core::data::repo_creds::{NamedSourceCredential, SourceCredentialRo
 use apprafter_core::data::secret::SealedSecretRow;
 use apprafter_core::data::volume::{NamedSharedVolume, SharedVolumeRow};
 use apprafter_core::lifecycle::ClusterAccessStatus;
+use apprafter_core::lock::{LockReport, PasswordAdvice};
 use apprafter_core::migration::{MigrationPlanRow, NamedPlan};
 use apprafter_core::networking::{EgressStatus, NetworkingDomainsReport, TargetPublicIpReport};
 use apprafter_core::platform::PlatformReport;
+use apprafter_core::secrets::LockSlotKind;
 use apprafter_core::session::WhoamiReport;
 use apprafter_core::ssh::{SshKeyCandidate, SshKeyInfo};
 use apprafter_core::status::StatusReport;
 use apprafter_core::target::{TargetListReport, TargetReport};
 use apprafter_core::tools::ToolchainReport;
 use apprafter_core::top::TopRead;
-use apprafter_core::{SecretString, UiError};
+use apprafter_core::{Event, PathSource, SecretString, UiError};
 use apprafter_desktop_ipc::{
     AddSourceRead, AppAddForm, AppInfo, AppRemoveForm, AppRestartForm, AppRollbackForm,
     AppUnpinForm, BackupCheckForm, BackupCreateForm, BackupCredsInput, BackupDisableForm,
@@ -47,15 +49,15 @@ use apprafter_desktop_ipc::{
     EgressSetForm, FirewallToggleForm, InboxId, InboxItem, LifecycleApplyForm,
     LifecycleArgocdCredsForm, LifecycleBootstrapForm, LifecycleDestroyForm, LifecycleImportForm,
     LifecycleKubeconfigForm, LifecycleOpenArgocdForm, LifecycleUpForm, LiveRead, LocalScaffoldArgs,
-    LocalScaffoldPlanned, LocalScaffoldSuggestions, LockOffPlan, LockOnPlan, LockSectionInfo,
-    LockState, MigrationApproveForm, MigrationRejectForm, NodePrepForm, NoticePermission,
-    NoticePermissionIntroduction, NoticePermissionOutcome, NotifierInfo, OpEvent, OpId, OpSummary,
-    PlanView, PlatformAutoscaleSetForm, PlatformEnvSetForm, PlatformFreezeForm,
-    PlatformRecheckArgs, PlatformRescueForm, PlatformUnfreezeForm, PlatformUpgradeForm, ReadId,
-    RepoCredsAddForm, RepoCredsRemoveForm, RepoCredsRotateForm, SecretRemoveForm, SecretSealForm,
-    Settings, StandaloneScaffoldArgs, StandaloneScaffoldPlanned, Subscribed, SubscriptionId,
-    TargetAccessForm, TargetAddArgs, Theme, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration,
-    VolumeCreateForm, VolumeRemoveForm,
+    LocalScaffoldPlanned, LocalScaffoldSuggestions, LockOffPlan, LockOnPlan, LockOnWayArg,
+    LockOnWays, LockSectionInfo, LockState, MigrationApproveForm, MigrationRejectForm,
+    NodePrepForm, NoticePermission, NoticePermissionIntroduction, NoticePermissionOutcome,
+    NotifierInfo, OpEvent, OpId, OpSummary, PlanView, PlatformAutoscaleSetForm, PlatformEnvSetForm,
+    PlatformFreezeForm, PlatformRecheckArgs, PlatformRescueForm, PlatformUnfreezeForm,
+    PlatformUpgradeForm, ReadId, RepoCredsAddForm, RepoCredsRemoveForm, RepoCredsRotateForm,
+    SecretRemoveForm, SecretSealForm, Settings, SlotAddPlan, StandaloneScaffoldArgs,
+    StandaloneScaffoldPlanned, Subscribed, SubscriptionId, TargetAccessForm, TargetAddArgs, Theme,
+    TrayInfo, TrayNoticeChoice, TrayNoticeRegistration, VolumeCreateForm, VolumeRemoveForm,
 };
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Runtime, State, Webview, WebviewWindow};
@@ -521,17 +523,24 @@ pub async fn lock_info(shell: ShellState<'_>) -> Result<LockSectionInfo, UiError
     on_shell(&shell, |shell| lock_ops::lock_info(shell)).await
 }
 
-/// Plan Protect (Bounded): the lock password checked (only empty, too long or shaped like a
-/// recovery key refuse), a new recovery key made; both stay in Rust, the key shown once.
+/// Plan Protect (Bounded): what `How it opens` offers before anything is asked (D.4b §7.2).
+#[tauri::command]
+pub async fn lock_on_ways(shell: ShellState<'_>) -> Result<LockOnWays, UiError> {
+    on_shell(&shell, |shell| lock_ops::lock_on_ways(shell)).await
+}
+
+/// Plan Protect (Bounded): the chosen way's secret checked (O2 / B55–B56), a new recovery key
+/// made; both stay in Rust, the key shown once.
 #[tauri::command]
 pub async fn op_plan_lock_on(
     shell: ShellState<'_>,
-    password: String,
+    way: LockOnWayArg,
+    secret: String,
     timeout_minutes: Option<u32>,
 ) -> Result<LockOnPlan, UiError> {
-    let password = SecretString::from(Zeroizing::new(password));
+    let secret = SecretString::from(Zeroizing::new(secret));
     on_shell(&shell, move |shell| {
-        lock_ops::plan_lock_on(shell, password, timeout_minutes)
+        lock_ops::plan_lock_on(shell, way, secret, timeout_minutes)
     })
     .await
 }
@@ -602,6 +611,34 @@ pub async fn op_plan_slot_remove(
 ) -> Result<PlanView, UiError> {
     on_shell(&shell, move |shell| {
         lock_ops::plan_slot_remove(shell, given)
+    })
+    .await
+}
+
+/// Plan adding a way to open the locked store (`password` or `os_password`; Bounded + `StoreSecret`).
+#[tauri::command]
+pub async fn op_plan_slot_add(shell: ShellState<'_>, kind: String) -> Result<SlotAddPlan, UiError> {
+    let kind = match kind.as_str() {
+        "password" => LockSlotKind::Password,
+        "os_password" => LockSlotKind::OsPassword,
+        "recovery_key" => LockSlotKind::RecoveryKey,
+        "windows_hello" => LockSlotKind::WindowsHello,
+        "touch_id" => LockSlotKind::TouchId,
+        _ => LockSlotKind::Unknown,
+    };
+    on_shell(&shell, move |shell| lock_ops::plan_slot_add(shell, kind)).await
+}
+
+/// Supply and check the new way's secret for a pending `op_plan_slot_add` plan.
+#[tauri::command]
+pub async fn op_slot_material(
+    shell: ShellState<'_>,
+    op_id: OpId,
+    secret: String,
+) -> Result<Option<PasswordAdvice>, UiError> {
+    let secret = SecretString::from(Zeroizing::new(secret));
+    on_shell(&shell, move |shell| {
+        lock_ops::slot_material(shell, op_id, secret)
     })
     .await
 }

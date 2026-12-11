@@ -21,10 +21,12 @@ import type { MachineLimit } from '../ipc/generated/MachineLimit';
 import type { Os } from '../ipc/generated/Os';
 import type { SecretsMode } from '../ipc/generated/SecretsMode';
 import type { SlotNote } from '../ipc/generated/SlotNote';
+import type { SlotRef } from '../ipc/generated/SlotRef';
 import type { SlotRefusalView } from '../ipc/generated/SlotRefusalView';
 import type { SlotView } from '../ipc/generated/SlotView';
 import type { JsonValue } from '../ipc/generated/serde_json/JsonValue';
 import type { UiError } from '../ipc/generated/UiError';
+import type { WayFallback } from '../ipc/generated/WayFallback';
 
 /** D1: the section's eyebrow. */
 export const LOCK_EYEBROW = 'Lock';
@@ -480,8 +482,12 @@ export function recoveryKeyLine(fields: Record<string, unknown>): string | null 
 
 /** The Finish dialog of an interrupted Protect (team decision 2026-10-13: both slots). */
 export const FINISH_TITLE = 'Finish protecting secrets';
-export function finishIntro(store: string): string {
-  return `Protecting the secrets of the target store at ${store} stopped after its vault was written. Finishing opens the vault with both the lock password and the recovery key before anything more leaves the files. Without one of them, stop protecting, then protect again.`;
+export function finishIntro(store: string, everyday: LockSlotKind = 'password'): string {
+  const noun = everyday === 'os_password' ? 'account password' : 'lock password';
+  return `Protecting the secrets of the target store at ${store} stopped after its vault was written. Finishing opens the vault with both the ${noun} and the recovery key before anything more leaves the files. Without one of them, stop protecting, then protect again.`;
+}
+export function everydayFieldLabel(kind: LockSlotKind = 'password'): string {
+  return kind === 'os_password' ? ACCOUNT_PASSWORD_FIELD : PASSWORD_FIELD;
 }
 export const RECOVERY_FIELD = 'Recovery key';
 export const FINISH_CONTINUE = 'Continue';
@@ -547,6 +553,149 @@ export const STORE_SECRET_FIELD = 'Lock password or recovery key';
 /** D17: the lock screen of a protected store. */
 export const STORE_FIELD_LABEL = 'Lock password';
 export const STORE_FIELD_PLACEHOLDER = 'Lock password or recovery key';
+export const ACCOUNT_PASSWORD_FIELD = 'Account password';
+export const HOW_IT_OPENS_TITLE = 'How it opens';
+export const ACCOUNT_PASSWORD_WAY_LABEL = 'Account password';
+export const ACCOUNT_PASSWORD_WAY_SUB = 'Opens with your login account password on this computer.';
+export const LOCK_PASSWORD_WAY_LABEL = 'Separate lock password';
+export const LOCK_PASSWORD_WAY_SUB =
+  "Opens only when you type the password you choose here; other apps' prompts never ask for it.";
+export const ACCOUNT_CHECK_ONCE_NOTE =
+  'AppRafter asks your system to check your account password once before drawing the recovery key.';
+export const EMPTY_ACCOUNT_PASSWORD_HINT =
+  'This system cannot tell if your account has a password: leave this empty to use a separate lock password instead.';
+export const EMPTY_ACCOUNT_PASSWORD_FALLBACK_LINE =
+  'Your account has no password set: choose a separate lock password instead.';
+export const BACKOFF_PICK_OTHER_HINT =
+  'Your account password check is waiting out too many failed attempts. Choose a separate lock password instead or wait until the cooldown ends.';
+export const USE_SEPARATE_LOCK_PASSWORD = 'Use a separate lock password';
+export const ADD_ANYWAY = 'Add it anyway';
+export const ADD_SLOT_TITLE = 'Add a way to open secrets';
+export const ADD_SLOT_BUTTON = 'Add a way to open it…';
+export const ADD_SLOT_AGAIN_BUTTON = 'Add again…';
+
+export const WAY_FALLBACK_LINES: Record<WayFallback, string> = {
+  sandbox:
+    'This build runs under a sandbox, so it cannot check your account password here and uses a separate lock password instead.',
+  hello_not_built:
+    'This build does not include Windows Hello yet, so it uses a separate lock password.',
+  no_libpam:
+    'System password checking (libpam) is not available here, so it uses a separate lock password.',
+  no_service:
+    'No system PAM service for password checking was found here, so it uses a separate lock password.',
+  no_check_route:
+    'This system has no account-password check route available, so it uses a separate lock password.',
+  no_account: 'This process has no local account entry, so it uses a separate lock password.',
+  no_new_privs:
+    'AppRafter runs with no_new_privs here, so it cannot safely check your account password and uses a separate lock password.',
+  hello_not_supported:
+    'Windows Hello is not supported on this computer, so it uses a separate lock password.',
+  hello_not_set_up:
+    'Windows Hello is not set up for this account, so it uses a separate lock password.',
+  remote_session:
+    'Windows Hello cannot run in a remote session, so it uses a separate lock password.',
+  no_machine_id:
+    'This computer has no machine id to bind an account password to, so it uses a separate lock password.',
+  no_backoff_record:
+    'No private runtime directory is available for the check rate limit, so it uses a separate lock password.',
+  no_password: 'This account has no usable password, so it uses a separate lock password.',
+};
+
+const TYPED_SLOT_ORDER: readonly LockSlotKind[] = ['password', 'os_password', 'recovery_key'];
+
+export function typedSlotKinds(
+  slots: readonly LockSlotKind[],
+  onlyRecoveryHere = false,
+): readonly LockSlotKind[] {
+  if (onlyRecoveryHere) return ['recovery_key'];
+  const present = new Set(slots.filter((kind) => TYPED_SLOT_ORDER.includes(kind)));
+  if (present.size === 0) return ['password', 'recovery_key'];
+  return TYPED_SLOT_ORDER.filter((kind) => present.has(kind));
+}
+
+function typedNouns(kinds?: readonly LockSlotKind[]): readonly string[] {
+  const active =
+    kinds === undefined || kinds.length === 0 ? (['password', 'recovery_key'] as const) : kinds;
+  const nouns: string[] = [];
+  for (const kind of active) {
+    if (kind === 'password' && !nouns.includes('lock password')) nouns.push('lock password');
+    else if (kind === 'os_password' && !nouns.includes('account password'))
+      nouns.push('account password');
+    else if (kind === 'recovery_key' && !nouns.includes('recovery key')) nouns.push('recovery key');
+  }
+  return nouns.length > 0 ? nouns : ['lock password', 'recovery key'];
+}
+
+function joinOr(items: readonly string[], withThe = false): string {
+  const phrased = withThe ? items.map((item) => `the ${item}`) : items;
+  if (phrased.length === 0) {
+    return withThe ? 'the lock password or the recovery key' : 'lock password or recovery key';
+  }
+  if (phrased.length === 1) return phrased[0] ?? (withThe ? 'the lock password' : 'lock password');
+  if (phrased.length === 2) return `${phrased[0]} or ${phrased[1]}`;
+  return `${phrased.slice(0, -1).join(', ')}, or ${phrased[phrased.length - 1]}`;
+}
+
+function capitalize(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+export function storeSecretFieldLabel(kinds?: readonly LockSlotKind[]): string {
+  return capitalize(joinOr(typedNouns(kinds)));
+}
+
+export function storeFieldLabel(kinds?: readonly LockSlotKind[]): string {
+  if (kinds === undefined || kinds.length === 0) return STORE_FIELD_LABEL;
+  const hasPassword = kinds.includes('password');
+  const hasAccount = kinds.includes('os_password');
+  if (hasPassword && hasAccount) return 'Lock password or account password';
+  if (hasAccount) return ACCOUNT_PASSWORD_FIELD;
+  if (!hasPassword && kinds.includes('recovery_key')) return 'Recovery key';
+  return STORE_FIELD_LABEL;
+}
+
+export function storeFieldPlaceholder(kinds?: readonly LockSlotKind[]): string {
+  return storeSecretFieldLabel(kinds);
+}
+
+export function notTheSecretLine(kinds?: readonly LockSlotKind[]): string {
+  return `That is not ${joinOr(typedNouns(kinds), true)}.`;
+}
+
+export function typeSecretFieldLine(kinds?: readonly LockSlotKind[]): string {
+  return `Type ${joinOr(typedNouns(kinds), true)} here.`;
+}
+
+export function shortAccountPasswordAsk(chars: number, recommended: number): string {
+  return `This account password is ${chars} characters (at least ${recommended} is recommended). Anyone who copies this store's vault file on this computer can try guesses against it offline.`;
+}
+
+export function recoverySlotIdLine(slotId: string): string {
+  return `Recovery slot id ${shortSlotId(slotId)} (${slotId}). Keep this id beside your saved recovery key: if Protect does not finish, that id is not in Opened by and that recovery key opens nothing.`;
+}
+
+export function slotReplacesLine(replaces: readonly SlotRef[]): string {
+  const ids = replaces.map((r) => `${r.label} (${shortSlotId(r.id)})`).join(', ');
+  return `Replaces this computer's existing account-password slot (${ids}) in the same write.`;
+}
+
+export function slotAddedSummary(result: JsonValue): string {
+  const obj = typeof result === 'object' && result !== null && !Array.isArray(result) ? result : {};
+  const added =
+    'added' in obj && typeof obj.added === 'object' && obj.added !== null
+      ? (obj.added as Record<string, unknown>)
+      : {};
+  const replaced = 'replaced' in obj && Array.isArray(obj.replaced) ? obj.replaced.length : 0;
+  const label = typeof added.label === 'string' && added.label !== '' ? added.label : null;
+  const id = typeof added.id === 'string' && added.id !== '' ? shortSlotId(added.id) : null;
+  const head =
+    label !== null && id !== null ? `Added ${label} (${id}).` : 'Added that way to open secrets.';
+  if (replaced > 0) {
+    return `${head} Replaced ${replaced} earlier slot on this computer.`;
+  }
+  return head;
+}
+
 export function storeLine(store: string): string {
   return `Target store ${store}`;
 }

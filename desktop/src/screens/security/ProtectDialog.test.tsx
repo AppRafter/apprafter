@@ -5,6 +5,8 @@ import { act, cleanup, fireEvent, screen, waitFor } from '@testing-library/react
 import { endedAwaySnapshot, resetEndedAway } from '../../ipc/away';
 import { CORE_ERROR_CODES } from '../../ipc/generated/core-errors';
 import type { LockOnPlan } from '../../ipc/generated/LockOnPlan';
+import type { LockOnWayArg } from '../../ipc/generated/LockOnWayArg';
+import type { LockOnWays } from '../../ipc/generated/LockOnWays';
 import type { OpId } from '../../ipc/generated/OpId';
 import { resetHeldPlans } from '../../ipc/heldPlans';
 import { resetLifecycle, sessionLocked } from '../../ipc/lifecycle';
@@ -76,7 +78,7 @@ function open(
   // The calls, kept apart from `more` so each keeps its mock's type (exactOptionalPropertyTypes:
   // a spread of a Partial would widen each to the prop's plain function type).
   const props = {
-    plan: mock((_password: string) => Promise.resolve(planOf(opId))),
+    plan: mock((_way: LockOnWayArg, _secret: string) => Promise.resolve(planOf(opId))),
     keySaved: mock((_opId: OpId) => {
       order.push('saved');
       return Promise.resolve();
@@ -132,7 +134,7 @@ describe('Protect secrets', () => {
     expect(screen.getByText(/Shorter than 15 characters\./)).toBeDefined();
     await user.type(screen.getByLabelText('Repeat the lock password'), 'fourteen-chars');
     await next(user);
-    await waitFor(() => expect(props.plan).toHaveBeenCalledWith('fourteen-chars'));
+    await waitFor(() => expect(props.plan).toHaveBeenCalledWith('lock_password', 'fourteen-chars'));
     expect(props.plan).toHaveBeenCalledTimes(1);
     expect(screen.getByLabelText('Recovery key').textContent).toBe(KEY);
   });
@@ -328,6 +330,128 @@ describe('Protect secrets', () => {
     await user.type(screen.getByLabelText('Lock password'), 'a long lock password here');
     await user.type(screen.getByLabelText('Repeat the lock password'), 'a long lock password here');
     await next(user);
-    await waitFor(() => expect(props.plan).toHaveBeenCalledWith('a long lock password here', 30));
+    await waitFor(() =>
+      expect(props.plan).toHaveBeenCalledWith('lock_password', 'a long lock password here', 30),
+    );
+  });
+
+  test('How it opens: everyday preselected with B61/B70/B76 notes, B2 short prompt, and B80 slot id', async () => {
+    const ways: LockOnWays = {
+      way: 'account_password',
+      fallback: null,
+      refused: null,
+      notes: [
+        { kind: 'account_password_offline' },
+        { kind: 'manages_store' },
+        { kind: 'machine_id_may_change' },
+      ],
+      emptyEntryFallsBack: false,
+    };
+    const opId = h.newOperation([
+      stage(1, 4, 'Writing the vault'),
+      stage(2, 4, 'Checking the vault'),
+      stage(3, 4, 'Re-encrypting cached secrets'),
+      stage(4, 4, 'Removing the secrets from files'),
+      completed({ alreadyLocked: false }),
+    ]);
+    const planFn = mock((_way: LockOnWayArg, _secret: string) =>
+      Promise.resolve({
+        ...planOf(opId),
+        way: 'account_password' as const,
+        advice: { kind: 'short' as const, chars: 5, recommended: 15 },
+      }),
+    );
+    const { user } = open({
+      ways,
+      plan: planFn,
+    });
+    await next(user);
+    // B61 / B70 / B76 notes shown before the secret is asked.
+    expect(screen.getByText(/Opens only on the computer that added it/)).toBeDefined();
+    expect(screen.getByText(/Whoever opens the store with this way in/)).toBeDefined();
+    expect(screen.getByText(/container or WSL/)).toBeDefined();
+    await user.type(screen.getByLabelText('Account password'), 'short');
+    await next(user);
+    // B2 asks "Add it anyway" before showing the recovery key.
+    expect(await screen.findByText(/This account password is 5 characters/)).toBeDefined();
+    await user.click(screen.getByRole('button', { name: 'Add it anyway' }));
+    // B80 shows the recovery slot id beside the recovery key.
+    expect(await screen.findByText(/3a4b5c6d00112233445566778899aabb/)).toBeDefined();
+    expect(planFn).toHaveBeenCalledWith('everyday', 'short');
+  });
+
+  test('How it opens: B74 backoff disables everyday and never preselects lock_password; B88 shows fallback', async () => {
+    const backoffWays: LockOnWays = {
+      way: 'account_password',
+      fallback: null,
+      refused: {
+        code: CORE_ERROR_CODES.SECRETS_ACCOUNT_PASSWORD_REFUSED,
+        message: 'too many failed checks',
+        help: null,
+        causes: [],
+        fields: { reason: 'backoff', waitSecs: 45 },
+      },
+      notes: [],
+      emptyEntryFallsBack: false,
+    };
+    const { user } = open({ ways: backoffWays });
+    await next(user);
+    const radios = screen.getAllByRole('radio') as HTMLInputElement[];
+    expect(radios[0]?.disabled).toBe(true);
+    expect(radios[0]?.checked).toBe(false);
+    expect(radios[1]?.checked).toBe(false);
+    expect(screen.getByRole('button', { name: 'Continue' })).toHaveProperty('disabled', true);
+
+    cleanup();
+    const sandboxWays: LockOnWays = {
+      way: 'lock_password',
+      fallback: 'sandbox',
+      refused: null,
+      notes: [],
+      emptyEntryFallsBack: false,
+    };
+    const second = open({ ways: sandboxWays });
+    await next(second.user);
+    expect(second.user).toBeDefined();
+    expect(screen.getByText(/This build runs under a sandbox/)).toBeDefined();
+    expect(screen.getByLabelText('Lock password')).toBeDefined();
+  });
+
+  test('How it opens: B75 empty fallback switches cleanly; B37 one-check spent; M3 mismatched plan discarded', async () => {
+    const ways: LockOnWays = {
+      way: 'account_password',
+      fallback: null,
+      refused: null,
+      notes: [],
+      emptyEntryFallsBack: true,
+    };
+    // 1. B75 empty entry switches to lock_password without spending everyday.
+    const first = open({
+      ways,
+      plan: mock(() =>
+        Promise.reject(
+          uiError(CORE_ERROR_CODES.SECRETS_ACCOUNT_PASSWORD_REFUSED, 'no password', {
+            reason: 'no_password',
+          }),
+        ),
+      ),
+    });
+    await next(first.user);
+    await next(first.user);
+    expect(await screen.findByText(/Your account has no password set/)).toBeDefined();
+    expect(screen.getByLabelText('Lock password')).toBeDefined();
+
+    // 2. B37: wrong check spends everyday for the dialog run; M3: mismatched plan is discarded.
+    cleanup();
+    const secondOp = h.newOperation([]);
+    const second = open({
+      ways: { ...ways, emptyEntryFallsBack: false },
+      plan: mock(() => Promise.resolve({ ...planOf(secondOp), way: 'lock_password' as const })),
+    });
+    await next(second.user);
+    await second.user.type(screen.getByLabelText('Account password'), 'account-secret');
+    await next(second.user);
+    await waitFor(() => expect(h.of('op_discard').map((c) => c.args.opId)).toEqual([secondOp]));
+    expect(screen.getByRole('alert').textContent).toContain('different way');
   });
 });

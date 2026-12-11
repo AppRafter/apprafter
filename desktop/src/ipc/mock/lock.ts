@@ -13,12 +13,18 @@ import { DESKTOP_ERROR_CODES } from '../generated/errors';
 import type { HolderHardening } from '../generated/HolderHardening';
 import type { LockOffPlan } from '../generated/LockOffPlan';
 import type { LockOnPlan } from '../generated/LockOnPlan';
+import type { LockOnWays } from '../generated/LockOnWays';
 import type { LockReport } from '../generated/LockReport';
 import type { LockSectionInfo } from '../generated/LockSectionInfo';
+import type { LockSlotKind } from '../generated/LockSlotKind';
 import type { OpId } from '../generated/OpId';
+import type { PasswordAdvice } from '../generated/PasswordAdvice';
 import type { PlanView } from '../generated/PlanView';
 import type { SecretsInfo } from '../generated/SecretsInfo';
 import type { SecretsMode } from '../generated/SecretsMode';
+import type { SlotAddPlan } from '../generated/SlotAddPlan';
+import type { SlotNote } from '../generated/SlotNote';
+import type { SlotRef } from '../generated/SlotRef';
 import type { SlotView } from '../generated/SlotView';
 import type { UiError } from '../generated/UiError';
 import type { Handler, MockOps } from './ops';
@@ -116,6 +122,15 @@ export function mockLock(
   });
   /** The recovery key of each Protect plan: whether it was saved, and typed back. */
   const keys = new Map<OpId, { saved: boolean; confirmed: boolean }>();
+  /** The new slot material of each Add slot plan (`op_plan_slot_add` -> `op_slot_material`). */
+  const slotAdds = new Map<OpId, { kind: LockSlotKind; supplied: boolean; label: string }>();
+  const protectWays: LockOnWays = {
+    way: 'lock_password',
+    fallback: 'sandbox',
+    refused: null,
+    notes: [],
+    emptyEntryFallsBack: false,
+  };
   const notFound = (opId: unknown) =>
     uiError(DESKTOP_ERROR_CODES.PLAN_NOT_FOUND, `operation ${opId} has no pending plan`, {
       opId: opId as OpId,
@@ -181,18 +196,35 @@ export function mockLock(
       const r = report();
       return { report: lost() ? null : r, limits: r.limits, app: HARDENED };
     },
+    lock_on_ways: (): LockOnWays => protectWays,
     op_plan_lock_on: (args): Promise<LockOnPlan> | LockOnPlan => {
-      const { password } = argsOf(args);
-      if (typeof password !== 'string' || password === '') {
+      const { way, secret } = argsOf(args);
+      if (way !== 'lock_password' && way !== 'everyday') {
+        return Promise.reject(uiError(null, 'choose how this store opens'));
+      }
+      if (way === 'everyday' && protectWays.way !== 'account_password') {
         return Promise.reject(
-          uiError(CORE_ERROR_CODES.SECRETS_PASSWORD_REFUSED, 'a lock password cannot be empty', {
-            reason: 'empty',
-          }),
+          uiError(
+            null,
+            'this computer cannot use your account password to open this store right now',
+          ),
+        );
+      }
+      if (typeof secret !== 'string' || secret === '') {
+        return Promise.reject(
+          uiError(
+            way === 'everyday'
+              ? CORE_ERROR_CODES.SECRETS_ACCOUNT_PASSWORD_REFUSED
+              : CORE_ERROR_CODES.SECRETS_PASSWORD_REFUSED,
+            way === 'everyday' ? 'type your account password' : 'a lock password cannot be empty',
+            { reason: way === 'everyday' ? 'no_password' : 'empty' },
+          ),
         );
       }
       if (mode !== 'files') {
         return Promise.reject(uiError(null, "this target store's secrets are protected already"));
       }
+      const planWay = way === 'everyday' ? 'account_password' : 'lock_password';
       const entry = { saved: false, confirmed: false };
       const plan: PlanView = engine.registerPlan(
         {
@@ -203,7 +235,10 @@ export function mockLock(
               kind: 'Vault',
               object: `${STORE}/vault`,
               action: 'create',
-              detail: 'opened by a lock password or a recovery key',
+              detail:
+                planWay === 'account_password'
+                  ? 'opened by your account password on this computer or a recovery key'
+                  : 'opened by a lock password or a recovery key',
             },
             {
               kind: 'Credentials',
@@ -224,18 +259,55 @@ export function mockLock(
           end: () => {
             if (!entry.confirmed) return { error: recoveryKeyInvalid('not_confirmed') };
             mode = 'locked';
+            mockSlots =
+              planWay === 'account_password'
+                ? [
+                    {
+                      id: MOCK_OS_PASSWORD_SLOT_ID,
+                      kind: 'os_password',
+                      label: 'alex on workstation',
+                      refused: null,
+                      notes: [{ kind: 'account_password_offline' }, { kind: 'manages_store' }],
+                    },
+                    {
+                      id: MOCK_RECOVERY_SLOT_ID,
+                      kind: 'recovery_key',
+                      label: 'recovery key',
+                      refused: null,
+                      notes: [],
+                    },
+                  ]
+                : [
+                    {
+                      id: MOCK_PASSWORD_SLOT_ID,
+                      kind: 'password',
+                      label: 'lock password',
+                      refused: null,
+                      notes: [],
+                    },
+                    {
+                      id: MOCK_RECOVERY_SLOT_ID,
+                      kind: 'recovery_key',
+                      label: 'recovery key',
+                      refused: null,
+                      notes: [],
+                    },
+                  ];
             return { result: { store: STORE, storeId: STORE_ID, alreadyLocked: false } };
           },
         },
       );
       keys.set(plan.opId, entry);
+      const chars = Array.from(secret).length;
+      const advice: PasswordAdvice | null =
+        chars < 15 ? { kind: 'short', chars, recommended: 15 } : null;
       return {
         plan,
         recoveryKey: MOCK_RECOVERY_KEY,
         recoverySlotId: MOCK_RECOVERY_SLOT_ID,
-        way: 'lock_password',
+        way: planWay,
         fallback: null,
-        advice: null,
+        advice,
       };
     },
     op_confirm_recovery_key: (args) => {
@@ -432,6 +504,120 @@ export function mockLock(
         },
         'store_secret',
       );
+    },
+    op_plan_slot_add: (args): Promise<SlotAddPlan> | SlotAddPlan => {
+      const { kind } = argsOf(args);
+      if (mode !== 'locked' || lost()) {
+        return Promise.reject(
+          uiError(
+            null,
+            `the target store at ${STORE} is not locked, so it has no ways in to change`,
+          ),
+        );
+      }
+      if (kind !== 'password' && kind !== 'os_password') {
+        return Promise.reject(
+          uiError(
+            null,
+            "only a lock password or this computer's account password can be added here",
+          ),
+        );
+      }
+      if (kind === 'password' && mockSlots.some((s) => s.kind === 'password')) {
+        return Promise.reject(
+          uiError(CORE_ERROR_CODES.SECRETS_SLOT_REFUSED, 'this store already has a lock password', {
+            reason: 'already_has_password',
+          }),
+        );
+      }
+      const replaces: SlotRef[] =
+        kind === 'os_password'
+          ? mockSlots
+              .filter(
+                (s): s is SlotView & { id: string } => s.kind === 'os_password' && s.id !== null,
+              )
+              .map((s) => ({ id: s.id, kind: s.kind, label: s.label }))
+          : [];
+      const notes: SlotNote[] =
+        kind === 'os_password'
+          ? [{ kind: 'account_password_offline' }, { kind: 'manages_store' }]
+          : [];
+      const label = kind === 'os_password' ? 'alex on workstation' : 'lock password';
+      const entry = { kind: kind as LockSlotKind, supplied: false, label };
+      const plan = engine.registerPlan(
+        {
+          class: 'bounded',
+          title: `Add a way to open secrets of ${STORE}`,
+          changes: [
+            {
+              kind: 'Slot',
+              object: kind === 'os_password' ? 'account password' : 'lock password',
+              action: 'create',
+              detail:
+                kind === 'os_password'
+                  ? 'your account password on this computer, checked with the system once'
+                  : 'a separate lock password',
+            },
+          ],
+          target: null,
+        },
+        {
+          end: () => {
+            if (!entry.supplied) {
+              return { error: uiError(null, 'the new way in was not supplied before confirming') };
+            }
+            const addedId =
+              kind === 'os_password' ? MOCK_OS_PASSWORD_SLOT_ID : MOCK_PASSWORD_SLOT_ID;
+            const addedSlot: SlotView = {
+              id: addedId,
+              kind: entry.kind,
+              label: entry.label,
+              refused: null,
+              notes,
+            };
+            const replacedIds = new Set(replaces.map((r) => r.id));
+            mockSlots = [
+              ...mockSlots.filter((s) => s.id === null || !replacedIds.has(s.id)),
+              addedSlot,
+            ];
+            return {
+              result: {
+                store: STORE,
+                storeId: STORE_ID,
+                added: { id: addedId, kind: entry.kind, label: entry.label },
+                replaced: replaces,
+                openedWith: {
+                  id: MOCK_RECOVERY_SLOT_ID,
+                  kind: 'recovery_key',
+                  label: 'recovery key',
+                },
+              },
+            };
+          },
+        },
+        'store_secret',
+      );
+      slotAdds.set(plan.opId, entry);
+      return { plan, kind, replaces, notes };
+    },
+    op_slot_material: (args): Promise<PasswordAdvice | null> | PasswordAdvice | null => {
+      const { opId, secret } = argsOf(args);
+      const entry = slotAdds.get(opId as OpId);
+      if (entry === undefined) return Promise.reject(notFound(opId));
+      if (typeof secret !== 'string' || secret === '') {
+        return Promise.reject(
+          uiError(
+            entry.kind === 'os_password'
+              ? CORE_ERROR_CODES.SECRETS_ACCOUNT_PASSWORD_REFUSED
+              : CORE_ERROR_CODES.SECRETS_PASSWORD_REFUSED,
+            'a password cannot be empty',
+            { reason: entry.kind === 'os_password' ? 'no_password' : 'empty' },
+          ),
+        );
+      }
+      entry.supplied = true;
+      const chars = Array.from(secret).length;
+      return chars < 15 ? { kind: 'short', chars, recommended: 15 } : null;
     },
   };
 

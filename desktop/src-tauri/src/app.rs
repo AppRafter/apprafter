@@ -533,6 +533,8 @@ pub struct Shell {
     pub vault: Arc<DesktopVaultAccess>,
     /// The new recovery keys of the Protect plans waiting to run (D.4a T25, `lock_ops`).
     pub lock_ons: LockOnTable,
+    /// The pending new-slot materials of `op_plan_slot_add` plans waiting to run (`lock_ops`).
+    pub slot_adds: crate::lock_ops::SlotAddTable,
     /// The recovery key's Copy (D.4a O12, `secret_clip`).
     pub clipboard: Arc<SecretClipboard>,
     /// Active mutating lifecycle targets so concurrent writes to the same target are refused (D.12).
@@ -935,6 +937,7 @@ impl Shell {
             close_leaf,
             vault,
             lock_ons: LockOnTable::default(),
+            slot_adds: crate::lock_ops::SlotAddTable::default(),
             clipboard,
             lifecycle_busy: Arc::new(Mutex::new(std::collections::HashSet::new())),
             flows: Arc::default(),
@@ -1990,6 +1993,9 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         commands::op_plan_lock_finish,
         commands::op_plan_lock_off,
         commands::op_plan_slot_remove,
+        commands::lock_on_ways,
+        commands::op_plan_slot_add,
+        commands::op_slot_material,
         // D.5 live reads (WI-813): the page's own reads and their cancels.
         // WI-1053 adds the D.6 app list beside them, the same path; WI-1057
         // adds one exact registration's status (an optional workload pick),

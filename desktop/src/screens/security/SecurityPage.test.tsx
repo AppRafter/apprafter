@@ -597,6 +597,7 @@ describe('the Security page (WI-476)', () => {
 
   test('an interrupted Protect that wrote no vault starts over, its old key void', async () => {
     installMockIpc({ opDelayMs: 0 });
+    await api.unlock();
     const info = appInfo({
       secrets: {
         mode: 'locking',

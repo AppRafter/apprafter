@@ -18,16 +18,17 @@ import { uiErrorOf } from '../../ipc/api';
 import type { AuthInfo } from '../../ipc/generated/AuthInfo';
 import { CORE_ERROR_CODES } from '../../ipc/generated/core-errors';
 import { DESKTOP_ERROR_CODES } from '../../ipc/generated/errors';
+import type { LockSlotKind } from '../../ipc/generated/LockSlotKind';
 import type { PlanView } from '../../ipc/generated/PlanView';
 import type { UiError } from '../../ipc/generated/UiError';
 import { holdPlan } from '../../ipc/heldPlans';
 import { authRefusal, retryLine, useRetryCountdown } from '../../state/auth';
 import {
+  everydayFieldLabel,
   FINISH_BUTTON,
   FINISH_CONTINUE,
   FINISH_TITLE,
   finishIntro,
-  PASSWORD_FIELD,
   protectedSummary,
   protectOutcome,
   RECOVERY_FIELD,
@@ -38,6 +39,8 @@ import { useShownFailure } from '../../state/shownFailure';
 export interface FinishProtectDialogProps {
   readonly store: string;
   readonly auth: AuthInfo | null;
+  readonly everydayKind?: LockSlotKind | undefined;
+  readonly storeKinds?: readonly LockSlotKind[] | undefined;
   /** `op_plan_lock_finish`: Rust opens both slots before it plans. */
   readonly plan: (password: string, recovery: string) => Promise<PlanView>;
   readonly onDone: () => void;
@@ -52,12 +55,15 @@ const STORE_REFUSALS = new Set<string | null>([
 ]);
 
 /** A refusal of the two secrets in the store's words, and the back-off it starts, if any. */
-function inWords(error: UiError): {
+function inWords(
+  error: UiError,
+  kinds?: readonly LockSlotKind[],
+): {
   readonly error: UiError | null;
   readonly retryInMs: number | null;
 } {
   if (!STORE_REFUSALS.has(error.code)) return { error, retryInMs: null };
-  const said = authRefusal(error, true, 'store');
+  const said = authRefusal(error, true, 'store', kinds);
   // Turned away by the back-off, nothing was checked: the countdown alone says so.
   if (said.lines.length === 0 && said.retryInMs !== null) {
     return { error: null, retryInMs: said.retryInMs };
@@ -95,6 +101,7 @@ export function FinishProtectDialog(p: FinishProtectDialogProps) {
         title={FINISH_TITLE}
         confirmLabel={FINISH_BUTTON}
         auth={p.auth}
+        {...(p.storeKinds !== undefined && { storeKinds: p.storeKinds })}
         onDone={(result) => {
           // What really happened: another run first, a token left in clear (UI verifier M3).
           toast({ message: protectedSummary(protectOutcome(result), true), end: 'done' });
@@ -125,7 +132,7 @@ export function FinishProtectDialog(p: FinishProtectDialogProps) {
       holdPlan(scope, got.opId);
       setView(got);
     } catch (reason) {
-      const said = inWords(uiErrorOf(reason));
+      const said = inWords(uiErrorOf(reason), p.storeKinds);
       setError(said.error);
       if (said.retryInMs !== null) startRetry(said.retryInMs);
     } finally {
@@ -140,9 +147,9 @@ export function FinishProtectDialog(p: FinishProtectDialogProps) {
           void submit(event);
         }}
       >
-        <p>{finishIntro(p.store)}</p>
+        <p>{finishIntro(p.store, p.everydayKind)}</p>
         <PasswordField
-          label={PASSWORD_FIELD}
+          label={everydayFieldLabel(p.everydayKind)}
           value={password}
           onChange={setPassword}
           mono={false}

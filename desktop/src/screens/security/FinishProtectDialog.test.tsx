@@ -287,3 +287,20 @@ test('WI-484: a finish’s failure, still shown when the app locks, is kept with
     },
   ]);
 });
+
+test('D.4b B56: everydayKind os_password labels the everyday field as Account password', async () => {
+  const planFn = mock(() => Promise.reject(new Error('stop')));
+  renderScreen(
+    <FinishProtectDialog
+      store="~/.config/apprafter"
+      auth={null}
+      everydayKind="os_password"
+      storeKinds={['os_password', 'recovery_key']}
+      plan={planFn}
+      onDone={mock()}
+      onClose={mock()}
+    />,
+  );
+  expect(screen.getByText(/both the account password and the recovery key/)).toBeDefined();
+  expect(screen.getByLabelText('Account password')).toBeDefined();
+});

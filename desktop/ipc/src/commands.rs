@@ -53,6 +53,10 @@ pub const COMMANDS: &[&str] = &[
     "op_plan_lock_off",
     // D.4b-g1b (WI-509): remove a way to open secrets.
     "op_plan_slot_remove",
+    // D.4b-g2b (WI-511): Protect ways in and adding a way to open secrets.
+    "lock_on_ways",
+    "op_plan_slot_add",
+    "op_slot_material",
     // D.5: live reads, node status, notifier and inbox (overview §4.12; WI-813).
     "cluster_status",
     "cluster_top",

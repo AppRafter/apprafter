@@ -95,6 +95,26 @@ describe('OpenedBy (D.4b-g1a)', () => {
     expect(onRemove).toHaveBeenCalledWith(slots[1]);
   });
 
+  test('Add a way to open it… and Add again… open Add flow on locked stores', async () => {
+    const onAdd = mock();
+    const user = userEvent.setup();
+    const slots: SlotView[] = [
+      {
+        id: OS_ID,
+        kind: 'os_password',
+        label: 'alex on workstation',
+        refused: null,
+        notes: [{ kind: 'account_password_changed' }],
+      },
+      { id: REC_ID, kind: 'recovery_key', label: 'recovery key', refused: null, notes: [] },
+    ];
+    render(<OpenedBy slots={slots} mode="locked" os="linux" onAdd={onAdd} />);
+    await user.click(screen.getByRole('button', { name: 'Add a way to open it…' }));
+    expect(onAdd).toHaveBeenCalledWith();
+    await user.click(screen.getByRole('button', { name: 'Add again…' }));
+    expect(onAdd).toHaveBeenCalledWith('os_password');
+  });
+
   test('mirror rows and non-locked modes render no Remove… button', () => {
     const slots: SlotView[] = [
       { id: null, kind: 'password', label: 'lock password', refused: null, notes: [] },

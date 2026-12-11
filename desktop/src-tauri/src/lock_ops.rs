@@ -18,18 +18,29 @@
 //! the only state [`confirm_recovery_key`] accepts it in (O12).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use apprafter_core::lock::open::RecoveryKeyProblem;
-use apprafter_core::lock::{self, HolderHardening, LockOnInput, LockOnStart, LockedOn};
+use apprafter_core::lock::{
+    self, AccountChecked, AccountPasswordCheck, BackoffFact, CheckBackend, FirstSecret, FirstStep,
+    HolderHardening, LockOnInput, LockOnStart, LockOnWay, LockedOn, MachineFact, PasswordAdvice,
+    PasswordFact, SlotAddKind, SlotFacts, SlotNote, WayAsked, WayFacts,
+};
 use apprafter_core::secrets::{LockSlotKind, StoreId};
-use apprafter_core::vault::{ConfirmedRecoveryKey, KdfPolicy, RecoveryKey, SlotInput};
-use apprafter_core::{CoreError, PlanClass, SecretString};
-use apprafter_desktop_ipc::{LockOffPlan, LockOnPlan, LockSectionInfo, OpId, PlanView};
+use apprafter_core::vault::{
+    ConfirmedRecoveryKey, KdfPolicy, MachineId, NewSlot, RecoveryKey, SlotInput,
+};
+use apprafter_core::{CoreError, PlanClass, SecretString, UiError};
+use apprafter_desktop_ipc::{
+    LockOffPlan, LockOnPlan, LockOnWayArg, LockOnWays, LockSectionInfo, OpId, PlanView, SlotAddPlan,
+};
+use cli_core::{AccountCheckUnavailable, AccountPasswordRefusal, CliError};
 
 use crate::app::Shell;
 use crate::errors::{DesktopError, Refusal};
 use crate::ops::{Executor, PlanParts, SecretGesture};
+use crate::os_slots::OsSlots;
 use crate::target_ops::json_outcome;
 use crate::vault_access::{DesktopVaultAccess, KeyEpoch, OpenedSlot, StoreSecretGesture};
 
@@ -195,41 +206,156 @@ fn refused(message: &str, help: &str) -> DesktopError {
     }))
 }
 
-/// Plan Protect (Bounded): the password checked (O2: only empty, too long or shaped like a
-/// recovery key refuse; a short one is the page's warning), the plan read, a new recovery key
-/// made. Refused where Protect cannot start over: a vault is written (Finish) or the store is
-/// protected already.
+/// What Protect's "How it opens" step offers before anything is asked (D.4b §7.2): this
+/// computer's everyday way, or a separate lock password with the fallback reason (B88), or a
+/// back-off's refusal while waiting after failed checks (B74).
+pub fn lock_on_ways(shell: &Shell) -> Result<LockOnWays, DesktopError> {
+    let slots = crate::os_slots::process();
+    lock_on_ways_with(shell, &*slots)
+}
+
+pub(crate) fn lock_on_ways_with(
+    shell: &Shell,
+    slots: &OsSlots,
+) -> Result<LockOnWays, DesktopError> {
+    shell.recheck();
+    if shell.lock.is_locked() {
+        return Err(DesktopError::Locked);
+    }
+    match lock::plan_on(&shell.context, None, WayAsked::Everyday(slots)) {
+        Ok(plan) => {
+            match plan.payload.start() {
+                LockOnStart::New { .. } => {}
+                LockOnStart::Resume { .. } => {
+                    return Err(refused(
+                        "an earlier Protect wrote this target store's vault",
+                        "Finish it with the everyday secret and the recovery key, or stop protecting.",
+                    ));
+                }
+                LockOnStart::AlreadyLocked => {
+                    return Err(refused(
+                        "this target store's secrets are protected already",
+                        "The Security page shows what opens them.",
+                    ));
+                }
+            }
+            Ok(LockOnWays {
+                way: plan.payload.way().unwrap_or(LockOnWay::LockPassword),
+                fallback: plan.payload.fallback(),
+                refused: None,
+                notes: plan.payload.notes().to_vec(),
+                empty_entry_falls_back: plan.payload.empty_entry_falls_back(),
+            })
+        }
+        Err(
+            e @ CoreError::Cli(CliError::AccountPasswordRefused {
+                reason: AccountPasswordRefusal::Backoff { .. },
+                ..
+            }),
+        ) => {
+            let mut notes = vec![SlotNote::AccountPasswordOffline, SlotNote::ManagesStore];
+            if slots.machine_id_may_change() == Some(true) {
+                notes.push(SlotNote::MachineIdMayChange);
+            }
+            Ok(LockOnWays {
+                way: LockOnWay::AccountPassword,
+                fallback: None,
+                refused: Some(UiError::from(&e)),
+                notes,
+                empty_entry_falls_back: false,
+            })
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Plan Protect (Bounded): the chosen way (`everyday` or `lock_password`) and its secret checked
+/// (O2 / B10–B12 / B55–B56), the plan read, a new recovery key made. Refused where Protect cannot
+/// start over (vault written -> Finish, or already protected) or where `everyday` fell back (never
+/// puts an account password into a `LockPassword` slot, c4 M3).
 pub fn plan_lock_on(
     shell: &Arc<Shell>,
-    password: SecretString,
+    way: LockOnWayArg,
+    secret: SecretString,
     timeout_minutes: Option<u32>,
+) -> Result<LockOnPlan, DesktopError> {
+    let slots = crate::os_slots::process();
+    plan_lock_on_with(shell, way, secret, timeout_minutes, slots)
+}
+
+pub(crate) fn plan_lock_on_with(
+    shell: &Arc<Shell>,
+    way: LockOnWayArg,
+    secret: SecretString,
+    timeout_minutes: Option<u32>,
+    slots: Arc<OsSlots>,
 ) -> Result<LockOnPlan, DesktopError> {
     // A key left from before a terminal's `lock off` goes now, before the epoch is read below:
     // a later re-read would drop it, move the epoch, and cost Protect its new key (the final
     // verifier's finding 11).
     shell.recheck();
-    lock::check_password(&password)?;
-    // D.4a's Protect — a separate lock password — until d4b-g2b offers the ways (B58).
-    let mut plan = lock::plan_on(
-        &shell.context,
-        timeout_minutes,
-        lock::WayAsked::LockPassword,
-    )?;
-    match plan.payload.start() {
-        LockOnStart::New { .. } => {}
-        LockOnStart::Resume { .. } => {
-            return Err(refused(
-                "an earlier Protect wrote this target store's vault",
-                "Finish it with the lock password and the recovery key, or stop protecting.",
-            ))
+    let check_start = |plan: &apprafter_core::Plan<lock::LockOnPayload>| match plan.payload.start()
+    {
+        LockOnStart::New { .. } => Ok(()),
+        LockOnStart::Resume { .. } => Err(refused(
+            "an earlier Protect wrote this target store's vault",
+            "Finish it with the everyday secret and the recovery key, or stop protecting.",
+        )),
+        LockOnStart::AlreadyLocked => Err(refused(
+            "this target store's secrets are protected already",
+            "The Security page shows what opens them.",
+        )),
+    };
+    let (mut plan, first, key) = match way {
+        LockOnWayArg::LockPassword => {
+            lock::check_password(&secret)?;
+            let mut plan = lock::plan_on(&shell.context, timeout_minutes, WayAsked::LockPassword)?;
+            check_start(&plan)?;
+            let step = lock::first_slot(&mut plan, FirstSecret::LockPassword(secret))?;
+            let (first, key) = match step {
+                FirstStep::Ready { first, recovery } => (first, recovery),
+                FirstStep::Mistake(e) => return Err(e.into()),
+                FirstStep::FellBack => {
+                    return Err(refused(
+                        "Protect's plan left the lock password while it was checked",
+                        "Start Protect again.",
+                    ));
+                }
+            };
+            (plan, first, key)
         }
-        LockOnStart::AlreadyLocked => {
-            return Err(refused(
-                "this target store's secrets are protected already",
-                "The Security page shows what opens them.",
-            ))
+        LockOnWayArg::Everyday => {
+            let mut plan =
+                lock::plan_on(&shell.context, timeout_minutes, WayAsked::Everyday(&*slots))?;
+            check_start(&plan)?;
+            // Never allow an account password typed for Everyday to become a LockPassword slot.
+            if plan.payload.way() != Some(LockOnWay::AccountPassword) {
+                return Err(refused(
+                    "this computer cannot use your account password to open this store right now",
+                    "Choose a separate lock password instead.",
+                ));
+            }
+            let step = lock::first_slot(
+                &mut plan,
+                FirstSecret::AccountPassword {
+                    typed: secret,
+                    check: &*slots,
+                },
+            )?;
+            let (first, key) = match step {
+                FirstStep::Ready { first, recovery } => (first, recovery),
+                FirstStep::Mistake(e) => return Err(e.into()),
+                FirstStep::FellBack => {
+                    return Err(CoreError::Cli(CliError::AccountPasswordRefused {
+                        reason: AccountPasswordRefusal::NoPassword,
+                        messages: Vec::new(),
+                    })
+                    .into());
+                }
+            };
+            (plan, first, key)
         }
-    }
+    };
     let recovery_slot_id = plan
         .payload
         .recovery_slot_id()
@@ -240,22 +366,8 @@ pub fn plan_lock_on(
             )
         })?
         .to_string();
-    let way = plan.payload.way().unwrap_or(lock::LockOnWay::LockPassword);
+    let planned_way = plan.payload.way().unwrap_or(LockOnWay::LockPassword);
     let fallback = plan.payload.fallback();
-    // D.4b B56: the lock password checked as the first slot, and the recovery key drawn
-    // only then — the same two steps Protect has always taken (until d4b-g2b's ways).
-    let step = lock::first_slot(&mut plan, lock::FirstSecret::LockPassword(password))?;
-    let (first, key) = match step {
-        lock::FirstStep::Ready { first, recovery } => (first, recovery),
-        lock::FirstStep::Mistake(e) => return Err(e.into()),
-        // Only an account password's empty entry falls back (d4b-g2b asks it).
-        lock::FirstStep::FellBack => {
-            return Err(refused(
-                "Protect's plan left the lock password while it was checked",
-                "Start Protect again.",
-            ));
-        }
-    };
     let advice = first.advice();
     let shown = key.to_display();
     let new_key = NewKey::new(key);
@@ -298,7 +410,7 @@ pub fn plan_lock_on(
         plan: view,
         recovery_key: shown.expose().to_string(),
         recovery_slot_id,
-        way,
+        way: planned_way,
         fallback,
         advice,
     })
@@ -514,6 +626,246 @@ pub fn plan_lock_off(shell: &Arc<Shell>) -> Result<LockOffPlan, DesktopError> {
     Ok(LockOffPlan { plan, needs_key })
 }
 
+/// The pending new-slot material of `op_plan_slot_add` plans waiting to run, by plan. Held
+/// weakly so dropping, expiring, or locking a plan zeroizes any supplied slot secret.
+#[derive(Default)]
+pub struct SlotAddTable(Mutex<HashMap<OpId, Weak<PendingSlotMaterial>>>);
+
+impl SlotAddTable {
+    fn insert(&self, id: OpId, material: &Arc<PendingSlotMaterial>) {
+        let mut items = self.lock();
+        items.retain(|_, item| item.strong_count() > 0);
+        items.insert(id, Arc::downgrade(material));
+    }
+
+    fn get(&self, id: OpId) -> Result<Arc<PendingSlotMaterial>, DesktopError> {
+        self.lock()
+            .get(&id)
+            .and_then(Weak::upgrade)
+            .ok_or(DesktopError::PlanNotFound { op_id: id })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<OpId, Weak<PendingSlotMaterial>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+struct PendingSlotMaterial {
+    kind: SlotAddKind,
+    machine: Option<MachineId>,
+    check: Arc<dyn AccountPasswordCheck>,
+    checked_once: AtomicBool,
+    slot: Mutex<Option<NewSlot>>,
+}
+
+impl PendingSlotMaterial {
+    fn new(
+        kind: SlotAddKind,
+        machine: Option<MachineId>,
+        check: Arc<dyn AccountPasswordCheck>,
+    ) -> Self {
+        Self {
+            kind,
+            machine,
+            check,
+            checked_once: AtomicBool::new(false),
+            slot: Mutex::new(None),
+        }
+    }
+
+    fn supply(&self, secret: SecretString) -> Result<Option<PasswordAdvice>, DesktopError> {
+        match self.kind {
+            SlotAddKind::Password => {
+                let advice = lock::check_password(&secret)?;
+                *self.slot.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(NewSlot::Password {
+                        secret,
+                        label: lock::PASSWORD_LABEL.to_string(),
+                    });
+                Ok(advice)
+            }
+            SlotAddKind::OsPassword => {
+                let advice = lock::check_account_password(&secret)?;
+                if self.checked_once.swap(true, Ordering::SeqCst) {
+                    return Err(refused(
+                        "this computer's account password was checked once for this plan already",
+                        "Start Add a way to open it again.",
+                    ));
+                }
+                let machine = self.machine.as_ref().ok_or_else(|| {
+                    DesktopError::Internal(
+                        "an account-password slot plan holds no machine id".into(),
+                    )
+                })?;
+                match self.check.check(&secret, machine) {
+                    AccountChecked::Verified(new_slot) => {
+                        *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(new_slot);
+                        Ok(advice)
+                    }
+                    AccountChecked::Refused { reason, messages } => Err(CoreError::Cli(
+                        CliError::AccountPasswordRefused { reason, messages },
+                    )
+                    .into()),
+                }
+            }
+        }
+    }
+
+    fn take(&self) -> Option<NewSlot> {
+        self.slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
+
+/// Checks OS account-password prerequisites in B88 order before planning a secret prompt.
+fn account_facts(facts: &dyn WayFacts) -> Result<(), DesktopError> {
+    let refused = |reason| {
+        DesktopError::Core(CoreError::Cli(CliError::AccountPasswordRefused {
+            reason,
+            messages: Vec::new(),
+        }))
+    };
+    let unavailable = |what| refused(AccountPasswordRefusal::Unavailable { what });
+    match facts.account_check() {
+        CheckBackend::Ready => {}
+        CheckBackend::NoLibpam => return Err(unavailable(AccountCheckUnavailable::NoLibpam)),
+        CheckBackend::NoService => return Err(unavailable(AccountCheckUnavailable::NoService)),
+        CheckBackend::NoCheckRoute => {
+            return Err(unavailable(AccountCheckUnavailable::NoCheckRoute))
+        }
+        CheckBackend::NoAccount => return Err(unavailable(AccountCheckUnavailable::NoAccount)),
+        CheckBackend::NoNewPrivs => return Err(unavailable(AccountCheckUnavailable::NoNewPrivs)),
+    }
+    match facts.backoff() {
+        BackoffFact::Clear => {}
+        BackoffFact::NoRecord => return Err(unavailable(AccountCheckUnavailable::NoBackoffRecord)),
+        BackoffFact::Wait { wait_secs } => {
+            return Err(refused(AccountPasswordRefusal::Backoff { wait_secs }))
+        }
+    }
+    if facts.password_status() == PasswordFact::NoPassword {
+        return Err(refused(AccountPasswordRefusal::NoPassword));
+    }
+    Ok(())
+}
+
+/// Plan adding a way to open a locked store (`password` or `os_password`; Bounded + `StoreSecret`,
+/// D.4b-g2b B20/B32/B60): refuses under `APPRAFTER_SANDBOX` for `os_password`, checks OS facts in
+/// B88 order, requires `op_slot_material` before execution, and confirms with a fresh store secret
+/// (`G-FRESH-D`).
+pub fn plan_slot_add(shell: &Arc<Shell>, kind: LockSlotKind) -> Result<SlotAddPlan, DesktopError> {
+    let slots = crate::os_slots::process();
+    plan_slot_add_with(shell, kind, slots)
+}
+
+pub(crate) fn plan_slot_add_with(
+    shell: &Arc<Shell>,
+    kind: LockSlotKind,
+    slots: Arc<OsSlots>,
+) -> Result<SlotAddPlan, DesktopError> {
+    let add_kind = match kind {
+        LockSlotKind::Password => SlotAddKind::Password,
+        LockSlotKind::OsPassword => SlotAddKind::OsPassword,
+        _ => {
+            return Err(refused(
+                "only a lock password or this computer's account password can be added here",
+                "Choose one of the ways offered on this computer.",
+            ));
+        }
+    };
+    if add_kind == SlotAddKind::OsPassword && slots.fenced() {
+        return Err(refused(
+            "this build runs under APPRAFTER_SANDBOX, so an account-password slot cannot be added here",
+            "Add a separate lock password instead.",
+        ));
+    }
+    let plan = lock::plan_slot_add(&shell.context, add_kind, &*slots)?;
+    let machine = if add_kind == SlotAddKind::OsPassword {
+        account_facts(&*slots)?;
+        let MachineFact::Id(machine) = slots.machine_id() else {
+            return Err(CoreError::Cli(CliError::AccountPasswordRefused {
+                reason: AccountPasswordRefusal::Unavailable {
+                    what: AccountCheckUnavailable::NoMachineId,
+                },
+                messages: Vec::new(),
+            })
+            .into());
+        };
+        Some(machine)
+    } else {
+        None
+    };
+    let material = Arc::new(PendingSlotMaterial::new(add_kind, machine, slots));
+    let taken_material = material.clone();
+    let slot: OpenedSlot = Arc::default();
+    let secret_gesture: Arc<dyn SecretGesture> = Arc::new(StoreSecretGesture::new(
+        shell.vault.clone(),
+        shell.context.config_root().to_path_buf(),
+        plan.payload.store_id().clone(),
+        Some(slot.clone()),
+    ));
+    let replaces = plan.payload.replaces().to_vec();
+    let notes = plan.payload.notes().to_vec();
+    let parts = PlanParts {
+        changes: plan.changes.clone(),
+        requires_gesture: true,
+        store_secret: true,
+        ..PlanParts::new(
+            plan.class,
+            plan.title.clone(),
+            "add a way to open secrets of",
+        )
+    };
+    let ctx = shell.context.clone();
+    let weak = Arc::downgrade(shell);
+    let exec: Executor = Box::new(move |reporter, cancel| {
+        let guard = weak.upgrade().map(|shell| shell.flow());
+        let result = (|| {
+            let opened = slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .ok_or_else(|| {
+                    CoreError::Cli(CliError::Other(
+                        "slot add plan missing confirmed opener slot".into(),
+                    ))
+                })?;
+            let new_slot = taken_material.take().ok_or_else(|| {
+                CoreError::Cli(CliError::UsageRefused {
+                    message: "the new way in was not supplied before confirming".into(),
+                    help: "Enter the new way in again before confirming.".into(),
+                })
+            })?;
+            let outcome = lock::execute_slot_add(&ctx, plan, opened, new_slot, reporter, cancel)?;
+            Ok(json_outcome(outcome))
+        })();
+        drop(guard);
+        if let Some(shell) = weak.upgrade() {
+            shell.recheck();
+        }
+        result
+    });
+    let view = shell.register_plan_with(parts, exec, Some(secret_gesture));
+    shell.slot_adds.insert(view.op_id, &material);
+    Ok(SlotAddPlan {
+        plan: view,
+        kind,
+        replaces,
+        notes,
+    })
+}
+
+/// Supply and check the new slot's secret for a pending `op_plan_slot_add` plan.
+pub fn slot_material(
+    shell: &Shell,
+    op_id: OpId,
+    secret: SecretString,
+) -> Result<Option<PasswordAdvice>, DesktopError> {
+    shell.slot_adds.get(op_id)?.supply(secret)
+}
+
 /// Plan removing one way to open a locked store (Destructive; D.4b-g1b): its gesture is a
 /// fresh secret of the store (`StoreSecret`, B60), never the held key.
 pub fn plan_slot_remove(shell: &Arc<Shell>, given: String) -> Result<PlanView, DesktopError> {
@@ -727,7 +1079,13 @@ mod tests {
         r.shell
             .unlock_with_password(Zeroizing::new(store.recovery_key().expose().into()))
             .unwrap();
-        let e = plan_lock_on(&r.shell, SecretString::new(PASSWORD), None).unwrap_err();
+        let e = plan_lock_on(
+            &r.shell,
+            LockOnWayArg::LockPassword,
+            SecretString::new(PASSWORD),
+            None,
+        )
+        .unwrap_err();
         assert!(
             e.to_ui().message.contains("protected already"),
             "{:?}",
@@ -845,7 +1203,13 @@ mod tests {
     #[test]
     fn a_plan_waiting_for_its_confirm_does_not_stop_the_re_read() {
         let r = rig();
-        let _plan = plan_lock_on(&r.shell, SecretString::new(PASSWORD), None).unwrap();
+        let _plan = plan_lock_on(
+            &r.shell,
+            LockOnWayArg::LockPassword,
+            SecretString::new(PASSWORD),
+            None,
+        )
+        .unwrap();
         locked_store(r.shell.context.config_root(), &[]);
         r.shell.app_info();
         assert_eq!(r.shell.lock.state().reason, Some(LockReason::SecretsLocked));
@@ -855,7 +1219,13 @@ mod tests {
     #[test]
     fn a_protect_plan_runs_only_with_its_recovery_key_typed_back() {
         let r = rig();
-        let plan = plan_lock_on(&r.shell, SecretString::new(PASSWORD), None).unwrap();
+        let plan = plan_lock_on(
+            &r.shell,
+            LockOnWayArg::LockPassword,
+            SecretString::new(PASSWORD),
+            None,
+        )
+        .unwrap();
         assert!(plan.recovery_key.starts_with("APPRAFTER-RECOVERY-KEY-1"));
         assert_eq!(plan.plan.gesture, Gesture::None);
         let event = run(&r.shell, &plan.plan, None);
@@ -874,7 +1244,13 @@ mod tests {
     #[test]
     fn the_key_is_confirmed_only_as_shown_once_saved_and_goes_with_its_plan() {
         let r = rig();
-        let plan = plan_lock_on(&r.shell, SecretString::new(PASSWORD), None).unwrap();
+        let plan = plan_lock_on(
+            &r.shell,
+            LockOnWayArg::LockPassword,
+            SecretString::new(PASSWORD),
+            None,
+        )
+        .unwrap();
         let id = plan.plan.op_id;
         // Before "I saved it", not even the right key is taken (O12).
         let early =
@@ -904,14 +1280,20 @@ mod tests {
     fn an_empty_or_key_shaped_password_is_refused_and_a_short_one_is_not() {
         let r = rig();
         for refused in ["", "APPRAFTER-RECOVERY-KEY-1 QQQSY-QCYQ5-RQWZQ-FPG9S-CRGWP-UGPZY-SNZS2-3V9CC-RYDPK-8QARC-0SY3K-4UK"] {
-            let e = plan_lock_on(&r.shell, SecretString::new(refused), None).unwrap_err();
+            let e = plan_lock_on(&r.shell, LockOnWayArg::LockPassword, SecretString::new(refused), None).unwrap_err();
             assert_eq!(
                 e.to_ui().code.as_deref(),
                 Some("apprafter::secrets::password_refused"),
                 "{refused:?}"
             );
         }
-        assert!(plan_lock_on(&r.shell, SecretString::new("short"), None).is_ok());
+        assert!(plan_lock_on(
+            &r.shell,
+            LockOnWayArg::LockPassword,
+            SecretString::new("short"),
+            None
+        )
+        .is_ok());
     }
 
     /// O12 (critic B finding 3): Copy is Rust's; "I saved it" takes the key off the clipboard
@@ -946,7 +1328,13 @@ mod tests {
                 ..ShellExtras::default()
             },
         );
-        let plan = plan_lock_on(&r.shell, SecretString::new(PASSWORD), None).unwrap();
+        let plan = plan_lock_on(
+            &r.shell,
+            LockOnWayArg::LockPassword,
+            SecretString::new(PASSWORD),
+            None,
+        )
+        .unwrap();
         copy_recovery_key(&r.shell, plan.plan.op_id).unwrap();
         assert_eq!(
             board.lock().unwrap().as_deref(),
@@ -1065,7 +1453,13 @@ mod tests {
     #[test]
     fn protect_then_stop_protecting_end_to_end() {
         let r = rig();
-        let plan = plan_lock_on(&r.shell, SecretString::new(PASSWORD), None).unwrap();
+        let plan = plan_lock_on(
+            &r.shell,
+            LockOnWayArg::LockPassword,
+            SecretString::new(PASSWORD),
+            None,
+        )
+        .unwrap();
         recovery_key_saved(&r.shell, plan.plan.op_id).unwrap();
         // The person went to save the key: the window lost and regained the focus, the page
         // read app_info. Re-reads of the unchanged store move no epoch (the Rust verifier's
@@ -1149,7 +1543,13 @@ mod tests {
     #[test]
     fn stop_protecting_confirmed_before_a_lock_finishes_after_it() {
         let r = rig();
-        let plan = plan_lock_on(&r.shell, SecretString::new(PASSWORD), None).unwrap();
+        let plan = plan_lock_on(
+            &r.shell,
+            LockOnWayArg::LockPassword,
+            SecretString::new(PASSWORD),
+            None,
+        )
+        .unwrap();
         recovery_key_saved(&r.shell, plan.plan.op_id).unwrap();
         confirm_recovery_key(
             &r.shell,
@@ -1202,7 +1602,13 @@ mod tests {
     #[test]
     fn without_its_fence_a_test_build_refuses_protect() {
         let r = rig_in(|_| {}, ShellExtras::default(), false);
-        let e = plan_lock_on(&r.shell, SecretString::new(PASSWORD), None).unwrap_err();
+        let e = plan_lock_on(
+            &r.shell,
+            LockOnWayArg::LockPassword,
+            SecretString::new(PASSWORD),
+            None,
+        )
+        .unwrap_err();
         assert_eq!(
             e.to_ui().code.as_deref(),
             Some("apprafter::secrets::insecure_kdf_refused")
@@ -1234,7 +1640,13 @@ mod tests {
             r.shell.vault.holds(&store.store_id),
             "the stale key is still held"
         );
-        let plan = plan_lock_on(&r.shell, SecretString::new(PASSWORD), None).unwrap();
+        let plan = plan_lock_on(
+            &r.shell,
+            LockOnWayArg::LockPassword,
+            SecretString::new(PASSWORD),
+            None,
+        )
+        .unwrap();
         recovery_key_saved(&r.shell, plan.plan.op_id).unwrap();
         r.shell.app_info();
         confirm_recovery_key(
@@ -1281,7 +1693,13 @@ mod tests {
     #[test]
     fn an_interrupted_protect_finishes_with_both_secrets() {
         let r = rig();
-        let plan = plan_lock_on(&r.shell, SecretString::new(PASSWORD), None).unwrap();
+        let plan = plan_lock_on(
+            &r.shell,
+            LockOnWayArg::LockPassword,
+            SecretString::new(PASSWORD),
+            None,
+        )
+        .unwrap();
         let key = plan.recovery_key.clone();
         recovery_key_saved(&r.shell, plan.plan.op_id).unwrap();
         confirm_recovery_key(&r.shell, plan.plan.op_id, SecretString::new(key.clone())).unwrap();
@@ -1324,7 +1742,13 @@ mod tests {
     #[test]
     fn a_retype_after_the_confirm_is_checked_again() {
         let r = rig();
-        let plan = plan_lock_on(&r.shell, SecretString::new(PASSWORD), None).unwrap();
+        let plan = plan_lock_on(
+            &r.shell,
+            LockOnWayArg::LockPassword,
+            SecretString::new(PASSWORD),
+            None,
+        )
+        .unwrap();
         let id = plan.plan.op_id;
         recovery_key_saved(&r.shell, id).unwrap();
         confirm_recovery_key(&r.shell, id, SecretString::new(plan.recovery_key.clone())).unwrap();
@@ -1361,7 +1785,13 @@ mod tests {
     #[test]
     fn slot_remove_plans_destructive_store_secret_and_refuses_recovery_key() {
         let r = rig();
-        let on = plan_lock_on(&r.shell, SecretString::new(PASSWORD), None).unwrap();
+        let on = plan_lock_on(
+            &r.shell,
+            LockOnWayArg::LockPassword,
+            SecretString::new(PASSWORD),
+            None,
+        )
+        .unwrap();
         let on_id = on.plan.op_id;
         recovery_key_saved(&r.shell, on_id).unwrap();
         confirm_recovery_key(&r.shell, on_id, SecretString::new(on.recovery_key.clone())).unwrap();
@@ -1377,5 +1807,235 @@ mod tests {
         let outcome = run(&r.shell, &rm, Some(&on.recovery_key));
         let res = completed(outcome);
         assert_eq!(res["removed"]["kind"], "password");
+    }
+
+    #[test]
+    fn lock_on_ways_reports_everyday_fallback_and_backoff_without_falling_back() {
+        use apprafter_core::lock::WayFallback;
+        use apprafter_os_slots::{BackoffState, BackoffWait, Environment, WaitWhy};
+
+        let r = rig();
+
+        // Fenced process falls back to lock password with reason `sandbox`.
+        let fenced = Arc::new(OsSlots::absent());
+        let ways_fenced = lock_on_ways_with(&r.shell, &fenced).unwrap();
+        assert_eq!(ways_fenced.way, LockOnWay::LockPassword);
+        assert_eq!(ways_fenced.fallback, Some(WayFallback::Sandbox));
+        assert!(ways_fenced.refused.is_none());
+
+        // Container ready OS slots offers account_password with MachineIdMayChange note.
+        let container_slots = crate::os_slots::fake::FakeSpec {
+            environment: Environment {
+                container: true,
+                wsl: false,
+            },
+            ..Default::default()
+        }
+        .build();
+        let ways_ready = lock_on_ways_with(&r.shell, &container_slots).unwrap();
+        assert_eq!(ways_ready.way, LockOnWay::AccountPassword);
+        assert!(ways_ready.fallback.is_none());
+        assert!(ways_ready.refused.is_none());
+        assert!(ways_ready.notes.contains(&SlotNote::AccountPasswordOffline));
+        assert!(ways_ready.notes.contains(&SlotNote::ManagesStore));
+        assert!(ways_ready.notes.contains(&SlotNote::MachineIdMayChange));
+
+        // Back-off in force stays `account_password` and surfaces `refused` without falling back (B74).
+        let backoff_slots = crate::os_slots::fake::FakeSpec {
+            backoff: Ok(BackoffState::Wait(BackoffWait {
+                until: Some(std::time::SystemTime::now() + Duration::from_secs(120)),
+                why: WaitWhy::RecentFailure,
+            })),
+            ..Default::default()
+        }
+        .build();
+        let ways_backoff = lock_on_ways_with(&r.shell, &backoff_slots).unwrap();
+        assert_eq!(ways_backoff.way, LockOnWay::AccountPassword);
+        assert!(ways_backoff.fallback.is_none());
+        let err = ways_backoff.refused.expect("backoff refusal present");
+        assert_eq!(
+            err.code.as_deref(),
+            Some("apprafter::secrets::account_password_refused")
+        );
+    }
+
+    #[test]
+    fn plan_lock_on_everyday_creates_os_password_slot_refuses_silent_fallback_and_handles_empty_fallback(
+    ) {
+        use apprafter_os_slots::{PasswordChanged, PasswordState, PasswordStatus};
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Everyday plan fails closed if the computer falls back to LockPassword (never puts
+        //    an account password into a LockPassword slot).
+        let r_fenced = rig();
+        let fenced = Arc::new(OsSlots::absent());
+        let err_fenced = plan_lock_on_with(
+            &r_fenced.shell,
+            LockOnWayArg::Everyday,
+            SecretString::new("account-secret"),
+            None,
+            fenced,
+        )
+        .unwrap_err();
+        assert!(err_fenced
+            .to_string()
+            .contains("cannot use your account password"));
+
+        // 2. PasswordState::Unknown + empty entry falls back as `account_password_refused{no_password}`
+        //    without calling the system check.
+        let r_empty = rig();
+        let count_empty = Arc::new(AtomicUsize::new(0));
+        let unknown_slots = crate::os_slots::fake::FakeSpec {
+            password_status: PasswordStatus {
+                state: PasswordState::Unknown,
+                changed: PasswordChanged::Unknown,
+            },
+            check_count: count_empty.clone(),
+            ..Default::default()
+        }
+        .build();
+        let err_empty = plan_lock_on_with(
+            &r_empty.shell,
+            LockOnWayArg::Everyday,
+            SecretString::new(""),
+            None,
+            unknown_slots,
+        )
+        .unwrap_err();
+        assert_eq!(count_empty.load(Ordering::SeqCst), 0);
+        let ui_empty = err_empty.to_ui();
+        assert_eq!(ui_empty.fields["reason"], "no_password");
+
+        // 3. Ready everyday plan checks account password once, returns advice when short, and
+        //    writes an os_password slot.
+        let r_ok = rig();
+        let count_ok = Arc::new(AtomicUsize::new(0));
+        let ready_slots = crate::os_slots::fake::FakeSpec {
+            expected_password: "short".to_owned(),
+            check_count: count_ok.clone(),
+            ..Default::default()
+        }
+        .build();
+        let on = plan_lock_on_with(
+            &r_ok.shell,
+            LockOnWayArg::Everyday,
+            SecretString::new("short"),
+            None,
+            ready_slots,
+        )
+        .unwrap();
+        assert_eq!(count_ok.load(Ordering::SeqCst), 1);
+        assert_eq!(on.way, LockOnWay::AccountPassword);
+        assert!(matches!(on.advice, Some(PasswordAdvice::Short { .. })));
+        recovery_key_saved(&r_ok.shell, on.plan.op_id).unwrap();
+        confirm_recovery_key(
+            &r_ok.shell,
+            on.plan.op_id,
+            SecretString::new(on.recovery_key.clone()),
+        )
+        .unwrap();
+        completed(run(&r_ok.shell, &on.plan, None));
+        let info = lock_info(&r_ok.shell).unwrap();
+        let report = info.report.unwrap();
+        assert!(report
+            .slots
+            .iter()
+            .any(|s| s.kind == LockSlotKind::OsPassword));
+    }
+
+    #[test]
+    fn plan_slot_add_password_and_os_password_and_g_fresh_d() {
+        use std::sync::atomic::AtomicUsize;
+
+        // Start with a store locked only by the recovery key? Protect with PASSWORD first.
+        let r = rig();
+        let on = plan_lock_on(
+            &r.shell,
+            LockOnWayArg::LockPassword,
+            SecretString::new(PASSWORD),
+            None,
+        )
+        .unwrap();
+        recovery_key_saved(&r.shell, on.plan.op_id).unwrap();
+        confirm_recovery_key(
+            &r.shell,
+            on.plan.op_id,
+            SecretString::new(on.recovery_key.clone()),
+        )
+        .unwrap();
+        completed(run(&r.shell, &on.plan, None));
+        let store_id = lock_info(&r.shell)
+            .unwrap()
+            .report
+            .unwrap()
+            .store_id
+            .unwrap();
+        let parsed_id = StoreId::parse(&store_id).unwrap();
+        // Store's key is now held in `r.shell.vault` (the unlocked window).
+        assert!(r.shell.vault.holds(&parsed_id));
+
+        // G-FRESH-D: adding/removing/stopping NEVER uses the held key when `execute` is given
+        // None or a wrong secret!
+        let fenced = Arc::new(OsSlots::absent());
+        // Adding OsPassword while fenced refuses before reading.
+        assert!(plan_slot_add_with(&r.shell, LockSlotKind::OsPassword, fenced.clone()).is_err());
+
+        // Plan adding OsPassword with fake ready backend.
+        let checks = Arc::new(AtomicUsize::new(0));
+        let ready = crate::os_slots::fake::FakeSpec {
+            expected_password: "shortpw".to_owned(),
+            check_count: checks.clone(),
+            ..Default::default()
+        }
+        .build();
+        let add = plan_slot_add_with(&r.shell, LockSlotKind::OsPassword, ready.clone()).unwrap();
+        assert_eq!(add.plan.class, PlanClass::Bounded);
+        assert_eq!(add.plan.gesture, Gesture::StoreSecret);
+        assert_eq!(add.kind, LockSlotKind::OsPassword);
+        assert!(add.replaces.is_empty());
+
+        // Supply material for new account-password slot (checked once; short returns advice).
+        let advice = slot_material(&r.shell, add.plan.op_id, SecretString::new("shortpw")).unwrap();
+        assert!(matches!(advice, Some(PasswordAdvice::Short { .. })));
+        assert_eq!(checks.load(Ordering::SeqCst), 1);
+        // Second call to slot_material on the same plan is refused (one check per plan).
+        assert!(slot_material(&r.shell, add.plan.op_id, SecretString::new("shortpw")).is_err());
+
+        // G-FRESH-D check: even though `r.shell.vault` holds the key, execute rejects None & wrong secret!
+        assert!(r
+            .shell
+            .execute_with(add.plan.op_id, Arc::new(Recorder::default()), None)
+            .is_err());
+        assert!(r
+            .shell
+            .execute_with(
+                add.plan.op_id,
+                Arc::new(Recorder::default()),
+                Some(Zeroizing::new("wrong-store-secret".to_owned())),
+            )
+            .is_err());
+
+        let rm_check = plan_slot_remove(&r.shell, "password".into()).unwrap();
+        assert!(r
+            .shell
+            .execute_with(rm_check.op_id, Arc::new(Recorder::default()), None)
+            .is_err());
+        let off_check = plan_lock_off(&r.shell).unwrap();
+        assert!(r
+            .shell
+            .execute_with(off_check.plan.op_id, Arc::new(Recorder::default()), None)
+            .is_err());
+
+        // Confirm add with fresh store secret (`PASSWORD`).
+        let added = completed(run(&r.shell, &add.plan, Some(PASSWORD)));
+        assert_eq!(added["added"]["kind"], "os_password");
+
+        // Re-adding OsPassword replaces this computer's existing os_password slot (B77).
+        let readd = plan_slot_add_with(&r.shell, LockSlotKind::OsPassword, ready).unwrap();
+        assert_eq!(readd.replaces.len(), 1);
+        assert_eq!(readd.replaces[0].kind, LockSlotKind::OsPassword);
+        slot_material(&r.shell, readd.plan.op_id, SecretString::new("shortpw")).unwrap();
+        let readded = completed(run(&r.shell, &readd.plan, Some(PASSWORD)));
+        assert_eq!(readded["replaced"].as_array().map(Vec::len), Some(1));
     }
 }

@@ -7,9 +7,10 @@ import { useCallback, useEffect, useState } from 'react';
 import type { AuthMethod } from '../ipc/generated/AuthMethod';
 import { CORE_ERROR_CODES } from '../ipc/generated/core-errors';
 import { DESKTOP_ERROR_CODES } from '../ipc/generated/errors';
+import type { LockSlotKind } from '../ipc/generated/LockSlotKind';
 import type { UiError } from '../ipc/generated/UiError';
 import type { UnavailableReason } from '../ipc/generated/UnavailableReason';
-import { NOT_THE_SECRET, recoveryKeyLine, USE_THE_FIELD } from './lockText';
+import { notTheSecretLine, recoveryKeyLine, typeSecretFieldLine } from './lockText';
 
 const PROMPTS: Record<AuthMethod, string> = {
   windows_hello: 'Windows Hello',
@@ -122,6 +123,7 @@ export function authRefusal(
   error: UiError,
   viaField: boolean,
   secret: 'system' | 'store' = 'system',
+  kinds?: readonly LockSlotKind[],
 ): AuthRefusal {
   // D.4a (critic A finding 26): a mistyped recovery key in the store's field, in the words the
   // Protect dialog uses for it.
@@ -137,7 +139,7 @@ export function authRefusal(
     if (retryInMs !== null) return { lines: said, retryInMs };
     if (exhausted) return { lines: [...said, TRY_LATER], retryInMs: null };
     if (viaField) {
-      const wrong = secret === 'store' ? NOT_THE_SECRET : WRONG_PASSWORD;
+      const wrong = secret === 'store' ? notTheSecretLine(kinds) : WRONG_PASSWORD;
       return { lines: said.length > 0 ? said : [wrong], retryInMs: null };
     }
   }
@@ -146,7 +148,7 @@ export function authRefusal(
     const reason = error.fields.reason;
     // D.4a T75: on a protected store the system's prompt opens nothing; the field is the way.
     if (secret === 'store' && reason === ('use_password_field' satisfies UnavailableReason)) {
-      return { lines: [USE_THE_FIELD], retryInMs: null };
+      return { lines: [typeSecretFieldLine(kinds)], retryInMs: null };
     }
     // What the OS said of it (the field's route) comes first: the more specific words.
     if (reason === ('not_permitted_here' satisfies UnavailableReason)) {

@@ -10,11 +10,14 @@ import { type FormEvent, type ReactNode, useEffect, useRef, useState } from 'rea
 import { Button } from '../components/Button';
 import { ArrowRightIcon, SpinnerGapIcon } from '../components/icons';
 import { PasswordField } from '../components/PasswordField';
-import { STORE_FIELD_LABEL, STORE_FIELD_PLACEHOLDER, storeLine } from '../state/lockText';
+import type { LockSlotKind } from '../ipc/generated/LockSlotKind';
+import { storeFieldLabel, storeFieldPlaceholder, storeLine } from '../state/lockText';
 
 export interface StoreSecretFormProps {
   /** The store's root as the app shows it. */
   readonly store: string;
+  /** The typed slot kinds that open this store on this computer (D.4b B27/B76). */
+  readonly kinds?: readonly LockSlotKind[];
   /** A check runs: the field cannot change and nothing is sent again. */
   readonly checking: boolean;
   /** Too many failed attempts: the field waits out Rust's back-off. */
@@ -51,8 +54,8 @@ export function StoreSecretForm(p: StoreSecretFormProps) {
       <form className="lock-password-row" onSubmit={submit}>
         <PasswordField
           ref={input}
-          label={STORE_FIELD_LABEL}
-          placeholder={STORE_FIELD_PLACEHOLDER}
+          label={storeFieldLabel(p.kinds)}
+          placeholder={storeFieldPlaceholder(p.kinds)}
           value={secret}
           onChange={(value) => {
             setSecret(value);

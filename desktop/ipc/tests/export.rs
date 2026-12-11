@@ -338,7 +338,8 @@ fn preview_d5_bindings_manifest() {
     // D.11 (WI-1207) adds thirteen unlocked-only Backup/Export/Restore commands — 123 / 13.
     // D.12 (WI-440 / WI-1210) adds eleven unlocked-only Lifecycle & Node Prep commands — 134 / 13.
     // D.4b-g1b (WI-509) adds one unlocked-only slot remove plan command — 135 / 13.
-    assert_eq!(COMMANDS.len(), 135);
+    // D.4b-g2b (WI-511) adds three unlocked-only Protect ways / slot add commands — 138 / 13.
+    assert_eq!(COMMANDS.len(), 138);
     assert_eq!(ALLOWED_WHILE_LOCKED.len(), 13);
     assert!(COMMANDS.contains(&"app_list") && !ALLOWED_WHILE_LOCKED.contains(&"app_list"));
     assert!(COMMANDS.contains(&"app_status") && !ALLOWED_WHILE_LOCKED.contains(&"app_status"));
@@ -1385,7 +1386,7 @@ fn export_tray_commands_selective() {
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only. The approval
     // prepare's one command (WI-1185) and reject prepare (WI-1182) ride the same rule.
-    assert_eq!(COMMANDS.len(), 135, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 138, "{COMMANDS:?}");
     for d9 in [
         "network_ip",
         "network_domains_list",
@@ -1666,7 +1667,7 @@ fn export_notice_readiness_selective() {
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only. The approval
     // prepare's one command (WI-1185) and reject prepare (WI-1182) ride the same rule.
-    assert_eq!(COMMANDS.len(), 135, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 138, "{COMMANDS:?}");
     for d9 in [
         "network_ip",
         "network_domains_list",

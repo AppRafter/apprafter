@@ -226,6 +226,49 @@ describe("this computer's limits (rule 1)", () => {
       stopOutcome({ setAside: [1, { where: '/e/v' }, true, ['x']], orphans: 'malformed' }),
     ],
     shortSlotId: () => [lockText.shortSlotId('1a2b3c4d00112233445566778899aabb')],
+    everydayFieldLabel: () => [
+      lockText.everydayFieldLabel('os_password'),
+      lockText.everydayFieldLabel('password'),
+    ],
+    typedSlotKinds: () => [
+      lockText.typedSlotKinds(['os_password', 'recovery_key'], false).join(','),
+      lockText.typedSlotKinds(['password'], true).join(','),
+    ],
+    storeSecretFieldLabel: () => [
+      lockText.storeSecretFieldLabel(),
+      lockText.storeSecretFieldLabel(['os_password', 'recovery_key']),
+    ],
+    storeFieldLabel: () => [
+      lockText.storeFieldLabel(),
+      lockText.storeFieldLabel(['os_password', 'recovery_key']),
+      lockText.storeFieldLabel(['recovery_key']),
+    ],
+    storeFieldPlaceholder: () => [
+      lockText.storeFieldPlaceholder(),
+      lockText.storeFieldPlaceholder(['os_password', 'recovery_key']),
+    ],
+    notTheSecretLine: () => [
+      lockText.notTheSecretLine(),
+      lockText.notTheSecretLine(['os_password', 'recovery_key']),
+    ],
+    typeSecretFieldLine: () => [
+      lockText.typeSecretFieldLine(),
+      lockText.typeSecretFieldLine(['recovery_key']),
+    ],
+    shortAccountPasswordAsk: () => [lockText.shortAccountPasswordAsk(8, 15)],
+    recoverySlotIdLine: () => [lockText.recoverySlotIdLine('3a4b5c6d00112233445566778899aabb')],
+    slotReplacesLine: () => [
+      lockText.slotReplacesLine([
+        { id: '2a3b4c5d00112233445566778899aabb', kind: 'os_password', label: 'alex on box' },
+      ]),
+    ],
+    slotAddedSummary: () => [
+      lockText.slotAddedSummary({
+        added: { id: '2a3b4c5d00112233445566778899aabb', label: 'alex on box' },
+        replaced: [],
+      }),
+      lockText.slotAddedSummary({}),
+    ],
     removeSlotConfirmTitle: () => [
       lockText.removeSlotConfirmTitle({
         id: '1a2b3c4d00112233445566778899aabb',
@@ -624,7 +667,20 @@ describe('the Security page’s words (WI-476)', () => {
     for (const line of Object.values(lockText.SLOT_NOTE_LINES)) {
       expect(line).not.toContain('OS password');
     }
+    for (const line of Object.values(lockText.WAY_FALLBACK_LINES)) {
+      expect(line).not.toMatch(/OS password/i);
+    }
     expect(lockText.KEY_CHANGED_REASON).toContain('key was changed elsewhere');
     expect(lockText.ONLY_RECOVERY_HERE).toContain('only the recovery key');
+    expect(lockText.typedSlotKinds(['password', 'os_password', 'recovery_key'], true)).toEqual([
+      'recovery_key',
+    ]);
+    expect(lockText.storeFieldLabel(['os_password', 'recovery_key'])).toBe('Account password');
+    expect(lockText.storeFieldLabel(['password', 'os_password', 'recovery_key'])).toBe(
+      'Lock password or account password',
+    );
+    expect(lockText.storeSecretFieldLabel(['os_password', 'recovery_key'])).toBe(
+      'Account password or recovery key',
+    );
   });
 });

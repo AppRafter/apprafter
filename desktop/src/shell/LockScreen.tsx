@@ -31,6 +31,7 @@ import {
   lockFooter,
   storeProblemOf,
   storeProblemReason,
+  typedSlotKinds,
 } from '../state/lockText';
 import { notifierLockPolicyCopy } from '../state/notifierCopy';
 import { osName, usePlatform } from '../state/platform';
@@ -92,11 +93,15 @@ export function LockScreen({ state }: LockScreenProps) {
     wasBackoff.current = backoff;
   }, [backoff]);
 
+  const storeKinds = info.secrets.protected
+    ? typedSlotKinds(info.secrets.slots, info.secrets.onlyRecoveryHere)
+    : undefined;
   const refused = (error: unknown, viaField: boolean) => {
     const said = authRefusal(
       uiErrorOf(error),
       viaField,
       info.secrets.protected ? 'store' : 'system',
+      storeKinds,
     );
     setRefusal(said.lines);
     if (said.retryInMs !== null) startRetry(said.retryInMs);
@@ -161,6 +166,7 @@ export function LockScreen({ state }: LockScreenProps) {
         {info.secrets.protected ? (
           <StoreSecretForm
             store={info.secrets.store}
+            {...(storeKinds !== undefined && { kinds: storeKinds })}
             checking={waiting}
             backoff={backoff}
             refused={refusal.length > 0}

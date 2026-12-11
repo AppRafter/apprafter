@@ -18,6 +18,7 @@ import { type ReactNode, useRef } from 'react';
 import * as api from '../ipc/api';
 import { keepEndedAway } from '../ipc/away';
 import type { AuthInfo } from '../ipc/generated/AuthInfo';
+import type { LockSlotKind } from '../ipc/generated/LockSlotKind';
 import type { PlanView } from '../ipc/generated/PlanView';
 import type { JsonValue } from '../ipc/generated/serde_json/JsonValue';
 import type { UiError } from '../ipc/generated/UiError';
@@ -41,6 +42,7 @@ export interface PlanConfirmProps {
   readonly icon?: Icon;
   readonly width?: number | undefined;
   readonly auth: AuthInfo | null;
+  readonly storeKinds?: readonly LockSlotKind[] | undefined;
   /**
    * It ran: what the run changed for the whole app, done the moment it ends whether its screen
    * is shown, hidden or gone (WI-458 review #5: a removal from a hidden Targets view left the
@@ -67,6 +69,7 @@ export function PlanConfirm({
   icon,
   width,
   auth,
+  storeKinds,
   onRan,
   onDone,
   onFailed,
@@ -157,6 +160,7 @@ export function PlanConfirm({
       {...(icon !== undefined && { icon })}
       {...(width !== undefined && { width })}
       gesture={view.gesture}
+      {...(storeKinds !== undefined && { storeKinds })}
       auth={auth}
       onConfirm={confirm}
       onClose={close}

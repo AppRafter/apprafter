@@ -926,6 +926,27 @@
   text-align: center;
 }
 
+.lock-slots-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.lock-slot-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lock-advice {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-3);
+  background: var(--bg);
+}
+
 /* Target screen --------------------------------------------------------------------------------- */
 
 .target-row-sub code {

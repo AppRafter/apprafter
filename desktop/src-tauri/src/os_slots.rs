@@ -303,6 +303,148 @@ fn unix_seconds(now: SystemTime) -> u64 {
 }
 
 #[cfg(test)]
+pub mod fake {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::SystemTime;
+
+    use apprafter_os_slots::{
+        AccountPassword, BackoffState, CheckOutcome, Environment, HostFacts, MachineId,
+        NoMachineId, Os, PasswordChanged, PasswordCheck, PasswordState, PasswordStatus,
+        Unavailable,
+    };
+    use zeroize::Zeroizing;
+
+    use super::OsSlots;
+
+    pub struct FakeSpec {
+        pub os: Os,
+        pub account_name: Option<String>,
+        pub host_name: Option<String>,
+        pub machine_id: Result<Vec<u8>, NoMachineId>,
+        pub environment: Environment,
+        pub backend: Result<(), Unavailable>,
+        pub backoff: Result<BackoffState, Unavailable>,
+        pub password_status: PasswordStatus,
+        pub expected_password: String,
+        pub wrong_outcome: Option<CheckOutcome>,
+        pub messages: Vec<String>,
+        pub check_count: Arc<AtomicUsize>,
+    }
+
+    impl Default for FakeSpec {
+        fn default() -> Self {
+            Self {
+                os: Os::Linux,
+                account_name: Some("alex".to_owned()),
+                host_name: Some("workstation".to_owned()),
+                machine_id: Ok(b"0123456789abcdef0123456789abcdef".to_vec()),
+                environment: Environment::default(),
+                backend: Ok(()),
+                backoff: Ok(BackoffState::Clear),
+                password_status: PasswordStatus {
+                    state: PasswordState::Usable,
+                    changed: PasswordChanged::Unknown,
+                },
+                expected_password: "account-secret".to_owned(),
+                wrong_outcome: None,
+                messages: Vec::new(),
+                check_count: Arc::default(),
+            }
+        }
+    }
+
+    impl FakeSpec {
+        pub fn build(self) -> Arc<OsSlots> {
+            let host = FakeHost {
+                machine_id: self.machine_id.clone(),
+                environment: self.environment,
+                host_name: self.host_name.clone(),
+            };
+            let account = FakeAccount {
+                os: self.os,
+                account_name: self.account_name,
+                backend: self.backend,
+                backoff: self.backoff,
+                password_status: self.password_status,
+                expected_password: self.expected_password,
+                wrong_outcome: self.wrong_outcome,
+                messages: self.messages,
+                check_count: self.check_count,
+            };
+            Arc::new(OsSlots::over(Arc::new(account), Arc::new(host)))
+        }
+    }
+
+    struct FakeHost {
+        machine_id: Result<Vec<u8>, NoMachineId>,
+        environment: Environment,
+        host_name: Option<String>,
+    }
+
+    impl HostFacts for FakeHost {
+        fn machine_id(&self) -> Result<MachineId, NoMachineId> {
+            self.machine_id.clone().map(MachineId::new)
+        }
+
+        fn environment(&self) -> Environment {
+            self.environment
+        }
+
+        fn host_name(&self) -> Option<String> {
+            self.host_name.clone()
+        }
+    }
+
+    struct FakeAccount {
+        os: Os,
+        account_name: Option<String>,
+        backend: Result<(), Unavailable>,
+        backoff: Result<BackoffState, Unavailable>,
+        password_status: PasswordStatus,
+        expected_password: String,
+        wrong_outcome: Option<CheckOutcome>,
+        messages: Vec<String>,
+        check_count: Arc<AtomicUsize>,
+    }
+
+    impl AccountPassword for FakeAccount {
+        fn os(&self) -> Os {
+            self.os
+        }
+
+        fn account_name(&self) -> Option<String> {
+            self.account_name.clone()
+        }
+
+        fn backend(&self) -> Result<(), Unavailable> {
+            self.backend.clone()
+        }
+
+        fn backoff(&self, _now: SystemTime) -> Result<BackoffState, Unavailable> {
+            self.backoff.clone()
+        }
+
+        fn password_status(&self) -> PasswordStatus {
+            self.password_status
+        }
+
+        fn check(&self, password: &Zeroizing<String>, _now: SystemTime) -> PasswordCheck {
+            self.check_count.fetch_add(1, Ordering::SeqCst);
+            let outcome = if **password == self.expected_password {
+                CheckOutcome::Verified
+            } else {
+                self.wrong_outcome.clone().unwrap_or(CheckOutcome::Wrong)
+            };
+            PasswordCheck {
+                outcome,
+                messages: self.messages.clone(),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

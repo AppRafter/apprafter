@@ -63,7 +63,7 @@ describe('the mock store lock', () => {
     installMockIpc({ opDelayMs: 0 });
     await api.unlock();
     expect((await api.lockInfo()).report?.mode).toBe('files');
-    const plan = await api.opPlanLockOn('a lock password', null);
+    const plan = await api.opPlanLockOn('lock_password', 'a lock password', null);
     expect(plan.recoveryKey).toBe(MOCK_RECOVERY_KEY);
     // Before "I saved it", not even the right key is taken; after it, no more copies (O12).
     expect(await code(api.opConfirmRecoveryKey(plan.plan.opId, MOCK_RECOVERY_KEY))).toBeNull();
@@ -92,7 +92,7 @@ describe('the mock store lock', () => {
   test('a wrong retype after the confirm leaves it unconfirmed, as in Rust', async () => {
     installMockIpc({ opDelayMs: 0 });
     await api.unlock();
-    const plan = await api.opPlanLockOn('a lock password', null);
+    const plan = await api.opPlanLockOn('lock_password', 'a lock password', null);
     await api.opRecoveryKeySaved(plan.plan.opId);
     await api.opConfirmRecoveryKey(plan.plan.opId, MOCK_RECOVERY_KEY);
     expect(await code(api.opConfirmRecoveryKey(plan.plan.opId, 'not it'))).toBe(
@@ -105,7 +105,7 @@ describe('the mock store lock', () => {
   test('unconfirmed, the run fails as Rust refuses it', async () => {
     installMockIpc({ opDelayMs: 0 });
     await api.unlock();
-    const plan = await api.opPlanLockOn('a lock password', null);
+    const plan = await api.opPlanLockOn('lock_password', 'a lock password', null);
     const end = await ran(plan.plan.opId);
     expect(end).toMatchObject({ kind: 'failed', error: { fields: { reason: 'not_confirmed' } } });
   });
@@ -166,10 +166,39 @@ describe('the mock store lock', () => {
     store.unreadable = [];
     expect(await names()).toEqual(['prod-eu', 'staging']);
     expect((await api.lockInfo()).report?.targets).toEqual(['prod-eu', 'staging']);
-    const { plan } = await api.opPlanLockOn(MOCK_STORE_PASSWORD, null);
+    const { plan } = await api.opPlanLockOn('lock_password', MOCK_STORE_PASSWORD, null);
     expect(plan.title).toBe(
       'Protect the target store at ~/.config/apprafter (targets: prod-eu, staging)',
     );
     await api.opDiscard(plan.opId);
+  });
+
+  test('lock_on_ways, op_plan_slot_add, and op_slot_material enforce slot rules and fresh-secret confirm', async () => {
+    installMockIpc({ opDelayMs: 0, secrets: 'files' });
+    await api.unlock();
+    const ways = await api.lockOnWays();
+    expect(ways.way).toBe('lock_password');
+    expect(ways.fallback).toBe('sandbox');
+
+    // Everyday choice while sandbox-fenced is refused (M3).
+    expect(await code(api.opPlanLockOn('everyday', 'secret', null))).toBeNull();
+
+    // Protect with lock_password, then test adding an os_password slot via Add flow.
+    const on = await api.opPlanLockOn('lock_password', MOCK_STORE_PASSWORD, null);
+    await api.opRecoveryKeySaved(on.plan.opId);
+    await api.opConfirmRecoveryKey(on.plan.opId, MOCK_RECOVERY_KEY);
+    expect((await ran(on.plan.opId)).kind).toBe('finished');
+
+    // Duplicate password slot is refused before material.
+    expect(await code(api.opPlanSlotAdd('password'))).toBe('apprafter::secrets::slot_refused');
+
+    const add = await api.opPlanSlotAdd('os_password');
+    expect(add.plan.class).toBe('bounded');
+    expect(add.plan.gesture).toBe('store_secret');
+    expect(add.kind).toBe('os_password');
+    const advice = await api.opSlotMaterial(add.plan.opId, 'short');
+    expect(advice).toEqual({ kind: 'short', chars: 5, recommended: 15 });
+    expect((await ran(add.plan.opId, MOCK_STORE_PASSWORD)).kind).toBe('finished');
+    expect((await api.lockInfo()).report?.slots.some((s) => s.kind === 'os_password')).toBe(true);
   });
 });

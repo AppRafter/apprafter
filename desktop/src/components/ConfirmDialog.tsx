@@ -16,10 +16,11 @@ import type { AuthInfo } from '../ipc/generated/AuthInfo';
 import { CORE_ERROR_CODES } from '../ipc/generated/core-errors';
 import { DESKTOP_ERROR_CODES } from '../ipc/generated/errors';
 import type { Gesture } from '../ipc/generated/Gesture';
+import type { LockSlotKind } from '../ipc/generated/LockSlotKind';
 import type { PlanClass } from '../ipc/generated/PlanClass';
 import type { UiError } from '../ipc/generated/UiError';
 import { authPrompt, authRefusal, retryLine, useRetryCountdown } from '../state/auth';
-import { STORE_SECRET_FIELD } from '../state/lockText';
+import { storeSecretFieldLabel } from '../state/lockText';
 import { Button } from './Button';
 import { ErrorPanel } from './ErrorPanel';
 import { type Icon, QuestionIcon } from './icons';
@@ -59,6 +60,8 @@ export interface ConfirmDialogProps {
    * nothing.
    */
   gesture?: Gesture;
+  /** Typed slot kinds that can confirm a `store_secret` gesture on this computer (D.4b B27/B60). */
+  storeKinds?: readonly LockSlotKind[];
   /** AppInfo.auth: names the prompt, or asks for the password here (`passwordField`). */
   auth: AuthInfo | null;
   /** Optional modal width override; defaults to 460px. */
@@ -87,6 +90,7 @@ export function ConfirmDialog({
   requireText,
   osGesture = planClass === 'destructive',
   gesture,
+  storeKinds,
   auth,
   width = 460,
   onConfirm,
@@ -132,7 +136,7 @@ export function ConfirmDialog({
       const mistypedKey =
         storeSecret && refused.code === CORE_ERROR_CODES.SECRETS_RECOVERY_KEY_INVALID;
       if (AUTH_REFUSALS.has(refused.code) || mistypedKey) {
-        const said = authRefusal(refused, field, storeSecret ? 'store' : 'system');
+        const said = authRefusal(refused, field, storeSecret ? 'store' : 'system', storeKinds);
         setRefusal(said.lines);
         if (said.retryInMs !== null) {
           startRetry(said.retryInMs);
@@ -198,7 +202,7 @@ export function ConfirmDialog({
           <div className="confirm-password" data-modal-body>
             <PasswordField
               ref={passwordInput}
-              label={storeSecret ? STORE_SECRET_FIELD : 'System password'}
+              label={storeSecret ? storeSecretFieldLabel(storeKinds) : 'System password'}
               value={password}
               onChange={(value) => {
                 setPassword(value);

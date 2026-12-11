@@ -389,10 +389,10 @@ export function createMockOps(options: MockOpsOptions): MockOps {
         gesture:
           gesture === 'os'
             ? 'os'
-            : view.class !== 'destructive'
-              ? 'none'
-              : gesture === 'store_secret'
-                ? 'store_secret'
+            : gesture === 'store_secret'
+              ? 'store_secret'
+              : view.class !== 'destructive'
+                ? 'none'
                 : 'os',
       };
       plans.set(full.opId, { view: full, run, sinks: [] });

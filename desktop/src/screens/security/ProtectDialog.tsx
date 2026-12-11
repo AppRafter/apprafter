@@ -1,21 +1,16 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
-// Protect secrets (D.4a §3.14, T25, O2, O8, O12; `apprafter lock on`), five steps in the wizard
-// frame: (1) what it does, what it stops and what it does not (honest + separate user); (2) the
-// lock password twice, warned below 15 characters and never refused for its length (O2); (3) the
-// recovery key, shown once, its Copy done by Rust and marked to stay out of clipboard history
-// (O12, T81) — the page offers no copy of its own: the key's block cannot be selected, and a copy
-// or cut of it is refused (ADR 0068 §3); "I saved it" asks Rust to take its copy off the
-// clipboard and copy no more, so (4) the key, typed back in full in a password field, comes from
-// where the person saved it, never from the app's own Copy (critic B finding 3); Rust checks it
-// before anything runs (T25, C5), the plan's changes beside the button that confirms them; (5)
-// the run, Cancel offered until it starts re-encrypting caches (§3.9). From step 2 the plan
-// holds the password and the key in Rust; the page keeps the key's text only while this dialog
-// can show it again (T79), and empties the confirm field before each check. The plan is held by
-// the screen's scope (heldPlans): Back past the key, Close and the lock discard it, and with it
-// what it holds. The run's failure, said in the dialog, is kept for after the unlock when a lock
-// comes while it shows (WI-483, state/shownFailure.ts); a refusal before the run is not.
-import { type ReactNode, type SyntheticEvent, useRef, useState } from 'react';
+// Protect secrets (D.4a §3.14; D.4b §7.2): five steps in the wizard frame:
+// (1) what it does, what it stops and what it does not (honest + separate user) + timeout;
+// (2) How it opens — this computer's everyday way (account password) or a separate lock
+//     password, with fallback reason (B88), back-off hold without preselection (B74), empty
+//     fallback (B75), one check per dialog run (B37), slot cost notes (B61/Q1/B70/B76), and
+//     short-password prompt (B2);
+// (3) recovery key + its slot id warning (B80), Copy done only by Rust (O12);
+// (4) typed-back confirmation (T25);
+// (5) run, Cancel offered until cache re-encryption starts (§3.9).
+import { type ReactNode, type SyntheticEvent, useEffect, useRef, useState } from 'react';
 import { Button } from '../../components/Button';
+import { ChoiceCardGroup } from '../../components/ChoiceCardGroup';
 import { ErrorPanel } from '../../components/ErrorPanel';
 import { PasswordField } from '../../components/PasswordField';
 import { PlanChanges } from '../../components/PlanChanges';
@@ -26,18 +21,33 @@ import * as api from '../../ipc/api';
 import { uiErrorOf } from '../../ipc/api';
 import { CORE_ERROR_CODES } from '../../ipc/generated/core-errors';
 import type { LockOnPlan } from '../../ipc/generated/LockOnPlan';
+import type { LockOnWayArg } from '../../ipc/generated/LockOnWayArg';
+import type { LockOnWays } from '../../ipc/generated/LockOnWays';
 import type { OpId } from '../../ipc/generated/OpId';
+import type { PasswordAdvice } from '../../ipc/generated/PasswordAdvice';
 import type { UiError } from '../../ipc/generated/UiError';
 import { holdPlan, releasePlan } from '../../ipc/heldPlans';
 import { type Stage, useOperation } from '../../ipc/operations';
 import { failureOf, isCancelled, resultOf, startPlan } from '../../ipc/plans';
+import { authRefusal, retryLine, useRetryCountdown } from '../../state/auth';
 import {
+  ACCOUNT_CHECK_ONCE_NOTE,
+  ACCOUNT_PASSWORD_FIELD,
+  ACCOUNT_PASSWORD_WAY_LABEL,
+  ACCOUNT_PASSWORD_WAY_SUB,
+  ADD_ANYWAY,
   AGENT_NOTE,
   AT_REST,
+  BACKOFF_PICK_OTHER_HINT,
   CONFIRM_FIELD,
   COPIED,
   COPY_GONE,
   COPY_LABEL,
+  EMPTY_ACCOUNT_PASSWORD_FALLBACK_LINE,
+  EMPTY_ACCOUNT_PASSWORD_HINT,
+  HOW_IT_OPENS_TITLE,
+  LOCK_PASSWORD_WAY_LABEL,
+  LOCK_PASSWORD_WAY_SUB,
   noReset,
   PASSWORD_FIELD,
   PASSWORD_HINT,
@@ -55,26 +65,35 @@ import {
   REPEAT_FIELD,
   RESTART_NOTE,
   recoveryKeyLine,
+  recoverySlotIdLine,
   SAVED_IT,
   SHOW_AGAIN,
+  SLOT_NOTE_LINES,
   STARTING,
+  shortAccountPasswordAsk,
   shortWarning,
   TYPE_A_PASSWORD,
+  USE_SEPARATE_LOCK_PASSWORD,
+  WAY_FALLBACK_LINES,
 } from '../../state/lockText';
 import { useScope } from '../../state/scope';
 import { useShownFailure } from '../../state/shownFailure';
+import { initialProtectWay, planMatchesChoice } from './ways';
 
 export interface ProtectDialogProps {
   /** The store's root as the app shows it (`~/.config/apprafter`). */
   readonly store: string;
   /** An earlier Protect stopped before it wrote the vault: its recovery key is void (G13). */
   readonly restart: boolean;
-  /** `op_plan_lock_on`: the plan, and the recovery key to show once. */
-  readonly plan: (password: string, timeoutMinutes?: number | null) => Promise<LockOnPlan>;
-  /**
-   * `op_recovery_key_saved`: Rust takes its copy off the clipboard, if it is still there, and
-   * copies the key no more (O12, critic B finding 3).
-   */
+  /** D.4b §7.2: what Protect's "How it opens" step offers before anything is asked. */
+  readonly ways?: LockOnWays | undefined;
+  /** `op_plan_lock_on`: the plan for the chosen way, and the recovery key to show once. */
+  readonly plan: (
+    way: LockOnWayArg,
+    secret: string,
+    timeoutMinutes?: number | null,
+  ) => Promise<LockOnPlan>;
+  /** `op_recovery_key_saved`: Rust takes its copy off the clipboard and copies the key no more. */
   readonly keySaved: (opId: OpId) => Promise<void>;
   /** `op_confirm_recovery_key`: Rust compares the whole key, typed back (T25). */
   readonly confirmKey: (opId: OpId, typed: string) => Promise<void>;
@@ -109,11 +128,28 @@ const NO_OP: OpId = -1;
 /** The web view offers no copy of the key (ADR 0068 §3, O12): only Rust's Copy. */
 const noCopy = (event: SyntheticEvent) => event.preventDefault();
 
+function waitSecsMs(error: UiError | null): number | null {
+  if (error === null) return null;
+  const retryInMs = error.fields.retryInMs;
+  if (typeof retryInMs === 'number' && Number.isFinite(retryInMs) && retryInMs > 0) {
+    return retryInMs;
+  }
+  const waitSecs = error.fields.waitSecs;
+  if (typeof waitSecs === 'number' && Number.isFinite(waitSecs) && waitSecs > 0) {
+    return waitSecs * 1000;
+  }
+  return null;
+}
+
 export function ProtectDialog(p: ProtectDialogProps) {
   const scope = useScope();
   const toast = useToast();
   const [step, setStep] = useState(0);
   const [saved, setSaved] = useState(false);
+  const [choice, setChoice] = useState<LockOnWayArg | null>(() => initialProtectWay(p.ways));
+  const [everydaySpent, setEverydaySpent] = useState(false);
+  const [fallbackBanner, setFallbackBanner] = useState<string | null>(null);
+  const [pendingShort, setPendingShort] = useState<PasswordAdvice | null>(null);
   const [password, setPassword] = useState('');
   const [repeat, setRepeat] = useState('');
   const [timeoutDraft, setTimeoutDraft] = useState('');
@@ -124,8 +160,14 @@ export function ProtectDialog(p: ProtectDialogProps) {
   const [held, setHeld] = useState<LockOnPlan | null>(null);
   const [busy, setBusy] = useState(false);
   const ran = useRef(false);
+  const [everydayRetryIn, startEverydayRetry] = useRetryCountdown();
   const opId = held?.plan.opId ?? NO_OP;
   const stage = useOperation(opId)?.stage ?? null;
+
+  useEffect(() => {
+    const initialWait = waitSecsMs(p.ways?.refused ?? null);
+    if (initialWait !== null) startEverydayRetry(initialWait);
+  }, [p.ways?.refused, startEverydayRetry]);
 
   const said = () => {
     setLine(null);
@@ -145,6 +187,7 @@ export function ProtectDialog(p: ProtectDialogProps) {
     api.opDiscard(id).catch((e: unknown) => console.error(`op_discard ${id} failed:`, e));
     setHeld(null);
     setSaved(false);
+    setPendingShort(null);
   };
   const close = () => {
     drop();
@@ -159,7 +202,6 @@ export function ProtectDialog(p: ProtectDialogProps) {
       });
       ran.current = true;
       releasePlan(id);
-      // What really happened: another run first, a token left in clear (UI verifier M3).
       toast({
         message: protectedSummary(protectOutcome(resultOf(await started.ended)), false),
         end: 'done',
@@ -173,7 +215,6 @@ export function ProtectDialog(p: ProtectDialogProps) {
         p.onClose();
         return;
       }
-      // A run that started and failed is a change's end; a start refused is not (nothing ran).
       showFailure(failureOf(reason), ran.current ? PROTECT_TITLE : undefined);
       setBusy(false);
     }
@@ -211,26 +252,72 @@ export function ProtectDialog(p: ProtectDialogProps) {
       return;
     }
     if (step === 1) {
-      if (password === '') {
-        setLine(TYPE_A_PASSWORD);
+      if (pendingShort !== null) return;
+      if (choice === null) {
+        setLine('Choose how this store opens.');
         return;
       }
-      if (password !== repeat) {
-        setLine(PASSWORDS_DIFFER);
+      if (choice === 'lock_password') {
+        if (password === '') {
+          setLine(TYPE_A_PASSWORD);
+          return;
+        }
+        if (password !== repeat) {
+          setLine(PASSWORDS_DIFFER);
+          return;
+        }
+      } else if (password === '' && !(p.ways?.emptyEntryFallsBack ?? false)) {
+        setLine('Type your account password.');
         return;
       }
       setBusy(true);
       const parsedTimeout = parseTimeoutMinutes();
       try {
         const got = await (parsedTimeout === null || parsedTimeout === 'invalid'
-          ? p.plan(password)
-          : p.plan(password, parsedTimeout));
+          ? p.plan(choice, password)
+          : p.plan(choice, password, parsedTimeout));
+        if (!planMatchesChoice(choice, got.way)) {
+          api.opDiscard(got.plan.opId).catch(() => {});
+          setLine('The Protect plan returned a different way to open than the one chosen.');
+          return;
+        }
+        if (choice === 'everyday') setEverydaySpent(true);
         holdPlan(scope, got.plan.opId);
         setHeld(got);
         setPassword('');
         setRepeat('');
-        setStep(2);
+        if (choice === 'everyday' && got.advice?.kind === 'short') {
+          setPendingShort(got.advice);
+        } else {
+          setStep(2);
+        }
       } catch (reason) {
+        const ui = uiErrorOf(reason);
+        if (
+          choice === 'everyday' &&
+          ui.code === CORE_ERROR_CODES.SECRETS_ACCOUNT_PASSWORD_REFUSED
+        ) {
+          if (
+            ui.fields.reason === 'no_password' &&
+            password === '' &&
+            p.ways?.emptyEntryFallsBack === true
+          ) {
+            // B75 (2): empty submission fell back to a separate lock password before checking OS.
+            setChoice('lock_password');
+            setPassword('');
+            setRepeat('');
+            setFallbackBanner(EMPTY_ACCOUNT_PASSWORD_FALLBACK_LINE);
+            return;
+          }
+          // B37: any OS-checked everyday refusal spends this dialog run's one check.
+          setEverydaySpent(true);
+          const wait = waitSecsMs(ui);
+          if (wait !== null) startEverydayRetry(wait);
+          const ref = authRefusal(ui, true, 'system');
+          if (ref.lines.length > 0) setLine(ref.lines.join(' '));
+          else showFailure(ui);
+          return;
+        }
         fail(reason);
       } finally {
         setBusy(false);
@@ -239,7 +326,6 @@ export function ProtectDialog(p: ProtectDialogProps) {
     }
     if (step === 3 && held !== null) {
       setBusy(true);
-      // The typed key leaves the page's state before it is checked, whatever the answer.
       const sent = typed;
       setTyped('');
       try {
@@ -259,11 +345,28 @@ export function ProtectDialog(p: ProtectDialogProps) {
       ? undefined
       : () => {
           said();
-          if (step === 2) drop();
+          if (step === 2 || (step === 1 && pendingShort !== null)) drop();
           setStep(step - 1);
         };
 
-  const warning = shortWarning(password);
+  const showsEverydayChooser = p.ways !== undefined && p.ways.way === 'account_password';
+  const everydayBlocked = p.ways?.refused !== null || everydaySpent || everydayRetryIn !== null;
+  const fallbackReason =
+    p.ways?.way === 'lock_password' && p.ways.fallback !== null
+      ? WAY_FALLBACK_LINES[p.ways.fallback]
+      : null;
+  const warning = choice === 'lock_password' ? shortWarning(password) : null;
+  const stepLabels =
+    p.ways !== undefined
+      ? ([
+          PROTECT_STEPS[0],
+          HOW_IT_OPENS_TITLE,
+          PROTECT_STEPS[2],
+          PROTECT_STEPS[3],
+          PROTECT_STEPS[4],
+        ] as const)
+      : PROTECT_STEPS;
+
   const steps: ReactNode[] = [
     <>
       <p>{protectIntro(p.store)}</p>
@@ -307,27 +410,121 @@ export function ProtectDialog(p: ProtectDialogProps) {
       </div>
     </>,
     <>
-      <PasswordField
-        label={PASSWORD_FIELD}
-        value={password}
-        onChange={(value) => {
-          setPassword(value);
-          said();
-        }}
-        hint={warning === null ? PASSWORD_HINT : <span data-tone="warn">{warning}</span>}
-        mono={false}
-        readOnly={busy}
-      />
-      <PasswordField
-        label={REPEAT_FIELD}
-        value={repeat}
-        onChange={(value) => {
-          setRepeat(value);
-          said();
-        }}
-        mono={false}
-        readOnly={busy}
-      />
+      {fallbackReason !== null && <p className="lock-notes">{fallbackReason}</p>}
+      {fallbackBanner !== null && <p className="lock-notes">{fallbackBanner}</p>}
+      {showsEverydayChooser && (
+        <ChoiceCardGroup
+          legend={HOW_IT_OPENS_TITLE}
+          value={choice}
+          columns={2}
+          options={[
+            {
+              value: 'everyday',
+              label: ACCOUNT_PASSWORD_WAY_LABEL,
+              sub: ACCOUNT_PASSWORD_WAY_SUB,
+              disabled: everydayBlocked || pendingShort !== null,
+            },
+            {
+              value: 'lock_password',
+              label: LOCK_PASSWORD_WAY_LABEL,
+              sub: LOCK_PASSWORD_WAY_SUB,
+              disabled: pendingShort !== null,
+            },
+          ]}
+          onChange={(value) => {
+            setChoice(value);
+            setPassword('');
+            setRepeat('');
+            said();
+          }}
+        />
+      )}
+      {showsEverydayChooser && (p.ways?.refused !== null || everydayRetryIn !== null) && (
+        <div className="confirm-refusal" role="alert">
+          <p>{BACKOFF_PICK_OTHER_HINT}</p>
+          {everydayRetryIn !== null && <p aria-live="off">{retryLine(everydayRetryIn)}</p>}
+        </div>
+      )}
+      {choice === 'everyday' && (
+        <>
+          {p.ways !== undefined && p.ways.notes.length > 0 && (
+            <ul className="lock-slot-notes">
+              {p.ways.notes.map((note) => (
+                <li key={note.kind}>{SLOT_NOTE_LINES[note.kind]}</li>
+              ))}
+            </ul>
+          )}
+          <p className="lock-notes">{ACCOUNT_CHECK_ONCE_NOTE}</p>
+          <PasswordField
+            label={ACCOUNT_PASSWORD_FIELD}
+            value={password}
+            onChange={(value) => {
+              setPassword(value);
+              said();
+            }}
+            {...(p.ways?.emptyEntryFallsBack && { hint: EMPTY_ACCOUNT_PASSWORD_HINT })}
+            mono={false}
+            readOnly={busy || pendingShort !== null}
+          />
+          {pendingShort !== null && pendingShort.kind === 'short' && held !== null && (
+            <div className="lock-advice" role="alert">
+              <p data-tone="warn">
+                {shortAccountPasswordAsk(pendingShort.chars, pendingShort.recommended)}
+              </p>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
+                <Button
+                  size={28}
+                  variant="primary"
+                  onClick={() => {
+                    setPendingShort(null);
+                    setStep(2);
+                  }}
+                >
+                  {ADD_ANYWAY}
+                </Button>
+                <Button
+                  size={28}
+                  variant="secondary"
+                  onClick={() => {
+                    drop();
+                    setChoice('lock_password');
+                    setPassword('');
+                    setRepeat('');
+                    said();
+                  }}
+                >
+                  {USE_SEPARATE_LOCK_PASSWORD}
+                </Button>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+      {choice === 'lock_password' && (
+        <>
+          <PasswordField
+            label={PASSWORD_FIELD}
+            value={password}
+            onChange={(value) => {
+              setPassword(value);
+              said();
+            }}
+            hint={warning === null ? PASSWORD_HINT : <span data-tone="warn">{warning}</span>}
+            mono={false}
+            readOnly={busy}
+          />
+          <PasswordField
+            label={REPEAT_FIELD}
+            value={repeat}
+            onChange={(value) => {
+              setRepeat(value);
+              said();
+            }}
+            mono={false}
+            readOnly={busy}
+          />
+        </>
+      )}
     </>,
     held !== null && (
       <>
@@ -342,6 +539,7 @@ export function ProtectDialog(p: ProtectDialogProps) {
         >
           {held.recoveryKey}
         </figure>
+        <p className="lock-notes">{recoverySlotIdLine(held.recoverySlotId)}</p>
         {saved ? (
           <p>{COPY_GONE}</p>
         ) : (
@@ -404,13 +602,17 @@ export function ProtectDialog(p: ProtectDialogProps) {
   return (
     <Wizard
       title={PROTECT_TITLE}
-      steps={PROTECT_STEPS}
+      steps={stepLabels}
       step={step}
       {...(back !== undefined && { onBack: back })}
       nextLabel={
         ['Continue', 'Continue', SAVED_IT, PROTECT_BUTTON, PROTECT_BUTTON][step] ?? 'Continue'
       }
-      nextDisabled={(step === 3 && typed.trim() === '') || (step === 4 && !busy)}
+      nextDisabled={
+        (step === 1 && (choice === null || pendingShort !== null)) ||
+        (step === 3 && typed.trim() === '') ||
+        (step === 4 && !busy)
+      }
       busy={busy}
       onNext={() => {
         void next();

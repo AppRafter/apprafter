@@ -103,6 +103,9 @@ pub struct PlanParts {
     /// Ask the device owner before running. [`PlanParts::new`] sets it for a destructive
     /// plan; a slice sets it for an approval. A destructive plan asks even when it is unset.
     pub requires_gesture: bool,
+    /// Use the store's own fresh secret as the gesture (for slot plans that are Bounded, D.4b B32/B60).
+    /// Approval plans leave this false and keep the OS gesture even if a secret checker is passed.
+    pub store_secret: bool,
 }
 
 impl PlanParts {
@@ -115,6 +118,7 @@ impl PlanParts {
             target: None,
             verb: verb.into(),
             requires_gesture: class == PlanClass::Destructive,
+            store_secret: false,
         }
     }
 }
@@ -372,10 +376,12 @@ impl OperationManager {
     ) -> PlanView {
         let registered = Stamp::now(&*self.clock);
         let expires_at_ms = registered.wall_ms.saturating_add(PLAN_TTL_MS);
-        let needs_gesture = parts.requires_gesture || parts.class == PlanClass::Destructive;
-        // Only a destructive plan takes the store's secret (critic B finding 24): an approval
-        // that `requires_gesture` keeps the OS's, whatever a slice hands it.
-        let secret = secret.filter(|_| parts.class == PlanClass::Destructive);
+        let needs_gesture =
+            parts.requires_gesture || parts.class == PlanClass::Destructive || parts.store_secret;
+        // Only a destructive plan or an explicit store_secret plan takes the store's secret
+        // (D.4a critic B finding 24; D.4b B32/B60): an approval that `requires_gesture` keeps the
+        // OS's, whatever a slice hands it.
+        let secret = secret.filter(|_| parts.class == PlanClass::Destructive || parts.store_secret);
         // What the view tells the page `execute` will ask (D.4a §3.14).
         let (gesture, view_gesture) = match (needs_gesture, secret) {
             (false, _) => (None, Gesture::None),
@@ -4189,5 +4195,30 @@ mod tests {
         wait_ended(&mgr, view.op_id);
         assert_eq!((runs.load(SeqCst), secret.checks.load(SeqCst)), (1, 0));
         assert_eq!(auth.asked().len(), 1);
+    }
+
+    /// D.4b B32/B60: a Bounded plan that sets `store_secret: true` (slot add) uses
+    /// `Gesture::StoreSecret` and checks the supplied store secret, without touching the OS
+    /// authenticator.
+    #[test]
+    fn a_bounded_store_secret_plan_uses_store_secret_gesture() {
+        let auth = FakeAuthenticator::new();
+        let (_, mgr) = manager();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let secret = store_secret();
+        let slot_plan = PlanParts {
+            requires_gesture: true,
+            store_secret: true,
+            ..parts(PlanClass::Bounded)
+        };
+        let view = mgr.register_plan_with(slot_plan, counting(&runs), Some(secret.clone()));
+        assert_eq!(view.gesture, Gesture::StoreSecret);
+        // Without a secret, the manager refuses; with one, it checks StoreSecret and skips OS auth.
+        assert!(mgr.execute_with(view.op_id, &auth, None).is_err());
+        mgr.execute_with(view.op_id, &auth, typed("lock password"))
+            .unwrap();
+        wait_ended(&mgr, view.op_id);
+        assert_eq!((runs.load(SeqCst), secret.checks.load(SeqCst)), (1, 1));
+        assert_eq!(auth.asked().len(), 0);
     }
 }

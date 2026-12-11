@@ -7,6 +7,7 @@
 // command line's) — never a key that is not used.
 import { PlanConfirm } from '../../components/PlanConfirm';
 import type { AuthInfo } from '../../ipc/generated/AuthInfo';
+import type { LockSlotKind } from '../../ipc/generated/LockSlotKind';
 import type { PlanView } from '../../ipc/generated/PlanView';
 import type { JsonValue } from '../../ipc/generated/serde_json/JsonValue';
 import type { UiError } from '../../ipc/generated/UiError';
@@ -28,6 +29,7 @@ export interface StopProtectingDialogProps {
   /** An interrupted Stop protecting is being finished. */
   readonly finishing: boolean;
   readonly auth: AuthInfo | null;
+  readonly storeKinds?: readonly LockSlotKind[] | undefined;
   readonly onDone: (result: JsonValue) => void;
   /** The run failed or was cancelled; `change`, the plan's title (PlanConfirm). */
   readonly onFailed: (error: UiError, change: string) => void;
@@ -54,6 +56,7 @@ export function StopProtectingDialog(p: StopProtectingDialogProps) {
       }
       confirmLabel={STOP_BUTTON}
       auth={p.auth}
+      {...(p.storeKinds !== undefined && { storeKinds: p.storeKinds })}
       onDone={p.onDone}
       onFailed={p.onFailed}
       onClose={p.onClose}

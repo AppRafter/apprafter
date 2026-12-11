@@ -37,6 +37,7 @@ import {
 } from '../../state/lockText';
 import { NOTIFICATION_PRIVACY } from '../../state/notifierCopy';
 import { OpenedBy } from './OpenedBy';
+import type { AddableSlotKind } from './ways';
 
 /**
  * What lock_info answers (the IPC type `LockSectionInfo`, d4a-g Task 11): the report, this
@@ -68,6 +69,7 @@ export interface StoreProtectionProps {
   readonly onlyRecoveryHere?: boolean;
   readonly problem: UiError | null;
   readonly onAction: (action: ProtectAction) => void;
+  readonly onAddSlot?: ((initialKind?: AddableSlotKind) => void) | undefined;
   readonly onRemoveSlot?: ((slot: SlotView) => void) | undefined;
 }
 
@@ -127,7 +129,9 @@ export function StoreProtection(p: StoreProtectionProps) {
         <OpenedBy
           slots={report.slots}
           mode={p.mode}
+          os={p.os}
           onlyRecoveryHere={p.onlyRecoveryHere ?? false}
+          onAdd={p.onAddSlot}
           onRemove={p.onRemoveSlot}
         />
       )}
