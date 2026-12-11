@@ -7897,7 +7897,10 @@ apprafter-backup` зелёный на ubuntu / macos / windows; в core нет �
       владелец; PR в master до неё не открываем.
 - [ ] **D.4b** (WI-463) — слот пароля ОС (Linux, macOS), слот Windows Hello,
       `lock slot add/remove/list`, `lock rekey`, `lock recovery`; Touch ID — после подписи
-      Developer ID.
+      Developer ID. (Реализация в `apprafter-core`, Desktop IPC/UI и маппинг всех 5 веток в
+      `desktop/coverage.toml` — 96/96 видимых CLI-веток покрыты, `planned` = 0 — уже
+      выполнены на `feat/desktop-d5-integration`; чекбокс оставлен открытым до привилегированного
+      прогона `scripts/test-osauth-linux.sh` и отложенной проверки на macOS / Windows.)
 
 **Acceptance (D.4a / D.4b):** D.4a — `lock on/off`, `unlock`, `lock now`, `lock status` на трёх
 ОС; на запертом хранилище ни одного секрета в открытом виде на диске; без терминала —
@@ -8162,7 +8165,7 @@ D.4b — слоты ОС, управление слотами, смена клю
 > 🏁 SR: трек D
 
 - [ ] `release-desktop.yml` (тег `desktop/v*` создаёт workflow), матрица deb / rpm / AppImage +
-      universal dmg + MSI / NSIS, подпись и нотаризация, cosign, апдейтер (`--latest=false` не перебивает `/releases/latest`) — workflow, `check-desktop-release-binary.sh` и `no_new_privs` PAM guard добавлены (`WI-1213`); секреты подписи Apple/Windows, ключ апдейтера, 5 веток `D.4b` и публикация `desktop/v0.1.0` **отложены** (ждут предусловий от владельца).
+      universal dmg + MSI / NSIS, подпись и нотаризация, cosign, апдейтер (`--latest=false` не перебивает `/releases/latest`) — workflow, `check-desktop-release-binary.sh` и `no_new_privs` PAM guard добавлены (`WI-1213`); все 96/96 видимых CLI-веток уже покрыты в `desktop/coverage.toml` (0 `planned`), однако привилегированный прогон `scripts/test-osauth-linux.sh`, секреты подписи Apple/Windows, ключ апдейтера, 3-OS release walk и публикация `desktop/v0.1.0` **ожидают** шагов со стороны владельца.
 - [x] Окно релизов: `version_check.rs`, `install.sh`, `Download.astro`, `channel_latest.rs`
       перестают зависеть от окна последних N релизов; smoke-тесты лендинга (`WI-1212`, `3596dd3a`).
 - [x] `check-desktop-version-bump.sh` (warn-only до первого релиза), поток в `CHANGELOG.md`
@@ -8181,8 +8184,10 @@ Apple / Windows и ключ апдейтера.
 > `lefthook.yml`; `scripts/check-desktop-release-binary.sh`; 3-OS `.github/workflows/release-desktop.yml`
 > в режиме `dry_run` до закрытия блоккеров; преамбула `CHANGELOG.md`, `CONTRIBUTING.md`,
 > `docs/operator-guide/desktop-app.md`, `docs/how-it-works/desktop-and-core.md` и `docs/status.md`.
-> **До публикации `desktop/v0.1.0` остаётся:** 1) закрыть 5 `planned`-веток `D.4b` в
-> `desktop/coverage.toml`; 2) настроить секреты подписи Apple/Windows и ключ `tauri-plugin-updater`;
+> **До публикации `desktop/v0.1.0` остаётся:** 1) закрыть внешнюю/ручную приёмку (все 96/96
+> видимых CLI-веток уже покрыты в `desktop/coverage.toml`, `planned` = 0, но `D.4b` ещё ждёт
+> привилегированного `scripts/test-osauth-linux.sh` и отложенной проверки на macOS/Windows);
+> 2) настроить секреты подписи Apple/Windows и ключ `tauri-plugin-updater`;
 > 3) пройти 3-OS release walk и выпустить `desktop/v0.1.0`; 4) включить `check-desktop-version-bump.sh`
 > в `version-guards` в `.github/workflows/lint.yml` первым коммитом после выхода `desktop/v0.1.0`.
 

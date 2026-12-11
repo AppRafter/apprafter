@@ -251,13 +251,14 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > discloses, in every store state, what the notifier keeps at rest — target, application and
 > approval names and the heads of failure messages, in an owner-only unencrypted file that
 > holds no credential — and the lock screen adds the store's standing notification policy
-> beside its unlock line. All shipped target management and networking commands
-> (`target add`, `list`, `show`, `use`, `rename`, `remove`, `machine`, `ip`, `domain`,
-> `cert import`, and `firewall`) are now in Desktop; the CLI's other commands (remaining
-> platform controls, backups, and cluster lifecycle) arrive with later releases, except shell
-> completion, which stays in the CLI; `init`,
-> which adding a target and provisioning it replace; and `plan`, `login` and `upgrade-tier`, which the CLI itself does not
-> implement yet. The Notifications view and unread bell are connected to the native inbox,
+> beside its unlock line. All 96 visible CLI leaves — covering target management (`target add`,
+> `list`, `show`, `use`, `rename`, `remove`, `machine`), networking (`ip`, `domain`,
+> `cert import`, `firewall`, `egress`), applications, data resources, platform controls and
+> component freezes, backups, cluster lifecycle, and `D.4b` store-lock management (`lock slot`,
+> `rekey`, `recovery`) — are now mapped in Desktop (`desktop/coverage.toml` holds zero
+> `planned` entries). Remaining exclusions stay explicit by design: shell completion stays
+> in the CLI; `init` is replaced by adding a target and provisioning it; and `plan`, `login`,
+> and `upgrade-tier` are commands the CLI itself does not implement yet. The Notifications view and unread bell are connected to the native inbox,
 > including read/unread controls and filters. Target tabs now show Overview, Nodes and Platform
 > through the native read commands, with live/manual refresh and native window-visibility gates.
 > In **Applications**, select a registration to see its Argo CD sync and health and an
@@ -549,10 +550,11 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > version guard are wired in `.github/workflows/release-desktop.yml` (pull requests and
 > missing signing/coverage prerequisites run safely in `dry_run` mode) alongside
 > [the desktop operator guide](operator-guide/desktop-app.md) and
-> [Desktop architecture guide](how-it-works/desktop-and-core.md). Publishing Desktop 0.1.0
-> still waits on closing the five remaining `D.4b` store-lock management actions
-> (`lock slot` / `rekey` / `recovery`), Apple/Windows signing credentials, the updater
-> signing keypair, and the three-OS release walk.
+> [Desktop architecture guide](how-it-works/desktop-and-core.md). All 96 visible CLI leaves
+> (including the five `D.4b` store-lock management actions `lock slot` / `rekey` / `recovery`)
+> are now mapped in `desktop/coverage.toml` with zero `planned` entries; publishing Desktop
+> 0.1.0 still waits on privileged Linux OS-auth container validation (`test-osauth-linux.sh`),
+> Apple/Windows signing credentials, the updater signing keypair, and the three-OS release walk.
 
 ---
 
