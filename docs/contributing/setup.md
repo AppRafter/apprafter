@@ -68,6 +68,18 @@ authentication, and a pass does not promise a successful unlock. Unit
 tests (pure, mocked, no system PAM):
 `python3 -I -B scripts/test-desktop-linux-runtime.py`.
 
+At runtime on Linux, AppRafter Desktop also performs an automatic
+pure-Rust, read-only ELF and PAM auth-stack ABI preflight before showing
+or accepting the system password field (checking the running process's
+resident libraries and active PAM `auth` modules and their transitive
+dependencies without calling `pam_start`, `pam_authenticate`,
+`getpwuid_r`, or incrementing password failure backoff). When the host
+PAM stack is incompatible or unverifiable (reported as
+`auth_backend_incompatible`), the app keeps any configured app lock
+enforced fail-closed, surfaces a pre-input remedy before showing the
+password field, and keeps protected-store password/recovery unlock
+independent.
+
 ## Path B — VS Code Dev Container
 
 If you use VS Code, install the **Dev Containers** extension, open

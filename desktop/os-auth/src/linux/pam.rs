@@ -133,6 +133,28 @@ impl PasswordCheck {
     }
 }
 
+trait AbiPreflight: Send + Sync {
+    fn check(&self, root: &Path, service: &str) -> Result<(), UnavailableReason>;
+}
+
+struct SystemAbiPreflight;
+
+impl AbiPreflight for SystemAbiPreflight {
+    fn check(&self, root: &Path, service: &str) -> Result<(), UnavailableReason> {
+        super::pam_abi::check_system_pam_abi(root, service)
+    }
+}
+
+#[cfg(test)]
+struct AlwaysCompatibleAbi;
+
+#[cfg(test)]
+impl AbiPreflight for AlwaysCompatibleAbi {
+    fn check(&self, _root: &Path, _service: &str) -> Result<(), UnavailableReason> {
+        Ok(())
+    }
+}
+
 /// Checks the device owner's password through PAM, with this process's back-off.
 pub struct Pam {
     /// What [`SERVICE_DIRS`] are relative to: `/`, or a directory a test builds.
@@ -142,6 +164,7 @@ pub struct Pam {
     account: fn() -> Option<OsString>,
     /// Whether this process runs with `no_new_privs` (Flatpak, bubblewrap, `NoNewPrivileges=`).
     no_new_privs: fn() -> bool,
+    abi_preflight: Box<dyn AbiPreflight>,
     backoff: Mutex<Backoff>,
 }
 
@@ -153,43 +176,65 @@ impl Default for Pam {
 
 impl Pam {
     /// The system's PAM, for the user running the app.
+    #[must_use]
     pub fn new() -> Self {
-        Self::with_no_new_privs(
+        Self::with_abi_preflight(
             Path::new("/"),
             Box::new(LibPam),
             current_user,
             system_no_new_privs,
+            Box::new(SystemAbiPreflight),
         )
     }
 
+    #[cfg(test)]
     fn with_no_new_privs(
         root: &Path,
         library: Box<dyn Library>,
         account: fn() -> Option<OsString>,
         no_new_privs: fn() -> bool,
     ) -> Self {
+        Self::with_abi_preflight(
+            root,
+            library,
+            account,
+            no_new_privs,
+            Box::new(AlwaysCompatibleAbi),
+        )
+    }
+
+    fn with_abi_preflight(
+        root: &Path,
+        library: Box<dyn Library>,
+        account: fn() -> Option<OsString>,
+        no_new_privs: fn() -> bool,
+        abi_preflight: Box<dyn AbiPreflight>,
+    ) -> Self {
         Self {
             root: root.to_owned(),
             library,
             account,
             no_new_privs,
+            abi_preflight,
             backoff: Mutex::default(),
         }
     }
 
-    /// Whether a check could run here: not under `no_new_privs`, a service, and an account.
-    /// Asks PAM nothing.
+    /// Whether a check could run here: not under `no_new_privs`, a service, compatible PAM ABI,
+    /// and an account. Asks PAM nothing.
     pub fn available(&self) -> Result<(), UnavailableReason> {
         self.target().map(drop)
     }
 
-    /// The service and the account a check uses. Refuses `no_new_privs` before asking PAM so
-    /// set-gid `unix_chkpwd` never rejects the right password and counts it as a failed login.
+    /// The service and the account a check uses. Refuses `no_new_privs` and incompatible PAM ABI
+    /// before looking up the account or asking PAM, so an incompatible stack never rejects the
+    /// right password and counts it as a failed login.
     fn target(&self) -> Result<(&'static str, OsString), UnavailableReason> {
         if (self.no_new_privs)() {
             return Err(UnavailableReason::NoNewPrivs);
         }
         let service = find_service(&self.root).ok_or(UnavailableReason::NoPamService)?;
+        self.abi_preflight.check(&self.root, service)?;
         // No passwd entry for the running uid: there is no account to authenticate.
         let user = (self.account)().ok_or(UnavailableReason::NotConfigured)?;
         Ok((service, user))
@@ -1268,6 +1313,329 @@ mod tests {
             fake.calls(),
             [],
             "under no_new_privs PAM must never be invoked or count failures"
+        );
+    }
+
+    struct RealPreflightWithMaps {
+        maps_text: Option<String>,
+        ld_library_path: Option<OsString>,
+    }
+
+    impl AbiPreflight for RealPreflightWithMaps {
+        fn check(&self, root: &Path, service: &str) -> Result<(), UnavailableReason> {
+            use super::super::pam_abi::{check_pam_abi, AbiVerdict, PreflightInput};
+            match check_pam_abi(PreflightInput {
+                root,
+                service,
+                maps_text: self.maps_text.as_deref(),
+                ld_library_path: self.ld_library_path.as_deref(),
+                pam_module_dirs: &["lib/security"],
+            }) {
+                AbiVerdict::Compatible => Ok(()),
+                AbiVerdict::Incompatible(_) | AbiVerdict::Unknown(_) => {
+                    Err(UnavailableReason::PamAbiIncompatible)
+                }
+            }
+        }
+    }
+
+    fn write_bytes(root: &Path, rel: &str, bytes: &[u8]) -> PathBuf {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+
+    #[test]
+    fn pam_abi_incompatibility_blocks_available_and_verify_before_account_or_pam() {
+        use super::super::pam_abi::{
+            check_pam_abi, test_fixtures::build_elf64, AbiVerdict, PreflightInput,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static ACCOUNT_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn counted_owner() -> Option<OsString> {
+            ACCOUNT_CALLS.fetch_add(1, Ordering::SeqCst);
+            Some(OsString::from(OWNER))
+        }
+
+        ACCOUNT_CALLS.store(0, Ordering::SeqCst);
+        let root = tempfile::TempDir::new().unwrap();
+        let root_path = root.path().to_owned();
+        let libc_path = write_bytes(
+            &root_path,
+            "app/lib/libc.so.6",
+            &build_elf64(
+                Some("libc.so.6"),
+                &[],
+                &[],
+                &[],
+                &["GLIBC_2.2.5", "GLIBC_2.42"],
+                &[],
+            ),
+        );
+        // Host PAM module transitively depends on libhelper.so.1 needing GLIBC_2.43.
+        write_bytes(
+            &root_path,
+            "lib/security/pam_unix.so",
+            &build_elf64(
+                None,
+                &["libhelper.so.1"],
+                &[],
+                &[],
+                &[],
+                &[("libc.so.6", &["GLIBC_2.42"])],
+            ),
+        );
+        write_bytes(
+            &root_path,
+            "usr/lib/libhelper.so.1",
+            &build_elf64(
+                Some("libhelper.so.1"),
+                &["libc.so.6"],
+                &[],
+                &[],
+                &[],
+                &[("libc.so.6", &["GLIBC_2.43"])],
+            ),
+        );
+        write_bytes(
+            &root_path,
+            "etc/pam.d/common-auth",
+            b"auth required pam_unix.so\n",
+        );
+
+        let fake = Fake::script(&[Step::Hidden], Code::Right);
+        let maps = format!(
+            "7f000000-7f100000 r-xp 00000000 00:00 1 {}\n",
+            libc_path.display()
+        );
+        assert!(matches!(
+            check_pam_abi(PreflightInput {
+                root: &root_path,
+                service: "common-auth",
+                maps_text: Some(&maps),
+                ld_library_path: None,
+                pam_module_dirs: &["lib/security"],
+            }),
+            AbiVerdict::Incompatible(_)
+        ));
+        let pam = Pam::with_abi_preflight(
+            &root_path,
+            Box::new(Shared {
+                fake: Arc::clone(&fake),
+                _root: root,
+            }),
+            counted_owner,
+            || false,
+            Box::new(RealPreflightWithMaps {
+                maps_text: Some(maps),
+                ld_library_path: None,
+            }),
+        );
+
+        assert_eq!(pam.available(), Err(UnavailableReason::PamAbiIncompatible));
+        // Repeated password checks fail preflight cleanly and never trigger backoff or PAM.
+        for now in (0..10_000).step_by(500) {
+            assert_eq!(
+                pam.verify_password(password(RIGHT), &CancellationToken::new(), now),
+                PasswordCheck::unasked(unavailable(UnavailableReason::PamAbiIncompatible))
+            );
+        }
+        assert_eq!(
+            ACCOUNT_CALLS.load(Ordering::SeqCst),
+            0,
+            "account lookup (getpwuid_r) must never run when PAM ABI preflight fails"
+        );
+        assert_eq!(
+            fake.calls(),
+            [],
+            "PAM authenticate must never be invoked when ABI preflight fails"
+        );
+    }
+
+    #[test]
+    fn unverifiable_preflight_diagnostic_fails_closed_before_account_or_pam() {
+        use super::super::pam_abi::test_fixtures::build_elf64;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static ACCOUNT_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn counted_owner() -> Option<OsString> {
+            ACCOUNT_CALLS.fetch_add(1, Ordering::SeqCst);
+            Some(OsString::from(OWNER))
+        }
+
+        // 1. Missing diagnostic (/proc/self/maps absent).
+        ACCOUNT_CALLS.store(0, Ordering::SeqCst);
+        let root_none = tempfile::TempDir::new().unwrap();
+        let root_none_path = root_none.path().to_owned();
+        write_bytes(
+            &root_none_path,
+            "etc/pam.d/common-auth",
+            b"auth required pam_unix.so\n",
+        );
+        let fake_none = Fake::script(&[Step::Hidden], Code::Right);
+        let pam_none = Pam::with_abi_preflight(
+            &root_none_path,
+            Box::new(Shared {
+                fake: Arc::clone(&fake_none),
+                _root: root_none,
+            }),
+            counted_owner,
+            || false,
+            Box::new(RealPreflightWithMaps {
+                maps_text: None,
+                ld_library_path: None,
+            }),
+        );
+        assert_eq!(
+            pam_none.available(),
+            Err(UnavailableReason::PamAbiIncompatible)
+        );
+        assert_eq!(
+            check(&pam_none, RIGHT, 0),
+            unavailable(UnavailableReason::PamAbiIncompatible)
+        );
+        assert_eq!(ACCOUNT_CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(fake_none.calls(), []);
+
+        // 2. Real SystemAbiPreflight against an owned root without resident libc mapping.
+        let root_sys = tempfile::TempDir::new().unwrap();
+        let root_sys_path = root_sys.path().to_owned();
+        let pam_mod = write_bytes(
+            &root_sys_path,
+            "lib/security/pam_future_glibc.so",
+            &build_elf64(
+                None,
+                &["libc.so.6"],
+                &[],
+                &[],
+                &[],
+                &[("libc.so.6", &["GLIBC_999.0"])],
+            ),
+        );
+        let service_body = format!("auth required {}\n", pam_mod.display());
+        write_bytes(&root_sys_path, "etc/pam.d/login", service_body.as_bytes());
+
+        let fake_sys = Fake::script(&[Step::Hidden], Code::Right);
+        let pam_sys = Pam::with_abi_preflight(
+            &root_sys_path,
+            Box::new(Shared {
+                fake: Arc::clone(&fake_sys),
+                _root: root_sys,
+            }),
+            counted_owner,
+            || false,
+            Box::new(SystemAbiPreflight),
+        );
+
+        assert_eq!(
+            pam_sys.available(),
+            Err(UnavailableReason::PamAbiIncompatible)
+        );
+        assert_eq!(
+            check(&pam_sys, RIGHT, 0),
+            unavailable(UnavailableReason::PamAbiIncompatible)
+        );
+        assert_eq!(ACCOUNT_CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(fake_sys.calls(), []);
+    }
+
+    #[test]
+    fn compatible_pam_abi_allows_pam_password_check_and_preserves_backoff() {
+        use super::super::pam_abi::test_fixtures::build_elf64;
+
+        let build_world = |code: Code| {
+            let root = tempfile::TempDir::new().unwrap();
+            let root_path = root.path().to_owned();
+            let libc_path = write_bytes(
+                &root_path,
+                "app/lib/libc.so.6",
+                &build_elf64(
+                    Some("libc.so.6"),
+                    &[],
+                    &[],
+                    &[],
+                    &["GLIBC_2.2.5", "GLIBC_2.42", "GLIBC_2.43"],
+                    &[],
+                ),
+            );
+            write_bytes(
+                &root_path,
+                "lib/security/pam_unix.so",
+                &build_elf64(
+                    None,
+                    &["libhelper.so.1"],
+                    &[],
+                    &[],
+                    &[],
+                    &[("libc.so.6", &["GLIBC_2.42"])],
+                ),
+            );
+            write_bytes(
+                &root_path,
+                "usr/lib/libhelper.so.1",
+                &build_elf64(
+                    Some("libhelper.so.1"),
+                    &["libc.so.6"],
+                    &[],
+                    &[],
+                    &[],
+                    &[("libc.so.6", &["GLIBC_2.43"])],
+                ),
+            );
+            write_bytes(
+                &root_path,
+                "etc/pam.d/common-auth",
+                b"auth required pam_unix.so\n",
+            );
+            let maps = format!(
+                "7f000000-7f100000 r-xp 00000000 00:00 1 {}\n",
+                libc_path.display()
+            );
+            let fake = Fake::script(&[Step::Hidden], code);
+            let pam = Pam::with_abi_preflight(
+                &root_path,
+                Box::new(Shared {
+                    fake: Arc::clone(&fake),
+                    _root: root,
+                }),
+                owner,
+                || false,
+                Box::new(RealPreflightWithMaps {
+                    maps_text: Some(maps),
+                    ld_library_path: None,
+                }),
+            );
+            (pam, fake)
+        };
+
+        let (pam, fake) = build_world(Code::Right);
+        assert_eq!(pam.available(), Ok(()));
+        assert_eq!(check(&pam, RIGHT, 0), VERIFIED);
+        assert_eq!(check(&pam, "wrong", 100), FAILED);
+        assert_eq!(fake.calls().len(), 2);
+
+        // Post-auth PAM_SYSTEM_ERR still returns PamSystemError and counts toward backoff.
+        let (pam_sys_err, fake_sys_err) = build_world(Code::Fixed(4));
+        for now in [0, 100, 200] {
+            assert_eq!(
+                check(&pam_sys_err, RIGHT, now),
+                unavailable(UnavailableReason::PamSystemError)
+            );
+        }
+        assert_eq!(fake_sys_err.calls().len(), 3);
+        assert_eq!(
+            check(&pam_sys_err, RIGHT, 300),
+            AuthOutcome::Failed {
+                exhausted: true,
+                retry_in_ms: Some(Backoff::REFUSAL_MS - 100),
+            }
+        );
+        assert_eq!(
+            fake_sys_err.calls().len(),
+            3,
+            "backoff refusal must block the 4th attempt before asking PAM"
         );
     }
 }

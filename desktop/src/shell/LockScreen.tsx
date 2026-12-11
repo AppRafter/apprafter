@@ -24,7 +24,14 @@ import { PasswordField } from '../components/PasswordField';
 import { Tag } from '../components/Tag';
 import { uiErrorOf } from '../ipc/api';
 import type { LockState } from '../ipc/generated/LockState';
-import { authPrompt, authRefusal, retryLine, useRetryCountdown } from '../state/auth';
+import {
+  authPrompt,
+  authRefusal,
+  authUnavailableRemedy,
+  preservesConfiguredLock,
+  retryLine,
+  useRetryCountdown,
+} from '../state/auth';
 import { useLockActions } from '../state/lock';
 import {
   KEY_CHANGED_REASON,
@@ -129,9 +136,18 @@ export function LockScreen({ state }: LockScreenProps) {
     }
   };
 
-  const said = (refusal.length > 0 || backoff) && (
+  const preInputRemedy =
+    !info.secrets.protected &&
+    !info.auth.available &&
+    preservesConfiguredLock(info.auth.unavailable)
+      ? authUnavailableRemedy(info.auth.unavailable)
+      : null;
+  const displayedRefusal =
+    refusal.length > 0 ? refusal : preInputRemedy !== null ? [preInputRemedy] : [];
+
+  const said = (displayedRefusal.length > 0 || backoff) && (
     <div className="lock-refusal" role="alert">
-      {refusal.map((line, index) => (
+      {displayedRefusal.map((line, index) => (
         // A fixed list per answer, replaced whole: the index is a stable key.
         // biome-ignore lint/suspicious/noArrayIndexKey: see above
         <p key={index}>{line}</p>

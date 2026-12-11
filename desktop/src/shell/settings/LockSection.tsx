@@ -22,7 +22,7 @@ import type { Os } from '../../ipc/generated/Os';
 import type { SecretsMode } from '../../ipc/generated/SecretsMode';
 import type { SessionEvents } from '../../ipc/generated/SessionEvents';
 import type { Settings } from '../../ipc/generated/Settings';
-import { authPrompt } from '../../state/auth';
+import { authPrompt, preservesConfiguredLock } from '../../state/auth';
 import { lockOff, noAuthNotice } from '../../state/lock';
 import {
   BIOMETRICS_PROTECTED_SUB,
@@ -76,9 +76,11 @@ export function sessionNote({ lock, sleep }: SessionEvents): string {
 export function LockSection(p: LockSectionProps) {
   const pinned = p.protectedStore;
   const noAuth = !p.auth.available;
-  const off = lockOff(p.auth.available, p.settings.lockEnabled, pinned) !== null;
+  const preserved = noAuth && preservesConfiguredLock(p.auth.unavailable);
+  const off =
+    lockOff(p.auth.available, p.settings.lockEnabled, pinned, p.auth.unavailable) !== null;
   const method = p.auth.method;
-  const notice = noAuthNotice(p.auth.available, pinned);
+  const notice = noAuthNotice(p.auth.available, pinned, p.auth.unavailable);
   const savedNever = p.settings.autoLock === 'never';
   // O7: while protected Never is not offered; a saved Never stays saved and reads as 30 min.
   const autoLock: AutoLock = pinned && savedNever ? '30' : p.settings.autoLock;
@@ -106,7 +108,7 @@ export function LockSection(p: LockSectionProps) {
         control={
           <Switch
             label="Require unlock"
-            checked={pinned || (p.settings.lockEnabled && !noAuth)}
+            checked={pinned || (p.settings.lockEnabled && (!noAuth || preserved))}
             disabled={pinned || noAuth}
             onChange={(lockEnabled) => p.onSave({ lockEnabled })}
           />

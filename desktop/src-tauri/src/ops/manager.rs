@@ -1600,6 +1600,7 @@ mod tests {
             UnavailableReason::NoNewPrivs,
             UnavailableReason::NotInteractive,
             UnavailableReason::NoBackend,
+            UnavailableReason::PamAbiIncompatible,
         ] {
             cases.push((
                 AuthOutcome::Unavailable { reason },

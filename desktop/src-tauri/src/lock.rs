@@ -293,8 +293,13 @@ impl LockMachine {
             let mut inner = self.lock_inner();
             let provisional = std::mem::take(&mut inner.provisional);
             // Not on a protected store: the vault's own field opens it, whatever the OS says
-            // (D.4a T75), so the lock stands.
-            if provisional && !info.available && inner.seq == 0 && !inner.protected {
+            // (D.4a T75), so the lock stands. Also keep the configured lock when the OS
+            // auth backend only failed an ABI preflight (`PamAbiIncompatible`).
+            if provisional
+                && !in_effect(&inner.settings, &info, inner.protected)
+                && inner.seq == 0
+                && !inner.protected
+            {
                 tracing::info!(
                     "the authenticator's late answer: nothing can verify the owner here, so the \
                      start's lock is lifted"
@@ -871,8 +876,15 @@ fn turns_a_pin_off(old: &Settings, new: &Settings) -> bool {
 
 /// On a protected store the vault's own field always opens the app (D.4a T74): the lock
 /// is in effect whatever the switch or the OS.
+fn preserves_configured_lock(info: &AuthInfo) -> bool {
+    !info.available
+        && info
+            .unavailable
+            .is_some_and(UnavailableReason::preserves_configured_lock)
+}
+
 fn in_effect(settings: &Settings, info: &AuthInfo, protected: bool) -> bool {
-    protected || (settings.lock_enabled && info.available)
+    protected || (settings.lock_enabled && (info.available || preserves_configured_lock(info)))
 }
 
 /// The idle time a state reports: none while the lock is not in effect or set to never.
@@ -3533,5 +3545,129 @@ mod tests {
             "{:?}",
             r.hooked.calls()
         );
+    }
+
+    fn pam_abi_incompatible_info() -> AuthInfo {
+        os_unavailable(UnavailableReason::PamAbiIncompatible)
+    }
+
+    fn pam_abi_incompatible_auth() -> Arc<dyn Authenticator> {
+        let outcome = AuthOutcome::Unavailable {
+            reason: UnavailableReason::PamAbiIncompatible,
+        };
+        let (auth, _) = test_os::system(
+            ScriptedOs::new(pam_abi_incompatible_info(), outcome)
+                .saying(PasswordAnswer::from(outcome)),
+        );
+        auth
+    }
+
+    #[test]
+    fn pam_abi_incompatibility_preserves_configured_startup_idle_sleep_and_manual_locks() {
+        // Startup lock stays locked; unlock gestures return AuthUnavailable(PamAbiIncompatible).
+        let startup = rig(Settings::default(), pam_abi_incompatible_auth());
+        assert_eq!(
+            startup.machine.state(),
+            locked(LockReason::Startup, T0, Some(10), 0)
+        );
+        assert!(matches!(
+            startup.machine.unlock(),
+            Err(DesktopError::AuthUnavailable {
+                reason: UnavailableReason::PamAbiIncompatible,
+            })
+        ));
+        let pw_err = startup
+            .machine
+            .unlock_with_password(typed("secret"))
+            .unwrap_err();
+        assert!(matches!(
+            *pw_err.error,
+            DesktopError::AuthUnavailable {
+                reason: UnavailableReason::PamAbiIncompatible,
+            }
+        ));
+        assert!(startup.machine.is_locked());
+
+        // Manual lock works.
+        let manual = rig(unlocked_at_start(), pam_abi_incompatible_auth());
+        assert_eq!(manual.machine.state().auto_lock_minutes, Some(10));
+        manual.machine.lock(LockReason::Manual);
+        assert_eq!(manual.machine.state().reason, Some(LockReason::Manual));
+
+        // Idle lock works.
+        let idle = rig(unlocked_at_start(), pam_abi_incompatible_auth());
+        idle.clock.set(T0 + 10 * MIN);
+        idle.machine.tick();
+        assert_eq!(idle.machine.state().reason, Some(LockReason::Idle));
+
+        // Sleep / OS session lock works.
+        let sleep = rig(unlocked_at_start(), pam_abi_incompatible_auth());
+        sleep.machine.os_session();
+        assert_eq!(sleep.machine.state().reason, Some(LockReason::OsSession));
+    }
+
+    #[test]
+    fn late_provisional_pam_abi_incompatibility_preserves_startup_lock_unlike_no_backend() {
+        let (os_abi, answer_abi) = Gated::new();
+        let r_abi = started(Settings::default(), os_abi);
+        answer_abi.send(pam_abi_incompatible_info()).unwrap();
+        assert!(r_abi.cache.settled(LONG));
+        assert_eq!(
+            r_abi.machine.state(),
+            locked(LockReason::Startup, T0, Some(10), 0)
+        );
+        assert!(r_abi.hooked.calls().is_empty());
+
+        // Contrast: non-degraded NoBackend still lifts the provisional startup lock.
+        let (os_none, answer_none) = Gated::new();
+        let r_none = started(Settings::default(), os_none);
+        answer_none.send(NoAuthenticator.info()).unwrap();
+        assert!(r_none.cache.settled(LONG));
+        assert!(!r_none.machine.is_locked());
+    }
+
+    #[test]
+    fn pam_abi_incompatibility_keeps_protected_store_independent_and_preserves_lock_when_unprotected(
+    ) {
+        let r = rig_protected(Settings::default(), pam_abi_incompatible_auth());
+        assert_eq!(r.machine.state().reason, Some(LockReason::Startup));
+        opens(&r.machine);
+        assert!(!r.machine.is_locked());
+
+        // Unprotecting while locked (or with lock_enabled: true) keeps the configured lock enforced.
+        let r_relocked = rig_protected(Settings::default(), pam_abi_incompatible_auth());
+        r_relocked.machine.set_protected(false);
+        assert!(r_relocked.machine.is_locked());
+        assert_eq!(r_relocked.machine.state().auto_lock_minutes, Some(10));
+    }
+
+    #[test]
+    fn pam_abi_incompatibility_respects_disabled_lock_and_refuses_enabling_it() {
+        let off = Settings {
+            lock_enabled: false,
+            ..Settings::default()
+        };
+        let r = rig(off, pam_abi_incompatible_auth());
+        assert!(!r.machine.is_locked());
+        assert_eq!(r.machine.state().auto_lock_minutes, None);
+
+        r.clock.set(T0 + 20 * MIN);
+        r.machine.tick();
+        r.machine.lock(LockReason::Manual);
+        assert!(!r.machine.is_locked());
+
+        let err = r
+            .machine
+            .set_settings(Settings::default(), |_| Ok(()))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            DesktopError::AuthUnavailable {
+                reason: UnavailableReason::PamAbiIncompatible,
+            }
+        ));
+        assert_eq!(r.machine.state().auto_lock_minutes, None);
+        r.machine.lock(LockReason::Manual);
+        assert!(!r.machine.is_locked());
     }
 }

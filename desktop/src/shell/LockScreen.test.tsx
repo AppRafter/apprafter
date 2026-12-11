@@ -639,4 +639,40 @@ describe('a store locked from a terminal opens in the app, on every route (D.4a 
       ),
     ).toBeDefined();
   });
+
+  test('auth_backend_incompatible shows the remedy pre-input with no system password field', () => {
+    const base = appInfo();
+    lockScreen(
+      lockState(),
+      appInfo({
+        auth: {
+          available: false,
+          method: null,
+          unavailable: 'auth_backend_incompatible',
+          biometricsChoice: false,
+          passwordField: false,
+        },
+        secrets: { ...base.secrets, protected: false },
+      }),
+    );
+    expect(screen.queryByLabelText('System password')).toBeNull();
+    expect(screen.getByRole('alert').textContent).toContain('host PAM stack is incompatible');
+
+    cleanup();
+    lockScreen(
+      lockState(),
+      appInfo({
+        auth: {
+          available: false,
+          method: null,
+          unavailable: 'auth_backend_incompatible',
+          biometricsChoice: false,
+          passwordField: false,
+        },
+        secrets: { ...base.secrets, protected: true },
+      }),
+    );
+    expect(screen.getByPlaceholderText(STORE_FIELD_PLACEHOLDER)).toBeDefined();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
 });

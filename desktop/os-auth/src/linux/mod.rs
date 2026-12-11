@@ -4,6 +4,7 @@
 
 mod authenticator;
 pub mod pam;
+pub(crate) mod pam_abi;
 pub mod polkit;
 pub mod session;
 

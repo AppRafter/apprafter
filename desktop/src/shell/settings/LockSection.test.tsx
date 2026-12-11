@@ -3,6 +3,7 @@ import { describe, expect, mock, test } from 'bun:test';
 import { cleanup, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { Settings } from '../../ipc/generated/Settings';
+import { AUTH_BACKEND_INCOMPATIBLE_NOTICE } from '../../state/lock';
 import {
   ACTION_LABELS,
   LIMITS_TITLE,
@@ -135,5 +136,23 @@ describe('LockSection', () => {
     }
     show();
     expect(screen.queryByText(/instead of your system password/)).toBeNull();
+  });
+
+  test('auth_backend_incompatible keeps configured Require unlock checked and Lock enabled', () => {
+    show({
+      settings: settings({ lockEnabled: true }),
+      auth: {
+        ...authInfo(),
+        available: false,
+        method: null,
+        unavailable: 'auth_backend_incompatible',
+      },
+    });
+    expect(screen.getByRole('note').textContent).toBe(AUTH_BACKEND_INCOMPATIBLE_NOTICE);
+    expect(sw('Require unlock').getAttribute('aria-checked')).toBe('true');
+    expect(sw('Require unlock').disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Lock' }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
   });
 });

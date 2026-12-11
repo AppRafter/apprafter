@@ -56,6 +56,13 @@ pub enum UnavailableReason {
     /// mechanism-neutrally, without repeating an OS API symbol.
     #[serde(rename = "auth_backend_error")]
     PamSystemError,
+    /// Pre-input static ELF/PAM ABI preflight found an incompatible runtime (e.g. a PAM module
+    /// or one of its dependencies requires a newer symbol version than the process's resident
+    /// libraries define) or an unverifiable/malformed diagnostic. Verification is refused before
+    /// PAM or account lookup is called, without increasing backoff, while configured app locks
+    /// stay fail-closed.
+    #[serde(rename = "auth_backend_incompatible")]
+    PamAbiIncompatible,
     NoPamService,
     /// Linux: the process runs with `no_new_privs` (a sandbox such as Flatpak or bubblewrap, or
     /// `NoNewPrivileges=yes`), under which the set-gid password helper `unix_chkpwd` cannot read
@@ -63,6 +70,14 @@ pub enum UnavailableReason {
     NoNewPrivs,
     NotInteractive,
     NoBackend,
+}
+
+impl UnavailableReason {
+    /// Whether this reason represents a degraded runtime provider (such as an incompatible
+    /// PAM ABI) that must NOT silently disable or lift an already-configured app lock.
+    pub const fn preserves_configured_lock(self) -> bool {
+        matches!(self, Self::PamAbiIncompatible)
+    }
 }
 
 /// How one authentication request ended; the same for every OS backend.
@@ -178,12 +193,39 @@ mod tests {
             (UnavailableReason::UsePasswordField, "use_password_field"),
             (UnavailableReason::PasswordExpired, "password_expired"),
             (UnavailableReason::PamSystemError, "auth_backend_error"),
+            (
+                UnavailableReason::PamAbiIncompatible,
+                "auth_backend_incompatible",
+            ),
             (UnavailableReason::NoPamService, "no_pam_service"),
             (UnavailableReason::NoNewPrivs, "no_new_privs"),
             (UnavailableReason::NotInteractive, "not_interactive"),
             (UnavailableReason::NoBackend, "no_backend"),
         ] {
             assert_eq!(serde_json::to_value(reason).unwrap(), wire);
+        }
+    }
+
+    #[test]
+    fn only_pam_abi_incompatible_preserves_configured_lock() {
+        assert!(UnavailableReason::PamAbiIncompatible.preserves_configured_lock());
+        for reason in [
+            UnavailableReason::NotConfigured,
+            UnavailableReason::DisabledByPolicy,
+            UnavailableReason::NoAgent,
+            UnavailableReason::PolicyMissing,
+            UnavailableReason::ImplicitGrant,
+            UnavailableReason::NotPermittedHere,
+            UnavailableReason::UseSystemPrompt,
+            UnavailableReason::UsePasswordField,
+            UnavailableReason::PasswordExpired,
+            UnavailableReason::PamSystemError,
+            UnavailableReason::NoPamService,
+            UnavailableReason::NoNewPrivs,
+            UnavailableReason::NotInteractive,
+            UnavailableReason::NoBackend,
+        ] {
+            assert!(!reason.preserves_configured_lock(), "{reason:?}");
         }
     }
 

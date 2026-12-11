@@ -67,7 +67,19 @@ const UNAVAILABLE: Partial<Record<UnavailableReason, string>> = {
   // this error.
   auth_backend_error:
     'The system could not complete the password verification. Check the application and system diagnostics.',
+  // Linux: PAM ABI preflight detected an incompatible or unverifiable PAM auth stack before asking
+  // for a password or contacting PAM/NSS.
+  auth_backend_incompatible:
+    'System password authentication is unavailable because the host PAM stack is incompatible with this build. Start a polkit authentication agent or launch AppRafter with matching system libraries.',
 };
+
+export function authUnavailableRemedy(reason: UnavailableReason | null | undefined): string | null {
+  return reason ? (UNAVAILABLE[reason] ?? null) : null;
+}
+
+export function preservesConfiguredLock(reason: UnavailableReason | null | undefined): boolean {
+  return reason === 'auth_backend_incompatible';
+}
 
 /**
  * `not_permitted_here`: the OS refuses here for good as things stand — an administrator's polkit

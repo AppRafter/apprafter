@@ -13,7 +13,14 @@ import { LOCK_CHANGED } from '../ipc/generated/events';
 import type { LockState } from '../ipc/generated/LockState';
 import { lockState } from '../test/fixtures';
 import { settleIpc } from '../test/settle';
-import { lockOff, NO_AUTH_NOTICE, noAuthNotice, useLockActions, useLockState } from './lock';
+import {
+  AUTH_BACKEND_INCOMPATIBLE_NOTICE,
+  lockOff,
+  NO_AUTH_NOTICE,
+  noAuthNotice,
+  useLockActions,
+  useLockState,
+} from './lock';
 import { createQueryClient } from './queryClient';
 
 interface TauriInternals {
@@ -277,6 +284,18 @@ describe('a protected store (D.4a T74)', () => {
     expect(noAuthNotice(true, true)).toBeNull();
     expect(noAuthNotice(false, false)).toBe(NO_AUTH_NOTICE);
     expect(noAuthNotice(false, true)).toBe(
+      'This computer offers no system authentication AppRafter can use: confirmations ask for the lock password.',
+    );
+  });
+  test('under auth_backend_incompatible, configured lock stays enforced while lock disabled stays off', () => {
+    expect(lockOff(false, true, false, 'auth_backend_incompatible')).toBeNull();
+    expect(lockOff(false, undefined, false, 'auth_backend_incompatible')).toBeNull();
+    expect(lockOff(false, false, false, 'auth_backend_incompatible')).toBe('no_auth');
+    expect(lockOff(false, true, true, 'auth_backend_incompatible')).toBeNull();
+    expect(noAuthNotice(false, false, 'auth_backend_incompatible')).toBe(
+      AUTH_BACKEND_INCOMPATIBLE_NOTICE,
+    );
+    expect(noAuthNotice(false, true, 'auth_backend_incompatible')).toBe(
       'This computer offers no system authentication AppRafter can use: confirmations ask for the lock password.',
     );
   });

@@ -561,3 +561,23 @@ describe("the target store's secret as the gesture (D.4a T76, §3.14)", () => {
     expect(screen.getByText('Confirm with Windows Hello next.')).toBeDefined();
   });
 });
+
+describe('PAM ABI preflight in ConfirmDialog', () => {
+  test('shows the remedy before input and hides system password field on auth_backend_incompatible', () => {
+    const incompatible: AuthInfo = {
+      available: false,
+      method: null,
+      unavailable: 'auth_backend_incompatible',
+      biometricsChoice: false,
+      passwordField: false,
+    };
+    open({ gesture: 'os', auth: incompatible });
+    expect(screen.queryByLabelText('System password')).toBeNull();
+    expect(screen.getByRole('alert').textContent).toContain('host PAM stack is incompatible');
+
+    cleanupDialog();
+    open({ gesture: 'store_secret', auth: incompatible });
+    expect(screen.getByLabelText('Lock password or recovery key')).toBeDefined();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+});

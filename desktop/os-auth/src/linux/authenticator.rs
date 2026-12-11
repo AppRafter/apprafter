@@ -305,7 +305,7 @@ mod tests {
     use super::*;
     use UnavailableReason::{
         ImplicitGrant, NoAgent, NoBackend, NoNewPrivs, NoPamService, NotConfigured,
-        NotPermittedHere, PolicyMissing, UsePasswordField, UseSystemPrompt,
+        NotPermittedHere, PamAbiIncompatible, PolicyMissing, UsePasswordField, UseSystemPrompt,
     };
 
     const SECRET: &str = "hunter2 but longer";
@@ -379,6 +379,12 @@ mod tests {
             cancel: &CancellationToken,
             now_monotonic_ms: u64,
         ) -> PasswordCheck {
+            if let Err(reason) = self.available {
+                return PasswordCheck {
+                    outcome: unavailable(reason),
+                    messages: Vec::new(),
+                };
+            }
             self.calls.lock().unwrap().push(Call::Password(
                 password.to_string(),
                 cancel.is_cancelled(),
@@ -889,5 +895,82 @@ mod tests {
             );
             assert_eq!(*calls.lock().unwrap(), [Call::Verify(Action::Confirm)]);
         }
+    }
+
+    #[test]
+    fn pam_abi_incompatibility_surfaces_pre_input_and_preserves_admin_refusal() {
+        for probe in [
+            Err(unavailable(PolicyMissing)),
+            Err(unavailable(NoBackend)),
+            Ok(()),
+        ] {
+            let setup = Setup::new(
+                probe,
+                &[unavailable(NoAgent), unavailable(NoAgent)],
+                Err(PamAbiIncompatible),
+            );
+            let verify_when_polkit_had_no_agent = probe.is_ok();
+            let (auth, calls) = setup.build();
+            if verify_when_polkit_had_no_agent {
+                assert_eq!(auth.info(), polkit_info());
+                assert_eq!(
+                    auth.verify(Action::Unlock, &CancellationToken::new()),
+                    unavailable(PamAbiIncompatible)
+                );
+            }
+            assert_eq!(
+                auth.info(),
+                AuthInfo {
+                    available: false,
+                    method: None,
+                    unavailable: Some(PamAbiIncompatible),
+                    biometrics_choice: false,
+                    password_field: false,
+                }
+            );
+            assert_eq!(
+                auth.verify(Action::Unlock, &CancellationToken::new()),
+                unavailable(PamAbiIncompatible)
+            );
+            assert_eq!(
+                password_check(&auth, Action::Unlock),
+                PasswordCheck {
+                    outcome: unavailable(PamAbiIncompatible),
+                    messages: Vec::new(),
+                }
+            );
+            assert!(
+                !calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|call| matches!(call, Call::Password(..))),
+                "PAM password verification must never be invoked when ABI preflight fails"
+            );
+        }
+
+        // Active-session NotPermittedHere remains the administrator's refusal, never overridden
+        // by PAM fallback state.
+        let mut active_admin_no = Setup::new(
+            Err(unavailable(NotPermittedHere)),
+            &[unavailable(NotPermittedHere)],
+            Err(PamAbiIncompatible),
+        );
+        active_admin_no.active_local = true;
+        let (auth, _) = active_admin_no.build();
+        assert_eq!(
+            auth.info(),
+            AuthInfo {
+                available: false,
+                method: None,
+                unavailable: Some(NotPermittedHere),
+                biometrics_choice: false,
+                password_field: false,
+            }
+        );
+        assert_eq!(
+            auth.verify(Action::Confirm, &CancellationToken::new()),
+            unavailable(NotPermittedHere)
+        );
     }
 }

@@ -24,6 +24,8 @@ import { useEffect, useMemo } from 'react';
 import { lockNow, lockStatus, unlock, unlockWithPassword } from '../ipc/api';
 import { onLockChanged } from '../ipc/events';
 import type { LockState } from '../ipc/generated/LockState';
+import type { UnavailableReason } from '../ipc/generated/UnavailableReason';
+import { preservesConfiguredLock } from './auth';
 import { NO_AUTH_PROTECTED_NOTICE } from './lockText';
 
 export const LOCK_KEY = ['lock'] as const;
@@ -152,6 +154,10 @@ export type LockOff = 'no_auth' | 'turned_off';
 export const NO_AUTH_NOTICE =
   'This computer offers no system authentication AppRafter can use, so the app lock is off.';
 
+/** What the shell says when host PAM is ABI-incompatible and any configured lock stays enforced. */
+export const AUTH_BACKEND_INCOMPATIBLE_NOTICE =
+  'System password authentication is unavailable because the host PAM stack is incompatible with this build; any configured app lock remains enforced. Start a polkit authentication agent or launch AppRafter with matching system libraries.';
+
 const LOCK_OFF_MESSAGES: Record<LockOff, string> = {
   no_auth: NO_AUTH_NOTICE,
   turned_off: 'The app lock is off: turn on Require unlock in Settings to use it.',
@@ -160,17 +166,21 @@ const LOCK_OFF_MESSAGES: Record<LockOff, string> = {
 /**
  * Why the lock is not in effect — Rust locks only with both the setting on and a way to verify
  * the owner — or null when it is, or the settings are not read yet (Rust decides then). On a
- * protected store (`protectedStore`) it is always in effect.
+ * protected store (`protectedStore`) it is always in effect, and under `auth_backend_incompatible`
+ * an already-configured lock stays enforced fail-closed.
  */
 export function lockOff(
   authAvailable: boolean,
   lockEnabled: boolean | undefined,
   protectedStore = false,
+  authUnavailable?: UnavailableReason | null,
 ): LockOff | null {
   // D.4a T74: on a protected store the lock is in effect whatever the OS offers and whatever the
   // saved switch says: the store's own field always opens it.
   if (protectedStore) return null;
-  if (!authAvailable) return 'no_auth';
+  if (!authAvailable) {
+    return preservesConfiguredLock(authUnavailable) && lockEnabled !== false ? null : 'no_auth';
+  }
   if (lockEnabled === false) return 'turned_off';
   return null;
 }
@@ -180,9 +190,15 @@ export function lockOff(
  * nothing: on a protected store the app lock still works, and confirmations ask for the lock
  * password (D25).
  */
-export function noAuthNotice(authAvailable: boolean, protectedStore: boolean): string | null {
+export function noAuthNotice(
+  authAvailable: boolean,
+  protectedStore: boolean,
+  authUnavailable?: UnavailableReason | null,
+): string | null {
   if (authAvailable) return null;
-  return protectedStore ? NO_AUTH_PROTECTED_NOTICE : NO_AUTH_NOTICE;
+  if (protectedStore) return NO_AUTH_PROTECTED_NOTICE;
+  if (preservesConfiguredLock(authUnavailable)) return AUTH_BACKEND_INCOMPATIBLE_NOTICE;
+  return NO_AUTH_NOTICE;
 }
 
 /** What Mod+L says instead of locking. */

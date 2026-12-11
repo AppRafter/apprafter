@@ -5,7 +5,13 @@ import { CORE_ERROR_CODES } from '../ipc/generated/core-errors';
 import { DESKTOP_ERROR_CODES } from '../ipc/generated/errors';
 import type { JsonValue } from '../ipc/generated/serde_json/JsonValue';
 import type { UiError } from '../ipc/generated/UiError';
-import { authRefusal, retryLine, useRetryCountdown } from './auth';
+import {
+  authRefusal,
+  authUnavailableRemedy,
+  preservesConfiguredLock,
+  retryLine,
+  useRetryCountdown,
+} from './auth';
 
 const refused = (code: string, fields: Record<string, JsonValue> = {}): UiError => ({
   code,
@@ -330,6 +336,28 @@ describe("the store's secret (D.4a T75, D19)", () => {
     expect(authRefusal(failed({ exhausted: true, retryInMs: 30_000 }), true, 'store')).toEqual({
       lines: [],
       retryInMs: 30_000,
+    });
+  });
+});
+
+describe('PAM ABI incompatibility remedy and lock preservation', () => {
+  test('surfaces a remedy string for auth_backend_incompatible and preserves configured lock', () => {
+    const remedy = authUnavailableRemedy('auth_backend_incompatible');
+    expect(remedy).toContain('host PAM stack is incompatible');
+    expect(preservesConfiguredLock('auth_backend_incompatible')).toBe(true);
+    expect(preservesConfiguredLock('no_backend')).toBe(false);
+    expect(authUnavailableRemedy('no_backend')).toBeNull();
+
+    const incompatibleError: UiError = {
+      code: DESKTOP_ERROR_CODES.AUTH_UNAVAILABLE,
+      message: 'x',
+      help: null,
+      causes: [],
+      fields: { reason: 'auth_backend_incompatible' },
+    };
+    expect(authRefusal(incompatibleError, false, 'system')).toEqual({
+      lines: [remedy as string],
+      retryInMs: null,
     });
   });
 });

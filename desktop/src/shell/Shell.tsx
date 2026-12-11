@@ -204,9 +204,14 @@ export function Shell() {
   const toast = useToast();
   // Not in effect, the lock is not offered: Lock is disabled and Mod+L says why instead.
   const savedSettings = useSettings().data;
-  const off = lockOff(info.auth.available, savedSettings?.lockEnabled, info.secrets.protected);
+  const off = lockOff(
+    info.auth.available,
+    savedSettings?.lockEnabled,
+    info.secrets.protected,
+    info.auth.unavailable,
+  );
   // D.4a D25: on a protected store the notice says confirmations ask for the lock password.
-  const notice = noAuthNotice(info.auth.available, info.secrets.protected);
+  const notice = noAuthNotice(info.auth.available, info.secrets.protected, info.auth.unavailable);
   const showTargets = useCallback(
     () => dispatch({ type: 'show', view: { kind: 'targets' } }),
     [dispatch],

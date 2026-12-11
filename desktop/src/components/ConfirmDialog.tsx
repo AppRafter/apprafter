@@ -19,7 +19,14 @@ import type { Gesture } from '../ipc/generated/Gesture';
 import type { LockSlotKind } from '../ipc/generated/LockSlotKind';
 import type { PlanClass } from '../ipc/generated/PlanClass';
 import type { UiError } from '../ipc/generated/UiError';
-import { authPrompt, authRefusal, retryLine, useRetryCountdown } from '../state/auth';
+import {
+  authPrompt,
+  authRefusal,
+  authUnavailableRemedy,
+  preservesConfiguredLock,
+  retryLine,
+  useRetryCountdown,
+} from '../state/auth';
 import { storeSecretFieldLabel } from '../state/lockText';
 import { Button } from './Button';
 import { ErrorPanel } from './ErrorPanel';
@@ -111,6 +118,16 @@ export function ConfirmDialog({
   const storeSecret = gesture === 'store_secret';
   const osAsked = gesture === undefined ? osGesture : gesture === 'os';
   const field = storeSecret || (osAsked && method !== null && auth?.passwordField === true);
+  const preInputRemedy =
+    !storeSecret &&
+    osAsked &&
+    auth !== null &&
+    !auth.available &&
+    preservesConfiguredLock(auth.unavailable)
+      ? authUnavailableRemedy(auth.unavailable)
+      : null;
+  const displayedRefusal =
+    refusal.length > 0 ? refusal : preInputRemedy !== null ? [preInputRemedy] : [];
   const ready = (guard === undefined || typed === guard) && (!field || password !== '');
 
   // A field the back-off disabled lost the focus: it gets it back once the back-off ends.
@@ -216,9 +233,9 @@ export function ConfirmDialog({
             />
           </div>
         )}
-        {(refusal.length > 0 || backoff) && (
+        {(displayedRefusal.length > 0 || backoff) && (
           <div className="confirm-refusal" role="alert">
-            {refusal.map((line, index) => (
+            {displayedRefusal.map((line, index) => (
               // A fixed list per answer, replaced whole: the index is a stable key.
               // biome-ignore lint/suspicious/noArrayIndexKey: see above
               <p key={index}>{line}</p>
