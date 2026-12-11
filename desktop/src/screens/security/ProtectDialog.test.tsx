@@ -316,4 +316,14 @@ describe('Protect secrets', () => {
       false,
     );
   });
+
+  test('passes chosen CLI unlock timeout (--timeout) preset to plan', async () => {
+    const { user, props } = open();
+    await user.click(screen.getByRole('button', { name: '30m' }));
+    await next(user);
+    await user.type(screen.getByLabelText('Lock password'), 'a long lock password here');
+    await user.type(screen.getByLabelText('Repeat the lock password'), 'a long lock password here');
+    await next(user);
+    await waitFor(() => expect(props.plan).toHaveBeenCalledWith('a long lock password here', 30));
+  });
 });

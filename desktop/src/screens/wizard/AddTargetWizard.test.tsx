@@ -436,6 +436,7 @@ describe('details and save', () => {
         region: 'nbg1',
         tier: 'team',
         serverType: 'cx22',
+        clusterName: null,
       },
     });
     expect(h.of('op_execute')).toHaveLength(1);
@@ -930,5 +931,19 @@ describe('details and save', () => {
     await screen.findByText('Target “lab-2” saved.');
     const planned = h.of('op_plan_target_add')[0]?.args.args as { sshKey: unknown } | undefined;
     expect(planned?.sshKey).toBeNull();
+  });
+
+  test('passes optional clusterName (--cluster-name) when entered in details step', async () => {
+    h.plan('op_plan_target_add', planParts({}), [completed(targetAdded({ name: 'lab-2' }))]);
+    const { user } = renderWizard();
+    await toDetails(user);
+    await user.type(screen.getByLabelText('Target name'), 'lab-2');
+    await user.type(screen.getByLabelText('Cluster name (optional, --cluster-name)'), 'eu-core');
+    await user.click(saveButton());
+    await screen.findByText('Target “lab-2” saved.');
+    const planned = h.of('op_plan_target_add')[0]?.args.args as
+      | { clusterName: unknown }
+      | undefined;
+    expect(planned?.clusterName).toBe('eu-core');
   });
 });

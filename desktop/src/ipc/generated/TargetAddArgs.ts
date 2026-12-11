@@ -6,4 +6,4 @@ import type { DraftId } from "./DraftId";
  * `op_plan_target_add`'s argument: what the add wizard collected, the token by its draft.
  * `deny_unknown_fields`: a page that sends a `token` here is refused, not ignored.
  */
-export type TargetAddArgs = { name: string, provider: string, draftId: DraftId, sshKey: string | null, region: string | null, tier: string | null, serverType: string | null, };
+export type TargetAddArgs = { name: string, provider: string, draftId: DraftId, sshKey: string | null, region: string | null, tier: string | null, serverType: string | null, clusterName: string | null, };

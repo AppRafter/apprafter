@@ -389,7 +389,7 @@ fn start_region_latencies_with(
 /// store re-read first, and `locked` when that re-read locked the app — and the limit client
 /// the shell makes on the read's own thread (the session watch may wait), with the app's
 /// display and SSH facts.
-pub fn start_doctor(shell: &Shell, name: String) -> Result<OpId, DesktopError> {
+pub fn start_doctor(shell: &Shell, name: String, no_ping: bool) -> Result<OpId, DesktopError> {
     let title = format!("Doctor · {name}");
     let target = DoctorTarget::Named(name.clone());
     let now = shell.recheck();
@@ -399,11 +399,19 @@ pub fn start_doctor(shell: &Shell, name: String) -> Result<OpId, DesktopError> {
     }
     let window = shell.window(&now);
     let client = shell.limit_client_later();
+    let get_ctx = shell.tool_context_later();
     read_in(
         shell,
         title,
         Some(name),
-        shell.tool_context_later(),
+        move || {
+            let ctx = get_ctx();
+            if no_ping {
+                ctx.with_no_ping(true)
+            } else {
+                ctx
+            }
+        },
         move |ctx, reporter, cancel| {
             let args = DoctorArgs {
                 target,
@@ -576,7 +584,10 @@ pub fn plan_target_add(shell: &Shell, args: TargetAddArgs) -> Result<PlanView, D
                 .transpose()?,
             region: args.region,
             tier: args.tier,
-            cluster_name: None,
+            cluster_name: args
+                .cluster_name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             server_type: args.server_type,
             force: false, // decision 8: the GUI never overwrites a target
         },
@@ -948,6 +959,7 @@ mod tests {
                 name: "prod".into(),
                 provider: "hetzner-cloud".into(),
                 draft_id: draft,
+                cluster_name: None,
                 ssh_key: None,
                 region: None,
                 tier: None,
@@ -1031,6 +1043,7 @@ mod tests {
                 name: "prod".into(),
                 provider: "hetzner-cloud".into(),
                 draft_id: draft,
+                cluster_name: None,
                 ssh_key: None,
                 region: None,
                 tier: None,
@@ -1309,6 +1322,7 @@ mod tests {
                 name: "lab".into(),
                 provider: "hetzner-cloud".into(),
                 draft_id: draft,
+                cluster_name: None,
                 ssh_key: Some("~/.ssh/work.pub".into()),
                 region: None,
                 tier: None,
@@ -1391,6 +1405,7 @@ mod tests {
                         name: "lab".into(),
                         provider: "hetzner-cloud".into(),
                         draft_id: draft,
+                        cluster_name: None,
                         ssh_key: Some(typed.into()),
                         region: None,
                         tier: None,
@@ -1456,6 +1471,7 @@ mod tests {
                     name: "lab".into(),
                     provider: "hetzner-cloud".into(),
                     draft_id: draft,
+                    cluster_name: None,
                     ssh_key: Some(key.display().to_string()),
                     region: None,
                     tier: None,
@@ -1576,6 +1592,7 @@ mod tests {
             name: "prod".into(),
             provider: "hetzner-cloud".into(),
             draft_id: draft,
+            cluster_name: None,
             ssh_key: None,
             region: None,
             tier: None,
@@ -1700,7 +1717,7 @@ mod tests {
         s.shell.unlock().unwrap();
         let doctor = result_of(ended(
             &s.shell,
-            start_doctor(&s.shell, "prod".into()).unwrap(),
+            start_doctor(&s.shell, "prod".into(), false).unwrap(),
         ));
         assert_eq!(doctor["target"], "prod");
         assert!(doctor["groups"].as_array().is_some_and(|g| !g.is_empty()));
@@ -1746,7 +1763,10 @@ mod tests {
                 })
                 .collect()
         };
-        let events = followed(&s.shell, start_doctor(&s.shell, "prod".into()).unwrap());
+        let events = followed(
+            &s.shell,
+            start_doctor(&s.shell, "prod".into(), false).unwrap(),
+        );
         assert_eq!(
             stages(&events),
             [
@@ -1760,7 +1780,10 @@ mod tests {
             "prod",
             "not the CLI default"
         );
-        let events = followed(&s.shell, start_doctor(&s.shell, "ghost".into()).unwrap());
+        let events = followed(
+            &s.shell,
+            start_doctor(&s.shell, "ghost".into(), false).unwrap(),
+        );
         assert_eq!(
             stages(&events),
             [(1, 2, "Target".into()), (2, 2, "This computer".into())]
@@ -1794,7 +1817,7 @@ mod tests {
         );
         // Doctor runs in an unlocked app only (the gate; a locked one is refused, Task 18).
         s.shell.unlock().unwrap();
-        let started = start_doctor(&s.shell, "prod".into()).unwrap();
+        let started = start_doctor(&s.shell, "prod".into(), false).unwrap();
         assert!(matches!(ended(&s.shell, started), OpEvent::Finished { .. }));
         doctor_finds_a_tool_only_the_learned_path_has();
     }
@@ -1842,7 +1865,7 @@ mod tests {
         s.shell.unlock().unwrap();
         let report = result_of(ended(
             &s.shell,
-            start_doctor(&s.shell, "prod".into()).unwrap(),
+            start_doctor(&s.shell, "prod".into(), false).unwrap(),
         ));
         let row = report["groups"]
             .as_array()
@@ -1884,7 +1907,7 @@ mod tests {
         {
             let shell = s.shell.clone();
             std::thread::spawn(move || {
-                let _ = started_tx.send(start_doctor(&shell, "prod".into()));
+                let _ = started_tx.send(start_doctor(&shell, "prod".into(), false));
             });
         }
         let answered = started.recv_timeout(Duration::from_secs(10));
@@ -2003,7 +2026,10 @@ mod tests {
         shell
             .unlock_with_password(Zeroizing::new(store.recovery_key().expose().into()))
             .unwrap();
-        let report = result_of(ended(&shell, start_doctor(&shell, "prod".into()).unwrap()));
+        let report = result_of(ended(
+            &shell,
+            start_doctor(&shell, "prod".into(), false).unwrap(),
+        ));
         let checks: Vec<&Value> = report["groups"]
             .as_array()
             .unwrap()
@@ -2121,8 +2147,20 @@ mod tests {
         );
         assert!(!shell.lock.is_locked());
         locked_store(&root, &[("prod", None)]);
-        let e = start_doctor(&shell, "prod".into()).unwrap_err();
+        let e = start_doctor(&shell, "prod".into(), false).unwrap_err();
         assert!(matches!(e, DesktopError::Locked), "{e:?}");
+    }
+
+    #[test]
+    fn start_doctor_with_no_ping_runs_and_records_skip_option() {
+        let s = store(&["prod"], Some("prod"));
+        s.shell.unlock().unwrap();
+        let report = result_of(ended(
+            &s.shell,
+            start_doctor(&s.shell, "prod".into(), true).unwrap(),
+        ));
+        assert_eq!(report["target"], "prod");
+        assert!(report["groups"].as_array().is_some_and(|g| !g.is_empty()));
     }
 }
 

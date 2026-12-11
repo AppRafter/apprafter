@@ -35,6 +35,7 @@ const ADD_ARGS: TargetAddArgs = {
   region: 'nbg1',
   tier: 'solo',
   serverType: 'cx22',
+  clusterName: null,
 };
 
 let calls: { cmd: string; args: unknown }[];
@@ -626,6 +627,7 @@ describe('each function sends its command with camelCase arguments', () => {
           target: 'prod-eu',
           domain: 'apps.example.com',
           cert: 'origin-tls',
+          addedBy: null,
         }),
       'op_start_domain_add_prepare',
       {
@@ -633,6 +635,7 @@ describe('each function sends its command with camelCase arguments', () => {
           target: 'prod-eu',
           domain: 'apps.example.com',
           cert: 'origin-tls',
+          addedBy: null,
         },
       },
     ],
@@ -1160,6 +1163,7 @@ describe('each function sends its command with camelCase arguments', () => {
         api.opStartLifecycleOpenArgocd({
           target: 'prod-eu',
           allProjects: false,
+          project: null,
           localPort: null,
           openBrowser: false,
           copyCredentials: null,
@@ -1169,6 +1173,7 @@ describe('each function sends its command with camelCase arguments', () => {
         args: {
           target: 'prod-eu',
           allProjects: false,
+          project: null,
           localPort: null,
           openBrowser: false,
           copyCredentials: null,
@@ -1357,4 +1362,17 @@ test('uiErrorOf reads an IpcError, a UiError, an Error or anything else as a UiE
   expect(api.uiErrorOf(locked)).toBe(locked);
   expect(api.uiErrorOf(new Error('boom'))).toEqual(bare('boom'));
   expect(api.uiErrorOf('refused')).toEqual(bare('refused'));
+});
+
+test('optional doctor noPing and data namespace parameters serialize only when provided', async () => {
+  await api.opStartDoctor('prod-eu', true);
+  await api.dataDbList('prod-eu', 11, 'shop');
+  await api.dataDbList('prod-eu', 12, '   ');
+  await api.dataVolumeList('prod-eu', 13, 'media');
+  expect(calls).toEqual([
+    { cmd: 'op_start_doctor', args: { target: 'prod-eu', noPing: true } },
+    { cmd: 'data_db_list', args: { target: 'prod-eu', readId: 11, namespace: 'shop' } },
+    { cmd: 'data_db_list', args: { target: 'prod-eu', readId: 12 } },
+    { cmd: 'data_volume_list', args: { target: 'prod-eu', readId: 13, namespace: 'media' } },
+  ]);
 });

@@ -495,8 +495,9 @@ export const opStartMachineCatalogue = (source: CatalogueSourceArg) =>
   call<OpId>('op_start_machine_catalogue', { source });
 export const opStartRegionLatencies = (regions: readonly string[]) =>
   call<OpId>('op_start_region_latencies', { regions });
-/** Doctor on the target called `target`. */
-export const opStartDoctor = (target: string) => call<OpId>('op_start_doctor', { target });
+/** Doctor on the target called `target` (`noPing` maps to `--no-ping`). */
+export const opStartDoctor = (target: string, noPing?: boolean) =>
+  call<OpId>('op_start_doctor', noPing ? { target, noPing: true } : { target });
 /** whoami with a ping of the CLI default's stored token. */
 export const opStartWhoami = () => call<OpId>('op_start_whoami');
 /** Plan adding a target with a verified token's draft (bounded); the plan takes the draft. */
@@ -667,15 +668,25 @@ export const migrationPlans = (target: string, readId: ReadId) =>
  */
 export const migrationPlan = (target: string, namespace: string, name: string, readId: ReadId) =>
   call<LiveRead<NamedPlan>>('migration_plan', { target, namespace, name, readId });
-/** List all SharedDatabases across all namespaces on the named target (D.8a, WI-1194). */
-export const dataDbList = (target: string, readId: ReadId) =>
-  call<LiveRead<SharedDatabaseRow[]>>('data_db_list', { target, readId });
+/** List SharedDatabases on the named target (all namespaces unless `namespace` is provided). */
+export const dataDbList = (target: string, readId: ReadId, namespace?: string | null) => {
+  const ns = namespace?.trim();
+  return call<LiveRead<SharedDatabaseRow[]>>(
+    'data_db_list',
+    ns ? { target, readId, namespace: ns } : { target, readId },
+  );
+};
 /** Read one SharedDatabase's full status by exact namespace + name (D.8a, WI-1194). */
 export const dataDbStatus = (target: string, namespace: string, name: string, readId: ReadId) =>
   call<LiveRead<NamedSharedDatabase>>('data_db_status', { target, namespace, name, readId });
-/** List all SharedVolumes across all namespaces on the named target (D.8b, WI-1195). */
-export const dataVolumeList = (target: string, readId: ReadId) =>
-  call<LiveRead<SharedVolumeRow[]>>('data_volume_list', { target, readId });
+/** List SharedVolumes on the named target (all namespaces unless `namespace` is provided). */
+export const dataVolumeList = (target: string, readId: ReadId, namespace?: string | null) => {
+  const ns = namespace?.trim();
+  return call<LiveRead<SharedVolumeRow[]>>(
+    'data_volume_list',
+    ns ? { target, readId, namespace: ns } : { target, readId },
+  );
+};
 /** Read one SharedVolume's full status by exact namespace + name (D.8b, WI-1195). */
 export const dataVolumeStatus = (target: string, namespace: string, name: string, readId: ReadId) =>
   call<LiveRead<NamedSharedVolume>>('data_volume_status', { target, namespace, name, readId });

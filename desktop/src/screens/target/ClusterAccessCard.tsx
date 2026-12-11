@@ -19,6 +19,7 @@ import type { OpenReady } from '../../ipc/generated/OpenReady';
 
 export interface ArgocdTunnelState {
   readonly allProjects: boolean;
+  readonly project?: string | null;
   readonly ready: OpenReady | null;
 }
 
@@ -37,9 +38,17 @@ export interface ClusterAccessCardProps {
   readonly onStopArgocd: () => void;
 }
 
-export function buildArgocdLocalUrl(localPort: number, allProjects: boolean): string {
+export function buildArgocdLocalUrl(
+  localPort: number,
+  allProjects: boolean,
+  project?: string | null,
+): string {
   const base = `https://localhost:${localPort}`;
-  return allProjects ? base : `${base}/applications?proj=apps,default`;
+  if (allProjects) return base;
+  const trimmed = project?.trim();
+  return trimmed
+    ? `${base}/applications?proj=${trimmed}`
+    : `${base}/applications?proj=apps,default`;
 }
 
 export function ClusterAccessCard({
@@ -71,7 +80,9 @@ export function ClusterAccessCard({
       : 'Username `admin`. Fetches argocd-initial-admin-secret and seals it in encrypted cache.');
 
   const tunnelUrl =
-    tunnel?.ready != null ? buildArgocdLocalUrl(tunnel.ready.localPort, tunnel.allProjects) : null;
+    tunnel?.ready != null
+      ? buildArgocdLocalUrl(tunnel.ready.localPort, tunnel.allProjects, tunnel.project)
+      : null;
 
   return (
     <Card title="Cluster access">

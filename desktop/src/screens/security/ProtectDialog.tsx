@@ -19,6 +19,7 @@ import { Button } from '../../components/Button';
 import { ErrorPanel } from '../../components/ErrorPanel';
 import { PasswordField } from '../../components/PasswordField';
 import { PlanChanges } from '../../components/PlanChanges';
+import { TextField } from '../../components/TextField';
 import { useToast } from '../../components/Toast';
 import { Wizard } from '../../components/Wizard';
 import * as api from '../../ipc/api';
@@ -69,7 +70,7 @@ export interface ProtectDialogProps {
   /** An earlier Protect stopped before it wrote the vault: its recovery key is void (G13). */
   readonly restart: boolean;
   /** `op_plan_lock_on`: the plan, and the recovery key to show once. */
-  readonly plan: (password: string) => Promise<LockOnPlan>;
+  readonly plan: (password: string, timeoutMinutes?: number | null) => Promise<LockOnPlan>;
   /**
    * `op_recovery_key_saved`: Rust takes its copy off the clipboard, if it is still there, and
    * copies the key no more (O12, critic B finding 3).
@@ -115,6 +116,7 @@ export function ProtectDialog(p: ProtectDialogProps) {
   const [saved, setSaved] = useState(false);
   const [password, setPassword] = useState('');
   const [repeat, setRepeat] = useState('');
+  const [timeoutDraft, setTimeoutDraft] = useState('');
   const [typed, setTyped] = useState('');
   const [line, setLine] = useState<string | null>(null);
   const [failure, showFailure] = useShownFailure();
@@ -177,9 +179,21 @@ export function ProtectDialog(p: ProtectDialogProps) {
     }
   };
 
+  const parseTimeoutMinutes = (): number | null | 'invalid' => {
+    const trimmed = timeoutDraft.trim();
+    if (trimmed === '') return null;
+    if (!/^\d+$/.test(trimmed)) return 'invalid';
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : 'invalid';
+  };
+
   const next = async () => {
     said();
     if (step === 0) {
+      if (parseTimeoutMinutes() === 'invalid') {
+        setLine('CLI unlock window must be a positive whole number of minutes, or left blank.');
+        return;
+      }
       setStep(1);
       return;
     }
@@ -206,8 +220,11 @@ export function ProtectDialog(p: ProtectDialogProps) {
         return;
       }
       setBusy(true);
+      const parsedTimeout = parseTimeoutMinutes();
       try {
-        const got = await p.plan(password);
+        const got = await (parsedTimeout === null || parsedTimeout === 'invalid'
+          ? p.plan(password)
+          : p.plan(password, parsedTimeout));
         holdPlan(scope, got.plan.opId);
         setHeld(got);
         setPassword('');
@@ -253,6 +270,41 @@ export function ProtectDialog(p: ProtectDialogProps) {
       {p.restart && <p data-tone="warn">{RESTART_NOTE}</p>}
       <p>{AGENT_NOTE}</p>
       <p>{AT_REST}</p>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 }}>
+        <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--fg-muted)' }}>
+          CLI unlock window (--timeout, minutes)
+        </span>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+          {[
+            { label: 'Default', value: '' },
+            { label: '5m', value: '5' },
+            { label: '30m', value: '30' },
+            { label: '60m', value: '60' },
+          ].map((preset) => (
+            <Button
+              key={preset.label}
+              size={26}
+              variant={timeoutDraft.trim() === preset.value ? 'primary' : 'secondary'}
+              onClick={() => {
+                setTimeoutDraft(preset.value);
+                said();
+              }}
+            >
+              {preset.label}
+            </Button>
+          ))}
+        </div>
+        <TextField
+          label="Custom CLI unlock minutes (optional)"
+          value={timeoutDraft}
+          onChange={(value) => {
+            setTimeoutDraft(value);
+            said();
+          }}
+          placeholder="Default (blank)"
+          hint="Controls how long `apprafter unlock` stays valid for CLI sessions."
+        />
+      </div>
     </>,
     <>
       <PasswordField

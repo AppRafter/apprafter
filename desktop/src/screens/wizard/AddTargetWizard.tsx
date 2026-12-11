@@ -506,6 +506,13 @@ export function AddTargetWizard({ onClose }: { onClose: () => void }) {
         hint={nameHint}
         onChange={(value) => dispatch({ type: 'name', value })}
       />
+      <TextField
+        label="Cluster name (optional, --cluster-name)"
+        value={state.clusterName}
+        placeholder={state.name.trim() || 'prod-us'}
+        hint="Optional provider/kubeconfig cluster label; defaults to the target name."
+        onChange={(value) => dispatch({ type: 'clusterName', value })}
+      />
       {targets.isError && (
         <>
           <p className="wizard-notice" role="note">

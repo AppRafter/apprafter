@@ -44,7 +44,7 @@ export function LockFlow({ action, onClose }: LockFlowProps) {
       <ProtectDialog
         store={store}
         restart={action === 'finish'}
-        plan={(password) => api.opPlanLockOn(password, null)}
+        plan={(password, timeoutMinutes) => api.opPlanLockOn(password, timeoutMinutes ?? null)}
         keySaved={api.opRecoveryKeySaved}
         confirmKey={api.opConfirmRecoveryKey}
         copyKey={api.copyRecoveryKey}

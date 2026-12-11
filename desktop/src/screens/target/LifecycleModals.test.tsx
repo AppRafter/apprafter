@@ -4,7 +4,7 @@
 // ClusterAccessCard (kubeconfig/argocd-password concealed copy, LostAgeKey replace, tunnel stop),
 // LifecycleModals (up, apply, cluster-bootstrap, import, destroy with typed target confirmation),
 // NodePrepModal, and ThisComputerRow login unavailable indicator.
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { clearMocks } from '@tauri-apps/api/mocks';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
@@ -23,6 +23,7 @@ import { appInfo } from '../../test/fixtures';
 import { renderScreen } from '../../test/screens';
 import { settleIpc } from '../../test/settle';
 import { NodePrepModal } from '../nodes/NodePrepModal';
+import { LifecycleModalHost } from './LifecycleModals';
 import { TargetScreen } from './TargetScreen';
 
 beforeEach(async () => {
@@ -249,5 +250,37 @@ describe('D.12 lifecycle & access UI', () => {
         'Managed login (apprafter login) is not implemented yet in this self-hosted build.',
       ),
     ).toBeDefined();
+  });
+
+  test('OpenArgocdModal forwards custom project filter and builds matching local URL', async () => {
+    const user = userEvent.setup();
+    const { buildArgocdLocalUrl } = await import('./ClusterAccessCard');
+    expect(buildArgocdLocalUrl(8080, false, 'platform')).toBe(
+      'https://localhost:8080/applications?proj=platform',
+    );
+    expect(buildArgocdLocalUrl(8080, true, 'platform')).toBe('https://localhost:8080');
+
+    let capturedProject: string | null = null;
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <PlatformContext value={appInfo()}>
+          <LifecycleModalHost
+            target="prod-eu"
+            defaultServerType={null}
+            modal={{ kind: 'open-argocd' }}
+            onClose={mock()}
+            onMutated={mock()}
+            onFailed={mock()}
+            onReplaceLostKey={mock()}
+            onTunnelStarted={(_opId, _allProjects, _copied, project) => {
+              capturedProject = project ?? null;
+            }}
+          />
+        </PlatformContext>
+      </QueryClientProvider>,
+    );
+    await user.click(screen.getByRole('button', { name: 'platform' }));
+    await user.click(screen.getByRole('button', { name: 'Start tunnel' }));
+    await waitFor(() => expect(capturedProject).toBe('platform'));
   });
 });

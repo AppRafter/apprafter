@@ -132,4 +132,21 @@ describe('VolumesTab flows (D.8b)', () => {
     await user.click(await screen.findByRole('button', { name: 'Done' }));
     expect(screen.queryByText('scratch-vol') === null).toBe(true);
   });
+
+  test('scopes SharedVolumes list read by server namespace when applied', async () => {
+    const user = userEvent.setup();
+    mountDataHost('prod-eu');
+    await act(async () => {
+      await emit(WINDOW_VISIBILITY, { visible: true, minimized: null } satisfies WindowVisibility);
+    });
+    await user.click(screen.getByRole('tab', { name: /Shared volumes/ }));
+    await screen.findByText('uploads');
+
+    await user.type(screen.getByLabelText('Scope read to namespace'), 'missing-ns');
+    await user.click(screen.getByRole('button', { name: 'Apply' }));
+    expect(await screen.findByText('No shared volumes')).toBeDefined();
+
+    await user.click(screen.getByRole('button', { name: 'All namespaces' }));
+    expect(await screen.findByText('uploads')).toBeDefined();
+  });
 });

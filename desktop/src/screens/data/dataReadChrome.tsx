@@ -330,6 +330,61 @@ export function DataPageFrame({
   );
 }
 
+export function DataNamespaceScopeBar({
+  namespace,
+  onChangeNamespace,
+}: {
+  readonly namespace: string | null;
+  readonly onChangeNamespace: (ns: string | null) => void;
+}): ReactNode {
+  const [draft, setDraft] = useState(namespace ?? '');
+  const inputId = useId();
+  const apply = () => {
+    const trimmed = draft.trim();
+    onChangeNamespace(trimmed === '' ? null : trimmed);
+  };
+  return (
+    <form
+      className="data-toolbar"
+      onSubmit={(e) => {
+        e.preventDefault();
+        apply();
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <label htmlFor={inputId} className="read-tab-preview-polling">
+          Server namespace scope (--namespace)
+        </label>
+        <input
+          id={inputId}
+          type="text"
+          className="data-search-input"
+          style={{ width: 180, paddingLeft: 10 }}
+          placeholder="All namespaces"
+          aria-label="Scope read to namespace"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+        />
+        <Button size={26} type="submit">
+          Apply
+        </Button>
+        {namespace !== null && (
+          <Button
+            size={26}
+            variant="ghost"
+            onClick={() => {
+              setDraft('');
+              onChangeNamespace(null);
+            }}
+          >
+            All namespaces
+          </Button>
+        )}
+      </div>
+    </form>
+  );
+}
+
 export function DataReadGate<T>({
   read,
   target,

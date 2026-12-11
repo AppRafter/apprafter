@@ -257,11 +257,11 @@ impl Dispatcher for Scripted {
                     .clone();
                 Ok(ReadAnswer::Plan(answer?))
             }
-            ReadKind::DataDbList => Ok(ReadAnswer::DataDbList(Vec::new())),
+            ReadKind::DataDbList { .. } => Ok(ReadAnswer::DataDbList(Vec::new())),
             ReadKind::DataDbStatus { .. } => Ok(ReadAnswer::DataDbStatus(
                 apprafter_core::data::db::NamedSharedDatabase::Missing,
             )),
-            ReadKind::DataVolumeList => Ok(ReadAnswer::DataVolumeList(Vec::new())),
+            ReadKind::DataVolumeList { .. } => Ok(ReadAnswer::DataVolumeList(Vec::new())),
             ReadKind::DataVolumeStatus { .. } => Ok(ReadAnswer::DataVolumeStatus(
                 apprafter_core::data::volume::NamedSharedVolume::Missing,
             )),

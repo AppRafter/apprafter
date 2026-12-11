@@ -6,6 +6,7 @@ import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import * as api from '../../ipc/api';
 import { uiErrorOf } from '../../ipc/api';
+import type { DomainAddForm } from '../../ipc/generated/DomainAddForm';
 import { WINDOW_VISIBILITY } from '../../ipc/generated/events';
 import type { ReadId } from '../../ipc/generated/ReadId';
 import type { WindowVisibility } from '../../ipc/generated/WindowVisibility';
@@ -207,6 +208,35 @@ describe('NetworkingScreenHost (D.9 / WI-1200)', () => {
     );
     await waitFor(() => {
       expect(screen.getByRole('button', { name: 'strict' }).hasAttribute('disabled')).toBe(true);
+    });
+  });
+
+  test('AddDomainModal passes optional addedBy (--added-by) when entered', async () => {
+    const user = userEvent.setup();
+    const calls: DomainAddForm[] = [];
+    const { AddDomainModal } = await import('./NetworkingModals');
+    renderScreen(
+      <AddDomainModal
+        target="prod-eu"
+        certs={[]}
+        prepare={async (form) => {
+          calls.push(form);
+          return api.opStartDomainAddPrepare(form);
+        }}
+        onDone={() => undefined}
+        onClose={() => undefined}
+      />,
+    );
+    await user.type(screen.getByLabelText('Apex domain'), 'shop.example.com');
+    await user.type(screen.getByLabelText('Imported TLS certificate name'), 'origin-tls');
+    await user.type(screen.getByLabelText('Added by (optional, --added-by)'), 'ci-bot');
+    await user.click(screen.getByRole('button', { name: 'Review domain' }));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0]).toEqual({
+      target: 'prod-eu',
+      domain: 'shop.example.com',
+      cert: 'origin-tls',
+      addedBy: 'ci-bot',
     });
   });
 });

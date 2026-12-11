@@ -226,6 +226,8 @@ pub enum LifecycleArgocdCredsOutcome {
 pub struct LifecycleOpenArgocdForm {
     pub target: String,
     pub all_projects: bool,
+    #[serde(default)]
+    pub project: Option<String>,
     pub local_port: Option<u16>,
     pub open_browser: bool,
     pub copy_credentials: Option<bool>,

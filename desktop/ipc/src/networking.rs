@@ -21,6 +21,8 @@ pub struct DomainAddForm {
     pub target: String,
     pub domain: String,
     pub cert: String,
+    #[serde(default)]
+    pub added_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -163,11 +165,20 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(add.domain, "apps.example.com");
+        assert_eq!(add.added_by, None);
+        let add_with_actor: DomainAddForm = serde_json::from_value(json!({
+            "target": "prod",
+            "domain": "apps.example.com",
+            "cert": "wildcard-tls",
+            "addedBy": "ci-bot"
+        }))
+        .unwrap();
+        assert_eq!(add_with_actor.added_by.as_deref(), Some("ci-bot"));
         assert!(serde_json::from_value::<DomainAddForm>(json!({
             "target": "prod",
             "domain": "apps.example.com",
             "cert": "wildcard-tls",
-            "addedBy": "spoof"
+            "unknownField": "spoof"
         }))
         .is_err());
 

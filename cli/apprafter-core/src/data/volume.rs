@@ -324,10 +324,24 @@ fn parse_detail(
 
 /// List every `SharedVolume` across all namespaces with active claim bindings.
 pub fn list_with(kube: &dyn Kube, cancel: &CancellationToken) -> CoreResult<Vec<SharedVolumeRow>> {
+    list_in_namespace_with(kube, None, cancel)
+}
+
+/// List `SharedVolume` resources in one namespace (when `namespace` is non-empty) or all
+/// namespaces (`None`), with active claim bindings fetched under the same scope.
+pub fn list_in_namespace_with(
+    kube: &dyn Kube,
+    namespace: Option<&str>,
+    cancel: &CancellationToken,
+) -> CoreResult<Vec<SharedVolumeRow>> {
+    let scope = match namespace.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ns) => KubeScope::Namespace(ns),
+        None => KubeScope::AllNamespaces,
+    };
     let q = KubeGet {
         resource: RESOURCE,
         name: None,
-        scope: KubeScope::AllNamespaces,
+        scope,
     };
     let listed = kube.get(&q, cancel)?;
     let items = listed
@@ -336,7 +350,7 @@ pub fn list_with(kube: &dyn Kube, cancel: &CancellationToken) -> CoreResult<Vec<
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let claims = list_resource_claims(kube, KubeScope::AllNamespaces, cancel);
+    let claims = list_resource_claims(kube, scope, cancel);
     let matched_per_vol: Vec<Option<Vec<&Value>>> = items
         .iter()
         .map(|sv| {
@@ -745,6 +759,14 @@ impl ClusterAccess {
         list_with(self.kube(), cancel)
     }
 
+    pub fn data_volume_list_in_namespace(
+        &self,
+        namespace: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> CoreResult<Vec<SharedVolumeRow>> {
+        list_in_namespace_with(self.kube(), namespace, cancel)
+    }
+
     pub fn data_volume_status(
         &self,
         namespace: &str,
@@ -856,6 +878,36 @@ mod tests {
             rows[0].bound_apps.as_deref(),
             Some(&["cms-uploads".to_string()][..])
         );
+    }
+
+    #[test]
+    fn list_in_namespace_with_scopes_queries_to_namespace() {
+        let vol = json!({
+            "metadata": { "namespace": "media", "name": "uploads", "uid": "v-1", "resourceVersion": "9" },
+            "spec": { "size": "20Gi" },
+            "status": { "ready": true, "refCount": 0 }
+        });
+        let kube = FakeKube::new()
+            .on_get(
+                &KubeGet {
+                    resource: RESOURCE,
+                    name: None,
+                    scope: KubeScope::Namespace("media"),
+                },
+                FakeReply::Out(json!({ "items": [vol] }).to_string()),
+            )
+            .on_get(
+                &KubeGet {
+                    resource: "resourceclaim.apprafter.io",
+                    name: None,
+                    scope: KubeScope::Namespace("media"),
+                },
+                FakeReply::Out(json!({ "items": [] }).to_string()),
+            );
+        let rows = list_in_namespace_with(&kube, Some("media"), &CancellationToken::new()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].namespace, "media");
+        assert_eq!(rows[0].bound_apps, Some(Vec::new()));
     }
 
     #[test]

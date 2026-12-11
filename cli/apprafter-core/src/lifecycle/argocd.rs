@@ -52,14 +52,26 @@ pub enum ArgocdOpenOutcome {
     Exited { local_port: u16, code: Option<i32> },
 }
 
-/// Pure URL builder matching `apprafter open argocd` (`--all-projects` omits `?proj=apps,default`).
-pub fn build_argocd_url(local_port: u16, all_projects: bool) -> String {
+/// Pure URL builder matching `apprafter open argocd` (`--all-projects` omits `?proj=apps,default`,
+/// while `--project <name>` overrides the default `apps,default` filter).
+pub fn build_argocd_url_with_project(
+    local_port: u16,
+    all_projects: bool,
+    project: Option<&str>,
+) -> String {
     let base = format!("https://localhost:{local_port}");
     if all_projects {
         base
+    } else if let Some(proj) = project.map(str::trim).filter(|s| !s.is_empty()) {
+        format!("{base}/applications?proj={proj}")
     } else {
         format!("{base}/applications?proj=apps,default")
     }
+}
+
+/// Pure URL builder matching `apprafter open argocd` (`--all-projects` omits `?proj=apps,default`).
+pub fn build_argocd_url(local_port: u16, all_projects: bool) -> String {
+    build_argocd_url_with_project(local_port, all_projects, None)
 }
 
 /// Fetch or read cached Argo CD `admin` password, sealing into `state.json` under `StoreLock`.
@@ -217,6 +229,18 @@ mod tests {
             "https://localhost:8080/applications?proj=apps,default"
         );
         assert_eq!(build_argocd_url(8443, true), "https://localhost:8443");
+        assert_eq!(
+            build_argocd_url_with_project(8080, false, Some("platform")),
+            "https://localhost:8080/applications?proj=platform"
+        );
+        assert_eq!(
+            build_argocd_url_with_project(8080, true, Some("platform")),
+            "https://localhost:8080"
+        );
+        assert_eq!(
+            build_argocd_url_with_project(8080, false, Some("  ")),
+            "https://localhost:8080/applications?proj=apps,default"
+        );
     }
 
     #[test]

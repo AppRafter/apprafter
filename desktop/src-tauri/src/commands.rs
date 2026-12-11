@@ -407,8 +407,15 @@ pub async fn op_start_region_latencies(
 
 /// Run doctor on the target called `target`.
 #[tauri::command]
-pub async fn op_start_doctor(shell: ShellState<'_>, target: String) -> Result<OpId, UiError> {
-    on_shell(&shell, move |shell| target_ops::start_doctor(shell, target)).await
+pub async fn op_start_doctor(
+    shell: ShellState<'_>,
+    target: String,
+    no_ping: Option<bool>,
+) -> Result<OpId, UiError> {
+    on_shell(&shell, move |shell| {
+        target_ops::start_doctor(shell, target, no_ping.unwrap_or(false))
+    })
+    .await
 }
 
 /// whoami with a ping of the CLI default's stored token.
@@ -729,15 +736,16 @@ pub async fn migration_plan(
     .await
 }
 
-/// All SharedDatabases on the named target across every namespace (D.8a, WI-1194).
+/// SharedDatabases on the named target (across every namespace unless `namespace` is provided).
 #[tauri::command]
 pub async fn data_db_list(
     shell: ShellState<'_>,
     target: String,
     read_id: ReadId,
+    namespace: Option<String>,
 ) -> Result<LiveRead<Vec<SharedDatabaseRow>>, UiError> {
     on_shell_ui(&shell, move |shell| {
-        read_commands::data_db_list(shell, target, read_id)
+        read_commands::data_db_list(shell, target, read_id, namespace)
     })
     .await
 }
@@ -757,15 +765,16 @@ pub async fn data_db_status(
     .await
 }
 
-/// All SharedVolumes on the named target across every namespace (D.8b, WI-1195).
+/// SharedVolumes on the named target (across every namespace unless `namespace` is provided).
 #[tauri::command]
 pub async fn data_volume_list(
     shell: ShellState<'_>,
     target: String,
     read_id: ReadId,
+    namespace: Option<String>,
 ) -> Result<LiveRead<Vec<SharedVolumeRow>>, UiError> {
     on_shell_ui(&shell, move |shell| {
-        read_commands::data_volume_list(shell, target, read_id)
+        read_commands::data_volume_list(shell, target, read_id, namespace)
     })
     .await
 }

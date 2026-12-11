@@ -253,6 +253,7 @@ test('add takes the draft when planning succeeds; a second plan with it is DRAFT
     region: 'nbg1',
     tier: 'solo',
     serverType: 'cx22',
+    clusterName: null,
   };
   // A refused plan takes nothing: the corrected form uses the same draft.
   const taken = await refusalOf(api.opPlanTargetAdd({ ...args, name: 'staging' }));
@@ -279,6 +280,7 @@ test('add with an SSH key: an unreadable one is refused and keeps the draft; a f
     region: null,
     tier: null,
     serverType: null,
+    clusterName: null,
   };
   const unreadable = await refusalOf(api.opPlanTargetAdd(args));
   expect(unreadable.code).toBe(CORE_ERROR_CODES.TARGET_SSH_KEY_UNREADABLE);
@@ -443,6 +445,7 @@ test('a relative key path is refused by the lookup and both plans, and the draft
         region: null,
         tier: null,
         serverType: null,
+        clusterName: null,
       }),
     );
   }
@@ -457,6 +460,7 @@ test('a relative key path is refused by the lookup and both plans, and the draft
     region: null,
     tier: null,
     serverType: null,
+    clusterName: null,
   });
   expect(view.class).toBe('bounded');
 });

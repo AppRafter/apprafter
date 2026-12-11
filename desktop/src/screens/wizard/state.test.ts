@@ -88,8 +88,17 @@ describe('addArgs and the toast', () => {
       region: 'nbg1',
       tier: 'solo',
       serverType: 'cx22',
+      clusterName: null,
     });
     expect(Object.keys(args ?? {})).not.toContain('token');
+
+    const withCluster = run([
+      { type: 'verified', draft: 7 },
+      { type: 'catalogue', catalogue: catalogue() },
+      { type: 'name', value: 'lab' },
+      { type: 'clusterName', value: '  custom-cluster  ' },
+    ]);
+    expect(addArgs(withCluster, null)?.clusterName).toBe('custom-cluster');
   });
 
   test('the toast says when the CLI default moved', () => {

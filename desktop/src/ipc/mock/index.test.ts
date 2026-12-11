@@ -73,6 +73,7 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
         region: 'nbg1',
         tier: 'solo',
         serverType: 'cx22',
+        clusterName: null,
       }),
     op_plan_target_renew: () =>
       api.opPlanTargetRenew('prod-eu', 'k'.repeat(HETZNER_TOKEN_LEN), null),
@@ -258,6 +259,7 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
         target: 'prod-eu',
         domain: 'stage.example.com',
         cert: 'origin-tls',
+        addedBy: null,
       }),
     op_start_domain_remove_prepare: () =>
       api.opStartDomainRemovePrepare({
@@ -413,6 +415,7 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
       api.opStartLifecycleOpenArgocd({
         target: 'prod-eu',
         allProjects: false,
+        project: null,
         localPort: 9443,
         openBrowser: false,
         copyCredentials: false,

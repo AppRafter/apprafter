@@ -28,11 +28,17 @@ export interface DataReadShared {
 }
 
 export interface DataDbListReadOptions extends DataReadShared {
-  readonly dataDbList: (target: string, readId: ReadId) => Promise<LiveRead<SharedDatabaseRow[]>>;
+  readonly namespace?: string | null;
+  readonly dataDbList: (
+    target: string,
+    readId: ReadId,
+    namespace?: string | null,
+  ) => Promise<LiveRead<SharedDatabaseRow[]>>;
 }
 
 export function useDataDbListRead({
   target,
+  namespace,
   dataDbList,
   nextReadId,
   readCancel,
@@ -42,18 +48,21 @@ export function useDataDbListRead({
   visibility,
   pauseHidden,
 }: DataDbListReadOptions): UseQueryResult<LiveRead<SharedDatabaseRow[]>> {
+  const scopeNs = namespace?.trim() || null;
   const host = useMemo<LiveReadHost<SharedDatabaseRow[]>>(
     () => ({
       nextReadId,
-      read: (readTarget, id) => dataDbList(readTarget, id),
+      read: (readTarget, id) => dataDbList(readTarget, id, scopeNs),
       readCancel: (id) => readCancel(id),
       onCancelError,
     }),
-    [dataDbList, nextReadId, readCancel, onCancelError],
+    [dataDbList, scopeNs, nextReadId, readCancel, onCancelError],
   );
+  const identity = useMemo(() => (scopeNs === null ? undefined : ([scopeNs] as const)), [scopeNs]);
   return useD5LiveRead<SharedDatabaseRow[]>({
     target,
     kind: 'data-db',
+    ...(identity === undefined ? {} : { identity }),
     host,
     refresh,
     live,
@@ -109,11 +118,17 @@ export function useDataDbStatusRead({
 }
 
 export interface DataVolumeListReadOptions extends DataReadShared {
-  readonly dataVolumeList: (target: string, readId: ReadId) => Promise<LiveRead<SharedVolumeRow[]>>;
+  readonly namespace?: string | null;
+  readonly dataVolumeList: (
+    target: string,
+    readId: ReadId,
+    namespace?: string | null,
+  ) => Promise<LiveRead<SharedVolumeRow[]>>;
 }
 
 export function useDataVolumeListRead({
   target,
+  namespace,
   dataVolumeList,
   nextReadId,
   readCancel,
@@ -123,18 +138,21 @@ export function useDataVolumeListRead({
   visibility,
   pauseHidden,
 }: DataVolumeListReadOptions): UseQueryResult<LiveRead<SharedVolumeRow[]>> {
+  const scopeNs = namespace?.trim() || null;
   const host = useMemo<LiveReadHost<SharedVolumeRow[]>>(
     () => ({
       nextReadId,
-      read: (readTarget, id) => dataVolumeList(readTarget, id),
+      read: (readTarget, id) => dataVolumeList(readTarget, id, scopeNs),
       readCancel: (id) => readCancel(id),
       onCancelError,
     }),
-    [dataVolumeList, nextReadId, readCancel, onCancelError],
+    [dataVolumeList, scopeNs, nextReadId, readCancel, onCancelError],
   );
+  const identity = useMemo(() => (scopeNs === null ? undefined : ([scopeNs] as const)), [scopeNs]);
   return useD5LiveRead<SharedVolumeRow[]>({
     target,
     kind: 'data-volume',
+    ...(identity === undefined ? {} : { identity }),
     host,
     refresh,
     live,

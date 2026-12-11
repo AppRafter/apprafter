@@ -494,18 +494,32 @@ fn reached_envelope<T>(
     }
 }
 
-/// All SharedDatabases visible on the named target across every namespace (D.8a, WI-1194).
+fn norm_optional_ns(namespace: Option<String>) -> Option<String> {
+    namespace
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// SharedDatabases visible on the named target (across every namespace unless `namespace` is set).
 pub(crate) fn data_db_list(
     shell: &Shell,
     target: String,
     read_id: ReadId,
+    namespace: Option<String>,
 ) -> Result<LiveRead<Vec<SharedDatabaseRow>>, UiError> {
-    live_read(shell, &target, ReadKind::DataDbList, read_id, |ans, at| {
-        reached_envelope(ans, at, |a| match a {
-            ReadAnswer::DataDbList(rows) => Some(rows),
-            _ => None,
-        })
-    })
+    let namespace = norm_optional_ns(namespace);
+    live_read(
+        shell,
+        &target,
+        ReadKind::DataDbList { namespace },
+        read_id,
+        |ans, at| {
+            reached_envelope(ans, at, |a| match a {
+                ReadAnswer::DataDbList(rows) => Some(rows),
+                _ => None,
+            })
+        },
+    )
 }
 
 /// One exact SharedDatabase's read-only status by namespace + name (D.8a, WI-1194).
@@ -530,16 +544,18 @@ pub(crate) fn data_db_status(
     )
 }
 
-/// All SharedVolumes visible on the named target across every namespace (D.8b, WI-1195).
+/// SharedVolumes visible on the named target (across every namespace unless `namespace` is set).
 pub(crate) fn data_volume_list(
     shell: &Shell,
     target: String,
     read_id: ReadId,
+    namespace: Option<String>,
 ) -> Result<LiveRead<Vec<SharedVolumeRow>>, UiError> {
+    let namespace = norm_optional_ns(namespace);
     live_read(
         shell,
         &target,
-        ReadKind::DataVolumeList,
+        ReadKind::DataVolumeList { namespace },
         read_id,
         |ans, at| {
             reached_envelope(ans, at, |a| match a {

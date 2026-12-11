@@ -51,6 +51,7 @@ import type { AppNavigationTarget } from '../apps/AppsScreenHost';
 import { plainError } from '../apps/add/words';
 import { BoundClaimsList } from './BoundClaimsList';
 import {
+  DataNamespaceScopeBar,
   DataPageFrame,
   DataReadGate,
   type DataSectionFacts,
@@ -133,6 +134,7 @@ export function VolumesTab({
 }: VolumesTabProps): ReactNode {
   const client = useQueryClient();
   const [filter, setFilter] = useState('');
+  const [namespaceScope, setNamespaceScope] = useState<string | null>(null);
   const [sort, setSort] = useState<SortState>(NO_SORT);
   const [selected, setSelected] = useState<VolumeAddress | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
@@ -140,6 +142,7 @@ export function VolumesTab({
 
   const listQuery = useDataVolumeListRead({
     target: facts.target,
+    namespace: namespaceScope,
     dataVolumeList: dataVolumeListWire,
     nextReadId: facts.owner.nextReadId,
     readCancel: facts.owner.readApi.readCancel,
@@ -288,6 +291,7 @@ export function VolumesTab({
 
   return (
     <DataPageFrame target={facts.target} controls={chrome.controls} tabs={tabs}>
+      <DataNamespaceScopeBar namespace={namespaceScope} onChangeNamespace={setNamespaceScope} />
       <DataReadGate
         read={listRead}
         target={facts.target}

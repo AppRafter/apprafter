@@ -14,11 +14,11 @@ use std::time::Duration;
 use apprafter_core::apps::OpenReady;
 use apprafter_core::cluster::ClusterAccess;
 use apprafter_core::lifecycle::{
-    apply_execute, apply_prepare, argocd_password_fetch, build_argocd_url, cluster_access_status,
-    cluster_bootstrap_execute, cluster_bootstrap_prepare, destroy_execute, destroy_prepare,
-    import_execute, import_prepare, kubeconfig_fetch, node_prep_execute, node_prep_prepare,
-    open_argocd, up_execute, up_prepare, ApplyPrepared as CoreApplyPrepared, ApplyRequest,
-    ClusterAccessStatus, ClusterBootstrapOptions,
+    apply_execute, apply_prepare, argocd_password_fetch, build_argocd_url_with_project,
+    cluster_access_status, cluster_bootstrap_execute, cluster_bootstrap_prepare, destroy_execute,
+    destroy_prepare, import_execute, import_prepare, kubeconfig_fetch, node_prep_execute,
+    node_prep_prepare, open_argocd, up_execute, up_prepare, ApplyPrepared as CoreApplyPrepared,
+    ApplyRequest, ClusterAccessStatus, ClusterBootstrapOptions,
     ClusterBootstrapPrepared as CoreBootstrapPrepared, DestroyPrepared as CoreDestroyPrepared,
     ImportPrepared as CoreImportPrepared, ImportRequest, KubeconfigFetchResult, KubeconfigRequest,
     NodePrepPrepared as CoreNodePrepPrepared, UpOptions, UpPrepared as CoreUpPrepared,
@@ -110,6 +110,7 @@ fn ready_arrived(
     gate: &ReadyGate,
     launch: Option<&BrowserLaunch>,
     all_projects: bool,
+    project: Option<&str>,
     reporter: &dyn Reporter,
     ready: OpenReady,
 ) {
@@ -120,7 +121,7 @@ fn ready_arrived(
         ready: ready.clone(),
     });
     if let Some(launch) = launch.filter(|_| gate.still_live()) {
-        let url = build_argocd_url(ready.local_port, all_projects);
+        let url = build_argocd_url_with_project(ready.local_port, all_projects, project);
         if !launch(&url) {
             reporter.report(Event::Warning {
                 message: BROWSER_OPEN_WARNING.into(),
@@ -723,6 +724,12 @@ pub fn start_lifecycle_open_argocd(
     let context = shell.tool_context_later();
     let op_target = form.target.trim().to_string();
     let all_projects = form.all_projects;
+    let project = form
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let local_port = form.local_port;
     let copy_credentials = form.copy_credentials.unwrap_or(false);
     let title = format!("Open Argo CD · {op_target}");
@@ -768,7 +775,16 @@ pub fn start_lifecycle_open_argocd(
             local_port,
             ARGOCD_READY_TIMEOUT,
             reporter,
-            &|ready| ready_arrived(&gate, launch.as_ref(), all_projects, reporter, ready),
+            &|ready| {
+                ready_arrived(
+                    &gate,
+                    launch.as_ref(),
+                    all_projects,
+                    project.as_deref(),
+                    reporter,
+                    ready,
+                )
+            },
             cancel,
         )?;
         Ok(Outcome::Completed {

@@ -31,8 +31,8 @@ pub const RECHECK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const ARGOCD_NAMESPACE: &str = "argocd";
 const ARGOCD_APPLICATION_RESOURCE: &str = "application.argoproj.io";
 const SOFT_ENV_NOTE: &str =
-    "Note: updating spec.defaultEnvironment triggers a rollout of platform-managed Apps if \
-     they rely on the default environment selector.";
+    "Note: spec.defaultEnvironment sets the soft default preselect hint for `app add`; \
+     changing it does not trigger a rollout of existing applications.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -344,7 +344,7 @@ pub fn autoscale_set_prepare_with(
     let current_mode = non_empty_str(stack.pointer("/spec/resources/autoscale/mode"));
     let from = current_mode.as_deref().unwrap_or("<default>");
     let warning = if mode == AutoscaleMode::Off {
-        " — autoscale is disabled; components keep static requests until re-enabled"
+        " — autoscale is disabled; recreated pods without explicit resources revert to the 32Mi platform seed"
     } else {
         ""
     };
@@ -873,7 +873,9 @@ fn run_recheck_poll(
     loop {
         cancel.check()?;
         if let Some(stack) = kube.get(&STACK, cancel)? {
-            if let Some(last_checked) = non_empty_str(stack.pointer("/status/lastChecked")) {
+            if let Some(last_checked) = non_empty_str(stack.pointer("/status/lastUpstreamCheck"))
+                .or_else(|| non_empty_str(stack.pointer("/status/lastChecked")))
+            {
                 if recheck_completed(&last_checked, requested_at) {
                     completed = true;
                     break;
@@ -1292,7 +1294,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let kube = MockPlatformKube::new();
 
-        // Full recheck -> advances lastChecked on second poll, then pins to 0.3.0
+        // Full recheck -> advances lastUpstreamCheck on second poll, then pins to 0.3.0
         kube.push_get(
             "platformstack",
             Some(json!({ "status": { "currentVersion": "0.2.9" } })),
@@ -1313,11 +1315,11 @@ mod tests {
         kube.push_patch_reply(KubeDataApplied::Applied);
         kube.push_get(
             "platformstack",
-            Some(json!({ "status": { "lastChecked": "2026-12-08T11:59:59Z" } })),
+            Some(json!({ "status": { "lastUpstreamCheck": "2026-12-08T11:59:59Z" } })),
         );
         kube.push_get(
             "platformstack",
-            Some(json!({ "status": { "lastChecked": "2026-12-08T12:00:01Z" } })),
+            Some(json!({ "status": { "lastUpstreamCheck": "2026-12-08T12:00:01Z" } })),
         );
         kube.push_patch_reply(KubeDataApplied::Applied);
         let reporter = CollectReporter::default();
@@ -1435,7 +1437,7 @@ mod tests {
         kube.push_patch_reply(KubeDataApplied::Applied);
         kube.push_get(
             "platformstack",
-            Some(json!({ "status": { "lastChecked": "2026-12-08T12:00:02Z" } })),
+            Some(json!({ "status": { "lastUpstreamCheck": "2026-12-08T12:00:02Z" } })),
         );
         assert_eq!(
             recheck_upstream_with(

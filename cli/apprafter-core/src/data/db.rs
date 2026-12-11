@@ -360,10 +360,24 @@ pub fn list_with(
     kube: &dyn Kube,
     cancel: &CancellationToken,
 ) -> CoreResult<Vec<SharedDatabaseRow>> {
+    list_in_namespace_with(kube, None, cancel)
+}
+
+/// List `SharedDatabase` resources in one namespace (when `namespace` is non-empty) or all
+/// namespaces (`None`), with active claim bindings fetched under the same scope.
+pub fn list_in_namespace_with(
+    kube: &dyn Kube,
+    namespace: Option<&str>,
+    cancel: &CancellationToken,
+) -> CoreResult<Vec<SharedDatabaseRow>> {
+    let scope = match namespace.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ns) => KubeScope::Namespace(ns),
+        None => KubeScope::AllNamespaces,
+    };
     let q = KubeGet {
         resource: RESOURCE,
         name: None,
-        scope: KubeScope::AllNamespaces,
+        scope,
     };
     let listed = kube.get(&q, cancel)?;
     let items = listed
@@ -372,7 +386,7 @@ pub fn list_with(
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let claims = list_resource_claims(kube, KubeScope::AllNamespaces, cancel);
+    let claims = list_resource_claims(kube, scope, cancel);
     let matched_per_db: Vec<Option<Vec<&Value>>> = items
         .iter()
         .map(|db| {
@@ -799,6 +813,14 @@ impl ClusterAccess {
         list_with(self.kube(), cancel)
     }
 
+    pub fn data_db_list_in_namespace(
+        &self,
+        namespace: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> CoreResult<Vec<SharedDatabaseRow>> {
+        list_in_namespace_with(self.kube(), namespace, cancel)
+    }
+
     pub fn data_db_status(
         &self,
         namespace: &str,
@@ -905,6 +927,36 @@ mod tests {
         let rows = list_with(&kube, &CancellationToken::new()).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].bound_apps, None);
+    }
+
+    #[test]
+    fn list_in_namespace_with_scopes_queries_to_namespace() {
+        let kube = FakeKube::new()
+            .on_get(
+                &KubeGet {
+                    resource: RESOURCE,
+                    name: None,
+                    scope: KubeScope::Namespace("shop"),
+                },
+                FakeReply::Out(
+                    json!({
+                        "items": [db_obj("shop", "analytics", "pg", 1, "u1", "10")]
+                    })
+                    .to_string(),
+                ),
+            )
+            .on_get(
+                &KubeGet {
+                    resource: "resourceclaim.apprafter.io",
+                    name: None,
+                    scope: KubeScope::Namespace("shop"),
+                },
+                FakeReply::Out(json!({ "items": [] }).to_string()),
+            );
+        let rows = list_in_namespace_with(&kube, Some("shop"), &CancellationToken::new()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].namespace, "shop");
+        assert_eq!(rows[0].bound_apps, Some(Vec::new()));
     }
 
     #[test]

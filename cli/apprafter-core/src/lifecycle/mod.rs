@@ -22,8 +22,8 @@ pub use apply::{
     ApplyRequest, NoApply,
 };
 pub use argocd::{
-    argocd_password_fetch, build_argocd_url, open_argocd, ArgocdOpenOutcome,
-    ArgocdPasswordFetchResult,
+    argocd_password_fetch, build_argocd_url, build_argocd_url_with_project, open_argocd,
+    ArgocdOpenOutcome, ArgocdPasswordFetchResult,
 };
 pub use bootstrap::{
     cluster_bootstrap_execute, cluster_bootstrap_prepare, up_execute, up_execute_with, up_prepare,

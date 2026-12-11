@@ -533,6 +533,19 @@ test('F20: with no lock report (a lost vault), the doctor still says what did no
   ).toBeDefined();
 });
 
+test('toggling Skip provider ping passes noPing=true to op_start_doctor', async () => {
+  h.read('op_start_doctor', [
+    completed({ target: 'prod', groups: [] }),
+    completed({ target: 'prod', groups: [] }),
+  ]);
+  const { user } = renderDoctor('prod');
+  await waitFor(() => expect(h.of('op_start_doctor')).toHaveLength(1));
+  expect(h.of('op_start_doctor')[0]?.args).toEqual({ target: 'prod' });
+  await user.click(screen.getByRole('checkbox', { name: /Skip provider ping/ }));
+  await waitFor(() => expect(h.of('op_start_doctor')).toHaveLength(2));
+  expect(h.of('op_start_doctor')[1]?.args).toEqual({ target: 'prod', noPing: true });
+});
+
 test("the app's own protections that did not take are said here too (D.4a T77)", async () => {
   h.answer('lock_info', {
     report: {
@@ -560,4 +573,17 @@ test("the app's own protections that did not take are said here too (D.4a T77)",
       "AppRafter's own protections are weaker here: other programs running as you may attach to it.",
     ),
   ).toBeDefined();
+});
+
+test('toggling Skip provider ping passes noPing=true to op_start_doctor', async () => {
+  h.read('op_start_doctor', [
+    completed({ target: 'prod', groups: [] }),
+    completed({ target: 'prod', groups: [] }),
+  ]);
+  const { user } = renderDoctor('prod');
+  await waitFor(() => expect(h.of('op_start_doctor')).toHaveLength(1));
+  expect(h.of('op_start_doctor')[0]?.args).toEqual({ target: 'prod' });
+  await user.click(screen.getByRole('checkbox', { name: /Skip provider ping/ }));
+  await waitFor(() => expect(h.of('op_start_doctor')).toHaveLength(2));
+  expect(h.of('op_start_doctor')[1]?.args).toEqual({ target: 'prod', noPing: true });
 });

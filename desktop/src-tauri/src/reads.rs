@@ -142,12 +142,12 @@ pub enum ReadKind {
         /// The exact plan name, as the list row carried it.
         name: String,
     },
-    /// SharedDatabase all-namespace inventory (D.8a).
-    DataDbList,
+    /// SharedDatabase inventory (D.8a; all namespaces when `namespace` is `None`).
+    DataDbList { namespace: Option<String> },
     /// SharedDatabase exact namespace/name detail (D.8a).
     DataDbStatus { namespace: String, name: String },
-    /// SharedVolume all-namespace inventory (D.8b).
-    DataVolumeList,
+    /// SharedVolume inventory (D.8b; all namespaces when `namespace` is `None`).
+    DataVolumeList { namespace: Option<String> },
     /// SharedVolume exact namespace/name detail (D.8b).
     DataVolumeStatus { namespace: String, name: String },
     /// SealedSecret all-namespace inventory of key names (D.8c).
@@ -543,11 +543,15 @@ impl Dispatcher for CoreReads {
                     .map(ReadAnswer::Plan)
                     .map_err(Arc::new)
             }
-            ReadKind::DataDbList => {
+            ReadKind::DataDbList { namespace } => {
                 let lease = self.shared_access(target.name(), cancel)?;
-                apprafter_core::data::db::list_with(lease.kube(), cancel)
-                    .map(ReadAnswer::DataDbList)
-                    .map_err(Arc::new)
+                apprafter_core::data::db::list_in_namespace_with(
+                    lease.kube(),
+                    namespace.as_deref(),
+                    cancel,
+                )
+                .map(ReadAnswer::DataDbList)
+                .map_err(Arc::new)
             }
             ReadKind::DataDbStatus { namespace, name } => {
                 let lease = self.shared_access(target.name(), cancel)?;
@@ -555,11 +559,15 @@ impl Dispatcher for CoreReads {
                     .map(ReadAnswer::DataDbStatus)
                     .map_err(Arc::new)
             }
-            ReadKind::DataVolumeList => {
+            ReadKind::DataVolumeList { namespace } => {
                 let lease = self.shared_access(target.name(), cancel)?;
-                apprafter_core::data::volume::list_with(lease.kube(), cancel)
-                    .map(ReadAnswer::DataVolumeList)
-                    .map_err(Arc::new)
+                apprafter_core::data::volume::list_in_namespace_with(
+                    lease.kube(),
+                    namespace.as_deref(),
+                    cancel,
+                )
+                .map(ReadAnswer::DataVolumeList)
+                .map_err(Arc::new)
             }
             ReadKind::DataVolumeStatus { namespace, name } => {
                 let lease = self.shared_access(target.name(), cancel)?;

@@ -136,4 +136,21 @@ describe('DatabasesTab flows (D.8a)', () => {
     await user.click(await screen.findByRole('button', { name: 'Done' }));
     expect(screen.queryByText('billing-db') === null).toBe(true);
   });
+
+  test('scopes SharedDatabases list read by server namespace when applied', async () => {
+    const user = userEvent.setup();
+    mountDatabases('prod-eu');
+    await act(async () => {
+      await emit(WINDOW_VISIBILITY, { visible: true, minimized: null } satisfies WindowVisibility);
+    });
+    await screen.findByText('orders-db');
+
+    const nsInput = screen.getByLabelText('Scope read to namespace');
+    await user.type(nsInput, 'empty-ns');
+    await user.click(screen.getByRole('button', { name: 'Apply' }));
+    expect(await screen.findByText('No shared databases')).toBeDefined();
+
+    await user.click(screen.getByRole('button', { name: 'All namespaces' }));
+    expect(await screen.findByText('orders-db')).toBeDefined();
+  });
 });

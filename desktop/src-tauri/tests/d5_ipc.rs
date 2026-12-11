@@ -3866,7 +3866,7 @@ fn malformed_networking_prepare_invocations_fail_parse_and_start_nothing() {
     for (cmd, args) in [
         (
             "op_start_domain_add_prepare",
-            json!({ "args": { "target": "prod", "domain": "apps.example.com", "cert": "cf-tls", "addedBy": "spoof" } }),
+            json!({ "args": { "target": "prod", "domain": "apps.example.com", "cert": "cf-tls", "unknownField": "spoof" } }),
         ),
         (
             "op_start_domain_remove_prepare",

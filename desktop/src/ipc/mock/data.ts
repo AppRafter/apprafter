@@ -772,16 +772,21 @@ export function dataHandlers(ctx: DataMockContext): Record<string, Handler> {
   const repoCredListFor = (target: string): StoredRepoCred[] => repoCreds.get(target) ?? [];
 
   return {
-    data_db_list: (args) =>
-      ctx.live(
+    data_db_list: (args) => {
+      const nsRaw = (args as { namespace?: unknown } | undefined)?.namespace;
+      const ns = typeof nsRaw === 'string' && nsRaw.trim() !== '' ? nsRaw.trim() : null;
+      return ctx.live(
         args,
         (target) => ({
           reach: { status: 'reached' },
-          report: listFor(target).map(rowOf),
+          report: listFor(target)
+            .filter((row) => ns === null || row.namespace === ns)
+            .map(rowOf),
           at: D5_FIXTURES.at,
         }),
         'data-db',
-      ),
+      );
+    },
     data_db_status: (args) =>
       ctx.liveNamed(
         args,
@@ -994,16 +999,21 @@ export function dataHandlers(ctx: DataMockContext): Record<string, Handler> {
       ctx.trace('db-remove-start', String(opId));
       return Promise.resolve(opId);
     },
-    data_volume_list: (args) =>
-      ctx.live(
+    data_volume_list: (args) => {
+      const nsRaw = (args as { namespace?: unknown } | undefined)?.namespace;
+      const ns = typeof nsRaw === 'string' && nsRaw.trim() !== '' ? nsRaw.trim() : null;
+      return ctx.live(
         args,
         (target) => ({
           reach: { status: 'reached' },
-          report: volListFor(target).map(volumeRowOf),
+          report: volListFor(target)
+            .filter((row) => ns === null || row.namespace === ns)
+            .map(volumeRowOf),
           at: D5_FIXTURES.at,
         }),
         'data-volume',
-      ),
+      );
+    },
     data_volume_status: (args) =>
       ctx.liveNamed(
         args,

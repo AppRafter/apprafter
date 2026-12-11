@@ -229,7 +229,11 @@ pub fn start_domain_add_prepare(shell: &Shell, form: DomainAddForm) -> Result<Op
     let req = DomainAddRequest {
         domain: form.domain,
         cert: form.cert,
-        added_by: Some("desktop".to_string()),
+        added_by: form
+            .added_by
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some("desktop".to_string())),
     };
     let executor: Executor = Box::new(move |_reporter, cancel| {
         if !reads.foreground_ticket_valid(stamp) {

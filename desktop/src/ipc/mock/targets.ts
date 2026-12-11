@@ -529,7 +529,7 @@ export function targetHandlers(ops: MockOps, store: MockStore): Record<string, H
       }),
 
     op_plan_target_add: refusing((args) => {
-      const { name, provider, draftId, sshKey, region, tier, serverType } = (
+      const { name, provider, draftId, sshKey, region, tier, serverType, clusterName } = (
         args as { args: TargetAddArgs }
       ).args;
       const drafted = store.drafts.get(draftId);
@@ -549,11 +549,13 @@ export function targetHandlers(ops: MockOps, store: MockStore): Record<string, H
       // Planned: the plan holds the token now (overview §3.12.1).
       store.drafts.delete(draftId);
       const becomesDefault = store.cliDefault === null;
+      const cluster = clusterName?.trim();
       const detail = [
         `provider ${provider}`,
         ...(region === null ? [] : [`region ${region}`]),
         ...(tier === null ? [] : [`tier ${tier}`]),
         ...(serverType === null ? [] : [`server type ${serverType}`]),
+        ...(cluster ? [`cluster ${cluster}`] : []),
         ...(key === null ? [] : [`ssh key ${key.display}`]),
       ].join(', ');
       const changes = [

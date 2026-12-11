@@ -103,12 +103,13 @@ export function DoctorOverlay({
   // What the core warned of in an ended run (a failed sweep of decrypted kubeconfig copies):
   // kept, each once, until the overlay closes (review #5).
   const [notes, setNotes] = useState<readonly OpNote[]>([]);
+  const [noPing, setNoPing] = useState(false);
   // The texts this overlay has put on the screen: a note it never showed goes to the app.
   const shown = useRef(new Set<string>());
   const { run } = read;
   const start = useCallback(() => {
     void run(
-      () => api.opStartDoctor(target),
+      () => api.opStartDoctor(target, noPing),
       undefined,
       (more) => {
         // The overlay went before the run ended (closed, or the lock): a warning it never
@@ -126,7 +127,7 @@ export function DoctorOverlay({
     ).then((report) => {
       if (report !== null) setAt(new Date());
     });
-  }, [run, target, scope]);
+  }, [run, target, scope, noPing]);
   useEffect(() => {
     start();
   }, [start]);
@@ -242,6 +243,19 @@ export function DoctorOverlay({
             ? `${counts.total} ${counts.total === 1 ? 'check' : 'checks'} · ${stamp(at).slice(11)}`
             : ''}
         </span>
+        <label
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 6,
+            fontSize: 12,
+            color: 'var(--fg-muted)',
+            cursor: 'pointer',
+          }}
+        >
+          <input type="checkbox" checked={noPing} onChange={(e) => setNoPing(e.target.checked)} />
+          <span>Skip provider ping (--no-ping)</span>
+        </label>
         <Button
           icon={CopyIcon}
           disabled={report === null || at === null}

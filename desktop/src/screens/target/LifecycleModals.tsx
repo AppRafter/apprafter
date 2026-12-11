@@ -140,6 +140,7 @@ export function useTargetLifecycle(
 
   const [tunnelOpId, setTunnelOpId] = useState<OpId | null>(null);
   const [tunnelAllProjects, setTunnelAllProjects] = useState(false);
+  const [tunnelProject, setTunnelProject] = useState<string | null>(null);
   const tunnelView = useOperation(tunnelOpId ?? -1);
 
   useEffect(() => {
@@ -284,6 +285,7 @@ export function useTargetLifecycle(
     tunnelOpId !== null
       ? {
           allProjects: tunnelAllProjects,
+          project: tunnelProject,
           ready: tunnelView?.ready ?? null,
         }
       : null;
@@ -303,8 +305,14 @@ export function useTargetLifecycle(
     copyKubeconfig,
     copyArgocdPassword,
     clearClipboard,
-    startArgocdTunnel: (opId: OpId, allProjects: boolean, copiedPassword: boolean) => {
+    startArgocdTunnel: (
+      opId: OpId,
+      allProjects: boolean,
+      copiedPassword: boolean,
+      project?: string | null,
+    ) => {
       setTunnelAllProjects(allProjects);
+      setTunnelProject(project ?? null);
       setTunnelOpId(opId);
       if (copiedPassword) setHasCopiedSecret(true);
     },
@@ -334,7 +342,12 @@ export function LifecycleModalHost({
   readonly onMutated: (message: string) => void;
   readonly onFailed: OnFailed;
   readonly onReplaceLostKey: () => void;
-  readonly onTunnelStarted: (opId: OpId, allProjects: boolean, copiedPassword: boolean) => void;
+  readonly onTunnelStarted: (
+    opId: OpId,
+    allProjects: boolean,
+    copiedPassword: boolean,
+    project?: string | null,
+  ) => void;
 }): ReactNode {
   if (modal === null) return null;
   switch (modal.kind) {
@@ -447,8 +460,8 @@ export function LifecycleModalHost({
       return (
         <OpenArgocdModal
           target={target}
-          onStarted={(opId, allProjects, copiedCreds) => {
-            onTunnelStarted(opId, allProjects, copiedCreds);
+          onStarted={(opId, allProjects, copiedCreds, project) => {
+            onTunnelStarted(opId, allProjects, copiedCreds, project);
             onClose();
           }}
           onFailed={onFailed}
@@ -1049,6 +1062,8 @@ function LifecycleDestroyModal({
   );
 }
 
+const ARGOCD_PROJECT_PRESETS = ['apps,default', 'apps', 'platform', 'platform-providers'] as const;
+
 function OpenArgocdModal({
   target,
   onStarted,
@@ -1056,11 +1071,17 @@ function OpenArgocdModal({
   onClose,
 }: {
   readonly target: string;
-  readonly onStarted: (opId: OpId, allProjects: boolean, copiedCreds: boolean) => void;
+  readonly onStarted: (
+    opId: OpId,
+    allProjects: boolean,
+    copiedCreds: boolean,
+    project: string | null,
+  ) => void;
   readonly onFailed: OnFailed;
   readonly onClose: () => void;
 }) {
   const [allProjects, setAllProjects] = useState(false);
+  const [project, setProject] = useState('');
   const [localPort, setLocalPort] = useState('');
   const [openBrowser, setOpenBrowser] = useState(false);
   const [copyCredentials, setCopyCredentials] = useState(true);
@@ -1082,16 +1103,19 @@ function OpenArgocdModal({
       }
       parsedPort = n;
     }
+    const projectTrimmed = project.trim();
+    const resolvedProject = allProjects || projectTrimmed === '' ? null : projectTrimmed;
     setStarting(true);
     try {
       const opId = await api.opStartLifecycleOpenArgocd({
         target,
         allProjects,
+        project: resolvedProject,
         localPort: parsedPort,
         openBrowser,
         copyCredentials,
       });
-      onStarted(opId, allProjects, copyCredentials);
+      onStarted(opId, allProjects, copyCredentials, resolvedProject);
     } catch (reason) {
       onFailed(api.uiErrorOf(reason), 'Open Argo CD');
       onClose();
@@ -1127,6 +1151,28 @@ function OpenArgocdModal({
           onChange={setLocalPort}
           placeholder="8080"
         />
+        <TextField
+          label="Project filter (--project, optional)"
+          value={allProjects ? '' : project}
+          onChange={setProject}
+          placeholder="apps,default"
+          disabled={allProjects}
+          hint="Defaults to apps,default; comma-separated AppProjects."
+        />
+        {!allProjects && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            {ARGOCD_PROJECT_PRESETS.map((preset) => (
+              <Button
+                key={preset}
+                size={26}
+                variant={project.trim() === preset ? 'primary' : 'secondary'}
+                onClick={() => setProject(preset)}
+              >
+                {preset}
+              </Button>
+            ))}
+          </div>
+        )}
         <label htmlFor={allProjectsId} style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
           <input
             id={allProjectsId}

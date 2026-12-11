@@ -322,6 +322,7 @@ export function AddDomainModal({
   const { auth } = usePlatform();
   const [domain, setDomain] = useState('');
   const [cert, setCert] = useState(certs[0]?.name ?? '');
+  const [addedBy, setAddedBy] = useState('');
   const [preparing, setPreparing] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
   const [plan, setPlan] = useState<PlanView | null>(null);
@@ -351,7 +352,13 @@ export function AddDomainModal({
     setRefusal(null);
     showFailure(null);
     setPreparing(true);
-    const form: DomainAddForm = { target, domain: domain.trim(), cert: cert.trim() };
+    const trimmedAddedBy = addedBy.trim();
+    const form: DomainAddForm = {
+      target,
+      domain: domain.trim(),
+      cert: cert.trim(),
+      addedBy: trimmedAddedBy === '' ? null : trimmedAddedBy,
+    };
     const prepared = await prepareRead.run(() => prepare(form), discardIfReady);
     setPreparing(false);
     if (prepared === null) return;
@@ -455,6 +462,12 @@ export function AddDomainModal({
             placeholder="origin-tls"
           />
         )}
+        <TextField
+          label="Added by (optional, --added-by)"
+          value={addedBy}
+          onChange={setAddedBy}
+          placeholder="desktop"
+        />
       </div>
     </Modal>
   );

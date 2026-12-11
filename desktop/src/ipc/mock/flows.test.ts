@@ -106,6 +106,7 @@ test("add: D.3d's handler takes the draft at planning; the run lists the new tar
     region: 'nbg1',
     tier: 'team',
     serverType: 'cx22',
+    clusterName: null,
   };
   const view = await api.opPlanTargetAdd(args);
   expect(view.class).toBe('bounded');

@@ -168,11 +168,11 @@ fn answer_of(kind: ReadKind) -> ReadAnswer {
         ReadKind::MigrationPlan { .. } => {
             ReadAnswer::Plan(apprafter_core::migration::NamedPlan::Missing)
         }
-        ReadKind::DataDbList => ReadAnswer::DataDbList(Vec::new()),
+        ReadKind::DataDbList { .. } => ReadAnswer::DataDbList(Vec::new()),
         ReadKind::DataDbStatus { .. } => {
             ReadAnswer::DataDbStatus(apprafter_core::data::db::NamedSharedDatabase::Missing)
         }
-        ReadKind::DataVolumeList => ReadAnswer::DataVolumeList(Vec::new()),
+        ReadKind::DataVolumeList { .. } => ReadAnswer::DataVolumeList(Vec::new()),
         ReadKind::DataVolumeStatus { .. } => {
             ReadAnswer::DataVolumeStatus(apprafter_core::data::volume::NamedSharedVolume::Missing)
         }

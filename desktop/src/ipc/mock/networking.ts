@@ -173,14 +173,22 @@ function domainAddFormOf(raw: unknown): { args: DomainAddForm } | { invalid: str
   if (args === null) return { invalid: 'invalid args: missing args' };
   const keys = Object.keys(args);
   if (
-    keys.some((k) => k !== 'target' && k !== 'domain' && k !== 'cert') ||
+    keys.some((k) => k !== 'target' && k !== 'domain' && k !== 'cert' && k !== 'addedBy') ||
     typeof args.target !== 'string' ||
     typeof args.domain !== 'string' ||
-    typeof args.cert !== 'string'
+    typeof args.cert !== 'string' ||
+    (args.addedBy !== undefined && args.addedBy !== null && typeof args.addedBy !== 'string')
   ) {
     return { invalid: 'invalid args for op_start_domain_add_prepare' };
   }
-  return { args: { target: args.target, domain: args.domain, cert: args.cert } };
+  return {
+    args: {
+      target: args.target,
+      domain: args.domain,
+      cert: args.cert,
+      addedBy: typeof args.addedBy === 'string' ? args.addedBy : null,
+    },
+  };
 }
 
 function domainRemoveFormOf(raw: unknown): { args: DomainRemoveForm } | { invalid: string } {

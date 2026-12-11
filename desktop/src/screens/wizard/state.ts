@@ -25,6 +25,7 @@ export interface WizardState {
   readonly region: string | null;
   readonly sku: string | null;
   readonly name: string;
+  readonly clusterName: string;
   readonly tier: string | null;
   readonly ssh: SshChoice | null;
 }
@@ -39,6 +40,7 @@ export type WizardAction =
   | { readonly type: 'region'; readonly value: string }
   | { readonly type: 'sku'; readonly value: string }
   | { readonly type: 'name'; readonly value: string }
+  | { readonly type: 'clusterName'; readonly value: string }
   | { readonly type: 'tier'; readonly value: string }
   | { readonly type: 'ssh'; readonly value: SshChoice }
   | { readonly type: 'go'; readonly step: Step };
@@ -53,6 +55,7 @@ export function initialWizard(): WizardState {
     region: null,
     sku: null,
     name: '',
+    clusterName: '',
     tier: TIERS[0]?.id ?? null,
     ssh: null,
   };
@@ -96,6 +99,8 @@ export function wizardReducer(s: WizardState, a: WizardAction): WizardState {
       return { ...s, sku: a.value };
     case 'name':
       return { ...s, name: a.value };
+    case 'clusterName':
+      return { ...s, clusterName: a.value };
     case 'tier':
       return { ...s, tier: a.value };
     case 'ssh':
@@ -108,6 +113,7 @@ export function wizardReducer(s: WizardState, a: WizardAction): WizardState {
 /** What op_plan_target_add takes; never the token (the draft stands for it). */
 export function addArgs(s: WizardState, sshKey: string | null): TargetAddArgs | null {
   if (s.draft === null || s.region === null || s.sku === null || s.tier === null) return null;
+  const clusterName = s.clusterName.trim();
   return {
     name: s.name,
     provider: s.provider,
@@ -116,6 +122,7 @@ export function addArgs(s: WizardState, sshKey: string | null): TargetAddArgs | 
     region: s.region,
     tier: s.tier,
     serverType: s.sku,
+    clusterName: clusterName === '' ? null : clusterName,
   };
 }
 

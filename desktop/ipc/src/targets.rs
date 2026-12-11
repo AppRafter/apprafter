@@ -34,6 +34,8 @@ pub struct TargetAddArgs {
     pub region: Option<String>,
     pub tier: Option<String>,
     pub server_type: Option<String>,
+    #[serde(default)]
+    pub cluster_name: Option<String>,
 }
 
 /// Whose token `op_start_machine_catalogue` reads with: a draft's (the add wizard) or a saved
@@ -82,6 +84,14 @@ mod tests {
         .unwrap();
         assert_eq!(args.draft_id, DraftId(3));
         assert_eq!(args.server_type.as_deref(), Some("cx22"));
+        assert_eq!(args.cluster_name, None);
+        let with_cluster: TargetAddArgs = serde_json::from_value(json!({
+            "name": "prod", "provider": "hetzner-cloud", "draftId": 3,
+            "sshKey": null, "region": "nbg1", "tier": "solo", "serverType": "cx22",
+            "clusterName": "prod-eu",
+        }))
+        .unwrap();
+        assert_eq!(with_cluster.cluster_name.as_deref(), Some("prod-eu"));
         let smuggled = json!({ "name": "prod", "provider": "hetzner-cloud", "draftId": 3,
             "sshKey": null, "region": null, "tier": null, "serverType": null, "token": "x" });
         assert!(
