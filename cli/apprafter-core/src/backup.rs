@@ -31,17 +31,17 @@ pub use ops::{
     NoBackupPrune,
 };
 pub use restore::{
-    restore_execute, restore_prepare, BackupRestoreExecuted, BackupRestorePayload,
-    BackupRestorePrepared, BackupRestoreRequest, NoBackupRestore, RestoreSchedulePolicy,
+    restore_execute, restore_execute_with_context, restore_prepare, restore_prepare_with_context,
+    BackupRestoreExecuted, BackupRestorePayload, BackupRestorePrepared, BackupRestoreRequest,
+    NoBackupRestore, RestoreSchedulePolicy,
 };
 pub use schedule::{
     disable_execute, disable_prepare, enable_execute, enable_prepare, run_execute, run_prepare,
     set_execute, set_prepare, BackupDisableExecuted, BackupDisablePayload, BackupDisablePrepared,
     BackupEnableExecuted, BackupEnablePayload, BackupEnablePrepared, BackupEnableRequest,
     BackupRunExecuted, BackupRunPayload, BackupRunPrepared, BackupRunRequest, BackupSetExecuted,
-    BackupSetPayload, BackupSetPrepared, NoBackupDisable, NoBackupEnable, NoBackupRun,
-    NoBackupSet, BACKUP_SET_KEYS, DEFAULT_BACKUP_JOB_TIMEOUT_MINUTES,
-    DEFAULT_BACKUP_CREDENTIAL_NAME,
+    BackupSetPayload, BackupSetPrepared, NoBackupDisable, NoBackupEnable, NoBackupRun, NoBackupSet,
+    BACKUP_SET_KEYS, DEFAULT_BACKUP_CREDENTIAL_NAME, DEFAULT_BACKUP_JOB_TIMEOUT_MINUTES,
 };
 pub use snapshots::{
     list_snapshots, show_snapshot, BackupListReport, BackupListRequest, BackupSnapshotDetail,

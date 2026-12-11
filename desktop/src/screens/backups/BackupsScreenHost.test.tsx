@@ -305,5 +305,41 @@ describe('BackupsScreenHost (D.11 / WI-1207)', () => {
     dialog = await screen.findByRole('dialog');
     const picker = within(dialog).getByLabelText('Choose loaded snapshot') as HTMLSelectElement;
     expect(picker.options.length).toBeGreaterThanOrEqual(2);
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+  });
+
+  test('supports Maintenance restore --reprovision with machine catalogue SKU and cross-target destination', async () => {
+    const user = userEvent.setup();
+    await showWindow();
+    mountBackups('prod-eu');
+    await screen.findByText('daily at 03:00');
+
+    await user.click(screen.getByRole('tab', { name: /Maintenance & Restore/i }));
+    await user.click(screen.getByRole('button', { name: 'Restore from backup' }));
+    const dialog = await screen.findByRole('dialog');
+    const destSelect = within(dialog).getByLabelText(
+      'Destination target (--target)',
+    ) as HTMLSelectElement;
+    expect(destSelect.value).toBe('prod-eu');
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Reprovision fresh cluster (--reprovision)' }),
+    );
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Choose from machine catalogue…' }),
+    );
+    await user.click(await within(dialog).findByText('cx22'));
+    expect(
+      (
+        within(dialog).getByLabelText(
+          'Hetzner server type (--server-type, optional)',
+        ) as HTMLInputElement
+      ).value,
+    ).toBe('cx22');
+    await user.type(within(dialog).getByLabelText('Confirm target name ("prod-eu")'), 'prod-eu');
+    await user.click(within(dialog).getByRole('button', { name: 'Review restore plan' }));
+    const confirm = await screen.findByRole('dialog', { name: /Reprovision & restore/i });
+    expect(confirm.textContent).toContain('ClusterReprovision');
+    await user.click(within(confirm).getByRole('button', { name: 'Restore cluster' }));
+    expect(await screen.findByText('Cluster restore completed')).toBeDefined();
   });
 });

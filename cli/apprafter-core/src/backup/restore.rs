@@ -34,14 +34,16 @@ use serde_json::{json, Value};
 
 use super::creds::{BackupCredentials, BackupRepoSource, CanonicalCreds};
 use super::runner::{CoreKubeExec, CoreResticRunner};
-use super::snapshots::resolve_target_repo_and_creds;
+use super::snapshots::{resolve_repo_and_creds_with_context, resolve_target_repo_and_creds};
 use super::status::read_cluster_uid;
 use super::{access_context, APPRAFTER_SYSTEM_NAMESPACE};
 use crate::cancel::CancellationToken;
 use crate::cluster::ClusterAccess;
+use crate::context::Context;
 use crate::error::{CoreError, CoreResult};
 use crate::kube::data::KubeDataApplied;
 use crate::kube::{KubeGet, KubeList, KubeScope};
+use crate::lifecycle::{up_execute, up_prepare, NoUp, UpOptions, UpPayload, UpPrepared};
 use crate::op::{ChangeAction, Plan, PlanClass, PlannedChange};
 use crate::report::{Event, Reporter};
 use crate::target_ref::TargetRef;
@@ -70,6 +72,9 @@ pub struct BackupRestoreRequest {
     pub data_only: bool,
     pub reprovision: bool,
     pub schedule_policy: Option<RestoreSchedulePolicy>,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub server_type: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -82,11 +87,12 @@ pub struct BackupRestoreRequest {
 pub enum NoBackupRestore {
     ConflictingModes,
     ReprovisionDeferred,
+    ReprovisionRefused { detail: String },
     RepoOrCredsMissing { detail: String },
     ScheduleChoiceRequired,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub struct BackupRestorePayload {
     pub target: TargetRef,
     pub repo: String,
@@ -94,6 +100,7 @@ pub struct BackupRestorePayload {
     pub snapshot: String,
     pub data_only: bool,
     pub schedule_policy: RestoreSchedulePolicy,
+    pub reprovision_up: Option<Plan<UpPayload>>,
 }
 
 impl fmt::Debug for BackupRestorePayload {
@@ -103,6 +110,7 @@ impl fmt::Debug for BackupRestorePayload {
             .field("repo", &self.repo)
             .field("snapshot", &self.snapshot)
             .field("data_only", &self.data_only)
+            .field("reprovision", &self.reprovision_up.is_some())
             .field("creds", &"[REDACTED]")
             .finish()
     }
@@ -148,6 +156,226 @@ pub enum BackupRestoreExecuted {
     },
 }
 
+fn format_no_up(why: &NoUp) -> String {
+    match why {
+        NoUp::UnsupportedProvider { provider } => {
+            format!("provider `{provider}` does not support reprovisioning")
+        }
+        NoUp::MissingCredentials { target } => {
+            format!("target `{target}` has no provider credentials configured for reprovisioning")
+        }
+        NoUp::MissingServerType { target } => {
+            format!("target `{target}` requires a server type (--server-type or default SKU) to reprovision")
+        }
+        NoUp::InvalidSshKey { message } => format!("invalid SSH key configuration: {message}"),
+        NoUp::LostAgeKey { key_path, .. } => {
+            format!("age identity key missing at {key_path}; replace or restore it before reprovisioning")
+        }
+    }
+}
+
+fn validate_restore_inputs(
+    req: &BackupRestoreRequest,
+    repo_and_creds: CoreResult<(String, CanonicalCreds)>,
+) -> Result<(String, CanonicalCreds, RestoreSchedulePolicy, String), NoBackupRestore> {
+    let (repo, creds) = repo_and_creds.map_err(|err| NoBackupRestore::RepoOrCredsMissing {
+        detail: err.to_string(),
+    })?;
+    if creds
+        .passphrase()
+        .is_none_or(|p| p.expose().trim().is_empty())
+    {
+        return Err(NoBackupRestore::RepoOrCredsMissing {
+            detail: "restic passphrase is required for restore".to_string(),
+        });
+    }
+    let schedule_policy = if req.data_only {
+        req.schedule_policy
+            .unwrap_or(RestoreSchedulePolicy::Discard)
+    } else {
+        match req.schedule_policy {
+            Some(p) => p,
+            None => return Err(NoBackupRestore::ScheduleChoiceRequired),
+        }
+    };
+    let snapshot = req
+        .snapshot
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("latest")
+        .to_string();
+    Ok((repo, creds, schedule_policy, snapshot))
+}
+
+pub fn restore_prepare_with_context(
+    ctx: &Context,
+    source_target: &TargetRef,
+    dest_target: &TargetRef,
+    req: &BackupRestoreRequest,
+    creds_input: Option<&BackupCredentials>,
+    cancel: &CancellationToken,
+) -> CoreResult<BackupRestorePrepared> {
+    cancel.check()?;
+    if req.reprovision && req.data_only {
+        return Ok(BackupRestorePrepared::Refused {
+            why: NoBackupRestore::ConflictingModes,
+        });
+    }
+
+    ctx.tools().resolve(ToolId::Restic)?;
+    ctx.tools().resolve(ToolId::Kubectl)?;
+    if req.reprovision {
+        ctx.tools().resolve(ToolId::Helm)?;
+    }
+
+    let source_access = match &req.source {
+        BackupRepoSource::Cluster => match ClusterAccess::open(ctx, source_target, cancel) {
+            Ok(acc) => Some(acc),
+            Err(err) => {
+                return Ok(BackupRestorePrepared::Refused {
+                    why: NoBackupRestore::RepoOrCredsMissing {
+                        detail: err.to_string(),
+                    },
+                });
+            }
+        },
+        BackupRepoSource::Custom { .. } => ClusterAccess::open(ctx, source_target, cancel).ok(),
+        BackupRepoSource::Local => None,
+    };
+
+    let resolved = resolve_repo_and_creds_with_context(
+        ctx,
+        source_target,
+        source_access.as_ref(),
+        &req.source,
+        creds_input,
+        cancel,
+    );
+    let (repo, creds, schedule_policy, snapshot) = match validate_restore_inputs(req, resolved) {
+        Ok(ok) => ok,
+        Err(why) => return Ok(BackupRestorePrepared::Refused { why }),
+    };
+
+    if req.reprovision {
+        let up = match up_prepare(
+            ctx,
+            dest_target,
+            UpOptions {
+                server_type: req.server_type.clone(),
+                ..UpOptions::default()
+            },
+            cancel,
+        )? {
+            UpPrepared::Refused { why } => {
+                return Ok(BackupRestorePrepared::Refused {
+                    why: NoBackupRestore::ReprovisionRefused {
+                        detail: format_no_up(&why),
+                    },
+                });
+            }
+            UpPrepared::Ready {
+                region,
+                server_type,
+                plan,
+                ..
+            } => (region, server_type, *plan),
+        };
+        let (region, server_type, up_plan) = up;
+        let step_list: Vec<String> = restore_steps(RestoreMode::Reprovision, false)
+            .into_iter()
+            .map(step_label)
+            .map(str::to_string)
+            .collect();
+        let sku_label = server_type.as_deref().unwrap_or("configured SKU");
+        return Ok(BackupRestorePrepared::Ready {
+            repo: repo.clone(),
+            snapshot: snapshot.clone(),
+            data_only: false,
+            schedule_policy,
+            steps: step_list,
+            plan: Box::new(Plan {
+                class: PlanClass::Destructive,
+                title: format!("Reprovision & restore · {}", dest_target.name()),
+                changes: vec![
+                    PlannedChange {
+                        kind: "ClusterReprovision".to_string(),
+                        object: format!("{} ({region}, {sku_label})", dest_target.name()),
+                        action: ChangeAction::Replace,
+                        detail: Some(
+                            "Provision fresh Hetzner Cloud node, fetch kubeconfig, and bootstrap PlatformStack"
+                                .to_string(),
+                        ),
+                    },
+                    PlannedChange {
+                        kind: "ClusterRestore".to_string(),
+                        object: format!("{} <- {repo} ({snapshot})", dest_target.name()),
+                        action: ChangeAction::Replace,
+                        detail: Some(
+                            "Replay CRs, secrets, certs, and native data onto freshly provisioned cluster"
+                                .to_string(),
+                        ),
+                    },
+                ],
+                payload: BackupRestorePayload {
+                    target: dest_target.clone(),
+                    repo,
+                    creds,
+                    snapshot,
+                    data_only: false,
+                    schedule_policy,
+                    reprovision_up: Some(up_plan),
+                },
+            }),
+        });
+    }
+
+    let _dest_access = ClusterAccess::open(ctx, dest_target, cancel)?;
+    let step_list: Vec<String> = restore_steps(RestoreMode::IntoRunning, req.data_only)
+        .into_iter()
+        .map(step_label)
+        .map(str::to_string)
+        .collect();
+
+    Ok(BackupRestorePrepared::Ready {
+        repo: repo.clone(),
+        snapshot: snapshot.clone(),
+        data_only: req.data_only,
+        schedule_policy,
+        steps: step_list,
+        plan: Box::new(Plan {
+            class: PlanClass::Destructive,
+            title: format!(
+                "{} restore · {}",
+                if req.data_only { "Data-only" } else { "Full" },
+                dest_target.name()
+            ),
+            changes: vec![PlannedChange {
+                kind: "ClusterRestore".to_string(),
+                object: format!("{} <- {repo} ({snapshot})", dest_target.name()),
+                action: ChangeAction::Replace,
+                detail: Some(format!(
+                    "Quiesce workloads, replay {}, and resume workloads",
+                    if req.data_only {
+                        "database/volume/redis/jetstream data only"
+                    } else {
+                        "CRs, secrets, certs, and native data"
+                    }
+                )),
+            }],
+            payload: BackupRestorePayload {
+                target: dest_target.clone(),
+                repo,
+                creds,
+                snapshot,
+                data_only: req.data_only,
+                schedule_policy,
+                reprovision_up: None,
+            },
+        }),
+    })
+}
+
 pub fn restore_prepare(
     access: &ClusterAccess,
     req: &BackupRestoreRequest,
@@ -160,57 +388,26 @@ pub fn restore_prepare(
         });
     }
     if req.reprovision {
-        return Ok(BackupRestorePrepared::Refused {
-            why: NoBackupRestore::ReprovisionDeferred,
-        });
+        let ctx = access_context(access)?;
+        return restore_prepare_with_context(
+            ctx,
+            access.target(),
+            access.target(),
+            req,
+            creds_input,
+            cancel,
+        );
     }
 
     let ctx = access_context(access)?;
     ctx.tools().resolve(ToolId::Restic)?;
     ctx.tools().resolve(ToolId::Kubectl)?;
 
-    let (repo, creds) = match resolve_target_repo_and_creds(access, &req.source, creds_input, cancel)
-    {
-        Ok(pair) => pair,
-        Err(err) => {
-            return Ok(BackupRestorePrepared::Refused {
-                why: NoBackupRestore::RepoOrCredsMissing {
-                    detail: err.to_string(),
-                },
-            });
-        }
+    let resolved = resolve_target_repo_and_creds(access, &req.source, creds_input, cancel);
+    let (repo, creds, schedule_policy, snapshot) = match validate_restore_inputs(req, resolved) {
+        Ok(ok) => ok,
+        Err(why) => return Ok(BackupRestorePrepared::Refused { why }),
     };
-    if creds
-        .passphrase()
-        .is_none_or(|p| p.expose().trim().is_empty())
-    {
-        return Ok(BackupRestorePrepared::Refused {
-            why: NoBackupRestore::RepoOrCredsMissing {
-                detail: "restic passphrase is required for restore".to_string(),
-            },
-        });
-    }
-
-    let schedule_policy = if req.data_only {
-        req.schedule_policy.unwrap_or(RestoreSchedulePolicy::Discard)
-    } else {
-        match req.schedule_policy {
-            Some(p) => p,
-            None => {
-                return Ok(BackupRestorePrepared::Refused {
-                    why: NoBackupRestore::ScheduleChoiceRequired,
-                });
-            }
-        }
-    };
-
-    let snapshot = req
-        .snapshot
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("latest")
-        .to_string();
 
     let step_list: Vec<String> = restore_steps(RestoreMode::IntoRunning, req.data_only)
         .into_iter()
@@ -223,7 +420,7 @@ pub fn restore_prepare(
         snapshot: snapshot.clone(),
         data_only: req.data_only,
         schedule_policy,
-        steps: step_list.clone(),
+        steps: step_list,
         plan: Box::new(Plan {
             class: PlanClass::Destructive,
             title: format!(
@@ -251,9 +448,42 @@ pub fn restore_prepare(
                 snapshot,
                 data_only: req.data_only,
                 schedule_policy,
+                reprovision_up: None,
             },
         }),
     })
+}
+
+pub fn restore_execute_with_context(
+    ctx: &Context,
+    mut plan: Plan<BackupRestorePayload>,
+    reporter: &dyn Reporter,
+    cancel: &CancellationToken,
+) -> CoreResult<BackupRestoreExecuted> {
+    cancel.check()?;
+    let target = plan.payload.target.clone();
+    if let Some(up_plan) = plan.payload.reprovision_up.take() {
+        let steps = restore_steps(RestoreMode::Reprovision, false);
+        let total_steps = u32::try_from(steps.len()).unwrap_or(u32::MAX);
+        reporter.report(Event::Stage {
+            index: 1,
+            total: total_steps,
+            title: step_label(RestoreStep::Reprovision).to_string(),
+        });
+        let _ = up_execute(ctx, &target, up_plan, reporter, cancel)?;
+        let live_access = ClusterAccess::open(ctx, &target, cancel)?;
+        return run_restore_replay_steps(
+            &live_access,
+            plan.payload,
+            &steps[1..],
+            1,
+            total_steps,
+            reporter,
+            cancel,
+        );
+    }
+    let access = ClusterAccess::open(ctx, &target, cancel)?;
+    restore_execute(&access, plan, reporter, cancel)
 }
 
 pub fn restore_execute(
@@ -269,7 +499,20 @@ pub fn restore_execute(
             "plan target mismatch".to_string(),
         )));
     }
+    let steps = restore_steps(RestoreMode::IntoRunning, payload.data_only);
+    let total_steps = u32::try_from(steps.len()).unwrap_or(u32::MAX);
+    run_restore_replay_steps(access, payload, &steps, 0, total_steps, reporter, cancel)
+}
 
+fn run_restore_replay_steps(
+    access: &ClusterAccess,
+    payload: BackupRestorePayload,
+    steps: &[RestoreStep],
+    step_offset: u32,
+    total_steps: u32,
+    reporter: &dyn Reporter,
+    cancel: &CancellationToken,
+) -> CoreResult<BackupRestoreExecuted> {
     let pass = payload
         .creds
         .passphrase()
@@ -282,9 +525,6 @@ pub fn restore_execute(
 
     let restore_root = cli_core::owner_only::temp_dir("apprafter-restore-")
         .map_err(|e| CoreError::from(CliError::Other(format!("create restore tempdir: {e}"))))?;
-
-    let steps = restore_steps(RestoreMode::IntoRunning, payload.data_only);
-    let total_steps = u32::try_from(steps.len()).unwrap_or(u32::MAX);
 
     let mut data_dir: Option<PathBuf> = None;
     let mut manifest: Option<BackupManifest> = None;
@@ -311,7 +551,7 @@ pub fn restore_execute(
             return Err(CoreError::Cancelled);
         }
         reporter.report(Event::Stage {
-            index: u32::try_from(idx + 1).unwrap_or(total_steps),
+            index: step_offset + u32::try_from(idx + 1).unwrap_or(total_steps),
             total: total_steps,
             title: step_label(*step).to_string(),
         });
@@ -323,9 +563,8 @@ pub fn restore_execute(
                 let listing = runner
                     .run_stdout(&restic_snapshots_argv(&payload.repo), &pass)
                     .map_err(CoreError::from)?;
-                let run =
-                    resolve_run_snapshots(&listing, &payload.snapshot, this_uid.as_deref())
-                        .map_err(|msg| CoreError::from(CliError::Other(msg)))?;
+                let run = resolve_run_snapshots(&listing, &payload.snapshot, this_uid.as_deref())
+                    .map_err(|msg| CoreError::from(CliError::Other(msg)))?;
                 resolved_snapshot_id = run.commit.clone();
                 if !run.passed_over.is_empty() {
                     warnings.push(format!(
@@ -399,9 +638,11 @@ pub fn restore_execute(
                         }
                         schedule_note = "Replayed source backup configuration with enabled=false (use `backup set enabled true` to turn it back on).".to_string();
                     } else if was_enabled && keep {
-                        schedule_note = "Inherited source backup schedule enabled on this cluster.".to_string();
+                        schedule_note =
+                            "Inherited source backup schedule enabled on this cluster.".to_string();
                     } else {
-                        schedule_note = "Source PlatformStack had no active backup schedule.".to_string();
+                        schedule_note =
+                            "Source PlatformStack had no active backup schedule.".to_string();
                     }
                     apply_restore_cr(access, &body, cancel)?;
                 }
@@ -442,9 +683,8 @@ pub fn restore_execute(
                     apply_restore_cr(access, &sc.cr, cancel)?;
                     for (ns, name, path) in sourcecred_material_files(&sc.cr, &sc_dir) {
                         let (data, secret_type) = read_secret_file(&path)?;
-                        let sealed =
-                            build_sealed_secret(&pub_key, &ns, &name, &data, &secret_type)
-                                .map_err(CoreError::from)?;
+                        let sealed = build_sealed_secret(&pub_key, &ns, &name, &data, &secret_type)
+                            .map_err(CoreError::from)?;
                         apply_restore_cr(access, &sealed, cancel)?;
                     }
                 }
@@ -523,9 +763,7 @@ pub fn restore_execute(
         }
     }
 
-    let namespaces = manifest
-        .map(|m| m.namespaces)
-        .unwrap_or_default();
+    let namespaces = manifest.map(|m| m.namespaces).unwrap_or_default();
 
     Ok(BackupRestoreExecuted::Restored {
         repo: payload.repo,
@@ -617,12 +855,11 @@ fn apply_restore_cr(
     }
 }
 
-fn fetch_target_cert_pem(
-    access: &ClusterAccess,
-    cancel: &CancellationToken,
-) -> CoreResult<String> {
+fn fetch_target_cert_pem(access: &ClusterAccess, cancel: &CancellationToken) -> CoreResult<String> {
     let data_writes = access.kube().data_writes().ok_or_else(|| {
-        CoreError::from(CliError::Other("data write transport unavailable".to_string()))
+        CoreError::from(CliError::Other(
+            "data write transport unavailable".to_string(),
+        ))
     })?;
     match data_writes.get_raw_text(&controller_cert_raw_path(), cancel)? {
         Ok(p) => Ok(p),
@@ -635,7 +872,11 @@ fn wait_claims_bound(
     manifest: &BackupManifest,
     cancel: &CancellationToken,
 ) -> CoreResult<()> {
-    for claim in manifest.resources.iter().filter(|r| r.kind == "ResourceClaim") {
+    for claim in manifest
+        .resources
+        .iter()
+        .filter(|r| r.kind == "ResourceClaim")
+    {
         let mut attempts = 0u32;
         loop {
             cancel.check()?;
@@ -676,13 +917,19 @@ fn suspend_workloads(
     cancel: &CancellationToken,
 ) -> CoreResult<()> {
     let mut ns_set = BTreeSet::new();
-    for r in manifest.resources.iter().filter(|r| r.kind == "ResourceClaim" && !r.no_data) {
+    for r in manifest
+        .resources
+        .iter()
+        .filter(|r| r.kind == "ResourceClaim" && !r.no_data)
+    {
         if !r.namespace.is_empty() {
             ns_set.insert(r.namespace.clone());
         }
     }
     let transport = access.kube().backup_transport().ok_or_else(|| {
-        CoreError::from(CliError::Other("kubernetes backup transport unavailable".to_string()))
+        CoreError::from(CliError::Other(
+            "kubernetes backup transport unavailable".to_string(),
+        ))
     })?;
     let all_argo = access
         .kube()
@@ -729,7 +976,8 @@ fn suspend_workloads(
                     .unwrap_or("");
                 let argo_ns = cr_str(argo, "/metadata/namespace", "argocd");
                 let argo_name = cr_str(argo, "/metadata/name", "");
-                if target_ns == ns && (argo_name == name || argo_name.starts_with(&format!("{name}-")))
+                if target_ns == ns
+                    && (argo_name == name || argo_name.starts_with(&format!("{name}-")))
                 {
                     if !suspended_argo.contains(&(argo_ns.clone(), argo_name.clone())) {
                         let _ = transport.merge_patch_namespaced(
@@ -743,7 +991,10 @@ fn suspend_workloads(
                     }
                 }
             }
-            if !app_replicas.iter().any(|((n, a), _)| n == &ns && a == &name) {
+            if !app_replicas
+                .iter()
+                .any(|((n, a), _)| n == &ns && a == &name)
+            {
                 app_replicas.push(((ns.clone(), name.clone()), replicas));
             }
             let patch = json!({
@@ -773,7 +1024,9 @@ fn resume_workloads(
     cancel: &CancellationToken,
 ) -> CoreResult<()> {
     let transport = access.kube().backup_transport().ok_or_else(|| {
-        CoreError::from(CliError::Other("kubernetes backup transport unavailable".to_string()))
+        CoreError::from(CliError::Other(
+            "kubernetes backup transport unavailable".to_string(),
+        ))
     })?;
     for ((ns, name), reps) in app_replicas {
         cancel.check()?;
@@ -816,7 +1069,9 @@ fn load_all_data(
     cancel: &CancellationToken,
 ) -> CoreResult<()> {
     let transport = access.kube().backup_transport().ok_or_else(|| {
-        CoreError::from(CliError::Other("kubernetes backup transport unavailable".to_string()))
+        CoreError::from(CliError::Other(
+            "kubernetes backup transport unavailable".to_string(),
+        ))
     })?;
     let keep_alive = read_helper_keep_alive(k).map_err(CoreError::from)?;
 
@@ -828,7 +1083,8 @@ fn load_all_data(
         let pg_image = pg_helper_image(first_cnpg_image(k, &pg_ns).as_deref());
         for (ns, claim, dump_path) in pg_dumps {
             cancel.check()?;
-            let secret = resolve_claim_field(access, &ns, &claim, "/status/connectionSecretRef", cancel)?;
+            let secret =
+                resolve_claim_field(access, &ns, &claim, "/status/connectionSecretRef", cancel)?;
             let sec_data = read_secret_map(access, &ns, &secret, cancel)?;
             let user = secret_utf8(&sec_data, &ns, &secret, "user")?;
             let host = secret_utf8(&sec_data, &ns, &secret, "host")?;
@@ -847,7 +1103,8 @@ fn load_all_data(
                 keep_alive,
             );
             k.apply_and_wait_pod_ready(&spec).map_err(CoreError::from)?;
-            let probe_res = wait_pg_reachable(transport, &pod_name, &ns, &host, &port, &user, &db, cancel);
+            let probe_res =
+                wait_pg_reachable(transport, &pod_name, &ns, &host, &port, &user, &db, cancel);
             if let Err(e) = probe_res {
                 k.delete_pod_best_effort(&pod_name, &ns);
                 return Err(e);
@@ -866,7 +1123,8 @@ fn load_all_data(
                 "-d",
                 &db,
             ];
-            let load_res = transport.exec_stream_from_file(&pod_name, &ns, &argv, &dump_path, cancel);
+            let load_res =
+                transport.exec_stream_from_file(&pod_name, &ns, &argv, &dump_path, cancel);
             k.delete_pod_best_effort(&pod_name, &ns);
             load_res?;
             reporter.report(Event::Notice {
@@ -930,7 +1188,10 @@ fn load_all_data(
     if !js_artifacts.is_empty() {
         let mut by_claim: BTreeMap<(String, String), Vec<(String, PathBuf)>> = BTreeMap::new();
         for (ns, claim, stream, path) in js_artifacts {
-            by_claim.entry((ns, claim)).or_default().push((stream, path));
+            by_claim
+                .entry((ns, claim))
+                .or_default()
+                .push((stream, path));
         }
         for ((ns, claim), streams) in by_claim {
             cancel.check()?;
@@ -967,9 +1228,13 @@ fn load_all_data(
                 let script = format!(
                     "set -e; rm -rf /tmp/bk; mkdir -p /tmp/bk; tar x -C /tmp/bk; nats stream rm {q} -f >/dev/null 2>&1 || true; nats stream restore /tmp/bk --no-progress"
                 );
-                if let Err(e) =
-                    transport.exec_stream_from_file(&pod_name, &nats_ns, &["sh", "-c", &script], &path, cancel)
-                {
+                if let Err(e) = transport.exec_stream_from_file(
+                    &pod_name,
+                    &nats_ns,
+                    &["sh", "-c", &script],
+                    &path,
+                    cancel,
+                ) {
                     k.delete_pod_best_effort(&pod_name, &nats_ns);
                     return Err(e);
                 }
@@ -1002,7 +1267,9 @@ fn wait_pg_reachable(
         match transport.exec_probe(
             pod,
             ns,
-            &["psql", "-h", host, "-p", port, "-U", user, "-d", db, "-tAc", "SELECT 1"],
+            &[
+                "psql", "-h", host, "-p", port, "-U", user, "-d", db, "-tAc", "SELECT 1",
+            ],
             cancel,
         )? {
             Ok(()) => return Ok(()),
@@ -1199,10 +1466,12 @@ fn read_crs(data_dir: &Path) -> CoreResult<Vec<LoadedCr>> {
     for path in files {
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         let kind = stem.split('-').nth(1).unwrap_or("").to_string();
-        let body = std::fs::read(&path)
-            .map_err(|e| CoreError::from(CliError::Other(format!("read CR {}: {e}", path.display()))))?;
-        let mut cr: Value = serde_json::from_slice(&body)
-            .map_err(|e| CoreError::from(CliError::Other(format!("parse CR {}: {e}", path.display()))))?;
+        let body = std::fs::read(&path).map_err(|e| {
+            CoreError::from(CliError::Other(format!("read CR {}: {e}", path.display())))
+        })?;
+        let mut cr: Value = serde_json::from_slice(&body).map_err(|e| {
+            CoreError::from(CliError::Other(format!("parse CR {}: {e}", path.display())))
+        })?;
         stamp_cr_type(&mut cr, &kind);
         out.push(LoadedCr { kind, cr });
     }
@@ -1238,10 +1507,18 @@ fn read_imported_certs(data_dir: &Path) -> CoreResult<Vec<Value>> {
     files.sort();
     let mut out = Vec::new();
     for path in files {
-        let body = std::fs::read(&path)
-            .map_err(|e| CoreError::from(CliError::Other(format!("read cert {}: {e}", path.display()))))?;
-        let mut cert: Value = serde_json::from_slice(&body)
-            .map_err(|e| CoreError::from(CliError::Other(format!("parse cert {}: {e}", path.display()))))?;
+        let body = std::fs::read(&path).map_err(|e| {
+            CoreError::from(CliError::Other(format!(
+                "read cert {}: {e}",
+                path.display()
+            )))
+        })?;
+        let mut cert: Value = serde_json::from_slice(&body).map_err(|e| {
+            CoreError::from(CliError::Other(format!(
+                "parse cert {}: {e}",
+                path.display()
+            )))
+        })?;
         if let Some(obj) = cert.as_object_mut() {
             obj.entry("apiVersion").or_insert_with(|| json!("v1"));
             obj.entry("kind").or_insert_with(|| json!("Secret"));
@@ -1252,27 +1529,39 @@ fn read_imported_certs(data_dir: &Path) -> CoreResult<Vec<Value>> {
 }
 
 fn read_secret_file(path: &Path) -> CoreResult<(BTreeMap<String, Vec<u8>>, String)> {
-    let body = std::fs::read(path)
-        .map_err(|e| CoreError::from(CliError::Other(format!("read secret {}: {e}", path.display()))))?;
-    let envelope: Value = serde_json::from_slice(&body)
-        .map_err(|e| CoreError::from(CliError::Other(format!("parse secret {}: {e}", path.display()))))?;
-    let (secret_type, data_map) = if let Some(data_obj) = envelope.get("data").and_then(Value::as_object) {
-        let t = envelope
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("Opaque")
-            .to_string();
-        let mut map = BTreeMap::new();
-        for (k, v) in data_obj {
-            map.insert(k.clone(), v.as_str().unwrap_or("").to_string());
-        }
-        (t, map)
-    } else {
-        let flat: BTreeMap<String, String> = serde_json::from_value(envelope).map_err(|e| {
-            CoreError::from(CliError::Other(format!("parse legacy secret {}: {e}", path.display())))
-        })?;
-        ("Opaque".to_string(), flat)
-    };
+    let body = std::fs::read(path).map_err(|e| {
+        CoreError::from(CliError::Other(format!(
+            "read secret {}: {e}",
+            path.display()
+        )))
+    })?;
+    let envelope: Value = serde_json::from_slice(&body).map_err(|e| {
+        CoreError::from(CliError::Other(format!(
+            "parse secret {}: {e}",
+            path.display()
+        )))
+    })?;
+    let (secret_type, data_map) =
+        if let Some(data_obj) = envelope.get("data").and_then(Value::as_object) {
+            let t = envelope
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("Opaque")
+                .to_string();
+            let mut map = BTreeMap::new();
+            for (k, v) in data_obj {
+                map.insert(k.clone(), v.as_str().unwrap_or("").to_string());
+            }
+            (t, map)
+        } else {
+            let flat: BTreeMap<String, String> = serde_json::from_value(envelope).map_err(|e| {
+                CoreError::from(CliError::Other(format!(
+                    "parse legacy secret {}: {e}",
+                    path.display()
+                )))
+            })?;
+            ("Opaque".to_string(), flat)
+        };
     let mut data = BTreeMap::new();
     for (k, b64) in data_map {
         let bytes = base64::engine::general_purpose::STANDARD
@@ -1307,7 +1596,13 @@ fn sourcecred_material_files(sc: &Value, sourcecred_dir: &Path) -> Vec<(String, 
     refs.sort();
     refs.dedup();
     refs.into_iter()
-        .map(|(ns, name)| (ns, name.clone(), sourcecred_dir.join(format!("{name}.json"))))
+        .map(|(ns, name)| {
+            (
+                ns,
+                name.clone(),
+                sourcecred_dir.join(format!("{name}.json")),
+            )
+        })
         .filter(|(_, _, p)| p.exists())
         .collect()
 }

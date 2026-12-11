@@ -12,14 +12,13 @@ use super::creds::{
     to_restic_env, BackupCredentials, BackupRepoSource,
 };
 use super::ops::{
-    check_execute, check_prepare, create_prepare, export_execute, export_prepare,
-    prune_execute, prune_prepare, unlock_execute, unlock_prepare, BackupCreateRequest,
-    BackupExportRequest, BackupPruneExecuted, BackupPrunePrepared, BackupPruneRequest,
-    BackupStagingMode, NoBackupPrune,
+    check_execute, check_prepare, create_prepare, export_execute, export_prepare, prune_execute,
+    prune_prepare, unlock_execute, unlock_prepare, BackupCreateRequest, BackupExportRequest,
+    BackupPruneExecuted, BackupPrunePrepared, BackupPruneRequest, BackupStagingMode, NoBackupPrune,
 };
 use super::restore::{
-    restore_execute, restore_prepare, BackupRestorePrepared, BackupRestoreRequest, NoBackupRestore,
-    RestoreSchedulePolicy,
+    restore_execute, restore_prepare, restore_prepare_with_context, BackupRestorePrepared,
+    BackupRestoreRequest, NoBackupRestore, RestoreSchedulePolicy,
 };
 use super::runner::{
     ensure_local_repo_parent, is_remote_repo, local_repo_parent, redact_secrets, CoreResticRunner,
@@ -30,9 +29,7 @@ use super::schedule::{
     NoBackupDisable, NoBackupEnable, NoBackupRun, NoBackupSet, BACKUP_SET_KEYS,
 };
 use super::snapshots::{list_snapshots, show_snapshot, BackupListRequest, SnapshotOriginKind};
-use super::status::{
-    build_status_report, status_with, BackupJobKind, BackupJobOutcomeKind,
-};
+use super::status::{build_status_report, status_with, BackupJobKind, BackupJobOutcomeKind};
 use crate::cancel::CancellationToken;
 use crate::cluster::ClusterAccess;
 use crate::context::{Context, PathSource, SecretString};
@@ -55,6 +52,7 @@ fn setup_cluster(timeout: Duration) -> (tempfile::TempDir, std::path::PathBuf, C
     let bin = dir.path().join("bin");
     fs::create_dir(&bin).unwrap();
     let ctx = Context::for_desktop(dir.path().join("config"), "http://127.0.0.1:1")
+        .with_home_dir(Some(dir.path().to_path_buf()))
         .with_tool_search_path(bin.clone().into_os_string(), PathSource::Explicit)
         .with_request_timeout(timeout);
     let t = Target {
@@ -150,8 +148,12 @@ RESTIC_PASSWORD=correct-horse-battery
 #[test]
 fn construct_repo_url_and_local_repo_parent_cases() {
     assert_eq!(
-        construct_repo_url("my-bucket", Some("nbg1.your-objectstorage.com"), Some("clusters/prod"))
-            .unwrap(),
+        construct_repo_url(
+            "my-bucket",
+            Some("nbg1.your-objectstorage.com"),
+            Some("clusters/prod")
+        )
+        .unwrap(),
         "s3:https://nbg1.your-objectstorage.com/my-bucket/clusters/prod"
     );
     assert_eq!(
@@ -298,7 +300,10 @@ fn status_report_covers_disabled_enabled_jobs_pods_stats_and_retention_warning()
 
     let report = status_with(&fake, &CancellationToken::new()).unwrap();
     assert!(report.enabled);
-    assert_eq!(report.active_job_name.as_deref(), Some("apprafter-backup-123"));
+    assert_eq!(
+        report.active_job_name.as_deref(),
+        Some("apprafter-backup-123")
+    );
     let job = report.last_backup_job.as_ref().unwrap();
     assert_eq!(job.kind, BackupJobKind::Backup);
     assert_eq!(job.outcome, BackupJobOutcomeKind::PendingUnschedulable);
@@ -310,7 +315,10 @@ fn status_report_covers_disabled_enabled_jobs_pods_stats_and_retention_warning()
         report.last_external_prune.as_deref(),
         Some("2026-12-08T10:00:00Z")
     );
-    assert_eq!(report.runner_status.as_ref().and_then(|s| s.repo_bytes), Some(1048576));
+    assert_eq!(
+        report.runner_status.as_ref().and_then(|s| s.repo_bytes),
+        Some(1048576)
+    );
     assert!(report
         .retention_condition
         .as_ref()
@@ -457,9 +465,15 @@ exit 0"#,
         }
     ));
 
-    let run_missing =
-        run_prepare(&access, &BackupRunRequest { wait: false, timeout_minutes: None }, &CancellationToken::new())
-            .unwrap();
+    let run_missing = run_prepare(
+        &access,
+        &BackupRunRequest {
+            wait: false,
+            timeout_minutes: None,
+        },
+        &CancellationToken::new(),
+    )
+    .unwrap();
     assert!(matches!(
         run_missing,
         super::schedule::BackupRunPrepared::Refused {
@@ -482,9 +496,15 @@ if [ "$1" = "get" ] && [ "$2" = "jobs" ]; then
 fi
 exit 0"#,
     );
-    let run_busy =
-        run_prepare(&access, &BackupRunRequest { wait: true, timeout_minutes: Some(30) }, &CancellationToken::new())
-            .unwrap();
+    let run_busy = run_prepare(
+        &access,
+        &BackupRunRequest {
+            wait: true,
+            timeout_minutes: Some(30),
+        },
+        &CancellationToken::new(),
+    )
+    .unwrap();
     assert!(matches!(
         run_busy,
         super::schedule::BackupRunPrepared::Refused {
@@ -714,10 +734,19 @@ esac"#,
     let checked = check_execute(&access, *plan, &NullReporter, &CancellationToken::new()).unwrap();
     assert!(matches!(
         checked,
-        super::ops::BackupCheckExecuted::Passed { snapshots_count: Some(3), .. }
+        super::ops::BackupCheckExecuted::Passed {
+            snapshots_count: Some(3),
+            ..
+        }
     ));
 
-    let unlock_p = unlock_prepare(&access, &BackupRepoSource::Cluster, None, &CancellationToken::new()).unwrap();
+    let unlock_p = unlock_prepare(
+        &access,
+        &BackupRepoSource::Cluster,
+        None,
+        &CancellationToken::new(),
+    )
+    .unwrap();
     let super::ops::BackupUnlockPrepared::Ready { plan, .. } = unlock_p else {
         panic!("expected Ready");
     };
@@ -737,7 +766,8 @@ esac"#,
     let super::ops::BackupExportPrepared::Ready { plan, .. } = exp_p else {
         panic!("expected Ready");
     };
-    let exported = export_execute(&access, *plan, &NullReporter, &CancellationToken::new()).unwrap();
+    let exported =
+        export_execute(&access, *plan, &NullReporter, &CancellationToken::new()).unwrap();
     assert!(out_dir.join("manifest.json").exists());
     assert!(matches!(
         exported,
@@ -772,7 +802,10 @@ esac"#,
     let pruned = prune_execute(&access, *plan, &NullReporter, &CancellationToken::new()).unwrap();
     assert!(matches!(
         pruned,
-        BackupPruneExecuted::Pruned { last_prune_stamped: Some(_), .. }
+        BackupPruneExecuted::Pruned {
+            last_prune_stamped: Some(_),
+            ..
+        }
     ));
     assert!(fs::read_to_string(&patch_log).unwrap().contains("patched"));
 
@@ -823,7 +856,7 @@ esac"#,
 #[cfg(unix)]
 #[test]
 fn restore_prepare_and_execute_enforce_guards_and_stream_steps() {
-    let (_dir, bin, ctx, target) = setup_cluster(Duration::from_secs(5));
+    let (dir, bin, ctx, target) = setup_cluster(Duration::from_secs(5));
     stub_kubectl(
         &bin,
         &format!(
@@ -891,8 +924,35 @@ fi"#
         credential_file: None,
     };
 
-    // Reprovision deferred
-    let reprov = restore_prepare(
+    write_tool_script(&bin, "helm", "exit 0");
+    write_tool_script(&bin, "ssh", "exit 0");
+
+    // Conflicting modes: reprovision + data_only refused
+    let conflict = restore_prepare(
+        &access,
+        &BackupRestoreRequest {
+            source: BackupRepoSource::Custom {
+                repo: "s3:https://s3.example/b".into(),
+            },
+            snapshot: None,
+            data_only: true,
+            reprovision: true,
+            schedule_policy: None,
+            server_type: None,
+        },
+        Some(&creds),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert!(matches!(
+        conflict,
+        BackupRestorePrepared::Refused {
+            why: NoBackupRestore::ConflictingModes
+        }
+    ));
+
+    // Reprovision without Hetzner credentials returns typed ReprovisionRefused
+    let reprov_refused = restore_prepare(
         &access,
         &BackupRestoreRequest {
             source: BackupRepoSource::Custom {
@@ -902,17 +962,70 @@ fi"#
             data_only: false,
             reprovision: true,
             schedule_policy: Some(RestoreSchedulePolicy::Discard),
+            server_type: None,
         },
         Some(&creds),
         &CancellationToken::new(),
     )
     .unwrap();
     assert!(matches!(
-        reprov,
+        reprov_refused,
         BackupRestorePrepared::Refused {
-            why: NoBackupRestore::ReprovisionDeferred
+            why: NoBackupRestore::ReprovisionRefused { .. }
         }
     ));
+
+    // Cross-target reprovision with explicit server_type + unreachable/unprovisioned dest target
+    let ssh_pub = dir.path().join("id_ed25519.pub");
+    fs::write(
+        &ssh_pub,
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey test@local\n",
+    )
+    .unwrap();
+    let dest = Target {
+        name: "recovery-eu".into(),
+        config: TargetConfig {
+            provider: "hetzner-cloud".into(),
+            region: Some("nbg1".into()),
+            ssh_key_path: Some(ssh_pub),
+            ..Default::default()
+        },
+        credentials: TargetCredentials {
+            hetzner_token: Some("hcloud_test_token".into()),
+        },
+    };
+    cli_core::save_target(&ctx.store(), &dest).unwrap();
+    let dest_ref = TargetRef::named(&ctx, "recovery-eu").unwrap();
+    let reprov_ready = restore_prepare_with_context(
+        &ctx,
+        &target,
+        &dest_ref,
+        &BackupRestoreRequest {
+            source: BackupRepoSource::Local,
+            snapshot: None,
+            data_only: false,
+            reprovision: true,
+            schedule_policy: Some(RestoreSchedulePolicy::Discard),
+            server_type: Some("cx32".into()),
+        },
+        Some(&creds),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    let BackupRestorePrepared::Ready { steps, plan, .. } = reprov_ready else {
+        panic!("expected reprovision Ready");
+    };
+    assert_eq!(
+        steps.first().map(String::as_str),
+        Some("Reprovision target")
+    );
+    let up_plan = plan
+        .payload
+        .reprovision_up
+        .as_ref()
+        .expect("reprovision_up");
+    assert_eq!(up_plan.payload.target.name(), "recovery-eu");
+    assert_eq!(up_plan.payload.server_type.as_deref(), Some("cx32"));
 
     // Missing schedule choice on full restore
     let missing_sched = restore_prepare(
@@ -925,6 +1038,7 @@ fi"#
             data_only: false,
             reprovision: false,
             schedule_policy: None,
+            server_type: None,
         },
         Some(&creds),
         &CancellationToken::new(),
@@ -948,6 +1062,7 @@ fi"#
             data_only: true,
             reprovision: false,
             schedule_policy: None,
+            server_type: None,
         },
         Some(&creds),
         &CancellationToken::new(),
@@ -958,7 +1073,9 @@ fi"#
     };
     assert_eq!(plan.class, PlanClass::Destructive);
     assert!(steps.len() >= 4);
-    assert!(!serde_json::to_string(&*plan).unwrap().contains("restore-pass-secret"));
+    assert!(!serde_json::to_string(&*plan)
+        .unwrap()
+        .contains("restore-pass-secret"));
 
     let reporter = CollectReporter::new();
     let executed = restore_execute(&access, *plan, &reporter, &CancellationToken::new()).unwrap();

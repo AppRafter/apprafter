@@ -62,7 +62,9 @@ import { usePlatform } from '../../state/platform';
 import { useRead } from '../../state/read';
 import { useScope } from '../../state/scope';
 import { useShownFailure } from '../../state/shownFailure';
+import { storeTargetNames, useTargetList } from '../../state/targets';
 import { formatLocalTimestamp } from '../../state/timestamps';
+import { TargetCataloguePicker } from '../target/LifecycleModals';
 import {
   BACKUP_SET_KEY_SPECS,
   describeCheckOutcome,
@@ -1751,8 +1753,17 @@ export function BackupRestoreModal({
 }): ReactNode {
   const scope = useScope();
   const { auth } = usePlatform();
+  const targetListQuery = useTargetList();
+  const availableTargets = (() => {
+    const names = targetListQuery.data ? storeTargetNames(targetListQuery.data) : [];
+    return names.includes(target) ? names : [target, ...names];
+  })();
+  const [destTarget, setDestTarget] = useState(target);
   const [snapshot, setSnapshot] = useState(initialSnapshot ?? '');
   const [dataOnly, setDataOnly] = useState(false);
+  const [reprovision, setReprovision] = useState(false);
+  const [serverType, setServerType] = useState('');
+  const [catalogueOpen, setCatalogueOpen] = useState(false);
   const [schedulePolicy, setSchedulePolicy] = useState<RestoreSchedulePolicy>('discard');
   const [confirmTarget, setConfirmTarget] = useState('');
   const [creds, setCreds] = useState<CredsDraft>(EMPTY_CREDS);
@@ -1764,6 +1775,7 @@ export function BackupRestoreModal({
   const discardIfReady = useDiscardReady();
   const alive = useRef(true);
   const snapSelectId = useId();
+  const destSelectId = useId();
 
   useEffect(() => {
     alive.current = true;
@@ -1778,16 +1790,18 @@ export function BackupRestoreModal({
     else if (prepareRead.state.status === 'cancelled') setRefusal('Preparation cancelled.');
   }, [prepareRead.state, scope, showFailure]);
 
-  const targetMatches = confirmTarget.trim() === target;
+  const effectiveDest = destTarget.trim() === '' ? target : destTarget.trim();
+  const targetMatches = confirmTarget.trim() === effectiveDest;
 
   const handlePrepare = async () => {
     if (preparing) return;
     setRefusal(null);
     if (!targetMatches) {
-      setRefusal(`Type "${target}" to confirm destructive restore against this cluster.`);
+      setRefusal(`Type "${effectiveDest}" to confirm destructive restore against this target.`);
       return;
     }
     setPreparing(true);
+    const trimmedSku = optTrim(serverType);
     const prepared = await prepareRead.run(
       () =>
         prepare(
@@ -1796,8 +1810,10 @@ export function BackupRestoreModal({
             source,
             snapshot: optTrim(snapshot),
             dataOnly,
-            reprovision: false,
+            reprovision,
             schedulePolicy: dataOnly ? null : schedulePolicy,
+            ...(effectiveDest !== target ? { destTarget: effectiveDest } : {}),
+            ...(reprovision && trimmedSku !== null ? { serverType: trimmedSku } : {}),
           },
           toCredsInput(creds),
         ),
@@ -1821,7 +1837,13 @@ export function BackupRestoreModal({
     return (
       <PlanConfirm
         view={plan}
-        title={dataOnly ? 'Execute data-only restore' : 'Execute full cluster restore'}
+        title={
+          reprovision
+            ? 'Execute reprovision & restore'
+            : dataOnly
+              ? 'Execute data-only restore'
+              : 'Execute full cluster restore'
+        }
         confirmLabel="Restore cluster"
         auth={auth}
         onDone={(res) => {
@@ -1854,8 +1876,8 @@ export function BackupRestoreModal({
 
   return (
     <Modal
-      title={`Restore snapshot · ${target}`}
-      width={600}
+      title={`Restore snapshot · ${effectiveDest}`}
+      width={catalogueOpen ? 760 : 600}
       layer="form"
       onClose={onClose}
       footer={
@@ -1875,12 +1897,34 @@ export function BackupRestoreModal({
         <AlertCallout
           tone="warn"
           icon={ClockCounterClockwiseIcon}
-          title="Overwrites live cluster state"
+          title={
+            reprovision ? 'Provisions fresh cluster and restores' : 'Overwrites live cluster state'
+          }
         >
-          Restoring from {repoSourceLabel(source)} pauses workloads, replays
-          database/volume/Redis/JetStream data, and resumes applications. Requires OS
-          authentication.
+          {reprovision
+            ? `Provisions a fresh cluster on ${effectiveDest}, installs PlatformStack, and replays ${repoSourceLabel(source)}. Requires OS authentication.`
+            : `Restoring from ${repoSourceLabel(source)} onto ${effectiveDest} pauses workloads, replays database/volume/Redis/JetStream data, and resumes applications. Requires OS authentication.`}
         </AlertCallout>
+        <div>
+          <label className="bak-kv-label" htmlFor={destSelectId}>
+            Destination target (--target)
+          </label>
+          <select
+            id={destSelectId}
+            className="net-select"
+            value={effectiveDest}
+            onChange={(e) => {
+              setDestTarget(e.target.value);
+              setConfirmTarget('');
+            }}
+          >
+            {availableTargets.map((t) => (
+              <option key={t} value={t}>
+                {t === target ? `${t} (current)` : t}
+              </option>
+            ))}
+          </select>
+        </div>
         {availableSnapshots !== undefined && availableSnapshots.length > 0 && (
           <div>
             <label className="bak-kv-label" htmlFor={snapSelectId}>
@@ -1930,20 +1974,54 @@ export function BackupRestoreModal({
           <div className="data-segment-row">
             <Button
               size={26}
-              variant={!dataOnly ? 'primary' : 'secondary'}
-              onClick={() => setDataOnly(false)}
+              variant={!dataOnly && !reprovision ? 'primary' : 'secondary'}
+              onClick={() => {
+                setDataOnly(false);
+                setReprovision(false);
+                setCatalogueOpen(false);
+              }}
             >
               Full into running cluster
             </Button>
             <Button
               size={26}
               variant={dataOnly ? 'primary' : 'secondary'}
-              onClick={() => setDataOnly(true)}
+              onClick={() => {
+                setDataOnly(true);
+                setReprovision(false);
+                setCatalogueOpen(false);
+              }}
             >
               Data only (claims &amp; databases)
             </Button>
+            <Button
+              size={26}
+              variant={reprovision ? 'primary' : 'secondary'}
+              onClick={() => {
+                setDataOnly(false);
+                setReprovision(true);
+              }}
+            >
+              Reprovision fresh cluster (--reprovision)
+            </Button>
           </div>
         </div>
+        {reprovision && (
+          <div className="data-form">
+            <TextField
+              label="Hetzner server type (--server-type, optional)"
+              value={serverType}
+              onChange={setServerType}
+              placeholder="cx22"
+            />
+            <TargetCataloguePicker
+              target={effectiveDest}
+              sku={serverType}
+              onPickSku={setServerType}
+              onExpandedChange={setCatalogueOpen}
+            />
+          </div>
+        )}
         {!dataOnly && (
           <div className="data-segment">
             <span className="bak-kv-label">Source backup schedule policy</span>
@@ -1966,10 +2044,10 @@ export function BackupRestoreModal({
           </div>
         )}
         <TextField
-          label={`Confirm target name ("${target}")`}
+          label={`Confirm target name ("${effectiveDest}")`}
           value={confirmTarget}
           onChange={setConfirmTarget}
-          placeholder={target}
+          placeholder={effectiveDest}
         />
         <CredsFields draft={creds} onChange={setCreds} />
         {refusal !== null && (

@@ -406,6 +406,8 @@ export function describeNoBackupRestore(why: NoBackupRestore): string {
       return 'Data-only restore and reprovision cannot be combined.';
     case 'reprovision_deferred':
       return 'Full VM reprovisioning during restore is deferred in AppRafter Desktop; use Into-Running cluster restore or `apprafter restore --reprovision` from CLI.';
+    case 'reprovision_refused':
+      return why.detail;
     case 'repo_or_creds_missing':
       return why.detail;
     case 'schedule_choice_required':

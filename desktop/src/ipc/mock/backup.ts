@@ -1092,25 +1092,30 @@ export function backupHandlers(bridge: BackupMockBridge): Record<string, Handler
         typeof a.dataOnly !== 'boolean' ||
         typeof a.reprovision !== 'boolean' ||
         (a.snapshot !== null && typeof a.snapshot !== 'string') ||
-        (a.schedulePolicy !== null && a.schedulePolicy !== 'keep' && a.schedulePolicy !== 'discard')
+        (a.schedulePolicy !== null &&
+          a.schedulePolicy !== 'keep' &&
+          a.schedulePolicy !== 'discard') ||
+        (a.destTarget !== undefined && a.destTarget !== null && typeof a.destTarget !== 'string') ||
+        (a.serverType !== undefined && a.serverType !== null && typeof a.serverType !== 'string')
       ) {
         return Promise.reject('invalid args for op_start_backup_restore_prepare');
       }
       const form = a as unknown as BackupRestoreForm;
       const target = form.target;
-      return startOp(target, 'backup-restore-prepare', () => {
+      const destTarget =
+        form.destTarget !== undefined && form.destTarget !== null && form.destTarget.trim() !== ''
+          ? form.destTarget.trim()
+          : target;
+      const serverType =
+        form.serverType !== undefined && form.serverType !== null && form.serverType.trim() !== ''
+          ? form.serverType.trim()
+          : null;
+      return startOp(destTarget, 'backup-restore-prepare', () => {
         const s = getState(target);
         if (form.reprovision && form.dataOnly) {
           const refused: BackupRestorePrepared = {
             prepare: 'refused',
             why: { why: 'conflicting_modes' },
-          };
-          return refused as unknown as JsonValue;
-        }
-        if (form.reprovision) {
-          const refused: BackupRestorePrepared = {
-            prepare: 'refused',
-            why: { why: 'reprovision_deferred' },
           };
           return refused as unknown as JsonValue;
         }
@@ -1132,6 +1137,18 @@ export function backupHandlers(bridge: BackupMockBridge): Record<string, Handler
         const snapshot =
           form.snapshot && form.snapshot.trim() !== '' ? form.snapshot.trim() : 'latest';
         const policy: RestoreSchedulePolicy = form.schedulePolicy ?? 'discard';
+        const replaySteps = [
+          'Fetch & unpack backup snapshot',
+          'Restore imported TLS certificates',
+          'Apply PlatformStack configuration',
+          'Ensure target namespaces',
+          'Restore & re-seal SourceCredentials',
+          'Apply Applications gated (replicas=0)',
+          'Wait for ResourceClaims ready',
+          'Load database, volume, Redis & JetStream data',
+          'Re-seal user Secrets',
+          'Resume workloads',
+        ];
         const steps = form.dataOnly
           ? [
               'Fetch & unpack backup snapshot',
@@ -1140,39 +1157,44 @@ export function backupHandlers(bridge: BackupMockBridge): Record<string, Handler
               'Load database, volume, Redis & JetStream data',
               'Resume workloads',
             ]
-          : [
-              'Fetch & unpack backup snapshot',
-              'Restore imported TLS certificates',
-              'Apply PlatformStack configuration',
-              'Ensure target namespaces',
-              'Restore & re-seal SourceCredentials',
-              'Apply Applications gated (replicas=0)',
-              'Wait for ResourceClaims ready',
-              'Load database, volume, Redis & JetStream data',
-              'Re-seal user Secrets',
-              'Resume workloads',
-            ];
+          : form.reprovision
+            ? ['Reprovision target', ...replaySteps]
+            : replaySteps;
+        const changes = [
+          ...(form.reprovision
+            ? [
+                {
+                  kind: 'ClusterReprovision',
+                  object: `${destTarget} (${serverType ?? 'configured SKU'})`,
+                  action: 'replace' as const,
+                  detail: `Provision fresh Hetzner Cloud node (${serverType ?? 'default SKU'}), fetch kubeconfig, and bootstrap PlatformStack`,
+                },
+              ]
+            : []),
+          {
+            kind: 'ClusterRestore',
+            object: `${destTarget} <- ${repo} (${snapshot})`,
+            action: 'replace' as const,
+            detail: form.dataOnly
+              ? 'Quiesce workloads, reload claim data only, and resume workloads'
+              : 'Restore CRs, secrets, certs, and native data onto cluster',
+          },
+        ];
         const plan = holdPlan(
-          target,
+          destTarget,
           {
             class: 'destructive',
-            title: `${form.dataOnly ? 'Data-only' : 'Full'} restore · ${target}`,
-            target,
-            changes: [
-              {
-                kind: 'ClusterRestore',
-                object: `${target} <- ${repo} (${snapshot})`,
-                action: 'replace',
-                detail: form.dataOnly
-                  ? 'Quiesce workloads, reload claim data only, and resume workloads'
-                  : 'Restore CRs, secrets, certs, and native data onto running cluster',
-              },
-            ],
+            title: form.reprovision
+              ? `Reprovision & restore · ${destTarget}`
+              : `${form.dataOnly ? 'Data-only' : 'Full'} restore · ${destTarget}`,
+            target: destTarget,
+            changes,
           },
           true,
           () => {
+            const destState = getState(destTarget);
             if (!form.dataOnly && policy === 'discard') {
-              s.status = { ...s.status, enabled: false };
+              destState.status = { ...destState.status, enabled: false };
             }
             const out: BackupRestoreExecuted = {
               outcome: 'restored',

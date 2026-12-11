@@ -475,7 +475,7 @@ export function LifecycleModalHost({
   }
 }
 
-function TargetCataloguePicker({
+export function TargetCataloguePicker({
   target,
   sku,
   onPickSku,

@@ -3,4 +3,4 @@
 import type { BackupRepoSource } from "./BackupRepoSource";
 import type { RestoreSchedulePolicy } from "./RestoreSchedulePolicy";
 
-export type BackupRestoreForm = { target: string, source: BackupRepoSource, snapshot: string | null, dataOnly: boolean, reprovision: boolean, schedulePolicy: RestoreSchedulePolicy | null, };
+export type BackupRestoreForm = { target: string, source: BackupRepoSource, snapshot: string | null, dataOnly: boolean, reprovision: boolean, schedulePolicy: RestoreSchedulePolicy | null, destTarget?: string, serverType?: string, };

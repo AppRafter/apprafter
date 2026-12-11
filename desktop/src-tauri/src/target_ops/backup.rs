@@ -11,9 +11,9 @@ use std::sync::Arc;
 use apprafter_core::backup::{
     check_execute, check_prepare, create_execute, create_prepare, disable_execute, disable_prepare,
     enable_execute, enable_prepare, export_execute, export_prepare, list_snapshots, prune_execute,
-    prune_prepare, restore_execute, restore_prepare, run_execute, run_prepare, set_execute,
-    set_prepare, show_snapshot, unlock_execute, unlock_prepare, BackupCheckPayload,
-    BackupCheckPrepared as CoreCheckPrepared, BackupCreatePayload,
+    prune_prepare, restore_execute_with_context, restore_prepare_with_context, run_execute,
+    run_prepare, set_execute, set_prepare, show_snapshot, unlock_execute, unlock_prepare,
+    BackupCheckPayload, BackupCheckPrepared as CoreCheckPrepared, BackupCreatePayload,
     BackupCreatePrepared as CoreCreatePrepared, BackupCreateRequest, BackupCredentials,
     BackupDisablePayload, BackupDisablePrepared as CoreDisablePrepared, BackupEnablePayload,
     BackupEnablePrepared as CoreEnablePrepared, BackupEnableRequest, BackupExportPayload,
@@ -125,6 +125,39 @@ where
             return Err(CoreError::Cancelled);
         }
         let executed = execute(&access, plan, reporter, cancel)?;
+        Ok(Outcome::Completed {
+            result: super::to_json(&executed),
+        })
+    });
+    let view = ops.register_plan(parts, exec);
+    if !reads.foreground_ticket_valid(stamp) || cancel.check().is_err() {
+        ops.discard(view.op_id);
+        return Err(CoreError::Cancelled);
+    }
+    Ok(view)
+}
+
+fn hold_restore_plan(
+    ops: &Arc<OperationManager>,
+    reads: &Arc<Registry>,
+    stamp: u64,
+    cancel: &CancellationToken,
+    plan: Plan<BackupRestorePayload>,
+    dest_target: String,
+    exec_ctx: apprafter_core::Context,
+) -> apprafter_core::CoreResult<PlanView> {
+    let parts = PlanParts {
+        target: Some(dest_target),
+        changes: plan.changes.clone(),
+        requires_gesture: true,
+        ..PlanParts::new(plan.class, plan.title.clone(), "restore")
+    };
+    let entry_reads = Arc::clone(reads);
+    let exec: Executor = Box::new(move |reporter, cancel| {
+        if !entry_reads.foreground_ticket_valid(stamp) {
+            return Err(CoreError::Cancelled);
+        }
+        let executed = restore_execute_with_context(&exec_ctx, plan, reporter, cancel)?;
         Ok(Outcome::Completed {
             result: super::to_json(&executed),
         })
@@ -797,7 +830,15 @@ pub fn start_backup_restore_prepare(
     let reads = Arc::clone(&shell.reads);
     let ops = Arc::clone(&shell.ops);
     let context = shell.tool_context_later();
-    let op_target = form.target.trim().to_string();
+    let exec_context = shell.tool_context_later();
+    let source_target = form.target.trim().to_string();
+    let dest_target = form
+        .dest_target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&source_target)
+        .to_string();
     let creds = convert_creds(creds);
     let req = BackupRestoreRequest {
         source: form.source,
@@ -805,18 +846,26 @@ pub fn start_backup_restore_prepare(
         data_only: form.data_only,
         reprovision: form.reprovision,
         schedule_policy: form.schedule_policy,
+        server_type: form.server_type,
     };
-    let title = format!("Restore backup · {op_target}");
-    let listed = op_target.clone();
+    let title = format!("Restore backup · {dest_target}");
+    let listed = dest_target.clone();
     let executor: Executor = Box::new(move |_reporter, cancel| {
         if !reads.foreground_ticket_valid(stamp) {
             return Err(CoreError::Cancelled);
         }
         cancel.check()?;
         let ctx = context();
-        let named = TargetRef::named(&ctx, &op_target)?;
-        let access = ClusterAccess::open(&ctx, &named, cancel)?;
-        let out = match restore_prepare(&access, &req, creds.as_ref(), cancel)? {
+        let source_named = TargetRef::named(&ctx, &source_target)?;
+        let dest_named = TargetRef::named(&ctx, &dest_target)?;
+        let out = match restore_prepare_with_context(
+            &ctx,
+            &source_named,
+            &dest_named,
+            &req,
+            creds.as_ref(),
+            cancel,
+        )? {
             CoreRestorePrepared::Refused { why } => BackupRestorePrepared::Refused { why },
             CoreRestorePrepared::Ready {
                 repo,
@@ -831,17 +880,9 @@ pub fn start_backup_restore_prepare(
                 }
                 cancel.check()?;
                 let p: Box<Plan<BackupRestorePayload>> = plan;
-                let target_name = p.payload.target.name().to_owned();
-                let view = hold_plan(
-                    &ops,
-                    &reads,
-                    stamp,
-                    cancel,
-                    *p,
-                    target_name,
-                    access,
-                    restore_execute,
-                )?;
+                let dest_name = p.payload.target.name().to_owned();
+                let view =
+                    hold_restore_plan(&ops, &reads, stamp, cancel, *p, dest_name, exec_context())?;
                 BackupRestorePrepared::Ready {
                     repo,
                     snapshot,

@@ -346,6 +346,12 @@ pub struct BackupRestoreForm {
     pub data_only: bool,
     pub reprovision: bool,
     pub schedule_policy: Option<RestoreSchedulePolicy>,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub dest_target: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub server_type: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

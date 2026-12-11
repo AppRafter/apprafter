@@ -13,13 +13,13 @@ use backup_core::ResticRunner;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::access_context;
 use super::creds::{
-    default_local_repo_path, resolve_offsite_creds, resolve_passphrase_only_or_s3, BackupCredentials,
-    BackupRepoSource, CanonicalCreds,
+    default_local_repo_path, resolve_offsite_creds, resolve_passphrase_only_or_s3,
+    BackupCredentials, BackupRepoSource, CanonicalCreds,
 };
 use super::runner::CoreResticRunner;
 use super::status::{read_cluster_uid, spec_backup_from_cluster};
-use super::access_context;
 use crate::cancel::CancellationToken;
 use crate::cluster::ClusterAccess;
 use crate::error::{CoreError, CoreResult};
@@ -120,17 +120,28 @@ pub struct BackupSnapshotDetail {
     pub passed_over_unfinished: Vec<SnapshotUnfinishedRun>,
 }
 
-pub(crate) fn resolve_target_repo_and_creds(
-    access: &ClusterAccess,
+pub(crate) fn resolve_repo_and_creds_with_context(
+    ctx: &crate::context::Context,
+    source_target: &crate::target_ref::TargetRef,
+    access_opt: Option<&ClusterAccess>,
     source: &BackupRepoSource,
     creds_input: Option<&BackupCredentials>,
     cancel: &CancellationToken,
 ) -> CoreResult<(String, CanonicalCreds)> {
-    let spec_backup = spec_backup_from_cluster(access.kube(), cancel)
-        .ok()
-        .flatten();
+    let spec_backup = match access_opt {
+        Some(access) => spec_backup_from_cluster(access.kube(), cancel)
+            .ok()
+            .flatten(),
+        None => None,
+    };
     match source {
         BackupRepoSource::Cluster => {
+            if access_opt.is_none() {
+                return Err(CoreError::from(cli_core::CliError::Other(
+                    "cluster unreachable or backup repository not configured; choose Local or Custom repo"
+                        .to_string(),
+                )));
+            }
             let bucket = spec_backup
                 .as_ref()
                 .and_then(|s| s.get("bucket"))
@@ -144,15 +155,14 @@ pub(crate) fn resolve_target_repo_and_creds(
                 .to_string();
             let creds = resolve_offsite_creds(
                 creds_input,
-                Some(access.kube()),
+                access_opt.map(|a| a.kube()),
                 spec_backup.as_ref(),
                 cancel,
             )?;
             Ok((bucket, creds))
         }
         BackupRepoSource::Local => {
-            let ctx = access_context(access)?;
-            let repo = default_local_repo_path(ctx, access.target().name())
+            let repo = default_local_repo_path(ctx, source_target.name())
                 .to_string_lossy()
                 .to_string();
             let creds = resolve_passphrase_only_or_s3(creds_input, None, None, cancel)?;
@@ -167,13 +177,30 @@ pub(crate) fn resolve_target_repo_and_creds(
             }
             let creds = resolve_passphrase_only_or_s3(
                 creds_input,
-                Some(access.kube()),
+                access_opt.map(|a| a.kube()),
                 spec_backup.as_ref(),
                 cancel,
             )?;
             Ok((repo_trimmed, creds))
         }
     }
+}
+
+pub(crate) fn resolve_target_repo_and_creds(
+    access: &ClusterAccess,
+    source: &BackupRepoSource,
+    creds_input: Option<&BackupCredentials>,
+    cancel: &CancellationToken,
+) -> CoreResult<(String, CanonicalCreds)> {
+    let ctx = access_context(access)?;
+    resolve_repo_and_creds_with_context(
+        ctx,
+        access.target(),
+        Some(access),
+        source,
+        creds_input,
+        cancel,
+    )
 }
 
 pub fn list_snapshots(
@@ -186,7 +213,11 @@ pub fn list_snapshots(
     let (repo, creds) = resolve_target_repo_and_creds(access, &req.source, creds_input, cancel)?;
     let pass = creds
         .passphrase()
-        .ok_or_else(|| CoreError::from(cli_core::CliError::Other("missing restic passphrase".into())))?
+        .ok_or_else(|| {
+            CoreError::from(cli_core::CliError::Other(
+                "missing restic passphrase".into(),
+            ))
+        })?
         .expose()
         .to_string();
 
@@ -250,7 +281,10 @@ pub fn list_snapshots(
                     (SnapshotOriginKind::ThisCluster, Some(uid.to_string()))
                 }
                 SnapshotOrigin::OtherCluster => {
-                    let other_uid = tags.iter().find_map(|t| tag_cluster_uid(t)).map(str::to_string);
+                    let other_uid = tags
+                        .iter()
+                        .find_map(|t| tag_cluster_uid(t))
+                        .map(str::to_string);
                     (SnapshotOriginKind::OtherCluster, other_uid)
                 }
                 SnapshotOrigin::Legacy => {
@@ -259,7 +293,10 @@ pub fn list_snapshots(
                 }
             },
             None => {
-                let first_uid = tags.iter().find_map(|t| tag_cluster_uid(t)).map(str::to_string);
+                let first_uid = tags
+                    .iter()
+                    .find_map(|t| tag_cluster_uid(t))
+                    .map(str::to_string);
                 if first_uid.is_none() {
                     contains_legacy = true;
                     (SnapshotOriginKind::Legacy, None)
@@ -310,7 +347,11 @@ pub fn show_snapshot(
     let (repo, creds) = resolve_target_repo_and_creds(access, source, creds_input, cancel)?;
     let pass = creds
         .passphrase()
-        .ok_or_else(|| CoreError::from(cli_core::CliError::Other("missing restic passphrase".into())))?
+        .ok_or_else(|| {
+            CoreError::from(cli_core::CliError::Other(
+                "missing restic passphrase".into(),
+            ))
+        })?
         .expose()
         .to_string();
 
