@@ -19,6 +19,7 @@ import {
   opStartPlatformUpgradePrepare,
 } from '../../ipc/api';
 import type { AutoscaleMode } from '../../ipc/generated/AutoscaleMode';
+import type { Component as PlatformComponentRow } from '../../ipc/generated/Component';
 import type { OpId } from '../../ipc/generated/OpId';
 import type { PlanView } from '../../ipc/generated/PlanView';
 import type { PlatformAutoscaleExecuted } from '../../ipc/generated/PlatformAutoscaleExecuted';
@@ -70,12 +71,20 @@ function useDiscardReady() {
 export function PlatformUpgradeModal({
   target,
   currentPin,
+  initialStrategy,
+  initialVersion,
+  knownVersions,
   prepare = opStartPlatformUpgradePrepare,
   onDone,
   onClose,
 }: {
   readonly target: string;
   readonly currentPin: string | null;
+  readonly initialStrategy?: 'channel' | 'pin' | undefined;
+  readonly initialVersion?: string | undefined;
+  readonly knownVersions?:
+    | readonly { readonly version: string; readonly tag: string }[]
+    | undefined;
   readonly prepare?: ((args: PlatformUpgradeForm) => Promise<OpId>) | undefined;
   readonly onDone: (message: OutcomeMessage) => void;
   readonly onClose: () => void;
@@ -83,9 +92,9 @@ export function PlatformUpgradeModal({
   const scope = useScope();
   const { auth } = usePlatform();
   const [strategy, setStrategy] = useState<'channel' | 'pin'>(
-    currentPin !== null ? 'pin' : 'channel',
+    initialStrategy ?? (currentPin !== null ? 'pin' : 'channel'),
   );
-  const [toVersion, setToVersion] = useState(currentPin ?? '');
+  const [toVersion, setToVersion] = useState(initialVersion ?? currentPin ?? '');
   const [cached, setCached] = useState(false);
   const [preparing, setPreparing] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
@@ -226,13 +235,34 @@ export function PlatformUpgradeModal({
           </label>
         </div>
         {strategy === 'pin' && (
-          <TextField
-            label="Target version (--to)"
-            placeholder="0.2.80"
-            value={toVersion}
-            onChange={setToVersion}
-            hint="Writes spec.pin on PlatformStack/default."
-          />
+          <>
+            {knownVersions !== undefined && knownVersions.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <span style={{ fontSize: 12, color: 'var(--fg-muted)' }}>
+                  Reported &amp; history releases
+                </span>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                  {knownVersions.map((entry) => (
+                    <Button
+                      key={entry.version}
+                      size={26}
+                      variant={toVersion.trim() === entry.version ? 'primary' : 'secondary'}
+                      onClick={() => setToVersion(entry.version)}
+                    >
+                      {`${entry.version} (${entry.tag})`}
+                    </Button>
+                  ))}
+                </div>
+              </div>
+            )}
+            <TextField
+              label="Target version (--to)"
+              placeholder="0.2.80"
+              value={toVersion}
+              onChange={setToVersion}
+              hint="Writes spec.pin on PlatformStack/default."
+            />
+          </>
         )}
         <label className="platform-choice" htmlFor={cachedId}>
           <input
@@ -251,20 +281,38 @@ export function PlatformUpgradeModal({
 export function PlatformFreezeModal({
   target,
   initialComponent = '',
+  initialVersion = null,
+  components = [],
   prepare = opStartPlatformFreezePrepare,
   onDone,
   onClose,
 }: {
   readonly target: string;
   readonly initialComponent?: string | undefined;
+  readonly initialVersion?: string | null | undefined;
+  readonly components?: readonly PlatformComponentRow[] | undefined;
   readonly prepare?: ((args: PlatformFreezeForm) => Promise<OpId>) | undefined;
   readonly onDone: (message: OutcomeMessage) => void;
   readonly onClose: () => void;
 }): ReactNode {
   const scope = useScope();
   const { auth } = usePlatform();
-  const [component, setComponent] = useState(initialComponent);
-  const [version, setVersion] = useState('');
+  const componentSelectId = useId();
+  const hasKnownMatch =
+    initialComponent !== '' && components.some((c) => c.name === initialComponent);
+  const initialPick =
+    components.length === 0
+      ? '__custom__'
+      : initialComponent === ''
+        ? (components[0]?.name ?? '__custom__')
+        : hasKnownMatch
+          ? initialComponent
+          : '__custom__';
+  const [selectedName, setSelectedName] = useState(initialPick);
+  const [customComponent, setCustomComponent] = useState(hasKnownMatch ? '' : initialComponent);
+  const [version, setVersion] = useState(initialVersion ?? '');
+  const component = selectedName === '__custom__' ? customComponent : selectedName;
+  const selectedRow = components.find((c) => c.name === component) ?? null;
   const [preparing, setPreparing] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
   const [plan, setPlan] = useState<{ view: PlanView; resolvedFromCluster: boolean } | null>(null);
@@ -389,12 +437,67 @@ export function PlatformFreezeModal({
             {refusal}
           </AlertCallout>
         )}
-        <TextField
-          label="Component name"
-          placeholder="cilium"
-          value={component}
-          onChange={setComponent}
-        />
+        {components.length > 0 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <label htmlFor={componentSelectId} style={{ fontSize: 12, color: 'var(--fg-muted)' }}>
+              Component
+            </label>
+            <select
+              id={componentSelectId}
+              className="net-select"
+              value={selectedName}
+              onChange={(e) => {
+                const next = e.target.value;
+                setSelectedName(next);
+                if (next !== '__custom__') {
+                  const match = components.find((c) => c.name === next);
+                  setVersion(match?.frozenAt ?? '');
+                }
+              }}
+            >
+              {components.map((c) => (
+                <option key={c.name} value={c.name}>
+                  {c.name}
+                  {c.version ? ` · running ${c.version}` : ''}
+                  {c.frozenAt ? ` (pinned ${c.frozenAt})` : ''}
+                </option>
+              ))}
+              <option value="__custom__">Custom component…</option>
+            </select>
+          </div>
+        )}
+        {(selectedName === '__custom__' || components.length === 0) && (
+          <TextField
+            label="Component name"
+            placeholder="cilium"
+            value={customComponent}
+            onChange={setCustomComponent}
+          />
+        )}
+        {selectedRow !== null && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+            }}
+          >
+            <span style={{ fontSize: 12, color: 'var(--fg-muted)' }}>
+              Live version: <code>{selectedRow.version ?? 'unreported'}</code>
+              {selectedRow.frozenAt !== null ? ` · pinned at ${selectedRow.frozenAt}` : ''}
+            </span>
+            {selectedRow.version !== null && (
+              <Button
+                size={26}
+                variant="secondary"
+                onClick={() => setVersion(selectedRow.version ?? '')}
+              >
+                {`Lock at running version (${selectedRow.version})`}
+              </Button>
+            )}
+          </div>
+        )}
         <TextField
           label="Version (optional)"
           placeholder="Leave blank to use live cluster version"

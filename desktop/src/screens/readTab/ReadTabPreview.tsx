@@ -57,8 +57,10 @@ import type { AccessActions } from '../access/AccessState';
 import { NodePrepModal } from '../nodes/NodePrepModal';
 import { NodesScreen } from '../nodes/NodesScreen';
 import { OverviewScreen } from '../overview/OverviewScreen';
+import { PlatformRescueModal } from '../platform/PlatformModals';
 import { PlatformScreen } from '../platform/PlatformScreen';
 import { PlatformScreenHost } from '../platform/PlatformScreenHost';
+import type { OutcomeMessage } from '../platform/platformCopy';
 
 /**
  * The wire the owner reads and starts through: the four frozen D5 read methods this state leaf
@@ -250,6 +252,8 @@ function ReadTabPreviewTab({
   const [nodePrepOpen, setNodePrepOpen] = useState(false);
   const [nodePrepDone, setNodePrepDone] = useState<string | null>(null);
   const [nodePrepShown, showNodePrepFailure] = useShownFailure();
+  const [rescueOpen, setRescueOpen] = useState(false);
+  const [rescueOutcome, setRescueOutcome] = useState<OutcomeMessage | null>(null);
   const active = useTabActive();
 
   // Only an actually shown Nodes page asks the host to open: the Nodes section shown, this
@@ -396,19 +400,99 @@ function ReadTabPreviewTab({
   // neutral panel that invites the Refresh by name. It sits before the section screens so the
   // screens' own JSX hunks stay exactly as they are.
   if (idleUnread) {
+    const idleActions =
+      enablePlatformMutations && section === 'nodes' ? (
+        <Button
+          onClick={() => {
+            showNodePrepFailure(null);
+            setNodePrepDone(null);
+            setNodePrepOpen(true);
+          }}
+        >
+          Prepare node…
+        </Button>
+      ) : enablePlatformMutations && section === 'platform' ? (
+        <Button
+          onClick={() => {
+            setRescueOutcome(null);
+            setRescueOpen(true);
+          }}
+        >
+          Rescue…
+        </Button>
+      ) : undefined;
     return (
       <div className="page">
         <PageHeader
           title={section === 'overview' ? 'Overview' : section === 'nodes' ? 'Nodes' : 'Platform'}
           size={22}
           sub="Live is paused, so this page has not read anything yet."
-          actions={controls}
+          actions={
+            idleActions !== undefined ? (
+              <>
+                {idleActions}
+                {controls}
+              </>
+            ) : (
+              controls
+            )
+          }
         />
+        {nodePrepShown !== null && (
+          <ErrorPanel error={nodePrepShown.error} onAction={() => showNodePrepFailure(null)} />
+        )}
+        {nodePrepDone !== null && (
+          <AlertCallout
+            tone="ok"
+            title="Node preparation completed"
+            actions={
+              <Button size={26} onClick={() => setNodePrepDone(null)}>
+                Dismiss
+              </Button>
+            }
+          >
+            {nodePrepDone}
+          </AlertCallout>
+        )}
+        {rescueOutcome !== null && (
+          <AlertCallout
+            tone={rescueOutcome.tone}
+            title={rescueOutcome.title}
+            actions={
+              <Button size={26} onClick={() => setRescueOutcome(null)}>
+                Dismiss
+              </Button>
+            }
+          >
+            {rescueOutcome.detail}
+          </AlertCallout>
+        )}
         <StatePanel
           tone="neutral"
           title="Not read yet"
           text="The Live switch is paused and this page has read nothing so far. Press Refresh to read it now."
         />
+        {enablePlatformMutations && section === 'nodes' && nodePrepOpen && (
+          <NodePrepModal
+            target={owner.target}
+            onDone={(summary) => {
+              setNodePrepDone(summary);
+              refreshInspection();
+            }}
+            onFailed={(error, change) => showNodePrepFailure(error, change)}
+            onClose={() => setNodePrepOpen(false)}
+          />
+        )}
+        {enablePlatformMutations && section === 'platform' && rescueOpen && (
+          <PlatformRescueModal
+            target={owner.target}
+            onDone={(outcome) => {
+              setRescueOutcome(outcome);
+              refreshRead();
+            }}
+            onClose={() => setRescueOpen(false)}
+          />
+        )}
       </div>
     );
   }

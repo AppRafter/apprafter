@@ -160,11 +160,15 @@ interface SealSecretModalProps {
 function SealSecretModal({ target, initialRow, onSealed, onClose }: SealSecretModalProps) {
   const { auth } = usePlatform();
   const queryClient = useQueryClient();
-  const nextEntryId = useRef(2);
+  const initialEntries: KeyValueEntry[] =
+    initialRow !== null && initialRow.keys.length > 0
+      ? initialRow.keys.map((key, idx) => ({ id: idx + 1, key, value: '' }))
+      : [{ id: 1, key: '', value: '' }];
+  const nextEntryId = useRef(initialEntries.length + 1);
   const settled = useRef(false);
   const [name, setName] = useState(initialRow?.name ?? '');
   const [namespace, setNamespace] = useState(initialRow?.namespace ?? 'default');
-  const [entries, setEntries] = useState<KeyValueEntry[]>([{ id: 1, key: '', value: '' }]);
+  const [entries, setEntries] = useState<KeyValueEntry[]>(initialEntries);
   const [createNamespace, setCreateNamespace] = useState(false);
   const [namespacePrompted, setNamespacePrompted] = useState(false);
   const [prepareOpId, setPrepareOpId] = useState<OpId | null>(null);

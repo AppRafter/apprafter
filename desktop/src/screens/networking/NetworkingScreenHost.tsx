@@ -517,6 +517,15 @@ export function NetworkingScreenHost({
             >
               {localFirewallEnabled ? 'Open to internet' : 'Restrict to Cloudflare'}
             </Button>
+            {firewallDrift && (
+              <Button
+                size={28}
+                variant="primary"
+                onClick={() => facts.runCommand(() => setFirewallToggle(localFirewallEnabled))}
+              >
+                Re-apply current policy
+              </Button>
+            )}
           </div>
         </section>
 

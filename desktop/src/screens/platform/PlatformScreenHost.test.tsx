@@ -5,6 +5,7 @@ import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import * as api from '../../ipc/api';
 import { D5_FIXTURES } from '../../ipc/generated/fixtures/d5-reports';
+import { H1_SCREEN_FIXTURES } from '../../ipc/generated/fixtures/h1-screens';
 import type { LiveRead } from '../../ipc/generated/LiveRead';
 import type { PlatformReport } from '../../ipc/generated/PlatformReport';
 import { installMockIpc } from '../../ipc/mock';
@@ -90,7 +91,8 @@ describe('PlatformScreenHost (D.10 / WI-1203)', () => {
     await user.click(screen.getByRole('radio', { name: /Pin to an explicit platform version/i }));
     await user.type(screen.getByLabelText('Target version (--to)'), '0.2.80');
     await user.click(screen.getByRole('button', { name: 'Review plan' }));
-    await user.click(await screen.findByRole('button', { name: 'Pin version' }));
+    const upgradeDialog = await screen.findByRole('dialog');
+    await user.click(within(upgradeDialog).getByRole('button', { name: 'Pin version' }));
     expect(await screen.findByText('Platform pinned to 0.2.80')).toBeDefined();
 
     // Rescue (destructive + OS gesture mock)
@@ -104,5 +106,55 @@ describe('PlatformScreenHost (D.10 / WI-1203)', () => {
     });
     expect(screen.queryByRole('dialog') === null).toBe(true);
     expect(refreshed).toBeGreaterThanOrEqual(5);
+  });
+
+  test('exposes VersionCard pin/unpin, knownVersions quick-picks, component select, and HistoryCard Show all/Pin on rich stack', async () => {
+    const user = userEvent.setup();
+    const rich = H1_SCREEN_FIXTURES.platform[
+      'platform-rich'
+    ] as unknown as LiveRead<PlatformReport>;
+
+    renderScreen(
+      <PlatformScreenHost
+        target="prod-eu"
+        now={NOW}
+        lastContact={H1_SCREEN_FIXTURES.at}
+        actions={ACTIONS}
+        read={{ status: 'ready', value: rich }}
+        onRefreshPlatform={() => {}}
+      />,
+    );
+
+    // VersionCard exposes Change pin + Unpin when already pinned
+    const versionCard = screen.getByRole('region', { name: 'Version' });
+    expect(within(versionCard).getByRole('button', { name: 'Change pin' })).toBeDefined();
+    expect(within(versionCard).getByRole('button', { name: 'Unpin' })).toBeDefined();
+    await user.click(within(versionCard).getByRole('button', { name: 'Change pin' }));
+    const versionDialog = await screen.findByRole('dialog');
+    expect(
+      (within(versionDialog).getByLabelText('Target version (--to)') as HTMLInputElement).value,
+    ).toBe('1.4.2');
+    await user.click(within(versionDialog).getByRole('button', { name: /^1\.5\.0/ }));
+    expect(
+      (within(versionDialog).getByLabelText('Target version (--to)') as HTMLInputElement).value,
+    ).toBe('1.5.0');
+    await user.click(within(versionDialog).getByRole('button', { name: 'Cancel' }));
+
+    // HistoryCard Show all toggle reveals older entries + per-row Pin button
+    await user.click(screen.getByRole('button', { name: /Show all/ }));
+    expect(screen.getByText('0.2.9')).toBeDefined();
+
+    // Freeze modal exposes component <select> and "Lock at running version" quick-fill
+    await user.click(screen.getByRole('button', { name: 'Freeze component' }));
+    const freezeDlg = await screen.findByRole('dialog', { name: 'Freeze platform component' });
+    const select = within(freezeDlg).getByLabelText('Component') as HTMLSelectElement;
+    await user.selectOptions(select, 'postgres');
+    await user.click(
+      within(freezeDlg).getByRole('button', { name: 'Lock at running version (16.2)' }),
+    );
+    expect((within(freezeDlg).getByLabelText('Version (optional)') as HTMLInputElement).value).toBe(
+      '16.2',
+    );
+    await user.click(within(freezeDlg).getByRole('button', { name: 'Cancel' }));
   });
 });

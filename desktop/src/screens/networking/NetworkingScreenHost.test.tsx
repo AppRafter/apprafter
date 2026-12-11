@@ -239,4 +239,16 @@ describe('NetworkingScreenHost (D.9 / WI-1200)', () => {
       addedBy: 'ci-bot',
     });
   });
+
+  test('renders Re-apply current policy action when origin firewall has drifted', async () => {
+    const user = userEvent.setup();
+    mountNetworking('staging');
+    await act(async () => {
+      await emit(WINDOW_VISIBILITY, { visible: true, minimized: null } satisfies WindowVisibility);
+    });
+    const btn = await screen.findByRole('button', { name: 'Re-apply current policy' });
+    await user.click(btn);
+    const dlg = await screen.findByRole('dialog');
+    expect(dlg).toBeDefined();
+  });
 });

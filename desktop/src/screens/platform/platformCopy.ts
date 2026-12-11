@@ -60,13 +60,15 @@ export function describeRecheckOutcome(executed: PlatformRecheckExecuted): Outco
       return {
         tone: 'ok',
         title: 'Upstream check complete',
-        detail: 'PlatformController refreshed status.lastChecked from the upstream chart index.',
+        detail:
+          'PlatformController refreshed status.lastUpstreamCheck from the upstream chart index.',
       };
     case 'timed_out':
       return {
         tone: 'warn',
         title: 'Upstream check timed out',
-        detail: 'PlatformController did not update lastChecked within the timeout window.',
+        detail:
+          'PlatformController did not update status.lastUpstreamCheck within the timeout window.',
       };
     case 'platform_stack_missing':
       return {
@@ -203,7 +205,7 @@ export function describeAutoscaleOutcome(executed: PlatformAutoscaleExecuted): O
         title: `Autoscaling set to ${executed.mode}`,
         detail:
           executed.mode === 'off'
-            ? 'Autoscaling is now disabled; existing workloads retain static requests.'
+            ? 'Autoscale is now disabled; recreated pods without explicit resources revert to the 32Mi platform seed.'
             : `Updated spec.resources.autoscale.mode to ${executed.mode}.`,
       };
     case 'refused':
@@ -238,7 +240,7 @@ export function describeEnvOutcome(executed: PlatformEnvExecuted): OutcomeMessag
         tone: 'ok',
         title: `Default environment set to ${executed.env}`,
         detail:
-          'Updated spec.defaultEnvironment; platform-managed Apps selecting it will reconcile cleanly.',
+          'Updated spec.defaultEnvironment (soft preselect hint for `app add`; existing applications are unaffected).',
       };
     case 'refused':
       return {

@@ -12,7 +12,7 @@
 // its own table — bare headers are never left for the operator to interpret — and Components
 // keeps the stack's held overrides visible when versions were not reported, saying which is
 // which.
-import type { ReactNode } from 'react';
+import { type ReactNode, useState } from 'react';
 import { Button } from '../../components/Button';
 import { Card } from '../../components/Card';
 import { SpinnerGapIcon } from '../../components/icons';
@@ -55,11 +55,14 @@ export interface PlatformMutationsProps {
   readonly rechecking?: boolean | undefined;
   readonly banner?: ReactNode | undefined;
   readonly onCheckUpdates: () => void;
-  readonly onOpenUpgrade: () => void;
+  readonly onOpenUpgrade: (options?: {
+    readonly strategy?: 'channel' | 'pin' | undefined;
+    readonly version?: string | undefined;
+  }) => void;
   readonly onOpenRescue: () => void;
   readonly onOpenAutoscale: () => void;
   readonly onOpenEnv: () => void;
-  readonly onOpenFreeze: (component: string) => void;
+  readonly onOpenFreeze: (component: string, version?: string | null) => void;
   readonly onOpenUnfreeze: (component: string) => void;
 }
 
@@ -122,9 +125,16 @@ function instantCell(raw: string | null, now: number): ReactNode {
   return `${raw} · ${relativeAge(Date.parse(raw), now)}`;
 }
 
-function VersionCard({ stack }: { stack: PlatformDetail }) {
+function VersionCard({
+  stack,
+  mutations,
+}: {
+  stack: PlatformDetail;
+  mutations?: PlatformMutationsProps | undefined;
+}) {
   const current = reported(stack.view.versions.current);
   const target = reported(stack.view.versions.target);
+  const pinCandidate = stack.view.versions.available ?? stack.view.versions.current ?? undefined;
   return (
     <Card title="Version">
       <div className="platform-kpi-body">
@@ -137,6 +147,44 @@ function VersionCard({ stack }: { stack: PlatformDetail }) {
             {pinText(stack.pin)}
           </Tag>
         </div>
+        {mutations !== undefined && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 4 }}>
+            {stack.pin === null ? (
+              <Button
+                size={26}
+                onClick={() =>
+                  mutations.onOpenUpgrade({
+                    strategy: 'pin',
+                    ...(pinCandidate !== undefined ? { version: pinCandidate } : {}),
+                  })
+                }
+              >
+                Pin version
+              </Button>
+            ) : (
+              <>
+                <Button
+                  size={26}
+                  onClick={() =>
+                    mutations.onOpenUpgrade({
+                      strategy: 'pin',
+                      version: stack.pin ?? undefined,
+                    })
+                  }
+                >
+                  Change pin
+                </Button>
+                <Button
+                  size={26}
+                  variant="ghost"
+                  onClick={() => mutations.onOpenUpgrade({ strategy: 'channel' })}
+                >
+                  Unpin
+                </Button>
+              </>
+            )}
+          </div>
+        )}
       </div>
     </Card>
   );
@@ -333,13 +381,25 @@ function ComponentsCard({
                     {mutations !== undefined && (
                       <td className="platform-row-actions">
                         {row.frozenAt === null ? (
-                          <Button size={26} onClick={() => mutations.onOpenFreeze(row.name)}>
+                          <Button
+                            size={26}
+                            onClick={() => mutations.onOpenFreeze(row.name, row.version)}
+                          >
                             Freeze
                           </Button>
                         ) : (
-                          <Button size={26} onClick={() => mutations.onOpenUnfreeze(row.name)}>
-                            Unfreeze
-                          </Button>
+                          <div style={{ display: 'inline-flex', gap: 6 }}>
+                            <Button
+                              size={26}
+                              variant="ghost"
+                              onClick={() => mutations.onOpenFreeze(row.name, row.frozenAt)}
+                            >
+                              Change pin
+                            </Button>
+                            <Button size={26} onClick={() => mutations.onOpenUnfreeze(row.name)}>
+                              Unfreeze
+                            </Button>
+                          </div>
                         )}
                       </td>
                     )}
@@ -354,10 +414,20 @@ function ComponentsCard({
   );
 }
 
-function HistoryCard({ stack, now }: { stack: PlatformDetail; now: number }) {
-  // Presentation only: the first five of the stack's own order, never a re-sort.
-  const shown = stack.history.slice(0, 5);
+function HistoryCard({
+  stack,
+  now,
+  mutations,
+}: {
+  stack: PlatformDetail;
+  now: number;
+  mutations?: PlatformMutationsProps | undefined;
+}) {
+  const [showAll, setShowAll] = useState(false);
+  // Presentation only: the first five of the stack's own order until expanded, never a re-sort.
+  const shown = showAll ? stack.history : stack.history.slice(0, 5);
   const more = stack.history.length - shown.length;
+  const colSpan = mutations !== undefined ? 4 : 3;
   return (
     <Card title="History">
       <div className="data-table-scroll">
@@ -366,19 +436,21 @@ function HistoryCard({ stack, now }: { stack: PlatformDetail; now: number }) {
             <col style={{ width: '110px' }} />
             <col />
             <col style={{ width: '116px' }} />
+            {mutations !== undefined && <col style={{ width: '76px' }} />}
           </colgroup>
           <thead>
             <tr>
               <th scope="col">Version</th>
               <th scope="col">Applied</th>
               <th scope="col">Outcome</th>
+              {mutations !== undefined && <th scope="col">Actions</th>}
             </tr>
           </thead>
           <tbody>
             {shown.length === 0 ? (
               // An empty history says so in the table's own columns: no entries were carried,
               // which bare headers would leave for the operator to guess at.
-              <EmptyRow span={3} text="No history was carried in this report." />
+              <EmptyRow span={colSpan} text="No history was carried in this report." />
             ) : (
               shown.map((entry: HistoryEntry) => {
                 const appliedText = instantCell(entry.appliedAt, now);
@@ -391,6 +463,19 @@ function HistoryCard({ stack, now }: { stack: PlatformDetail; now: number }) {
                         {entry.outcome}
                       </Tag>
                     </td>
+                    {mutations !== undefined && (
+                      <td className="platform-row-actions">
+                        <Button
+                          size={26}
+                          variant="ghost"
+                          onClick={() =>
+                            mutations.onOpenUpgrade({ strategy: 'pin', version: entry.version })
+                          }
+                        >
+                          Pin
+                        </Button>
+                      </td>
+                    )}
                   </tr>
                 );
               })
@@ -398,7 +483,24 @@ function HistoryCard({ stack, now }: { stack: PlatformDetail; now: number }) {
           </tbody>
         </table>
       </div>
-      {more > 0 && <p className="platform-more">… and {more} more</p>}
+      {(more > 0 || showAll) && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+            marginTop: 6,
+          }}
+        >
+          {more > 0 ? <p className="platform-more">… and {more} more</p> : <span />}
+          {stack.history.length > 5 && (
+            <Button size={26} variant="ghost" onClick={() => setShowAll((v) => !v)}>
+              {showAll ? 'Show recent' : 'Show all'}
+            </Button>
+          )}
+        </div>
+      )}
     </Card>
   );
 }
@@ -415,7 +517,7 @@ function Facts({
   return (
     <div className="platform-layout">
       <div className="platform-kpi-strip">
-        <VersionCard stack={stack} />
+        <VersionCard stack={stack} mutations={mutations} />
         <AvailabilityCard stack={stack} />
         <ConditionSummaryCard stack={stack} />
         <UpstreamCheckCard stack={stack} now={now} />
@@ -423,7 +525,7 @@ function Facts({
       <div className="platform-main-split">
         <div className="platform-main-col">
           <ComponentsCard stack={stack} mutations={mutations} />
-          <HistoryCard stack={stack} now={now} />
+          <HistoryCard stack={stack} now={now} mutations={mutations} />
         </div>
         <div className="platform-side-col">
           <DefaultsCard stack={stack} mutations={mutations} />
@@ -493,7 +595,7 @@ export function PlatformScreen(props: PlatformScreenProps) {
         >
           {mutations.rechecking ? 'Checking…' : 'Check updates'}
         </Button>
-        <Button size={28} variant="primary" onClick={mutations.onOpenUpgrade}>
+        <Button size={28} variant="primary" onClick={() => mutations.onOpenUpgrade()}>
           Upgrade
         </Button>
       </div>

@@ -87,8 +87,8 @@ test('a reached read lists every phase in cluster order with the CLI’s cell wo
   expect(screen.getAllByText('pending-approval').length).toBe(2);
   // An absent classification is the unmeasured marker, never an invented word.
   expect(screen.getByText('—')).toBeTruthy();
-  // The read-only fact, said once.
-  expect(screen.getByRole('note').textContent).toContain('Opening a plan only reads it');
+  // The workflow guidance, said once.
+  expect(screen.getByRole('note').textContent).toContain('Opening a plan inspects its full facts');
 });
 
 test('a reached empty list is the honest zero, never a failure or a filter', () => {

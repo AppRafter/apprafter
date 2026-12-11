@@ -153,4 +153,25 @@ describe('DatabasesTab flows (D.8a)', () => {
     await user.click(screen.getByRole('button', { name: 'All namespaces' }));
     expect(await screen.findByText('orders-db')).toBeDefined();
   });
+
+  test('Create shared database offers Size preset buttons and valid Postgres extension allowlist', async () => {
+    const user = userEvent.setup();
+    mountDatabases('prod-eu');
+    await act(async () => {
+      await emit(WINDOW_VISIBILITY, { visible: true, minimized: null } satisfies WindowVisibility);
+    });
+    await screen.findByText('orders-db');
+
+    await user.click(screen.getByRole('button', { name: 'Create database' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Create shared database' });
+    const largeBtn = within(dialog).getByRole('button', { name: 'large' });
+    await user.click(largeBtn);
+    expect(largeBtn.getAttribute('data-variant')).toBe('primary');
+    expect(within(dialog).getByRole('button', { name: 'vector' })).toBeDefined();
+    expect(within(dialog).queryByRole('button', { name: 'pgvector' })).toBeNull();
+    await user.click(within(dialog).getByRole('button', { name: 'vector' }));
+    expect((within(dialog).getByLabelText('PostgreSQL extensions') as HTMLInputElement).value).toBe(
+      'vector',
+    );
+  });
 });

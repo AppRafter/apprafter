@@ -27,9 +27,11 @@ import type { WindowVisibility } from '../../ipc/generated/WindowVisibility';
 import { newScope, type Scope, sessionScope } from '../../ipc/lifecycle';
 import { type NodeFixtureId, nodeOutcome } from '../../ipc/mock/d5-fixtures';
 import { resetOperations } from '../../ipc/operations';
+import { PlatformContext } from '../../state/platform';
 import { createQueryClient } from '../../state/queryClient';
 import { ScopeContext } from '../../state/scope';
 import { TabContext } from '../../state/tab';
+import { appInfo } from '../../test/fixtures';
 import { type Harness, installHarness, uiError } from '../../test/ipc';
 import { settleIpc, until } from '../../test/settle';
 import { type TabHost, tabHost } from '../../test/tab';
@@ -229,6 +231,7 @@ interface MountOptions {
   /** Bare mode only: whether the surrounding tab counts as the shown one (default true). */
   readonly active?: boolean;
   readonly strict?: boolean;
+  readonly enablePlatformMutations?: boolean;
   /** A harness the test already installed; the mount then installs no second mock. */
   readonly harness?: Harness;
   readonly spy?: SpyOptions;
@@ -330,6 +333,9 @@ function mountFrame(over: MountOptions = {}): Mounted {
           visibility={holder.current.visibility}
           refresh="15"
           pauseHidden
+          {...(over.enablePlatformMutations !== undefined
+            ? { enablePlatformMutations: over.enablePlatformMutations }
+            : {})}
         />
       );
       const host = tabs[index]?.host;
@@ -361,7 +367,15 @@ function mountFrame(over: MountOptions = {}): Mounted {
           </TabContext>
         </ScopeContext.Provider>
       );
-    return <QueryClientProvider client={client}>{content}</QueryClientProvider>;
+    return (
+      <QueryClientProvider client={client}>
+        {over.enablePlatformMutations === true ? (
+          <PlatformContext value={appInfo()}>{content}</PlatformContext>
+        ) : (
+          content
+        )}
+      </QueryClientProvider>
+    );
   }
 
   const tree = () =>
@@ -863,5 +877,23 @@ describe('ReadTabPreview', () => {
     frame.rerender({ visibility: VISIBLE });
     expect(within(inspectionCard()).getByText('Active (4G)')).toBeDefined();
     expect(frame.spy.nodeStarts).toEqual([TARGET]);
+  });
+
+  test('idleUnread with enablePlatformMutations renders Prepare node… / Rescue… once and opens Rescue modal', async () => {
+    const user = userEvent.setup();
+    const frame = mountFrame({
+      live: false,
+      section: 'nodes',
+      enablePlatformMutations: true,
+    });
+    await settleIpc();
+    expect(screen.getAllByRole('button', { name: 'Prepare node…' })).toHaveLength(1);
+
+    frame.rerender({ section: 'platform' });
+    await settleIpc();
+    const rescueBtns = screen.getAllByRole('button', { name: 'Rescue…' });
+    expect(rescueBtns).toHaveLength(1);
+    await user.click(rescueBtns[0] as HTMLElement);
+    expect(await screen.findByRole('dialog')).toBeDefined();
   });
 });

@@ -30,8 +30,16 @@ import { PlatformScreen, type PlatformScreenProps } from './PlatformScreen';
 import { describeRecheckOutcome, type OutcomeMessage } from './platformCopy';
 
 type ActiveModal =
-  | { readonly kind: 'upgrade' }
-  | { readonly kind: 'freeze'; readonly component: string }
+  | {
+      readonly kind: 'upgrade';
+      readonly strategy?: 'channel' | 'pin' | undefined;
+      readonly version?: string | undefined;
+    }
+  | {
+      readonly kind: 'freeze';
+      readonly component: string;
+      readonly version?: string | null | undefined;
+    }
   | { readonly kind: 'unfreeze'; readonly component: string }
   | { readonly kind: 'autoscale' }
   | { readonly kind: 'env' }
@@ -117,6 +125,25 @@ export function PlatformScreenHost({
     </>
   );
 
+  const knownVersions = (() => {
+    if (stack === null) return [] as readonly { readonly version: string; readonly tag: string }[];
+    const seen = new Set<string>();
+    const out: { readonly version: string; readonly tag: string }[] = [];
+    const push = (ver: string | null | undefined, tag: string) => {
+      const trimmed = ver?.trim();
+      if (!trimmed || seen.has(trimmed)) return;
+      seen.add(trimmed);
+      out.push({ version: trimmed, tag });
+    };
+    push(stack.view.versions.available, 'available');
+    push(stack.view.versions.current, 'current');
+    push(stack.pin, 'pinned');
+    for (const h of stack.history) {
+      push(h.version, h.outcome);
+    }
+    return out;
+  })();
+
   return (
     <>
       <PlatformScreen
@@ -125,11 +152,21 @@ export function PlatformScreenHost({
           rechecking,
           banner: recheckFailure !== null || outcome !== null ? banner : undefined,
           onCheckUpdates: () => void handleCheckUpdates(),
-          onOpenUpgrade: () => setModal({ kind: 'upgrade' }),
+          onOpenUpgrade: (opts) =>
+            setModal({
+              kind: 'upgrade',
+              ...(opts?.strategy !== undefined ? { strategy: opts.strategy } : {}),
+              ...(opts?.version !== undefined ? { version: opts.version } : {}),
+            }),
           onOpenRescue: () => setModal({ kind: 'rescue' }),
           onOpenAutoscale: () => setModal({ kind: 'autoscale' }),
           onOpenEnv: () => setModal({ kind: 'env' }),
-          onOpenFreeze: (component) => setModal({ kind: 'freeze', component }),
+          onOpenFreeze: (component, version) =>
+            setModal({
+              kind: 'freeze',
+              component,
+              ...(version !== undefined ? { version } : {}),
+            }),
           onOpenUnfreeze: (component) => setModal({ kind: 'unfreeze', component }),
         }}
       />
@@ -137,6 +174,9 @@ export function PlatformScreenHost({
         <PlatformUpgradeModal
           target={screenProps.target}
           currentPin={stack?.pin ?? null}
+          initialStrategy={modal.strategy}
+          initialVersion={modal.version}
+          knownVersions={knownVersions}
           prepare={prepareUpgrade}
           onDone={handleDone}
           onClose={() => setModal(null)}
@@ -146,6 +186,8 @@ export function PlatformScreenHost({
         <PlatformFreezeModal
           target={screenProps.target}
           initialComponent={modal.component}
+          initialVersion={modal.version}
+          components={stack?.components.rows ?? []}
           prepare={prepareFreeze}
           onDone={handleDone}
           onClose={() => setModal(null)}

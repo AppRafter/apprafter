@@ -301,6 +301,16 @@ function PlanBody({
     <div style={{ display: 'grid', gap: 12 }}>
       <KeyValueGrid label="Plan summary" columns={4} items={summaryItems} />
 
+      {detail.phase === null && (
+        <AlertCallout tone="warn" title="Status phase not yet recorded">
+          <p style={{ margin: 0 }} role="note">
+            The controller has not written <code>status.phase</code> yet. In-app Approve and Reject
+            remain unavailable until <code>status.phase</code> literally reads{' '}
+            <code>pending-approval</code>.
+          </p>
+        </AlertCallout>
+      )}
+
       <div className="approvals-summary-bar">
         {detail.approvedAt !== null && (
           <Tag variant="chip" mono>

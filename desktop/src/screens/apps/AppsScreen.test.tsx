@@ -441,6 +441,13 @@ describe('AppsScreen — the read scope (WI-1158)', () => {
       allProjects: false,
       allManaged: true,
     });
+    // Clicking a built-in AppProject preset resets scope cleanly to that project.
+    await user.click(screen.getByRole('button', { name: 'platform' }));
+    expect(onScopeChange).toHaveBeenLastCalledWith({
+      project: 'platform',
+      allProjects: false,
+      allManaged: false,
+    });
     // A custom AppProject is the field's own edit — the host re-scopes, the identity
     // changes, and the page itself makes no call.
     fireEvent.change(screen.getByLabelText('AppProject'), { target: { value: 'ops' } });

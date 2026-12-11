@@ -655,6 +655,7 @@ describe('the scope’s own reject rule, quoted verbatim (WI-1187)', () => {
     const waiting: MigrationPlanDetail = { ...FULL_DETAIL, phase: null };
     renderDetail(readOf(found(waiting)));
     expect(screen.getByText(WEBHOOK_APPLICATION_RULE)).toBeTruthy();
+    expect(screen.getByText(/Status phase not yet recorded/)).toBeTruthy();
     expect(screen.getByText(/This plan waits for a decision/)).toBeTruthy();
     expect(screen.queryByText(/This plan is decided/)).toBeNull();
   });

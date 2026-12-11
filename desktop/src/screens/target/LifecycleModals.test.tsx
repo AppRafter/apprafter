@@ -283,4 +283,30 @@ describe('D.12 lifecycle & access UI', () => {
     await user.click(screen.getByRole('button', { name: 'Start tunnel' }));
     await waitFor(() => expect(capturedProject).toBe('platform'));
   });
+
+  test('LifecycleApplyModal opens MachinePicker catalogue and fills server type SKU', async () => {
+    const user = userEvent.setup();
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <PlatformContext value={appInfo()}>
+          <LifecycleModalHost
+            target="prod-eu"
+            defaultServerType={null}
+            modal={{ kind: 'apply' }}
+            onClose={mock()}
+            onMutated={mock()}
+            onFailed={mock()}
+            onReplaceLostKey={mock()}
+            onTunnelStarted={mock()}
+          />
+        </PlatformContext>
+      </QueryClientProvider>,
+    );
+    await user.click(screen.getByRole('button', { name: 'Choose from machine catalogue…' }));
+    const skuBtn = await screen.findByText('cx22');
+    await user.click(skuBtn);
+    expect(
+      (screen.getByLabelText('Hetzner server type (optional override)') as HTMLInputElement).value,
+    ).toBe('cx22');
+  });
 });

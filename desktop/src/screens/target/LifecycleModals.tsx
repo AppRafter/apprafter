@@ -27,12 +27,14 @@ import type { LifecycleDestroyPrepared } from '../../ipc/generated/LifecycleDest
 import type { LifecycleImportPrepared } from '../../ipc/generated/LifecycleImportPrepared';
 import type { LifecycleKubeconfigOutcome } from '../../ipc/generated/LifecycleKubeconfigOutcome';
 import type { LifecycleUpPrepared } from '../../ipc/generated/LifecycleUpPrepared';
+import type { MachineCatalogue } from '../../ipc/generated/MachineCatalogue';
 import type { NoApply } from '../../ipc/generated/NoApply';
 import type { NoDestroy } from '../../ipc/generated/NoDestroy';
 import type { NoImport } from '../../ipc/generated/NoImport';
 import type { NoUp } from '../../ipc/generated/NoUp';
 import type { OpId } from '../../ipc/generated/OpId';
 import type { PlanView } from '../../ipc/generated/PlanView';
+import type { RegionLatency } from '../../ipc/generated/RegionLatency';
 import type { UpExecuted } from '../../ipc/generated/UpExecuted';
 import { holdPlan } from '../../ipc/heldPlans';
 import { attach, cancel as cancelOp, useOperation } from '../../ipc/operations';
@@ -41,6 +43,8 @@ import { usePlatform } from '../../state/platform';
 import { useRead } from '../../state/read';
 import { useScope } from '../../state/scope';
 import { refreshTargets } from '../../state/targets';
+import { defaultRegion, latencyView } from '../machine/catalogue';
+import { MachinePicker } from '../machine/MachinePicker';
 import type { ArgocdTunnelState } from './ClusterAccessCard';
 
 export type LifecycleModalKind =
@@ -471,6 +475,83 @@ export function LifecycleModalHost({
   }
 }
 
+function TargetCataloguePicker({
+  target,
+  sku,
+  onPickSku,
+  onExpandedChange,
+}: {
+  readonly target: string;
+  readonly sku: string;
+  readonly onPickSku: (sku: string) => void;
+  readonly onExpandedChange?: (expanded: boolean) => void;
+}): ReactNode {
+  const [expanded, setExpanded] = useState(false);
+  const [region, setRegion] = useState<string>('');
+  const catalogueRead = useRead<MachineCatalogue>();
+  const latencyRead = useRead<RegionLatency[]>();
+  const { run: runCatalogue } = catalogueRead;
+  const { run: runLatency } = latencyRead;
+
+  const loadCatalogue = useCallback(() => {
+    void runCatalogue(() => api.opStartMachineCatalogue({ kind: 'target', name: target })).then(
+      (cat) => {
+        if (cat === null) return;
+        setRegion((prev) => (prev !== '' ? prev : (defaultRegion(cat) ?? '')));
+        const regions = [...new Set(cat.offers.map((o) => o.location))].sort();
+        if (regions.length > 0) {
+          void runLatency(() => api.opStartRegionLatencies(regions));
+        }
+      },
+    );
+  }, [runCatalogue, runLatency, target]);
+
+  const { latencies, latencyProblem } = latencyView(latencyRead.state, latencyRead.reset);
+  const state = catalogueRead.state;
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+      <div>
+        <Button
+          size={26}
+          variant="secondary"
+          onClick={() => {
+            const next = !expanded;
+            setExpanded(next);
+            onExpandedChange?.(next);
+            if (next && state.status === 'idle') loadCatalogue();
+          }}
+        >
+          {expanded ? 'Hide machine catalogue' : 'Choose from machine catalogue…'}
+        </Button>
+      </div>
+      {expanded && (
+        <div>
+          {state.status === 'done' ? (
+            <MachinePicker
+              catalogue={state.data}
+              latencies={latencies}
+              latencyProblem={latencyProblem}
+              region={region}
+              sku={sku.trim() === '' ? null : sku.trim()}
+              onRegion={setRegion}
+              onSku={onPickSku}
+            />
+          ) : state.status === 'failed' ? (
+            <>
+              <ErrorPanel error={state.error} />
+              <Button size={26} onClick={loadCatalogue}>
+                Retry catalogue
+              </Button>
+            </>
+          ) : (
+            <p className="card-note">Reading provider machine catalogue…</p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function LifecycleUpModal({
   target,
   defaultServerType,
@@ -487,6 +568,7 @@ function LifecycleUpModal({
   const scope = useScope();
   const { auth } = usePlatform();
   const [serverType, setServerType] = useState(defaultServerType ?? '');
+  const [catalogueOpen, setCatalogueOpen] = useState(false);
   const [preparing, setPreparing] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
   const [plan, setPlan] = useState<PlanView | null>(null);
@@ -552,7 +634,7 @@ function LifecycleUpModal({
     <Modal
       title="Provision &amp; bootstrap cluster"
       sub={`Reconcile infrastructure, fetch kubeconfig, and install PlatformStack on ${target}.`}
-      width={480}
+      width={catalogueOpen ? 760 : 480}
       onClose={onClose}
       footer={
         <>
@@ -575,6 +657,12 @@ function LifecycleUpModal({
           onChange={setServerType}
           placeholder="cx22"
         />
+        <TargetCataloguePicker
+          target={target}
+          sku={serverType}
+          onPickSku={setServerType}
+          onExpandedChange={setCatalogueOpen}
+        />
       </div>
     </Modal>
   );
@@ -596,6 +684,7 @@ function LifecycleApplyModal({
   const scope = useScope();
   const { auth } = usePlatform();
   const [serverType, setServerType] = useState(defaultServerType ?? '');
+  const [catalogueOpen, setCatalogueOpen] = useState(false);
   const [preparing, setPreparing] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
   const [plan, setPlan] = useState<PlanView | null>(null);
@@ -661,7 +750,7 @@ function LifecycleApplyModal({
     <Modal
       title="Apply Hetzner infrastructure"
       sub={`Reconcile SSH key, network, firewall, and server for ${target}.`}
-      width={480}
+      width={catalogueOpen ? 760 : 480}
       onClose={onClose}
       footer={
         <>
@@ -683,6 +772,12 @@ function LifecycleApplyModal({
           value={serverType}
           onChange={setServerType}
           placeholder="cx22"
+        />
+        <TargetCataloguePicker
+          target={target}
+          sku={serverType}
+          onPickSku={setServerType}
+          onExpandedChange={setCatalogueOpen}
         />
       </div>
     </Modal>

@@ -74,6 +74,20 @@ interface DbAddress {
 }
 
 const NO_SORT: SortState = { column: 'name', direction: 'ascending' };
+const SIZE_PRESETS = ['nano', 'small', 'medium', 'large', 'xlarge'] as const;
+const PG_EXTENSION_ALLOWLIST = [
+  'vector',
+  'pg_trgm',
+  'pgcrypto',
+  'citext',
+  'hstore',
+  'uuid-ossp',
+  'unaccent',
+  'btree_gin',
+  'btree_gist',
+  'intarray',
+  'ltree',
+] as const;
 
 function noDbCreateText(why: NoDbCreate): string {
   switch (why.why) {
@@ -702,20 +716,68 @@ function DbCreateModal({
             ))}
           </div>
         </div>
-        <TextField
-          label="Size preset"
-          value={size}
-          onChange={setSize}
-          placeholder="small | medium | large"
-        />
+        <div className="data-segment">
+          <span className="eyebrow">Size preset</span>
+          <fieldset
+            className="data-segment-row"
+            aria-label="Database size preset"
+            style={{ border: 0, padding: 0, margin: 0, flexWrap: 'wrap' }}
+          >
+            <Button
+              size={26}
+              variant={size.trim() === '' ? 'primary' : 'secondary'}
+              onClick={() => setSize('')}
+            >
+              Default
+            </Button>
+            {SIZE_PRESETS.map((preset) => (
+              <Button
+                key={preset}
+                size={26}
+                variant={size.trim() === preset ? 'primary' : 'secondary'}
+                onClick={() => setSize(preset)}
+              >
+                {preset}
+              </Button>
+            ))}
+          </fieldset>
+        </div>
         {dbType === 'pg' ? (
-          <TextField
-            label="PostgreSQL extensions"
-            value={extensionsRaw}
-            onChange={setExtensionsRaw}
-            placeholder="pgvector, citext"
-            hint="Comma-separated extension names; validated against PostgreSQL."
-          />
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <TextField
+              label="PostgreSQL extensions"
+              value={extensionsRaw}
+              onChange={setExtensionsRaw}
+              placeholder="vector, citext"
+              hint="Comma-separated extension names; validated against PostgreSQL."
+            />
+            <fieldset
+              className="data-segment-row"
+              aria-label="PostgreSQL extension allowlist"
+              style={{ border: 0, padding: 0, margin: 0, flexWrap: 'wrap' }}
+            >
+              {PG_EXTENSION_ALLOWLIST.map((ext) => {
+                const current = extensionsRaw
+                  .split(',')
+                  .map((s) => s.trim())
+                  .filter((s) => s !== '');
+                const active = current.includes(ext);
+                return (
+                  <Button
+                    key={ext}
+                    size={26}
+                    variant={active ? 'primary' : 'secondary'}
+                    onClick={() => {
+                      const next = active ? current.filter((x) => x !== ext) : [...current, ext];
+                      setExtensionsRaw(next.join(', '));
+                    }}
+                  >
+                    {ext}
+                  </Button>
+                );
+              })}
+            </fieldset>
+          </div>
         ) : (
           <label className="data-checkbox-row">
             <input

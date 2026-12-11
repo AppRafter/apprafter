@@ -132,8 +132,10 @@ describe('SecretsTab flows (D.8c)', () => {
 
     const dialog = await screen.findByRole('dialog', { name: /Re-seal secret/ });
     expect(within(dialog).getByText(/Full replacement notice/i)).toBeDefined();
-    await user.type(within(dialog).getByLabelText('Key 1'), 'DATABASE_URL');
+    expect((within(dialog).getByLabelText('Key 1') as HTMLInputElement).value).toBe('DATABASE_URL');
+    expect((within(dialog).getByLabelText('Key 2') as HTMLInputElement).value).toBe('STRIPE_KEY');
     await user.type(within(dialog).getByLabelText('Value 1'), 'NEW_SECRET_VAL');
+    await user.type(within(dialog).getByLabelText('Value 2'), 'STRIPE_NEW_VAL');
     await user.click(within(dialog).getByRole('button', { name: 'Review plan' }));
 
     const confirm = await screen.findByRole('dialog', { name: 'Seal secret · shop/app-env' });

@@ -61,7 +61,7 @@ export const SECTIONS: readonly SectionInfo[] = [
     icon: SealCheckIcon,
     group: 'main',
     sub: (target) =>
-      `The MigrationPlans ${target}'s cluster is holding for a person — every phase, every namespace, read only.`,
+      `The MigrationPlans ${target}'s cluster is holding for a person — inspect every phase and approve or reject waiting plans.`,
     leaf: 'migration list',
     slice: 'D.7',
     screen: true,

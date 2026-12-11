@@ -556,6 +556,18 @@ function ScopeControl({
               disabled={scope.allProjects}
               background="surface"
             />
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+              {(['apps', 'platform', 'platform-providers'] as const).map((preset) => (
+                <Button
+                  key={preset}
+                  size={26}
+                  variant={!scope.allProjects && project === preset ? 'primary' : 'secondary'}
+                  onClick={() => onScopeChange({ ...scope, project: preset, allProjects: false })}
+                >
+                  {preset}
+                </Button>
+              ))}
+            </div>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
               <Switch
                 id={allProjectsId}

@@ -208,8 +208,8 @@ function Rows({
     <>
       <ApprovalsQueue rows={rows} onSelect={onOpen} />
       <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
-        Every plan and every phase is listed. Opening a plan only reads it; approve stays with the
-        CLI, and a plan that cannot be rejected says so on its own detail panel.
+        Every plan and every phase is listed. Opening a plan inspects its full facts; waiting plans
+        can be approved (and platform-scope plans rejected) with OS confirmation.
       </p>
     </>
   );
