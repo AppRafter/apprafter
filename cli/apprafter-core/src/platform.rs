@@ -17,8 +17,8 @@ use std::collections::BTreeMap;
 use crate::cancel::CancellationToken;
 use crate::cluster::ClusterAccess;
 use crate::context::Context;
-use crate::error::CoreResult;
-use crate::kube::{Kube, KubeGet, KubeScope};
+use crate::error::{CoreError, CoreResult};
+use crate::kube::{Kube, KubeGet, KubeList, KubeScope};
 use crate::target_ref::TargetRef;
 use chrono::{DateTime, FixedOffset};
 use serde::Serialize;
@@ -31,12 +31,23 @@ mod tests;
 pub const NAME: &str = "default";
 /// The stack's namespace.
 pub const NAMESPACE: &str = "apprafter-system";
+/// Argo CD namespace where umbrella-chart component Applications live.
+pub const ARGOCD_NAMESPACE: &str = "argocd";
+/// Label stamped by `platform-stack` on every component Argo CD `Application`.
+pub const COMPONENT_APP_LABEL: &str = "apprafter.io/component";
 /// The one read (B11): `kubectl get platformstack default -n apprafter-system -o json`, the
 /// CLI's argv since 2.23a.
 pub const STACK: KubeGet<'static> = KubeGet {
     resource: "platformstack",
     name: Some(NAME),
     scope: KubeScope::Namespace(NAMESPACE),
+};
+/// Fallback read when `PlatformStack.status` does not report component versions yet:
+/// `kubectl get application.argoproj.io -l apprafter.io/component -n argocd -o json`.
+pub const COMPONENT_APPLICATIONS: KubeList<'static> = KubeList {
+    resource: "application.argoproj.io",
+    selector: COMPONENT_APP_LABEL,
+    scope: KubeScope::Namespace(ARGOCD_NAMESPACE),
 };
 
 /// The first platform release whose operator writes `BackupHealthy` and `BackupRetention`
@@ -265,14 +276,39 @@ pub fn read(
     read_with(access.kube(), cancel)
 }
 
-/// B11: one `get` of the stack over an open access, and the whole report from it. A stack
-/// that is not there is `stack: None`, never an error; a cluster that cannot be read is the
-/// read's own error — kubectl's `CliError::Kubectl` as it said it, or our own deadline's
-/// `unreachable` (B8 (4)).
+/// B11: one `get` of the stack over an open access, and the whole report from it. When the
+/// operator does not report component versions on `PlatformStack.status` yet, also lists
+/// Argo CD `Application`s labeled `apprafter.io/component` in `argocd` (degrading gracefully on
+/// non-cancel errors so RBAC restrictions never break the stack read). A stack that is not there is
+/// `stack: None`, never an error; a cluster that cannot be read is the read's own error — kubectl's
+/// `CliError::Kubectl` as it said it, or our own deadline's `unreachable` (B8 (4)).
 pub fn read_with(kube: &dyn Kube, cancel: &CancellationToken) -> CoreResult<PlatformReport> {
-    Ok(PlatformReport {
-        stack: kube.get(&STACK, cancel)?.map(|stack| detail(&stack)),
-    })
+    let Some(stack) = kube.get(&STACK, cancel)? else {
+        return Ok(PlatformReport { stack: None });
+    };
+    let mut d = detail(&stack);
+    if !d.components.versions_reported {
+        match kube.list(&COMPONENT_APPLICATIONS, cancel) {
+            Ok(items) => {
+                d.components = merge_argocd_components(d.components, &items);
+            }
+            Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+            Err(_) => {}
+        }
+    }
+    Ok(PlatformReport { stack: Some(d) })
+}
+
+/// Strictly one `get` of the stack for commands (`autoscale show`, `env show`) that only need
+/// [`ClusterDefaults`] and never inspect component versions.
+pub fn read_defaults_with(
+    kube: &dyn Kube,
+    cancel: &CancellationToken,
+) -> CoreResult<ClusterDefaults> {
+    Ok(kube
+        .get(&STACK, cancel)?
+        .map(|stack| detail(&stack).defaults)
+        .unwrap_or_default())
 }
 
 /// B12: the same one `get`, for `status`, which shows the shared part only.
@@ -415,17 +451,71 @@ fn applied_at(entry: &Value) -> Option<DateTime<FixedOffset>> {
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
 }
 
-/// B13: every component the operator reports a version for and every one `spec.overrides`
-/// names, by name. An empty version or pin says nothing.
+/// Extract a reported component version from `PlatformStack.status`.
+///
+/// Prefers canonical `status.components[]` entries written by `PlatformController`, falling
+/// back to legacy `status.componentVersions.<component>`. Empty or non-string values count as
+/// unreported (`None`).
+pub fn status_component_version(stack: &Value, component: &str) -> Option<String> {
+    let from_array = stack
+        .pointer("/status/components")
+        .and_then(Value::as_array)
+        .and_then(|list| {
+            list.iter().find_map(|entry| {
+                let name = entry.get("name").and_then(Value::as_str)?;
+                if name != component {
+                    return None;
+                }
+                entry
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+        });
+    if from_array.is_some() {
+        return from_array;
+    }
+    stack
+        .get("status")
+        .and_then(|s| s.get("componentVersions"))
+        .and_then(|m| m.get(component))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// B13: every component the operator reports a version for (`status.components` or legacy
+/// `status.componentVersions`) and every one `spec.overrides` names, by name. An empty version or
+/// pin says nothing.
 fn components(stack: &Value) -> Components {
     let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_string);
-    let mut rows: BTreeMap<&str, Component> = BTreeMap::new();
+    let mut rows: BTreeMap<String, Component> = BTreeMap::new();
     if let Some(versions) = stack
         .pointer("/status/componentVersions")
         .and_then(Value::as_object)
     {
         for (name, version) in versions {
             row(&mut rows, name).version = text(version);
+        }
+    }
+    if let Some(list) = stack
+        .pointer("/status/components")
+        .and_then(Value::as_array)
+    {
+        for entry in list {
+            let Some(name) = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let r = row(&mut rows, name);
+            if let Some(v) = entry.get("version").and_then(text) {
+                r.version = Some(v);
+            }
         }
     }
     if let Some(overrides) = stack.pointer("/spec/overrides").and_then(Value::as_object) {
@@ -440,9 +530,46 @@ fn components(stack: &Value) -> Components {
     }
 }
 
+/// Merge Argo CD component `Application` objects (labeled `apprafter.io/component`) into an
+/// existing [`Components`] summary without discarding `spec.overrides` rows or pins.
+fn merge_argocd_components(existing: Components, items: &[Value]) -> Components {
+    let mut rows: BTreeMap<String, Component> = existing
+        .rows
+        .into_iter()
+        .map(|c| (c.name.clone(), c))
+        .collect();
+    let label_pointer = "/metadata/labels/apprafter.io~1component";
+    fn non_empty_trimmed(v: Option<&Value>) -> Option<&str> {
+        v.and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+    for item in items {
+        let Some(name) = non_empty_trimmed(item.pointer(label_pointer))
+            .or_else(|| non_empty_trimmed(item.pointer("/metadata/name")))
+        else {
+            continue;
+        };
+        if name == "platform" {
+            continue;
+        }
+        let version = non_empty_trimmed(item.pointer("/spec/source/targetRevision"))
+            .or_else(|| non_empty_trimmed(item.pointer("/spec/sources/0/targetRevision")));
+        let r = row(&mut rows, name);
+        if r.version.is_none() {
+            r.version = version.map(str::to_string);
+        }
+    }
+    let rows: Vec<Component> = rows.into_values().collect();
+    Components {
+        versions_reported: rows.iter().any(|c| c.version.is_some()),
+        rows,
+    }
+}
+
 /// `name`'s row, made empty the first time it is named.
-fn row<'m, 'a>(rows: &'m mut BTreeMap<&'a str, Component>, name: &'a str) -> &'m mut Component {
-    rows.entry(name).or_insert_with(|| Component {
+fn row<'m>(rows: &'m mut BTreeMap<String, Component>, name: &str) -> &'m mut Component {
+    rows.entry(name.to_string()).or_insert_with(|| Component {
         name: name.to_string(),
         version: None,
         frozen_at: None,

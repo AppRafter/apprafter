@@ -35,7 +35,7 @@ use crate::fixtures::time::Ago;
 use crate::fixtures::top::{node as raw_node, node_metrics, solo_pods, NODE};
 use crate::kube::{FakeKube, FakeReply};
 use crate::migration::{PHASE_PENDING_APPROVAL, PLANS};
-use crate::platform::{PlatformReport, STACK};
+use crate::platform::{PlatformReport, COMPONENT_APPLICATIONS, STACK};
 use crate::rollup::{APPLICATIONS, REGISTRATIONS};
 use crate::status::{StatusReport, BACKUP_RECORD};
 use crate::top::TopRead;
@@ -327,11 +327,12 @@ pub fn platform(scene: PlatformScene, now: DateTime<Utc>) -> CoreResult<Platform
 
 /// The [`PlatformScene`]'s kube table: the one stack get, answered with the scene's stack.
 fn platform_kube(scene: PlatformScene, now: DateTime<Utc>) -> FakeKube {
-    let stack = match scene {
-        PlatformScene::Rich => rich_stack(now),
-        PlatformScene::LegacyRollback => legacy_stack(now),
-    };
-    FakeKube::new().on_get(&STACK, out(&stack))
+    match scene {
+        PlatformScene::Rich => FakeKube::new().on_get(&STACK, out(&rich_stack(now))),
+        PlatformScene::LegacyRollback => FakeKube::new()
+            .on_get(&STACK, out(&legacy_stack(now)))
+            .on_list(&COMPONENT_APPLICATIONS, out(&list(vec![]))),
+    }
 }
 
 /// The stack of [`PlatformScene::Rich`]: held at the release it runs while a newer one

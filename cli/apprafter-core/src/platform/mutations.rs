@@ -191,6 +191,7 @@ pub enum PlatformFreezeExecuted {
 pub struct PlatformUnfreezePayload {
     pub target: TargetRef,
     pub component: String,
+    pub preserve_other_overrides: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -526,12 +527,7 @@ pub fn freeze_prepare_with(
 
     let (resolved_version, resolved_from_cluster) = if let Some(v) = explicit_version {
         (v, false)
-    } else if let Some(v) = non_empty_str(
-        stack
-            .get("status")
-            .and_then(|s| s.get("componentVersions"))
-            .and_then(|m| m.get(&component)),
-    ) {
+    } else if let Some(v) = super::status_component_version(&stack, &component) {
         (v, true)
     } else {
         let app = kube.get(
@@ -542,7 +538,11 @@ pub fn freeze_prepare_with(
             },
             cancel,
         )?;
-        match app.and_then(|v| non_empty_str(v.pointer("/spec/source/targetRevision"))) {
+        let app_rev = app.and_then(|v| {
+            non_empty_str(v.pointer("/spec/source/targetRevision"))
+                .or_else(|| non_empty_str(v.pointer("/spec/sources/0/targetRevision")))
+        });
+        match app_rev {
             Some(v) => (v, true),
             None => return Ok(PlatformFreezePrepared::VersionUnknown { component }),
         }
@@ -612,6 +612,41 @@ pub fn freeze_execute_with(
     }
 }
 
+/// Build the RFC 7396 merge-patch for unfreezing `component`.
+///
+/// Returns `(patch, preserves_other_overrides)`:
+/// - If `spec.overrides.<component>` holds sibling keys besides `"pin"` (e.g. `"enabled"` or
+///   `"values"`), clear only `"pin": null` so those overrides stay intact.
+/// - Otherwise (pin-only, empty, or absent), clear the whole `<component>: null` entry cleanly.
+pub fn unfreeze_merge_patch(stack: &Value, component: &str) -> (Value, bool) {
+    let preserves_other = stack
+        .get("spec")
+        .and_then(|s| s.get("overrides"))
+        .and_then(|o| o.get(component))
+        .and_then(Value::as_object)
+        .is_some_and(|map| map.keys().any(|k| k != "pin"));
+    let patch = if preserves_other {
+        json!({
+            "spec": {
+                "overrides": {
+                    component: {
+                        "pin": Value::Null
+                    }
+                }
+            }
+        })
+    } else {
+        json!({
+            "spec": {
+                "overrides": {
+                    component: Value::Null
+                }
+            }
+        })
+    };
+    (patch, preserves_other)
+}
+
 pub fn unfreeze_prepare(
     access: &ClusterAccess,
     component: &str,
@@ -641,7 +676,13 @@ pub fn unfreeze_prepare_with(
             .and_then(|o| o.get(&component))
             .and_then(|c| c.get("pin")),
     );
+    let (_, preserve_other_overrides) = unfreeze_merge_patch(&stack, &component);
     let from = previous_pin.as_deref().unwrap_or("<not pinned>");
+    let detail = if preserve_other_overrides {
+        format!("spec.overrides.{component}.pin: {from} -> null (preserving other overrides)")
+    } else {
+        format!("spec.overrides.{component}: {from} -> channel-managed")
+    };
     let plan = Plan {
         class: PlanClass::Bounded,
         title: format!("Unfreeze platform component {component}"),
@@ -649,13 +690,12 @@ pub fn unfreeze_prepare_with(
             kind: "PlatformStack".into(),
             object: format!("{PLATFORMSTACK_NAMESPACE}/{PLATFORMSTACK_NAME}"),
             action: ChangeAction::Update,
-            detail: Some(format!(
-                "spec.overrides.{component}: {from} -> channel-managed"
-            )),
+            detail: Some(detail),
         }],
         payload: PlatformUnfreezePayload {
             target: target.clone(),
             component: component.clone(),
+            preserve_other_overrides,
         },
     };
     Ok(PlatformUnfreezePrepared::Ready {
@@ -685,13 +725,25 @@ pub fn unfreeze_execute_with(
             carried: plan.payload.target.name().to_string(),
         });
     }
-    let patch = json!({
-        "spec": {
-            "overrides": {
-                plan.payload.component.clone(): Value::Null
+    let patch = if plan.payload.preserve_other_overrides {
+        json!({
+            "spec": {
+                "overrides": {
+                    plan.payload.component.clone(): {
+                        "pin": Value::Null
+                    }
+                }
             }
-        }
-    });
+        })
+    } else {
+        json!({
+            "spec": {
+                "overrides": {
+                    plan.payload.component.clone(): Value::Null
+                }
+            }
+        })
+    };
     match merge_patch(kube, &patch, cancel)? {
         KubeDataApplied::Applied => Ok(PlatformUnfreezeExecuted::Applied {
             component: plan.payload.component,
@@ -1202,7 +1254,28 @@ mod tests {
             if component == "cilium" && version == "1.17.1"
         ));
 
-        // 2) Status fallback
+        // 2) Status fallback (canonical status.components array first, legacy map second)
+        kube.push_get(
+            "platformstack",
+            Some(json!({
+                "status": {
+                    "components": [{ "name": "cilium", "version": "1.17.2", "ready": true }],
+                    "componentVersions": { "argocd": "7.7.7", "cilium": "1.16.0" }
+                }
+            })),
+        );
+        match freeze_prepare_with(&kube, &prod, "cilium", None, &cancel).unwrap() {
+            PlatformFreezePrepared::Ready {
+                version,
+                resolved_from_cluster,
+                ..
+            } => {
+                assert_eq!(version, "1.17.2");
+                assert!(resolved_from_cluster);
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+
         kube.push_get(
             "platformstack",
             Some(json!({ "status": { "componentVersions": { "argocd": "7.7.7" } } })),
@@ -1278,6 +1351,49 @@ mod tests {
         assert_eq!(
             kube.patches(),
             vec![json!({ "spec": { "overrides": { "cilium": null } } })]
+        );
+    }
+
+    #[test]
+    fn unfreeze_preserves_sibling_overrides() {
+        let (_dir, ctx) = testkit::store(&["prod"], Some("prod"));
+        let prod = TargetRef::named(&ctx, "prod").unwrap();
+        let cancel = CancellationToken::new();
+        let kube = MockPlatformKube::new();
+
+        kube.push_get(
+            "platformstack",
+            Some(json!({
+                "spec": {
+                    "overrides": {
+                        "nats": {
+                            "enabled": true,
+                            "pin": "1.2.0"
+                        }
+                    }
+                }
+            })),
+        );
+        let plan = match unfreeze_prepare_with(&kube, &prod, "nats", &cancel).unwrap() {
+            PlatformUnfreezePrepared::Ready {
+                previous_pin, plan, ..
+            } => {
+                assert_eq!(previous_pin.as_deref(), Some("1.2.0"));
+                assert!(plan.changes[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("preserving other overrides")));
+                *plan
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        };
+        assert!(matches!(
+            unfreeze_execute_with(&kube, &prod, plan, &cancel).unwrap(),
+            PlatformUnfreezeExecuted::Applied { ref component } if component == "nats"
+        ));
+        assert_eq!(
+            kube.patches(),
+            vec![json!({ "spec": { "overrides": { "nats": { "pin": null } } } })]
         );
     }
 

@@ -92,9 +92,7 @@ fn stack_not_found() -> CliError {
 fn read_cluster_defaults() -> miette::Result<ClusterDefaults> {
     let cancel = apprafter_core::CancellationToken::new();
     let access = open_active_cluster(&cancel)?;
-    let report =
-        apprafter_core::platform::read_with(access.kube(), &cancel).map_err(read_failed)?;
-    Ok(report.stack.map(|s| s.defaults).unwrap_or_default())
+    apprafter_core::platform::read_defaults_with(access.kube(), &cancel).map_err(read_failed)
 }
 
 /// A failed platform read in the core's words and the CLI's help for them
@@ -649,41 +647,51 @@ pub(crate) fn resolve_effective_pin(
     argocd_app: Option<&Value>,
     component: &str,
 ) -> Result<String> {
-    if let Some(v) = stack
-        .pointer(&format!("/status/componentVersions/{component}"))
-        .and_then(Value::as_str)
-    {
-        return Ok(v.to_string());
+    if let Some(v) = apprafter_core::platform::status_component_version(stack, component) {
+        return Ok(v);
     }
     if let Some(app) = argocd_app {
         if let Some(v) = app
             .pointer("/spec/source/targetRevision")
             .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                app.pointer("/spec/sources/0/targetRevision")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
         {
             return Ok(v.to_string());
         }
     }
     Err(CliError::Other(format!(
         "No effective version known for component '{component}' — \
-         PlatformStack.status.componentVersions.{component} is empty and \
+         PlatformStack status carries no version for '{component}' and \
          Argo CD Application argocd/{component} carries no spec.source.targetRevision. \
          Pass `--version <v>` to set the pin explicitly, or run `apprafter platform status` \
          to inspect the list of known components."
     )))
 }
 
-/// `apprafter platform unfreeze <component>` — RFC 7396
-/// merge-patch with a `null` value removes the override entry.
+/// `apprafter platform unfreeze <component>` — clears `pin` (and removes the override entry if
+/// `pin` was the only field set).
 pub fn unfreeze(component: &str) -> Result<()> {
     let kc = ensure_kubeconfig_tempfile()?;
+    let stack = kubectl_get_json(
+        "platformstack",
+        Some(PLATFORMSTACK_NAME),
+        Some(PLATFORMSTACK_NAMESPACE),
+        kc.path(),
+    )?
+    .ok_or_else(|| {
+        CliError::Other(format!(
+            "PlatformStack {PLATFORMSTACK_NAMESPACE}/{PLATFORMSTACK_NAME} not found"
+        ))
+    })?;
 
-    // RFC 7396: null deletes the field. Patches the
-    // `overrides.<component>` entry as a whole — strips both
-    // `pin` and `values` overrides. If the operator wants to
-    // keep a partial override (e.g. unfreeze the pin but keep
-    // values overrides), they should patch manually; `unfreeze`
-    // is the "fully revert to the chart's curated state" verb.
-    let body = format!(r#"{{"spec":{{"overrides":{{"{component}":null}}}}}}"#);
+    let (patch, preserves_other) =
+        apprafter_core::platform::unfreeze_merge_patch(&stack, component);
+    let body = patch.to_string();
     kubectl_merge_patch(
         "platformstack",
         PLATFORMSTACK_NAME,
@@ -692,7 +700,13 @@ pub fn unfreeze(component: &str) -> Result<()> {
         &body,
         kc.path(),
     )?;
-    println!("✓ Component '{component}' unfrozen. Chart's curated pin restored.");
+    if preserves_other {
+        println!(
+            "✓ Component '{component}' unfrozen (pin cleared; other overrides preserved). Chart's curated pin restored."
+        );
+    } else {
+        println!("✓ Component '{component}' unfrozen. Chart's curated pin restored.");
+    }
     Ok(())
 }
 
@@ -1789,6 +1803,20 @@ mod tests {
                 "for delta {delta:?}, expected '{expected_suffix}' in '{s}'"
             );
         }
+    }
+
+    #[test]
+    fn resolve_effective_pin_reads_status_components_array_first() {
+        let stack = json!({
+            "status": {
+                "components": [
+                    { "name": "cilium", "version": "1.17.1", "ready": true }
+                ],
+                "componentVersions": { "cilium": "1.16.5" }
+            }
+        });
+        let pin = resolve_effective_pin(&stack, None, "cilium").unwrap();
+        assert_eq!(pin, "1.17.1");
     }
 
     #[test]

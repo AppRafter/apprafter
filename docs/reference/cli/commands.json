@@ -3060,7 +3060,7 @@
           "env": null,
           "required": false,
           "possible_values": [],
-          "help": "Pin version. Omit to lock the current effective version (read from `status.componentVersions`)"
+          "help": "Pin version. Omit to lock the current effective version (read from PlatformStack status or Argo CD)"
         }
       ],
       "positionals": [
@@ -3139,7 +3139,7 @@
         "unfreeze"
       ],
       "aliases": [],
-      "about": "Remove a previously-set `PlatformStack.spec.overrides.<component>` entry — component falls back to the umbrella chart's curated pin",
+      "about": "Clear a component version pin (`PlatformStack.spec.overrides.<component>.pin`) while preserving any sibling overrides (`enabled`, `values`) — component falls back to the umbrella chart's curated pin",
       "long_about": null,
       "usage": "Usage: apprafter platform unfreeze <COMPONENT>",
       "hidden": false,

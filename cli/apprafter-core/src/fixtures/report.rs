@@ -463,9 +463,9 @@ pub fn platform(case: PlatformCase, now: DateTime<Utc>) -> CoreResult<PlatformRe
 /// The [`PlatformCase`]'s kube table: the one stack get, answered or 404.
 fn platform_kube(case: PlatformCase, now: DateTime<Utc>) -> FakeKube {
     match case {
-        PlatformCase::Stack => {
-            FakeKube::new().on_get(&platform::STACK, out(&Stack::healthy(now).json()))
-        }
+        PlatformCase::Stack => FakeKube::new()
+            .on_get(&platform::STACK, out(&Stack::healthy(now).json()))
+            .on_list(&platform::COMPONENT_APPLICATIONS, out(&list(vec![]))),
         PlatformCase::NoStack => FakeKube::new().on_get(&platform::STACK, refused(NOT_SERVED)),
     }
 }

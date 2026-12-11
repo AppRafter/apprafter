@@ -495,10 +495,14 @@ const NOT_FOUND: &str =
 const REFUSED: &str = "The connection to the server 127.0.0.1:1 was refused - did you specify \
                        the right host or port?\n";
 
-/// B11: one `get`, the stack's argv, and the whole report from it.
+/// B11: one `get` when `status` already reports component versions, and the whole report from it.
 #[test]
 fn the_report_is_one_get_of_the_stack() {
-    let kube = cluster_with(&Stack::healthy(now()).available(NEWER).json());
+    let stack = Stack::healthy(now())
+        .available(NEWER)
+        .components(&[("cilium", "1.17.1")], &[])
+        .json();
+    let kube = cluster_with(&stack);
     let report = read_with(&kube, &CancellationToken::new()).expect("the read");
     kube.assert_all_answered();
     assert_eq!(kube.calls(), vec![stack_argv()]);
@@ -506,6 +510,7 @@ fn the_report_is_one_get_of_the_stack() {
     assert_eq!(stack.view.versions.current.as_deref(), Some(CURRENT));
     assert_eq!(stack.view.versions.available.as_deref(), Some(NEWER));
     assert_eq!(stack.tier, Some(1));
+    assert!(stack.components.versions_reported);
 }
 
 /// B12: `status` reads the same one object and gets the part both commands share.
@@ -589,7 +594,7 @@ fn read_opens_one_access_and_reads_the_stack() {
         &bin,
         concat!(
             "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"${0%/*}/argv\"\n",
-            "printf '%s' '{\"spec\":{\"channel\":\"beta\"}}'",
+            "printf '%s' '{\"spec\":{\"channel\":\"beta\"},\"status\":{\"components\":[{\"name\":\"cilium\",\"version\":\"1.17.1\",\"ready\":true}]}}'",
         ),
     );
     let ctx = ctx.with_tool_search_path(bin.clone().into_os_string(), PathSource::Explicit);
@@ -608,14 +613,21 @@ fn read_opens_one_access_and_reads_the_stack() {
 
     let report = read(&ctx, &target, &CancellationToken::new()).expect("the read");
 
+    let stack = report.stack.expect("stack");
+    assert_eq!(stack.channel.as_deref(), Some("beta"));
     assert_eq!(
-        report.stack.and_then(|s| s.channel).as_deref(),
-        Some("beta")
+        stack.components.rows,
+        vec![Component {
+            name: "cilium".into(),
+            version: Some("1.17.1".into()),
+            frozen_at: None,
+        }]
     );
     let argv = std::fs::read_to_string(bin.join("argv")).unwrap();
     let argv: Vec<&str> = argv.lines().collect();
     assert_eq!(argv[0], "--kubeconfig");
-    assert_eq!(argv[argv.len() - 7..], stack_argv());
+    assert_eq!(argv[argv.len() - 2], "--cache-dir");
+    assert_eq!(argv[argv.len() - 9..argv.len() - 2], stack_argv());
     let copies = std::fs::read_dir(ctx.runtime_dir())
         .map(|d| {
             d.filter(|e| {
@@ -626,4 +638,190 @@ fn read_opens_one_access_and_reads_the_stack() {
         })
         .unwrap_or(0);
     assert_eq!(copies, 0, "the copy goes with the access");
+}
+
+#[test]
+fn status_components_array_parses_and_merges_with_overrides_and_overrides_legacy() {
+    let mut stack = Stack::healthy(now())
+        .components(
+            &[("cilium", "1.16.0"), ("legacy-only", "0.1.0")],
+            &[("cilium", "1.17.1"), ("nats", "1.2.0")],
+        )
+        .json();
+    stack["status"]["components"] = json!([
+        { "name": "argocd", "version": "7.7.7", "ready": true },
+        { "name": "cilium", "version": "1.17.1", "ready": true },
+        { "name": "empty-ver", "version": "", "ready": false },
+        { "name": "  ", "version": "1.0.0", "ready": true }
+    ]);
+    let c = detail(&stack).components;
+    assert!(c.versions_reported);
+    assert_eq!(
+        c.rows,
+        vec![
+            Component {
+                name: "argocd".into(),
+                version: Some("7.7.7".into()),
+                frozen_at: None,
+            },
+            Component {
+                name: "cilium".into(),
+                version: Some("1.17.1".into()),
+                frozen_at: Some("1.17.1".into()),
+            },
+            Component {
+                name: "empty-ver".into(),
+                version: None,
+                frozen_at: None,
+            },
+            Component {
+                name: "legacy-only".into(),
+                version: Some("0.1.0".into()),
+                frozen_at: None,
+            },
+            Component {
+                name: "nats".into(),
+                version: None,
+                frozen_at: Some("1.2.0".into()),
+            },
+        ]
+    );
+}
+
+#[test]
+fn read_falls_back_to_argocd_component_applications_when_status_reports_none() {
+    let mut stack = Stack::healthy(now()).json();
+    stack["spec"]["overrides"] = json!({
+        "nats": { "enabled": true },
+        "cilium": { "pin": "1.17.0" }
+    });
+    let apps = json!({
+        "items": [
+            {
+                "metadata": { "name": "platform", "labels": { "apprafter.io/component": "platform" } },
+                "spec": { "source": { "targetRevision": "0.2.80" } }
+            },
+            {
+                "metadata": { "name": "cilium", "labels": { "apprafter.io/component": "cilium" } },
+                "spec": { "source": { "targetRevision": "1.17.1" } }
+            },
+            {
+                "metadata": { "name": "nats-app", "labels": { "apprafter.io/component": "nats" } },
+                "spec": { "sources": [{ "targetRevision": "1.3.2" }] }
+            },
+            {
+                "metadata": { "name": "cert-manager" },
+                "spec": { "source": { "targetRevision": "v1.16.2" } }
+            }
+        ]
+    });
+    let kube =
+        cluster_with(&stack).on_list(&COMPONENT_APPLICATIONS, FakeReply::Out(apps.to_string()));
+    let report = read_with(&kube, &CancellationToken::new()).expect("the read");
+    kube.assert_all_answered();
+    assert_eq!(
+        kube.calls(),
+        vec![stack_argv(), COMPONENT_APPLICATIONS.args()]
+    );
+    let c = report.stack.expect("stack").components;
+    assert!(c.versions_reported);
+    assert_eq!(
+        c.rows,
+        vec![
+            Component {
+                name: "cert-manager".into(),
+                version: Some("v1.16.2".into()),
+                frozen_at: None,
+            },
+            Component {
+                name: "cilium".into(),
+                version: Some("1.17.1".into()),
+                frozen_at: Some("1.17.0".into()),
+            },
+            Component {
+                name: "nats".into(),
+                version: Some("1.3.2".into()),
+                frozen_at: None,
+            },
+        ]
+    );
+}
+
+#[test]
+fn read_degrades_gracefully_when_argocd_component_list_is_forbidden() {
+    let mut stack = Stack::healthy(now()).json();
+    stack["spec"]["overrides"] = json!({ "nats": { "enabled": true } });
+    let kube = cluster_with(&stack).on_list(
+        &COMPONENT_APPLICATIONS,
+        FakeReply::Fail {
+            exit: 1,
+            stderr: "Error from server (Forbidden): applications.argoproj.io is forbidden\n".into(),
+        },
+    );
+    let report = read_with(&kube, &CancellationToken::new()).expect("graceful fallback");
+    kube.assert_all_answered();
+    let c = report.stack.expect("stack").components;
+    assert!(!c.versions_reported);
+    assert_eq!(
+        c.rows,
+        vec![Component {
+            name: "nats".into(),
+            version: None,
+            frozen_at: None,
+        }]
+    );
+}
+
+#[test]
+fn read_propagates_cancel_from_argocd_component_fallback() {
+    struct CancelOnList {
+        stack: Value,
+    }
+    impl Kube for CancelOnList {
+        fn server_version(&self, _: &CancellationToken) -> CoreResult<crate::kube::KubeVersion> {
+            unimplemented!()
+        }
+        fn get(
+            &self,
+            _: &crate::kube::KubeGet<'_>,
+            _: &CancellationToken,
+        ) -> CoreResult<Option<Value>> {
+            Ok(Some(self.stack.clone()))
+        }
+        fn list(
+            &self,
+            _: &crate::kube::KubeList<'_>,
+            _: &CancellationToken,
+        ) -> CoreResult<Vec<Value>> {
+            Err(CoreError::Cancelled)
+        }
+        fn raw(&self, _: &str, _: &CancellationToken) -> CoreResult<Result<Value, String>> {
+            unimplemented!()
+        }
+    }
+
+    let kube = CancelOnList {
+        stack: Stack::healthy(now()).json(),
+    };
+    let err = read_with(&kube, &CancellationToken::new()).expect_err("cancelled fallback");
+    assert!(matches!(err, CoreError::Cancelled), "got {err:?}");
+}
+
+#[test]
+fn read_defaults_makes_one_get_only() {
+    let stack = Stack::healthy(now())
+        .autoscale("up-only")
+        .default_environment("prod")
+        .json();
+    let kube = cluster_with(&stack);
+    let defaults = read_defaults_with(&kube, &CancellationToken::new()).expect("defaults");
+    kube.assert_all_answered();
+    assert_eq!(kube.calls(), vec![stack_argv()]);
+    assert_eq!(
+        defaults,
+        ClusterDefaults {
+            autoscale: Some("up-only".into()),
+            default_environment: Some("prod".into()),
+        }
+    );
 }

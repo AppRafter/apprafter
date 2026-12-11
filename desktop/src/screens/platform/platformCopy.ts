@@ -170,7 +170,7 @@ export function describeUnfreezeOutcome(executed: PlatformUnfreezeExecuted): Out
       return {
         tone: 'ok',
         title: `Component ${executed.component} unfrozen`,
-        detail: `Cleared spec.overrides.${executed.component}; component follows the channel release again.`,
+        detail: `Cleared spec.overrides.${executed.component}.pin; component follows the channel release again.`,
       };
     case 'refused':
       return {

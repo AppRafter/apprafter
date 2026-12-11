@@ -1462,6 +1462,17 @@ mod platform {
         "--type=merge",
         "-p",
     ];
+    /// Fallback component list when `PlatformStack.status` reports no component versions.
+    const COMPONENT_APPS: [&str; 8] = [
+        "get",
+        "application.argoproj.io",
+        "-l",
+        "apprafter.io/component",
+        "-n",
+        "argocd",
+        "-o",
+        "json",
+    ];
     const CACHED: [&str; 3] = ["platform", "status", "--cached"];
     const BOTH_FORMS: [&[&str]; 2] = [&["platform", "status", "--cached"], &["platform", "status"]];
     const DEFAULTS: [&[&str]; 2] = [
@@ -1473,6 +1484,14 @@ mod platform {
     /// A cluster whose one read, the PlatformStack, answers `stack`.
     fn stack_only(stack: &Value) -> FakeKubectl {
         FakeKubectl::new().json(&PLATFORMSTACK, stack)
+    }
+
+    /// A cluster whose PlatformStack reports no component versions, so `read_with` also lists
+    /// Argo CD component Applications and receives an empty list.
+    fn stack_and_empty_apps(stack: &Value) -> FakeKubectl {
+        FakeKubectl::new()
+            .json(&PLATFORMSTACK, stack)
+            .json(&COMPONENT_APPS, &serde_json::json!({ "items": [] }))
     }
 
     /// `args` in `sb` against `fake`, compared with the golden `case`; every call answered.
@@ -1540,7 +1559,7 @@ mod platform {
         let sb = cluster();
         run_platform(
             &sb,
-            stack_only(&Stack::without_status(now).json()),
+            stack_and_empty_apps(&Stack::without_status(now).json()),
             "platform/status_cached_without_status",
             &CACHED,
         );
@@ -1572,7 +1591,7 @@ mod platform {
             .json();
         run_platform(
             &sb,
-            stack_only(&stack),
+            stack_and_empty_apps(&stack),
             "platform/status_cached_backup_rows_not_current",
             &CACHED,
         );
@@ -1595,7 +1614,7 @@ mod platform {
             .json();
         run_platform(
             &sb,
-            stack_only(&stack),
+            stack_and_empty_apps(&stack),
             "platform/status_cached_stall_not_current",
             &CACHED,
         );
@@ -1618,7 +1637,7 @@ mod platform {
             .json();
         run_platform(
             &sb,
-            stack_only(&stack),
+            stack_and_empty_apps(&stack),
             "platform/status_cached_long_messages",
             &CACHED,
         );
@@ -1642,7 +1661,7 @@ mod platform {
             .json();
         run_platform(
             &sb,
-            stack_only(&stack),
+            stack_and_empty_apps(&stack),
             "platform/status_cached_history",
             &CACHED,
         );
@@ -1682,7 +1701,8 @@ mod platform {
             .json();
         let fake = FakeKubectl::new()
             .ok_prefix(&RECHECK)
-            .json(&PLATFORMSTACK, &stack);
+            .json(&PLATFORMSTACK, &stack)
+            .json(&COMPONENT_APPS, &serde_json::json!({ "items": [] }));
         run_platform(
             &sb,
             fake,
@@ -1690,13 +1710,20 @@ mod platform {
             &["platform", "status"],
         );
         let calls = fake_kube::calls(&sb);
-        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert_eq!(calls.len(), 4, "{calls:?}");
         assert!(calls[0].starts_with(&key(&RECHECK)), "{calls:?}");
         assert!(
             calls[0].contains("apprafter.io/recheck-requested"),
             "{calls:?}"
         );
-        assert_eq!(&calls[1..], &[key(&PLATFORMSTACK), key(&PLATFORMSTACK)][..]);
+        assert_eq!(
+            &calls[1..],
+            &[
+                key(&PLATFORMSTACK),
+                key(&PLATFORMSTACK),
+                key(&COMPONENT_APPS)
+            ][..]
+        );
     }
 
     #[test]

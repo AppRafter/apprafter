@@ -580,8 +580,9 @@ export function PlatformUnfreezeModal({
         body={
           plan.previousPin !== null ? (
             <p style={{ margin: '0 0 10px' }}>
-              Currently pinned at <code>{plan.previousPin}</code>. Removing the override returns{' '}
-              <code>{component}</code> to channel updates.
+              Currently pinned at <code>{plan.previousPin}</code>. Clearing the pin returns{' '}
+              <code>{component}</code> to channel updates while keeping any enabled or values
+              overrides.
             </p>
           ) : undefined
         }

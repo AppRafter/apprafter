@@ -767,13 +767,14 @@ pub enum PlatformCommand {
         /// `argocd`, `cert-manager`, `apprafter-operator`).
         component: String,
         /// Pin version. Omit to lock the current effective
-        /// version (read from `status.componentVersions`).
+        /// version (read from PlatformStack status or Argo CD).
         #[arg(long = "version")]
         version: Option<String>,
     },
-    /// Remove a previously-set
-    /// `PlatformStack.spec.overrides.<component>` entry —
-    /// component falls back to the umbrella chart's curated pin.
+    /// Clear a component version pin
+    /// (`PlatformStack.spec.overrides.<component>.pin`) while preserving
+    /// any sibling overrides (`enabled`, `values`) — component falls
+    /// back to the umbrella chart's curated pin.
     Unfreeze {
         /// Component name.
         component: String,
