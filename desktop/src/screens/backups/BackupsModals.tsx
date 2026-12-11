@@ -48,6 +48,7 @@ import type { BackupSetForm } from '../../ipc/generated/BackupSetForm';
 import type { BackupSetPrepared } from '../../ipc/generated/BackupSetPrepared';
 import type { BackupShowForm } from '../../ipc/generated/BackupShowForm';
 import type { BackupSnapshotDetail } from '../../ipc/generated/BackupSnapshotDetail';
+import type { BackupSnapshotRow } from '../../ipc/generated/BackupSnapshotRow';
 import type { BackupStagingMode } from '../../ipc/generated/BackupStagingMode';
 import type { BackupUnlockExecuted } from '../../ipc/generated/BackupUnlockExecuted';
 import type { BackupUnlockForm } from '../../ipc/generated/BackupUnlockForm';
@@ -135,7 +136,7 @@ export function toCredsInput(draft: CredsDraft): BackupCredsParam | null {
   };
 }
 
-function CredsFields({
+export function CredsFields({
   draft,
   onChange,
   title,
@@ -210,6 +211,14 @@ function optInt(s: string): number | null {
   return Number.isInteger(n) && n >= 0 ? n : null;
 }
 
+function defaultLocalTimezone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    return 'UTC';
+  }
+}
+
 export function EnableBackupModal({
   target,
   initialConfig,
@@ -232,9 +241,9 @@ export function EnableBackupModal({
   const [prefix, setPrefix] = useState('');
   const [credentialName, setCredentialName] = useState(initialConfig?.credentialSecret ?? '');
   const [clusterName, setClusterName] = useState(initialConfig?.clusterName ?? target);
-  const [at, setAt] = useState('03:00');
-  const [check, setCheck] = useState('06:00');
-  const [timezone, setTimezone] = useState(initialConfig?.timeZone ?? 'UTC');
+  const [at, setAt] = useState(initialConfig?.schedule ?? '03:00');
+  const [check, setCheck] = useState(initialConfig?.checkSchedule ?? '06:00');
+  const [timezone, setTimezone] = useState(initialConfig?.timeZone ?? defaultLocalTimezone());
   const [keepDaily, setKeepDaily] = useState(String(initialConfig?.keepDaily ?? 7));
   const [keepWeekly, setKeepWeekly] = useState(String(initialConfig?.keepWeekly ?? 4));
   const [keepMonthly, setKeepMonthly] = useState(String(initialConfig?.keepMonthly ?? 6));
@@ -408,13 +417,13 @@ export function EnableBackupModal({
             label="IANA timezone"
             value={timezone}
             onChange={setTimezone}
-            placeholder="UTC"
+            placeholder="Europe/Berlin"
           />
           <TextField
             label="Credential Secret name"
             value={credentialName}
             onChange={setCredentialName}
-            placeholder="apprafter-backup-creds"
+            placeholder="apprafter-backup-s3"
           />
         </div>
         <div className="data-form-row">
@@ -434,25 +443,51 @@ export function EnableBackupModal({
             placeholder="6"
           />
           <TextField
-            label="Enforce mode"
-            value={enforce}
-            onChange={setEnforce}
-            placeholder="check or operator"
-          />
-        </div>
-        <div className="data-form-row">
-          <TextField
-            label="Staging mode"
-            value={stagingMode}
-            onChange={setStagingMode}
-            placeholder="sequential or parallel"
-          />
-          <TextField
             label="Failure webhook (optional)"
             value={failureWebhook}
             onChange={setFailureWebhook}
             placeholder="https://hooks.example/backup-fail"
           />
+        </div>
+        <div className="data-form-row">
+          <div className="data-segment">
+            <span className="bak-kv-label">Enforce mode (--enforce)</span>
+            <fieldset
+              className="data-segment-row"
+              aria-label="Enforce mode"
+              style={{ border: 0, padding: 0, margin: 0 }}
+            >
+              {(['check', 'cluster', 'operator'] as const).map((opt) => (
+                <Button
+                  key={opt}
+                  size={26}
+                  variant={enforce === opt ? 'primary' : 'secondary'}
+                  onClick={() => setEnforce(opt)}
+                >
+                  {opt}
+                </Button>
+              ))}
+            </fieldset>
+          </div>
+          <div className="data-segment">
+            <span className="bak-kv-label">Staging mode (--staging-mode)</span>
+            <fieldset
+              className="data-segment-row"
+              aria-label="Staging mode"
+              style={{ border: 0, padding: 0, margin: 0 }}
+            >
+              {(['sequential', 'monolithic'] as const).map((opt) => (
+                <Button
+                  key={opt}
+                  size={26}
+                  variant={stagingMode === opt ? 'primary' : 'secondary'}
+                  onClick={() => setStagingMode(opt)}
+                >
+                  {opt}
+                </Button>
+              ))}
+            </fieldset>
+          </div>
         </div>
         <CredsFields
           draft={creds}
@@ -605,21 +640,78 @@ export function DisableBackupModal({
   );
 }
 
+function configValueForKey(
+  key: string,
+  cfg: BackupScheduleConfig | null | undefined,
+  enabled: boolean | undefined,
+  fallback: string,
+): string {
+  if (!cfg) return fallback;
+  switch (key) {
+    case 'enabled':
+      return enabled === undefined ? fallback : String(enabled);
+    case 'at':
+      return cfg.schedule ?? fallback;
+    case 'check':
+      return cfg.checkSchedule ?? fallback;
+    case 'check-depth':
+      return cfg.checkReadData ? 'full' : 'metadata';
+    case 'timezone':
+      return cfg.timeZone ?? fallback;
+    case 'keep-daily':
+      return cfg.keepDaily !== null ? String(cfg.keepDaily) : fallback;
+    case 'keep-weekly':
+      return cfg.keepWeekly !== null ? String(cfg.keepWeekly) : fallback;
+    case 'keep-monthly':
+      return cfg.keepMonthly !== null ? String(cfg.keepMonthly) : fallback;
+    case 'enforce':
+      return cfg.enforce ?? fallback;
+    case 'staging-mode':
+      return cfg.stagingMode ?? fallback;
+    case 'failure-webhook':
+      return cfg.failureWebhook ?? fallback;
+    case 'deadline':
+      return cfg.activeDeadlineSeconds !== null
+        ? `${Math.round(cfg.activeDeadlineSeconds / 60)}m`
+        : fallback;
+    case 'check-deadline':
+      return cfg.checkActiveDeadlineSeconds !== null
+        ? `${Math.round(cfg.checkActiveDeadlineSeconds / 60)}m`
+        : fallback;
+    case 'cluster-name':
+      return cfg.clusterName ?? fallback;
+    default:
+      return fallback;
+  }
+}
+
 export function BackupSetModal({
   target,
+  initialConfig,
+  enabled,
   prepare = api.opStartBackupSetPrepare,
   onDone,
   onClose,
 }: {
   readonly target: string;
+  readonly initialConfig?: BackupScheduleConfig | null | undefined;
+  readonly enabled?: boolean | undefined;
   readonly prepare?: ((args: BackupSetForm) => Promise<OpId>) | undefined;
   readonly onDone: (msg: OutcomeMessage) => void;
   readonly onClose: () => void;
 }): ReactNode {
   const scope = useScope();
   const { auth } = usePlatform();
-  const [selectedKey, setSelectedKey] = useState(BACKUP_SET_KEY_SPECS[0]?.key ?? 'at');
-  const [value, setValue] = useState(BACKUP_SET_KEY_SPECS[0]?.example ?? 'true');
+  const initialSpec = BACKUP_SET_KEY_SPECS[0];
+  const [selectedKey, setSelectedKey] = useState(initialSpec?.key ?? 'at');
+  const [value, setValue] = useState(
+    configValueForKey(
+      initialSpec?.key ?? 'at',
+      initialConfig,
+      enabled,
+      initialSpec?.example ?? 'true',
+    ),
+  );
   const [preparing, setPreparing] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
   const [plan, setPlan] = useState<PlanView | null>(null);
@@ -726,7 +818,7 @@ export function BackupSetModal({
                 variant={selectedKey === spec.key ? 'primary' : 'secondary'}
                 onClick={() => {
                   setSelectedKey(spec.key);
-                  setValue(spec.example);
+                  setValue(configValueForKey(spec.key, initialConfig, enabled, spec.example));
                   setRefusal(null);
                 }}
               >
@@ -735,6 +827,23 @@ export function BackupSetModal({
             ))}
           </div>
         </div>
+        {currentSpec?.options !== undefined && currentSpec.options.length > 0 && (
+          <div className="data-segment">
+            <span className="bak-kv-label">Allowed values</span>
+            <div className="data-segment-row">
+              {currentSpec.options.map((opt) => (
+                <Button
+                  key={opt}
+                  size={26}
+                  variant={value.trim() === opt ? 'primary' : 'secondary'}
+                  onClick={() => setValue(opt)}
+                >
+                  {opt}
+                </Button>
+              ))}
+            </div>
+          </div>
+        )}
         <TextField
           label={`Value for ${selectedKey}${currentSpec ? ` (${currentSpec.hint})` : ''}`}
           value={value}
@@ -1164,8 +1273,8 @@ export function BackupExportModal({
     >
       <div className="data-form">
         <AlertCallout tone="warn" icon={WarningCircleIcon} title="Unencrypted plaintext output">
-          Export writes decrypted Secrets and database dumps to the chosen directory with owner-only
-          permissions.
+          Export writes plaintext database, volume, Redis, and JetStream payload dumps to the chosen
+          directory with owner-only permissions — no Kubernetes CRs and no Secrets are exported.
         </AlertCallout>
         <TextField
           label="Namespaces (comma-separated, blank for all)"
@@ -1625,6 +1734,7 @@ export function BackupRestoreModal({
   target,
   source,
   initialSnapshot,
+  availableSnapshots,
   prepare = api.opStartBackupRestorePrepare,
   onDone,
   onClose,
@@ -1632,6 +1742,7 @@ export function BackupRestoreModal({
   readonly target: string;
   readonly source: BackupRepoSource;
   readonly initialSnapshot: string | null;
+  readonly availableSnapshots?: readonly BackupSnapshotRow[] | undefined;
   readonly prepare?:
     | ((args: BackupRestoreForm, creds?: BackupCredsParam | null) => Promise<OpId>)
     | undefined;
@@ -1652,6 +1763,7 @@ export function BackupRestoreModal({
   const prepareRead = useRead<BackupRestorePrepared>();
   const discardIfReady = useDiscardReady();
   const alive = useRef(true);
+  const snapSelectId = useId();
 
   useEffect(() => {
     alive.current = true;
@@ -1769,6 +1881,44 @@ export function BackupRestoreModal({
           database/volume/Redis/JetStream data, and resumes applications. Requires OS
           authentication.
         </AlertCallout>
+        {availableSnapshots !== undefined && availableSnapshots.length > 0 && (
+          <div>
+            <label className="bak-kv-label" htmlFor={snapSelectId}>
+              Choose loaded snapshot
+            </label>
+            <select
+              id={snapSelectId}
+              className="net-select"
+              value={
+                snapshot.trim() === ''
+                  ? ''
+                  : availableSnapshots.some(
+                        (s) => s.id === snapshot.trim() || s.shortId === snapshot.trim(),
+                      )
+                    ? (availableSnapshots.find(
+                        (s) => s.id === snapshot.trim() || s.shortId === snapshot.trim(),
+                      )?.id ?? snapshot)
+                    : '__custom__'
+              }
+              onChange={(e) => {
+                const val = e.target.value;
+                if (val === '') setSnapshot('');
+                else if (val !== '__custom__') setSnapshot(val);
+              }}
+            >
+              <option value="">Latest complete run</option>
+              {availableSnapshots.map((s) => {
+                const ts = formatLocalTimestamp(s.time)?.display ?? s.time;
+                return (
+                  <option key={s.id} value={s.id}>
+                    {s.shortId} · {ts} ({s.hostname})
+                  </option>
+                );
+              })}
+              <option value="__custom__">Custom snapshot ID…</option>
+            </select>
+          </div>
+        )}
         <TextField
           label="Snapshot ID (leave blank for latest complete run)"
           value={snapshot}

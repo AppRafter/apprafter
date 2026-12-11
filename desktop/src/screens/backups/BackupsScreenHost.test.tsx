@@ -90,6 +90,9 @@ describe('BackupsScreenHost (D.11 / WI-1207)', () => {
         's3:https://nbg1.your-objectstorage.com/apprafter-prod/clusters/prod-eu',
       ),
     ).toBeDefined();
+    expect(document.querySelector('.page.bak-page')).not.toBeNull();
+    expect(document.querySelector('.bak-kpi-strip')).not.toBeNull();
+    expect(document.querySelector('.bak-overview-grid')).not.toBeNull();
     expect(screen.getByText('daily at 03:00')).toBeDefined();
     expect(screen.getByText('7d / 4w / 6m')).toBeDefined();
     expect(screen.getByText('apprafter-backup-289012')).toBeDefined();
@@ -246,5 +249,61 @@ describe('BackupsScreenHost (D.11 / WI-1207)', () => {
     await user.click(within(dialog).getByRole('button', { name: 'Review restore plan' }));
     await clickConfirmButton(user, 'Restore cluster');
     expect(await screen.findByText('Cluster restore completed')).toBeDefined();
+  });
+
+  test('provides valid modal presets, snapshots credentials & restore selector, export copy, and maintenance source bar', async () => {
+    const user = userEvent.setup();
+    await showWindow();
+    mountBackups('prod-eu');
+    await screen.findByText('daily at 03:00');
+
+    // Edit setting: prefilled current value + valid options (`cluster`, `monolithic`/`sequential`, no `parallel`)
+    await user.click(screen.getByRole('button', { name: 'Edit setting' }));
+    let dialog = await screen.findByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: 'keep-daily' }));
+    expect((within(dialog).getByLabelText(/Value for keep-daily/i) as HTMLInputElement).value).toBe(
+      '7',
+    );
+    await user.click(within(dialog).getByRole('button', { name: 'staging-mode' }));
+    expect(within(dialog).getByRole('button', { name: 'monolithic' })).toBeDefined();
+    expect(within(dialog).getByRole('button', { name: 'sequential' })).toBeDefined();
+    expect(within(dialog).queryByRole('button', { name: 'parallel' })).toBeNull();
+    await user.click(within(dialog).getByRole('button', { name: 'enforce' }));
+    expect(within(dialog).getByRole('button', { name: 'cluster' })).toBeDefined();
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+
+    // Reconfigure modal: Credential Secret placeholder + Enforce/Staging segmented buttons
+    await user.click(screen.getByRole('button', { name: 'Reconfigure' }));
+    dialog = await screen.findByRole('dialog');
+    expect(
+      (within(dialog).getByLabelText('Credential Secret name') as HTMLInputElement).placeholder,
+    ).toBe('apprafter-backup-s3');
+    expect(
+      within(within(dialog).getByRole('group', { name: 'Enforce mode' })).getByRole('button', {
+        name: 'cluster',
+      }),
+    ).toBeDefined();
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+
+    // Snapshots tab: credentials editor toggles & Export modal shows accurate copy
+    await user.click(screen.getByRole('tab', { name: /Snapshots/i }));
+    await screen.findByText('9f8e7d6c');
+    expect(screen.queryByLabelText('Restic passphrase')).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Credentials' }));
+    expect(screen.getByLabelText('Restic passphrase')).toBeDefined();
+
+    await user.click(screen.getByRole('button', { name: 'Export plaintext' }));
+    dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(/no Kubernetes CRs and no Secrets/i)).toBeDefined();
+    expect(within(dialog).queryByText(/decrypted Secrets/i)).toBeNull();
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+
+    // Maintenance tab: shared Repository source selector + Restore loaded snapshot picker
+    await user.click(screen.getByRole('tab', { name: /Maintenance & Restore/i }));
+    expect(screen.getByRole('button', { name: 'Local backups' })).toBeDefined();
+    await user.click(screen.getByRole('button', { name: 'Restore from backup' }));
+    dialog = await screen.findByRole('dialog');
+    const picker = within(dialog).getByLabelText('Choose loaded snapshot') as HTMLSelectElement;
+    expect(picker.options.length).toBeGreaterThanOrEqual(2);
   });
 });

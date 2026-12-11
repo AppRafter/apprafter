@@ -4,6 +4,7 @@
 import { type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { AlertCallout } from '../../components/AlertCallout';
 import { Button } from '../../components/Button';
+import { Card } from '../../components/Card';
 import { type DataColumn, DataTable, type SortState, sortRows } from '../../components/DataTable';
 import {
   ArchiveIcon,
@@ -20,6 +21,7 @@ import {
   WarningCircleIcon,
 } from '../../components/icons';
 import { PageHeader } from '../../components/PageHeader';
+import { CardRow } from '../../components/SettingRow';
 import { StatePanel } from '../../components/StatePanel';
 import { StatusPill } from '../../components/StatusPill';
 import { Tabs } from '../../components/Tabs';
@@ -67,6 +69,7 @@ import {
   BackupSetModal,
   BackupUnlockModal,
   type CredsDraft,
+  CredsFields,
   DisableBackupModal,
   EMPTY_CREDS,
   EnableBackupModal,
@@ -179,7 +182,8 @@ export function BackupsScreenHost({
   const [customRepo, setCustomRepo] = useState('');
   const [allClusters, setAllClusters] = useState(false);
   const [details, setDetails] = useState(true);
-  const [listCreds] = useState<CredsDraft>(EMPTY_CREDS);
+  const [listCreds, setListCreds] = useState<CredsDraft>(EMPTY_CREDS);
+  const [credsOpen, setCredsOpen] = useState(false);
   const [listReport, setListReport] = useState<BackupListReport | null>(null);
   const [listError, setListError] = useState<string | null>(null);
   const [listing, setListing] = useState(false);
@@ -435,6 +439,8 @@ export function BackupsScreenHost({
       return (
         <BackupSetModal
           target={facts.target}
+          initialConfig={report?.config ?? null}
+          enabled={report?.enabled}
           prepare={prepareSet}
           onDone={handleMutationDone}
           onClose={() => setModal(null)}
@@ -511,6 +517,7 @@ export function BackupsScreenHost({
           target={facts.target}
           source={activeSource}
           initialSnapshot={modal.snapshot}
+          availableSnapshots={listReport?.snapshots ?? []}
           prepare={prepareRestore}
           onDone={handleMutationDone}
           onClose={() => setModal(null)}
@@ -530,8 +537,42 @@ export function BackupsScreenHost({
     );
   };
 
+  const repoSourceControls = (
+    <>
+      <div className="data-segment">
+        <span className="bak-kv-label">Repository source</span>
+        <div className="data-segment-row">
+          {(['cluster', 'local', 'custom'] as const).map((kind) => (
+            <Button
+              key={kind}
+              size={26}
+              variant={sourceKind === kind ? 'primary' : 'secondary'}
+              onClick={() => setSourceKind(kind)}
+            >
+              {kind === 'cluster'
+                ? 'Cluster S3'
+                : kind === 'local'
+                  ? 'Local backups'
+                  : 'Custom repo'}
+            </Button>
+          ))}
+        </div>
+      </div>
+      {sourceKind === 'custom' && (
+        <div className="bak-source-custom">
+          <TextField
+            label="Repository URL or path"
+            value={customRepo}
+            onChange={setCustomRepo}
+            placeholder="s3:https://... or /path/to/repo"
+          />
+        </div>
+      )}
+    </>
+  );
+
   return (
-    <div className="bak-page">
+    <div className="page bak-page">
       {pageTitle}
       {notice !== null && (
         <AlertCallout tone={notice.tone} icon={CheckCircleIcon} title={notice.title}>
@@ -578,145 +619,169 @@ export function BackupsScreenHost({
                   />
                 )}
                 {reached.configured && cfg !== null && (
-                  <div className="bak-cards">
-                    <div className="net-card">
-                      <div className="net-card-head">
-                        <span className="net-card-title">Schedule &amp; Policy</span>
-                        <StatusPill tone={reached.enabled ? 'ok' : 'warn'} dot>
-                          {reached.enabled ? 'Enabled' : 'Disabled'}
-                        </StatusPill>
-                      </div>
-                      <div className="bak-kv-grid">
-                        <div className="bak-kv-item">
-                          <span className="bak-kv-label">Repository</span>
-                          <span className="bak-kv-val bak-kv-mono" title={cfg.bucket ?? undefined}>
-                            {cfg.bucket ?? '—'}
-                          </span>
-                        </div>
-                        <div className="bak-kv-item">
-                          <span className="bak-kv-label">Schedule</span>
-                          <span className="bak-kv-val" title={cfg.schedule ?? undefined}>
-                            {cfg.scheduleHuman ?? cfg.schedule ?? '—'}
-                          </span>
-                        </div>
-                        <div className="bak-kv-item">
-                          <span className="bak-kv-label">Verify schedule</span>
-                          <span className="bak-kv-val" title={cfg.checkSchedule ?? undefined}>
-                            {cfg.checkScheduleHuman ?? cfg.checkSchedule ?? '—'}
-                          </span>
-                        </div>
-                        <div className="bak-kv-item">
-                          <span className="bak-kv-label">Retention</span>
-                          <span className="bak-kv-val">
-                            {cfg.keepDaily ?? '—'}d / {cfg.keepWeekly ?? '—'}w /{' '}
-                            {cfg.keepMonthly ?? '—'}m
-                          </span>
-                        </div>
-                        <div className="bak-kv-item">
-                          <span className="bak-kv-label">Enforce</span>
-                          <span className="bak-kv-val">{cfg.enforce ?? 'check'}</span>
-                        </div>
-                        <div className="bak-kv-item">
-                          <span className="bak-kv-label">Timezone / Staging</span>
-                          <span className="bak-kv-val" title={cfg.timeZone ?? 'UTC'}>
-                            {cfg.timeZone ?? 'UTC'} · {cfg.stagingMode ?? 'auto'}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="net-card">
-                      <div className="net-card-head">
-                        <span className="net-card-title">Recent Jobs</span>
-                        {reached.lastBackupJob !== null && (
-                          <StatusPill tone={jobOutcomeTone(reached.lastBackupJob.outcome)} dot>
-                            {reached.lastBackupJob.outcome}
+                  <>
+                    <div className="bak-kpi-strip">
+                      <div className="bak-kpi">
+                        <div className="bak-kpi-head">
+                          <span className="bak-kpi-label">Schedule</span>
+                          <StatusPill tone={reached.enabled ? 'ok' : 'warn'} dot>
+                            {reached.enabled ? 'Enabled' : 'Disabled'}
                           </StatusPill>
-                        )}
+                        </div>
+                        <div className="bak-kpi-value" title={cfg.schedule ?? undefined}>
+                          {cfg.scheduleHuman ?? cfg.schedule ?? '—'}
+                        </div>
+                        <div className="bak-kpi-sub">
+                          Verify: {cfg.checkScheduleHuman ?? cfg.checkSchedule ?? '—'}
+                        </div>
                       </div>
-                      <div className="bak-kv-grid">
-                        <div className="bak-kv-item">
-                          <span className="bak-kv-label">Last backup job</span>
-                          <span
-                            className="bak-kv-val bak-kv-mono"
-                            title={reached.lastBackupJob?.name ?? undefined}
-                          >
-                            {reached.lastBackupJob?.name ?? 'None'}
-                          </span>
+
+                      <div className="bak-kpi">
+                        <div className="bak-kpi-head">
+                          <span className="bak-kpi-label">Last backup</span>
+                          {reached.lastBackupJob !== null && (
+                            <StatusPill tone={jobOutcomeTone(reached.lastBackupJob.outcome)} dot>
+                              {reached.lastBackupJob.outcome}
+                            </StatusPill>
+                          )}
                         </div>
-                        <div className="bak-kv-item">
-                          <span className="bak-kv-label">Completed</span>
-                          <span
-                            className="bak-kv-val"
-                            title={
-                              formatLocalTimestamp(reached.lastBackupJob?.completionTime)?.title
-                            }
-                          >
-                            {formatLocalTimestamp(reached.lastBackupJob?.completionTime)?.display ??
-                              '—'}
-                          </span>
+                        <div
+                          className="bak-kpi-value"
+                          title={formatLocalTimestamp(reached.lastBackupJob?.completionTime)?.title}
+                        >
+                          {formatLocalTimestamp(reached.lastBackupJob?.completionTime)?.display ??
+                            (reached.lastBackupJob !== null ? 'Recorded' : 'None')}
                         </div>
-                        <div className="bak-kv-item">
-                          <span className="bak-kv-label">Last verify job</span>
-                          <span
-                            className="bak-kv-val bak-kv-mono"
-                            title={reached.lastCheckJob?.name ?? undefined}
-                          >
-                            {reached.lastCheckJob?.name ?? 'None'}
-                          </span>
+                        <div className="bak-kpi-sub">
+                          {reached.lastCheckJob !== null
+                            ? `Last verify: ${reached.lastCheckJob.outcome}`
+                            : 'No verify job recorded'}
                         </div>
-                        <div className="bak-kv-item">
-                          <span className="bak-kv-label">Active job</span>
-                          <span
-                            className="bak-kv-val bak-kv-mono"
-                            title={reached.activeJobName ?? undefined}
-                          >
-                            {reached.activeJobName ?? 'Idle'}
-                          </span>
+                      </div>
+
+                      <div className="bak-kpi">
+                        <div className="bak-kpi-head">
+                          <span className="bak-kpi-label">Repository</span>
                         </div>
+                        <div className="bak-kpi-value">{formatBytes(runner?.repoBytes)}</div>
+                        <div className="bak-kpi-sub">
+                          {runner?.repoSnapshots ?? '—'} snapshots · {runner?.repoBlobs ?? '—'}{' '}
+                          blobs
+                        </div>
+                      </div>
+
+                      <div className="bak-kpi">
+                        <div className="bak-kpi-head">
+                          <span className="bak-kpi-label">Retention</span>
+                          {reached.retentionCondition?.notEnforcedWarning && (
+                            <StatusPill tone="warn">Check-only prune</StatusPill>
+                          )}
+                        </div>
+                        <div className="bak-kpi-value">
+                          {cfg.keepDaily ?? '—'}d / {cfg.keepWeekly ?? '—'}w /{' '}
+                          {cfg.keepMonthly ?? '—'}m
+                        </div>
+                        <div className="bak-kpi-sub">Enforce mode: {cfg.enforce ?? 'check'}</div>
                       </div>
                     </div>
 
-                    <div className="net-card">
-                      <div className="net-card-head">
-                        <span className="net-card-title">Repository Stats</span>
-                        {reached.retentionCondition?.notEnforcedWarning && (
-                          <StatusPill tone="warn">Check-only prune</StatusPill>
+                    <div className="bak-overview-grid">
+                      <Card title="Schedule & Policy" note={cfg.clusterName ?? facts.target}>
+                        <CardRow
+                          label="Repository"
+                          value={
+                            <span className="bak-wrap-mono" title={cfg.bucket ?? undefined}>
+                              {cfg.bucket ?? '—'}
+                            </span>
+                          }
+                        />
+                        {cfg.schedule !== null && (
+                          <CardRow
+                            label="Schedule spec"
+                            value={<span className="bak-wrap-mono">{cfg.schedule}</span>}
+                          />
                         )}
-                      </div>
-                      <div className="bak-kv-grid">
-                        <div className="bak-kv-item">
-                          <span className="bak-kv-label">Repo size</span>
-                          <span className="bak-kv-val">{formatBytes(runner?.repoBytes)}</span>
-                        </div>
-                        <div className="bak-kv-item">
-                          <span className="bak-kv-label">Snapshots / Blobs</span>
-                          <span className="bak-kv-val">
-                            {runner?.repoSnapshots ?? '—'} / {runner?.repoBlobs ?? '—'}
-                          </span>
-                        </div>
-                        <div className="bak-kv-item">
-                          <span className="bak-kv-label">Last check result</span>
-                          <span className="bak-kv-val">
-                            {runner?.lastCheckResult ?? 'Not recorded'}
-                          </span>
-                        </div>
-                        <div className="bak-kv-item">
-                          <span className="bak-kv-label">Last prune</span>
-                          <span
-                            className="bak-kv-val"
-                            title={
-                              formatLocalTimestamp(runner?.lastPrune ?? reached.lastExternalPrune)
-                                ?.title
+                        <CardRow
+                          label="Timezone · Staging"
+                          value={`${cfg.timeZone ?? 'UTC'} · ${cfg.stagingMode ?? 'auto'}`}
+                        />
+                        {cfg.credentialSecret !== null && (
+                          <CardRow
+                            label="Credential Secret"
+                            value={
+                              <span className="bak-wrap-mono" title={cfg.credentialSecret}>
+                                {cfg.credentialSecret}
+                              </span>
                             }
-                          >
-                            {formatLocalTimestamp(runner?.lastPrune ?? reached.lastExternalPrune)
-                              ?.display ?? 'Never'}
-                          </span>
-                        </div>
-                      </div>
+                          />
+                        )}
+                        {cfg.failureWebhook !== null && (
+                          <CardRow
+                            label="Failure webhook"
+                            value={
+                              <span className="bak-wrap-mono" title={cfg.failureWebhook}>
+                                {cfg.failureWebhook}
+                              </span>
+                            }
+                          />
+                        )}
+                      </Card>
+
+                      <Card title="Jobs & Repository Health">
+                        <CardRow
+                          label="Last backup job"
+                          value={
+                            <span
+                              className="bak-wrap-mono"
+                              title={reached.lastBackupJob?.name ?? undefined}
+                            >
+                              {reached.lastBackupJob?.name ?? 'None'}
+                            </span>
+                          }
+                        />
+                        <CardRow
+                          label="Last verify job"
+                          value={
+                            <span
+                              className="bak-wrap-mono"
+                              title={reached.lastCheckJob?.name ?? undefined}
+                            >
+                              {reached.lastCheckJob?.name ?? 'None'}
+                            </span>
+                          }
+                        />
+                        <CardRow
+                          label="Active job"
+                          value={
+                            <span
+                              className="bak-wrap-mono"
+                              title={reached.activeJobName ?? undefined}
+                            >
+                              {reached.activeJobName ?? 'Idle'}
+                            </span>
+                          }
+                        />
+                        <CardRow
+                          label="Last check result"
+                          value={runner?.lastCheckResult ?? 'Not recorded'}
+                        />
+                        <CardRow
+                          label="Last prune"
+                          value={
+                            <span
+                              title={
+                                formatLocalTimestamp(runner?.lastPrune ?? reached.lastExternalPrune)
+                                  ?.title
+                              }
+                            >
+                              {formatLocalTimestamp(runner?.lastPrune ?? reached.lastExternalPrune)
+                                ?.display ?? 'Never'}
+                            </span>
+                          }
+                        />
+                      </Card>
                     </div>
-                  </div>
+                  </>
                 )}
                 {reached.retentionCondition?.notEnforcedWarning && (
                   <AlertCallout
@@ -761,35 +826,7 @@ export function BackupsScreenHost({
             return (
               <>
                 <div className="bak-source-bar">
-                  <div className="data-segment">
-                    <span className="bak-kv-label">Repository source</span>
-                    <div className="data-segment-row">
-                      {(['cluster', 'local', 'custom'] as const).map((kind) => (
-                        <Button
-                          key={kind}
-                          size={26}
-                          variant={sourceKind === kind ? 'primary' : 'secondary'}
-                          onClick={() => setSourceKind(kind)}
-                        >
-                          {kind === 'cluster'
-                            ? 'Cluster S3'
-                            : kind === 'local'
-                              ? 'Local backups'
-                              : 'Custom repo'}
-                        </Button>
-                      ))}
-                    </div>
-                  </div>
-                  {sourceKind === 'custom' && (
-                    <div className="bak-source-custom">
-                      <TextField
-                        label="Repository URL or path"
-                        value={customRepo}
-                        onChange={setCustomRepo}
-                        placeholder="s3:https://... or /path/to/repo"
-                      />
-                    </div>
-                  )}
+                  {repoSourceControls}
                   <label className="data-checkbox-row" htmlFor={allClustersId}>
                     <input
                       id={allClustersId}
@@ -809,6 +846,14 @@ export function BackupsScreenHost({
                     <span>Include manifest details</span>
                   </label>
                   <Button
+                    size={26}
+                    icon={LockSimpleIcon}
+                    aria-expanded={credsOpen || sourceKind !== 'cluster'}
+                    onClick={() => setCredsOpen((v) => !v)}
+                  >
+                    Credentials
+                  </Button>
+                  <Button
                     variant="primary"
                     icon={ArrowsClockwiseIcon}
                     disabled={listing}
@@ -823,6 +868,13 @@ export function BackupsScreenHost({
                     Export plaintext
                   </Button>
                 </div>
+                {(credsOpen || sourceKind !== 'cluster') && (
+                  <CredsFields
+                    draft={listCreds}
+                    onChange={setListCreds}
+                    title="Repository credentials override (--passphrase / S3 / --credential-file)"
+                  />
+                )}
                 {listError !== null && (
                   <AlertCallout tone="err" icon={WarningCircleIcon} title="Snapshot list failed">
                     {listError}
@@ -875,81 +927,84 @@ export function BackupsScreenHost({
           }
 
           return (
-            <div className="bak-maint-grid">
-              <div className="net-card">
-                <div className="net-card-head">
-                  <span className="net-card-title">Repository integrity</span>
+            <>
+              <div className="bak-source-bar">{repoSourceControls}</div>
+              <div className="bak-maint-grid">
+                <div className="net-card">
+                  <div className="net-card-head">
+                    <span className="net-card-title">Repository integrity</span>
+                  </div>
+                  <p className="net-card-sub">
+                    Verify restic index, snapshots, and optionally read all packed data blobs.
+                  </p>
+                  <div className="bak-actions-bar">
+                    <Button
+                      icon={CheckCircleIcon}
+                      onClick={() => facts.runCommand(() => setModal({ kind: 'check' }))}
+                    >
+                      Verify repository
+                    </Button>
+                  </div>
                 </div>
-                <p className="net-card-sub">
-                  Verify restic index, snapshots, and optionally read all packed data blobs.
-                </p>
-                <div className="bak-actions-bar">
-                  <Button
-                    icon={CheckCircleIcon}
-                    onClick={() => facts.runCommand(() => setModal({ kind: 'check' }))}
-                  >
-                    Verify repository
-                  </Button>
-                </div>
-              </div>
 
-              <div className="net-card">
-                <div className="net-card-head">
-                  <span className="net-card-title">Stale locks</span>
+                <div className="net-card">
+                  <div className="net-card-head">
+                    <span className="net-card-title">Stale locks</span>
+                  </div>
+                  <p className="net-card-sub">
+                    Remove stale restic lock files left behind by interrupted backups or restores.
+                  </p>
+                  <div className="bak-actions-bar">
+                    <Button
+                      icon={LockSimpleIcon}
+                      onClick={() => facts.runCommand(() => setModal({ kind: 'unlock' }))}
+                    >
+                      Remove stale locks
+                    </Button>
+                  </div>
                 </div>
-                <p className="net-card-sub">
-                  Remove stale restic lock files left behind by interrupted backups or restores.
-                </p>
-                <div className="bak-actions-bar">
-                  <Button
-                    icon={LockSimpleIcon}
-                    onClick={() => facts.runCommand(() => setModal({ kind: 'unlock' }))}
-                  >
-                    Remove stale locks
-                  </Button>
-                </div>
-              </div>
 
-              <div className="net-card">
-                <div className="net-card-head">
-                  <span className="net-card-title">Retention prune</span>
+                <div className="net-card">
+                  <div className="net-card-head">
+                    <span className="net-card-title">Retention prune</span>
+                  </div>
+                  <p className="net-card-sub">
+                    Permanently forget and repack snapshots outside daily/weekly/monthly retention
+                    buckets.
+                  </p>
+                  <div className="bak-actions-bar">
+                    <Button
+                      variant="danger"
+                      icon={TrashIcon}
+                      onClick={() => facts.runCommand(() => setModal({ kind: 'prune' }))}
+                    >
+                      Prune snapshots
+                    </Button>
+                  </div>
                 </div>
-                <p className="net-card-sub">
-                  Permanently forget and repack snapshots outside daily/weekly/monthly retention
-                  buckets.
-                </p>
-                <div className="bak-actions-bar">
-                  <Button
-                    variant="danger"
-                    icon={TrashIcon}
-                    onClick={() => facts.runCommand(() => setModal({ kind: 'prune' }))}
-                  >
-                    Prune snapshots
-                  </Button>
-                </div>
-              </div>
 
-              <div className="net-card">
-                <div className="net-card-head">
-                  <span className="net-card-title">Cluster &amp; Data Restore</span>
-                </div>
-                <p className="net-card-sub">
-                  Replay a complete backup snapshot or claim-only database/volume/JetStream data
-                  onto the running target.
-                </p>
-                <div className="bak-actions-bar">
-                  <Button
-                    variant="danger"
-                    icon={ClockCounterClockwiseIcon}
-                    onClick={() =>
-                      facts.runCommand(() => setModal({ kind: 'restore', snapshot: null }))
-                    }
-                  >
-                    Restore from backup
-                  </Button>
+                <div className="net-card">
+                  <div className="net-card-head">
+                    <span className="net-card-title">Cluster &amp; Data Restore</span>
+                  </div>
+                  <p className="net-card-sub">
+                    Replay a complete backup snapshot or claim-only database/volume/JetStream data
+                    onto the running target.
+                  </p>
+                  <div className="bak-actions-bar">
+                    <Button
+                      variant="danger"
+                      icon={ClockCounterClockwiseIcon}
+                      onClick={() =>
+                        facts.runCommand(() => setModal({ kind: 'restore', snapshot: null }))
+                      }
+                    >
+                      Restore from backup
+                    </Button>
+                  </div>
                 </div>
               </div>
-            </div>
+            </>
           );
         }}
       </DataReadGate>

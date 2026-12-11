@@ -35,23 +35,43 @@ export interface BackupSetKeySpec {
   readonly label: string;
   readonly hint: string;
   readonly example: string;
+  readonly options?: readonly string[];
 }
 
 export const BACKUP_SET_KEY_SPECS: readonly BackupSetKeySpec[] = [
-  { key: 'enabled', label: 'Enabled', hint: 'true or false', example: 'true' },
+  {
+    key: 'enabled',
+    label: 'Enabled',
+    hint: 'true or false',
+    example: 'true',
+    options: ['true', 'false'],
+  },
   { key: 'at', label: 'Daily backup time', hint: 'HH:MM or cron', example: '03:00' },
   { key: 'check', label: 'Verify schedule', hint: 'HH:MM, cron, or off', example: '06:00' },
-  { key: 'check-depth', label: 'Verify depth', hint: 'metadata or full', example: 'metadata' },
+  {
+    key: 'check-depth',
+    label: 'Verify depth',
+    hint: 'metadata or full',
+    example: 'metadata',
+    options: ['metadata', 'full'],
+  },
   { key: 'timezone', label: 'IANA timezone', hint: 'Valid IANA zone', example: 'Europe/Berlin' },
   { key: 'keep-daily', label: 'Keep daily', hint: 'Positive integer >= 1', example: '7' },
   { key: 'keep-weekly', label: 'Keep weekly', hint: 'Integer >= 0', example: '4' },
   { key: 'keep-monthly', label: 'Keep monthly', hint: 'Integer >= 0', example: '6' },
-  { key: 'enforce', label: 'Retention enforce', hint: 'check or operator', example: 'operator' },
+  {
+    key: 'enforce',
+    label: 'Retention enforce',
+    hint: 'check, cluster, or operator',
+    example: 'operator',
+    options: ['check', 'cluster', 'operator'],
+  },
   {
     key: 'staging-mode',
     label: 'Staging mode',
-    hint: 'parallel or sequential',
+    hint: 'monolithic or sequential',
     example: 'sequential',
+    options: ['monolithic', 'sequential'],
   },
   { key: 'failure-webhook', label: 'Failure webhook', hint: 'https:// URL or off', example: 'off' },
   { key: 'deadline', label: 'Backup job deadline', hint: 'Duration (e.g. 2h, 90m)', example: '2h' },
