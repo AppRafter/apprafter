@@ -150,8 +150,8 @@ pub enum ReadKind {
     DataVolumeList { namespace: Option<String> },
     /// SharedVolume exact namespace/name detail (D.8b).
     DataVolumeStatus { namespace: String, name: String },
-    /// SealedSecret all-namespace inventory of key names (D.8c).
-    DataSecretList,
+    /// SealedSecret inventory (D.8c; all namespaces when `namespace` is `None`).
+    DataSecretList { namespace: Option<String> },
     /// SourceCredential inventory in `apprafter-system` (D.8d).
     DataRepoCredsList,
     /// SourceCredential exact name detail in `apprafter-system` (D.8d).
@@ -575,11 +575,18 @@ impl Dispatcher for CoreReads {
                     .map(ReadAnswer::DataVolumeStatus)
                     .map_err(Arc::new)
             }
-            ReadKind::DataSecretList => {
+            ReadKind::DataSecretList { namespace } => {
                 let lease = self.shared_access(target.name(), cancel)?;
-                apprafter_core::data::secret::list_with(lease.kube(), cancel)
-                    .map(ReadAnswer::DataSecretList)
-                    .map_err(Arc::new)
+                match namespace.as_deref() {
+                    Some(ns) => apprafter_core::data::secret::list_in_namespace_with(
+                        lease.kube(),
+                        ns,
+                        cancel,
+                    ),
+                    None => apprafter_core::data::secret::list_with(lease.kube(), cancel),
+                }
+                .map(ReadAnswer::DataSecretList)
+                .map_err(Arc::new)
             }
             ReadKind::DataRepoCredsList => {
                 let lease = self.shared_access(target.name(), cancel)?;

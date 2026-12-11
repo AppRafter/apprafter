@@ -3,4 +3,4 @@
 import type { KubeErrorKind } from "./KubeErrorKind";
 import type { NoSecretSeal } from "./NoSecretSeal";
 
-export type SecretSealExecuted = { "outcome": "sealed", namespace: string, name: string, createdNamespace: boolean, consumerApps: Array<string> | null, } | { "outcome": "refused", kind: KubeErrorKind, } | { "outcome": "cert_unavailable", kind: KubeErrorKind, } | { "outcome": "invalid_controller_cert" } | { "outcome": "unknown" } | { "outcome": "refused_at_door", why: NoSecretSeal, } | { "outcome": "wrong_target", expected: string, carried: string, };
+export type SecretSealExecuted = { "outcome": "sealed", namespace: string, name: string, createdNamespace: boolean, consumerApps: Array<string> | null, } | { "outcome": "rendered_yaml", namespace: string, name: string, secretType: string, yaml: string, } | { "outcome": "refused", kind: KubeErrorKind, } | { "outcome": "cert_unavailable", kind: KubeErrorKind, } | { "outcome": "invalid_controller_cert" } | { "outcome": "unknown" } | { "outcome": "refused_at_door", why: NoSecretSeal, } | { "outcome": "wrong_target", expected: string, carried: string, };

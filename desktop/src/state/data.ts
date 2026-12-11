@@ -208,11 +208,17 @@ export function useDataVolumeStatusRead({
 }
 
 export interface DataSecretListReadOptions extends DataReadShared {
-  readonly dataSecretList: (target: string, readId: ReadId) => Promise<LiveRead<SealedSecretRow[]>>;
+  readonly namespace?: string | null;
+  readonly dataSecretList: (
+    target: string,
+    readId: ReadId,
+    namespace?: string | null,
+  ) => Promise<LiveRead<SealedSecretRow[]>>;
 }
 
 export function useDataSecretListRead({
   target,
+  namespace,
   dataSecretList,
   nextReadId,
   readCancel,
@@ -222,18 +228,21 @@ export function useDataSecretListRead({
   visibility,
   pauseHidden,
 }: DataSecretListReadOptions): UseQueryResult<LiveRead<SealedSecretRow[]>> {
+  const scopeNs = namespace?.trim() || null;
   const host = useMemo<LiveReadHost<SealedSecretRow[]>>(
     () => ({
       nextReadId,
-      read: (readTarget, id) => dataSecretList(readTarget, id),
+      read: (readTarget, id) => dataSecretList(readTarget, id, scopeNs),
       readCancel: (id) => readCancel(id),
       onCancelError,
     }),
-    [dataSecretList, nextReadId, readCancel, onCancelError],
+    [dataSecretList, scopeNs, nextReadId, readCancel, onCancelError],
   );
+  const identity = useMemo(() => (scopeNs === null ? undefined : ([scopeNs] as const)), [scopeNs]);
   return useD5LiveRead<SealedSecretRow[]>({
     target,
     kind: 'data-secret',
+    ...(identity === undefined ? {} : { identity }),
     host,
     refresh,
     live,

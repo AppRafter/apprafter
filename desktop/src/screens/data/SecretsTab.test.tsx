@@ -161,4 +161,53 @@ describe('SecretsTab flows (D.8c)', () => {
       expect(screen.queryByText('app-env') === null).toBe(true);
     });
   });
+
+  test('scopes SealedSecrets list by server namespace and supports --type + --stdout YAML export', async () => {
+    const user = userEvent.setup();
+    mountSecretsHost('prod-eu');
+    await act(async () => {
+      await emit(WINDOW_VISIBILITY, { visible: true, minimized: null } satisfies WindowVisibility);
+    });
+    await user.click(screen.getByRole('tab', { name: /Secrets/ }));
+    await screen.findByText('app-env');
+
+    // Namespace scoping filters reads on the wire
+    await user.type(screen.getByLabelText('Scope read to namespace'), 'empty-ns');
+    await user.click(screen.getByRole('button', { name: 'Apply' }));
+    expect(await screen.findByText('No sealed secrets')).toBeDefined();
+
+    await user.click(screen.getByRole('button', { name: 'All namespaces' }));
+    expect(await screen.findByText('app-env')).toBeDefined();
+
+    // Seal with --type kubernetes.io/tls and --stdout (no cluster mutation)
+    await user.click(screen.getByRole('button', { name: 'Seal secret' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Seal secret' });
+    await user.type(within(dialog).getByLabelText('Name'), 'origin-cert');
+    await user.clear(within(dialog).getByLabelText('Namespace'));
+    await user.type(within(dialog).getByLabelText('Namespace'), 'missing-ns');
+    await user.click(within(dialog).getByRole('button', { name: 'kubernetes.io/tls' }));
+    await user.click(
+      within(dialog).getByRole('checkbox', {
+        name: /Render YAML only \(--stdout/,
+      }),
+    );
+    await user.type(within(dialog).getByLabelText('Key 1'), 'tls.key');
+    await user.type(within(dialog).getByLabelText('Value 1'), 'PRIVATE_KEY');
+    await user.click(within(dialog).getByRole('button', { name: 'Review plan' }));
+
+    const confirm = await screen.findByRole('dialog', {
+      name: 'Render SealedSecret YAML · missing-ns/origin-cert',
+    });
+    await user.click(within(confirm).getByRole('button', { name: 'Seal secret' }));
+
+    const renderedModal = await screen.findByRole('dialog', {
+      name: 'Rendered SealedSecret YAML · missing-ns/origin-cert',
+    });
+    const yamlBlock = within(renderedModal).getByLabelText('Rendered SealedSecret YAML');
+    expect(yamlBlock.textContent).toContain('kind: SealedSecret');
+    expect(yamlBlock.textContent).toContain('type: kubernetes.io/tls');
+    expect(yamlBlock.textContent?.includes('PRIVATE_KEY')).toBe(false);
+    await user.click(within(renderedModal).getByRole('button', { name: 'Done' }));
+    expect(screen.queryByText('origin-cert')).toBeNull();
+  });
 });

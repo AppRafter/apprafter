@@ -51,6 +51,7 @@ pub struct SecretSealRequest {
     pub create_namespace: bool,
     pub secret_type: String,
     pub sealed_by: String,
+    pub stdout_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -78,6 +79,7 @@ pub struct SecretSealPayload {
     pub create_namespace: bool,
     pub secret_type: String,
     pub sealed_by: String,
+    pub stdout_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -111,6 +113,12 @@ pub enum SecretSealExecuted {
         name: String,
         created_namespace: bool,
         consumer_apps: Option<Vec<String>>,
+    },
+    RenderedYaml {
+        namespace: String,
+        name: String,
+        secret_type: String,
+        yaml: String,
     },
     Refused {
         kind: KubeErrorKind,
@@ -187,7 +195,12 @@ fn valid_secret_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-fn collect_env_secret_consumers(env: Option<&Value>, secret_name: &str, out: &mut BTreeSet<String>, app: &str) {
+fn collect_env_secret_consumers(
+    env: Option<&Value>,
+    secret_name: &str,
+    out: &mut BTreeSet<String>,
+    app: &str,
+) {
     let Some(map) = env.and_then(Value::as_object) else {
         return;
     };
@@ -205,7 +218,9 @@ fn collect_env_secret_consumers(env: Option<&Value>, secret_name: &str, out: &mu
 
 /// Scans `applications.apprafter.io` for `{ "secret": "<name>/<key>" }` bindings across base
 /// and per-environment overrides (`apps_consuming` parity with CLI `secret::parse_secret_bindings`).
-pub(crate) fn parse_consumers_by_secret(apps_json: &Value) -> BTreeMap<(String, String), Vec<String>> {
+pub(crate) fn parse_consumers_by_secret(
+    apps_json: &Value,
+) -> BTreeMap<(String, String), Vec<String>> {
     let mut by_secret: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     for item in apps_json
         .get("items")
@@ -226,7 +241,11 @@ pub(crate) fn parse_consumers_by_secret(apps_json: &Value) -> BTreeMap<(String, 
                 return;
             };
             for val in map.values() {
-                if let Some((sec, _)) = val.get("secret").and_then(Value::as_str).and_then(|p| p.split_once('/')) {
+                if let Some((sec, _)) = val
+                    .get("secret")
+                    .and_then(Value::as_str)
+                    .and_then(|p| p.split_once('/'))
+                {
                     by_secret
                         .entry((ns.to_string(), sec.to_string()))
                         .or_default()
@@ -236,7 +255,10 @@ pub(crate) fn parse_consumers_by_secret(apps_json: &Value) -> BTreeMap<(String, 
         };
 
         refs_in(item.pointer("/spec/base/env"));
-        if let Some(envs) = item.pointer("/spec/environments").and_then(Value::as_object) {
+        if let Some(envs) = item
+            .pointer("/spec/environments")
+            .and_then(Value::as_object)
+        {
             for env_body in envs.values() {
                 refs_in(env_body.get("env"));
             }
@@ -278,7 +300,10 @@ fn consumers_in_namespace(
             continue;
         };
         collect_env_secret_consumers(item.pointer("/spec/base/env"), name, &mut apps, app);
-        if let Some(envs) = item.pointer("/spec/environments").and_then(Value::as_object) {
+        if let Some(envs) = item
+            .pointer("/spec/environments")
+            .and_then(Value::as_object)
+        {
             for env_body in envs.values() {
                 collect_env_secret_consumers(env_body.get("env"), name, &mut apps, app);
             }
@@ -297,13 +322,17 @@ fn sorted_keys_of(ss: &Value) -> Vec<String> {
     keys
 }
 
-/// List all `SealedSecret` resources across every namespace with key names only.
-pub fn list_with(kube: &dyn Kube, cancel: &CancellationToken) -> CoreResult<Vec<SealedSecretRow>> {
+/// List `SealedSecret` resources within the specified Kubernetes scope, exposing key names only.
+fn list_in_scope_with(
+    kube: &dyn Kube,
+    scope: KubeScope<'_>,
+    cancel: &CancellationToken,
+) -> CoreResult<Vec<SealedSecretRow>> {
     let listed = kube.get(
         &KubeGet {
             resource: "sealedsecrets",
             name: None,
-            scope: KubeScope::AllNamespaces,
+            scope,
         },
         cancel,
     )?;
@@ -312,7 +341,7 @@ pub fn list_with(kube: &dyn Kube, cancel: &CancellationToken) -> CoreResult<Vec<
             &KubeGet {
                 resource: "applications.apprafter.io",
                 name: None,
-                scope: KubeScope::AllNamespaces,
+                scope,
             },
             cancel,
         )
@@ -334,9 +363,11 @@ pub fn list_with(kube: &dyn Kube, cancel: &CancellationToken) -> CoreResult<Vec<
             let keys = sorted_keys_of(item);
             let sealed_at = text(item, "/metadata/annotations/apprafter.io~1sealed-at");
             let sealed_by = text(item, "/metadata/annotations/apprafter.io~1sealed-by");
-            let consumer_apps = apps
-                .as_ref()
-                .map(|map| map.get(&(namespace.clone(), name.clone())).cloned().unwrap_or_default());
+            let consumer_apps = apps.as_ref().map(|map| {
+                map.get(&(namespace.clone(), name.clone()))
+                    .cloned()
+                    .unwrap_or_default()
+            });
             Some(SealedSecretRow {
                 namespace,
                 name,
@@ -349,6 +380,24 @@ pub fn list_with(kube: &dyn Kube, cancel: &CancellationToken) -> CoreResult<Vec<
         .collect();
     rows.sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
     Ok(rows)
+}
+
+/// List all `SealedSecret` resources across every namespace with key names only.
+pub fn list_with(kube: &dyn Kube, cancel: &CancellationToken) -> CoreResult<Vec<SealedSecretRow>> {
+    list_in_scope_with(kube, KubeScope::AllNamespaces, cancel)
+}
+
+/// List `SealedSecret` resources inside `namespace` with key names only (`secret list --namespace`).
+pub fn list_in_namespace_with(
+    kube: &dyn Kube,
+    namespace: &str,
+    cancel: &CancellationToken,
+) -> CoreResult<Vec<SealedSecretRow>> {
+    let ns = namespace.trim();
+    if ns.is_empty() {
+        return list_in_scope_with(kube, KubeScope::AllNamespaces, cancel);
+    }
+    list_in_scope_with(kube, KubeScope::Namespace(ns), cancel)
 }
 
 pub fn seal_prepare_with(
@@ -395,6 +444,51 @@ pub fn seal_prepare_with(
             });
         }
         entries.push((k, entry.value));
+    }
+
+    let sealed_by = if req.sealed_by.trim().is_empty() {
+        "apprafter-desktop".to_string()
+    } else {
+        req.sealed_by.trim().to_string()
+    };
+    let secret_type = if req.secret_type.trim().is_empty() {
+        "Opaque".to_string()
+    } else {
+        req.secret_type.trim().to_string()
+    };
+
+    if req.stdout_only {
+        let key_names: Vec<String> = entries.iter().map(|(k, _)| k.clone()).collect();
+        let changes = vec![PlannedChange {
+            kind: "SealedSecretYaml".to_string(),
+            object: format!("{namespace}/{name}"),
+            action: ChangeAction::Create,
+            detail: Some(format!(
+                "Encrypt keys ({}) locally with controller cert (type {secret_type}, --stdout); cluster is not modified",
+                key_names.join(", ")
+            )),
+        }];
+        let plan = Box::new(Plan {
+            class: PlanClass::Bounded,
+            title: format!("Render SealedSecret YAML · {namespace}/{name}"),
+            changes,
+            payload: SecretSealPayload {
+                target,
+                namespace,
+                name,
+                entries,
+                create_namespace: false,
+                secret_type,
+                sealed_by,
+                stdout_only: true,
+            },
+        });
+        return Ok(SecretSealPrepared::Ready {
+            overwriting: false,
+            existing_keys: Vec::new(),
+            consumer_apps: None,
+            plan,
+        });
     }
 
     let ns_present = namespace_exists(kube, &namespace, cancel)?;
@@ -447,6 +541,11 @@ pub fn seal_prepare_with(
             detail: Some("Explicit opt-in: creates missing target namespace before sealing".into()),
         });
     }
+    let type_suffix = if secret_type != "Opaque" {
+        format!(", type={secret_type}")
+    } else {
+        String::new()
+    };
     changes.push(PlannedChange {
         kind: "SealedSecret".to_string(),
         object: format!("{namespace}/{name}"),
@@ -456,21 +555,11 @@ pub fn seal_prepare_with(
             ChangeAction::Create
         },
         detail: Some(format!(
-            "Seals key names only ({}) client-side via controller RSA-OAEP cert",
-            key_names.join(", ")
+            "Seals key names only ({}) client-side via controller RSA-OAEP cert{}",
+            key_names.join(", "),
+            type_suffix
         )),
     });
-
-    let sealed_by = if req.sealed_by.trim().is_empty() {
-        "apprafter-desktop".to_string()
-    } else {
-        req.sealed_by.trim().to_string()
-    };
-    let secret_type = if req.secret_type.trim().is_empty() {
-        "Opaque".to_string()
-    } else {
-        req.secret_type.trim().to_string()
-    };
 
     let plan = Box::new(Plan {
         class: PlanClass::Bounded,
@@ -484,6 +573,7 @@ pub fn seal_prepare_with(
             create_namespace: req.create_namespace,
             secret_type,
             sealed_by,
+            stdout_only: false,
         },
     });
     Ok(SecretSealPrepared::Ready {
@@ -492,6 +582,46 @@ pub fn seal_prepare_with(
         consumer_apps,
         plan,
     })
+}
+
+fn render_sealed_secret_cr(
+    cert_pem: &str,
+    namespace: &str,
+    name: &str,
+    entries: &[(String, SecretString)],
+    secret_type: &str,
+    sealed_by: &str,
+) -> CoreResult<Option<Value>> {
+    let Ok(pub_key) = public_key_from_cert_pem(cert_pem) else {
+        return Ok(None);
+    };
+    let mut data: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for (k, v) in entries {
+        data.insert(k.clone(), v.expose().as_bytes().to_vec());
+    }
+    let cr_res = build_sealed_secret(&pub_key, namespace, name, &data, secret_type);
+    for v in data.values_mut() {
+        v.zeroize();
+    }
+    let mut cr = cr_res
+        .map_err(|e| CoreError::from(cli_core::CliError::Other(format!("seal secret: {e}"))))?;
+
+    if let Some(meta) = cr.pointer_mut("/metadata").and_then(Value::as_object_mut) {
+        let ann = meta
+            .entry("annotations")
+            .or_insert_with(|| Value::Object(Default::default()));
+        if let Some(ann_map) = ann.as_object_mut() {
+            ann_map.insert(
+                "apprafter.io/sealed-by".to_string(),
+                Value::String(sealed_by.to_string()),
+            );
+            ann_map.insert(
+                "apprafter.io/sealed-at".to_string(),
+                Value::String(chrono::Utc::now().to_rfc3339()),
+            );
+        }
+    }
+    Ok(Some(cr))
 }
 
 pub fn seal_execute_with(
@@ -513,7 +643,7 @@ pub fn seal_execute_with(
         .expect("ClusterAccess opens KubectlKube which implements KubeDataWrite");
 
     let mut created_namespace = false;
-    if !namespace_exists(access.kube(), &payload.namespace, cancel)? {
+    if !payload.stdout_only && !namespace_exists(access.kube(), &payload.namespace, cancel)? {
         if !payload.create_namespace {
             return Ok(SecretSealExecuted::RefusedAtDoor {
                 why: NoSecretSeal::NamespaceMissing {
@@ -534,41 +664,30 @@ pub fn seal_execute_with(
         Ok(p) => p,
         Err((kind, _msg)) => return Ok(SecretSealExecuted::CertUnavailable { kind }),
     };
-    let Ok(pub_key) = public_key_from_cert_pem(&pem) else {
+    let Some(cr) = render_sealed_secret_cr(
+        &pem,
+        &payload.namespace,
+        &payload.name,
+        &payload.entries,
+        &payload.secret_type,
+        &payload.sealed_by,
+    )?
+    else {
         return Ok(SecretSealExecuted::InvalidControllerCert);
     };
 
-    let mut data: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    for (k, v) in &payload.entries {
-        data.insert(k.clone(), v.expose().as_bytes().to_vec());
-    }
-    let cr_res = build_sealed_secret(
-        &pub_key,
-        &payload.namespace,
-        &payload.name,
-        &data,
-        &payload.secret_type,
-    );
-    for v in data.values_mut() {
-        v.zeroize();
-    }
-    let mut cr = cr_res
-        .map_err(|e| CoreError::from(cli_core::CliError::Other(format!("seal secret: {e}"))))?;
-
-    if let Some(meta) = cr.pointer_mut("/metadata").and_then(Value::as_object_mut) {
-        let ann = meta
-            .entry("annotations")
-            .or_insert_with(|| Value::Object(Default::default()));
-        if let Some(ann_map) = ann.as_object_mut() {
-            ann_map.insert(
-                "apprafter.io/sealed-by".to_string(),
-                Value::String(payload.sealed_by),
-            );
-            ann_map.insert(
-                "apprafter.io/sealed-at".to_string(),
-                Value::String(chrono::Utc::now().to_rfc3339()),
-            );
-        }
+    if payload.stdout_only {
+        let yaml = serde_yaml::to_string(&cr).map_err(|e| {
+            CoreError::from(cli_core::CliError::Other(format!(
+                "render sealed secret yaml: {e}"
+            )))
+        })?;
+        return Ok(SecretSealExecuted::RenderedYaml {
+            namespace: payload.namespace,
+            name: payload.name,
+            secret_type: payload.secret_type,
+            yaml,
+        });
     }
 
     match writes.apply_manifest(&cr, cancel)? {
@@ -712,6 +831,14 @@ impl ClusterAccess {
         list_with(self.kube(), cancel)
     }
 
+    pub fn data_secret_list_in_namespace(
+        &self,
+        namespace: &str,
+        cancel: &CancellationToken,
+    ) -> CoreResult<Vec<SealedSecretRow>> {
+        list_in_namespace_with(self.kube(), namespace, cancel)
+    }
+
     pub fn data_secret_seal_prepare(
         &self,
         req: SecretSealRequest,
@@ -814,7 +941,10 @@ vE/RXfo1pEArgO4rXBaZPr9LyWQ0ayM=\n\
         let rows = list_with(&kube, &CancellationToken::new()).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].keys, vec!["API_KEY", "WEBHOOK"]);
-        assert_eq!(rows[0].consumer_apps.as_deref(), Some(&["checkout".to_string()][..]));
+        assert_eq!(
+            rows[0].consumer_apps.as_deref(),
+            Some(&["checkout".to_string()][..])
+        );
         let rendered = serde_json::to_string(&rows).unwrap();
         assert!(!rendered.contains("AgB_SECRET_CIPHER"));
     }
@@ -848,6 +978,7 @@ vE/RXfo1pEArgO4rXBaZPr9LyWQ0ayM=\n\
                 create_namespace: false,
                 secret_type: "Opaque".into(),
                 sealed_by: "owner".into(),
+                stdout_only: false,
             },
             &CancellationToken::new(),
         )
@@ -872,6 +1003,7 @@ vE/RXfo1pEArgO4rXBaZPr9LyWQ0ayM=\n\
                 create_namespace: true,
                 secret_type: "Opaque".into(),
                 sealed_by: "owner".into(),
+                stdout_only: false,
             },
             &CancellationToken::new(),
         )
@@ -890,5 +1022,84 @@ vE/RXfo1pEArgO4rXBaZPr9LyWQ0ayM=\n\
         let cr = build_sealed_secret(&pub_key, "missing-ns", "app-env", &plain, "Opaque").unwrap();
         let enc = cr["spec"]["encryptedData"]["TOKEN"].as_str().unwrap();
         assert!(!enc.is_empty() && !enc.contains(sentinel));
+    }
+
+    #[test]
+    fn list_in_namespace_with_scopes_queries_to_namespace() {
+        let ss = json!({
+            "metadata": { "namespace": "shop", "name": "shop-env" },
+            "spec": { "encryptedData": { "KEY": "AgB_1" } }
+        });
+        let kube = FakeKube::new()
+            .on_get(
+                &KubeGet {
+                    resource: "sealedsecrets",
+                    name: None,
+                    scope: KubeScope::Namespace("shop"),
+                },
+                FakeReply::Out(json!({ "items": [ss] }).to_string()),
+            )
+            .on_get(
+                &KubeGet {
+                    resource: "applications.apprafter.io",
+                    name: None,
+                    scope: KubeScope::Namespace("shop"),
+                },
+                FakeReply::Out(json!({ "items": [] }).to_string()),
+            );
+        let rows = list_in_namespace_with(&kube, "shop", &CancellationToken::new()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].namespace, "shop");
+        assert_eq!(rows[0].name, "shop-env");
+    }
+
+    #[test]
+    fn seal_prepare_stdout_only_skips_namespace_check_and_renders_typed_yaml() {
+        // Empty FakeKube proves namespace check is never issued when stdout_only=true.
+        let kube = FakeKube::new();
+        let (_dir, target) = test_target("prod");
+        let sentinel = "TLS_PRIVATE_KEY_SENTINEL";
+        let prepared = seal_prepare_with(
+            &kube,
+            target,
+            SecretSealRequest {
+                namespace: "missing-ns".into(),
+                name: "origin-cert".into(),
+                entries: vec![SecretSealEntryInput {
+                    key: "tls.key".into(),
+                    value: SecretString::new(sentinel),
+                }],
+                create_namespace: false,
+                secret_type: "kubernetes.io/tls".into(),
+                sealed_by: "owner".into(),
+                stdout_only: true,
+            },
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let SecretSealPrepared::Ready { plan, .. } = prepared else {
+            panic!("expected ready stdout plan");
+        };
+        assert_eq!(plan.class, PlanClass::Bounded);
+        assert!(plan.payload.stdout_only);
+        assert_eq!(plan.payload.secret_type, "kubernetes.io/tls");
+        assert!(!serde_json::to_string(&plan.changes)
+            .unwrap()
+            .contains(sentinel));
+
+        let cr = render_sealed_secret_cr(
+            TEST_CERT_PEM,
+            &plan.payload.namespace,
+            &plan.payload.name,
+            &plan.payload.entries,
+            &plan.payload.secret_type,
+            &plan.payload.sealed_by,
+        )
+        .unwrap()
+        .expect("valid test cert pem");
+        let yaml = serde_yaml::to_string(&cr).unwrap();
+        assert!(yaml.contains("kind: SealedSecret"));
+        assert!(yaml.contains("kubernetes.io/tls"));
+        assert!(!yaml.contains(sentinel));
     }
 }

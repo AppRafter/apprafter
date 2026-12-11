@@ -690,9 +690,15 @@ export const dataVolumeList = (target: string, readId: ReadId, namespace?: strin
 /** Read one SharedVolume's full status by exact namespace + name (D.8b, WI-1195). */
 export const dataVolumeStatus = (target: string, namespace: string, name: string, readId: ReadId) =>
   call<LiveRead<NamedSharedVolume>>('data_volume_status', { target, namespace, name, readId });
-/** List all SealedSecrets across all namespaces on the named target (D.8c, WI-1196). */
-export const dataSecretList = (target: string, readId: ReadId) =>
-  call<LiveRead<SealedSecretRow[]>>('data_secret_list', { target, readId });
+/** List SealedSecrets on the named target (across all namespaces unless `namespace` is set). */
+export const dataSecretList = (target: string, readId: ReadId, namespace?: string | null) =>
+  call<LiveRead<SealedSecretRow[]>>('data_secret_list', {
+    target,
+    readId,
+    ...(namespace !== undefined && namespace !== null && namespace.trim() !== ''
+      ? { namespace: namespace.trim() }
+      : {}),
+  });
 /** List all SourceCredentials in `apprafter-system` on the named target (D.8d, WI-1197). */
 export const dataRepoCredsList = (target: string, readId: ReadId) =>
   call<LiveRead<SourceCredentialRow[]>>('data_repo_creds_list', { target, readId });

@@ -439,7 +439,15 @@ const secretSealArgsOf = (args: unknown): { args: SecretSealForm } | { invalid: 
     return { invalid: 'invalid args "args": the secret seal form is required' };
   }
   const f = a.args as Record<string, unknown>;
-  const allowed = ['target', 'namespace', 'name', 'entries', 'createNamespace'];
+  const allowed = [
+    'target',
+    'namespace',
+    'name',
+    'entries',
+    'createNamespace',
+    'secretType',
+    'stdoutOnly',
+  ];
   const extra = Object.keys(f).filter((key) => !allowed.includes(key));
   if (extra.length > 0) {
     return { invalid: `invalid args "args.${extra[0]}": an unknown field` };
@@ -450,6 +458,8 @@ const secretSealArgsOf = (args: unknown): { args: SecretSealForm } | { invalid: 
     typeof f.namespace !== 'string' ||
     typeof f.name !== 'string' ||
     typeof f.createNamespace !== 'boolean' ||
+    (f.secretType !== undefined && typeof f.secretType !== 'string') ||
+    (f.stdoutOnly !== undefined && typeof f.stdoutOnly !== 'boolean') ||
     !Array.isArray(f.entries)
   ) {
     return { invalid: 'invalid args "args": missing or invalid secret seal fields' };
@@ -476,6 +486,8 @@ const secretSealArgsOf = (args: unknown): { args: SecretSealForm } | { invalid: 
       name: f.name,
       entries,
       createNamespace: f.createNamespace,
+      ...(typeof f.secretType === 'string' ? { secretType: f.secretType } : {}),
+      ...(typeof f.stdoutOnly === 'boolean' ? { stdoutOnly: f.stdoutOnly } : {}),
     },
   };
 };
@@ -1216,16 +1228,21 @@ export function dataHandlers(ctx: DataMockContext): Record<string, Handler> {
       ctx.trace('volume-remove-start', String(opId));
       return Promise.resolve(opId);
     },
-    data_secret_list: (args) =>
-      ctx.live(
+    data_secret_list: (args) => {
+      const nsRaw = (args as { namespace?: unknown } | undefined)?.namespace;
+      const ns = typeof nsRaw === 'string' && nsRaw.trim() !== '' ? nsRaw.trim() : null;
+      return ctx.live(
         args,
         (target) => ({
           reach: { status: 'reached' },
-          report: secretListFor(target).map(secretRowOf),
+          report: secretListFor(target)
+            .filter((row) => ns === null || row.namespace === ns)
+            .map(secretRowOf),
           at: D5_FIXTURES.at,
         }),
         'data-secret',
-      ),
+      );
+    },
     op_start_secret_seal_prepare: (args) => {
       const parsed = secretSealArgsOf(args);
       if ('invalid' in parsed) return Promise.reject(parsed.invalid);
@@ -1292,19 +1309,24 @@ export function dataHandlers(ctx: DataMockContext): Record<string, Handler> {
             seen.add(key);
             keyNames.push(key);
           }
-          if (ns === 'missing-ns' && !form.createNamespace) {
+          const stdoutOnly = form.stdoutOnly === true;
+          const secretType =
+            form.secretType && form.secretType.trim() !== '' ? form.secretType.trim() : 'Opaque';
+          if (!stdoutOnly && ns === 'missing-ns' && !form.createNamespace) {
             const refused: SecretSealPrepared = {
               prepare: 'refused',
               why: { why: 'namespace_missing', namespace: ns },
             };
             return { result: refused as unknown as JsonValue };
           }
-          const existing = secretListFor(target).find((s) => s.namespace === ns && s.name === name);
+          const existing = stdoutOnly
+            ? undefined
+            : secretListFor(target).find((s) => s.namespace === ns && s.name === name);
           const overwriting = existing !== undefined;
           const existingKeys = existing ? [...existing.keys] : [];
           const consumerApps = existing?.consumerApps ? [...existing.consumerApps] : [];
           const changes: Review['changes'] = [];
-          if (ns === 'missing-ns') {
+          if (!stdoutOnly && ns === 'missing-ns') {
             changes.push({
               kind: 'Namespace',
               object: ns,
@@ -1313,14 +1335,18 @@ export function dataHandlers(ctx: DataMockContext): Record<string, Handler> {
             });
           }
           changes.push({
-            kind: 'SealedSecret',
+            kind: stdoutOnly ? 'SealedSecretYaml' : 'SealedSecret',
             object: `${ns}/${name}`,
             action: overwriting ? 'replace' : 'create',
-            detail: `Seals key names only (${keyNames.join(', ')}) client-side via controller RSA-OAEP cert`,
+            detail: stdoutOnly
+              ? `Encrypt keys (${keyNames.join(', ')}) locally with controller cert (type ${secretType}, --stdout); cluster is not modified`
+              : `Seals key names only (${keyNames.join(', ')}) client-side via controller RSA-OAEP cert${secretType !== 'Opaque' ? `, type=${secretType}` : ''}`,
           });
           const review: Review = {
             class: 'bounded',
-            title: `Seal secret · ${ns}/${name}`,
+            title: stdoutOnly
+              ? `Render SealedSecret YAML · ${ns}/${name}`
+              : `Seal secret · ${ns}/${name}`,
             target,
             changes,
           };
@@ -1328,6 +1354,32 @@ export function dataHandlers(ctx: DataMockContext): Record<string, Handler> {
             review,
             {
               end: () => {
+                if (stdoutOnly) {
+                  const encLines = keyNames.map((k) => `    ${k}: AgMOCK_CIPHERTEXT`).join('\n');
+                  const yaml = [
+                    'apiVersion: bitnami.com/v1alpha1',
+                    'kind: SealedSecret',
+                    'metadata:',
+                    `  name: ${name}`,
+                    `  namespace: ${ns}`,
+                    'spec:',
+                    '  encryptedData:',
+                    encLines,
+                    '  template:',
+                    '    metadata:',
+                    `      name: ${name}`,
+                    `      namespace: ${ns}`,
+                    `    type: ${secretType}`,
+                  ].join('\n');
+                  const out: SecretSealExecuted = {
+                    outcome: 'rendered_yaml',
+                    namespace: ns,
+                    name,
+                    secretType,
+                    yaml,
+                  };
+                  return { result: out as unknown as JsonValue };
+                }
                 const list = secretListFor(target);
                 const idx = list.findIndex((s) => s.namespace === ns && s.name === name);
                 const next: StoredSecret = {

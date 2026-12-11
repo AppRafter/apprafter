@@ -22,6 +22,12 @@ pub struct SecretSealForm {
     pub name: String,
     pub entries: Vec<SecretSealEntryForm>,
     pub create_namespace: bool,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub secret_type: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub stdout_only: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

@@ -8,6 +8,7 @@ import { type DataColumn, DataTable, type SortState, sortRows } from '../../comp
 import { ErrorPanel } from '../../components/ErrorPanel';
 import {
   CheckCircleIcon,
+  CopyIcon,
   LockSimpleIcon,
   MagnifyingGlassIcon,
   PlusIcon,
@@ -20,6 +21,7 @@ import { StatePanel } from '../../components/StatePanel';
 import { TextField } from '../../components/TextField';
 import * as api from '../../ipc/api';
 import { uiErrorOf } from '../../ipc/api';
+import { copyText } from '../../ipc/clipboard';
 import type { NoSecretRemove } from '../../ipc/generated/NoSecretRemove';
 import type { NoSecretSeal } from '../../ipc/generated/NoSecretSeal';
 import type { OpId } from '../../ipc/generated/OpId';
@@ -35,12 +37,20 @@ import { usePlatform } from '../../state/platform';
 import { useShownFailure } from '../../state/shownFailure';
 import { formatLocalTimestamp } from '../../state/timestamps';
 import {
+  DataNamespaceScopeBar,
   DataPageFrame,
   DataReadGate,
   type DataSectionFacts,
   dataReadView,
   useDataReadChrome,
 } from './dataReadChrome';
+
+const SECRET_TYPE_PRESETS = [
+  'Opaque',
+  'kubernetes.io/tls',
+  'kubernetes.io/dockerconfigjson',
+  'kubernetes.io/basic-auth',
+] as const;
 
 export interface SecretsTabProps {
   readonly facts: DataSectionFacts;
@@ -90,6 +100,11 @@ function describeSealOutcome(out: SecretSealExecuted): {
         text: `Sealed secret '${out.namespace}/${out.name}'${nsNote}.`,
       };
     }
+    case 'rendered_yaml':
+      return {
+        ok: true,
+        text: `Rendered encrypted SealedSecret YAML for '${out.namespace}/${out.name}' (${out.secretType}); cluster was not modified.`,
+      };
     case 'refused':
       return { ok: false, text: `Cluster refused write (${out.kind}).` };
     case 'cert_unavailable':
@@ -168,6 +183,9 @@ function SealSecretModal({ target, initialRow, onSealed, onClose }: SealSecretMo
   const settled = useRef(false);
   const [name, setName] = useState(initialRow?.name ?? '');
   const [namespace, setNamespace] = useState(initialRow?.namespace ?? 'default');
+  const [secretType, setSecretType] = useState('Opaque');
+  const [stdoutOnly, setStdoutOnly] = useState(false);
+  const [copiedYaml, setCopiedYaml] = useState(false);
   const [entries, setEntries] = useState<KeyValueEntry[]>(initialEntries);
   const [createNamespace, setCreateNamespace] = useState(false);
   const [namespacePrompted, setNamespacePrompted] = useState(false);
@@ -235,12 +253,15 @@ function SealSecretModal({ target, initialRow, onSealed, onClose }: SealSecretMo
     setRefusal(null);
     setPreparing(true);
     try {
+      const trimmedType = secretType.trim();
       const opId = await api.opStartSecretSealPrepare({
         target,
         namespace,
         name,
         entries: entries.map((e) => ({ key: e.key, value: e.value })),
-        createNamespace,
+        createNamespace: stdoutOnly ? false : createNamespace,
+        ...(trimmedType !== '' && trimmedType !== 'Opaque' ? { secretType: trimmedType } : {}),
+        ...(stdoutOnly ? { stdoutOnly: true } : {}),
       });
       setPrepareOpId(opId);
     } catch (reason) {
@@ -253,25 +274,71 @@ function SealSecretModal({ target, initialRow, onSealed, onClose }: SealSecretMo
     const summary = describeSealOutcome(receipt);
     const advisory =
       receipt.outcome === 'sealed' ? restartAdvisoryText(receipt.consumerApps) : null;
+    const modalTitle =
+      receipt.outcome === 'rendered_yaml'
+        ? `Rendered SealedSecret YAML · ${receipt.namespace}/${receipt.name}`
+        : `Seal secret · ${namespace.trim()}/${name.trim()}`;
     return (
       <Modal
-        title={`Seal secret · ${namespace.trim()}/${name.trim()}`}
+        title={modalTitle}
         icon={summary.ok ? CheckCircleIcon : WarningCircleIcon}
-        width={520}
+        width={receipt.outcome === 'rendered_yaml' ? 660 : 520}
         onClose={handleClose}
         footer={
-          <Button variant="primary" onClick={handleClose}>
-            Done
-          </Button>
+          <>
+            {receipt.outcome === 'rendered_yaml' && (
+              <Button
+                variant="secondary"
+                icon={CopyIcon}
+                onClick={() => {
+                  void copyText(receipt.yaml).then(
+                    () => setCopiedYaml(true),
+                    () => setCopiedYaml(false),
+                  );
+                }}
+              >
+                {copiedYaml ? 'Copied YAML' : 'Copy YAML'}
+              </Button>
+            )}
+            <Button variant="primary" onClick={handleClose}>
+              Done
+            </Button>
+          </>
         }
       >
         <div className="data-form">
           <StatePanel
             tone={summary.ok ? 'ok' : 'warn'}
             icon={summary.ok ? CheckCircleIcon : WarningCircleIcon}
-            title={summary.ok ? 'Secret sealed' : 'Seal incomplete'}
+            title={
+              receipt.outcome === 'rendered_yaml'
+                ? 'YAML rendered'
+                : summary.ok
+                  ? 'Secret sealed'
+                  : 'Seal incomplete'
+            }
             text={summary.text}
           />
+          {receipt.outcome === 'rendered_yaml' && (
+            <section aria-label="Rendered SealedSecret YAML">
+              <pre
+                className="data-cell-mono"
+                style={{
+                  margin: 0,
+                  padding: 12,
+                  borderRadius: 6,
+                  border: '1px solid var(--border)',
+                  background: 'var(--bg-subtle, rgba(0,0,0,0.2))',
+                  overflowX: 'auto',
+                  maxHeight: 280,
+                  fontSize: 12,
+                  whiteSpace: 'pre',
+                }}
+              >
+                {receipt.yaml}
+              </pre>
+            </section>
+          )}
           {advisory !== null && <div className="data-note-box">{advisory}</div>}
         </div>
       </Modal>
@@ -406,6 +473,42 @@ function SealSecretModal({ target, initialRow, onSealed, onClose }: SealSecretMo
           />
         </div>
 
+        <div className="data-segment">
+          <span className="eyebrow">Secret type</span>
+          <fieldset
+            className="data-segment-row"
+            aria-label="Secret type preset"
+            style={{ border: 0, padding: 0, margin: 0, flexWrap: 'wrap' }}
+          >
+            {SECRET_TYPE_PRESETS.map((preset) => (
+              <Button
+                key={preset}
+                size={26}
+                variant={secretType.trim() === preset ? 'primary' : 'secondary'}
+                onClick={() => setSecretType(preset)}
+              >
+                {preset}
+              </Button>
+            ))}
+          </fieldset>
+          <TextField
+            label="Secret type (--type)"
+            value={secretType}
+            onChange={setSecretType}
+            placeholder="Opaque"
+            hint="Kubernetes Secret .type field preserved inside the SealedSecret template."
+          />
+        </div>
+
+        <label className="data-checkbox-row">
+          <input
+            type="checkbox"
+            checked={stdoutOnly}
+            onChange={(event) => setStdoutOnly(event.target.checked)}
+          />
+          <span>Render YAML only (--stdout, GitOps — do not apply to cluster)</span>
+        </label>
+
         <div className="data-dynamic-rows">
           <div className="data-toolbar">
             <span className="eyebrow">Key / Value pairs (masked)</span>
@@ -457,7 +560,7 @@ function SealSecretModal({ target, initialRow, onSealed, onClose }: SealSecretMo
           ))}
         </div>
 
-        {(namespacePrompted || createNamespace) && (
+        {!stdoutOnly && (namespacePrompted || createNamespace) && (
           <label className="data-checkbox-row">
             <input
               type="checkbox"
@@ -673,8 +776,10 @@ function RemoveSecretModal({ target, row, onRemoved, onClose }: RemoveSecretModa
 }
 
 export function SecretsTab({ facts, tabs, onCountChange }: SecretsTabProps) {
+  const [namespaceScope, setNamespaceScope] = useState<string | null>(null);
   const query = useDataSecretListRead({
     target: facts.target,
+    namespace: namespaceScope,
     nextReadId: facts.owner.nextReadId,
     readCancel: facts.owner.readApi.readCancel,
     onCancelError: facts.owner.onCancelError,
@@ -835,6 +940,7 @@ export function SecretsTab({ facts, tabs, onCountChange }: SecretsTabProps) {
 
   return (
     <DataPageFrame target={facts.target} controls={chrome.controls} tabs={tabs}>
+      <DataNamespaceScopeBar namespace={namespaceScope} onChangeNamespace={setNamespaceScope} />
       <DataReadGate
         read={read}
         target={facts.target}

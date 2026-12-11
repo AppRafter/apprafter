@@ -794,15 +794,16 @@ pub async fn data_volume_status(
     .await
 }
 
-/// All SealedSecrets across namespaces exposing key names only (D.8c, WI-1196).
+/// SealedSecrets visible on the named target (across every namespace unless `namespace` is set).
 #[tauri::command]
 pub async fn data_secret_list(
     shell: ShellState<'_>,
     target: String,
     read_id: ReadId,
+    namespace: Option<String>,
 ) -> Result<LiveRead<Vec<SealedSecretRow>>, UiError> {
     on_shell_ui(&shell, move |shell| {
-        read_commands::data_secret_list(shell, target, read_id)
+        read_commands::data_secret_list(shell, target, read_id, namespace)
     })
     .await
 }

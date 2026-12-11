@@ -588,16 +588,18 @@ pub(crate) fn data_volume_status(
     )
 }
 
-/// All SealedSecrets across namespaces exposing key names only (D.8c, WI-1196).
+/// SealedSecrets visible on the named target (across every namespace unless `namespace` is set).
 pub(crate) fn data_secret_list(
     shell: &Shell,
     target: String,
     read_id: ReadId,
+    namespace: Option<String>,
 ) -> Result<LiveRead<Vec<SealedSecretRow>>, UiError> {
+    let namespace = norm_optional_ns(namespace);
     live_read(
         shell,
         &target,
-        ReadKind::DataSecretList,
+        ReadKind::DataSecretList { namespace },
         read_id,
         |ans, at| {
             reached_envelope(ans, at, |a| match a {

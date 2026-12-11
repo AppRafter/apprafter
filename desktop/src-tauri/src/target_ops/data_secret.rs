@@ -26,6 +26,8 @@ pub struct ZeroizedSecretSealInput {
     pub name: String,
     pub entries: Vec<(String, SecretString)>,
     pub create_namespace: bool,
+    pub secret_type: Option<String>,
+    pub stdout_only: bool,
 }
 
 impl From<SecretSealForm> for ZeroizedSecretSealInput {
@@ -44,6 +46,8 @@ impl From<SecretSealForm> for ZeroizedSecretSealInput {
             name: form.name,
             entries,
             create_namespace: form.create_namespace,
+            secret_type: form.secret_type,
+            stdout_only: form.stdout_only.unwrap_or(false),
         }
     }
 }
@@ -144,8 +148,15 @@ pub fn start_secret_seal_prepare(
             .map(|(key, value)| SecretSealEntryInput { key, value })
             .collect(),
         create_namespace: input.create_namespace,
-        secret_type: "Opaque".to_string(),
+        secret_type: input
+            .secret_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Opaque")
+            .to_string(),
         sealed_by: "apprafter-desktop".to_string(),
+        stdout_only: input.stdout_only,
     };
     let executor: Executor = Box::new(move |_reporter, cancel| {
         if !reads.foreground_ticket_valid(stamp) {

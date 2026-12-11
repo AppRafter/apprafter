@@ -176,7 +176,7 @@ fn answer_of(kind: ReadKind) -> ReadAnswer {
         ReadKind::DataVolumeStatus { .. } => {
             ReadAnswer::DataVolumeStatus(apprafter_core::data::volume::NamedSharedVolume::Missing)
         }
-        ReadKind::DataSecretList => ReadAnswer::DataSecretList(Vec::new()),
+        ReadKind::DataSecretList { .. } => ReadAnswer::DataSecretList(Vec::new()),
         ReadKind::DataRepoCredsList => ReadAnswer::DataRepoCredsList(Vec::new()),
         ReadKind::DataRepoCredsShow { .. } => ReadAnswer::DataRepoCredsShow(
             apprafter_core::data::repo_creds::NamedSourceCredential::Missing,

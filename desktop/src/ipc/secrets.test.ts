@@ -96,6 +96,7 @@ test('no generated IPC type has a string field named like a secret, save the exp
   // - `BackupSnapshotDetail.secretNamespaces`: namespace names list included in the snapshot manifest
   // - `ResourceClaimFact.secretRef`: claim CRD's `connectionSecretRef` NAME (WI-1160)
   // - `SecretRefFact.secret`: binding's Secret/Key NAME (WI-1160)
+  // - `SecretSealExecuted.secretType` / `SecretSealForm.secretType`: Kubernetes Secret `.type` metadata string (`Opaque`, `kubernetes.io/tls`, etc., never credential values) (WI-1216)
   // Inbound restic/S3 credential inputs stay outside generated TS types (separate command arg).
   // The permit is EXACT — the whole all-properties scan must equal it, so any second sensitive
   // field in these types (or anywhere else) still fails this guard.
@@ -107,6 +108,8 @@ test('no generated IPC type has a string field named like a secret, save the exp
       'BackupSnapshotDetail.ts: secretNamespaces: Array<string',
       'ResourceClaimFact.ts: secretRef: string',
       'SecretRefFact.ts: secret: string',
+      'SecretSealExecuted.ts: secretType: string',
+      'SecretSealForm.ts: secretType?: string',
     ],
   );
 });
