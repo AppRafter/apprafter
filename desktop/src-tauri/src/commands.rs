@@ -28,7 +28,7 @@ use apprafter_core::data::repo_creds::{NamedSourceCredential, SourceCredentialRo
 use apprafter_core::data::secret::SealedSecretRow;
 use apprafter_core::data::volume::{NamedSharedVolume, SharedVolumeRow};
 use apprafter_core::lifecycle::ClusterAccessStatus;
-use apprafter_core::lock::{LockReport, PasswordAdvice};
+use apprafter_core::lock::{LockReport, PasswordAdvice, RotateKind};
 use apprafter_core::migration::{MigrationPlanRow, NamedPlan};
 use apprafter_core::networking::{EgressStatus, NetworkingDomainsReport, TargetPublicIpReport};
 use apprafter_core::platform::PlatformReport;
@@ -55,9 +55,10 @@ use apprafter_desktop_ipc::{
     NotifierInfo, OpEvent, OpId, OpSummary, PlanView, PlatformAutoscaleSetForm, PlatformEnvSetForm,
     PlatformFreezeForm, PlatformRecheckArgs, PlatformRescueForm, PlatformUnfreezeForm,
     PlatformUpgradeForm, ReadId, RepoCredsAddForm, RepoCredsRemoveForm, RepoCredsRotateForm,
-    SecretRemoveForm, SecretSealForm, Settings, SlotAddPlan, StandaloneScaffoldArgs,
-    StandaloneScaffoldPlanned, Subscribed, SubscriptionId, TargetAccessForm, TargetAddArgs, Theme,
-    TrayInfo, TrayNoticeChoice, TrayNoticeRegistration, VolumeCreateForm, VolumeRemoveForm,
+    RotateAnswered, RotatePlan, RotateQuestionView, SecretRemoveForm, SecretSealForm, Settings,
+    SlotAddPlan, StandaloneScaffoldArgs, StandaloneScaffoldPlanned, Subscribed, SubscriptionId,
+    TargetAccessForm, TargetAddArgs, Theme, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration,
+    VolumeCreateForm, VolumeRemoveForm,
 };
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Runtime, State, Webview, WebviewWindow};
@@ -639,6 +640,52 @@ pub async fn op_slot_material(
     let secret = SecretString::from(Zeroizing::new(secret));
     on_shell(&shell, move |shell| {
         lock_ops::slot_material(shell, op_id, secret)
+    })
+    .await
+}
+
+/// Plan `lock rekey` (or finishing an unfinished key change on a `rotating` store).
+#[tauri::command]
+pub async fn op_plan_rekey(shell: ShellState<'_>) -> Result<RotatePlan, UiError> {
+    on_shell(&shell, |shell| {
+        lock_ops::plan_key_change(shell, RotateKind::Rekey)
+    })
+    .await
+}
+
+/// Plan `lock recovery` (new recovery key, or finishing an unfinished key change).
+#[tauri::command]
+pub async fn op_plan_recovery(shell: ShellState<'_>) -> Result<RotatePlan, UiError> {
+    on_shell(&shell, |shell| {
+        lock_ops::plan_key_change(shell, RotateKind::Recovery)
+    })
+    .await
+}
+
+/// Open a pending key-change plan with a fresh secret of the store (`B60`).
+#[tauri::command]
+pub async fn op_key_change_open(
+    shell: ShellState<'_>,
+    op_id: OpId,
+    typed: String,
+) -> Result<Option<RotateQuestionView>, UiError> {
+    let typed = SecretString::from(Zeroizing::new(typed));
+    on_shell(&shell, move |shell| {
+        lock_ops::key_change_open(shell, op_id, typed)
+    })
+    .await
+}
+
+/// Answer the current question of a pending key-change plan.
+#[tauri::command]
+pub async fn op_key_change_answer(
+    shell: ShellState<'_>,
+    op_id: OpId,
+    typed: String,
+) -> Result<RotateAnswered, UiError> {
+    let typed = SecretString::from(Zeroizing::new(typed));
+    on_shell(&shell, move |shell| {
+        lock_ops::key_change_answer(shell, op_id, typed)
     })
     .await
 }

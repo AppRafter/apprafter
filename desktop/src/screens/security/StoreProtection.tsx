@@ -15,6 +15,7 @@ import type { Os } from '../../ipc/generated/Os';
 import type { SecretsMode } from '../../ipc/generated/SecretsMode';
 import type { SlotView } from '../../ipc/generated/SlotView';
 import type { UiError } from '../../ipc/generated/UiError';
+import type { KeyChangeAction } from '../../state/keyChangeText';
 import {
   ACTION_LABELS,
   APP_HOLDS_KEY,
@@ -36,6 +37,7 @@ import {
   unlockNote,
 } from '../../state/lockText';
 import { NOTIFICATION_PRIVACY } from '../../state/notifierCopy';
+import { KeyChangeActions, KeyChangePanel } from './KeyChangePanel';
 import { OpenedBy } from './OpenedBy';
 import type { AddableSlotKind } from './ways';
 
@@ -68,6 +70,9 @@ export interface StoreProtectionProps {
   /** True when only the recovery key opens this store on this computer (B76). */
   readonly onlyRecoveryHere?: boolean;
   readonly problem: UiError | null;
+  readonly rotationRunning?: boolean;
+  readonly busyWith?: string | null;
+  readonly onKeyChange?: (action: KeyChangeAction) => void;
   readonly onAction: (action: ProtectAction) => void;
   readonly onAddSlot?: ((initialKind?: AddableSlotKind) => void) | undefined;
   readonly onRemoveSlot?: ((slot: SlotView) => void) | undefined;
@@ -102,6 +107,7 @@ export function StoreScope({ store, targets, error }: StoreScopeProps) {
 export function StoreProtection(p: StoreProtectionProps) {
   const problem = storeProblemOf(p.problem);
   const report = p.info?.report ?? null;
+  const onKeyChange = p.onKeyChange;
   return (
     <>
       <SettingRow
@@ -119,6 +125,13 @@ export function StoreProtection(p: StoreProtectionProps) {
         ))}
       />
       {p.problem !== null && <ErrorPanel error={p.problem} />}
+      {p.mode === 'rotating' && p.problem === null && (
+        <KeyChangePanel
+          running={p.rotationRunning ?? false}
+          {...(onKeyChange !== undefined && { onFinish: () => onKeyChange('finish') })}
+          onReturnToFiles={() => p.onAction('stop')}
+        />
+      )}
       {p.mode !== 'files' && (
         <div className="lock-notes">
           {p.protectedStore && <p>{unlockNote(p.os)}</p>}
@@ -134,6 +147,10 @@ export function StoreProtection(p: StoreProtectionProps) {
           onAdd={p.onAddSlot}
           onRemove={p.onRemoveSlot}
         />
+      )}
+
+      {p.mode === 'locked' && p.problem === null && onKeyChange !== undefined && (
+        <KeyChangeActions busyWith={p.busyWith ?? null} onAction={onKeyChange} />
       )}
 
       <div className="lock-limits-head">{LIMITS_TITLE}</div>

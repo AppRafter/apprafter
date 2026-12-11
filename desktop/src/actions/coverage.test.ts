@@ -144,6 +144,32 @@ test('D.4a stays closed, and its five leaves stay actions in it', () => {
   expect(inD4a).toEqual(D4A_LEAVES.map(([leaf]) => leaf).sort());
 });
 
+/** D.4b's five leaves, each with the action that covers it. */
+const D4B_LEAVES = [
+  ['lock slot list', 'lock.slot.list'],
+  ['lock slot add', 'lock.slot.add'],
+  ['lock slot remove', 'lock.slot.remove'],
+  ['lock rekey', 'lock.rekey'],
+  ['lock recovery', 'lock.recovery'],
+] as const;
+
+test('D.4b stays closed, and its five leaves stay actions in it', () => {
+  expect(CLOSED_SLICES).toContain('D.4b');
+  for (const [leaf, id] of D4B_LEAVES) {
+    expect({
+      leaf,
+      action: entries[leaf]?.action,
+      slice: entries[leaf]?.slice,
+      status: entries[leaf]?.status ?? null,
+    }).toEqual({ leaf, action: id, slice: 'D.4b', status: null });
+  }
+  const inD4b = Object.entries(entries)
+    .filter(([, e]) => e.slice === 'D.4b')
+    .map(([leaf]) => leaf)
+    .sort();
+  expect(inD4b).toEqual(D4B_LEAVES.map(([leaf]) => leaf).sort());
+});
+
 /** D.5's six read leaves, each with the action that covers it (WI-816; overview §4.12).
  *  The slice stays OPEN until the whole of D.5 ships, so these are held to their actions
  *  without the closed-slice check: one re-planned under a later slice fails here. */

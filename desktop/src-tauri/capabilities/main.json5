@@ -139,6 +139,11 @@
     "allow-lock-on-ways",
     "allow-op-plan-slot-add",
     "allow-op-slot-material",
+    // Key change: Replace keys, New recovery key, and finishing interrupted changes (D.4b-g3b).
+    "allow-op-plan-rekey",
+    "allow-op-plan-recovery",
+    "allow-op-key-change-open",
+    "allow-op-key-change-answer",
     // D.5 live reads (overview §4.12). None is answered while locked.
     // The read screens' own status/top/platform reads, each owned by its ReadId.
     "allow-cluster-status",

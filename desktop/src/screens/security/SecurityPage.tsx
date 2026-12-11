@@ -6,11 +6,16 @@ import { useEffect, useRef } from 'react';
 import { PageHeader } from '../../components/PageHeader';
 import { uiErrorOf } from '../../ipc/api';
 import type { SlotView } from '../../ipc/generated/SlotView';
+import { refreshList, useOperations } from '../../ipc/operations';
+import { reportUnlessLocked } from '../../ipc/plans';
 import { useAppOverlay } from '../../shell/AppOverlays';
+import { runningTitle, useKeyChangePoll } from '../../state/keyChange';
+import type { KeyChangeAction } from '../../state/keyChangeText';
 import { rereadLock, useLockInfo } from '../../state/lockInfo';
 import { type ProtectAction, SECURITY_SUB, SECURITY_TITLE } from '../../state/lockText';
 import { rereadAppInfo, usePlatform } from '../../state/platform';
 import { storeTargetNames, useTargetList } from '../../state/targets';
+import { KeyChangeFlow } from './KeyChangeFlow';
 import { AddSlotFlow, LockFlow, RemoveSlotFlow } from './LockFlow';
 import { StoreProtection, StoreScope } from './StoreProtection';
 import type { AddableSlotKind } from './ways';
@@ -37,6 +42,13 @@ export function SecurityPage() {
     }));
   const open = (action: ProtectAction) =>
     showApp((close) => <LockFlow action={action} onClose={close} />);
+  const openKeyChange = (action: KeyChangeAction) =>
+    showApp((close) => <KeyChangeFlow action={action} onClose={close} />);
+  useKeyChangePoll(info.secrets.mode === 'rotating');
+  const busyWith = runningTitle(useOperations());
+  useEffect(() => {
+    refreshList().catch(reportUnlessLocked('op_list'));
+  }, []);
   const openAdd = (initialKind?: AddableSlotKind) =>
     showApp((close) => (
       <AddSlotFlow
@@ -68,6 +80,9 @@ export function SecurityPage() {
           info={report.data ?? null}
           error={report.isError ? uiErrorOf(report.error) : null}
           onAction={open}
+          rotationRunning={info.secrets.rotationRunning}
+          busyWith={busyWith}
+          onKeyChange={openKeyChange}
           onAddSlot={openAdd}
           onRemoveSlot={openRemove}
         />

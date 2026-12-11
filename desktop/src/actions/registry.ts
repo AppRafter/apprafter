@@ -25,6 +25,12 @@ export const ACTION_IDS = [
   'lock.status',
   'lock.now',
   'lock.unlock',
+  // D.4b: slots, everyday ways, key rotation, and recovery key.
+  'lock.slot.list',
+  'lock.slot.add',
+  'lock.slot.remove',
+  'lock.rekey',
+  'lock.recovery',
   // D.5: the read screens the Shell mounts (WI-816). `platform status`,
   // `platform autoscale show` and `platform env show` are one platform read on the wire.
   'cluster.status',
@@ -141,6 +147,12 @@ export const ACTION_COMMANDS: { readonly [K in ActionId]: ApiCommand } = {
   'lock.now': 'lock_now',
   // The lock screen's field, which opens a protected store's vault.
   'lock.unlock': 'unlock_with_password',
+  // D.4b: slots, key rotation, and recovery key on Security.
+  'lock.slot.list': 'lock_info',
+  'lock.slot.add': 'op_plan_slot_add',
+  'lock.slot.remove': 'op_plan_slot_remove',
+  'lock.rekey': 'op_plan_rekey',
+  'lock.recovery': 'op_plan_recovery',
   // The Overview screen's own status read (WI-816).
   'cluster.status': 'cluster_status',
   // The Overview's and Nodes' shared node-and-resource read.
@@ -256,6 +268,7 @@ export const ACTION_COMMANDS: { readonly [K in ActionId]: ApiCommand } = {
 export const CLOSED_SLICES: readonly string[] = [
   'D.3',
   'D.4a',
+  'D.4b',
   'D.7',
   'D.8',
   'D.9',

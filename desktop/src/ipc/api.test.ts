@@ -176,6 +176,18 @@ describe('each function sends its command with camelCase arguments', () => {
       'op_slot_material',
       { opId: 7, secret: 'secret' },
     ],
+    opPlanRekey: [() => api.opPlanRekey(), 'op_plan_rekey', {}],
+    opPlanRecovery: [() => api.opPlanRecovery(), 'op_plan_recovery', {}],
+    opKeyChangeOpen: [
+      () => api.opKeyChangeOpen(8, 'store secret'),
+      'op_key_change_open',
+      { opId: 8, typed: 'store secret' },
+    ],
+    opKeyChangeAnswer: [
+      () => api.opKeyChangeAnswer(8, 'answer'),
+      'op_key_change_answer',
+      { opId: 8, typed: 'answer' },
+    ],
     clusterStatus: [
       () => api.clusterStatus('prod-eu', 7),
       'cluster_status',

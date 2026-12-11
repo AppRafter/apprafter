@@ -57,6 +57,11 @@ pub const COMMANDS: &[&str] = &[
     "lock_on_ways",
     "op_plan_slot_add",
     "op_slot_material",
+    // D.4b-g3b (WI-513): key change (rekey, new recovery key, and finishing interrupted changes).
+    "op_plan_rekey",
+    "op_plan_recovery",
+    "op_key_change_open",
+    "op_key_change_answer",
     // D.5: live reads, node status, notifier and inbox (overview §4.12; WI-813).
     "cluster_status",
     "cluster_top",

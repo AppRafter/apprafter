@@ -84,6 +84,11 @@ const recoveryKeyInvalid = (reason: string) =>
 export interface MockLock {
   /** Where the store keeps its secrets, as app_info reports it. */
   readonly secrets: () => SecretsInfo;
+  readonly mode: () => SecretsMode;
+  readonly setMode: (next: SecretsMode) => void;
+  readonly rotationRunning: () => boolean;
+  readonly setRotationRunning: (running: boolean) => void;
+  readonly slots: () => readonly SlotView[];
   /** Whether `secret` opens the store: the lock password or the recovery key, as one field takes either. */
   readonly opens: (secret: unknown) => boolean;
   readonly handlers: Readonly<Record<string, Handler>>;
@@ -106,8 +111,10 @@ export function mockLock(
   initial: SecretsMode,
   names: () => readonly string[],
   vaultLost = false,
+  initialRotationRunning = false,
 ): MockLock {
   let mode: SecretsMode = vaultLost ? 'locked' : initial;
+  let keyChangeRunning = initialRotationRunning;
   /**
    * O8's lost vault, as Rust's store read says it (protection.rs): a lock nothing opens, so not
    * protected, and the core's `vault_unreadable` (`missing`) is the page's problem.
@@ -630,8 +637,17 @@ export function mockLock(
       problem: lost() ? vaultMissing() : null,
       helloHere: false,
       onlyRecoveryHere: false,
-      rotationRunning: false,
+      rotationRunning: mode === 'rotating' && keyChangeRunning,
     }),
+    mode: () => mode,
+    setMode: (next) => {
+      mode = next;
+    },
+    rotationRunning: () => keyChangeRunning,
+    setRotationRunning: (running) => {
+      keyChangeRunning = running;
+    },
+    slots: () => mockSlots,
     opens,
     handlers,
     lockFromTerminal: () => {

@@ -91,6 +91,9 @@ import type { ReadId } from './generated/ReadId';
 import type { RepoCredsAddForm } from './generated/RepoCredsAddForm';
 import type { RepoCredsRemoveForm } from './generated/RepoCredsRemoveForm';
 import type { RepoCredsRotateForm } from './generated/RepoCredsRotateForm';
+import type { RotateAnswered } from './generated/RotateAnswered';
+import type { RotatePlan } from './generated/RotatePlan';
+import type { RotateQuestionView } from './generated/RotateQuestionView';
 import type { SealedSecretRow } from './generated/SealedSecretRow';
 import type { SecretRemoveForm } from './generated/SecretRemoveForm';
 import type { SecretSealForm } from './generated/SecretSealForm';
@@ -173,6 +176,10 @@ export const API_COMMANDS = [
   'lock_on_ways',
   'op_plan_slot_add',
   'op_slot_material',
+  'op_plan_rekey',
+  'op_plan_recovery',
+  'op_key_change_open',
+  'op_key_change_answer',
   // D.5: live reads, node status, notifier and inbox (overview §4.12; WI-813).
   'cluster_status',
   'cluster_top',
@@ -577,6 +584,20 @@ export const opPlanSlotAdd = (kind: LockSlotKind) =>
  */
 export const opSlotMaterial = (opId: OpId, secret: string) =>
   call<PasswordAdvice | null>('op_slot_material', { opId, secret });
+
+/** Plan `lock rekey` (or finishing an interrupted key change on a `rotating` store). */
+export const opPlanRekey = () => call<RotatePlan>('op_plan_rekey');
+
+/** Plan `lock recovery` (new recovery key, or finishing an interrupted key change). */
+export const opPlanRecovery = () => call<RotatePlan>('op_plan_recovery');
+
+/** Open a pending key-change plan with one fresh secret of the store. */
+export const opKeyChangeOpen = (opId: OpId, typed: string) =>
+  call<RotateQuestionView | null>('op_key_change_open', { opId, typed });
+
+/** Answer the current question of a pending key-change plan. */
+export const opKeyChangeAnswer = (opId: OpId, typed: string) =>
+  call<RotateAnswered>('op_key_change_answer', { opId, typed });
 
 // D.5: live reads, node status, notifier and inbox (overview §4.12, §4.6). A live read names its
 // target and its own `readId`, and answers the read's `LiveRead` — a read that failed (an

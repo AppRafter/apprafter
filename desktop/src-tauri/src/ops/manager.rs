@@ -837,6 +837,11 @@ impl OperationManager {
         self.lock().running()
     }
 
+    /// Whether any executor is currently running (D.4b B89).
+    pub fn has_running(&self) -> bool {
+        self.running() > 0
+    }
+
     /// The app locked: no plan made before it may run after it. Every plan goes, the pages
     /// that followed it told `Locked` (`Closing` once the manager is closed: a quit drops the
     /// plans too), and every open prompt is refused before this returns (its dialog closes,

@@ -408,9 +408,9 @@ describe('the state of the store', () => {
         ['finish'],
       ],
     ]);
-    // D.4b: Finish and Stop protecting from an unfinished key change are d4b-g3b's.
+    // The key change's panel (KeyChangePanel) offers Finish and Return to files.
     expect([protectSub('rotating'), PROTECT_ACTIONS.rotating]).toEqual([
-      'Changing the keys was interrupted. Finish it to re-encrypt the remaining secrets.',
+      'A key change has not finished: its secrets are not used until it does.',
       [],
     ]);
   });
@@ -436,7 +436,9 @@ describe('the state of the store', () => {
     );
     expect(lockFooter('locking', false)).toContain('some credentials may still be in files');
     expect(lockFooter('unlocking', false)).toContain('some credentials may be in files again');
-    expect(lockFooter('rotating', false)).toContain('Changing the keys was interrupted');
+    expect(lockFooter('rotating', false)).toBe(
+      'Clusters keep running. A key change has not finished: credentials stay encrypted, and are not used until it does.',
+    );
     // A lock state that cannot be used is never "encrypted" (critic B finding 8).
     for (const mode of ['files', 'locking', 'locked', 'unlocking', 'rotating'] as const) {
       expect(lockFooter(mode, true)).not.toContain('encrypted');
@@ -596,11 +598,14 @@ describe('the Security page’s words (WI-476)', () => {
     expect(securityRowSub('locked', true, null)).toBe(
       "This target store's secrets are protected, so the settings above stay on until you stop protecting them on the Security page.",
     );
-    for (const mode of ['locking', 'unlocking', 'rotating'] as const) {
+    for (const mode of ['locking', 'unlocking'] as const) {
       expect(securityRowSub(mode, true, null)).toBe(
         "Changing this target store's protection was interrupted: the Security page offers to finish it.",
       );
     }
+    expect(securityRowSub('rotating', true, null)).toBe(
+      'A key change of this target store has not finished: the Security page says whether it is still running, and offers to finish it if not.',
+    );
     // Not pinned (no vault opens): no claim that the rows stay on.
     expect(securityRowSub('locked', false, null)).toBe(SECURITY_ROW_SUB);
     for (const mode of all) {
@@ -617,7 +622,7 @@ describe('the Security page’s words (WI-476)', () => {
     expect(storeIndicator('~/s', 'files', null)).toBe('Target store ~/s · Secrets: in files');
     expect(secretsWord('locking', null)).toBe('protecting was interrupted');
     expect(secretsWord('unlocking', null)).toBe('stopping protection was interrupted');
-    expect(secretsWord('rotating', null)).toBe('changing the keys was interrupted');
+    expect(secretsWord('rotating', null)).toBe('a key change has not finished');
     for (const mode of ['files', 'locking', 'locked', 'unlocking', 'rotating'] as const) {
       expect(secretsWord(mode, 'lock_state')).toBe('lock state cannot be used');
     }

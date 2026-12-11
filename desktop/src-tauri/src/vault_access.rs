@@ -338,6 +338,11 @@ impl DesktopVaultAccess {
             .attempt(|| lock::open_slot_at(root, id, kind, secret, machine, KdfPolicy::active()))
     }
 
+    /// Runs a store-secret verification step through the single-opening backoff gate (D.4b).
+    pub fn gate_attempt<T>(&self, f: impl FnOnce() -> CoreResult<T>) -> Result<T, Refusal> {
+        self.gate.attempt(f)
+    }
+
     /// Tests: `hook` runs inside every opening through the gate, before the vault opens (D.4a
     /// F18: a lock forced into a confirm's derivation). A test build's: only the fast KDF lets a
     /// test derive a typed secret's key.

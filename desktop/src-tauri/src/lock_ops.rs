@@ -23,19 +23,22 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use apprafter_core::lock::open::RecoveryKeyProblem;
 use apprafter_core::lock::{
-    self, AccountChecked, AccountPasswordCheck, BackoffFact, CheckBackend, FirstSecret, FirstStep,
-    HolderHardening, LockOnInput, LockOnStart, LockOnWay, LockedOn, MachineFact, PasswordAdvice,
-    PasswordFact, SlotAddKind, SlotFacts, SlotNote, WayAsked, WayFacts,
+    self, AccountChecked, AccountPasswordCheck, Again, Answered, BackoffFact, CheckBackend,
+    FinishRotatePayload, FinishWhat, FirstSecret, FirstStep, HolderHardening, KeyChangePlan,
+    LockOnInput, LockOnStart, LockOnWay, LockedOn, MachineFact, OpenedVault, PasswordAdvice,
+    PasswordFact, RotateAnswer, RotateKind, RotateMaterial, RotatePayload, RotateQuestion,
+    SlotAddKind, SlotFacts, SlotNote, StoreKeyLine, WayAsked, WayFacts,
 };
-use apprafter_core::secrets::{LockSlotKind, StoreId};
+use apprafter_core::secrets::{LockSlotKind, SecretsMode, StoreId};
 use apprafter_core::vault::{
     ConfirmedRecoveryKey, KdfPolicy, MachineId, NewSlot, RecoveryKey, SlotInput,
 };
 use apprafter_core::{CoreError, PlanClass, SecretString, UiError};
 use apprafter_desktop_ipc::{
-    LockOffPlan, LockOnPlan, LockOnWayArg, LockOnWays, LockSectionInfo, OpId, PlanView, SlotAddPlan,
+    LockOffPlan, LockOnPlan, LockOnWayArg, LockOnWays, LockSectionInfo, NewRecoveryKeyView, OpId,
+    PlanView, RotateAgain, RotateAnswered, RotatePlan, RotateQuestionView, SlotAddPlan,
 };
-use cli_core::{AccountCheckUnavailable, AccountPasswordRefusal, CliError};
+use cli_core::{AccountCheckUnavailable, AccountPasswordRefusal, CliError, LockPhase};
 
 use crate::app::Shell;
 use crate::errors::{DesktopError, Refusal};
@@ -504,20 +507,33 @@ pub fn confirm_recovery_key(
 /// takes it off.
 pub fn copy_recovery_key(shell: &Shell, op_id: OpId) -> Result<(), DesktopError> {
     let locks = shell.clipboard.locks();
-    let key = shell.lock_ons.get(op_id)?;
-    key.with_shown(|shown| shell.clipboard.copy_since(shown, locks))
-        .unwrap_or_else(|| {
-            Err(refused(
-                "the recovery key is not copied again once it is saved",
-                "Type it from where you saved it.",
-            ))
-        })
+    match shell.lock_ons.get(op_id) {
+        Ok(key) => key
+            .with_shown(|shown| shell.clipboard.copy_since(shown, locks))
+            .unwrap_or_else(|| {
+                Err(refused(
+                    "the recovery key is not copied again once it is saved",
+                    "Type it from where you saved it.",
+                ))
+            }),
+        Err(DesktopError::PlanNotFound { .. }) => shell
+            .key_changes
+            .get(op_id)?
+            .copy_shown(shell, op_id, locks),
+        Err(e) => Err(e),
+    }
 }
 
 /// "I saved it" for plan `op_id` (O12, critic B finding 3): the key comes off the clipboard if
 /// it is still there, is copied no more, and is typed back from where the person saved it.
 pub fn recovery_key_saved(shell: &Shell, op_id: OpId) -> Result<(), DesktopError> {
-    shell.lock_ons.get(op_id)?.saved();
+    match shell.lock_ons.get(op_id) {
+        Ok(key) => key.saved(),
+        Err(DesktopError::PlanNotFound { .. }) => {
+            shell.key_changes.get(op_id)?.mark_saved(op_id)?
+        }
+        Err(e) => return Err(e),
+    }
     shell.clipboard.clear_now();
     Ok(())
 }
@@ -909,6 +925,583 @@ pub fn plan_slot_remove(shell: &Arc<Shell>, given: String) -> Result<PlanView, D
     Ok(shell.register_plan_with(parts, exec, Some(secret)))
 }
 
+/// The pending key changes (`op_plan_rekey`, `op_plan_recovery`) waiting to be opened, answered,
+/// or run, by plan. Held weakly so dropping, expiring, or locking a plan drops and zeroizes
+/// every secret held inside it.
+#[derive(Default)]
+pub struct KeyChangeTable(Mutex<HashMap<OpId, Weak<PendingKeyChange>>>);
+
+impl KeyChangeTable {
+    fn insert(&self, id: OpId, item: &Arc<PendingKeyChange>) {
+        let mut map = self.lock();
+        map.retain(|_, v| v.strong_count() > 0);
+        map.insert(id, Arc::downgrade(item));
+    }
+
+    fn get(&self, id: OpId) -> Result<Arc<PendingKeyChange>, DesktopError> {
+        self.lock()
+            .get(&id)
+            .and_then(Weak::upgrade)
+            .ok_or(DesktopError::PlanNotFound { op_id: id })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<OpId, Weak<PendingKeyChange>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+struct PendingRecoveryCopy {
+    shown: SecretString,
+    saved: bool,
+}
+
+enum KeyChangeState {
+    PlannedStart(Box<apprafter_core::Plan<RotatePayload>>),
+    PlannedFinish(Box<apprafter_core::Plan<FinishRotatePayload>>),
+    Opening,
+    Collecting {
+        plan: Box<apprafter_core::Plan<RotatePayload>>,
+        material: Box<RotateMaterial>,
+        recovery_secret: Option<SecretString>,
+        shown_key: Option<PendingRecoveryCopy>,
+    },
+    ReadyFinish {
+        plan: Box<apprafter_core::Plan<FinishRotatePayload>>,
+        opened: OpenedVault,
+        opener_secret: SecretString,
+    },
+    Spent,
+}
+
+pub struct PendingKeyChange(Mutex<KeyChangeState>);
+
+impl PendingKeyChange {
+    fn new_start(plan: apprafter_core::Plan<RotatePayload>) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(KeyChangeState::PlannedStart(Box::new(
+            plan,
+        )))))
+    }
+
+    fn new_finish(plan: apprafter_core::Plan<FinishRotatePayload>) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(KeyChangeState::PlannedFinish(Box::new(
+            plan,
+        )))))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, KeyChangeState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn take_for_run(&self) -> KeyChangeState {
+        let mut guard = self.lock();
+        std::mem::replace(&mut *guard, KeyChangeState::Spent)
+    }
+
+    fn copy_shown(&self, shell: &Shell, op_id: OpId, locks: u64) -> Result<(), DesktopError> {
+        let guard = self.lock();
+        match &*guard {
+            KeyChangeState::Collecting {
+                shown_key: Some(key),
+                ..
+            } => {
+                if key.saved {
+                    Err(refused(
+                        "the recovery key is not copied again once it is saved",
+                        "Type it from where you saved it.",
+                    ))
+                } else {
+                    shell.clipboard.copy_since(&key.shown, locks)
+                }
+            }
+            KeyChangeState::Spent => Err(DesktopError::PlanNotFound { op_id }),
+            _ => Err(refused(
+                "this key change has no new recovery key to copy right now",
+                "Finish the earlier steps first.",
+            )),
+        }
+    }
+
+    fn mark_saved(&self, op_id: OpId) -> Result<(), DesktopError> {
+        let mut guard = self.lock();
+        match &mut *guard {
+            KeyChangeState::Collecting {
+                shown_key: Some(key),
+                ..
+            } => {
+                key.saved = true;
+                Ok(())
+            }
+            KeyChangeState::Spent => Err(DesktopError::PlanNotFound { op_id }),
+            _ => Err(refused(
+                "this key change has no new recovery key waiting to be saved right now",
+                "Finish the earlier steps first.",
+            )),
+        }
+    }
+}
+
+fn question_view(q: RotateQuestion) -> RotateQuestionView {
+    match q {
+        RotateQuestion::NewLockPassword => RotateQuestionView::NewLockPassword,
+        RotateQuestion::Keep {
+            slot,
+            only_recovery_after_drop,
+        } => RotateQuestionView::Keep {
+            slot,
+            only_recovery_after_drop,
+        },
+        RotateQuestion::KeepRecoveryKey { slot } => RotateQuestionView::KeepRecoveryKey { slot },
+        RotateQuestion::NewRecoveryKey { shown, slot_id } => RotateQuestionView::NewRecoveryKey {
+            new_key: NewRecoveryKeyView {
+                recovery_key: shown.expose().to_string(),
+                slot_id,
+            },
+        },
+    }
+}
+
+fn answered_view(answered: Answered, next: Option<RotateQuestionView>) -> RotateAnswered {
+    match answered {
+        Answered::Taken => RotateAnswered::Taken { advice: None, next },
+        Answered::TakenShort(advice) => RotateAnswered::Taken {
+            advice: Some(advice),
+            next,
+        },
+        Answered::Again(why) => RotateAnswered::Again {
+            why: match why {
+                Again::Empty => RotateAgain::Empty,
+                Again::Wrong => RotateAgain::Wrong,
+                Again::TypeDrop => RotateAgain::TypeDrop,
+                Again::PasswordRefused(reason) => RotateAgain::Refused {
+                    error: UiError::from(&CoreError::LockPasswordRefused { reason }),
+                },
+                Again::NotARecoveryKey(reason) | Again::NotTheKeyShown(reason) => {
+                    RotateAgain::Refused {
+                        error: UiError::from(&CoreError::RecoveryKeyInvalid { reason }),
+                    }
+                }
+            },
+        },
+    }
+}
+
+/// Re-opens the vault after `execute_finish_rotate` when no lock arrived since planning (B35).
+fn keep_opened_with_secret(
+    ctx: &apprafter_core::Context,
+    vault: &DesktopVaultAccess,
+    epoch: KeyEpoch,
+    id: StoreId,
+    secret: &SecretString,
+    machine: Option<MachineId>,
+) {
+    if vault.epoch() != epoch {
+        return;
+    }
+    let input = SlotInput::from_input(secret.clone(), machine);
+    if let Ok(opened) = lock::open_at(ctx.config_root(), &id, input, KdfPolicy::active()) {
+        let _ = vault.hold(epoch, id, opened);
+    }
+}
+
+/// Plan `lock rekey` or `lock recovery` (Bounded; §5.3, §5.4, B89). Refuses if another operation
+/// is running on this store (`has_running`). Routes a `rotating` store directly to `Finish`.
+pub fn plan_key_change(shell: &Arc<Shell>, kind: RotateKind) -> Result<RotatePlan, DesktopError> {
+    let facts = crate::vault_access::slot_facts();
+    plan_key_change_with(shell, kind, &*facts)
+}
+
+pub(crate) fn plan_key_change_with(
+    shell: &Arc<Shell>,
+    kind: RotateKind,
+    facts: &dyn SlotFacts,
+) -> Result<RotatePlan, DesktopError> {
+    shell.recheck();
+    if shell.lock.is_locked() {
+        return Err(DesktopError::Locked);
+    }
+    // B89: key changes wait while any operation of this store runs in the app.
+    if shell.ops.has_running() {
+        return Err(refused(
+            "another operation is running on this target store",
+            "Wait for it to finish, then try again.",
+        ));
+    }
+    let epoch = shell.vault.epoch();
+    let machine = facts.machine_id().id().cloned();
+    match lock::plan_key_change(&shell.context, kind, facts)? {
+        KeyChangePlan::Start(plan) => {
+            let rows = plan.payload.rows().to_vec();
+            let store_key = plan.payload.store_key();
+            let new_lock_password = plan.payload.new_lock_password();
+            let store_id = plan.payload.store_id().clone();
+            let verb = match kind {
+                RotateKind::Rekey => "replace the keys of",
+                RotateKind::Recovery => "make a new recovery key for",
+            };
+            let parts = PlanParts {
+                changes: plan.changes.clone(),
+                ..PlanParts::new(plan.class, plan.title.clone(), verb)
+            };
+            let pending = PendingKeyChange::new_start(plan);
+            let pending_exec = pending.clone();
+            let ctx = shell.context.clone();
+            let vault = shell.vault.clone();
+            let weak = Arc::downgrade(shell);
+            let exec: Executor = Box::new(move |reporter, cancel| {
+                let guard = weak.upgrade().map(|shell| shell.flow());
+                let result = (|| match pending_exec.take_for_run() {
+                    KeyChangeState::Collecting {
+                        plan,
+                        material,
+                        recovery_secret,
+                        ..
+                    } => {
+                        if !material.is_complete() {
+                            return Err(CoreError::Cli(CliError::UsageRefused {
+                                message: "some key-change questions were not answered yet".into(),
+                                help: "Answer each question before starting the key change.".into(),
+                            }));
+                        }
+                        let outcome =
+                            lock::execute_rotate(&ctx, *plan, *material, reporter, cancel)?;
+                        if let apprafter_core::Outcome::Completed { .. } = &outcome {
+                            if let Some(ref rec) = recovery_secret {
+                                keep_key_of(&ctx, &vault, epoch, store_id, rec);
+                            }
+                        }
+                        Ok(json_outcome(outcome))
+                    }
+                    KeyChangeState::ReadyFinish {
+                        plan,
+                        opened,
+                        opener_secret,
+                    } => {
+                        let finish_store_id = plan.payload.store_id().clone();
+                        let outcome =
+                            lock::execute_finish_rotate(&ctx, *plan, opened, reporter, cancel)?;
+                        if let apprafter_core::Outcome::Completed { ref result } = outcome {
+                            if matches!(result.what, FinishWhat::Finished | FinishWhat::NotWritten)
+                            {
+                                keep_opened_with_secret(
+                                    &ctx,
+                                    &vault,
+                                    epoch,
+                                    finish_store_id,
+                                    &opener_secret,
+                                    machine,
+                                );
+                            }
+                        }
+                        Ok(json_outcome(outcome))
+                    }
+                    KeyChangeState::PlannedStart(_)
+                    | KeyChangeState::PlannedFinish(_)
+                    | KeyChangeState::Opening => Err(CoreError::Cli(CliError::UsageRefused {
+                        message: "open the store first before running the key change".into(),
+                        help: "Type one of the store's secrets to verify it first.".into(),
+                    })),
+                    KeyChangeState::Spent => Err(CoreError::Cli(CliError::Other(
+                        "the key change plan is no longer pending".into(),
+                    ))),
+                })();
+                drop(guard);
+                if let Some(shell) = weak.upgrade() {
+                    shell.recheck();
+                }
+                result
+            });
+            let view = shell.register_plan(parts, exec);
+            shell.key_changes.insert(view.op_id, &pending);
+            Ok(RotatePlan {
+                plan: view,
+                kind,
+                finishing: false,
+                interrupted: false,
+                rows,
+                store_key,
+                new_lock_password,
+            })
+        }
+        KeyChangePlan::Finish(plan) => {
+            let interrupted = plan.payload.from() == SecretsMode::Rotating;
+            let store_id = plan.payload.store_id().clone();
+            let parts = PlanParts {
+                changes: plan.changes.clone(),
+                ..PlanParts::new(plan.class, plan.title.clone(), "finish the key change of")
+            };
+            let pending = PendingKeyChange::new_finish(plan);
+            let pending_exec = pending.clone();
+            let ctx = shell.context.clone();
+            let vault = shell.vault.clone();
+            let weak = Arc::downgrade(shell);
+            let exec: Executor = Box::new(move |reporter, cancel| {
+                let guard = weak.upgrade().map(|shell| shell.flow());
+                let result = (|| match pending_exec.take_for_run() {
+                    KeyChangeState::ReadyFinish {
+                        plan,
+                        opened,
+                        opener_secret,
+                    } => {
+                        let outcome =
+                            lock::execute_finish_rotate(&ctx, *plan, opened, reporter, cancel)?;
+                        if let apprafter_core::Outcome::Completed { ref result } = outcome {
+                            if matches!(result.what, FinishWhat::Finished | FinishWhat::NotWritten)
+                            {
+                                keep_opened_with_secret(
+                                    &ctx,
+                                    &vault,
+                                    epoch,
+                                    store_id,
+                                    &opener_secret,
+                                    machine,
+                                );
+                            }
+                        }
+                        Ok(json_outcome(outcome))
+                    }
+                    KeyChangeState::PlannedFinish(_) | KeyChangeState::Opening => {
+                        Err(CoreError::Cli(CliError::UsageRefused {
+                            message: "open the store first before finishing the key change".into(),
+                            help: "Type one of the store's secrets to verify it first.".into(),
+                        }))
+                    }
+                    _ => Err(CoreError::Cli(CliError::Other(
+                        "the key change plan is no longer pending".into(),
+                    ))),
+                })();
+                drop(guard);
+                if let Some(shell) = weak.upgrade() {
+                    shell.recheck();
+                }
+                result
+            });
+            let view = shell.register_plan(parts, exec);
+            shell.key_changes.insert(view.op_id, &pending);
+            Ok(RotatePlan {
+                plan: view,
+                kind,
+                finishing: true,
+                interrupted,
+                rows: Vec::new(),
+                store_key: StoreKeyLine::default(),
+                new_lock_password: false,
+            })
+        }
+    }
+}
+
+/// Opens a pending key-change plan with `typed` (a fresh secret verified through `VaultGate`),
+/// returning the first question (`None` for a Finish). Handles §4.5 retiring-key pivot cleanly.
+pub fn key_change_open(
+    shell: &Shell,
+    op_id: OpId,
+    typed: SecretString,
+) -> Result<Option<RotateQuestionView>, Refusal> {
+    let entry = shell.key_changes.get(op_id).map_err(Refusal::from)?;
+    enum Extracted {
+        Start(Box<apprafter_core::Plan<RotatePayload>>),
+        Finish(Box<apprafter_core::Plan<FinishRotatePayload>>),
+    }
+    let extracted = {
+        let mut guard = entry.lock();
+        match std::mem::replace(&mut *guard, KeyChangeState::Opening) {
+            KeyChangeState::PlannedStart(plan) => Extracted::Start(plan),
+            KeyChangeState::PlannedFinish(plan) => Extracted::Finish(plan),
+            other @ (KeyChangeState::Collecting { .. } | KeyChangeState::ReadyFinish { .. }) => {
+                *guard = other;
+                return Err(Refusal::from(refused(
+                    "this key change has already opened its store",
+                    "Answer the current question or continue to confirm.",
+                )));
+            }
+            KeyChangeState::Opening => {
+                *guard = KeyChangeState::Opening;
+                return Err(Refusal::from(DesktopError::AuthBusy));
+            }
+            KeyChangeState::Spent => {
+                *guard = KeyChangeState::Spent;
+                return Err(Refusal::from(DesktopError::PlanNotFound { op_id }));
+            }
+        }
+    };
+    let root = shell.context.config_root();
+    match extracted {
+        Extracted::Start(plan) => {
+            let open_res = shell
+                .vault
+                .gate_attempt(|| lock::begin_rotate(&shell.context, &plan, typed.clone()));
+            match open_res {
+                Ok(material) => {
+                    let first = material.question();
+                    let shown_key = match &first {
+                        Some(RotateQuestion::NewRecoveryKey { shown, .. }) => {
+                            Some(PendingRecoveryCopy {
+                                shown: shown.clone(),
+                                saved: false,
+                            })
+                        }
+                        _ => None,
+                    };
+                    let recovery_secret = RecoveryKey::parse(typed.expose())
+                        .ok()
+                        .map(|_| typed.clone());
+                    let mut guard = entry.lock();
+                    if matches!(*guard, KeyChangeState::Opening) {
+                        *guard = KeyChangeState::Collecting {
+                            plan,
+                            material: Box::new(material),
+                            recovery_secret,
+                            shown_key,
+                        };
+                        Ok(first.map(question_view))
+                    } else {
+                        Err(Refusal::from(DesktopError::PlanNotFound { op_id }))
+                    }
+                }
+                Err(refusal) => {
+                    // §4.5: a `locked` store whose vault still retires a store key pivots cleanly
+                    // from `Start` to `Finish`.
+                    if matches!(
+                        *refusal.error,
+                        DesktopError::Core(CoreError::Cli(CliError::LockIncomplete {
+                            phase: LockPhase::Rotating,
+                            ..
+                        }))
+                    ) {
+                        let finish_res = (|| {
+                            let finish_plan = lock::plan_finish_rotate(&shell.context)
+                                .map_err(|e| Refusal::from(DesktopError::from(e)))?;
+                            let opened = shell.vault.open_typed(
+                                root,
+                                finish_plan.payload.store_id(),
+                                typed.clone(),
+                            )?;
+                            Ok::<_, Refusal>((finish_plan, opened))
+                        })();
+                        match finish_res {
+                            Ok((finish_plan, opened)) => {
+                                let mut guard = entry.lock();
+                                if matches!(*guard, KeyChangeState::Opening) {
+                                    *guard = KeyChangeState::ReadyFinish {
+                                        plan: Box::new(finish_plan),
+                                        opened,
+                                        opener_secret: typed,
+                                    };
+                                    Ok(None)
+                                } else {
+                                    Err(Refusal::from(DesktopError::PlanNotFound { op_id }))
+                                }
+                            }
+                            Err(e) => {
+                                let mut guard = entry.lock();
+                                if matches!(*guard, KeyChangeState::Opening) {
+                                    *guard = KeyChangeState::PlannedStart(plan);
+                                }
+                                Err(e)
+                            }
+                        }
+                    } else {
+                        let mut guard = entry.lock();
+                        if matches!(*guard, KeyChangeState::Opening) {
+                            *guard = KeyChangeState::PlannedStart(plan);
+                        }
+                        Err(refusal)
+                    }
+                }
+            }
+        }
+        Extracted::Finish(plan) => {
+            match shell
+                .vault
+                .open_typed(root, plan.payload.store_id(), typed.clone())
+            {
+                Ok(opened) => {
+                    let mut guard = entry.lock();
+                    if matches!(*guard, KeyChangeState::Opening) {
+                        *guard = KeyChangeState::ReadyFinish {
+                            plan,
+                            opened,
+                            opener_secret: typed,
+                        };
+                        Ok(None)
+                    } else {
+                        Err(Refusal::from(DesktopError::PlanNotFound { op_id }))
+                    }
+                }
+                Err(refusal) => {
+                    let mut guard = entry.lock();
+                    if matches!(*guard, KeyChangeState::Opening) {
+                        *guard = KeyChangeState::PlannedFinish(plan);
+                    }
+                    Err(refusal)
+                }
+            }
+        }
+    }
+}
+
+/// Answers the current question of a pending key-change plan.
+pub fn key_change_answer(
+    shell: &Shell,
+    op_id: OpId,
+    typed: SecretString,
+) -> Result<RotateAnswered, DesktopError> {
+    let entry = shell.key_changes.get(op_id)?;
+    let mut guard = entry.lock();
+    match &mut *guard {
+        KeyChangeState::Collecting {
+            material,
+            recovery_secret,
+            shown_key,
+            ..
+        } => {
+            let current = material.question();
+            if matches!(current, Some(RotateQuestion::NewRecoveryKey { .. }))
+                && matches!(shown_key, Some(PendingRecoveryCopy { saved: false, .. }))
+            {
+                return Err(refused(
+                    "the recovery key is typed back only once it is saved",
+                    "Choose I saved it, then type it from where you saved it.",
+                ));
+            }
+            let answered = material.answer(RotateAnswer::Typed(typed.clone()))?;
+            if matches!(answered, Answered::Taken | Answered::TakenShort(_)) {
+                match current {
+                    Some(RotateQuestion::KeepRecoveryKey { .. }) if !typed.expose().is_empty() => {
+                        *recovery_secret = Some(typed);
+                    }
+                    Some(RotateQuestion::NewRecoveryKey { .. }) => {
+                        *recovery_secret = Some(typed);
+                        *shown_key = None;
+                    }
+                    _ => {}
+                }
+            }
+            let next = material.question();
+            if let Some(RotateQuestion::NewRecoveryKey { shown, .. }) = &next {
+                if shown_key.is_none() {
+                    *shown_key = Some(PendingRecoveryCopy {
+                        shown: shown.clone(),
+                        saved: false,
+                    });
+                }
+            }
+            Ok(answered_view(answered, next.map(question_view)))
+        }
+        KeyChangeState::PlannedStart(_)
+        | KeyChangeState::PlannedFinish(_)
+        | KeyChangeState::Opening => Err(refused(
+            "open the store first before answering a key change's question",
+            "Type one of the store's secrets first.",
+        )),
+        KeyChangeState::ReadyFinish { .. } => Err(refused(
+            "a finish of a key change asks no further questions",
+            "Confirm Finish to run it.",
+        )),
+        KeyChangeState::Spent => Err(DesktopError::PlanNotFound { op_id }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -1038,8 +1631,9 @@ mod tests {
             }
             assert!(
                 Instant::now() < deadline,
-                "operation {:?} did not end",
-                view.op_id
+                "operation {:?} did not end; events={:?}",
+                view.op_id,
+                *sink.0.lock().unwrap()
             );
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -2037,5 +2631,293 @@ mod tests {
         slot_material(&r.shell, readd.plan.op_id, SecretString::new("shortpw")).unwrap();
         let readded = completed(run(&r.shell, &readd.plan, Some(PASSWORD)));
         assert_eq!(readded["replaced"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn plan_key_change_refuses_while_another_op_runs_b89() {
+        let r = rig();
+        let on = plan_lock_on(
+            &r.shell,
+            LockOnWayArg::LockPassword,
+            SecretString::new(PASSWORD),
+            None,
+        )
+        .unwrap();
+        recovery_key_saved(&r.shell, on.plan.op_id).unwrap();
+        confirm_recovery_key(
+            &r.shell,
+            on.plan.op_id,
+            SecretString::new(on.recovery_key.clone()),
+        )
+        .unwrap();
+        completed(run(&r.shell, &on.plan, None));
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let blocker = r.shell.ops.register_plan(
+            PlanParts::new(PlanClass::Bounded, "Blocking operation", "block"),
+            Box::new(move |_, _| {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                Ok(Outcome::Completed {
+                    result: serde_json::json!(0),
+                })
+            }),
+        );
+        let sink = Arc::new(Recorder::default());
+        r.shell
+            .execute_with(blocker.op_id, sink.clone(), None)
+            .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        for kind in [RotateKind::Rekey, RotateKind::Recovery] {
+            let err = plan_key_change(&r.shell, kind).unwrap_err();
+            assert!(
+                err.to_ui().message.contains("another operation is running"),
+                "{err:?}"
+            );
+        }
+
+        let _ = release_tx.send(());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while r.shell.ops.has_running() {
+            assert!(Instant::now() < deadline, "blocker did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(plan_key_change(&r.shell, RotateKind::Rekey).is_ok());
+    }
+
+    #[test]
+    fn key_change_rekey_full_flow_with_recovery_copy_save_confirm_and_b35_epoch() {
+        let board = Arc::new(Mutex::new(None::<String>));
+        let maker: crate::secret_clip::ClipboardMaker = {
+            let board = board.clone();
+            Arc::new(move || {
+                struct Board(Arc<Mutex<Option<String>>>);
+                impl crate::secret_clip::ClipboardBackend for Board {
+                    fn set_concealed(&mut self, text: &str) -> Result<(), String> {
+                        *self.0.lock().unwrap() = Some(text.into());
+                        Ok(())
+                    }
+                    fn text(&mut self) -> Result<Option<Zeroizing<String>>, String> {
+                        Ok(self.0.lock().unwrap().clone().map(Zeroizing::new))
+                    }
+                    fn clear(&mut self) -> Result<(), String> {
+                        *self.0.lock().unwrap() = None;
+                        Ok(())
+                    }
+                }
+                Ok(Box::new(Board(board.clone())))
+            })
+        };
+        let r = rig_with(
+            |_| {},
+            ShellExtras {
+                clipboard: Some(maker),
+                ..Default::default()
+            },
+        );
+        let on = plan_lock_on(
+            &r.shell,
+            LockOnWayArg::LockPassword,
+            SecretString::new(PASSWORD),
+            None,
+        )
+        .unwrap();
+        recovery_key_saved(&r.shell, on.plan.op_id).unwrap();
+        confirm_recovery_key(
+            &r.shell,
+            on.plan.op_id,
+            SecretString::new(on.recovery_key.clone()),
+        )
+        .unwrap();
+        completed(run(&r.shell, &on.plan, None));
+
+        let info_before = lock_info(&r.shell).unwrap().report.unwrap();
+        let store_id = StoreId::parse(info_before.store_id.as_deref().unwrap()).unwrap();
+        let old_vid = apprafter_core::secrets::vault_id_on_disk(r.shell.context.config_root())
+            .unwrap()
+            .unwrap();
+
+        let rot = plan_key_change(&r.shell, RotateKind::Rekey).unwrap();
+        assert_eq!(rot.kind, RotateKind::Rekey);
+        assert!(!rot.finishing);
+        assert!(!rot.interrupted);
+        assert!(rot.new_lock_password);
+        assert_eq!(rot.rows.len(), 2);
+
+        // Wrong secret hits auth_failed and leaves plan ready to retry.
+        let wrong =
+            key_change_open(&r.shell, rot.plan.op_id, SecretString::new("not-it")).unwrap_err();
+        assert_eq!(wrong.to_ui().code.as_deref(), Some(errors::AUTH_FAILED));
+
+        // Valid secret opens and yields NewLockPassword.
+        let q1 = key_change_open(&r.shell, rot.plan.op_id, SecretString::new(PASSWORD))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(q1, RotateQuestionView::NewLockPassword));
+
+        // Empty new password returns Again(Refused).
+        let bad_pw = key_change_answer(&r.shell, rot.plan.op_id, SecretString::new("")).unwrap();
+        assert!(matches!(
+            bad_pw,
+            RotateAnswered::Again {
+                why: RotateAgain::Refused { .. }
+            }
+        ));
+
+        let next_pw = "second long lock password";
+        let taken_pw =
+            key_change_answer(&r.shell, rot.plan.op_id, SecretString::new(next_pw)).unwrap();
+        let RotateAnswered::Taken {
+            next: Some(RotateQuestionView::KeepRecoveryKey { .. }),
+            ..
+        } = taken_pw
+        else {
+            panic!("expected KeepRecoveryKey, got {taken_pw:?}");
+        };
+
+        // Empty answer at KeepRecoveryKey requests a NewRecoveryKey.
+        let taken_empty =
+            key_change_answer(&r.shell, rot.plan.op_id, SecretString::new("")).unwrap();
+        let RotateAnswered::Taken {
+            next: Some(RotateQuestionView::NewRecoveryKey { new_key }),
+            ..
+        } = taken_empty
+        else {
+            panic!("expected NewRecoveryKey, got {taken_empty:?}");
+        };
+
+        // O12: confirm fails before recovery_key_saved, Copy sets board, saved clears board and
+        // refuses second copy.
+        assert!(key_change_answer(
+            &r.shell,
+            rot.plan.op_id,
+            SecretString::new(new_key.recovery_key.clone()),
+        )
+        .is_err());
+        copy_recovery_key(&r.shell, rot.plan.op_id).unwrap();
+        assert_eq!(
+            board.lock().unwrap().as_deref(),
+            Some(new_key.recovery_key.as_str())
+        );
+        recovery_key_saved(&r.shell, rot.plan.op_id).unwrap();
+        assert_eq!(*board.lock().unwrap(), None);
+        assert!(copy_recovery_key(&r.shell, rot.plan.op_id).is_err());
+
+        let confirmed = key_change_answer(
+            &r.shell,
+            rot.plan.op_id,
+            SecretString::new(new_key.recovery_key.clone()),
+        )
+        .unwrap();
+        assert!(matches!(
+            confirmed,
+            RotateAnswered::Taken { next: None, .. }
+        ));
+
+        let done = completed(run(&r.shell, &rot.plan, None));
+        let new_vid = apprafter_core::secrets::vault_id_on_disk(r.shell.context.config_root())
+            .unwrap()
+            .unwrap();
+        assert_ne!(new_vid, old_vid);
+        assert_eq!(done["vaultId"], serde_json::json!(new_vid.to_string()));
+        assert!(r.shell.vault.holds(&store_id));
+
+        // B35 epoch rule: if the key goes (lock hook moves epoch) between plan and execute,
+        // execute still rotates the vault on disk but does NOT hold the new vault key.
+        let rot2 = plan_key_change(&r.shell, RotateKind::Recovery).unwrap();
+        let RotateQuestionView::NewRecoveryKey { new_key: nk2 } =
+            key_change_open(&r.shell, rot2.plan.op_id, SecretString::new(next_pw))
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected NewRecoveryKey on Recovery rotation");
+        };
+        recovery_key_saved(&r.shell, rot2.plan.op_id).unwrap();
+        assert!(matches!(
+            key_change_answer(
+                &r.shell,
+                rot2.plan.op_id,
+                SecretString::new(nk2.recovery_key),
+            )
+            .unwrap(),
+            RotateAnswered::Taken { next: None, .. }
+        ));
+        assert!(r.shell.vault.drop_key());
+        let sink2 = Arc::new(Recorder::default());
+        r.shell.execute_with(rot2.plan.op_id, sink2, None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while r.shell.ops.has_running() {
+            assert!(Instant::now() < deadline, "rot2 did not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let summary2 = r
+            .shell
+            .ops
+            .list()
+            .into_iter()
+            .find(|s| s.op_id == rot2.plan.op_id)
+            .expect("rot2 summary");
+        assert_eq!(summary2.state, apprafter_desktop_ipc::OpState::Finished);
+        let after_vid = apprafter_core::secrets::vault_id_on_disk(r.shell.context.config_root())
+            .unwrap()
+            .unwrap();
+        assert_ne!(after_vid, new_vid);
+        assert!(
+            !r.shell.vault.holds(&store_id),
+            "B35: key must not stay held when epoch moved before rotation finished"
+        );
+        assert!(r.shell.lock.is_locked());
+    }
+
+    #[test]
+    fn key_change_finish_routes_rotating_store_and_finishes() {
+        let r = rig();
+        let on = plan_lock_on(
+            &r.shell,
+            LockOnWayArg::LockPassword,
+            SecretString::new(PASSWORD),
+            None,
+        )
+        .unwrap();
+        recovery_key_saved(&r.shell, on.plan.op_id).unwrap();
+        confirm_recovery_key(
+            &r.shell,
+            on.plan.op_id,
+            SecretString::new(on.recovery_key.clone()),
+        )
+        .unwrap();
+        completed(run(&r.shell, &on.plan, None));
+
+        let root = r.shell.context.config_root();
+        let vid = apprafter_core::secrets::vault_id_on_disk(root)
+            .unwrap()
+            .unwrap();
+        let store_file = root.join(apprafter_core::secrets::STORE_FILE);
+        let text = std::fs::read_to_string(&store_file).unwrap();
+        let rotating_yaml = format!(
+            "{}rotating_to: {vid}\nhello_drop: []\n",
+            text.replace("secrets: locked", "secrets: rotating")
+        );
+        std::fs::write(&store_file, rotating_yaml).unwrap();
+
+        let fin = plan_key_change(&r.shell, RotateKind::Rekey).unwrap();
+        assert!(fin.finishing);
+        assert!(fin.interrupted);
+        assert!(
+            key_change_open(&r.shell, fin.plan.op_id, SecretString::new(PASSWORD))
+                .unwrap()
+                .is_none()
+        );
+        let done = completed(run(&r.shell, &fin.plan, None));
+        assert_eq!(done["what"], "finished");
+        let after = apprafter_core::secrets::read_store_file(root)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.secrets, SecretsMode::Locked);
+        let store_id = after.id.unwrap();
+        assert!(r.shell.vault.holds(&store_id));
     }
 }

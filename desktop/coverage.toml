@@ -159,23 +159,23 @@ action = "lock.protect"
 slice = "D.4a"
 
 [leaf."lock recovery"]
-status = "planned"
+action = "lock.recovery"
 slice = "D.4b"
 
 [leaf."lock rekey"]
-status = "planned"
+action = "lock.rekey"
 slice = "D.4b"
 
 [leaf."lock slot add"]
-status = "planned"
+action = "lock.slot.add"
 slice = "D.4b"
 
 [leaf."lock slot list"]
-status = "planned"
+action = "lock.slot.list"
 slice = "D.4b"
 
 [leaf."lock slot remove"]
-status = "planned"
+action = "lock.slot.remove"
 slice = "D.4b"
 
 [leaf."lock status"]

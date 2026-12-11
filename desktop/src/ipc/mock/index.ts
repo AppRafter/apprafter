@@ -44,6 +44,7 @@ import type { UiError } from '../generated/UiError';
 import type { UnavailableReason } from '../generated/UnavailableReason';
 import { type Cases, cancelAllReads, d5Handlers, mockD5, PROD_EU_CASES } from './d5';
 import { flowHandlers, MOCK_TOOLCHAIN_FOUND } from './flows';
+import { mockKeyChange } from './keyChange';
 import { lifecycleHandlers } from './lifecycle';
 import { mockLock } from './lock';
 import { createMockOps, type Handler, type MockOps } from './ops';
@@ -83,6 +84,8 @@ export interface MockOptions {
   readonly tools?: MockTools;
   /** Where the target store keeps its secrets: files by default. */
   readonly secrets?: SecretsMode;
+  /** `running`: a key change of the rotating store runs in another AppRafter process. */
+  readonly rotation?: 'running';
   /** `lost`: the store is locked and its vault is gone (O8; F20), whatever `secrets` says. */
   readonly vault?: 'lost';
   /**
@@ -154,7 +157,8 @@ export function mockOptionsFromUrl(search: string): MockOptions {
   const auth = pick('auth', AUTHS);
   const session = pick('session', SESSIONS);
   const tools = pick('tools', TOOLS);
-  const secrets = pick('secrets', ['files', 'locking', 'locked', 'unlocking'] as const);
+  const secrets = pick('secrets', ['files', 'locking', 'locked', 'unlocking', 'rotating'] as const);
+  const rotation = pick('rotation', ['running'] as const);
   const vault = pick('vault', ['lost'] as const);
   const holds = params.get('holdReads');
   const holdReads =
@@ -189,6 +193,7 @@ export function mockOptionsFromUrl(search: string): MockOptions {
     ...(session && { session }),
     ...(tools && { tools }),
     ...(secrets && { secrets }),
+    ...(rotation && { rotation }),
     ...(vault && { vault }),
     ...(holdReads && { holdReads }),
     ...(opDelayMs !== undefined && { opDelayMs }),
@@ -525,9 +530,18 @@ export function installMockIpc(options: MockOptions = {}): void {
     options.secrets ?? 'files',
     () => namesIn(store),
     options.vault === 'lost',
+    options.rotation === 'running',
   );
   // Rust's gate for the store's secret: one back-off with the PAM field's, no PAM words.
   const verifyStoreSecret = verifyWith(lockStore.opens, []);
+  const keyChangeStore = mockKeyChange({
+    engine,
+    mode: lockStore.mode,
+    setMode: lockStore.setMode,
+    rotationRunning: lockStore.rotationRunning,
+    slots: lockStore.slots,
+    verifyStoreSecret,
+  });
   // As Rust's re-read: the lock follows the store first, then the page is told it changed.
   currentTerminalLock = async () => {
     lockStore.lockFromTerminal();
@@ -676,6 +690,21 @@ export function installMockIpc(options: MockOptions = {}): void {
     theme_apply: () => null,
     ...d3,
     ...lockStore.handlers,
+    ...keyChangeStore.handlers,
+    copy_recovery_key: (args) => {
+      const opId = (args as { opId?: number } | undefined)?.opId ?? -1;
+      const fn = keyChangeStore.owns(opId)
+        ? keyChangeStore.handlers.copy_recovery_key
+        : lockStore.handlers.copy_recovery_key;
+      return fn?.(args);
+    },
+    op_recovery_key_saved: (args) => {
+      const opId = (args as { opId?: number } | undefined)?.opId ?? -1;
+      const fn = keyChangeStore.owns(opId)
+        ? keyChangeStore.handlers.op_recovery_key_saved
+        : lockStore.handlers.op_recovery_key_saved;
+      return fn?.(args);
+    },
     // The D.5 commands (WI-813): live reads, node status, notifier and inbox — each
     // from in-memory state, cancellable and stateful where Rust is. The held-IPC
     // harness (WI-816) may keep the named kinds for its own settle.
