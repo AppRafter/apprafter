@@ -372,6 +372,15 @@ mod tests {
         let origin_port = origin.local_addr().expect("local addr").port();
         let server = thread::spawn(move || {
             let (mut sock, _) = origin.accept().expect("accept");
+            let mut head = String::new();
+            let mut buf = [0u8; 1024];
+            while !head.contains("\r\n\r\n") {
+                let n = match sock.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                head.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
             let reply = format!(
                 "HTTP/1.1 302 Found\r\n\
                  Location: http://127.0.0.1:{elsewhere_port}/login\r\n\

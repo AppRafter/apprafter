@@ -675,7 +675,11 @@ mod tests {
         let bin_dir = dir.path().join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
         for tool in ["kubectl", "helm", "ssh"] {
-            let p = bin_dir.join(tool);
+            let p = if cfg!(windows) {
+                bin_dir.join(format!("{tool}.exe"))
+            } else {
+                bin_dir.join(tool)
+            };
             std::fs::write(&p, "#!/bin/sh\necho ok\n").unwrap();
             #[cfg(unix)]
             {

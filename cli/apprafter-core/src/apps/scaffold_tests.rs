@@ -445,6 +445,7 @@ fn generate_keeps_a_gitignore_that_already_lists_the_line() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn generate_never_follows_a_symlinked_gitignore() {
     let dir = fresh_project();
@@ -608,6 +609,7 @@ fn generate_appends_only_the_required_suffix() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn generate_refuses_a_project_directory_replaced_across_consent() {
     // The reviewed folder is DELETED and a fresh directory is
@@ -1904,6 +1906,7 @@ fn standalone_generate_refuses_a_changed_legacy_tree_before_any_write() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn standalone_generate_refuses_a_project_directory_replaced_across_consent() {
     // The reviewed folder is deleted and a stand-in created at the

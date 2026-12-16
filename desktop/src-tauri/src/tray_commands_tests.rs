@@ -865,7 +865,16 @@ fn an_ack_panic_settles_the_reply_detached_and_the_executor_never_respawns() {
     assert_eq!(rig.tray_info().close_notice, None);
 
     // The executor is dead and never respawns: the ask reports NotRunning
-    // and a later reply is the not-active refusal, not a hang.
+    // and a later reply is the not-active refusal, not a hang. The waiter
+    // settles just before the executor unwind completes, so wait briefly
+    // for the coordinator handle to observe the dead executor.
+    within("the executor stops after the acknowledgement panic", || {
+        rig.coordinator
+            .as_ref()
+            .expect("the bound coordinator")
+            .ask()
+            == AskReceipt::NotRunning
+    });
     assert_eq!(
         rig.coordinator
             .as_ref()

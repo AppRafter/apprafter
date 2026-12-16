@@ -570,18 +570,21 @@ fn settings_save_asks_a_failed_save_does_not() {
     );
     // A failed save: the settings dir goes read-only, the save errs, and no
     // ask is enqueued (no new tap output within the bounded probe).
-    let dir = r._dir.path().to_path_buf();
-    let mut perms = std::fs::metadata(&dir).unwrap().permissions();
-    use std::os::unix::fs::PermissionsExt;
-    perms.set_mode(0o555);
-    std::fs::set_permissions(&dir, perms.clone()).expect("read-only dir");
-    let failed = r.shell.set_settings(Settings::default());
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&dir, perms).expect("restore the rig dir");
-    assert!(failed.is_err(), "the unwritable store refused the save");
-    let deadline = Instant::now() + Duration::from_millis(200);
-    while rx.try_recv().is_ok() {
-        assert!(Instant::now() < deadline, "a failed save enqueued an ask");
+    #[cfg(unix)]
+    {
+        let dir = r._dir.path().to_path_buf();
+        let mut perms = std::fs::metadata(&dir).unwrap().permissions();
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o555);
+        std::fs::set_permissions(&dir, perms.clone()).expect("read-only dir");
+        let failed = r.shell.set_settings(Settings::default());
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&dir, perms).expect("restore the rig dir");
+        assert!(failed.is_err(), "the unwritable store refused the save");
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while rx.try_recv().is_ok() {
+            assert!(Instant::now() < deadline, "a failed save enqueued an ask");
+        }
     }
 }
 

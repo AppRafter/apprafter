@@ -44,18 +44,25 @@ pub mod native_runtime_paths;
 #[path = "../../src-tauri/src/native_runtime_privacy.rs"]
 pub mod native_runtime_privacy;
 
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 
 use apprafter_core::context::Context;
+#[cfg(unix)]
 use cli_core::kubectl_cache::validate_existing_marker;
+#[cfg(unix)]
 use cli_core::owner_only::pretend;
 
+#[cfg(unix)]
 use native_kube_cache_retirement::{Retirement, RetirementStop};
 use native_runtime_paths::{
-    app_runtime_child, choose_runtime, kube_cache_path, prepare_no_cache_startup,
-    prepare_runtime_chain, ChosenRuntime, RuntimeSource, StartupPrep, StartupStop,
-    APP_RUNTIME_CHILD,
+    app_runtime_child, choose_runtime, kube_cache_path, RuntimeSource, APP_RUNTIME_CHILD,
+};
+#[cfg(unix)]
+use native_runtime_paths::{
+    prepare_no_cache_startup, prepare_runtime_chain, ChosenRuntime, StartupPrep, StartupStop,
 };
 
 /// The configured identifier, before an override's suffix (tauri.conf.json5's).
@@ -65,6 +72,7 @@ const BASE_IDENTIFIER: &str = "dev.apprafter.desktop";
 /// selector output (`chosen`), its base, runtime dir and legacy cache path, and the
 /// app's local data dir the known fallback hangs from. `base` and `local` exist at the
 /// normal `0755` parent shape; everything below them is missing.
+#[cfg(unix)]
 struct Fixture {
     _root: tempfile::TempDir,
     chosen: ChosenRuntime,
@@ -78,6 +86,7 @@ struct Fixture {
 /// The session selector's output: `base` is the session runtime dir, the app child and
 /// the run dir under it missing; the local data dir (the known fallback's base) exists
 /// beside it, empty.
+#[cfg(unix)]
 fn session_fixture() -> Fixture {
     let root = tempfile::tempdir().unwrap();
     let base = root.path().join("run");
@@ -105,6 +114,7 @@ fn session_fixture() -> Fixture {
 
 /// The local-data selector's output: `base` is the app's existing local data dir, the
 /// run dir under it missing; the known fallback is the SAME path as the current cache.
+#[cfg(unix)]
 fn local_fixture() -> Fixture {
     let root = tempfile::tempdir().unwrap();
     let base = root.path().join("local-data");
@@ -131,6 +141,7 @@ fn local_fixture() -> Fixture {
 
 /// A normal `0755` parent: this account's, writable by no one else — whatever the
 /// process umask would have made of it.
+#[cfg(unix)]
 fn normal_parent_dir(path: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
     fs::create_dir(path).unwrap();
@@ -145,6 +156,7 @@ fn mode(path: &std::path::Path) -> u32 {
 }
 
 /// `PrivacyStop` carries an `io::Error` (no derived `Debug`): its own words for panics.
+#[cfg(unix)]
 fn chain_stop(stop: native_runtime_privacy::PrivacyStop) -> String {
     match stop {
         native_runtime_privacy::PrivacyStop::Refused(r) => format!("refused {r:?}"),
@@ -163,12 +175,14 @@ fn private_dir(path: &std::path::Path) {
 
 /// An owned context whose config root is its own temp dir: the marker's snapshot sits
 /// under `<config root>/run/kubectl-no-cache`, under no runtime, local-data dir or home.
+#[cfg(unix)]
 struct OwnedContext {
     _config: tempfile::TempDir,
     context: Context,
     marker: PathBuf,
 }
 
+#[cfg(unix)]
 fn owned_context() -> OwnedContext {
     let config = tempfile::tempdir().unwrap();
     let context = Context::for_desktop(config.path().join("config"), "http://127.0.0.1:1");
@@ -185,6 +199,7 @@ fn owned_context() -> OwnedContext {
 }
 
 /// The marker file's honest shape: an existing, empty, ordinary, strictly valid file.
+#[cfg(unix)]
 fn assert_retained_marker(path: &Path) {
     let metadata = fs::metadata(path).unwrap();
     assert!(metadata.is_file(), "{path:?} must stay an ordinary file");
@@ -722,6 +737,7 @@ fn a_refused_runtime_chain_aborts_before_any_retirement_or_marker() {
     assert!(!fallback_of(&local).exists());
 }
 
+#[cfg(unix)]
 fn fallback_of(local: &Path) -> PathBuf {
     local.join("run").join("kube-cache")
 }

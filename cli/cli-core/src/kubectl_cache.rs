@@ -625,6 +625,15 @@ pub fn prepare_marker(location: &MarkerLocation) -> Result<PreparedMarker, Marke
         // Another creator won the race: whatever appeared must still validate. It is never
         // removed or replaced.
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        // On Windows, `CreateFileW(..., CREATE_NEW, ...)` returns `ERROR_ACCESS_DENIED`
+        // (`PermissionDenied`) rather than `ERROR_FILE_EXISTS` when a directory already
+        // stands at `path`. Fall through to `validate_existing_marker` when an entry
+        // already exists there so it refuses with its typed `MarkerProblem` (such as
+        // `Directory`), without hiding real unwritable-parent errors.
+        #[cfg(windows)]
+        Err(e)
+            if e.kind() == io::ErrorKind::PermissionDenied
+                && std::fs::symlink_metadata(&path).is_ok() => {}
         Err(source) => return Err(MarkerPrepareError::CreateMarker { path, source }),
     }
     match validate_existing_marker(&path) {

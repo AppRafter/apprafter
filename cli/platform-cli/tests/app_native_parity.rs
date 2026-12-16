@@ -338,29 +338,26 @@ fn validation_failed_message(bundle: &Path) -> String {
     format!("manifest {} failed validation (1 error).", bundle.display())
 }
 
-/// The spelling the child's `std::env::current_dir()` returns for `dir`: getcwd
+/// The spelling the child's `std::env::current_dir()` returns for `dir`: on Unix, getcwd
 /// resolves symlinked ancestors exactly as `canonicalize` does (macOS `/tmp` →
-/// `/private/tmp`), so on Unix the canonical form IS the child's spelling. Windows
-/// alone differs in prefix, not shape: `canonicalize` hands back the verbatim form
-/// (`\\?\C:\…`) while `current_dir` returns the plain DOS spelling, so the prefix is
-/// dropped. That prefix rule is the only line in this file that is Windows-only
-/// analysis; every other behaviour here is exercised by the Linux run.
+/// `/private/tmp`). On Windows, `CreateProcessW` / `GetCurrentDirectoryW` normalizes
+/// separators like `GetFullPathNameW` (`std::path::absolute`) without expanding 8.3 short
+/// names such as `%TEMP%`'s `RUNNER~1` (unlike `canonicalize`, which calls
+/// `GetFinalPathNameByHandleW` and expands them).
 fn child_cwd_spelling(dir: &Path) -> String {
-    let canonical = dir.canonicalize().expect("fixture dir exists");
     #[cfg(windows)]
     {
-        let canonical = canonical.to_string_lossy().into_owned();
-        if let Some(unc) = canonical.strip_prefix(r"\\?\UNC\") {
-            format!(r"\\{unc}")
-        } else if let Some(dos) = canonical.strip_prefix(r"\\?\") {
-            dos.to_string()
-        } else {
-            canonical
-        }
+        std::path::absolute(dir)
+            .expect("fixture dir exists")
+            .to_string_lossy()
+            .into_owned()
     }
     #[cfg(not(windows))]
     {
-        canonical.to_string_lossy().into_owned()
+        dir.canonicalize()
+            .expect("fixture dir exists")
+            .to_string_lossy()
+            .into_owned()
     }
 }
 

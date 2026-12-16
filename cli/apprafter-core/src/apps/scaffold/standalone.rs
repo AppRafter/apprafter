@@ -1263,7 +1263,10 @@ fn entry_stands_as_reviewed(
     project: &Path,
     entry: &LegacyModuleEntryHeld,
 ) -> Result<PathBuf, String> {
-    let path = project.join(&entry.path);
+    let path = entry
+        .path
+        .split('/')
+        .fold(project.to_path_buf(), |acc, part| acc.join(part));
     let md = match std::fs::symlink_metadata(&path) {
         Ok(md) => md,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

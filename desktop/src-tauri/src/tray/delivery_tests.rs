@@ -1470,6 +1470,10 @@ fn capability_unknown_at_admission_close_before_hook_done() {
     dropper
         .join()
         .expect("the drop returned after its terminal completed");
+    wait_until(
+        || wake.terminal_state() == TerminalState::Done,
+        "the terminal completed",
+    );
     assert_eq!(seam.stops.get(), 1);
     assert_eq!(wake.terminal_state(), TerminalState::Done);
     assert_eq!(

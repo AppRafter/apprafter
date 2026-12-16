@@ -759,7 +759,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let ssh = bin.join("ssh");
+        let ssh = if cfg!(windows) {
+            bin.join("ssh.exe")
+        } else {
+            bin.join("ssh")
+        };
         std::fs::write(&ssh, "#!/bin/sh\necho ok\n").unwrap();
         #[cfg(unix)]
         {

@@ -2483,12 +2483,19 @@ fn d5_notifier_freshness_a_disabled_target_is_absent_from_the_fresh_set() {
     );
     crate::read_commands::notifier_set_target(&world.shell, TARGET.into(), true)
         .expect("the durable write");
-    let _ = await_info("the ON verdict", &world.runtime, |info| {
-        matches!(info.state, NotifierState::Running)
-            && info
+    // Toggle acceptance merges `enabled: true` into `info` immediately and wakes
+    // the scheduler for catch-up; wait for the atomic snapshot to reflect the
+    // re-enabled row's fresh observation (in case the OFF cycle already cleared
+    // `freshness` before re-enabling).
+    await_condition("the re-enabled row's observation lands fresh", || {
+        let snap = snap_at(&world.runtime, stamp.saturating_add(31_000));
+        matches!(snap.info.state, NotifierState::Running)
+            && snap
+                .info
                 .targets
                 .iter()
                 .any(|row| row.target == TARGET && row.enabled)
+            && snap.fresh_targets.contains(TARGET)
     });
     assert!(
         snap_at(&world.runtime, stamp.saturating_add(31_000))
