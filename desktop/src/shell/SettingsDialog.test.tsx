@@ -512,7 +512,7 @@ describe('SettingsDialog', () => {
     const { user } = await open();
     await user.click(screen.getByRole('button', { name: 'Lock' }));
     expect(calls.map((c) => c.cmd)).toContain('lock_now');
-    expect(screen.getByText('AppRafter Desktop 0.1.0 · core 0.2.80')).toBeDefined();
+    expect(screen.getByText('AppRafter Desktop 0.2.0 · core 0.2.80')).toBeDefined();
     await user.click(screen.getByRole('button', { name: 'Docs' }));
     expect(calls.find((c) => c.cmd === 'plugin:opener|open_url')?.args.url).toBe(
       'https://docs.apprafter.dev',

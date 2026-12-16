@@ -44,17 +44,22 @@ authoritative per-version record) and in
   current version MUST have a compatibility entry, caught at
   edit time before any CI runs.
 
-## 0.2.82 — operator rebuilt with rustls 0.23.46
+## 0.2.82 — component status discovery and dependency security rebuild
 
 Classification **`safe`**. Operator + admission-webhook charts
-v0.2.53 → v0.2.54. No CLI release is needed for it, and the
-cue-cmp and backup-runner pins do not move.
+v0.2.53 → v0.2.54. Paired with CLI v0.2.80 (required for `apprafter
+platform status` to display `status.components` and preserve overrides on
+unfreeze). The cue-cmp (`v0.1.29`) and backup-runner (`v0.2.77`) pins do
+not move.
 
-**What this release does.** The operator and the admission
-webhook are rebuilt with rustls 0.23.46 for RUSTSEC-2026-0346,
--0347, -0348 and -0349. The operator source, its CRDs, RBAC and
-templates are those of v0.2.53; rustls (0.23.45 → 0.23.46) is the
-only Rust dependency that moves.
+**What this release does.** `PlatformController` now populates
+`PlatformStack.status.components` from Argo CD component Applications and
+preserves sibling `spec.overrides.<component>` fields when unfreezing a pin.
+The operator and admission webhook are also rebuilt with `rustls 0.23.46`
+(RUSTSEC-2026-0346, -0347, -0348, -0349), `rustls-webpki 0.103.16`, and
+dependency security/bugfix patches (`ctutils`, `form_urlencoded`,
+`kube* 4.2.1`, `pin-project-lite`, `serde*`, `serde_json`, `tokio`). No CRD,
+RBAC, template, or chart-value shape changes.
 
 **Which advisories apply.** RUSTSEC-2026-0349 does: the operator's
 TLS clients keep rustls' default session store, which recorded the

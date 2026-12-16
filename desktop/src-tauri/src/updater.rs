@@ -266,8 +266,8 @@ mod tests {
 
     #[test]
     fn disabled_helpers_return_safe_non_available_answers() {
-        let check = disabled_check("0.1.0");
-        assert_eq!(check.current_version, "0.1.0");
+        let check = disabled_check("0.2.0");
+        assert_eq!(check.current_version, "0.2.0");
         assert!(!check.available);
         assert!(!check.can_auto_install);
         assert!(check.message.is_some());

@@ -38,7 +38,7 @@ describe('SettingsDialog Updates row', () => {
   beforeEach(() => {
     calls = [];
     checkResult = {
-      currentVersion: '0.1.0',
+      currentVersion: '0.2.0',
       available: false,
       latestVersion: null,
       publishedAt: null,
@@ -47,7 +47,7 @@ describe('SettingsDialog Updates row', () => {
       message: 'You are running the latest version.',
     };
     installResult = {
-      installedVersion: '0.1.1',
+      installedVersion: '0.2.1',
       relaunching: true,
     };
     mockIPC((cmd, args) => {
@@ -88,9 +88,9 @@ describe('SettingsDialog Updates row', () => {
 
   test('installs and restarts when an auto-installable update is available', async () => {
     checkResult = {
-      currentVersion: '0.1.0',
+      currentVersion: '0.2.0',
       available: true,
-      latestVersion: '0.1.1',
+      latestVersion: '0.2.1',
       publishedAt: '2026-12-17T00:00:00Z',
       notes: 'Fixes',
       canAutoInstall: true,
@@ -100,13 +100,13 @@ describe('SettingsDialog Updates row', () => {
     await user.click(screen.getByRole('button', { name: 'Check for updates' }));
     const installButton = await screen.findByRole('button', { name: 'Install & restart' });
     await user.click(installButton);
-    await screen.findByText('Updated to 0.1.1. Restarting…');
+    await screen.findByText('Updated to 0.2.1. Restarting…');
     const installCall = calls.find((c) => c.cmd === 'update_install');
     expect(installCall).toEqual({
       cmd: 'update_install',
       args: {
         args: {
-          expectedVersion: '0.1.1',
+          expectedVersion: '0.2.1',
           relaunch: true,
         },
       },
@@ -115,9 +115,9 @@ describe('SettingsDialog Updates row', () => {
 
   test('offers manual download page without auto-install button on .deb/.rpm installs', async () => {
     checkResult = {
-      currentVersion: '0.1.0',
+      currentVersion: '0.2.0',
       available: true,
-      latestVersion: '0.1.1',
+      latestVersion: '0.2.1',
       publishedAt: null,
       notes: null,
       canAutoInstall: false,

@@ -28,7 +28,7 @@ import { Shell } from './Shell';
 
 const INFO: AppInfo = {
   os: 'windows',
-  desktopVersion: '0.1.0',
+  desktopVersion: '0.2.0',
   coreVersion: '0.2.80',
   secrets: {
     mode: 'files',

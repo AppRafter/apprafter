@@ -785,7 +785,7 @@ export function installMockIpc(options: MockOptions = {}): void {
     notice_permission_request: () => ({ asked: false, state: 'unsupported' }),
     notice_permission_introduction_take: () => ({ showIntroduction: false }),
     update_check: () => ({
-      currentVersion: '0.1.0',
+      currentVersion: '0.2.0',
       available: false,
       latestVersion: null,
       publishedAt: null,

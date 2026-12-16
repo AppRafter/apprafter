@@ -8160,18 +8160,18 @@ D.4b — слоты ОС, управление слотами, смена клю
 
 ---
 
-### D.13 — Релиз desktop 0.1.0
+### D.13 — Релиз desktop 0.2.0
 
 > 🏁 SR: трек D
 
 - [ ] `release-desktop.yml` (тег `desktop/v*` создаёт workflow), матрица deb / rpm / AppImage +
-      universal dmg + MSI / NSIS, подпись и нотаризация, cosign, апдейтер (`--latest=false` не перебивает `/releases/latest`) — workflow, `check-desktop-release-binary.sh` и `no_new_privs` PAM guard добавлены (`WI-1213`); все 96/96 видимых CLI-веток уже покрыты в `desktop/coverage.toml` (0 `planned`), однако привилегированный прогон `scripts/test-osauth-linux.sh`, секреты подписи Apple/Windows, ключ апдейтера, 3-OS release walk и публикация `desktop/v0.1.0` **ожидают** шагов со стороны владельца.
+      universal dmg + MSI / NSIS, подпись и нотаризация, cosign, апдейтер (`--latest=false` не перебивает `/releases/latest`) — workflow, `check-desktop-release-binary.sh` и `no_new_privs` PAM guard добавлены (`WI-1213`); все 96/96 видимых CLI-веток уже покрыты в `desktop/coverage.toml` (0 `planned`), однако привилегированный прогон `scripts/test-osauth-linux.sh`, секреты подписи Apple/Windows, ключ апдейтера, 3-OS release walk и публикация `desktop/v0.2.0` **ожидают** шагов со стороны владельца.
 - [x] Окно релизов: `version_check.rs`, `install.sh`, `Download.astro`, `channel_latest.rs`
       перестают зависеть от окна последних N релизов; smoke-тесты лендинга (`WI-1212`, `3596dd3a`).
 - [x] `check-desktop-version-bump.sh` (warn-only до первого релиза), поток в `CHANGELOG.md`
       (преамбула) и `CONTRIBUTING.md`, гайды (`desktop-app.md`, `desktop-and-core.md`), строки `docs/status.md` (`WI-1213` / `WI-1214`).
 
-**Acceptance:** `desktop/v0.1.0` опубликован, артефакты подписаны; в гейте покрытия ноль
+**Acceptance:** `desktop/v0.2.0` опубликован, артефакты подписаны; в гейте покрытия ноль
 `planned`; walk на трёх ОС зелёный; баннер обновления CLI и `install.sh` не ломаются.
 **Зависит от:** D.12, D.4. **Размер:** M–L. **Предусловие от владельца:** сертификаты подписи
 Apple / Windows и ключ апдейтера.
@@ -8184,15 +8184,15 @@ Apple / Windows и ключ апдейтера.
 > `lefthook.yml`; `scripts/check-desktop-release-binary.sh`; lock-gated `tauri-plugin-updater`
 > (`desktop-latest/latest.json` + Minisign-ключ + `Settings -> About -> Updates`); 3-OS
 > `.github/workflows/release-desktop.yml` (включая неподписанные сборки macOS/Windows, разделение
-> `.cosign.sig`/`.cosign.pem` и `latest.json`); `CHANGELOG.md` `desktop 0.1.0`, лендинг
+> `.cosign.sig`/`.cosign.pem` и `latest.json`); `CHANGELOG.md` `desktop 0.2.0`, лендинг
 > `Download.astro` для Desktop и гайды (`desktop-app.md`, `desktop-and-core.md`, `docs/status.md`).
 > Привилегированный контейнерный прогон `nix develop .#desktop --command env PODMAN='sudo podman' bash scripts/test-osauth-linux.sh`
 > пройден на Debian 13 (`pkaction 126`, `D-Bus 1.16.6`, `libpam 1.7.0-5`): **29/29 кейсов зелёные**;
 > все 96/96 видимых CLI-веток покрыты в `desktop/coverage.toml` (`planned` = 0).
-> **До публикации `desktop/v0.1.0` остаётся:** 1) прогнать `release-desktop.yml` dry-run и влить
-> изменения в `master` для выпуска `desktop/v0.1.0` и `desktop-latest`; 2) выполнить живую
+> **До публикации `desktop/v0.2.0` остаётся:** 1) прогнать `release-desktop.yml` dry-run и влить
+> изменения в `master` для выпуска `desktop/v0.2.0` и `desktop-latest`; 2) выполнить живую
 > проверку установщиков на Linux/macOS/Windows; 3) включить `check-desktop-version-bump.sh`
-> в `version-guards` в `.github/workflows/lint.yml` первым коммитом после выхода `desktop/v0.1.0`.
+> в `version-guards` в `.github/workflows/lint.yml` первым коммитом после выхода `desktop/v0.2.0`.
 
 ---
 

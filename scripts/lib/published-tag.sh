@@ -47,7 +47,7 @@
 # A brand-new tag series (no tag of it published yet) is undecided by this
 # rule, deliberately; its first release has to be published before its guard
 # can pass in CI. Every shipped series in this repository has published tags;
-# `desktop/v*` joins strict CI `version-guards` after `desktop/v0.1.0` ships.
+# `desktop/v*` joins strict CI `version-guards` after `desktop/v0.2.0` ships.
 #
 # ## Usage
 #

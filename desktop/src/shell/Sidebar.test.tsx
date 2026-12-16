@@ -12,7 +12,7 @@ import { Sidebar, type SidebarProps } from './Sidebar';
 
 const INFO: AppInfo = {
   os: 'linux',
-  desktopVersion: '0.1.0',
+  desktopVersion: '0.2.0',
   coreVersion: '0.2.80',
   secrets: {
     mode: 'files',
@@ -179,7 +179,7 @@ describe('Sidebar', () => {
       'https://apprafter.dev',
       'https://docs.apprafter.dev',
     ]);
-    expect(screen.getByText('v0.1.0')).toBeDefined();
+    expect(screen.getByText('v0.2.0')).toBeDefined();
   });
 
   test('"N running" counts the running operations and opens a sheet that cancels them', async () => {

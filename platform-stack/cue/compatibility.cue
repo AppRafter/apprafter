@@ -1938,12 +1938,17 @@ compatibility: "0.2.82": {
 	change:          "safe"
 	operatorVersion: "v0.2.54"
 	notes: """
-		THE OPERATOR AND THE ADMISSION WEBHOOK ARE REBUILT WITH RUSTLS
-		0.23.46, for RUSTSEC-2026-0346, -0347, -0348 and -0349. Nothing else
-		changes: the operator source, its CRDs, RBAC and templates are those
-		of v0.2.53, and the one Rust dependency that moves is rustls, from
-		0.23.45. No chart value changes shape, and the backup runner and
-		cue-cmp pins stay where 0.2.81 left them.
+		OPERATOR v0.2.54 DISCOVERS CLUSTER COMPONENTS AND UPDATES DEPENDENCIES.
+		`PlatformController` now populates `PlatformStack.status.components`
+		from Argo CD component Applications and preserves sibling
+		`spec.overrides.<component>` fields when unfreezing a pin. The
+		operator and admission webhook also rebuild with `rustls 0.23.46`
+		(RUSTSEC-2026-0346, -0347, -0348, -0349), `rustls-webpki 0.103.16`,
+		and dependency security/bugfix patches (`ctutils`, `form_urlencoded`,
+		`kube* 4.2.1`, `pin-project-lite`, `serde*`, `serde_json`, `tokio`).
+		No CRD, RBAC, template, or chart-value shape changes; `argocd-cue-cmp`
+		(`v0.1.29`) and `apprafter-backup` (`v0.2.77`) pins stay where 0.2.81
+		left them.
 
 		WHAT AN UPGRADING CLUSTER SEES: the operator and the admission
 		webhook restart once onto v0.2.54. No application, Postgres,

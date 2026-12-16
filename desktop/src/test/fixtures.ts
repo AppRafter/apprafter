@@ -28,7 +28,7 @@ export function authInfo(more: Partial<AuthInfo> = {}): AuthInfo {
 export function appInfo(more: Partial<AppInfo> = {}): AppInfo {
   return {
     os: 'linux',
-    desktopVersion: '0.1.0',
+    desktopVersion: '0.2.0',
     coreVersion: '0.2.80',
     secrets: {
       mode: 'files',
