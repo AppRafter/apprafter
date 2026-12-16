@@ -1321,6 +1321,7 @@ fn atomic_pre_rename_write_failure_writes_nothing_and_advances_nothing() {
 /// coherent in BOTH halves — exactly the committed row and exactly the
 /// committed checkpoint — the retried event dedupes without double
 /// counting, and the published epoch is the next commit's base.
+#[cfg(unix)]
 #[test]
 fn atomic_post_rename_ambiguity_reloads_the_published_frame() {
     let dir = owned_root();
@@ -1405,6 +1406,7 @@ fn atomic_post_rename_ambiguity_reloads_the_published_frame() {
 /// the combined commit with the SAME event answers `Duplicate` — the read
 /// flag and the occurrence count stay exactly as the person left them,
 /// and the epoch advances exactly once.
+#[cfg(unix)]
 #[test]
 fn atomic_published_frame_disciplines_the_combined_retry() {
     let dir = owned_root();

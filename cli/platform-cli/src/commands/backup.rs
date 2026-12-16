@@ -13223,6 +13223,7 @@ mod tests {
     /// the marker the child's factory prepared on its owned root — and hands
     /// the child its marker path when this process IS the child. `None` in
     /// the parent: the work happened in the child.
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn scenario_marker(scenario: &str) -> Option<PathBuf> {
         match no_cache_scenario::scenario_scratch(scenario) {
             Some(scratch) => Some(no_cache_scenario::marker_path(&scratch)),
@@ -13241,6 +13242,7 @@ mod tests {
     /// refusal: the parent runs the child and asserts nothing about the
     /// marker (the child's own assertions cover the refused entry it
     /// planted), the child still gets its marker path to plant at.
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn scenario_refusal(scenario: &str) -> Option<PathBuf> {
         match no_cache_scenario::scenario_scratch(scenario) {
             Some(scratch) => Some(no_cache_scenario::marker_path(&scratch)),
@@ -13289,6 +13291,7 @@ mod tests {
             no_cache_scenario::wait_bounded(&mut owned, deadline).is_none(),
             "the blocked child exited on its own before the deadline"
         );
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let reaped = owned
             .kill_and_reap()
             .expect("the killed child is reaped: its exit status is observed");

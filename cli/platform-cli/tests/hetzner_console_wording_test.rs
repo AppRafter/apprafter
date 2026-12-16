@@ -32,6 +32,10 @@ const HISTORY: &[(&str, &str)] = &[
         "the frozen pre-ATM changelog archive: it records each change as it was written then",
     ),
     (
+        "CHANGELOG.md",
+        "the ATM-generated changelog: records historical entries as written and WI-454's migration note naming the old console address",
+    ),
+    (
         "plan.md",
         "the roadmap's history: a plan row is never rewritten to match what shipped",
     ),

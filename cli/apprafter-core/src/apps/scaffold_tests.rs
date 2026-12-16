@@ -1728,8 +1728,11 @@ fn standalone_generate_replace_refuses_a_same_length_edit_of_the_reviewed_manife
         fs::create_dir(dir.path().join("apprafter")).unwrap();
         fs::write(manifest_path(dir.path()), old).unwrap();
         let p = standalone_ready(dir.path(), StandaloneIntent::Replace, &rust_choices());
-        fs::remove_file(manifest_path(dir.path())).unwrap();
-        fs::write(manifest_path(dir.path()), old).unwrap();
+        // Write to a sibling path first and rename over so ext4 cannot reuse the
+        // freed inode before the replacement is created.
+        let tmp = dir.path().join("apprafter").join("Application.cue.new");
+        fs::write(&tmp, old).unwrap();
+        fs::rename(&tmp, manifest_path(dir.path())).unwrap();
         use std::os::unix::fs::MetadataExt;
         let now = fs::symlink_metadata(manifest_path(dir.path())).unwrap();
         let held = p.payload.replaces.as_ref().unwrap();

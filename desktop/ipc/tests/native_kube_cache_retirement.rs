@@ -536,7 +536,7 @@ fn every_unsafe_descendant_refuses_the_whole_preflight_without_any_delete() {
     });
     // A socket: a special entry, never an ordinary cache file.
     refuses_in_preflight(|f| {
-        let socket = f.legacy.join("http").join("round_tripper");
+        let socket = f.legacy.join("s");
         std::os::unix::net::UnixListener::bind(&socket).unwrap();
         (socket, EntryRefusal::SpecialFile)
     });

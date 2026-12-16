@@ -1430,6 +1430,7 @@ mod tests {
     /// binary re-executed `--exact`, with `APPRAFTER_CONFIG_DIR` at an owned
     /// absolute root — never the parent's environment, never a real default
     /// store. The parent asserts the marker the child's factory prepared.
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn scenario_marker(scenario: &str) -> Option<std::path::PathBuf> {
         use crate::commands::backup::no_cache_scenario;
         match no_cache_scenario::scenario_scratch(scenario) {
@@ -1448,6 +1449,7 @@ mod tests {
     /// Like [`scenario_marker`], for a scenario whose child ends in a typed
     /// refusal: the parent runs the child and asserts nothing about the
     /// marker (the child plants and checks the unsafe fixture itself).
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn scenario_refusal(scenario: &str) -> Option<std::path::PathBuf> {
         use crate::commands::backup::no_cache_scenario;
         match no_cache_scenario::scenario_scratch(scenario) {

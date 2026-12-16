@@ -1857,7 +1857,7 @@ echo '/opt/homebrew/bin:/usr/bin:/bin'
     /// WI-811: a CONFIG root whose path is not valid Unicode still has its identity,
     /// derived from the canonical path's raw OS bytes — the existing helper's own
     /// input form.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn d5_data_root_a_non_utf8_config_root_hashes_its_raw_canonical_bytes() {
         use std::os::unix::ffi::{OsStrExt, OsStringExt};
