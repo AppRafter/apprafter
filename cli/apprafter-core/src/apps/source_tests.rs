@@ -756,7 +756,9 @@ fn a_probe_without_git_is_the_missing_tool_answer_with_no_child() {
 #[test]
 fn only_the_validated_https_form_is_ever_probed() {
     let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
     let bin = dir.path().join("bin");
+    #[cfg(unix)]
     let log = dir.path().join("git-calls.log");
     #[cfg(unix)]
     fake_git(&bin, &log, "exit 0");

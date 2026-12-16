@@ -677,7 +677,7 @@ describe('download surface (2.23b)', () => {
     expect(section).toContain('AppRafter Desktop');
     expect(section).toContain('desktop\\/v\\d+\\.\\d+\\.\\d+');
     for (const kind of ['deb', 'rpm', 'appimage', 'dmg', 'exe', 'msi']) {
-      expect(section).toContain(`data-desktop-kind={item.kind}`);
+      expect(section).toContain('data-desktop-kind={item.kind}');
       expect(section).toContain(`'${kind}-sha'`);
     }
     expect(section).toContain('com.apple.quarantine');

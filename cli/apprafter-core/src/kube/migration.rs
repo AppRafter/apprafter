@@ -299,6 +299,7 @@ fn status_patch_body(phase: &str, uid: &str, resource_version: &str) -> Value {
 }
 
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code, unused_imports))]
 mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
@@ -308,6 +309,7 @@ mod tests {
     use super::*;
     use crate::cancel::CancellationToken;
     use crate::context::{Context, PathSource};
+    #[cfg(unix)]
     use crate::kube::tests::fake_kubectl;
     use crate::runtime::materialise;
 

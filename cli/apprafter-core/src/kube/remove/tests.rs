@@ -8,6 +8,7 @@
 //! claimed non-write, never a retry, never a leaked server sentence. No test measures
 //! time (GOTCHA-332): a hung fake blocks on a FIFO nobody writes, and a test waits for
 //! the fake's own markers.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -16,6 +17,7 @@ use serde_json::json;
 
 use super::*;
 use crate::context::{Context, PathSource};
+#[cfg(unix)]
 use crate::kube::tests::{fake_kubectl, fifo, wait_for};
 use crate::runtime::{materialise, MaterialisedKubeconfig};
 

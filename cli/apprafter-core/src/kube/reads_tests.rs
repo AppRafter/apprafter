@@ -6,6 +6,7 @@
 //! reading rules, the error shapes, the cancel and our own deadline on `FakeKube` (every
 //! OS) and the shell fake. No test measures time (GOTCHA-332): a hung fake blocks on a FIFO
 //! nobody writes, and a test waits for the fake's own marker.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

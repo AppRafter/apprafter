@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// Release-only overlay passed by `.github/workflows/release-desktop.yml` when
+// `TAURI_SIGNING_PRIVATE_KEY` is supplied. Keeping `createUpdaterArtifacts: false`
+// in `tauri.conf.json5` lets unsigned local and PR test builds succeed without
+// the release signing key while still embedding `plugins.updater.pubkey`.
+{
+  bundle: {
+    createUpdaterArtifacts: true,
+  },
+}

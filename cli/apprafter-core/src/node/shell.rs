@@ -842,6 +842,7 @@ mod tests {
 
     // Synthetic fixtures shared with the crate's tests (see
     // `crate::lock::limits::key_fixtures`): no real key material.
+    #[cfg(unix)]
     use crate::lock::limits::key_fixtures::{
         ALPHA_PRIVATE, ALPHA_PUBLIC, BETA_PRIVATE, BETA_PUBLIC, ENCRYPTED_PRIVATE,
         PKCS8_PLAIN_PRIVATE,

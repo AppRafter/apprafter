@@ -20,7 +20,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use apprafter_desktop_ipc::TrayCapability;
-use futures_lite::future::block_on;
+
+/// Minimal portable executor for the ready-future test seam (avoids Linux-only `futures-lite`).
+fn block_on<F: Future>(fut: F) -> F::Output {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut fut = std::pin::pin!(fut);
+    match fut.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(out) => out,
+        std::task::Poll::Pending => panic!("ready-future test seam returned Pending"),
+    }
+}
 
 use crate::tray::contract::{LockMenu, Presentation};
 use crate::tray::icon::{render, BaseImage};

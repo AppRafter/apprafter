@@ -1231,6 +1231,7 @@ fn sleep_cancellable(duration: Duration, cancel: &CancellationToken) -> CoreResu
 }
 
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code, unused_imports))]
 mod tests {
     use std::sync::Mutex;
 

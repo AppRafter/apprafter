@@ -1948,6 +1948,7 @@ fn standalone_generate_precancel_writes_nothing() {
     assert_eq!(before, snapshot(dir.path()), "a pre-cancel wrote nothing");
 }
 
+#[cfg(unix)]
 #[test]
 fn standalone_generate_reports_a_partial_cleanup_and_preserves_the_remaining_tree() {
     // The truthful partial: the manifest's verified effect stands,

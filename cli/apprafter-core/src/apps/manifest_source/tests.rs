@@ -10,6 +10,7 @@
 //! genuinely unavailable those tests FAIL LOUDLY, the house rule against
 //! silent skips — a green run that never evaluated anything would hide
 //! exactly the regression this read exists to prevent.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
 use std::fs;
 use std::path::{Path, PathBuf};

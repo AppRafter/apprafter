@@ -862,6 +862,7 @@ fn released_of(out: &Finished) -> KubePinReleased {
 }
 
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code, unused_imports))]
 mod tests {
     use super::*;
     use crate::kube::{kube_error_kind, FakeKube, FakeReply, KubeErrorKind};
@@ -940,6 +941,7 @@ mod tests {
     };
     use crate::context::{Context, PathSource};
     use crate::error::CoreError;
+    #[cfg(unix)]
     use crate::kube::tests::{fake_kubectl, fifo, wait_for};
     use crate::runtime::{materialise, MaterialisedKubeconfig};
 

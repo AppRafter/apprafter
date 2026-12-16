@@ -78,6 +78,7 @@ const HARNESS_FAKE: &str = "APPRAFTER_WI866_PROCESS_ENV_HARNESS_FAKE";
 const HARNESS_TEST_NAME: &str = "process_env_subprocess_harness";
 /// The override the child harness always runs under: an owned fixture, never absent, never
 /// a real or default root.
+#[cfg(unix)]
 const CHILD_RELATIVE_OVERRIDE: &str = "rel-override";
 
 /// The inner deadline: how long an owned fake child may run before it is killed and

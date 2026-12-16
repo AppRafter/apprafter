@@ -17,6 +17,7 @@
 //! interval — their close is a harmless no-op, for the plugin tracks only
 //! what it registered. The batch bound is what keeps a long interval from
 //! becoming one huge ask; coverage is exact either way.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::collections::VecDeque;
 

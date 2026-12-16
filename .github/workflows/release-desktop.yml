@@ -222,9 +222,14 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          UPDATER_READY: ${{ needs.detect.outputs.updater_ready }}
         run: |
           bun install --frozen-lockfile
-          bun run tauri build --bundles deb,rpm,appimage
+          extra_args=()
+          if [[ "${UPDATER_READY:-false}" == "true" ]]; then
+            extra_args=(--config src-tauri/tauri.updater.conf.json5)
+          fi
+          bun run tauri build "${extra_args[@]}" --bundles deb,rpm,appimage
 
       - name: Verify release binary excludes test-build markers
         run: bash scripts/check-desktop-release-binary.sh desktop/target/release/apprafter-desktop
@@ -307,9 +312,14 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          UPDATER_READY: ${{ needs.detect.outputs.updater_ready }}
         run: |
           bun install --frozen-lockfile
-          bun run tauri build --target universal-apple-darwin --bundles dmg,app
+          extra_args=()
+          if [[ "${UPDATER_READY:-false}" == "true" ]]; then
+            extra_args=(--config src-tauri/tauri.updater.conf.json5)
+          fi
+          bun run tauri build "${extra_args[@]}" --target universal-apple-darwin --bundles dmg,app
 
       - name: Verify release binary excludes test-build markers
         run: bash scripts/check-desktop-release-binary.sh desktop/target/universal-apple-darwin/release/apprafter-desktop
@@ -382,9 +392,14 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          UPDATER_READY: ${{ needs.detect.outputs.updater_ready }}
         run: |
           bun install --frozen-lockfile
-          bun run tauri build --bundles msi,nsis
+          extra_args=()
+          if [[ "${UPDATER_READY:-false}" == "true" ]]; then
+            extra_args=(--config src-tauri/tauri.updater.conf.json5)
+          fi
+          bun run tauri build "${extra_args[@]}" --bundles msi,nsis
 
       - name: Verify release binary excludes test-build markers
         shell: bash

@@ -16,6 +16,7 @@
 //! The two BOUNDED-runner behaviours (a hung child, a cancel mid-run) use
 //! a scripted stand-in `cue` on the search path — deterministic, no real
 //! binary needed — exactly as the Add read's tests do.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
 use std::fs;
 use std::path::{Path, PathBuf};
