@@ -403,9 +403,10 @@ fn the_child_boundary_anchors_a_relative_override_against_the_childs_own_cwd() {
         marker.is_file(),
         "the marker is prepared inside the owned fixture"
     );
+    let expected_marker = marker.canonicalize().unwrap();
     assert_eq!(
         std::fs::read_to_string(&argv_out).unwrap(),
-        format!("--cache-dir\n{}\n", marker.display()),
+        format!("--cache-dir\n{}\n", expected_marker.display()),
         "the fake child ran with exactly the mandatory cache pair"
     );
     assert!(

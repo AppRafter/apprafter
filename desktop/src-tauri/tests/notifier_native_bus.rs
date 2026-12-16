@@ -647,7 +647,7 @@ fn run() -> i32 {
     let activated = Arc::new(Mutex::new(Vec::<String>::new()));
     let app = match tauri::test::mock_builder()
         .plugin(apprafter_desktop::notifier::native_notice::NativeNotices::plugin())
-        .build(tauri::generate_context!())
+        .build(tauri::generate_context!(test = true))
     {
         Ok(app) => app,
         Err(e) => {

@@ -184,7 +184,7 @@ impl Rig {
             .expect("the rig's own settings save");
         let cell = ShellCell::default();
         let app = app::builder(tauri::test::mock_builder(), cell.clone())
-            .build(tauri::generate_context!())
+            .build(tauri::generate_context!(test = true))
             .expect("the mock app builds");
         app.manage(crate::window_visibility::Support::new(false));
         let slot = RootSlot::new();
@@ -411,7 +411,7 @@ fn binder_refuses_without_the_real_recovery_handle() {
         .expect("the rig's own settings save");
     let cell = ShellCell::default();
     let app = app::builder(tauri::test::mock_builder(), cell.clone())
-        .build(tauri::generate_context!())
+        .build(tauri::generate_context!(test = true))
         .expect("the mock app builds");
     app.manage(crate::window_visibility::Support::new(false));
     let slot = RootSlot::new();

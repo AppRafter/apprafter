@@ -225,7 +225,8 @@ impl Sandbox {
 #[test]
 fn a_cluster_command_runs_both_startup_checks_and_the_sandbox_sees_them() {
     for args in [&["platform", "status"][..], &["backup", "status"]] {
-        let traces = Sandbox::new().run(args);
+        let sandbox = Sandbox::new();
+        let traces = sandbox.run(args);
         assert!(
             traces.version_check_ran(),
             "{args:?}: no newer-release notice on stderr: {}",

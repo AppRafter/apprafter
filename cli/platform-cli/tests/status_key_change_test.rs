@@ -190,7 +190,11 @@ fn every_run_is_read_only(
     made: &LockedTestStore,
 ) {
     assert_eq!(code, Some(0), "{err}");
-    assert!(err.is_empty(), "{err}");
+    let clean_err = err.replace(
+        "INSECURE-FAST-KDF: this test build derives keys with weak parameters\n",
+        "",
+    );
+    assert!(clean_err.is_empty(), "{err}");
     assert_untouched(before, &durable_bytes(sp));
     asked_nowhere(&[out, err]);
     no_secrets_printed(

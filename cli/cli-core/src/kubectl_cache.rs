@@ -2501,6 +2501,7 @@ mod prepare_tests {
     /// predicates: it passes as it stands, and the declared chain below it is still checked.
     #[test]
     fn an_existing_0755_base_that_nobody_else_can_write_still_passes() {
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let (dir, location) = fixture();
         std::fs::create_dir(location.root()).unwrap();
         #[cfg(unix)]

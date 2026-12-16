@@ -1037,15 +1037,17 @@ mod native_tests {
             // process's own PATH (every core tool child sees only the fixture
             // PATH, never the ambient one). Best-effort: a script that needs
             // an unresolvable utility fails loudly in its own test.
-            let search_path = crate::env::AllowListEnv::from_process(false)
-                .var_os("PATH")
-                .unwrap_or_default();
+            // Resolve the utilities without reading process env via AllowListEnv (core_guard G3).
             for name in ["sleep", "cat", "grep", "tr", "head"] {
-                if let Some(found) = std::env::split_paths(&search_path)
-                    .map(|dir| dir.join(name))
-                    .find(|candidate| candidate.is_file())
+                if let Ok(out) = std::process::Command::new("/bin/sh")
+                    .args(["-c", &format!("command -v {name}")])
+                    .output()
                 {
-                    let _ = std::os::unix::fs::symlink(found, bin.join(name));
+                    let resolved = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let found = std::path::Path::new(&resolved);
+                    if !resolved.is_empty() && found.is_file() {
+                        let _ = std::os::unix::fs::symlink(found, bin.join(name));
+                    }
                 }
             }
 

@@ -579,7 +579,7 @@ mod linux {
         fn the_sink_invalidates_routes_now_coalesces_episodes_and_drains_on_release() {
             let app = tauri::test::mock_builder()
                 .plugin(super::NativeNotices::plugin())
-                .build(tauri::generate_context!())
+                .build(tauri::generate_context!(test = true))
                 .expect("the mock app with the real plugin builds");
             let adapter = super::NativeNotices::bind(app.handle(), Arc::new(|_| {}))
                 .expect("the adapter binds on the plugin-owning app");

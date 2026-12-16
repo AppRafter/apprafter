@@ -81,7 +81,7 @@ fn d5_visibility_an_explicit_support_decides_the_minimized_ask_and_its_payload()
     for (trusted, minimized) in [(true, json!(false)), (false, Value::Null)] {
         let app = app::builder(mock_builder(), ShellCell::default())
             .manage(Support::new(trusted))
-            .build(tauri::generate_context!())
+            .build(tauri::generate_context!(test = true))
             .unwrap();
         let window = WebviewWindowBuilder::new(&app, "main", WebviewUrl::default())
             .build()

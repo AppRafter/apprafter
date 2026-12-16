@@ -217,6 +217,13 @@ const ALLOWED: &[(&str, &str, Rule)] = &[
         "converse_on",
         Rule::InSession,
     ),
+    // Terminal harness extracted from lock_window_test.rs in D.4b-e1b: starts the child in its
+    // own pseudo-terminal session via Spawn::in_session.
+    (
+        "platform-cli/tests/common/session.rs",
+        "start_reading_late",
+        Rule::InSession,
+    ),
     // L5 (D.4a T23): a test build of `lock on` refuses a store outside APPRAFTER_SANDBOX; the
     // case removes the fence to see it, every other variable still in the scratch root.
     (

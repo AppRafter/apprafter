@@ -59,7 +59,7 @@ fn wiring_probe() {
     let single_instance = apprafter_desktop::single_instance::SingleInstance::for_this_launch();
     let app = single_instance
         .register(mock_builder())
-        .build(tauri::generate_context!())
+        .build(tauri::generate_context!(test = true))
         .unwrap();
     single_instance.log();
     println!("{STARTED}{}", app.config().identifier);

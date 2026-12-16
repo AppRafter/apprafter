@@ -412,15 +412,17 @@ mod native_tests {
             // The scripts use only `cat`; link the few utilities beside the
             // fake kubectl so a script's utilities resolve from THIS test
             // process's own PATH.
-            let search_path = crate::env::AllowListEnv::from_process(false)
-                .var_os("PATH")
-                .unwrap_or_default();
+            // Resolve the utilities without reading process env via AllowListEnv (core_guard G3).
             for name in ["sleep", "cat"] {
-                if let Some(found) = std::env::split_paths(&search_path)
-                    .map(|dir| dir.join(name))
-                    .find(|candidate| candidate.is_file())
+                if let Ok(out) = std::process::Command::new("/bin/sh")
+                    .args(["-c", &format!("command -v {name}")])
+                    .output()
                 {
-                    let _ = std::os::unix::fs::symlink(found, bin.join(name));
+                    let resolved = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let found = std::path::Path::new(&resolved);
+                    if !resolved.is_empty() && found.is_file() {
+                        let _ = std::os::unix::fs::symlink(found, bin.join(name));
+                    }
                 }
             }
 

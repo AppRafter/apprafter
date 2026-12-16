@@ -423,7 +423,7 @@ impl Rig {
         );
         let cell = ShellCell::default();
         let app = app::builder(tauri::test::mock_builder(), cell.clone())
-            .build(tauri::generate_context!())
+            .build(tauri::generate_context!(test = true))
             .expect("the mock app builds");
         // The window-visibility producer's minimized support, managed
         // the way the production start manages it (the module's own

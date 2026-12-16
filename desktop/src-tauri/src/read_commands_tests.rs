@@ -1849,7 +1849,7 @@ fn ipc_window(
 ) {
     let cell = crate::app::ShellCell::default();
     let app = crate::app::builder(tauri::test::mock_builder(), cell.clone())
-        .build(tauri::generate_context!())
+        .build(tauri::generate_context!(test = true))
         .unwrap();
     crate::app::install(&app, &cell, shell).unwrap();
     let window = tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())

@@ -116,7 +116,7 @@ fn opener_probe() {
     sealed();
     let app = app::builder(mock_builder(), ShellCell::default())
         .plugin(app::opener_plugin())
-        .build(tauri::generate_context!())
+        .build(tauri::generate_context!(test = true))
         .unwrap();
     assert!(
         app.try_state::<tauri_plugin_opener::Opener<MockRuntime>>()
@@ -161,7 +161,7 @@ fn clipboard_probe() {
     sealed();
     let app = app::builder(mock_builder(), ShellCell::default())
         .plugin(app::clipboard_plugin())
-        .build(tauri::generate_context!())
+        .build(tauri::generate_context!(test = true))
         .unwrap();
     assert!(
         app.try_state::<tauri_plugin_clipboard_manager::Clipboard<MockRuntime>>()

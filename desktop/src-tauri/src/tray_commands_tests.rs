@@ -396,7 +396,7 @@ impl Rig {
             |_| {},
         );
         let app = tauri::test::mock_builder()
-            .build(tauri::generate_context!())
+            .build(tauri::generate_context!(test = true))
             .expect("the mock app builds");
         let slot = RootSlot::new();
         let root = NativeUiRoot::new(app.handle().clone(), close_leaf);

@@ -422,8 +422,10 @@ fn a_project_replaced_between_plan_and_execute_is_refused_not_written() {
     let folder = project(&s, "project");
     let (view, _) = ready(&s, &folder);
 
-    // The same path, a DIFFERENT directory: whatever the review inspected is gone.
-    std::fs::remove_dir_all(&folder).unwrap();
+    // The same path, a DIFFERENT directory: move the old folder aside instead of deleting it
+    // so ext4 cannot immediately reuse its freed inode for the replacement directory.
+    let displaced = folder.with_extension("replaced");
+    std::fs::rename(&folder, &displaced).unwrap();
     std::fs::create_dir_all(&folder).unwrap();
 
     let result = run(&s, &view);

@@ -927,6 +927,7 @@ pub(crate) mod tests {
 
     impl Setup {
         /// The context's snapshotted marker path: `<config root>/run/kubectl-no-cache`.
+        #[cfg(unix)]
         fn marker(&self) -> PathBuf {
             self._dir
                 .path()

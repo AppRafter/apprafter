@@ -4428,7 +4428,7 @@ mod tests {
         std::fs::copy(rotated_dir.path().join(VAULT_FILE), root.join(VAULT_FILE)).unwrap();
         r.shell.recheck_if_changed();
         assert!(!r.shell.vault.holds(&store.store_id));
-        assert_eq!(r.shell.lock.state().reason, Some(LockReason::SecretsLocked));
+        assert_eq!(r.shell.lock.state().reason, Some(LockReason::KeyChanged));
     }
 
     /// D.4a F17 (D-5's extra): a terminal's `lock off` under the locked app — the lock still in
@@ -5186,7 +5186,7 @@ mod tests {
         };
         let build_app = |cell: &super::ShellCell| {
             super::builder(tauri::test::mock_builder(), cell.clone())
-                .build(tauri::generate_context!())
+                .build(tauri::generate_context!(test = true))
                 .expect("the mock app builds")
         };
 

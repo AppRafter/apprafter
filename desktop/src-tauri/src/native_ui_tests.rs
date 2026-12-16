@@ -85,7 +85,7 @@ fn rig() -> Rig {
 fn mock_app() -> tauri::App<tauri::test::MockRuntime> {
     let cell = app::ShellCell::default();
     app::builder(tauri::test::mock_builder(), cell)
-        .build(tauri::generate_context!())
+        .build(tauri::generate_context!(test = true))
         .expect("the mock app builds")
 }
 

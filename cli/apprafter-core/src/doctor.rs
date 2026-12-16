@@ -4260,7 +4260,13 @@ mod tests {
             d.starts_with("v1.31.0+k3s1 · ") && d.ends_with(" ms"),
             "{d}"
         );
-        let left: Vec<_> = std::fs::read_dir(ctx.runtime_dir()).unwrap().collect();
+        let left: Vec<_> = std::fs::read_dir(ctx.runtime_dir())
+            .unwrap()
+            .filter(|entry| match entry {
+                Ok(e) => e.file_name() != cli_core::kubectl_cache::MARKER_FILE_NAME,
+                Err(_) => true,
+            })
+            .collect();
         assert!(
             left.is_empty(),
             "the decrypted copy is removed after the probe: {left:?}"

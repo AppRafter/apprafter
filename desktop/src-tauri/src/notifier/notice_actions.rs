@@ -170,7 +170,7 @@ mod tests {
         Arc<Mutex<Vec<String>>>,
     ) {
         let app = tauri::test::mock_builder()
-            .build(tauri::generate_context!())
+            .build(tauri::generate_context!(test = true))
             .expect("the mock app builds");
         let window = tauri::WebviewWindowBuilder::new(&app, MAIN, WebviewUrl::default())
             .visible(false)
@@ -343,7 +343,7 @@ mod tests {
         let (recorded, dispatcher) = RecordedDispatch::new();
         let gone = {
             let app = tauri::test::mock_builder()
-                .build(tauri::generate_context!())
+                .build(tauri::generate_context!(test = true))
                 .expect("the disposable app builds");
             let root = NativeUiRoot::new(app.handle().clone(), CloseCore::new());
             let weak = Arc::downgrade(&root);

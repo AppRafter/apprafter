@@ -1309,7 +1309,7 @@ fn the_injected_close_leaf_is_the_same_arc_at_the_binding_seam() {
     );
     assert!(shell.auth.settled(LONG), "the authenticator never answered");
     let app = tauri::test::mock_builder()
-        .build(tauri::generate_context!())
+        .build(tauri::generate_context!(test = true))
         .expect("the mock app builds");
     let root = crate::native_ui::NativeUiRoot::new(app.handle().clone(), close_leaf);
     root.bind_shell(&shell)

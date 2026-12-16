@@ -222,6 +222,9 @@ fn assert_owner_only(path: &Path, why: &str) {
     assert_eq!(mode, 0o600, "{why}");
 }
 
+#[cfg(not(unix))]
+fn assert_owner_only(_path: &Path, _why: &str) {}
+
 /// A brand-new tracker for `target` restored from exactly `bytes`: the
 /// bootstrap path.
 fn restored_from(target: &str, bytes: &[u8]) -> BackupCompletionTracker {

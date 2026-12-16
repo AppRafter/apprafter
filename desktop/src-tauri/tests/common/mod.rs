@@ -228,7 +228,7 @@ fn rig_on_with(
     let app = app::builder(mock_builder(), cell.clone())
         .plugin(plugins::opener(asked.clone()))
         .plugin(plugins::clipboard(asked.clone()))
-        .build(tauri::generate_context!())
+        .build(tauri::generate_context!(test = true))
         .unwrap();
     assert_no_session_plugin(&app);
     app::install(&app, &cell, shell.clone()).unwrap();

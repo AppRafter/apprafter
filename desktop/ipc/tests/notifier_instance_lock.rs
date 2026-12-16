@@ -45,6 +45,7 @@ use instance_lock::{LockError, WriterLock};
 /// there must survive every acquire, drop and refusal untouched.
 const SEED: &[u8] = b"wi800-preexisting-owner-only-lock-bytes";
 /// The symlink test's decoy payload: pointed at, never touched.
+#[cfg(unix)]
 const DECOY: &[u8] = b"wi800-decoy";
 
 /// An owned fixture root, made through the existing owner-only helper:

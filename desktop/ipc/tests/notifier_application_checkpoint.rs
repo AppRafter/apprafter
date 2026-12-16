@@ -425,6 +425,9 @@ fn assert_owner_only(path: &Path, why: &str) {
     assert_eq!(mode, 0o600, "{why}");
 }
 
+#[cfg(not(unix))]
+fn assert_owner_only(_path: &Path, _why: &str) {}
+
 /// A brand-new tracker restored from exactly `bytes`: the bootstrap path.
 fn restored_from(bytes: &[u8]) -> AppTracker {
     let mut tracker = AppTracker::new(TARGET);

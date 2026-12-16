@@ -622,7 +622,9 @@ fn generate_refuses_a_project_directory_replaced_across_consent() {
 
     let p = ready_plan(&project, &rust_choices());
 
-    fs::remove_dir_all(&project).unwrap();
+    // Move the reviewed directory aside instead of deleting it so ext4 cannot immediately reuse
+    // its freed inode for the replacement directory.
+    fs::rename(&project, base.path().join("my-project-replaced")).unwrap();
     fs::create_dir(&project).unwrap(); // same path, a DIFFERENT directory
 
     let done = generate(&p, &CancellationToken::new()).unwrap();
@@ -1912,7 +1914,9 @@ fn standalone_generate_refuses_a_project_directory_replaced_across_consent() {
 
     let p = standalone_ready(&project, StandaloneIntent::Replace, &rust_choices());
 
-    fs::remove_dir_all(&project).unwrap();
+    // Move the reviewed directory aside instead of deleting it so ext4 cannot immediately reuse
+    // its freed inode for the replacement directory.
+    fs::rename(&project, base.path().join("my-project-replaced")).unwrap();
     fs::create_dir(&project).unwrap(); // same path, a DIFFERENT directory
     fs::create_dir(project.join("apprafter")).unwrap();
     fs::write(manifest_path(&project), "original manifest bytes\n").unwrap();
