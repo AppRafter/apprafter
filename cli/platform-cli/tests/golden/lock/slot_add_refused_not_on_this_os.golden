@@ -1,0 +1,9 @@
+[exit 1]
+[terminal]
+Error: apprafter::secrets::slot_refused
+
+  × an account-password slot opens a target store only on Linux and macOS, and this computer runs
+  │ Windows (the target store at <SANDBOX>/apprafter-config)
+  help: On Windows, add a separate lock password instead: `apprafter lock slot add password`.
+
+[stdout]

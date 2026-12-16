@@ -1,0 +1,18 @@
+$ apprafter status
+[exit 0]
+[stdout]
+Target: prod
+  cluster:  apprafter-prod
+  tier:     solo
+  provider: hetzner-cloud
+  secrets:  in files (readable by any program running as you)
+
+Platform: could not read the cluster (`kubectl` is required by `apprafter` (talking to the cluster) but is not on PATH)
+  Install kubectl:
+    • macOS      brew install kubectl
+    • Debian     apt install kubectl
+    • Nix        nix profile install nixpkgs#kubectl
+    • Windows    winget install Kubernetes.kubectl
+    • other      https://kubernetes.io/docs/tasks/tools/
+  applications and migration plans not checked — no cluster connection
+[stderr]

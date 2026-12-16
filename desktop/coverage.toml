@@ -1,0 +1,384 @@
+# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# Every visible leaf of docs/reference/cli/commands.json → a GUI action id (src/actions/registry.ts)
+# or a status (design spec §2): planned (+ slice; allowed until D.13, which requires zero),
+# cli-only, unavailable (documented NOT IMPLEMENTED in the CLI), superseded.
+# src/actions/coverage.test.ts fails on a missing or stale leaf.
+
+[leaf."app add"]
+action = "app.add"
+slice = "D.6"
+
+[leaf."app list"]
+action = "app.list"
+slice = "D.6"
+
+[leaf."app logs"]
+action = "app.logs"
+slice = "D.6"
+
+[leaf."app open"]
+action = "app.open"
+slice = "D.6"
+
+[leaf."app remove"]
+action = "app.remove"
+slice = "D.6"
+
+[leaf."app restart"]
+action = "app.restart"
+slice = "D.6"
+
+[leaf."app rollback"]
+action = "app.rollback"
+slice = "D.6"
+
+[leaf."app scaffold"]
+action = "app.scaffold"
+slice = "D.6"
+
+[leaf."app status"]
+action = "app.status"
+slice = "D.6"
+
+[leaf."app unpin"]
+action = "app.unpin"
+slice = "D.6"
+
+[leaf."app validate"]
+action = "app.validate"
+slice = "D.6"
+
+[leaf."apply"]
+action = "lifecycle.apply"
+slice = "D.12"
+
+[leaf."argocd-password"]
+action = "lifecycle.argocd_password"
+slice = "D.12"
+
+[leaf."backup check"]
+action = "backup.check"
+slice = "D.11"
+
+[leaf."backup create"]
+action = "backup.create"
+slice = "D.11"
+
+[leaf."backup disable"]
+action = "backup.disable"
+slice = "D.11"
+
+[leaf."backup enable"]
+action = "backup.enable"
+slice = "D.11"
+
+[leaf."backup list"]
+action = "backup.list"
+slice = "D.11"
+
+[leaf."backup prune"]
+action = "backup.prune"
+slice = "D.11"
+
+[leaf."backup run"]
+action = "backup.run"
+slice = "D.11"
+
+[leaf."backup set"]
+action = "backup.set"
+slice = "D.11"
+
+[leaf."backup show"]
+action = "backup.show"
+slice = "D.11"
+
+[leaf."backup status"]
+action = "backup.status"
+slice = "D.11"
+
+[leaf."backup unlock"]
+action = "backup.unlock"
+slice = "D.11"
+
+[leaf."cluster-bootstrap"]
+action = "lifecycle.cluster_bootstrap"
+slice = "D.12"
+
+[leaf."completion"]
+status = "cli-only"
+
+[leaf."db create"]
+action = "db.create"
+slice = "D.8"
+
+[leaf."db list"]
+action = "db.list"
+slice = "D.8"
+
+[leaf."db rm"]
+action = "db.remove"
+slice = "D.8"
+
+[leaf."db status"]
+action = "db.status"
+slice = "D.8"
+
+[leaf."destroy"]
+action = "lifecycle.destroy"
+slice = "D.12"
+
+[leaf."doctor"]
+action = "doctor.run"
+slice = "D.3"
+
+[leaf."export"]
+action = "backup.export"
+slice = "D.11"
+
+[leaf."import"]
+action = "lifecycle.import"
+slice = "D.12"
+
+[leaf."init"]
+status = "superseded"
+
+[leaf."kubeconfig"]
+action = "lifecycle.kubeconfig"
+slice = "D.12"
+
+[leaf."lock off"]
+action = "lock.unprotect"
+slice = "D.4a"
+
+[leaf."lock now"]
+action = "lock.now"
+slice = "D.4a"
+
+[leaf."lock on"]
+action = "lock.protect"
+slice = "D.4a"
+
+[leaf."lock recovery"]
+action = "lock.recovery"
+slice = "D.4b"
+
+[leaf."lock rekey"]
+action = "lock.rekey"
+slice = "D.4b"
+
+[leaf."lock slot add"]
+action = "lock.slot.add"
+slice = "D.4b"
+
+[leaf."lock slot list"]
+action = "lock.slot.list"
+slice = "D.4b"
+
+[leaf."lock slot remove"]
+action = "lock.slot.remove"
+slice = "D.4b"
+
+[leaf."lock status"]
+action = "lock.status"
+slice = "D.4a"
+
+[leaf."login"]
+status = "unavailable"
+
+[leaf."migration approve"]
+action = "migration.approve"
+slice = "D.7"
+
+[leaf."migration list"]
+action = "migration.list"
+slice = "D.7"
+
+[leaf."migration reject"]
+action = "migration.reject"
+slice = "D.7"
+
+[leaf."node prep"]
+action = "node.prep"
+slice = "D.12"
+
+[leaf."node status"]
+action = "node.status"
+slice = "D.5"
+
+[leaf."open argocd"]
+action = "lifecycle.open_argocd"
+slice = "D.12"
+
+[leaf."plan"]
+status = "unavailable"
+
+[leaf."platform autoscale set"]
+action = "platform.autoscale.set"
+slice = "D.10"
+
+[leaf."platform autoscale show"]
+action = "platform.autoscale.show"
+slice = "D.5"
+
+[leaf."platform egress set"]
+action = "platform.egress.set"
+slice = "D.9"
+
+[leaf."platform egress show"]
+action = "platform.egress.show"
+slice = "D.9"
+
+[leaf."platform env set"]
+action = "platform.env.set"
+slice = "D.10"
+
+[leaf."platform env show"]
+action = "platform.env.show"
+slice = "D.5"
+
+[leaf."platform freeze"]
+action = "platform.freeze"
+slice = "D.10"
+
+[leaf."platform rescue"]
+action = "platform.rescue"
+slice = "D.10"
+
+[leaf."platform status"]
+action = "platform.status"
+slice = "D.5"
+
+[leaf."platform unfreeze"]
+action = "platform.unfreeze"
+slice = "D.10"
+
+[leaf."platform upgrade"]
+action = "platform.upgrade"
+slice = "D.10"
+
+[leaf."repo creds add"]
+action = "repo.creds.add"
+slice = "D.8"
+
+[leaf."repo creds list"]
+action = "repo.creds.list"
+slice = "D.8"
+
+[leaf."repo creds remove"]
+action = "repo.creds.remove"
+slice = "D.8"
+
+[leaf."repo creds rotate"]
+action = "repo.creds.rotate"
+slice = "D.8"
+
+[leaf."repo creds show"]
+action = "repo.creds.show"
+slice = "D.8"
+
+[leaf."restore"]
+action = "backup.restore"
+slice = "D.11"
+
+[leaf."secret list"]
+action = "secret.list"
+slice = "D.8"
+
+[leaf."secret remove"]
+action = "secret.remove"
+slice = "D.8"
+
+[leaf."secret seal"]
+action = "secret.seal"
+slice = "D.8"
+
+[leaf."status"]
+action = "cluster.status"
+slice = "D.5"
+
+[leaf."target add"]
+action = "target.add"
+slice = "D.3"
+
+[leaf."target cert import"]
+action = "target.cert.import"
+slice = "D.9"
+
+[leaf."target domain add"]
+action = "target.domain.add"
+slice = "D.9"
+
+[leaf."target domain list"]
+action = "target.domain.list"
+slice = "D.9"
+
+[leaf."target domain remove"]
+action = "target.domain.remove"
+slice = "D.9"
+
+[leaf."target firewall cloudflare-origin"]
+action = "target.firewall.cloudflare_origin"
+slice = "D.9"
+
+[leaf."target ip"]
+action = "target.ip"
+slice = "D.9"
+
+[leaf."target list"]
+action = "target.list"
+slice = "D.3"
+
+[leaf."target machine"]
+action = "target.machine"
+slice = "D.3"
+
+[leaf."target remove"]
+action = "target.remove"
+slice = "D.3"
+
+[leaf."target rename"]
+action = "target.rename"
+slice = "D.3"
+
+[leaf."target show"]
+action = "target.show"
+slice = "D.3"
+
+[leaf."target use"]
+action = "target.use"
+slice = "D.3"
+
+[leaf."top"]
+action = "cluster.top"
+slice = "D.5"
+
+[leaf."unlock"]
+action = "lock.unlock"
+slice = "D.4a"
+
+[leaf."up"]
+action = "lifecycle.up"
+slice = "D.12"
+
+[leaf."upgrade-tier"]
+status = "unavailable"
+
+[leaf."volume create"]
+action = "volume.create"
+slice = "D.8"
+
+[leaf."volume list"]
+action = "volume.list"
+slice = "D.8"
+
+[leaf."volume rm"]
+action = "volume.remove"
+slice = "D.8"
+
+[leaf."volume status"]
+action = "volume.status"
+slice = "D.8"
+
+[leaf."whoami"]
+action = "whoami.show"
+slice = "D.3"

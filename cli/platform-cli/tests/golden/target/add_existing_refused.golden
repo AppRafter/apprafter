@@ -1,0 +1,12 @@
+$ apprafter target add prod --provider hetzner-cloud --token bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb --ssh-key <SANDBOX>/home/id_ed25519.pub --no-ping --no-interactive
+[exit 1]
+[stdout]
+[stderr]
+<ESC>[2m<TS><ESC>[0m <ESC>[32m INFO<ESC>[0m target add invoked <ESC>[3mtarget<ESC>[0m<ESC>[2m=<ESC>[0mprod <ESC>[3mrenew<ESC>[0m<ESC>[2m=<ESC>[0mfalse <ESC>[3mforce<ESC>[0m<ESC>[2m=<ESC>[0mfalse
+Error: apprafter::target::exists
+
+  × target `prod` already exists
+  help: Pass `--force` to replace it (fields you do not pass are kept) or
+        `--renew` to rotate only its token; `apprafter target show prod` shows
+        what is stored.
+

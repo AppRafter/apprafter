@@ -44,11 +44,13 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use crate::commands::backup::KubectlExec;
+use crate::commands::helper_interrupt::Noted as _;
 use backup_core::helper_pod::{
     explain_keep_alive_end, pg_helper_pod_spec, volume_pod_spec, SecretKey,
 };
 use backup_core::KubeExec;
 use base64::Engine as _;
+use cli_core::kubectl_cache::process_env;
 use cli_core::{CliError, Result};
 use cli_providers::backup::images::{pg_helper_image, VOLUME_IMAGE};
 use cli_providers::backup::manifest::BackupManifest;
@@ -66,7 +68,7 @@ use crate::commands::backup::{
 };
 use crate::commands::k8s_helpers::{
     ensure_kubeconfig_tempfile_for_target, kubectl_apply_server_side, kubectl_get_json,
-    kubectl_merge_patch,
+    kubectl_merge_patch, KubeconfigFile,
 };
 
 // ---------------------------------------------------------------------------
@@ -618,6 +620,10 @@ pub fn run_restore(
     // 0. External binaries, before the credential gate below (D11 / 2.22a —
     //    see [`tools_for_restore`]).
     cli_core::tools::preflight_tools(&tools_for_restore(reprovision), "apprafter restore")?;
+    // WI-478: the passphrase is asked before the target store is read (the cluster's cached
+    // kubeconfig, or the token `--reprovision` provisions with), which refuses a store other
+    // accounts can change; refused here instead, before it is asked.
+    crate::context::refuse_a_store_others_can_change()?;
 
     // 1. Passphrase + credentials (mandatory — the repo holds decrypted
     //    secrets). Gate FIRST, before touching any cluster/repo — a bad
@@ -642,18 +648,19 @@ pub fn run_restore(
     // kubeconfig into state), after which we resolve kc. For restore-into-running
     // / --data-only the cluster is already up, so resolve it now. Held alive for
     // the WHOLE flow: every kubectl/restic-adjacent shell-out below depends on it.
-    let mut kc: Option<tempfile::NamedTempFile> = if reprovision {
+    let mut kc: Option<KubeconfigFile> = if reprovision {
         None
     } else {
         Some(ensure_kubeconfig_tempfile_for_target(target)?)
     };
+    // D.4a T46: everything this command reads of the store is in hand; the store's key goes.
+    crate::vault_access::end_secret_phase();
 
     // Held across the whole restore: the restic restore unpacks the decrypted
     // secrets here and it must NOT be cleaned up until every step that reads
     // `data/` is done (rev-5: tempfile::tempdir auto-cleanup on drop).
-    let restore_root = tempfile::Builder::new()
-        .prefix("apprafter-restore-")
-        .tempdir()
+    // Owner-only from its creation, whatever the system temp dir lets others do (WI-473).
+    let restore_root = cli_core::owner_only::temp_dir("apprafter-restore-")
         .map_err(|e| CliError::Other(format!("create restore tempdir: {e}")))?;
 
     // Lazily-populated after RestoreArtifact: the `data/` dir under the restic
@@ -733,12 +740,15 @@ pub fn run_restore(
             // target (topology + cloud token come from the target's local config,
             // exactly as `apprafter up` — R2), then resolves the now-cached
             // kubeconfig. It is always first, and every later step needs kc.
+            // `bootstrap_all::run` prints this step's progress line itself, once
+            // its checks pass, so a refused run never says it began (WI-457).
             if let RestoreStep::Reprovision = step {
-                println!(
-                    "→ --reprovision: provisioning a fresh cluster in target '{}' before replay",
-                    target.unwrap_or("<active>")
-                );
-                crate::commands::bootstrap_all::run(target, false, server_type)?;
+                crate::commands::bootstrap_all::run(
+                    target,
+                    false,
+                    server_type,
+                    cli_core::ProvisionedBy::RestoreReprovision,
+                )?;
                 kc = Some(ensure_kubeconfig_tempfile_for_target(target)?);
                 return Ok(());
             }
@@ -992,7 +1002,8 @@ fn restore_artifact_tree(
         );
     }
     for claim_snap in &run.claims {
-        let claim_root = tempfile::tempdir()
+        // Decrypted claim data: owner-only from its creation (WI-473).
+        let claim_root = cli_core::owner_only::temp_dir("apprafter-restore-claim-")
             .map_err(|e| CliError::Other(format!("temp dir for a per-claim snapshot: {e}")))?;
         restic.restore_snapshot(claim_snap, claim_root.path())?;
         match find_claim_data_dir(claim_root.path()) {
@@ -1376,8 +1387,8 @@ fn origin_firewall_action(
 fn target_records_origin_firewall(target: Option<&str>) -> bool {
     crate::commands::state_paths::resolve_state_paths(target)
         .ok()
-        .and_then(|r| cli_core::target::load_target(&r.store, &r.target_name).ok())
-        .and_then(|t| t.config.firewall)
+        .and_then(|r| cli_core::target::load_target_config(&r.store, &r.target_name).ok())
+        .and_then(|c| c.firewall)
         .is_some_and(|f| f.cloudflare_origin)
 }
 
@@ -2669,6 +2680,26 @@ fn run_pg_restore(
     Ok(())
 }
 
+/// The literal `kubectl` command of [`wait_pg_reachable`]'s probe, built
+/// through the shared prepared factory (ADR 0072): the ambient snapshot and
+/// the marker preparation happen before this returns, so the command already
+/// carries exactly one nonempty `--cache-dir` pair when the caller's
+/// arguments and `KUBECONFIG` are appended. The literal program is kept
+/// exactly as given. Extracted so a test can inspect the production-built
+/// command without launching it; there is no second, test-only builder.
+fn psql_probe_command(
+    pod: &str,
+    ns: &str,
+    conn: &PgConnection,
+    kubeconfig: &Path,
+) -> std::result::Result<std::process::Command, process_env::ProcessEnvError> {
+    let mut command = process_env::command("kubectl")?;
+    command
+        .args(psql_probe_args(pod, ns, conn))
+        .env("KUBECONFIG", kubeconfig);
+    Ok(command)
+}
+
 /// Poll a real connection to the TARGET database inside an already-running
 /// helper pod until it succeeds, or a bounded timeout elapses. `PGPASSWORD` is
 /// already in the pod env (read from the connection Secret by reference).
@@ -2683,10 +2714,14 @@ fn wait_pg_reachable(pod: &str, ns: &str, conn: &PgConnection, kubeconfig: &Path
     const MAX_ATTEMPTS: u32 = 90; // ~3 min at 2s spacing
     const SPACING: std::time::Duration = std::time::Duration::from_secs(2);
     poll_pg_reachable(MAX_ATTEMPTS, SPACING, conn, &mut || {
-        let out = std::process::Command::new("kubectl")
-            .args(psql_probe_args(pod, ns, conn))
-            .env("KUBECONFIG", kubeconfig)
-            .output();
+        let out = psql_probe_command(pod, ns, conn, kubeconfig)
+            .map_err(|e| format!("the kubectl no-cache marker could not be prepared: {e}"))
+            .and_then(|mut prepared| {
+                prepared
+                    .output()
+                    .noted()
+                    .map_err(|e| format!("kubectl exec psql failed to spawn: {e}"))
+            });
         match out {
             Ok(o) if o.status.success() => Ok(()),
             Ok(o) => Err(format!(
@@ -2694,7 +2729,7 @@ fn wait_pg_reachable(pod: &str, ns: &str, conn: &PgConnection, kubeconfig: &Path
                 String::from_utf8_lossy(&o.stdout),
                 String::from_utf8_lossy(&o.stderr)
             )),
-            Err(e) => Err(format!("kubectl exec psql failed to spawn: {e}")),
+            Err(e) => Err(e),
         }
     })
 }
@@ -3460,8 +3495,7 @@ fn record_suspended_argo(
 ///
 /// One cluster read of the registrations, then the pure join in
 /// [`argo_apps_for_cr`]. The registrations all live in the `argocd`
-/// namespace — same list `app_index::AppIndex::read` and
-/// `app_rollup::ClusterApplications::read` take.
+/// namespace — the same list `app_index::AppIndex::read` uses.
 fn argo_apps_for(
     cr_name: &str,
     cr_namespace: &str,
@@ -3857,7 +3891,7 @@ mod tests {
     //
     // The reprovision flow:
     //   restore --reprovision
-    //     → bootstrap_all::run(target, false, server_type)
+    //     → bootstrap_all::run(target, false, server_type, RestoreReprovision)
     //     → apply::run(target_override, server_type)
     //     → resolve_precedence(flag, manifest, state, target, env)
     //     → None (when all rungs absent) → ServerTypeNotSelected
@@ -6948,6 +6982,53 @@ mod tests {
         }
     }
 
+    /// The literal `kubectl` of [`wait_pg_reachable`]'s probe, inspected
+    /// without being launched: the production builder's command keeps the
+    /// literal program and this probe's exact arguments, carries
+    /// `KUBECONFIG` — and leads with exactly one mandatory cache pair naming
+    /// the owned root's prepared marker (ADR 0072). The child process of the
+    /// shared owned-root harness carries `APPRAFTER_CONFIG_DIR`; the parent
+    /// asserts the marker the factory prepared there.
+    #[test]
+    fn the_psql_probe_command_carries_the_mandatory_cache_pair() {
+        use crate::commands::backup::no_cache_scenario;
+        let scenario = stringify!(the_psql_probe_command_carries_the_mandatory_cache_pair);
+        let marker = match no_cache_scenario::scenario_scratch(scenario) {
+            Some(scratch) => no_cache_scenario::marker_path(&scratch),
+            None => {
+                let scratch = no_cache_scenario::run(
+                    scenario,
+                    &format!("commands::restore::tests::{scenario}"),
+                );
+                no_cache_scenario::assert_marker_prepared(scratch.path());
+                return;
+            }
+        };
+        let conn = pg_conn();
+        let kubeconfig = tempfile::NamedTempFile::new().unwrap();
+        let command = psql_probe_command("ld-pg-db", "demo", &conn, kubeconfig.path())
+            .expect("the prepared command");
+        assert_eq!(
+            command.get_program(),
+            "kubectl",
+            "the literal is kept as given"
+        );
+        let rest = no_cache_scenario::assert_cache_pair(command.get_args(), &marker);
+        assert_eq!(
+            rest,
+            psql_probe_args("ld-pg-db", "demo", &conn)
+                .iter()
+                .map(|arg| (*arg).to_string())
+                .collect::<Vec<_>>()
+        );
+        let kubeconfig_env = command
+            .get_envs()
+            .find(|(key, _)| *key == std::ffi::OsStr::new("KUBECONFIG"))
+            .and_then(|(_, value)| value)
+            .expect("the probe targets the caller's cluster");
+        assert_eq!(kubeconfig_env, kubeconfig.path().as_os_str());
+    }
+
     /// L3: the connection Secret name comes from the REGENERATED claim. A claim
     /// with no `status.connectionSecretRef` has not provisioned, and falling
     /// back to the creds embedded in the backup would aim `pg_restore` at the
@@ -7520,16 +7601,28 @@ mod tests {
     // restic invocation results
     // =======================================================================
 
+    /// An `ExitStatus` that exited with `code`, on either platform.
+    fn exit_status(code: i32) -> std::process::ExitStatus {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt as _;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt as _;
+        #[cfg(unix)]
+        let raw = code << 8;
+        #[cfg(windows)]
+        let raw = code as u32;
+        std::process::ExitStatus::from_raw(raw)
+    }
+
     /// A non-zero restic exit MUST become an error: the steps that follow read
     /// the restored tree off disk, so a swallowed failure leaves an empty tree
     /// and reports a successful restore over nothing.
     #[test]
     fn restic_output_to_result_yields_stdout_or_an_error_carrying_stderr() {
-        use std::os::unix::process::ExitStatusExt;
         let argv = vec!["snapshots".to_string(), "--json".to_string()];
 
         let ok = std::process::Output {
-            status: std::process::ExitStatus::from_raw(0),
+            status: exit_status(0),
             stdout: b"[{\"id\":\"abc\"}]".to_vec(),
             stderr: Vec::new(),
         };
@@ -7539,7 +7632,7 @@ mod tests {
         );
 
         let failed = std::process::Output {
-            status: std::process::ExitStatus::from_raw(1 << 8), // exit code 1
+            status: exit_status(1),
             stdout: Vec::new(),
             stderr: b"wrong password".to_vec(),
         };

@@ -1,0 +1,9 @@
+[exit 1]
+[terminal]
+Error: apprafter::secrets::slot_not_found
+
+  × the target store at <SANDBOX>/apprafter-config has no slot `lock-password`
+  help: `apprafter lock slot list` shows each slot's id: give 4 or more of its characters, or a
+        kind the store has exactly one slot of (`password`, `os-password`).
+
+[stdout]

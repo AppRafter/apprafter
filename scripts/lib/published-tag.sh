@@ -3,9 +3,9 @@
 # published-tag.sh — the question every version guard asks first: is the
 # version this tree declares ALREADY PUBLISHED? Sourced (not executed) by
 # check-operator-version-bump.sh, check-cli-version-bump.sh,
-# check-backup-runner-pin.sh, check-argocd-cue-cmp-drift.sh,
-# check-version-coherence.sh and the chart drift step of
-# .github/workflows/platform-stack-check.yml.
+# check-desktop-version-bump.sh, check-backup-runner-pin.sh,
+# check-argocd-cue-cmp-drift.sh, check-version-coherence.sh and the chart
+# drift step of .github/workflows/platform-stack-check.yml.
 #
 # ## Three answers, not two
 #
@@ -46,7 +46,8 @@
 #
 # A brand-new tag series (no tag of it published yet) is undecided by this
 # rule, deliberately; its first release has to be published before its guard
-# can pass in CI. Every series in this repository has published tags.
+# can pass in CI. Every shipped series in this repository has published tags;
+# `desktop/v*` joins strict CI `version-guards` after `desktop/v0.2.0` ships.
 #
 # ## Usage
 #

@@ -1,0 +1,13 @@
+$ apprafter target machine --server-type cx99
+[exit 1]
+[stdout]
+[stderr]
+Error: apprafter::provider::server_type_unavailable
+
+  × server type `cx99` is unavailable in region `nbg1`: unknown server type
+  │   try one of: cx22 (2c/4g/40d, x86), cx32 (4c/8g/80d, x86)
+  help: Hetzner sells no server type called `cx99`; check its spelling.
+        Run `apprafter target machine --target prod --server-type <type>` with
+        another type, or run it in a terminal without `--server-type` to open
+        the picker. Nothing was saved.
+

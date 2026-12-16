@@ -19,53 +19,45 @@
 //!
 //! Nothing here renders differently from the way it rendered under
 //! `platform status`. The move is a move.
+//!
+//! # Facts in the core, words here (D.5-d1)
+//!
+//! What the roll-ups know — which applications are held or report problems,
+//! the registration that names each, which are pinned, how many were checked —
+//! is `apprafter_core::rollup`'s: facts keyed by the AppRafter Application
+//! (D.5 overview B90), read at the caller's `now` (B62) and shared with
+//! AppRafter Desktop. This module owns the words: the order (most recent
+//! first, ties by the rendered row), the cap, the headings and every sentence
+//! (B5, B61). The lists are read by the core's shared reader (WI-1040,
+//! WI-1045) — `apprafter_core::rollup::read_with` inside
+//! `apprafter_core::status::read_with` — and the print entry points here
+//! consume that typed roll-up, never the raw lists.
+//!
+//! Nothing here renders differently from the way it rendered under
+//! `platform status`. The move is a move.
 
+use apprafter_core::error::UiError;
+use apprafter_core::rollup::{age_secs, AppRegistration, AppRollup, PinnedApp, ProblemApp};
 use chrono::{DateTime, Utc};
-use cli_core::{CliError, Result};
-use serde_json::Value;
 
-use crate::commands::k8s_helpers::kubectl_get_json_by_selector;
+use crate::commands::app::{problem_times, problem_when};
 
 /// Most problem rows printed before the tail is summarised. A roll-up that
 /// scrolls the terminal at exactly the moment something is wrong is one the
 /// reader stops using.
 const PROBLEM_ROW_CAP: usize = 10;
 
-/// The two cluster-wide reads both roll-ups share, taken ONCE.
-///
-/// One read, not two: the pinned list and the problem list are printed
-/// as one report, and two independent fetches would let the two
-/// sections describe two different instants — and would double the cost
-/// on a large cluster for nothing.
-///
-/// Each side keeps its own `Result` rather than being unwrapped here,
-/// because the two sections must fail differently: the pinned section
-/// is decorative and stays silent, and the problem section must NOT
-/// (see [`print_problem_applications`]).
-pub(crate) struct ClusterApplications {
-    pub(crate) apps: Result<Vec<Value>>,
-    pub(crate) argo: Result<Vec<Value>>,
-}
-
-impl ClusterApplications {
-    /// Read both lists through an already-resolved kubeconfig path.
-    pub(crate) fn read(kubeconfig: &std::path::Path) -> Self {
-        Self {
-            apps: kubectl_get_json_by_selector("application.apprafter.io", "", None, kubeconfig),
-            argo: kubectl_get_json_by_selector(
-                "application.argoproj.io",
-                "",
-                Some(crate::commands::app::ARGOCD_NAMESPACE),
-                kubeconfig,
-            ),
-        }
-    }
-}
-
 /// The cluster's application-health verdict (2.22h / D16), printed LAST.
 ///
 /// Placed after everything else because it is the answer to "is anything
 /// wrong?", and the tail of the output is what a terminal leaves on screen.
+///
+/// `apps` is the roll-up the caller derived ONCE from its single cluster-wide
+/// read — the very [`AppRollup`] [`print_pinned_applications`] rendered the
+/// pins from (WI-1010) — or the read's own refusal, the typed section's
+/// `NotRead` error ([`UiError`], whose message is the `CliError` the read
+/// raised, byte for byte — B2). Deriving it here would compute the pins twice
+/// and let the two sections describe two instants.
 ///
 /// THREE DELIBERATE INVERSIONS of the pinned roll-up this sits next to. That
 /// one is decorative and says so; this one is a health signal, and a health
@@ -87,86 +79,80 @@ impl ClusterApplications {
 ///     the roll-up cannot resolve that way is still listed, and labelled as
 ///     unresolvable, rather than dropped.
 pub(crate) fn print_problem_applications(
-    crs: std::result::Result<&[Value], &CliError>,
-    argo: std::result::Result<&[Value], &CliError>,
+    apps: std::result::Result<&AppRollup, &UiError>,
     now: &DateTime<Utc>,
 ) {
     println!();
-    // ONLY the application read can silence this section. The problem data
-    // lives entirely on the AppRafter CRs; the Argo CD read supplies NAMES.
-    // Discarding a complete problem list because the naming lookup failed
-    // would report "unknown" about state we successfully read, and would make
-    // this section newly dependent on read access to the argocd namespace.
-    let crs = match crs {
-        Ok(c) => c,
+    // The only error this can carry is the APPLICATION read's: the problem
+    // facts live on the AppRafter CRs. A failed Argo CD name lookup is not an
+    // error here at all — it reached the roll-up as `naming_failed`, so the
+    // rows below keep printing, named by their CRs, with a note that says why
+    // — rather than a complete problem list being discarded because its
+    // NAMING lookup failed.
+    let apps = match apps {
+        Ok(a) => a,
         Err(e) => {
             println!(
                 "{}",
                 cli_core::style::warn(&format!(
-                    "Applications: could not read ({e}) — problem state unknown."
+                    "Applications: could not read ({}) — problem state unknown.",
+                    e.message
                 ))
             );
             return;
         }
     };
-    let (argo, naming_failed) = match argo {
-        Ok(a) => (a, false),
-        Err(_) => (&[][..], true),
-    };
+    for line in problem_lines(apps, now) {
+        println!("{line}");
+    }
+}
 
-    let live = live_applications(crs);
-    let rows = problem_app_rows(&live, argo, now);
+/// Pure: the problem section under its blank line, for a roll-up that was read — the core's
+/// facts in this module's words (B61). [`print_problem_applications`] prints it.
+pub(crate) fn problem_lines(apps: &AppRollup, now: &DateTime<Utc>) -> Vec<String> {
+    let rows = problem_rows(&apps.problems, now);
     if rows.is_empty() {
         // Two sources, two scopes, and the line says so. A held reconcile is
         // reported however old it is; the ledger is windowed, and a bare
         // "none reporting problems (last 24h)" would leave a reader unsure
         // whether an application stuck since Tuesday had simply aged out.
-        println!(
+        return vec![format!(
             "Applications: {} checked, none held, none reporting problems ({}).",
-            live.len(),
-            crate::commands::app::problem_window_label()
-        );
-        return;
+            apps.checked,
+            problem_window_label(apps.window_hours)
+        )];
     }
 
     let shown = rows.len().min(PROBLEM_ROW_CAP);
-    println!(
-        "{}",
-        cli_core::style::warn(&problem_heading(live.len(), rows.len(), PROBLEM_ROW_CAP))
-    );
+    let mut lines = vec![cli_core::style::warn(&problem_heading(
+        apps.checked,
+        rows.len(),
+        PROBLEM_ROW_CAP,
+    ))];
     for row in rows.iter().take(PROBLEM_ROW_CAP) {
-        println!("{}", cli_core::style::warn(&format!("  {row}")));
+        lines.push(cli_core::style::warn(&format!("  {row}")));
     }
     if rows.len() > shown {
-        println!(
-            "{}",
-            cli_core::style::warn(&format!("  … and {} more", rows.len() - shown))
-        );
+        lines.push(cli_core::style::warn(&format!(
+            "  … and {} more",
+            rows.len() - shown
+        )));
     }
-    if naming_failed {
-        println!(
-            "{}",
-            cli_core::style::warn(
-                "  note: could not read Argo CD registrations — applications are named by their CR"
-            )
-        );
+    if apps.naming_failed {
+        lines.push(cli_core::style::warn(
+            "  note: could not read Argo CD registrations — applications are named by their CR",
+        ));
     }
     // Printed ONCE, not per row — `format_problem_lines` appends its own
     // advisory per call, which is right for one application and a wall for N.
-    println!("  run `apprafter app status <name>` for the full ledger");
+    lines.push("  run `apprafter app status <name>` for the full ledger".to_string());
+    lines
 }
 
-/// The applications a roll-up may speak about: everything not on its way out.
-///
-/// Deletion-marked CRs are excluded from BOTH the tally and the rows. The
-/// Application controller evicts the in-memory ledger and returns before it
-/// ever flushes again for a dying object, so whatever entries such a CR still
-/// carries can never be updated or cleared — they would be permanent phantom
-/// rows for something already being deleted.
-pub(crate) fn live_applications(crs: &[Value]) -> Vec<&Value> {
-    crs.iter()
-        .filter(|c| c.pointer("/metadata/deletionTimestamp").is_none())
-        .collect()
+/// How the ledger's horizon reads to a human; the number is the core's (B62), so it lives in
+/// exactly one place.
+fn problem_window_label(hours: u32) -> String {
+    format!("last {hours}h")
 }
 
 /// List every application currently held at an image digest (ADR 0059).
@@ -174,32 +160,46 @@ pub(crate) fn live_applications(crs: &[Value]) -> Vec<&Value> {
 /// Best-effort and silent on failure: this is a decorative section beside a
 /// health signal, and an unreadable application list must not turn the
 /// command into an error. The health signal it sits next to is the one that
-/// speaks up about a failed read.
+/// speaks up about a failed read — and that is also why this takes the pins
+/// the caller already derived ([`AppRollup::pinned`], WI-1010) and never
+/// touches the cluster itself: when the application read failed, the roll-up
+/// was never built and this section is not printed at all.
 ///
 /// It exists because a pin is invisible to a reader of the Git repository, so
 /// without a cluster-wide view an operator would have to run `app status` per
 /// application to discover which ones have stopped receiving builds.
-pub(crate) fn print_pinned_applications(items: &[Value]) {
-    // `items` is the caller's single cluster-wide read (`-A`, empty selector —
-    // `kubectl_get_json` with no namespace does NOT pass `-A` and would
+pub(crate) fn print_pinned_applications(pinned: &[PinnedApp]) {
+    // `pinned` is the caller's roll-up of the ONE cluster-wide read (`-A`, empty
+    // selector — `kubectl_get_json` with no namespace does NOT pass `-A` and would
     // silently list only the kubeconfig's default namespace, which reads as
-    // "nothing is pinned"). It is shared with the problem roll-up so both
-    // sections describe one instant.
-    let rows = pinned_app_rows(items);
-    if rows.is_empty() {
+    // "nothing is pinned") shared with the problem roll-up, so both sections
+    // describe one instant.
+    let lines = pinned_lines(pinned);
+    if lines.is_empty() {
         return;
     }
     println!();
-    println!(
-        "{}",
-        cli_core::style::warn(&format!(
-            "Pinned applications ({}) — held at a digest, NOT following their tag:",
-            rows.len()
-        ))
-    );
-    for row in rows {
-        println!("{}", cli_core::style::warn(&format!("  {row}")));
+    for line in lines {
+        println!("{line}");
     }
+}
+
+/// Pure: the pinned section's lines — a heading with the count and a row each — or none when
+/// nothing is pinned.
+pub(crate) fn pinned_lines(pinned: &[PinnedApp]) -> Vec<String> {
+    let rows = pinned_rows(pinned);
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![cli_core::style::warn(&format!(
+        "Pinned applications ({}) — held at a digest, NOT following their tag:",
+        rows.len()
+    ))];
+    lines.extend(
+        rows.iter()
+            .map(|row| cli_core::style::warn(&format!("  {row}"))),
+    );
+    lines
 }
 
 /// Pure: the heading above the problem rows.
@@ -209,7 +209,7 @@ pub(crate) fn print_pinned_applications(items: &[Value]) {
 /// contradicts the "… and N more" line directly beneath it and understates the
 /// blast radius at exactly the moment the number gets quoted into an incident
 /// channel.
-pub(crate) fn problem_heading(checked: usize, total: usize, cap: usize) -> String {
+pub(crate) fn problem_heading(checked: u32, total: usize, cap: usize) -> String {
     let scope = if total > cap {
         format!(" (showing the {cap} most recent)")
     } else {
@@ -218,170 +218,127 @@ pub(crate) fn problem_heading(checked: usize, total: usize, cap: usize) -> Strin
     format!("Applications: {checked} checked, {total} reporting problems{scope}:")
 }
 
-/// Pure: one row per application carrying a problem the reader should see.
+/// Pure: one row per application the core reports, most recent first.
 ///
-/// Takes BOTH lists because the identity a reader can act on lives on the Argo
-/// CD side. The join is the one `app status` already performs, run backwards:
-/// `apprafter_app_refs` reads EVERY workload out of an Argo Application's
-/// `status.resources[]`, each with its own namespace — so `(namespace,
-/// cr-name)` maps to the logical name `apprafter.io/application` and the
-/// environment.
-///
-/// ADR 0062: a registration is a bundle of 1..N workloads. Until 2.27b this
-/// indexed `find_apprafter_app_name` — the FIRST workload only — so a bundle's
-/// second and later workloads never resolved, and a broken sibling rendered as
-/// `shop/worker — logical name unresolved`. That suffix was true when it was
-/// written and stopped being true the moment `app status <registration>`
-/// learned to find every workload; a roll-up whose job is to name what is
-/// burning must not disclaim the name of the thing that is burning.
-///
-/// An application with problems that does NOT resolve through the join is
-/// still listed, marked unclaimed. Dropping it would hide exactly the
-/// applications most likely to be broken, and no positional argument reaches
-/// those — saying so is the honest output.
-pub(crate) fn problem_app_rows(crs: &[&Value], argo: &[Value], now: &DateTime<Utc>) -> Vec<String> {
-    // (namespace, inner CR name) -> display identity, for EVERY workload of
-    // every registration.
-    let mut index: std::collections::HashMap<(String, String), String> =
-        std::collections::HashMap::new();
-    for a in argo {
-        let logical = a
-            .pointer("/metadata/labels/apprafter.io~1application")
-            .and_then(Value::as_str)
-            .or_else(|| a.pointer("/metadata/name").and_then(Value::as_str))
-            .unwrap_or("<unknown>");
-        let env = a
-            .pointer("/metadata/labels/apprafter.io~1environment")
-            .and_then(Value::as_str);
-        let display = match env {
-            Some(e) if !e.is_empty() => format!("{logical} ({e})"),
-            _ => logical.to_string(),
-        };
-        for r in crate::commands::app_open::apprafter_app_refs(a) {
-            // `CrRef::namespace` is `None` when neither the entry nor the
-            // registration names one. That cannot be keyed, so it cannot be
-            // matched — and must not be defaulted, which would file the
-            // workload under some other namespace's identity. It falls
-            // through to the unclaimed row below, which is the honest
-            // answer: we cannot prove which CR it is.
-            let Some(ns) = r.namespace else { continue };
-            index.insert((ns, r.name), display.clone());
-        }
-    }
-
-    let mut rows: Vec<(i64, String)> = Vec::new();
-    for cr in crs {
-        let problems = crate::commands::app::live_problems(cr, now);
-        let held = crate::commands::app::held_reconcile(cr, now);
-        // The FRESHEST entry, explicitly — never `problems.first()`. The
-        // operator writes `recentProblems` sorted by `firstSeen` ASCENDING
-        // (`ProblemLedger::snapshot`), so element 0 is the problem that
-        // started earliest, which says nothing about what is burning now. A
-        // row built from it would name a failure that stopped hours ago and
-        // hide the live one behind "(+N more)" — and, because the same entry
-        // is the sort key, would file the whole application in the wrong place
-        // under a heading that promises "most recent first".
-        let newest = problems.iter().min_by_key(|p| p.age);
-        if newest.is_none() && held.is_none() {
-            continue;
-        }
-        let ns = cr
-            .pointer("/metadata/namespace")
-            .and_then(Value::as_str)
-            .unwrap_or("<unknown>");
-        let name = cr
-            .pointer("/metadata/name")
-            .and_then(Value::as_str)
-            .unwrap_or("<unknown>");
-        let (identity, suffix) = match index.get(&(ns.to_string(), name.to_string())) {
-            Some(display) => (display.clone(), String::new()),
-            // Deliberately not "not registered with Argo CD": an application
-            // that IS registered but has not synced yet has an empty
-            // `status.resources[]`, so the join misses it too. Say what is
-            // actually known — no registration claims it — rather than
-            // asserting a cause that may be false.
-            //
-            // The old wording, "`app status` may not find it under this
-            // name", was a statement about the COMMAND and it went stale:
-            // since 2.27b `app status <registration>` finds every workload
-            // of a bundle, so for the far commoner case that reached here
-            // before — a bundle's second workload — it was simply wrong.
-            // What remains true of the rows that still reach here is that
-            // nothing claims them, and no positional argument names them.
-            None => (
-                format!("{ns}/{name}"),
-                " — claimed by no registered application (it may not have synced yet)".to_string(),
-            ),
-        };
-        // A HELD reconcile outranks anything in the ledger, and is not merely
-        // added beside it. The ledger describes a running application hitting
-        // something; a hold means the operator never applied the workload at
-        // all, so nothing in the ledger can be the thing to fix first. The
-        // ledger's entries are still counted, never dropped.
-        if let Some((reason, message, age)) = held {
-            let more = if problems.is_empty() {
-                String::new()
-            } else {
-                format!(" (+{} more)", problems.len())
-            };
-            // The message can be several joined diagnostics; a roll-up row is
-            // one line per application by construction, so it carries the
-            // first and sends the reader to `app status` for the rest — which
-            // is the line already printed under every roll-up.
-            let head = message.split("; ").next().unwrap_or(message).trim();
-            rows.push((
-                age,
-                format!("{identity}  {reason} (held): {head}{more}{suffix}"),
-            ));
-            continue;
-        }
-        let newest = newest.expect("checked non-empty above");
-        // The newest surviving entry carries the row; the rest are counted.
-        // A row per entry would put five lines on one application and bury
-        // the other applications that are also broken.
-        let more = if problems.len() > 1 {
-            format!(" (+{} more)", problems.len() - 1)
-        } else {
-            String::new()
-        };
-        rows.push((
-            newest.age,
-            format!(
-                "{identity}  {} ({}{}): {}{more}{suffix}",
-                newest.reason,
-                newest.when(now),
-                newest.times(),
-                newest.message
-            ),
-        ));
-    }
+/// Each row names its application the way the READER must type it: the
+/// registration's logical name and environment, which `app status` takes —
+/// never the CR's `metadata.name`, which is author-chosen CUE and not that
+/// argument. An application no registration claims is still listed, by its
+/// CR and marked unclaimed: dropping it would hide exactly the applications
+/// most likely to be broken, and no positional argument reaches those —
+/// saying so is the honest output. (The join itself — every workload of a
+/// bundle, ADR 0062 — is the core's.)
+pub(crate) fn problem_rows(problems: &[ProblemApp], now: &DateTime<Utc>) -> Vec<String> {
+    let mut rows: Vec<(i64, String)> = problems
+        .iter()
+        .filter_map(|app| problem_row(app, now))
+        .collect();
     // Most recent first; ties broken by the rendered text so the order is
     // stable across runs rather than dependent on map iteration.
     rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     rows.into_iter().map(|(_, r)| r).collect()
 }
 
-/// Pure: one line per pinned application in a `kubectl get -o json` list.
-///
-/// Reads `status.image.pinned`, which the operator writes only when the pin
-/// is HONOURED — a rejected pin must not appear here, or an operator would
-/// chase an application that is in fact still following its tag.
-pub(crate) fn pinned_app_rows(items: &[Value]) -> Vec<String> {
-    items
+/// One application's row and the age it sorts by; `None` only for a fact with neither a
+/// hold nor a live ledger entry, which the core never reports.
+fn problem_row(app: &ProblemApp, now: &DateTime<Utc>) -> Option<(i64, String)> {
+    let (identity, suffix) = match &app.registration {
+        Some(registration) => (registration_name(registration), String::new()),
+        // Deliberately not "not registered with Argo CD": an application
+        // that IS registered but has not synced yet has an empty
+        // `status.resources[]`, so the join misses it too. Say what is
+        // actually known — no registration claims it — rather than
+        // asserting a cause that may be false.
+        //
+        // The old wording, "`app status` may not find it under this
+        // name", was a statement about the COMMAND and it went stale:
+        // since 2.27b `app status <registration>` finds every workload
+        // of a bundle, so for the far commoner case that reached here
+        // before — a bundle's second workload — it was simply wrong.
+        // What remains true of the rows that still reach here is that
+        // nothing claims them, and no positional argument names them.
+        None => (
+            format!(
+                "{}/{}",
+                app.namespace.as_deref().unwrap_or("<unknown>"),
+                app.name.as_deref().unwrap_or("<unknown>")
+            ),
+            " — claimed by no registered application (it may not have synced yet)".to_string(),
+        ),
+    };
+    // A HELD reconcile outranks anything in the ledger, and is not merely
+    // added beside it. The ledger describes a running application hitting
+    // something; a hold means the operator never applied the workload at
+    // all, so nothing in the ledger can be the thing to fix first. The
+    // ledger's entries are still counted, never dropped.
+    if let Some(hold) = &app.held {
+        let more = if app.ledger_count == 0 {
+            String::new()
+        } else {
+            format!(" (+{} more)", app.ledger_count)
+        };
+        // The message can be several joined diagnostics; a roll-up row is
+        // one line per application by construction, so it carries the
+        // first and sends the reader to `app status` for the rest — which
+        // is the line already printed under every roll-up.
+        let message = hold.message.as_str();
+        let head = message.split("; ").next().unwrap_or(message).trim();
+        // An unparseable `lastTransitionTime` sorts first: a reason to look,
+        // never a reason to hide a held application.
+        let age = hold
+            .since
+            .as_deref()
+            .and_then(|since| age_secs(since, *now))
+            .unwrap_or(0);
+        return Some((
+            age,
+            format!("{identity}  {} (held): {head}{more}{suffix}", hold.reason),
+        ));
+    }
+    let newest = app.newest.as_ref()?;
+    // The newest surviving entry carries the row; the rest are counted.
+    // A row per entry would put five lines on one application and bury
+    // the other applications that are also broken.
+    let more = if app.ledger_count > 1 {
+        format!(" (+{} more)", app.ledger_count - 1)
+    } else {
+        String::new()
+    };
+    let age = age_secs(&newest.last_seen, *now).unwrap_or(0);
+    Some((
+        age,
+        format!(
+            "{identity}  {} ({}{}): {}{more}{suffix}",
+            newest.reason,
+            problem_when(newest, now),
+            problem_times(newest),
+            newest.message
+        ),
+    ))
+}
+
+/// The name a reader types into `app status`: `logical (env)`, or the logical name alone.
+fn registration_name(registration: &AppRegistration) -> String {
+    let logical = registration.application.as_deref().unwrap_or("<unknown>");
+    match &registration.environment {
+        Some(env) => format!("{logical} ({env})"),
+        None => logical.to_string(),
+    }
+}
+
+/// Pure: one line per pinned application, `namespace/name  reference` — only pins the
+/// operator HONOURED (the core reads `status.image.pinned`): a rejected pin must not appear
+/// here, or an operator would chase an application still following its tag.
+pub(crate) fn pinned_rows(pinned: &[PinnedApp]) -> Vec<String> {
+    pinned
         .iter()
-        .filter_map(|app| {
-            let reference = app
-                .pointer("/status/image/pinned/resolved")
-                .and_then(Value::as_str)?;
-            let name = app
-                .pointer("/metadata/name")
-                .and_then(Value::as_str)
-                .unwrap_or("<unknown>");
-            let ns = app
-                .pointer("/metadata/namespace")
-                .and_then(Value::as_str)
-                .unwrap_or("<unknown>");
-            Some(format!("{ns}/{name}  {reference}"))
+        .map(|app| {
+            format!(
+                "{}/{}  {}",
+                app.namespace.as_deref().unwrap_or("<unknown>"),
+                app.name.as_deref().unwrap_or("<unknown>"),
+                app.reference
+            )
         })
         .collect()
 }
@@ -389,7 +346,22 @@ pub(crate) fn pinned_app_rows(items: &[Value]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use apprafter_core::rollup;
+    use apprafter_core::rollup::live_applications;
+    use serde_json::{json, Value};
+
+    /// B61: the rows `apprafter status` prints for these CRs — the core's facts at `now`
+    /// (`rollup::problems`), then [`problem_rows`]. The tests below keep their fixtures and
+    /// their assertions; only the function under them changed (D.5-d1).
+    fn problem_app_rows(crs: &[&Value], argo: &[Value], now: &DateTime<Utc>) -> Vec<String> {
+        problem_rows(&rollup::problems(crs, argo, *now), now)
+    }
+
+    /// B61: as [`problem_app_rows`], for the pinned rows: `rollup::pinned`, then
+    /// [`pinned_rows`].
+    fn pinned_app_rows(items: &[Value]) -> Vec<String> {
+        pinned_rows(&rollup::pinned(items))
+    }
 
     // ---- ADR 0059: pinned-application roll-up ----
 
@@ -803,5 +775,151 @@ mod tests {
                 cr.pointer("/metadata/name")
             );
         }
+    }
+
+    // ---- D.5-d1: the sections' lines over the core's facts (B61) ----
+
+    /// A clean roll-up still answers (the first inversion of `print_problem_applications`):
+    /// the count checked, both scopes, and the window in the core's hours.
+    #[test]
+    fn problem_lines_say_none_held_and_the_window_when_nothing_is_wrong() {
+        let now = t("2026-09-01T10:06:00+00:00");
+        let apps = vec![
+            json!({ "metadata": { "namespace": "demo", "name": "web" }}),
+            json!({ "metadata": { "namespace": "demo", "name": "api" }}),
+        ];
+        let lines = problem_lines(&rollup::roll_up(&apps, Some(&[][..]), now), &now);
+        assert_eq!(
+            lines,
+            [
+                "Applications: 2 checked, none held, none reporting problems (last 24h)."
+                    .to_string()
+            ]
+        );
+    }
+
+    /// The cap is display only: the true total in the heading, ten rows, how many more, then
+    /// where the full ledger is.
+    #[test]
+    fn problem_lines_cap_the_rows_and_count_the_rest() {
+        let now = t("2026-09-01T10:30:00+00:00");
+        let apps: Vec<Value> = (1..=11)
+            .map(|n| {
+                let seen = format!("2026-09-01T10:{n:02}:00+00:00");
+                cr_with_problems("demo", &format!("app-{n:02}"), &["X"], &seen)
+            })
+            .collect();
+        let lines = problem_lines(&rollup::roll_up(&apps, Some(&[][..]), now), &now);
+        assert_eq!(
+            lines.len(),
+            13,
+            "heading, ten rows, the rest, the hint: {lines:?}"
+        );
+        assert_eq!(
+            lines[0],
+            cli_core::style::warn(&problem_heading(11, 11, PROBLEM_ROW_CAP))
+        );
+        assert!(
+            lines[1].contains("demo/app-11"),
+            "the newest first: {lines:?}"
+        );
+        assert_eq!(lines[11], cli_core::style::warn("  … and 1 more"));
+        assert_eq!(
+            lines[12],
+            "  run `apprafter app status <name>` for the full ledger"
+        );
+    }
+
+    /// The naming note rides the rows only when the registrations could not be read.
+    #[test]
+    fn the_naming_note_follows_the_rows_only_when_registrations_failed() {
+        let now = t("2026-09-01T10:06:00+00:00");
+        let apps = vec![cr_with_problems(
+            "demo",
+            "web",
+            &["X"],
+            "2026-09-01T10:05:00+00:00",
+        )];
+        let note = cli_core::style::warn(
+            "  note: could not read Argo CD registrations — applications are named by their CR",
+        );
+        let unnamed = problem_lines(&rollup::roll_up(&apps, None, now), &now);
+        assert!(unnamed.contains(&note), "{unnamed:?}");
+        let named = problem_lines(&rollup::roll_up(&apps, Some(&[][..]), now), &now);
+        assert!(!named.contains(&note), "{named:?}");
+    }
+
+    /// F10 of d5-a2: two applications last seen at the same second sort by their rows'
+    /// text, so the order never depends on the order of the list.
+    #[test]
+    fn rows_tied_in_age_are_ordered_by_their_text() {
+        let now = t("2026-09-01T10:06:00+00:00");
+        let b = cr_with_problems("demo", "b", &["X"], "2026-09-01T10:05:00+00:00");
+        let a = cr_with_problems("demo", "a", &["X"], "2026-09-01T10:05:00+00:00");
+        let rows = problem_app_rows(&[&b, &a], &[], &now);
+        assert!(rows[0].starts_with("demo/a"), "{rows:?}");
+        assert!(rows[1].starts_with("demo/b"), "{rows:?}");
+    }
+
+    /// The exact words of two rows: one sighting with nothing more (no count, no "(+N
+    /// more)"), and a hold whose message joins two diagnostics (the first only, no ledger
+    /// beside it).
+    #[test]
+    fn a_row_says_exactly_what_it_carries() {
+        let now = t("2026-09-01T10:06:00+00:00");
+        let mut once = cr_with_problems("demo", "web", &["X"], "2026-09-01T10:05:00+00:00");
+        once["status"]["recentProblems"][0]["count"] = json!(1);
+        let held = cr_held(
+            "demo",
+            "api",
+            "EnvSecretMissing",
+            "secret demo/a not found; secret demo/b not found",
+            "2026-09-01T10:00:00+00:00",
+        );
+        let unclaimed = " — claimed by no registered application (it may not have synced yet)";
+        assert_eq!(
+            problem_app_rows(&[&once, &held], &[], &now),
+            [
+                format!("demo/web  X (now): forbidden: cannot delete resourceclaims{unclaimed}"),
+                format!("demo/api  EnvSecretMissing (held): secret demo/a not found{unclaimed}"),
+            ]
+        );
+    }
+
+    /// A hold whose time will not parse sorts first: a malformed timestamp is a reason to
+    /// look, never a reason to hide it (`held_reconcile`'s rule, kept by the renderer).
+    #[test]
+    fn an_undateable_hold_sorts_first() {
+        let now = t("2026-09-01T10:06:00+00:00");
+        let fresh = cr_with_problems("demo", "web", &["X"], "2026-09-01T10:05:00+00:00");
+        let held = cr_held(
+            "demo",
+            "api",
+            "ResourceClaimPending",
+            "paused",
+            "not-a-time",
+        );
+        let rows = problem_app_rows(&[&fresh, &held], &[], &now);
+        assert!(rows[0].starts_with("demo/api"), "{rows:?}");
+    }
+
+    /// The pinned section: nothing at all when none is pinned (it is decorative), else a
+    /// heading with the count and a row each.
+    #[test]
+    fn pinned_lines_head_the_rows_and_are_empty_when_nothing_is_pinned() {
+        assert!(pinned_lines(&[]).is_empty());
+        let items = vec![json!({
+            "metadata": { "name": "web", "namespace": "demo" },
+            "status": { "image": { "pinned": { "resolved": "ghcr.io/acme/web@sha256:aaa" } } }
+        })];
+        assert_eq!(
+            pinned_lines(&rollup::pinned(&items)),
+            [
+                cli_core::style::warn(
+                    "Pinned applications (1) — held at a digest, NOT following their tag:"
+                ),
+                cli_core::style::warn("  demo/web  ghcr.io/acme/web@sha256:aaa"),
+            ]
+        );
     }
 }

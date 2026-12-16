@@ -11,6 +11,7 @@
 //! rejected by reverting the change in Git, not via this command
 //! (approve-only, spec.md §3.8).
 
+use apprafter_core::migration::PendingPlans;
 use cli_core::{CliError, Result};
 use serde_json::Value;
 use tabled::{Table, Tabled};
@@ -57,42 +58,20 @@ pub fn list() -> Result<()> {
     Ok(())
 }
 
-/// The phase a plan sits in while it is waiting for a human. Also the
-/// value [`plan_row`] falls back to when `status` has not been written
-/// yet, because a plan the controller has only just created is waiting
-/// too.
-pub(crate) const PHASE_PENDING_APPROVAL: &str = "pending-approval";
-
-/// The plans still waiting for a decision, one line each, for the
-/// `apprafter status` roll-up.
-///
-/// Filtered rather than counted: "2 plans awaiting approval" sends the
-/// reader to a second command to find out which, and the whole point
-/// of the roll-up is that it is the first command.
-///
-/// Terminal plans (`approved`, `rejected`, `completed`) are dropped.
-/// The operator garbage-collects them, but GC runs on a reconcile, so
-/// a terminal plan is routinely present in the window before it is
-/// pruned and must not be reported as outstanding work.
-pub(crate) fn pending_plan_rows(items: &[Value]) -> Vec<String> {
-    items
+/// Pure: `namespace/name (classification)` per waiting plan — no parentheses without a
+/// classification, `?` for a part the object does not carry. The rows `apprafter status`
+/// renders from the core's typed [`PendingPlans`] (WI-1010): the derivation happened once,
+/// where the list was read, and no raw Kubernetes list reaches this renderer.
+pub(crate) fn plan_rows(pending: &PendingPlans) -> Vec<String> {
+    pending
+        .plans
         .iter()
-        .filter(|plan| {
-            plan.pointer("/status/phase")
-                .and_then(Value::as_str)
-                .unwrap_or(PHASE_PENDING_APPROVAL)
-                == PHASE_PENDING_APPROVAL
-        })
         .map(|plan| {
-            let (name, namespace) = plan_name_ns(plan);
-            let classification = plan
-                .pointer("/spec/risks/classification")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if classification.is_empty() {
-                format!("{namespace}/{name}")
-            } else {
-                format!("{namespace}/{name} ({classification})")
+            let namespace = plan.namespace.as_deref().unwrap_or("?");
+            let name = plan.name.as_deref().unwrap_or("?");
+            match &plan.classification {
+                Some(classification) => format!("{namespace}/{name} ({classification})"),
+                None => format!("{namespace}/{name}"),
             }
         })
         .collect()
@@ -267,9 +246,18 @@ pub fn reject(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use apprafter_core::migration::pending_plans;
     use serde_json::json;
 
     // ---- 2.23a: the slice `apprafter status` lifts from here ----
+
+    /// The rows `apprafter status` prints (WI-1010): the core's one derivation
+    /// ([`pending_plans`]) off the raw list, then [`plan_rows`] — the exact path the
+    /// command's pending section now runs, with the derivation at the read and the
+    /// renderer holding only the typed `PendingPlans`.
+    fn pending_plan_rows(items: &[Value]) -> Vec<String> {
+        plan_rows(&pending_plans(items))
+    }
 
     fn plan(name: &str, ns: &str, phase: Option<&str>) -> Value {
         let mut v = json!({
@@ -468,5 +456,14 @@ mod tests {
     fn resolve_plan_ns_not_found_error_names_the_plan() {
         let err = resolve_plan_ns(None, "ghost", &[]).unwrap_err().to_string();
         assert!(err.contains("ghost"), "err should name the plan: {err}");
+    }
+
+    /// D.5-d1: a part the object does not carry reads `?`, as `migration list` reads it.
+    #[test]
+    fn a_pending_row_without_a_name_or_namespace_says_so() {
+        assert_eq!(
+            pending_plan_rows(&[json!({ "spec": {} })]),
+            vec!["?/?".to_string()]
+        );
     }
 }

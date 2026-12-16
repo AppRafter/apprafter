@@ -98,6 +98,12 @@ ADRs are never deleted; supersession preserves the historical record.
 | 0064 | [`apprafter app restart` — an explicit roll, because the platform cannot know when a rotation is finished](./0064-app-restart.md) | Accepted |
 | 0065 | [two gaps in the manifest — probes, and JetStream tuning](./0065-probes-and-jetstream-tuning.md) | Accepted |
 | 0066 | [`SharedDatabase` — one database, one credential per consumer](./0066-shared-database.md) | Accepted |
+| 0067 | [AppRafter Desktop — the CLI's GUI twin over a shared `apprafter-core`](./0067-desktop-app-and-apprafter-core.md) | Accepted |
+| 0068 | [Target-store lock — a store's secrets in an encrypted vault, opened per terminal](./0068-target-store-lock.md) | Accepted |
+| 0069 | [Store-lock everyday slots, slot management and key rotation](./0069-store-lock-everyday-slots-and-key-rotation.md) | Accepted |
+| 0071 | [Atomic desktop notifier state — one owner-only frame for the Inbox and the engine checkpoints](./0071-atomic-desktop-notifier-state.md) | Accepted |
+| 0072 | [Disable disk caching for AppRafter-managed kubectl](./0072-kubectl-no-disk-cache.md) | Accepted |
+| 0073 | [Linux desktop tray through KSNI](./0073-linux-desktop-tray-ksni.md) | Accepted |
 
 ## Writing a new record
 

@@ -302,23 +302,49 @@ pub fn parse_applications(workdir: &Path, path: &Path) -> Result<Vec<Application
     parse_applications_from_value(&value)
 }
 
-fn parse_applications_from_value(value: &Value) -> Result<Vec<ApplicationManifest>> {
-    // `kind` alone does NOT identify a workload, and the apiVersion half of
-    // this predicate is load-bearing rather than defensive: Argo CD's own CRD
-    // is `argoproj.io/v1alpha1, kind: Application`, the one foreign apiVersion
-    // that collides exactly with ours, and a package may legitimately ship one
-    // beside the workload it registers. This mirrors the row filter the
-    // renderer applies in `argocd-cue-cmp/entrypoint.sh` (fixture:
-    // `argocd-cue-cmp/testdata/bundle-foreign-kind/`) — the two layers must
-    // agree on what a bundle contains, or the CLI reports a workload count the
-    // renderer never emits.
-    let is_application = |v: &Value| {
-        v.get("kind").and_then(Value::as_str) == Some("Application")
-            && v.get("apiVersion")
-                .and_then(Value::as_str)
-                .is_some_and(|a| a.starts_with("apprafter.io/"))
-    };
+/// Whether one JSON value is an AppRafter Application document.
+///
+/// `kind` alone does NOT identify a workload, and the apiVersion half of
+/// this predicate is load-bearing rather than defensive: Argo CD's own CRD
+/// is `argoproj.io/v1alpha1, kind: Application`, the one foreign apiVersion
+/// that collides exactly with ours, and a package may legitimately ship one
+/// beside the workload it registers. This mirrors the row filter the
+/// renderer applies in `argocd-cue-cmp/entrypoint.sh` (fixture:
+/// `argocd-cue-cmp/testdata/bundle-foreign-kind/`) — the two layers must
+/// agree on what a bundle contains, or the CLI reports a workload count the
+/// renderer never emits.
+fn is_application(v: &Value) -> bool {
+    v.get("kind").and_then(Value::as_str) == Some("Application")
+        && v.get("apiVersion")
+            .and_then(Value::as_str)
+            .is_some_and(|a| a.starts_with("apprafter.io/"))
+}
 
+/// Whether a whole rendered package document contains an AppRafter
+/// Application document — at the root (the unwrapped Style A manifest) or as
+/// a top-level binding value (named Style B wrappers). The SAME walk
+/// [`parse_applications_from_value`] selects with, exposed so a client that
+/// evaluates `cue` itself (the desktop's selected-project read, ADR 0067)
+/// can tell "the evaluation found no AppRafter workload" apart from "one
+/// that failed to decode" — a distinction the Add wizard's read types as
+/// Missing vs unreadable, and the difference between offering a scaffold
+/// and reporting a broken manifest.
+pub fn contains_application_document(value: &Value) -> bool {
+    is_application(value)
+        || value
+            .as_object()
+            .is_some_and(|o| o.values().any(is_application))
+}
+
+/// The typed workload picker over an ALREADY-exported package document —
+/// the same selection [`parse_applications`] makes from `cue export`'s
+/// output, split out for a client that runs `cue` itself (bounded and
+/// cancellable, over the shared injected workspace) and feeds the value
+/// here. Both clients pick the same workloads the same way — one picker,
+/// not a second parser.
+pub fn parse_applications_from_value(value: &Value) -> Result<Vec<ApplicationManifest>> {
+    // The workload predicate is [`is_application`], the one rule shared with
+    // [`contains_application_document`].
     let mut out: Vec<ApplicationManifest> = Vec::new();
     if is_application(value) {
         out.push(serde_json::from_value(value.clone()).map_err(CliError::from)?);
@@ -352,6 +378,23 @@ pub fn parse_application(workdir: &Path, path: &Path) -> Result<ApplicationManif
         // duplicating the error string, which would be a second place to edit
         // when that message changes.
         .expect("parse_applications never returns an empty Ok"))
+}
+
+/// [`parse_applications`] with the cue binary named EXPLICITLY — the same
+/// typed picker over the same `cue export <path> --out json` argv, for a
+/// client that resolves its tools itself (the desktop's `Context`, ADR 0067)
+/// and must not read `CUE_BIN` from the process environment. The Add
+/// wizard's selected-project read (`apprafter-core::apps::manifest_source`)
+/// uses THIS entry point against a scratch workspace laid out by
+/// [`crate::app_workspace`], so both clients pick the same workload the same
+/// way from the same evaluation — never a second parser.
+pub fn parse_applications_with(
+    bin: &Path,
+    workdir: &Path,
+    path: &Path,
+) -> Result<Vec<ApplicationManifest>> {
+    let value = crate::app_workspace::export_json(bin, workdir, path)?;
+    parse_applications_from_value(&value)
 }
 
 #[cfg(test)]

@@ -1,0 +1,46 @@
+[exit 0]
+[terminal]
+Make a new recovery key for the target store at <SANDBOX>/apprafter-config (targets: prod):
+  replace vault key                          a new data key and vault id; every way in that is kept is re-made under them, under its own id
+  replace the store's own key                replaced; 1 cached secret re-encrypted, of 1 target
+  keep    account password of walker on box-a kept if you open the store with it now, or type it when asked; Enter asks again, and only typing `drop` drops it
+  replace recovery key                       replaced: a new recovery key, shown once and typed back
+  update  store.yaml                         `secrets: rotating` until every cached secret is re-encrypted and the old store key is out of the vault, then `locked`
+  note    kept by typing it here: the vault checks the secret against its slot once more — one more derivation of that slot's key
+Anyone who can open this store with your account password — an agent you gave it to for `sudo`, or one that saw you type it — can also change how it opens: give it a lock password and a recovery key only they know and remove yours, which locks you out of it. Run agents under a separate OS user or in a sandbox; on a computer where an agent gets your account password, use a separate lock password instead.
+Anyone with a copy of the vault and this computer's id — any program running as you — can try to guess your account password offline; each computer you add it on is one more such copy. On another computer, after you reinstall the system, or if this computer's id changes, only the recovery key opens this store (and a lock password, if you add one): keep the recovery key at hand, or add a lock password to a store you use on more than one computer. After you change your account password, the old one keeps opening the store until you add the new one.
+  note    with every answer right, password-based key derivation runs at most 4 times starting this change — 1 to open the store, 3 for each of the 1 way in kept by typing. Wrong answers can add more work.
+Copies of the vault made before this — a backup, a snapshot — still open with the old secrets and give the old store key: it decrypts the caches in copies of the targets' state files made before this, and the Hetzner tokens as they are now. Caches written or re-encrypted from now on open only with the new store key. To end the rest: renew the tokens (`apprafter target add <t> --renew`) and the cluster credentials at their source, and delete earlier copies you can.
+Confirm with a secret that opens this store on this computer.
+Account password or recovery key of <SANDBOX>/apprafter-config, to start: 
+If you drop it, the store opens only with the recovery key.
+Type it to keep it, or type `drop` to drop it.
+account password of walker on box-a (slot <SLOT>) of <SANDBOX>/apprafter-config: 
+Enter does not keep account password of walker on box-a (slot <SLOT>) or drop it: type its secret, or type `drop`.
+account password of walker on box-a (slot <SLOT>) of <SANDBOX>/apprafter-config: 
+This recovery key opens the store only when AppRafter says Done; keep your current recovery key until then.Recovery key for <SANDBOX>/apprafter-config · slot <SLOT> — shown only now; write the id on the paper too:
+
+    APPRAFTER-RECOVERY-KEY-1
+    <RECOVERY-KEY>
+
+It opens this store where your account password does not: on another computer, after you reinstall the system, or once this computer's id changes. AppRafter cannot open a locked store without one of its secrets. Keep the recovery key somewhere other than this computer. The recovery key opens nothing without the vault file: include <SANDBOX>/apprafter-config/vault in your backups; it is encrypted. Clear this screen once it is saved.
+Type the recovery key to confirm you saved it (the `APPRAFTER-RECOVERY-KEY-1` prefix is optional): 
+Rotating...
+  Marking the key change
+  Writing the new vault
+  Re-encrypting cached secrets
+  Retiring the old store key
+  Handing over Windows Hello keys of the ways in dropped
+  Finishing
+[stdout]
+Recovered: the secrets of <SANDBOX>/apprafter-config are in its vault, opened by your account password on this computer or the recovery key.
+A command that needs them asks for your account password or the recovery key in its terminal; a command with no terminal is refused.
+  ✓ opened with recovery key (slot <SLOT>) — its fresh secret started this change
+  ✓ account password of walker on box-a (slot <SLOT>) kept
+  ✓ recovery key (slot <SLOT>) replaced
+  ✓ recovery key (slot <SLOT>) added
+  ✓ 1 cached secret(s) re-encrypted
+Done: the new recovery key now opens this store.
+In other terminals, this store's unlock windows normally close within a few seconds. An older version may keep its window until the next use or timeout. To reopen a window, run `apprafter unlock` in that terminal.
+Copies of the vault made before this — a backup, a snapshot — still open with the old secrets and give the old store key: it decrypts the caches in copies of the targets' state files made before this, and the Hetzner tokens as they are now. Caches written or re-encrypted from now on open only with the new store key. To end the rest: renew the tokens (`apprafter target add <t> --renew`) and the cluster credentials at their source, and delete earlier copies you can.
+Keep the previous recovery key until this store has opened once with the new one.

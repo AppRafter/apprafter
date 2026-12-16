@@ -27,12 +27,26 @@
     # and if it is not out in time, pin a helm release binary here the way
     # `cuePinned` pins cue.
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    # Desktop-only pin (WI-636): the desktop app links the SAME system stack
+    # (glibc, GTK, PAM) that the host's login/auth stack runs. This input is
+    # pinned to the revision this machine's NixOS 26.11 (26.11.20261020.
+    # 02c087f) runs — chosen because it matches THIS host, not because exact
+    # revision equality were a rule: what an app actually needs is compatible
+    # symbol versions, and scripts/check-desktop-linux-runtime.py checks the
+    # built binary's real runtime against that. The CLI input above
+    # (nixos-26.05, glibc 2.42) stays the default shell's world; a desktop
+    # process mixing the two glibcs is the startup ABI crash WI-635
+    # diagnosed (host pam_unix 1.7.2 needs GLIBC_2.43 + transitive libcrypt).
+    # Consumed ONLY by desktopShell; nothing else may use it. The lock entry
+    # is generated (`nix flake lock --update-input nixpkgs-desktop`).
+    nixpkgs-desktop.url = "github:NixOS/nixpkgs/02c087f3fe673c9e317f206a627cb6b910336dbe";
     flake-utils.url = "github:numtide/flake-utils";
   };
 
   outputs =
     {
       nixpkgs,
+      nixpkgs-desktop,
       flake-utils,
       ...
     }:
@@ -107,112 +121,246 @@
           dontConfigure = true;
           installPhase = "install -Dm755 cue $out/bin/cue";
         };
+
+        # Desktop-only nixpkgs (see the `nixpkgs-desktop` input above). Used
+        # ONLY by desktopShell: the default shell, cuePinned, restic and every
+        # other pin below keep `pkgs` (nixos-26.05) untouched.
+        desktopPkgs = nixpkgs-desktop.legacyPackages.${system};
+
+        # tauri-driver (WI-829): gone from nixpkgs — removed alongside
+        # webkitgtk 4.0/libsoup 2.4 (cargo-tauri_1's removal throw), so
+        # NEITHER locked pin carries it and it cannot be taken from `packages`
+        # the way xvfb-run is. Tauri's WebDriver tests still need it: it
+        # speaks WebDriver to WebKitWebDriver (in this shell via
+        # webkitgtk_4_1) with the Tauri-specific options e2e tooling passes.
+        # Built from the crates.io release INSIDE the existing desktop pin's
+        # toolchain (desktopPkgs.rustPlatform — the same 26.11 world that
+        # builds the app), no new nixpkgs input. 2.1.0 is the latest stable
+        # (the 3.0 line is alpha; rust-version 1.90 sits under this pin's
+        # rustc); the fetchCrate hash verifies the fetched artifact and
+        # cargoHash pins the vendored dependency closure from that source's
+        # Cargo.lock. Consumed ONLY by desktopShell, like desktopPkgs itself.
+        tauriDriver = desktopPkgs.rustPlatform.buildRustPackage {
+          pname = "tauri-driver";
+          version = "2.1.0";
+          src = desktopPkgs.fetchCrate {
+            pname = "tauri-driver";
+            version = "2.1.0";
+            # TWO hashes describe the SAME pinned 2.1.0 artifact. crates.io's
+            # published cksum for the .crate FILE is
+            # 2f2e29bd…b0c1953 (hex) = sha256-Ly4pvWkA+3GN/cBvLno3HWCHwIXar4NwmEfvPmsMGVM=
+            # — independently confirmed by curl download + sha256sum and by
+            # crates.io's registry index. But fetchCrate at this pin defaults
+            # to unpack=true (it is a fetchzip), so its `hash` verifies the
+            # UNPACKED tree, which is sha256-Ttik3t/IUnze3SHcpH9zPS1UwW9B/V70Wvel+eBHhOE=
+            # — recorded from the sandbox fetch and reproducible.
+            hash = "sha256-Ttik3t/IUnze3SHcpH9zPS1UwW9B/V70Wvel+eBHhOE=";
+          };
+          # Vendored dependency closure of the source's Cargo.lock (WI-829),
+          # discovered from the fixed-output vendor fetch. The intentional
+          # fakeHash discovery failure was recorded once.
+          cargoHash = "sha256-x7cz2KLNLJRlPqahV/BwyYJcncfUyhIp6/gORhvudZI=";
+        };
+
+        # AppRafter Desktop (ADR 0067). A SEPARATE shell so the default one does not
+        # pull a WebKitGTK/GTK closure. x86_64-linux only — macOS/Windows desktop work
+        # uses rustup + bun (design spec §6.1). The Tauri CLI comes from desktop/bun.lock
+        # (`bun run tauri`), NOT nixpkgs' cargo-tauri (one minor behind): tauri-cli
+        # refuses a build whose crate and @tauri-apps/api minors disagree. Rust comes
+        # from rustup (desktop/rust-toolchain.toml), which nixpkgs' rustc would ignore.
+        # bun comes from mise (mise.toml pins 1.4) or the user's own install, the same
+        # way: nixpkgs' bun is 1.3 at the locked rev and cannot read desktop/bun.lock
+        # (lockfileVersion 2, written by bun 1.4). The shellHook warns, never fails,
+        # when the bun on PATH is not 1.4.x.
+        #
+        # The GTK/PAM library graph comes from desktopPkgs (the host's
+        # 26.11 world, glibc 2.44) — NEVER from `pkgs`, and the ambient
+        # LD_LIBRARY_PATH is NOT appended to (see the shellHook). The small
+        # CLI leaf tools in `packages` stay on the old pin: cue is a static
+        # upstream binary and just/jq/git/xvfb-run are not part of the GUI
+        # library graph, so no GTK/PAM from the old pkgs reaches the app's
+        # process. That is a statement about this graph, not about process
+        # inheritance in general — anything spawned with this shell's
+        # environment inherits its (coherent) LD path by design.
+        desktopShell = desktopPkgs.mkShell {
+          name = "apprafter-desktop";
+          # Build tooling from the SAME nixpkgs as the libraries it wraps, or
+          # pkg-config lookups and wrapGAppsHook's schema/install-file handling
+          # would mix 26.05 and 26.11 paths inside one build.
+          nativeBuildInputs = with desktopPkgs; [ pkg-config wrapGAppsHook3 ];
+          # linux-pam: desktop/os-auth's PAM fallback links -lpam (nonstick's libpam-sys).
+          # No appindicator: the app has no tray yet, and nothing in its graph links or loads
+          # one (`cargo tree -i libappindicator` prints nothing); it returns with the tray.
+          buildInputs = with desktopPkgs; [
+            webkitgtk_4_1 gtk3 libsoup_3 librsvg glib-networking
+            gsettings-desktop-schemas dbus linux-pam
+          ];
+          packages = with pkgs; [
+            cuePinned just jq git xvfb-run tauriDriver
+            # kubectl (WI-835): native Core drives its unmodified kubectl
+            # subprocess path against the owned loopback fixture from THIS
+            # shell. Same nixos-26.05 kubectl as the default shell — a leaf
+            # tool on the old pin, per the policy above, never a runtime
+            # dependency of the app.
+            kubectl
+            # openssl (WI-855): test-only CLI that issues the self-signed
+            # certificate for the owned loopback HTTPS fixture (WI-854); the
+            # app never runs it. From the existing locked desktop input
+            # (desktopPkgs) — no new input, no lockfile change.
+            desktopPkgs.openssl
+          ];
+          # Rust >= 1.90 links x86_64-linux-gnu with its bundled rust-lld;
+          # pointing cargo at THIS shell's cc gives the binary the desktop
+          # glibc's loader/PT_INTERP (verified on the actual build). It does
+          # NOT by itself produce GTK RUNPATHs — the observed build has a
+          # correct interpreter but no GTK RUNPATH — so launch the app from
+          # THIS shell (its LD_LIBRARY_PATH) and verify it with
+          # scripts/check-desktop-linux-runtime.py
+          # --library-path="$LD_LIBRARY_PATH" before starting it.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${desktopPkgs.stdenv.cc}/bin/cc";
+          shellHook = ''
+            # GTK file chooser and HiDPI scale need the schemas (NixOS wiki, Tauri).
+            export XDG_DATA_DIRS="$GSETTINGS_SCHEMAS_PATH''${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
+            export GIO_MODULE_DIR="${desktopPkgs.glib-networking}/lib/gio/modules/"
+            # Every library the app loads, from THIS shell's closure ONLY.
+            # Deliberately NOT extended with the ambient LD_LIBRARY_PATH: a
+            # NixOS user profile can carry a foreign gnutls built against a
+            # different glibc, and glib-networking's GIO TLS module would load
+            # it and crash the app at startup (the WI-635 failure). glib-networking
+            # and its gnutls provider are therefore listed explicitly so the
+            # coherent 26.11 build wins outright. (atk ships inside
+            # at-spi2-core.) linux-pam: every desktop/os-auth binary links libpam.
+            export LD_LIBRARY_PATH="${
+              desktopPkgs.lib.makeLibraryPath (
+                with desktopPkgs;
+                [
+                  webkitgtk_4_1 gtk3 libsoup_3 glib glib-networking gnutls cairo
+                  pango gdk-pixbuf harfbuzz at-spi2-core librsvg dbus linux-pam
+                ]
+              )
+            }"
+            case "$(bun --version 2>/dev/null)" in
+              1.4.*) ;;
+              *) echo "apprafter-desktop: desktop/bun.lock needs bun 1.4.x, found '$(bun --version 2>/dev/null || echo none)' — install it with mise (mise.toml) or from bun.sh" >&2 ;;
+            esac
+          '';
+        };
       in
       {
-        devShells.default = pkgs.lib.warnIf (resticWarning != null) resticWarning (pkgs.mkShell {
-          name = "apprafter";
+        devShells = {
+          default = pkgs.lib.warnIf (resticWarning != null) resticWarning (pkgs.mkShell ({
+            name = "apprafter";
 
-          packages = with pkgs; [
-            # Configuration language — the version pinned above, NOT nixpkgs'.
-            # See the `cuePinned` comment for why.
-            cuePinned
+            packages = with pkgs; [
+              # Configuration language — the version pinned above, NOT nixpkgs'.
+              # See the `cuePinned` comment for why.
+              cuePinned
 
-            # Argo CD ships custom resource health as Lua in `argocd-cm`, and a
-            # broken script fails SILENTLY — Argo logs it and falls back. This
-            # is what `scripts/check-argocd-health-lua.sh` runs them under.
-            lua
+              # Argo CD ships custom resource health as Lua in `argocd-cm`, and a
+              # broken script fails SILENTLY — Argo logs it and falls back. This
+              # is what `scripts/check-argocd-health-lua.sh` runs them under.
+              lua
 
-            # Rust toolchain
-            cargo
-            rustc
-            rustfmt
-            clippy
-            rust-analyzer
+              # Rust toolchain
+              cargo
+              rustc
+              rustfmt
+              clippy
+              rust-analyzer
 
-            # Dependency health, which the version watcher cannot see: an
-            # abandoned crate sits on its own final release forever and so is
-            # never "behind". `scripts/cargo-deny.sh` falls back to
-            # `nix run nixpkgs#cargo-deny` without this, but having it in the
-            # shell keeps the dev-loop run fast.
-            cargo-deny
+              # Dependency health, which the version watcher cannot see: an
+              # abandoned crate sits on its own final release forever and so is
+              # never "behind". `scripts/cargo-deny.sh` falls back to
+              # `nix run nixpkgs#cargo-deny` without this, but having it in the
+              # shell keeps the dev-loop run fast.
+              cargo-deny
 
-            # JavaScript / TypeScript runtime (for Backstage tooling)
-            bun
+              # JavaScript / TypeScript runtime (for Backstage tooling)
+              bun
 
-            # Kubernetes tooling
-            kubectl
-            k9s
-            kubernetes-helm
-            k3d
-            kind # local e2e cluster on podman (rootless) — k3d needs docker
-            argocd
-            cilium-cli
+              # Kubernetes tooling
+              kubectl
+              k9s
+              kubernetes-helm
+              k3d
+              kind # local e2e cluster on podman (rootless) — k3d needs docker
+              argocd
+              cilium-cli
 
-            # Talos / bare-metal
-            talosctl
+              # Talos / bare-metal
+              talosctl
 
-            # Container build / supply-chain
-            cosign
-            syft
-            trivy
-            grype
+              # Container build / supply-chain
+              cosign
+              syft
+              trivy
+              grype
 
-            # Repo tooling
-            just
-            lefthook
-            age
-            sops
-            jq
-            git
+              # Repo tooling
+              just
+              lefthook
+              age
+              sops
+              jq
+              git
 
-            # Backups: `apprafter backup create/list/show/check/prune`,
-            # `restore` and `export` run restic locally. Held to the runner's
-            # minor by `resticWarning` above.
-            restic
+              # Backups: `apprafter backup create/list/show/check/prune`,
+              # `restore` and `export` run restic locally. Held to the runner's
+              # minor by `resticWarning` above.
+              restic
 
-            # Documentation site. ONE python env — `nix shell
-            # nixpkgs#python3Packages.mkdocs-material` ships no `mkdocs`
-            # binary, and adding `python3Packages.mkdocs` alongside it
-            # yields a second env whose site-packages lacks the theme
-            # ("Unrecognised theme name: 'material'"). literate-nav
-            # renders the generated CLI reference nav (docsgen SUMMARY.md);
-            # redirects is installed for the W5 IA move.
-            (python3.withPackages (ps: [
-              ps.mkdocs-material
-              ps.mkdocs-literate-nav
-              ps.mkdocs-redirects
-            ]))
-          ];
+              # Documentation site. ONE python env — `nix shell
+              # nixpkgs#python3Packages.mkdocs-material` ships no `mkdocs`
+              # binary, and adding `python3Packages.mkdocs` alongside it
+              # yields a second env whose site-packages lacks the theme
+              # ("Unrecognised theme name: 'material'"). literate-nav
+              # renders the generated CLI reference nav (docsgen SUMMARY.md);
+              # redirects is installed for the W5 IA move.
+              (python3.withPackages (ps: [
+                ps.mkdocs-material
+                ps.mkdocs-literate-nav
+                ps.mkdocs-redirects
+              ]))
+            ];
 
-          # mkdocs-material 9.7.6 prints a red MkDocs-2.0 advocacy banner on
-          # EVERY mkdocs invocation (material/templates/__init__.py gates it
-          # on this variable). It is upstream's opinion of a framework
-          # release this site does not run — the line readers react to,
-          # "Currently unlicensed - unsuitable for production use", is about
-          # MkDocs 2.0 and not about the theme here.
-          #
-          # Silenced in the devShell rather than in the Justfile because
-          # every call site goes through `nix develop`: `just docs-serve`,
-          # `just docs-build`, `scripts/docs-check.sh` and release-docs.yml.
-          # Three prefixed recipes would leave the CI logs noisy and would
-          # miss any future `nix develop --command mkdocs ...` typed by hand.
-          #
-          # It also shrinks a real hazard: scripts/docs-check.sh tees mkdocs
-          # stderr into a file it then pattern-matches, so third-party output
-          # in that stream is one grep collision away from a false failure.
-          NO_MKDOCS_2_WARNING = "1";
+            # mkdocs-material 9.7.6 prints a red MkDocs-2.0 advocacy banner on
+            # EVERY mkdocs invocation (material/templates/__init__.py gates it
+            # on this variable). It is upstream's opinion of a framework
+            # release this site does not run — the line readers react to,
+            # "Currently unlicensed - unsuitable for production use", is about
+            # MkDocs 2.0 and not about the theme here.
+            #
+            # Silenced in the devShell rather than in the Justfile because
+            # every call site goes through `nix develop`: `just docs-serve`,
+            # `just docs-build`, `scripts/docs-check.sh` and release-docs.yml.
+            # Three prefixed recipes would leave the CI logs noisy and would
+            # miss any future `nix develop --command mkdocs ...` typed by hand.
+            #
+            # It also shrinks a real hazard: scripts/docs-check.sh tees mkdocs
+            # stderr into a file it then pattern-matches, so third-party output
+            # in that stream is one grep collision away from a false failure.
+            NO_MKDOCS_2_WARNING = "1";
 
-          shellHook = ''
-            echo "AppRafter dev shell ready."
-            echo
-            echo "Useful commands:"
-            echo "  just --list      # available targets"
-            echo "  just bootstrap   # install git hooks"
-            echo "  just lint        # CUE + SPDX + docs + conditional Rust/TS"
-            echo "  just e2e-up      # local k3d cluster"
-            echo
-          '';
-        });
+            shellHook = ''
+              echo "AppRafter dev shell ready."
+              echo
+              echo "Useful commands:"
+              echo "  just --list      # available targets"
+              echo "  just bootstrap   # install git hooks"
+              echo "  just lint        # CUE + SPDX + docs + conditional Rust/TS"
+              echo "  just e2e-up      # local k3d cluster"
+              echo
+            '';
+          }
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            # D.4b B10: apprafter-os-slots loads libpam at run time (dlopen, never a link, so the
+            # CLI starts where libpam is absent). NixOS has no global library directory, so a
+            # build in this shell records this path (`option_env!`) and tries it before
+            # `libpam.so.0`; the released gnu binary finds libpam through nix-ld instead.
+            APPRAFTER_LIBPAM = "${pkgs.linux-pam}/lib/libpam.so.0";
+          }));
+        }
+        // pkgs.lib.optionalAttrs (system == "x86_64-linux") { desktop = desktopShell; };
 
         # Exposed so `scripts/cue` can reach the pinned binary WITHOUT
         # `nix develop`, whose shellHook prints a banner onto stdout and would

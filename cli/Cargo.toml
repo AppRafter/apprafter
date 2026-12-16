@@ -7,15 +7,17 @@ members = [
     "cli-core",
     "cli-state",
     "cli-providers",
+    "apprafter-core",
     "backup-core",
     "apprafter-backup",
+    "os-slots",
 ]
 
 [workspace.package]
 # Bumped to match each released patch tag per the CONTRIBUTING.md
 # "Versioning" rule. Drifted at 0.1.2 from initial v0.1.2 commit
 # through v0.1.76; the policy starts at v0.1.77.
-version      = "0.2.79"
+version      = "0.2.80"
 edition      = "2021"
 rust-version = "1.89"
 # Never published to crates.io: these crates are a product, not a library,
@@ -121,3 +123,12 @@ futures              = "0.3"
 lto         = "thin"
 codegen-units = 1
 strip       = "symbols"
+
+# The vault's Argon2id (D.4a T17): debug builds — every test — run the 256 MiB release
+# derivation optimised, about a second instead of tens of seconds. Profiles are
+# workspace-root only; desktop/Cargo.toml carries the same two tables.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

@@ -7,6 +7,44 @@ the patch matches the (sub-)subphase. Milestone tags
 (`v0.1.0-mvp`, `v0.2.0-services`, etc.) point at the closing
 patch of each phase.
 
+## Desktop — unreleased
+
+- **Applications:** remove one registration or its labelled group on the selected target.
+  Review the affected resources and choose whether to retain them. If removal stops partway
+  through, the result names the requests already accepted and the registrations not attempted.
+- **Applications:** request a restart of one workload or a whole registration. Review replica
+  counts before confirming, then check which Deployment requests were accepted and which
+  Application records were written.
+- **Applications:** roll a registration back to a Git revision or pin one workload to an image
+  digest. After confirming, check the requested revision or pin separately from the observed
+  sync revision or image, including when the server’s reply was lost.
+- **Applications:** release one workload’s image pin after reviewing its pinned image and tag.
+  Check the current pin and observed image even if the release request lost its reply.
+- **Applications:** validate a local CUE package or a single file without configuring a cluster.
+  Review the evaluated files, workload roster and original diagnostics from **Validate manifest…**.
+- **Applications:** generate a starter from **Scaffold project…** without registering an
+  application. Creating a new file and replacing an existing one require distinct reviews;
+  the result reports the manifest write, legacy module cleanup and `.gitignore` change.
+
+### Walked
+
+- **All eleven Applications actions passed together against a real disposable kind
+  cluster.** In one Linux Desktop session — a real WebView build, with Argo CD and the
+  platform’s operator in the path — add, list, status, logs, open, remove, restart,
+  rollback, unpin, scaffold and validate completed 28 fixture checks with 54 of 54
+  assertions green, with no stage left unverified. Cascading cleanup, accepted
+  explicitly, removed one registration together with its workload’s custom resource and
+  Deployment, while the primary registration and both of its workloads survived. A
+  pinned workload’s running container verifiably moved to the pinned image, held it
+  through the next reconcile and returned to the original image after the pin was
+  released — a distinct pod each time, with the sibling workload’s pod and image
+  untouched — and the running container content matched the workload’s original OCI
+  manifest and config. Recorded on Linux only. That 54-of-54 walk was the first, on a
+  build that predates the `79f0df35` candidate; the final walk of the same eleven actions
+  on that candidate stayed green in one Linux Desktop session — 28 fixture
+  checks and 58 of 58 assertions, exit 0. macOS and Windows are outside this slice:
+  native package verification there is deferred, and nothing in this entry waits on it.
+
 ## Phase 2 — Platform-services core closed 2026-06-10 (milestone M2, plan gate 2.1–2.12)
 
 ## cli v0.2.76 / platform-stack 0.2.78 — a backup carries the streams now, and an older snapshot still says it does not (2.6d-6, unreleased)

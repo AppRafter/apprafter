@@ -6,6 +6,7 @@
 // it lands on apprafter.dev.
 
 import { describe, expect, test } from 'bun:test';
+import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { cueTokenize } from './src/lib/cue-highlight';
@@ -566,23 +567,67 @@ describe('download surface (2.23b)', () => {
     expect(sh).toMatch(/build from source/i);
   });
 
-  test('the installer NEVER asks GitHub for /releases/latest', () => {
-    // THE bug this whole surface exists to fix. Five workflows publish
+  test('the installer NEVER asks GitHub for /releases/latest and paginates past fixed windows', () => {
+    // THE bug this whole surface exists to fix. Six workflows publish
     // releases into this monorepo, so /releases/latest returns the newest
-    // across ALL series and the download URL built from it 404s. The
-    // filter must be the exact-triple one, stricter than the CLI's semver
-    // check — `v0.1.0-mvp` is a real tag here with real assets.
+    // across ALL series and the download URL built from it 404s; a fixed
+    // 30-release window also breaks under bursts of desktop/chart releases.
     const sh = installer();
     // Comment lines are excluded: the header explains WHY /releases/latest
-    // is wrong and has to be allowed to name it. A check that cannot tell
-    // an explanation from a call would delete the explanation.
+    // and fixed windows fail and has to be allowed to name them.
     const code = sh
       .split('\n')
       .filter((l) => !l.trimStart().startsWith('#'))
       .join('\n');
     expect(code).not.toContain('releases/latest');
-    expect(code).toContain('releases?per_page=30');
+    expect(code).not.toContain('per_page=30');
+    expect(code).toContain('releases?per_page=100&page=$page');
     expect(code).toContain('^v[0-9]+\\.[0-9]+\\.[0-9]+$');
+  });
+
+  test('install.sh passes POSIX syntax check and resolves past a 100-entry non-CLI page', async () => {
+    const shPath = join(ROOT, 'public/install.sh');
+    const syntax = spawnSync('sh', ['-n', shPath], { encoding: 'utf8' });
+    expect(syntax.status).toBe(0);
+
+    const requestedPages: string[] = [];
+    const page1 = Array.from({ length: 100 }, (_, i) => ({
+      tag_name: i % 2 === 0 ? `desktop/v0.1.${i}` : `platform-stack/v0.2.${i}`,
+    }));
+    const page2 = [{ tag_name: 'v0.2.80' }];
+    const server = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === '/repos/AppRafter/apprafter/releases') {
+          const page = url.searchParams.get('page') ?? '1';
+          const perPage = url.searchParams.get('per_page') ?? '';
+          requestedPages.push(`${perPage}:${page}`);
+          return Response.json(page === '1' ? page1 : page2);
+        }
+        return new Response('missing fixture asset', { status: 404 });
+      },
+    });
+    try {
+      const apiBase = `http://127.0.0.1:${server.port}`;
+      const proc = Bun.spawn(['sh', shPath], {
+        env: {
+          ...process.env,
+          APPRAFTER_GITHUB_API_URL: apiBase,
+          APPRAFTER_GITHUB_DOWNLOAD_URL: `${apiBase}/download`,
+        },
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      const [status, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+      expect(status).toBe(1);
+      expect(requestedPages).toEqual(['100:1', '100:2']);
+      expect(stderr).toContain('newest CLI release is v0.2.80');
+      expect(stderr).toContain('could not download');
+    } finally {
+      server.stop(true);
+    }
   });
 
   test('nothing is installed that was not verified', () => {
@@ -622,6 +667,21 @@ describe('download surface (2.23b)', () => {
     expect(from).toBeGreaterThan(-1);
     expect(to).toBeGreaterThan(from);
     expect(section.slice(from, to)).not.toMatch(/v\d+\.\d+\.\d+/);
-    expect(section).toContain('releases?per_page=30');
+    expect(section).toContain('releases?per_page=${perPage}&page=${page}');
+    expect(section).not.toContain('per_page=30');
+    expect(section).toContain('!r?.draft');
+  });
+
+  test('desktop installers, desktop/v tag resolution, and unsigned notes are present', () => {
+    const section = readFileSync(join(ROOT, 'src/components/sections/Download.astro'), 'utf8');
+    expect(section).toContain('AppRafter Desktop');
+    expect(section).toContain('desktop\\/v\\d+\\.\\d+\\.\\d+');
+    for (const kind of ['deb', 'rpm', 'appimage', 'dmg', 'exe', 'msi']) {
+      expect(section).toContain('data-desktop-kind={item.kind}');
+      expect(section).toContain(`'${kind}-sha'`);
+    }
+    expect(section).toContain('com.apple.quarantine');
+    expect(section).toContain('SmartScreen');
+    expect(section).toContain('https://docs.apprafter.dev/operator-guide/desktop-app/');
   });
 });

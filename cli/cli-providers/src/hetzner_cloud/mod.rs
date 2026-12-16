@@ -12,8 +12,8 @@ pub mod user_data;
 
 pub use client::{HetznerCloudClient, DEFAULT_BASE_URL};
 pub use kubeconfig::{
-    default_ssh_identity_path, rewrite_server_url, KubeconfigFetcher, SshCommandRunner,
-    SshKubeconfigFetcher,
+    default_ssh_identity_path, known_hosts_option, rewrite_server_url, KubeconfigFetcher,
+    SshCommandRunner, SshKubeconfigFetcher,
 };
 pub use node_ip::{extract_public_ips, node_ipv6_address, node_public_ips};
 pub use provider::{rule_spec_to_wire, HetznerCloudProvider};
@@ -28,9 +28,9 @@ pub use types::{
     FloatingIpCreateRequest, FloatingIpCreateResponse, FloatingIpListResponse, HomeLocation,
     Location, LocationListResponse, Network, NetworkCreateRequest, NetworkCreateResponse,
     NetworkListResponse, PublicIpv4, PublicIpv6, PublicNet, Server, ServerCreateRequest,
-    ServerCreateResponse, ServerListResponse, ServerStatus, ServerType, ServerTypeListResponse,
-    ServerTypeLocation, SshKey, SshKeyCreateRequest, SshKeyCreateResponse, SshKeyListResponse,
-    Subnet,
+    ServerCreateResponse, ServerListResponse, ServerResponse, ServerStatus, ServerType,
+    ServerTypeListResponse, ServerTypeLocation, SshKey, SshKeyCreateRequest, SshKeyCreateResponse,
+    SshKeyListResponse, Subnet,
 };
 pub use user_data::{
     build_k3s_user_data, swap_eligible_from_env, K3sBootstrapOptions, CLUSTER_CIDR_DUAL_STACK,

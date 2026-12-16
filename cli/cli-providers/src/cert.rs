@@ -8,7 +8,7 @@ use cli_core::{CliError, Result};
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey};
 use rsa::{RsaPrivateKey, RsaPublicKey};
-use x509_cert::der::{DecodePem, Encode};
+use x509_cert::der::{Decode, DecodePem, Encode};
 use x509_cert::ext::pkix::name::GeneralName;
 use x509_cert::ext::pkix::SubjectAltName;
 use x509_cert::Certificate;
@@ -20,6 +20,37 @@ pub struct ImportedCert {
     pub not_after: DateTime<Utc>,
     pub cert_pem: String,
     pub key_pem: String,
+}
+
+/// Public-only metadata parsed from `tls.crt` (`kubernetes.io/tls` Secret data).
+/// Never touches `tls.key`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicCertSummary {
+    pub sans: Vec<String>,
+    pub issuer: Option<String>,
+    pub not_before: Option<DateTime<Utc>>,
+    pub not_after: Option<DateTime<Utc>>,
+}
+
+/// Decode base64 `tls.crt` bytes and parse only public X.509 metadata.
+pub fn inspect_tls_crt_base64(tls_crt_b64: &str) -> Option<PublicCertSummary> {
+    use base64::Engine as _;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(tls_crt_b64.trim())
+        .ok()?;
+    let cert = Certificate::from_pem(&raw)
+        .or_else(|_| Certificate::from_der(&raw))
+        .ok()?;
+    let sans = dns_sans(&cert).unwrap_or_default();
+    let issuer = Some(cert.tbs_certificate().issuer().to_string()).filter(|s| !s.is_empty());
+    let not_before = Some(time_to_utc(&cert.tbs_certificate().validity().not_before));
+    let not_after = Some(time_to_utc(&cert.tbs_certificate().validity().not_after));
+    Some(PublicCertSummary {
+        sans,
+        issuer,
+        not_before,
+        not_after,
+    })
 }
 
 // Manual `Debug` that NEVER prints `key_pem` (the private key) — so an
@@ -306,5 +337,18 @@ mod tests {
         assert!(validate_cert_name("Bad_Name").is_err()); // uppercase + underscore
         assert!(validate_cert_name("-lead").is_err());
         assert!(validate_cert_name("").is_err());
+    }
+
+    #[test]
+    fn inspect_tls_crt_base64_extracts_public_metadata_without_key() {
+        let c = parse_and_validate(VALID_CRT, VALID_KEY).unwrap();
+        let s = build_tls_secret("cf-origin-cert-apprafter-dev", "apprafter-system", &c);
+        let crt_b64 = s["data"]["tls.crt"].as_str().unwrap();
+        let summary = inspect_tls_crt_base64(crt_b64).expect("valid tls.crt parses");
+        assert!(summary.sans.iter().any(|s| s == "apprafter.dev"));
+        assert!(summary.issuer.is_some());
+        assert_eq!(summary.not_before, Some(c.not_before));
+        assert_eq!(summary.not_after, Some(c.not_after));
+        assert!(inspect_tls_crt_base64("not-valid-base64!!!").is_none());
     }
 }

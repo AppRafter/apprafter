@@ -17,6 +17,10 @@ indent_size = 2
 [*.{ts,tsx,js,jsx,mjs,cjs}]
 indent_size = 2
 
+# CSS and HTML match Biome's 2-space indent (desktop/).
+[*.{css,html}]
+indent_size = 2
+
 [*.{rs}]
 indent_size = 4
 
@@ -28,3 +32,8 @@ indent_style = tab
 
 [*.{nix}]
 indent_size = 2
+
+# Byte-exact program output; see cli/platform-cli/tests/golden.rs.
+[*.golden]
+insert_final_newline = false
+trim_trailing_whitespace = false

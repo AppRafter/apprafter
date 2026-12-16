@@ -1,0 +1,9 @@
+[exit 1]
+[terminal]
+Error: apprafter::secrets::account_password_refused
+
+  × this computer's machine id cannot be read, and an account-password slot is bound to it
+  help: Use a separate lock password: `apprafter lock on --lock-password` for a new lock,
+        `apprafter lock slot add password` on a locked store.
+
+[stdout]

@@ -17,10 +17,10 @@
 //! inferred automatically; other hosts get a git-only credential.
 
 use std::collections::BTreeMap;
-use std::io::{self, IsTerminal, Write as _};
+use std::io::{self, IsTerminal};
 use std::path::Path;
-use std::process::Command;
 
+use cli_core::kubectl_cache::process_env;
 use cli_core::{CliError, Result};
 use cli_providers::k8s::kubectl::KubectlCli;
 use cli_providers::k8s::sealing::{build_sealed_secret, fetch_controller_public_key};
@@ -61,6 +61,9 @@ pub fn add(
     // no cluster, or a duplicate name. `rotate` below already resolves
     // the cluster first — the correct order was one function away.
     cli_core::tools::preflight_tool(&cli_core::tools::KUBECTL, "apprafter repo creds add")?;
+    // WI-478: the token is asked before the kubeconfig is read from the target store, which
+    // refuses a store other accounts can change; refused here instead, before anything is asked.
+    crate::context::refuse_a_store_others_can_change()?;
 
     let stdin_is_tty = io::stdin().is_terminal();
     let stdout_is_tty = std::io::stdout().is_terminal();
@@ -415,13 +418,9 @@ fn normalize_git_prefix(url_prefix: &str) -> String {
 
 /// Add the scheme back for a repoURL prefix comparison against Argo CD
 /// Applications (`"github.com/myorg/"` → `"https://github.com/myorg"`).
+/// Delegates to the core's one copy of the rule (WI-1077).
 fn normalize_repo_url(prefix: &str) -> String {
-    let with_scheme = if prefix.contains("://") {
-        prefix.to_string()
-    } else {
-        format!("https://{prefix}")
-    };
-    with_scheme.trim_end_matches('/').to_string()
+    apprafter_core::apps::register::coverage::normalize_repo_url(prefix)
 }
 
 /// Infer the registry-host prefix for the launch-default single PAT.
@@ -482,15 +481,7 @@ fn esc(key: &str) -> String {
 }
 
 fn repo_prefixes_of(cred: &Value) -> Vec<String> {
-    cred.pointer("/spec/git/repoPrefixes")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+    apprafter_core::apps::register::coverage::repo_prefixes_of(cred)
 }
 
 fn hosts_of(cred: &Value) -> Vec<String> {
@@ -735,20 +726,18 @@ fn removal_gate(
 // kube-touching helpers.
 // =========================================================================
 
+/// `kubectl apply` of `manifest`, which holds the repository's credentials: through a file in
+/// the system temp dir that is owner-only from its first byte (WI-473).
 fn apply_manifest(manifest: &Value, kubeconfig_path: &Path) -> Result<()> {
-    let mut file = tempfile::Builder::new()
-        .prefix("apprafter-srccred-")
-        .suffix(".json")
-        .tempfile()
-        .map_err(|e| CliError::Other(format!("create manifest tempfile: {e}")))?;
     let body = serde_json::to_vec_pretty(manifest)
         .map_err(|e| CliError::Other(format!("serialise manifest: {e}")))?;
-    file.write_all(&body)
+    let file = cli_core::owner_only::write_temp_file("apprafter-srccred-", ".json", &body)
         .map_err(|e| CliError::Other(format!("write manifest tempfile: {e}")))?;
-    file.flush()
-        .map_err(|e| CliError::Other(format!("flush manifest tempfile: {e}")))?;
 
-    let out = Command::new("kubectl")
+    // The shared no-cache factory first (ADR 0072): no prepared command, no launch.
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    let out = command
         .arg("apply")
         .arg("-f")
         .arg(file.path())
@@ -766,7 +755,10 @@ fn apply_manifest(manifest: &Value, kubeconfig_path: &Path) -> Result<()> {
 }
 
 fn kubectl_delete(kind: &str, name: &str, namespace: &str, kubeconfig_path: &Path) -> Result<()> {
-    let out = Command::new("kubectl")
+    // The shared no-cache factory first (ADR 0072): no prepared command, no launch.
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    let out = command
         .arg("delete")
         .arg(kind)
         .arg(name)
@@ -791,7 +783,10 @@ fn kubectl_delete_ignore_missing(
     namespace: &str,
     kubeconfig_path: &Path,
 ) -> Result<()> {
-    let out = Command::new("kubectl")
+    // The shared no-cache factory first (ADR 0072): no prepared command, no launch.
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    let out = command
         .arg("delete")
         .arg(kind)
         .arg(name)
@@ -818,7 +813,10 @@ pub(crate) fn fetch_source_credentials_public(kubeconfig_path: &Path) -> Result<
 }
 
 fn fetch_source_credentials(kubeconfig_path: &Path) -> Result<Vec<Value>> {
-    let out = Command::new("kubectl")
+    // The shared no-cache factory first (ADR 0072): no prepared command, no launch.
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    let out = command
         .arg("get")
         .arg("sourcecredential")
         .arg("-n")
@@ -846,44 +844,27 @@ fn fetch_source_credentials(kubeconfig_path: &Path) -> Result<Vec<Value>> {
 
 /// Does any SourceCredential's declared repo prefix cover `repo_url`?
 /// Used by `app add`'s coverage hint (pure — tested without a cluster).
+///
+/// The policy itself lives in the core's registration module
+/// (`apprafter_core::apps::register::coverage`, WI-1077) — one copy for the CLI and the
+/// desktop's prepare read; this is the CLI's thin door onto it.
 pub(crate) fn any_credential_covers(creds: &[Value], repo_url: &str) -> bool {
-    creds
-        .iter()
-        .any(|cred| credential_prefix_covers(cred, repo_url))
+    apprafter_core::apps::register::coverage::any_credential_covers(creds, repo_url)
 }
 
-/// Does any SourceCredential cover `repo_url` **and** report
-/// `GitValid=True` in its status? The confirmed coverage gate
-/// (1.79c S5) requires a validated credential, not merely a declared
-/// prefix. Pure — tested without a cluster.
+/// Does any SourceCredential cover `repo_url` **and** report `GitValid=True` in its
+/// status? The confirmed coverage gate (1.79c S5) requires a validated credential, not
+/// merely a declared prefix. Pure — tested without a cluster. Delegates to the core's
+/// one copy of the rule (see [`any_credential_covers`]).
 pub(crate) fn valid_credential_covers(creds: &[Value], repo_url: &str) -> bool {
-    creds
-        .iter()
-        .any(|cred| credential_prefix_covers(cred, repo_url) && git_valid_is_true(cred))
-}
-
-/// Shared prefix-coverage predicate for one credential.
-fn credential_prefix_covers(cred: &Value, repo_url: &str) -> bool {
-    repo_prefixes_of(cred)
-        .iter()
-        .any(|p| repo_url.starts_with(&normalize_repo_url(p)))
-}
-
-/// Is the credential's `status.conditions[type=GitValid].status` == "True"?
-fn git_valid_is_true(cred: &Value) -> bool {
-    cred.pointer("/status/conditions")
-        .and_then(Value::as_array)
-        .map(|conds| {
-            conds.iter().any(|c| {
-                c.get("type").and_then(Value::as_str) == Some("GitValid")
-                    && c.get("status").and_then(Value::as_str) == Some("True")
-            })
-        })
-        .unwrap_or(false)
+    apprafter_core::apps::register::coverage::valid_credential_covers(creds, repo_url)
 }
 
 fn find_dependent_applications(url_prefix: &str, kubeconfig_path: &Path) -> Result<Vec<String>> {
-    let out = Command::new("kubectl")
+    // The shared no-cache factory first (ADR 0072): no prepared command, no launch.
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    let out = command
         .arg("get")
         .arg("application.argoproj.io")
         .arg("-n")

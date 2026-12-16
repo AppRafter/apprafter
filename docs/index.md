@@ -46,7 +46,7 @@ apprafter app add          # registers it; Argo CD deploys it and keeps it synce
 
 - **[Operator Guide](operator-guide/index.md)** — you run the cluster:
   provision a machine, bootstrap the platform, connect a domain, take
-  backups. Start here if you own the infrastructure.
+  backups. Includes both the CLI and [AppRafter Desktop](operator-guide/desktop-app.md).
 - **[Developer Guide](dev-guide/index.md)** — you ship applications onto
   a cluster someone runs: write `Application.cue`, declare dependencies,
   reference secrets, iterate. Start here if you own the app.

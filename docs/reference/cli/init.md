@@ -1,6 +1,6 @@
 ---
 title: "apprafter init"
-description: "Bootstrap a fresh cluster on the given provider/tier"
+description: "Write provider, tier, region, and cluster name into target state (legacy; superseded by target add + apply)"
 audience: reference
 status: stable
 ---
@@ -9,7 +9,7 @@ status: stable
 
 # `apprafter init`
 
-Bootstrap a fresh cluster on the given provider/tier
+Write provider, tier, region, and cluster name into target state (legacy; superseded by target add + apply)
 
 ```text
 Usage: apprafter init --provider <PROVIDER> --tier <TIER> --region <REGION>

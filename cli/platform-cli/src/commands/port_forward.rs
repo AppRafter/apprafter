@@ -22,6 +22,7 @@
 //! expected to `child.wait()` after `wait_ready` returns,
 //! tearing down on Ctrl+C through the process group.
 
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -29,6 +30,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use cli_core::kubectl_cache::process_env;
 use cli_core::{CliError, Result};
 
 /// Cap on captured stderr lines in `spawn_capturing_drainer`.
@@ -46,6 +48,35 @@ const STDERR_CAPTURE_LIMIT: usize = 20;
 /// its read syscall. 100ms is plenty in practice.
 const STDERR_FLUSH_GRACE_MS: u64 = 100;
 
+/// The exact `kubectl port-forward` command [`spawn_kubectl_port_forward`] spawns: the
+/// shared no-cache factory (ADR 0072) stamps the retained marker first — a preparation
+/// failure builds no command and nothing is spawned — then the site's arguments, its
+/// `KUBECONFIG` environment and its piped streams are configured on the same command.
+/// `chosen_exe` is the site's literal `kubectl` in production; the private no-cache access
+/// harness (WI-862) passes an owned absolute fake so the spawn path and the returned child's
+/// lifetime are proven against a real child with no `PATH` change.
+pub(crate) fn kubectl_port_forward_command(
+    chosen_exe: &OsStr,
+    target: &str,
+    namespace: &str,
+    local_port: u16,
+    remote_port: u16,
+    kubeconfig_path: &Path,
+) -> Result<Command> {
+    let mut command = process_env::command(chosen_exe)
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    command
+        .arg("port-forward")
+        .arg(target)
+        .arg("-n")
+        .arg(namespace)
+        .arg(format!("{local_port}:{remote_port}"))
+        .env("KUBECONFIG", kubeconfig_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(command)
+}
+
 /// Spawn `kubectl port-forward <target> -n <namespace>
 /// <local>:<remote>` with piped stdout/stderr (the drainer
 /// threads in `wait_ready` consume both).
@@ -61,18 +92,16 @@ pub fn spawn_kubectl_port_forward(
     remote_port: u16,
     kubeconfig_path: &Path,
 ) -> Result<Child> {
-    let child = Command::new("kubectl")
-        .arg("port-forward")
-        .arg(target)
-        .arg("-n")
-        .arg(namespace)
-        .arg(format!("{local_port}:{remote_port}"))
-        .env("KUBECONFIG", kubeconfig_path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| CliError::Other(format!("spawn kubectl port-forward: {e}")))?;
-    Ok(child)
+    kubectl_port_forward_command(
+        OsStr::new("kubectl"),
+        target,
+        namespace,
+        local_port,
+        remote_port,
+        kubeconfig_path,
+    )?
+    .spawn()
+    .map_err(|e| CliError::Other(format!("spawn kubectl port-forward: {e}")))
 }
 
 /// Wait for kubectl's `Forwarding from …` ready banner on
@@ -191,19 +220,48 @@ fn spawn_capturing_drainer<R: Read + Send + 'static>(reader: R) -> Arc<Mutex<Vec
     buf
 }
 
-/// Open `url` in the operator's default browser. Cross-
-/// platform shellout — `xdg-open` on Linux, `open` on
-/// macOS, `cmd /c start` on Windows. Failures fall through
-/// quietly: the URL is already printed to stdout, so the
-/// operator can paste it manually.
+/// The program and arguments that open `url` in the default browser on
+/// `os` (a [`std::env::consts::OS`] value): `open` on macOS,
+/// `rundll32 url.dll,FileProtocolHandler` on Windows, `xdg-open`
+/// everywhere else.
+///
+/// Windows deliberately avoids `cmd /c start <url>`: that hands the URL
+/// to cmd's parser, which ends the command at the first `&` of a query
+/// string. rundll32 runs no shell, so the URL arrives as one argument.
+fn browser_command(url: &str, os: &str) -> (String, Vec<String>) {
+    match os {
+        "macos" => ("open".to_string(), vec![url.to_string()]),
+        "windows" => (
+            "rundll32".to_string(),
+            vec!["url.dll,FileProtocolHandler".to_string(), url.to_string()],
+        ),
+        _ => ("xdg-open".to_string(), vec![url.to_string()]),
+    }
+}
+
+/// Whether `url` is a web URL: `http://` or `https://`, the scheme in any
+/// case. Pure.
+fn is_web_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// Open `url` in the operator's default browser, through the platform
+/// opener [`browser_command`] picks. Failures fall through quietly: the
+/// URL is already printed to stdout, so the operator can paste it
+/// manually.
+///
+/// Anything but an `http://` or `https://` URL is refused before an opener
+/// is spawned: `rundll32 url.dll,FileProtocolHandler` on Windows (and
+/// `open`, `xdg-open` elsewhere) opens a file path or any registered scheme
+/// as readily as a web page, and the CLI only ever means a page.
 pub fn open_in_browser(url: &str) -> Result<()> {
-    let (program, args): (&str, Vec<String>) = if cfg!(target_os = "macos") {
-        ("open", vec![url.to_string()])
-    } else if cfg!(target_os = "windows") {
-        ("cmd", vec!["/c".into(), "start".into(), url.to_string()])
-    } else {
-        ("xdg-open", vec![url.to_string()])
-    };
+    if !is_web_url(url) {
+        return Err(CliError::Other(format!(
+            "refusing to open `{url}` in a browser: only http:// and https:// URLs are opened"
+        )));
+    }
+    let (program, args) = browser_command(url, std::env::consts::OS);
     Command::new(program)
         .args(&args)
         .stdout(Stdio::null())
@@ -219,6 +277,75 @@ mod tests {
     use std::io::Cursor;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+
+    fn strings(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn browser_command_uses_each_platforms_opener() {
+        let url = "https://localhost:8080/";
+        assert_eq!(
+            browser_command(url, "macos"),
+            ("open".to_string(), strings(&[url]))
+        );
+        assert_eq!(
+            browser_command(url, "linux"),
+            ("xdg-open".to_string(), strings(&[url]))
+        );
+        // Any other Unix keeps the freedesktop opener, as before.
+        assert_eq!(
+            browser_command(url, "freebsd"),
+            ("xdg-open".to_string(), strings(&[url]))
+        );
+    }
+
+    #[test]
+    fn browser_command_on_windows_passes_the_url_as_one_unparsed_argument() {
+        // `cmd /c start <url>` hands the URL to cmd's parser, which ends
+        // the command at the first `&`, and `start` takes a leading
+        // quoted argument for a window title. rundll32 runs no shell: the
+        // URL reaches the protocol handler as one argument, byte for byte.
+        let url = "https://localhost:8080/?a=1&b=2";
+        assert_eq!(
+            browser_command(url, "windows"),
+            (
+                "rundll32".to_string(),
+                strings(&["url.dll,FileProtocolHandler", url])
+            )
+        );
+    }
+
+    /// The Windows opener hands its argument to the shell's protocol
+    /// handler, which opens a path or any registered scheme as readily as a
+    /// web page, so only a web URL is ever passed to an opener — on every
+    /// platform, before anything is spawned.
+    #[test]
+    fn only_an_http_or_https_url_is_opened() {
+        for url in [
+            "http://localhost:8080",
+            "https://localhost:8443/?a=1&b=2",
+            "HTTPS://LOCALHOST/",
+        ] {
+            assert!(is_web_url(url), "{url}");
+        }
+        for url in [
+            "file:///C:/Windows/System32/calc.exe",
+            "C:\\Windows\\System32\\calc.exe",
+            "javascript:alert(1)",
+            "ms-settings:",
+            "httpx://localhost",
+            "http:/localhost",
+            "",
+        ] {
+            assert!(!is_web_url(url), "{url}");
+            let refused = open_in_browser(url).expect_err("refused before any spawn");
+            assert!(
+                refused.to_string().contains("only http:// and https://"),
+                "{refused}"
+            );
+        }
+    }
 
     #[test]
     fn ready_drainer_signals_on_forwarding_line() {
@@ -390,6 +517,113 @@ mod tests {
             msg.contains("\n  "),
             "multi-line error should indent continuation lines for readability; \
              got: {msg}"
+        );
+    }
+}
+
+/// The no-cache access proof for this module's spawn site (WI-862, ADR 0072): the production
+/// builder with the harness's owned absolute fake in the private executable seam — production
+/// itself always passes the exact literal `kubectl` — so the real spawn path, the exact argv,
+/// the piped streams and the retained marker across the returned child's lifetime are proven
+/// against a bounded owned child, with no `PATH` change and no real kubectl.
+#[cfg(all(test, unix))]
+mod no_cache_access_tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    use crate::commands::app::no_cache_access_harness::{run, HARNESS_FAKE};
+
+    /// An owned fixture: the child's whole configuration root, a kubeconfig to name, and the
+    /// absolute fake the seam runs. The fake is shell BUILTINS alone (no descendant, no
+    /// `PATH` dependence): it records its whole argv, then parks on a builtin `read` from
+    /// its stdin — the harness's owned pipe — so the proof can observe the child actually
+    /// running and release it deterministically by writing a line and closing the pipe.
+    fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().expect("owned fixture");
+        fs::write(dir.path().join("kubeconfig"), "").expect("owned kubeconfig");
+        let argv_out = dir.path().join("port-forward-argv.log");
+        let fake = dir.path().join("port-forward-fake");
+        fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\n{{\n  for a in \"$@\"; do printf '%s\\n' \"$a\"; done\n}} > '{}'\n\
+                 # Parked on stdin (builtin read); the harness's release line or EOF ends it.\n\
+                 while IFS= read -r line; do :; done\n",
+                argv_out.display()
+            ),
+        )
+        .expect("the owned fake");
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).expect("executable fake");
+        (dir, fake, argv_out)
+    }
+
+    #[test]
+    fn the_spawn_path_runs_an_owned_child_stamped_with_the_retained_marker() {
+        let (dir, fake, argv_out) = fixture();
+        let marker = dir.path().join("run").join("kubectl-no-cache");
+        let lines = run(
+            "port_forward",
+            dir.path(),
+            &[(HARNESS_FAKE, fake.as_path())],
+        );
+        // The fake logs its arguments — argv[0] is the fake's own path, implied by exec.
+        let expected = vec![
+            "argv --cache-dir".to_string(),
+            format!("argv {}", marker.display()),
+            "argv port-forward".to_string(),
+            "argv svc/web".to_string(),
+            "argv -n".to_string(),
+            "argv web".to_string(),
+            "argv 8080:8443".to_string(),
+            // The drainer threads' pipes, as before (stdin is the test's control channel).
+            "child_piped true".to_string(),
+            // Confirmed actually running — `try_wait()` returned Ok(None) while the fake
+            // sat parked on the handshake pipe — not inferred from any clock.
+            "child_running true".to_string(),
+            // The retained marker was no-follow ordinary-empty at that moment, and the
+            // same shape again after the child exited: it outlives the child's lifetime.
+            "alive_marker true".to_string(),
+            "exit 0".to_string(),
+            "after_marker true".to_string(),
+        ];
+        assert_eq!(
+            lines, expected,
+            "the spawn path against the owned absolute fake"
+        );
+        assert!(
+            crate::commands::app::no_cache_access_harness::empty_ordinary(&marker),
+            "the marker stays after the child exited"
+        );
+        assert!(argv_out.exists());
+    }
+
+    /// A directory squats the marker path: the production builder refuses, and —
+    /// source-checked, not runtime-executed here — `?` in
+    /// [`super::spawn_kubectl_port_forward`] sits before `.spawn()`, so no child exists.
+    #[test]
+    fn an_unsafe_marker_refuses_the_spawn_before_any_child() {
+        let (dir, fake, argv_out) = fixture();
+        let squat = dir.path().join("run").join("kubectl-no-cache");
+        fs::create_dir_all(&squat).expect("the unsafe squatter");
+        let lines = run(
+            "port_forward_refused",
+            dir.path(),
+            &[(HARNESS_FAKE, fake.as_path())],
+        );
+        assert!(
+            lines[0].starts_with("error ") && lines[0].contains("kubectl no-cache marker"),
+            "the refusal names the marker: {lines:?}"
+        );
+        assert_eq!(
+            lines[1], "squat_intact true",
+            "the unsafe entry is left as it was"
+        );
+        // The builder refused before any spawn: the fake never ran, so it left no argv
+        // file behind.
+        assert!(
+            !argv_out.exists(),
+            "the fake's argv file must be absent when the spawn is refused"
         );
     }
 }
