@@ -51,6 +51,7 @@
   },
   bundle: {
     active: true,
+    createUpdaterArtifacts: true,
     icon: ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
     macOS: { minimumSystemVersion: "13.0" },
     // What the deb and rpm packages and the launcher say about the app.
@@ -76,6 +77,17 @@
         files: {
           "/usr/share/polkit-1/actions/dev.apprafter.desktop.policy": "../packaging/linux/dev.apprafter.desktop.policy",
         },
+      },
+    },
+  },
+  plugins: {
+    updater: {
+      pubkey: "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEY2N0RCMDMxQ0YwNDlDMjQKUldRa25BVFBNYkI5OWhwaVV5bG9mSkhmeWtPNGkvRE9vangzblJRWjhkd3VlU0F0aWFFdUo0bnEK",
+      endpoints: [
+        "https://github.com/AppRafter/apprafter/releases/download/desktop-latest/latest.json",
+      ],
+      windows: {
+        installMode: "passive",
       },
     },
   },

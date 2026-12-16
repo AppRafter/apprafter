@@ -73,6 +73,9 @@ tauri-plugin-clipboard-manager = "~2.4"
 arboard = { version = "~3.6", default-features = false, features = ["wayland-data-control"] }
 # A second launch focuses the first window instead of starting another app.
 tauri-plugin-single-instance = "~2.5"
+# In-app update checks and downloads via minisign-verified latest.json, Rust-side only so it
+# passes the lock gate; default-features stays off so rustls stays pinned to `ring`.
+tauri-plugin-updater         = { version = "2", default-features = false, features = ["rustls-tls", "zip"] }
 thiserror             = "2"
 # The async runtime Tauri runs commands on, built here with 8 MiB thread stacks.
 tokio                 = { version = "1", features = ["rt-multi-thread"] }

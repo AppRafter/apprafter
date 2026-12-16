@@ -9,11 +9,36 @@ line. Both tools share one core domain library and operate on the same local
 target store and clusters.
 
 !!! note "Release status"
-    Every workflow below has been built and verified end-to-end on Linux across
-    Phase D milestones (`D.2`–`D.12`, plus `D.13` release engineering). Native
-    signing/notarization on macOS and Windows, `tauri-plugin-updater`, the five
-    store-lock management leaves (`lock slot` / `rekey` / `recovery`), and the
-    initial Desktop 0.1.0 publication remain pending.
+    Every workflow below has been built and verified on Linux across Phase D
+    (`D.0`–`D.13`), including all 96 visible CLI leaves and lock-gated in-app
+    updates (`tauri-plugin-updater`). Desktop installers for macOS (`.dmg`) and
+    Windows (`.exe` / `.msi`) are currently published unsigned (without an Apple
+    Developer or Windows Authenticode certificate); release artifacts include
+    `.sha256` checksums, keyless Cosign signatures (`.cosign.sig` /
+    `.cosign.pem`), and Minisign-verified in-app updates.
+
+## Installing and updating
+
+Download installers and checksums from [apprafter.dev/download](https://apprafter.dev/download/):
+
+- **Linux (`x86_64`):** `.deb`, `.rpm`, and portable `.AppImage`. AppImage
+  installs self-update in-app; `.deb` and `.rpm` installs notify you when a new
+  release is available and link to the download page.
+- **macOS (`universal`):** `.dmg` bundle for Apple Silicon and Intel. Because
+  builds are currently unsigned, allow first launch through **System Settings ->
+  Privacy & Security -> Open Anyway** (or follow the quarantine note on the
+  release page).
+
+- **Windows (`x86_64`):** `.exe` (NSIS) or `.msi` installer. Because builds are
+  currently unsigned, choose **More info -> Run anyway** if Windows SmartScreen
+  prompts on first run.
+
+Check for updates from **Settings -> About -> Updates**. Desktop fetches the
+rolling `desktop-latest/latest.json` release feed and verifies the Minisign
+signature in Rust before applying an update (never exposing `updater:*`
+commands to the webview). Every release file is also published alongside a
+`.sha256` checksum and a keyless Cosign signature pair (`.cosign.sig` /
+`.cosign.pem`).
 
 ## Shared target store and CLI parity
 

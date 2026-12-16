@@ -303,7 +303,7 @@ pub fn invoke_on(
 /// The app's own links, read from the page's list (src/shell/links.ts `LINKS`), so the
 /// capability is pinned to what the page opens, not to a copy of it: every single-quoted
 /// address between `export const LINKS = {` and its closing brace. Each must be one https
-/// address, and there are the page's three (Website, Docs, GitHub).
+/// address, and there are the page's four (Website, Download, Docs, GitHub).
 #[allow(dead_code)]
 pub fn app_links() -> BTreeSet<String> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/shell/links.ts");
@@ -322,7 +322,7 @@ pub fn app_links() -> BTreeSet<String> {
         );
     }
     let set: BTreeSet<String> = links.iter().map(|l| l.to_string()).collect();
-    assert_eq!(set.len(), 3, "the page's three links: {links:?}");
+    assert_eq!(set.len(), 4, "the page's four links: {links:?}");
     assert_eq!(set.len(), links.len(), "a link twice: {links:?}");
     set
 }

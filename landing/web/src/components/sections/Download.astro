@@ -40,6 +40,34 @@ const targets = [
   { label: 'macOS', arch: 'Apple Silicon', triple: 'aarch64-apple-darwin' },
 ];
 
+const desktopTargets = [
+  {
+    label: 'Linux',
+    arch: 'x86_64',
+    target: 'x86_64-unknown-linux-gnu',
+    items: [
+      { label: '.deb', kind: 'deb', shaKind: 'deb-sha' },
+      { label: '.rpm', kind: 'rpm', shaKind: 'rpm-sha' },
+      { label: 'AppImage', kind: 'appimage', shaKind: 'appimage-sha' },
+    ],
+  },
+  {
+    label: 'macOS',
+    arch: 'Universal',
+    target: 'universal-apple-darwin',
+    items: [{ label: '.dmg', kind: 'dmg', shaKind: 'dmg-sha' }],
+  },
+  {
+    label: 'Windows',
+    arch: 'x86_64',
+    target: 'x86_64-pc-windows-msvc',
+    items: [
+      { label: '.exe (NSIS)', kind: 'exe', shaKind: 'exe-sha' },
+      { label: '.msi', kind: 'msi', shaKind: 'msi-sha' },
+    ],
+  },
+];
+
 const oneLiner = 'curl -fsSL https://apprafter.dev/install.sh | sh';
 const inspectFirst = 'curl -fsSL https://apprafter.dev/install.sh -o install.sh';
 ---
@@ -48,8 +76,8 @@ const inspectFirst = 'curl -fsSL https://apprafter.dev/install.sh -o install.sh'
   <Container>
     <SectionHead
       eyebrow="Download"
-      title="Install the CLI"
-      lede="One binary, no runtime, no repository checkout. It resolves the newest release, verifies the checksum, and stops rather than installing something it could not verify."
+      title="Install the CLI & Desktop"
+      lede="One binary with no runtime for terminals and CI, plus a native Desktop companion sharing the same local target store. Both resolve releases and verify checksums before trusting an artifact."
     />
 
     <div class="install">
@@ -116,7 +144,71 @@ const inspectFirst = 'curl -fsSL https://apprafter.dev/install.sh -o install.sh'
       build from source.
     </p>
 
+    <h3 class="sub">AppRafter Desktop</h3>
+    <table class="targets">
+      <thead>
+        <tr>
+          <th>Platform</th>
+          <th>Target</th>
+          <th>Installers &amp; checksums</th>
+        </tr>
+      </thead>
+      <tbody>
+        {
+          desktopTargets.map((row) => (
+            <tr>
+              <td>
+                {row.label} <span class="dim">{row.arch}</span>
+              </td>
+              <td>
+                <code class="mono">{row.target}</code>
+              </td>
+              <td class="files">
+                {row.items.map((item) => (
+                  <span class="file-pair">
+                    <a
+                      class="asset desktop-asset"
+                      data-desktop-kind={item.kind}
+                      href={`${REPO}/releases`}
+                    >
+                      {item.label}
+                    </a>
+                    <a
+                      class="asset desktop-asset"
+                      data-desktop-kind={item.shaKind}
+                      href={`${REPO}/releases`}
+                    >
+                      .sha256
+                    </a>
+                  </span>
+                ))}
+              </td>
+            </tr>
+          ))
+        }
+      </tbody>
+    </table>
+
+    <p class="aside">
+      <strong>In-app updates:</strong> macOS, Windows, and Linux AppImage builds check{' '}
+      <code class="mono">Settings -&gt; About -&gt; Updates</code> against the Minisign-signed{' '}
+      <code class="mono">desktop-latest</code> feed before applying updates. Linux{' '}
+      <code class="mono">.deb</code> and <code class="mono">.rpm</code> users download new
+      packages here.
+    </p>
+    <p class="aside">
+      <strong>Unsigned macOS &amp; Windows packages:</strong> Desktop releases ship without an
+      Apple Developer certificate or Windows Authenticode certificate today. Verify{' '}
+      <code class="mono">.sha256</code> and keyless <code class="mono">.cosign.sig</code> /{' '}
+      <code class="mono">.cosign.pem</code> first; on macOS, if Gatekeeper blocks first launch,
+      run{' '}
+      <code class="mono">xattr -dr com.apple.quarantine "/Applications/AppRafter Desktop.app"</code>
+      ; on Windows SmartScreen, choose <strong>More info -&gt; Run anyway</strong>.
+    </p>
+
     <p class="links">
+      <a href="https://docs.apprafter.dev/operator-guide/desktop-app/">Desktop guide</a>
+      <span class="sep">·</span>
       <a href="https://docs.apprafter.dev/operator-guide/quickstart/">Operator quickstart</a>
       <span class="sep">·</span>
       <a href="https://docs.apprafter.dev/dev-guide/quickstart/">Developer quickstart</a>
@@ -141,34 +233,74 @@ const inspectFirst = 'curl -fsSL https://apprafter.dev/install.sh -o install.sh'
   // at the releases page, so a rate-limited or offline visitor keeps a
   // working destination. Nothing claims a version it did not resolve.
   (async () => {
-    const rows = document.querySelectorAll('#download a.asset');
-    if (!rows.length) return;
+    const cliLinks = document.querySelectorAll('#download a.asset[data-triple]');
+    const desktopLinks = document.querySelectorAll('#download a.desktop-asset[data-desktop-kind]');
+    if (!cliLinks.length && !desktopLinks.length) return;
     try {
       const perPage = 100;
       const maxPages = 20;
-      let tag = null;
+      let cliTag = null;
+      let desktopRelease = null;
       for (let page = 1; page <= maxPages; page += 1) {
         const res = await fetch(
           `https://api.github.com/repos/AppRafter/apprafter/releases?per_page=${perPage}&page=${page}`,
         );
-        if (!res.ok) return;
+        if (!res.ok) break;
         const releases = await res.json();
         if (!Array.isArray(releases) || releases.length === 0) break;
-        const match = releases.find(
-          (r) => !r?.draft && !r?.prerelease && /^v\d+\.\d+\.\d+$/.test(r?.tag_name ?? ''),
-        );
-        if (match) {
-          tag = match.tag_name;
-          break;
+        if (!cliTag) {
+          const cliMatch = releases.find(
+            (r) => !r?.draft && !r?.prerelease && /^v\d+\.\d+\.\d+$/.test(r?.tag_name ?? ''),
+          );
+          if (cliMatch) cliTag = cliMatch.tag_name;
         }
+        if (!desktopRelease) {
+          const desktopMatch = releases.find(
+            (r) => !r?.draft && !r?.prerelease && /^desktop\/v\d+\.\d+\.\d+$/.test(r?.tag_name ?? ''),
+          );
+          if (desktopMatch) desktopRelease = desktopMatch;
+        }
+        if (cliTag && desktopRelease) break;
         if (releases.length < perPage) break;
       }
-      if (!tag) return;
-      const base = `https://github.com/AppRafter/apprafter/releases/download/${tag}`;
-      for (const a of rows) {
-        const triple = a.dataset.triple;
-        const archive = `apprafter-${tag}-${triple}.tar.gz`;
-        a.href = a.dataset.asset === 'sha' ? `${base}/${archive}.sha256` : `${base}/${archive}`;
+      if (cliTag) {
+        const base = `https://github.com/AppRafter/apprafter/releases/download/${cliTag}`;
+        for (const a of cliLinks) {
+          const triple = a.dataset.triple;
+          const archive = `apprafter-${cliTag}-${triple}.tar.gz`;
+          a.href = a.dataset.asset === 'sha' ? `${base}/${archive}.sha256` : `${base}/${archive}`;
+        }
+      }
+      if (desktopRelease && Array.isArray(desktopRelease.assets)) {
+        const pickAsset = (matcher) =>
+          desktopRelease.assets.find(
+            (asset) =>
+              typeof asset?.name === 'string' &&
+              typeof asset?.browser_download_url === 'string' &&
+              matcher(asset.name),
+          )?.browser_download_url ?? null;
+        const byKind = {
+          deb: pickAsset((n) => n.endsWith('.deb')),
+          'deb-sha': pickAsset((n) => n.endsWith('.deb.sha256')),
+          rpm: pickAsset((n) => n.endsWith('.rpm')),
+          'rpm-sha': pickAsset((n) => n.endsWith('.rpm.sha256')),
+          appimage: pickAsset((n) => n.endsWith('.AppImage')),
+          'appimage-sha': pickAsset((n) => n.endsWith('.AppImage.sha256')),
+          dmg: pickAsset((n) => n.endsWith('.dmg')),
+          'dmg-sha': pickAsset((n) => n.endsWith('.dmg.sha256')),
+          exe:
+            pickAsset((n) => n.endsWith('-setup.exe')) ??
+            pickAsset((n) => n.endsWith('.exe')),
+          'exe-sha':
+            pickAsset((n) => n.endsWith('-setup.exe.sha256')) ??
+            pickAsset((n) => n.endsWith('.exe.sha256')),
+          msi: pickAsset((n) => n.endsWith('.msi')),
+          'msi-sha': pickAsset((n) => n.endsWith('.msi.sha256')),
+        };
+        for (const a of desktopLinks) {
+          const url = byKind[a.dataset.desktopKind ?? ''];
+          if (url) a.href = url;
+        }
       }
     } catch {
       // Offline or blocked: the static links stand.
@@ -267,6 +399,16 @@ const inspectFirst = 'curl -fsSL https://apprafter.dev/install.sh -o install.sh'
   }
   .files .asset + .asset {
     margin-left: 14px;
+  }
+  .file-pair {
+    display: inline-block;
+    white-space: nowrap;
+  }
+  .file-pair + .file-pair {
+    margin-left: 16px;
+  }
+  .file-pair .asset + .asset {
+    margin-left: 6px;
   }
   .files .asset:hover {
     color: var(--accent);

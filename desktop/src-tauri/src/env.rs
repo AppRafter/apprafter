@@ -76,6 +76,8 @@ pub const TEST_PASSWORD_ENV: &str = "APPRAFTER_DESKTOP_TEST_PASSWORD";
 
 /// The ssh-agent's socket (D.4a O1a): asked only whether the fetch key is listed, never to sign.
 pub const SSH_AUTH_SOCK_ENV: &str = "SSH_AUTH_SOCK";
+/// Set by the AppImage runtime to the path of the running `.AppImage` file.
+pub const APPIMAGE_ENV: &str = "APPIMAGE";
 
 /// How an [`AllowListEnv`] reads a name it allows: the raw value, as the OS holds it.
 type Lookup = dyn Fn(&str) -> Option<OsString> + Send + Sync;
@@ -162,6 +164,12 @@ impl AllowListEnv {
     pub(crate) fn wsl_interop(&self) -> bool {
         (self.lookup)("WSL_INTEROP").is_some()
     }
+
+    /// Whether this Linux process was launched from an AppImage bundle (`APPIMAGE` non-empty).
+    pub fn is_appimage(&self) -> bool {
+        cfg!(target_os = "linux")
+            && (self.lookup)(APPIMAGE_ENV).is_some_and(|value| !value.is_empty())
+    }
 }
 
 /// Whether `key` is on the allow-list for a view with `test_build`, on macOS or not. `PATH` is
@@ -171,6 +179,7 @@ fn allows_on(key: &str, test_build: bool, macos: bool) -> bool {
     key == CONFIG_DIR_ENV
         || key == DATA_DIR_ENV
         || (key == PATH_ENV && !macos)
+        || (key == APPIMAGE_ENV && !macos)
         || key == SSH_AUTH_SOCK_ENV
         || (test_build
             && (key == HCLOUD_BASE_URL_ENV || key == TEST_PASSWORD_ENV || key == SANDBOX_ENV))
@@ -2415,5 +2424,15 @@ echo '/opt/homebrew/bin:/usr/bin:/bin'
         let fallback = cfg!(windows).then(|| PathBuf::from(r"\\.\pipe\openssh-ssh-agent"));
         assert_eq!(ssh_agent(&none), fallback);
         assert_eq!(ssh_agent(&env_of(false, &[])), fallback);
+    }
+
+    #[test]
+    fn appimage_detection_checks_non_empty_env_on_linux() {
+        let present = env_of(false, &[("APPIMAGE", "/tmp/AppRafter.AppImage")]);
+        assert_eq!(present.is_appimage(), cfg!(target_os = "linux"));
+        let empty = env_of(false, &[("APPIMAGE", "")]);
+        assert!(!empty.is_appimage());
+        let absent = env_of(false, &[]);
+        assert!(!absent.is_appimage());
     }
 }

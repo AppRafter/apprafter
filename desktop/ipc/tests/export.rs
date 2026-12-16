@@ -177,9 +177,10 @@ use apprafter_desktop_ipc::{
     StandaloneScaffoldArgs, StandaloneScaffoldIntent, StandaloneScaffoldPlanned,
     StandaloneScaffoldRefusal, Subscribed, SubscriptionId, TargetAccessForm, TargetAddArgs,
     TargetPulse, Theme, TokenVerified, TrayCapability, TrayCloseNotice, TrayInfo, TrayNoticeChoice,
-    TrayNoticeRegistration, UiError, UnavailableReason, VolumeCreateForm, VolumeCreatePrepared,
-    VolumeRemoveForm, VolumeRemovePrepared, WindowVisibility, ALLOWED_WHILE_LOCKED, COMMANDS,
-    INBOX_CHANGED, LOCK_CHANGED, NAVIGATE, PULSE_CHANGED, QUITTING, STORE_CHANGED, TRAY_CHANGED,
+    TrayNoticeRegistration, UiError, UnavailableReason, UpdateCheck, UpdateInstallArgs,
+    UpdateInstallResult, VolumeCreateForm, VolumeCreatePrepared, VolumeRemoveForm,
+    VolumeRemovePrepared, WindowVisibility, ALLOWED_WHILE_LOCKED, COMMANDS, INBOX_CHANGED,
+    LOCK_CHANGED, NAVIGATE, PULSE_CHANGED, QUITTING, STORE_CHANGED, TRAY_CHANGED,
     WINDOW_VISIBILITY,
 };
 use cli_core::Tier;
@@ -340,7 +341,7 @@ fn preview_d5_bindings_manifest() {
     // D.4b-g1b (WI-509) adds one unlocked-only slot remove plan command — 135 / 13.
     // D.4b-g2b (WI-511) adds three unlocked-only Protect ways / slot add commands — 138 / 13.
     // D.4b-g3b (WI-513) adds four unlocked-only key-change commands — 142 / 13.
-    assert_eq!(COMMANDS.len(), 142);
+    assert_eq!(COMMANDS.len(), 144);
     assert_eq!(ALLOWED_WHILE_LOCKED.len(), 13);
     assert!(COMMANDS.contains(&"app_list") && !ALLOWED_WHILE_LOCKED.contains(&"app_list"));
     assert!(COMMANDS.contains(&"app_status") && !ALLOWED_WHILE_LOCKED.contains(&"app_status"));
@@ -741,6 +742,9 @@ fn preview_d5_bindings_manifest() {
         "LocalScaffoldGenerated.ts",
         "LocalScaffoldOutcome.ts",
         "GitignoreDone.ts",
+        "UpdateCheck.ts",
+        "UpdateInstallArgs.ts",
+        "UpdateInstallResult.ts",
     ] {
         assert!(files2.contains(Path::new(name)), "{name} missing");
     }
@@ -1387,7 +1391,7 @@ fn export_tray_commands_selective() {
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only. The approval
     // prepare's one command (WI-1185) and reject prepare (WI-1182) ride the same rule.
-    assert_eq!(COMMANDS.len(), 142, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 144, "{COMMANDS:?}");
     for d9 in [
         "network_ip",
         "network_domains_list",
@@ -1668,7 +1672,7 @@ fn export_notice_readiness_selective() {
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only. The approval
     // prepare's one command (WI-1185) and reject prepare (WI-1182) ride the same rule.
-    assert_eq!(COMMANDS.len(), 142, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 144, "{COMMANDS:?}");
     for d9 in [
         "network_ip",
         "network_domains_list",
@@ -3232,6 +3236,8 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         // explicit ask's outcome, both rooted so each keeps its own file. The
         // introduction's once-per-installation offer (WI-997) is rooted beside them.
         NoticePermission, NoticePermissionIntroduction, NoticePermissionOutcome,
+        // updater.rs: lock-gated in-app update check and install contracts.
+        UpdateCheck, UpdateInstallArgs, UpdateInstallResult,
         // The test-only fixture packs (WI-663, WI-665, WI-670, WI-685, WI-689): the
         // types the paired `fixtures/d5-reports.ts`, `fixtures/h1-access.ts`,
         // `fixtures/h1-screens.ts`, `fixtures/d5-matrix.ts` and `fixtures/d5-reach.ts`

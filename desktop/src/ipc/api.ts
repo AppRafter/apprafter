@@ -122,6 +122,9 @@ import type { TrayInfo } from './generated/TrayInfo';
 import type { TrayNoticeChoice } from './generated/TrayNoticeChoice';
 import type { TrayNoticeRegistration } from './generated/TrayNoticeRegistration';
 import type { UiError } from './generated/UiError';
+import type { UpdateCheck } from './generated/UpdateCheck';
+import type { UpdateInstallArgs } from './generated/UpdateInstallArgs';
+import type { UpdateInstallResult } from './generated/UpdateInstallResult';
 import type { VolumeCreateForm } from './generated/VolumeCreateForm';
 import type { VolumeRemoveForm } from './generated/VolumeRemoveForm';
 import type { WhoamiReport } from './generated/WhoamiReport';
@@ -357,6 +360,8 @@ export const API_COMMANDS = [
   'op_start_lifecycle_open_argocd',
   'op_start_node_prep_prepare',
   'clear_secret_clipboard',
+  'update_check',
+  'update_install',
 ] as const satisfies readonly (typeof COMMANDS)[number][];
 
 export type ApiCommand = (typeof API_COMMANDS)[number];
@@ -1207,3 +1212,10 @@ export const noticePermissionRequest = (): Promise<NoticePermissionOutcome> =>
  */
 export const noticePermissionIntroductionTake = (): Promise<NoticePermissionIntroduction> =>
   call<NoticePermissionIntroduction>('notice_permission_introduction_take');
+
+/** Check GitHub Releases' `desktop-latest/latest.json` feed for a newer Desktop version. */
+export const updateCheck = (): Promise<UpdateCheck> => call<UpdateCheck>('update_check');
+
+/** Download, signature-verify, and install the confirmed Desktop release version. */
+export const updateInstall = (args: UpdateInstallArgs): Promise<UpdateInstallResult> =>
+  call<UpdateInstallResult>('update_install', { args });

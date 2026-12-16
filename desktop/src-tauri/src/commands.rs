@@ -2129,6 +2129,41 @@ pub async fn notice_permission_introduction_take<R: Runtime>(
     .await
 }
 
+/// Check the published GitHub Releases updater feed for a newer Desktop version.
+/// MAIN-only and lock-gated via `app::admit_command`.
+#[tauri::command]
+pub async fn update_check<R: Runtime>(
+    webview: Webview<R>,
+    app: AppHandle<R>,
+) -> Result<apprafter_desktop_ipc::UpdateCheck, UiError> {
+    if webview.label() != crate::window::MAIN {
+        return Err(crate::notice_permission::main_only());
+    }
+    if let Some(state) = tauri::Manager::try_state::<crate::updater::UpdaterState>(&app) {
+        crate::updater::check(&app, &state).await
+    } else {
+        Ok(crate::updater::disabled_check(env!("CARGO_PKG_VERSION")))
+    }
+}
+
+/// Download, signature-verify, and install the confirmed Desktop update.
+/// MAIN-only and lock-gated via `app::admit_command`.
+#[tauri::command]
+pub async fn update_install<R: Runtime>(
+    webview: Webview<R>,
+    app: AppHandle<R>,
+    shell: ShellState<'_>,
+    args: apprafter_desktop_ipc::UpdateInstallArgs,
+) -> Result<apprafter_desktop_ipc::UpdateInstallResult, UiError> {
+    if webview.label() != crate::window::MAIN {
+        return Err(crate::notice_permission::main_only());
+    }
+    let Some(state) = tauri::Manager::try_state::<crate::updater::UpdaterState>(&app) else {
+        return Err(crate::updater::disabled_install_error());
+    };
+    crate::updater::install(&app, Arc::clone(&shell), &state, args).await
+}
+
 #[cfg(test)]
 mod tests {
     use apprafter_desktop_ipc::errors;

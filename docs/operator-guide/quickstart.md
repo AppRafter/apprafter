@@ -57,6 +57,11 @@ the archives and their checksums for a manual install, and the
 [developer quickstart](../dev-guide/quickstart.md#install) spells out the
 source and Nix alternatives.
 
+If you prefer a native GUI companion over driving everything from the terminal,
+[AppRafter Desktop](desktop-app.md) shares the same local target store and is
+available for Linux, macOS, and Windows at
+[apprafter.dev/download](https://apprafter.dev/download/).
+
 While you are there, install shell completion —
 `apprafter completion <shell> --install` writes the script where your
 shell reads it, and the

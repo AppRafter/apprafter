@@ -318,6 +318,8 @@ pub const COMMANDS: &[&str] = &[
     "op_start_lifecycle_open_argocd",
     "op_start_node_prep_prepare",
     "clear_secret_clipboard",
+    "update_check",
+    "update_install",
 ];
 
 /// What a locked app still answers; everything else is `apprafter::desktop::locked`.

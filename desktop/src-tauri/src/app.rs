@@ -2179,6 +2179,8 @@ pub fn builder<R: Runtime>(base: tauri::Builder<R>, cell: ShellCell) -> tauri::B
         commands::notice_permission_read,
         commands::notice_permission_request,
         commands::notice_permission_introduction_take,
+        commands::update_check,
+        commands::update_install,
     ]);
     let gate = cell.clone();
     let focus = cell.clone();

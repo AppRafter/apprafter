@@ -784,6 +784,23 @@ export function installMockIpc(options: MockOptions = {}): void {
     notice_permission_read: () => 'unsupported',
     notice_permission_request: () => ({ asked: false, state: 'unsupported' }),
     notice_permission_introduction_take: () => ({ showIntroduction: false }),
+    update_check: () => ({
+      currentVersion: '0.1.0',
+      available: false,
+      latestVersion: null,
+      publishedAt: null,
+      notes: null,
+      canAutoInstall: false,
+      message: 'In-app update checks are disabled in browser preview.',
+    }),
+    update_install: () =>
+      Promise.reject({
+        code: null,
+        message: 'In-app update installation is unavailable in browser preview.',
+        help: null,
+        causes: [],
+        fields: {},
+      } satisfies UiError),
     ...(options.tools === 'found' && {
       toolchain_status: () => structuredClone(MOCK_TOOLCHAIN_FOUND),
     }),

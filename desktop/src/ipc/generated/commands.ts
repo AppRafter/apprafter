@@ -143,6 +143,8 @@ export const COMMANDS = [
   'tray_notice_revoke',
   'unlock',
   'unlock_with_password',
+  'update_check',
+  'update_install',
   'whoami',
   'window_ready',
 ] as const;

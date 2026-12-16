@@ -6,6 +6,7 @@ import { openUrl } from '@tauri-apps/plugin-opener';
 
 export const LINKS = {
   website: 'https://apprafter.dev',
+  download: 'https://apprafter.dev/download',
   docs: 'https://docs.apprafter.dev',
   github: 'https://github.com/AppRafter/apprafter',
 } as const;

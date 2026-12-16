@@ -23,6 +23,8 @@ import { Button } from '../components/Button';
 import { ErrorPanel } from '../components/ErrorPanel';
 import { Eyebrow } from '../components/Eyebrow';
 import {
+  ArrowSquareOutIcon,
+  ArrowsClockwiseIcon,
   BookOpenIcon,
   DesktopIcon,
   GithubLogoIcon,
@@ -37,6 +39,7 @@ import { SettingRow } from '../components/SettingRow';
 import { uiErrorOf } from '../ipc/api';
 import type { Settings } from '../ipc/generated/Settings';
 import type { Theme } from '../ipc/generated/Theme';
+import type { UpdateCheck } from '../ipc/generated/UpdateCheck';
 import { ToolchainPanel } from '../screens/toolchain/ToolchainPanel';
 import {
   useNoticePermissionPort,
@@ -48,6 +51,7 @@ import { settingsPermissionNote } from '../state/noticePermissionCopy';
 import { osName, rereadAppInfo, usePlatform } from '../state/platform';
 import { useSaveSettings, useSettings } from '../state/settings';
 import { trayCapabilityOf, useTrayInfo } from '../state/tray';
+import { type UpdaterStatus, useUpdater } from '../state/updater';
 import { useWindowVisibility } from '../state/windowVisibility';
 import { LINKS, openLink } from './links';
 import { LiveDataSection } from './settings/LiveDataSection';
@@ -102,6 +106,7 @@ function SettingsBody({
 }) {
   const info = usePlatform();
   const save = useSaveSettings();
+  const updater = useUpdater();
   // The notification permission (WI-995, WI-998): the row's note is the live status once the
   // gate has bound a port — the Mac client (with its one explicit ask behind the off→on save) or
   // Windows's read-only one (the read alone; the switch is the plain save and nothing can be
@@ -191,6 +196,11 @@ function SettingsBody({
           </>
         }
       />
+      <UpdatesRow
+        status={updater.status}
+        onCheck={updater.check}
+        onInstall={(c) => void updater.install(c)}
+      />
       <ThisComputerRow />
       <SettingRow
         label="Toolchain"
@@ -202,5 +212,157 @@ function SettingsBody({
         }
       />
     </div>
+  );
+}
+
+function UpdatesRow({
+  status,
+  onCheck,
+  onInstall,
+}: {
+  status: UpdaterStatus;
+  onCheck: () => Promise<void>;
+  onInstall: (check: UpdateCheck) => void;
+}) {
+  if (status.kind === 'idle') {
+    return (
+      <SettingRow
+        label="Updates"
+        sub="Check GitHub Releases for a newer AppRafter Desktop version."
+        control={
+          <Button size={28} icon={ArrowsClockwiseIcon} onClick={() => void onCheck()}>
+            Check for updates
+          </Button>
+        }
+      />
+    );
+  }
+  if (status.kind === 'checking') {
+    return (
+      <SettingRow
+        label="Updates"
+        sub="Checking the Desktop release feed…"
+        control={
+          <Button size={28} icon={ArrowsClockwiseIcon} pending>
+            Checking…
+          </Button>
+        }
+      />
+    );
+  }
+  if (status.kind === 'error') {
+    const canRetryInstall = status.lastCheck?.available && status.lastCheck.canAutoInstall;
+    return (
+      <SettingRow
+        label="Updates"
+        sub={status.error.message}
+        control={
+          <>
+            <Button
+              size={28}
+              icon={ArrowsClockwiseIcon}
+              onClick={() =>
+                canRetryInstall && status.lastCheck ? onInstall(status.lastCheck) : void onCheck()
+              }
+            >
+              Retry
+            </Button>
+            <Button size={28} icon={ArrowSquareOutIcon} onClick={() => openLink(LINKS.download)}>
+              Download page
+            </Button>
+          </>
+        }
+      />
+    );
+  }
+  if (status.kind === 'installing') {
+    return (
+      <SettingRow
+        label="Updates"
+        sub={`Downloading and verifying AppRafter Desktop ${status.check.latestVersion ?? ''}…`}
+        control={
+          <Button size={28} variant="primary" icon={ArrowsClockwiseIcon} pending>
+            Installing…
+          </Button>
+        }
+      />
+    );
+  }
+  if (status.kind === 'installed') {
+    return (
+      <SettingRow
+        label="Updates"
+        sub={
+          status.result.relaunching
+            ? `Updated to ${status.result.installedVersion}. Restarting…`
+            : `Updated to ${status.result.installedVersion}. Restart AppRafter Desktop to finish.`
+        }
+        control={
+          <Button size={28} icon={ArrowSquareOutIcon} onClick={() => openLink(LINKS.download)}>
+            Download page
+          </Button>
+        }
+      />
+    );
+  }
+
+  const { check } = status;
+  if (!check.available || !check.latestVersion) {
+    return (
+      <SettingRow
+        label="Updates"
+        sub={check.message ?? 'You are running the latest version.'}
+        control={
+          <Button size={28} icon={ArrowsClockwiseIcon} onClick={() => void onCheck()}>
+            Check again
+          </Button>
+        }
+      />
+    );
+  }
+
+  const availableSub = check.message
+    ? `Version ${check.latestVersion} is available. ${check.message}`
+    : `Version ${check.latestVersion} is available.`;
+
+  if (check.canAutoInstall) {
+    return (
+      <SettingRow
+        label="Updates"
+        sub={availableSub}
+        control={
+          <>
+            <Button
+              size={28}
+              variant="primary"
+              icon={ArrowsClockwiseIcon}
+              onClick={() => onInstall(check)}
+            >
+              Install & restart
+            </Button>
+            <Button size={28} icon={ArrowSquareOutIcon} onClick={() => openLink(LINKS.download)}>
+              Download page
+            </Button>
+          </>
+        }
+      />
+    );
+  }
+
+  return (
+    <SettingRow
+      label="Updates"
+      sub={availableSub}
+      control={
+        <>
+          <Button size={28} icon={ArrowSquareOutIcon} onClick={() => openLink(LINKS.download)}>
+            Open download page
+          </Button>
+          <Button size={28} icon={ArrowsClockwiseIcon} onClick={() => void onCheck()}>
+            Check again
+          </Button>
+        </>
+      }
+    />
   );
 }

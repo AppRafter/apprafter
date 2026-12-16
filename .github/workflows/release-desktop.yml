@@ -2,17 +2,20 @@
 name: release-desktop
 
 # Builds and packages AppRafter Desktop (`desktop/src-tauri`) for Linux
-# (deb, rpm, AppImage), macOS (universal dmg), and Windows (msi, nsis), signs
-# release artifacts with keyless cosign, and publishes GitHub Releases tagged
+# (deb, rpm, AppImage), macOS (universal dmg + updater app.tar.gz), and
+# Windows (msi, nsis), signs updater payloads with Tauri's minisign keypair,
+# signs release binaries with keyless cosign, publishes GitHub Releases tagged
 # `desktop/v<version>` with `--latest=false` (so Desktop never hijacks
-# `/releases/latest`, which belongs to the `apprafter` CLI stream).
+# `/releases/latest`, which belongs to the `apprafter` CLI stream), and updates
+# the rolling `desktop-latest` updater feed (`latest.json`).
 #
-# Notes on deferred prerequisites:
-# - `tauri-plugin-updater` (`latest.json` signing) is deferred until the owner
-#   generates and configures the updater signing keypair.
-# - Until `desktop/coverage.toml` has zero `status = "planned"` entries AND
-#   Apple/Windows signing secrets are populated, pushes to master and PRs run
-#   in `dry_run` mode (building, verifying, and uploading run artifacts only).
+# Notes:
+# - Missing Apple Developer or Windows Authenticode certificates do NOT block
+#   publishing: macOS and Windows bundles ship unsigned with Gatekeeper /
+#   SmartScreen guidance in the release notes unless signing secrets are set.
+# - `TAURI_SIGNING_PRIVATE_KEY` (minisign updater keypair) and zero
+#   `status = "planned"` entries in `desktop/coverage.toml` are required for
+#   `mode=publish`; otherwise pushes and PRs run in `dry_run` mode.
 # - All dynamic inputs flow through `env:` bindings; no workflow expressions
 #   are interpolated inside `run:` scripts.
 
@@ -77,7 +80,9 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       tag: ${{ steps.plan.outputs.tag }}
       mode: ${{ steps.plan.outputs.mode }}
-      signing_ready: ${{ steps.plan.outputs.signing_ready }}
+      updater_ready: ${{ steps.plan.outputs.updater_ready }}
+      apple_signed: ${{ steps.plan.outputs.apple_signed }}
+      windows_signed: ${{ steps.plan.outputs.windows_signed }}
       coverage_ready: ${{ steps.plan.outputs.coverage_ready }}
 
     steps:
@@ -90,6 +95,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -120,24 +126,35 @@ jobs:
             coverage_ready=true
           fi
 
+          if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+            updater_ready=true
+          else
+            updater_ready=false
+          fi
+
           if [[ -n "${APPLE_CERTIFICATE:-}" \
             && -n "${APPLE_CERTIFICATE_PASSWORD:-}" \
             && -n "${APPLE_SIGNING_IDENTITY:-}" \
             && -n "${APPLE_ID:-}" \
             && -n "${APPLE_PASSWORD:-}" \
-            && -n "${APPLE_TEAM_ID:-}" \
-            && -n "${WINDOWS_SIGNING_CERT:-}" ]]; then
-            signing_ready=true
+            && -n "${APPLE_TEAM_ID:-}" ]]; then
+            apple_signed=true
           else
-            signing_ready=false
+            apple_signed=false
+          fi
+
+          if [[ -n "${WINDOWS_SIGNING_CERT:-}" ]]; then
+            windows_signed=true
+          else
+            windows_signed=false
           fi
 
           blockers=""
           if [[ "$coverage_ready" != "true" ]]; then
             blockers="${blockers} remaining status=\"planned\" entries in desktop/coverage.toml;"
           fi
-          if [[ "$signing_ready" != "true" ]]; then
-            blockers="${blockers} missing Apple/Windows signing secrets;"
+          if [[ "$updater_ready" != "true" ]]; then
+            blockers="${blockers} missing TAURI_SIGNING_PRIVATE_KEY secret;"
           fi
 
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
@@ -147,19 +164,22 @@ jobs:
           elif [[ "$tag_exists" == "true" ]]; then
             mode=skip
             echo "::notice::Tag ${tag} already exists; skipping desktop release build."
-          elif [[ "$coverage_ready" != "true" || "$signing_ready" != "true" ]]; then
+          elif [[ "$coverage_ready" != "true" || "$updater_ready" != "true" ]]; then
             mode=dry_run
-            echo "::notice::Desktop release switched to dry_run (${blockers# } ) — building unsigned/verification artifacts only."
+            echo "::notice::Desktop release switched to dry_run (${blockers# } ) — building verification artifacts only."
           else
             mode=publish
+            echo "::notice::Publishing Desktop ${version} (updater_ready=${updater_ready}, apple_signed=${apple_signed}, windows_signed=${windows_signed})."
           fi
 
-          echo "Desktop release plan: version=${version} tag=${tag} mode=${mode} coverage_ready=${coverage_ready} signing_ready=${signing_ready}"
+          echo "Desktop release plan: version=${version} tag=${tag} mode=${mode} coverage_ready=${coverage_ready} updater_ready=${updater_ready} apple_signed=${apple_signed} windows_signed=${windows_signed}"
           {
             echo "version=${version}"
             echo "tag=${tag}"
             echo "mode=${mode}"
-            echo "signing_ready=${signing_ready}"
+            echo "updater_ready=${updater_ready}"
+            echo "apple_signed=${apple_signed}"
+            echo "windows_signed=${windows_signed}"
             echo "coverage_ready=${coverage_ready}"
           } >> "$GITHUB_OUTPUT"
 
@@ -199,6 +219,9 @@ jobs:
 
       - name: Build release bundles (deb, rpm, AppImage)
         working-directory: desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           bun install --frozen-lockfile
           bun run tauri build --bundles deb,rpm,appimage
@@ -213,11 +236,13 @@ jobs:
             desktop/target/release/bundle/rpm/*.rpm
 
       - name: Stage Linux bundles and SHA-256 sidecars
+        env:
+          UPDATER_READY: ${{ needs.detect.outputs.updater_ready }}
         run: |
           set -euo pipefail
           mkdir -p dist-linux
           find desktop/target/release/bundle -type f \
-            \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) \
+            \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.AppImage.sig' -o -name '*.deb.sig' -o -name '*.rpm.sig' \) \
             -exec cp -v {} dist-linux/ \;
           (
             cd dist-linux
@@ -231,6 +256,13 @@ jobs:
             if [[ "$count" -eq 0 ]]; then
               echo "::error::no Linux bundle files collected in dist-linux/" >&2
               exit 1
+            fi
+            if [[ "${UPDATER_READY:-false}" == "true" ]]; then
+              sigs=(*.AppImage.sig)
+              if [[ ${#sigs[@]} -eq 0 ]]; then
+                echo "::error::expected .AppImage.sig updater signature in dist-linux/" >&2
+                exit 1
+              fi
             fi
           )
 
@@ -264,7 +296,7 @@ jobs:
         with:
           bun-version: "1.4.x"
 
-      - name: Build universal macOS dmg bundle
+      - name: Build universal macOS dmg & updater app bundles
         working-directory: desktop
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -273,31 +305,45 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           bun install --frozen-lockfile
-          bun run tauri build --target universal-apple-darwin --bundles dmg
+          bun run tauri build --target universal-apple-darwin --bundles dmg,app
 
       - name: Verify release binary excludes test-build markers
         run: bash scripts/check-desktop-release-binary.sh desktop/target/universal-apple-darwin/release/apprafter-desktop
 
-      - name: Stage macOS dmg bundle and SHA-256 sidecar
+      - name: Stage macOS dmg, updater tarball, and SHA-256 sidecars
+        env:
+          UPDATER_READY: ${{ needs.detect.outputs.updater_ready }}
         run: |
           set -euo pipefail
           mkdir -p dist-macos
           find desktop/target/universal-apple-darwin/release/bundle/dmg -type f -name '*.dmg' \
             -exec cp -v {} dist-macos/ \;
+          find desktop/target/universal-apple-darwin/release/bundle/macos -type f \
+            \( -name '*.app.tar.gz' -o -name '*.app.tar.gz.sig' \) \
+            -exec cp -v {} dist-macos/ \;
           (
             cd dist-macos
             shopt -s nullglob
             count=0
-            for f in *.dmg; do
+            for f in *.dmg *.app.tar.gz; do
               shasum -a 256 "$f" > "${f}.sha256"
               shasum -a 256 -c "${f}.sha256"
               count=$((count + 1))
             done
             if [[ "$count" -eq 0 ]]; then
-              echo "::error::no macOS .dmg collected in dist-macos/" >&2
+              echo "::error::no macOS .dmg or .app.tar.gz collected in dist-macos/" >&2
               exit 1
+            fi
+            if [[ "${UPDATER_READY:-false}" == "true" ]]; then
+              sigs=(*.app.tar.gz.sig)
+              if [[ ${#sigs[@]} -eq 0 ]]; then
+                echo "::error::expected .app.tar.gz.sig updater signature in dist-macos/" >&2
+                exit 1
+              fi
             fi
           )
 
@@ -333,6 +379,9 @@ jobs:
       - name: Build Windows msi & nsis bundles
         working-directory: desktop
         shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           bun install --frozen-lockfile
           bun run tauri build --bundles msi,nsis
@@ -341,13 +390,15 @@ jobs:
         shell: bash
         run: bash scripts/check-desktop-release-binary.sh desktop/target/release/apprafter-desktop.exe
 
-      - name: Stage Windows bundles and SHA-256 sidecars
+      - name: Stage Windows bundles, updater signatures, and SHA-256 sidecars
         shell: bash
+        env:
+          UPDATER_READY: ${{ needs.detect.outputs.updater_ready }}
         run: |
           set -euo pipefail
           mkdir -p dist-windows
-          find desktop/target/release/bundle/msi -type f -name '*.msi' -exec cp -v {} dist-windows/ \;
-          find desktop/target/release/bundle/nsis -type f -name '*.exe' -exec cp -v {} dist-windows/ \;
+          find desktop/target/release/bundle/msi -type f \( -name '*.msi' -o -name '*.msi.sig' \) -exec cp -v {} dist-windows/ \;
+          find desktop/target/release/bundle/nsis -type f \( -name '*.exe' -o -name '*.exe.sig' \) -exec cp -v {} dist-windows/ \;
           (
             cd dist-windows
             shopt -s nullglob
@@ -361,6 +412,13 @@ jobs:
             if [[ "$count" -eq 0 ]]; then
               echo "::error::no Windows bundles collected in dist-windows/" >&2
               exit 1
+            fi
+            if [[ "${UPDATER_READY:-false}" == "true" ]]; then
+              sigs=(*.msi.sig *.exe.sig)
+              if [[ ${#sigs[@]} -eq 0 ]]; then
+                echo "::error::expected Windows .sig updater signatures in dist-windows/" >&2
+                exit 1
+              fi
             fi
           )
 
@@ -422,17 +480,93 @@ jobs:
             sha256sum -c "$sum"
           done
 
-          bundles=(*.deb *.rpm *.AppImage *.dmg *.msi *.exe)
+          bundles=(*.deb *.rpm *.AppImage *.dmg *.app.tar.gz *.msi *.exe)
           if [[ ${#bundles[@]} -eq 0 ]]; then
             echo "::error::no bundle assets found in release-assets/" >&2
             exit 1
           fi
           for f in "${bundles[@]}"; do
             cosign sign-blob --yes \
-              --output-signature "${f}.sig" \
-              --output-certificate "${f}.pem" \
+              --output-signature "${f}.cosign.sig" \
+              --output-certificate "${f}.cosign.pem" \
               "$f"
           done
+
+      - name: Generate updater manifest (latest.json)
+        env:
+          VERSION: ${{ needs.detect.outputs.version }}
+          TAG: ${{ needs.detect.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime
+          import glob
+          import json
+          import os
+          import urllib.parse
+
+          assets_dir = "release-assets"
+          version = os.environ["VERSION"]
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          base_url = f"https://github.com/{repo}/releases/download/{tag}"
+
+          def find_signed(pattern):
+              for path in sorted(glob.glob(os.path.join(assets_dir, pattern))):
+                  sig_path = path + ".sig"
+                  if os.path.isfile(sig_path):
+                      name = os.path.basename(path)
+                      with open(sig_path, "r", encoding="utf-8") as fh:
+                          signature = fh.read().strip()
+                      if signature:
+                          return {
+                              "url": f"{base_url}/{urllib.parse.quote(name)}",
+                              "signature": signature,
+                          }
+              return None
+
+          platforms = {}
+
+          linux_appimage = find_signed("*.AppImage")
+          if linux_appimage:
+              platforms["linux-x86_64"] = linux_appimage
+              platforms["linux-x86_64-appimage"] = linux_appimage
+
+          macos_tar = find_signed("*.app.tar.gz")
+          if macos_tar:
+              platforms["darwin-aarch64"] = macos_tar
+              platforms["darwin-x86_64"] = macos_tar
+
+          win_nsis = find_signed("*-setup.exe") or find_signed("*.exe")
+          win_msi = find_signed("*.msi")
+          if win_nsis:
+              platforms["windows-x86_64-nsis"] = win_nsis
+              platforms["windows-x86_64"] = win_nsis
+          if win_msi:
+              platforms["windows-x86_64-msi"] = win_msi
+              if "windows-x86_64" not in platforms:
+                  platforms["windows-x86_64"] = win_msi
+
+          missing = [
+              k for k in ("linux-x86_64", "darwin-aarch64", "darwin-x86_64", "windows-x86_64")
+              if k not in platforms
+          ]
+          if missing:
+              raise SystemExit(f"missing signed updater targets in latest.json: {missing}")
+
+          manifest = {
+              "version": version,
+              "notes": f"AppRafter Desktop {version}",
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "platforms": platforms,
+          }
+          out_path = os.path.join(assets_dir, "latest.json")
+          with open(out_path, "w", encoding="utf-8") as fh:
+              json.dump(manifest, fh, indent=2)
+              fh.write("\n")
+          print("Generated latest.json:", json.dumps(manifest, indent=2))
+          PY
 
       - name: Extract Desktop release notes & publish GitHub Release
         env:
@@ -440,6 +574,8 @@ jobs:
           VERSION: ${{ needs.detect.outputs.version }}
           TAG: ${{ needs.detect.outputs.tag }}
           TARGET_SHA: ${{ github.sha }}
+          APPLE_SIGNED: ${{ needs.detect.outputs.apple_signed }}
+          WINDOWS_SIGNED: ${{ needs.detect.outputs.windows_signed }}
         run: |
           set -euo pipefail
           notes_file="/tmp/desktop-release-notes.md"
@@ -463,9 +599,46 @@ jobs:
             exit 1
           fi
 
+          if [[ "${APPLE_SIGNED:-false}" != "true" || "${WINDOWS_SIGNED:-false}" != "true" ]]; then
+            {
+              echo ""
+              echo "### Installer verification & first-launch note"
+              echo ""
+              if [[ "${APPLE_SIGNED:-false}" != "true" ]]; then
+                echo "- **macOS (unsigned `.dmg`):** If Gatekeeper blocks opening after dragging to Applications, run \`xattr -dr com.apple.quarantine \"/Applications/AppRafter Desktop.app\"\`."
+              fi
+              if [[ "${WINDOWS_SIGNED:-false}" != "true" ]]; then
+                echo "- **Windows (unsigned `.exe` / `.msi`):** On Windows SmartScreen, choose **More info -> Run anyway**."
+              fi
+              echo "- Every artifact includes a \`.sha256\` checksum and keyless Cosign signature (\`.cosign.sig\` / \`.cosign.pem\`), and in-app updates verify Minisign signatures before installation."
+            } >> "$notes_file"
+          fi
+
           gh release create "$TAG" \
             --target "$TARGET_SHA" \
             --title "AppRafter Desktop ${VERSION}" \
             --notes-file "$notes_file" \
             --latest=false \
             release-assets/*
+
+      - name: Update rolling desktop-latest feed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.detect.outputs.tag }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if gh release view desktop-latest >/dev/null 2>&1; then
+            gh release upload desktop-latest release-assets/latest.json --clobber
+            gh release edit desktop-latest \
+              --target "$TARGET_SHA" \
+              --title "AppRafter Desktop — Latest Updater Feed" \
+              --notes "Rolling updater manifest pointing to ${TAG}." \
+              --latest=false
+          else
+            gh release create desktop-latest release-assets/latest.json \
+              --target "$TARGET_SHA" \
+              --title "AppRafter Desktop — Latest Updater Feed" \
+              --notes "Rolling updater manifest pointing to ${TAG}." \
+              --latest=false
+          fi

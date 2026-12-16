@@ -671,4 +671,17 @@ describe('download surface (2.23b)', () => {
     expect(section).not.toContain('per_page=30');
     expect(section).toContain('!r?.draft');
   });
+
+  test('desktop installers, desktop/v tag resolution, and unsigned notes are present', () => {
+    const section = readFileSync(join(ROOT, 'src/components/sections/Download.astro'), 'utf8');
+    expect(section).toContain('AppRafter Desktop');
+    expect(section).toContain('desktop\\/v\\d+\\.\\d+\\.\\d+');
+    for (const kind of ['deb', 'rpm', 'appimage', 'dmg', 'exe', 'msi']) {
+      expect(section).toContain(`data-desktop-kind={item.kind}`);
+      expect(section).toContain(`'${kind}-sha'`);
+    }
+    expect(section).toContain('com.apple.quarantine');
+    expect(section).toContain('SmartScreen');
+    expect(section).toContain('https://docs.apprafter.dev/operator-guide/desktop-app/');
+  });
 });

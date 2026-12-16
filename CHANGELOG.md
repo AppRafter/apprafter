@@ -44,6 +44,19 @@ Everything from before ATM is frozen in `docs/changelog/history.md` — 237 sect
 already-shipped work, kept because `release-cli.yml` still reads it for tags cut before
 the switch.
 
+## desktop 0.1.0 — 2026-12-16
+
+Initial multi-OS release of **AppRafter Desktop** for Linux (`.deb`, `.rpm`, `.AppImage`),
+macOS (universal `.dmg`), and Windows (`.exe` NSIS, `.msi`), sharing `apprafter-core` and the
+local target store with the `apprafter` CLI.
+
+### Added
+
+- Shared target store (`~/.config/apprafter` / `APPRAFTER_CONFIG_DIR`) with full 96-leaf CLI parity, target registration/discovery, provider health checks (`doctor`, `whoami`), and Security vault lock/slot/rekey/recovery management.
+- Platform-native session lock & authentication (Linux polkit/PAM with `no_new_privs` guard, macOS LocalAuthentication, Windows Hello/account prompt) and OS confirmation gestures (`confirm`) for destructive actions.
+- Operational views across Overview & Nodes, Applications (live logs, port-forward `Open...`, restart, rollback, unpin, local validate & scaffold), Approvals (`MigrationPlan`), Data (`SharedDatabase`, `SharedVolume`, client-side RSA-OAEP `SealedSecret`, `SourceCredential`), Networking (domains, TLS certificates, Hetzner firewall, egress), Platform (channel/pin upgrades, component freezes, autoscaling, default env, bootstrap rescue), Backups (schedule, snapshots, plaintext export, check, prune, restore), Cluster Lifecycle (`Apply`, `Bootstrap`, `Import`, `Destroy`, auto-clearing credential copy), Inbox notifications, and system tray status.
+- Lock-gated in-app auto-updater (`tauri-plugin-updater` via `Settings -> About -> Updates` and `desktop-latest/latest.json`) verifying Minisign signatures in Rust before applying updates on macOS, Windows, and Linux AppImage, plus SHA-256 checksums and keyless Cosign signatures (`.cosign.sig` / `.cosign.pem`) on all release packages.
+
 ## platform-stack 0.2.81 / operator v0.2.53 / cli v0.2.79 — 2026-10-08
 
 ### Upgrade notes

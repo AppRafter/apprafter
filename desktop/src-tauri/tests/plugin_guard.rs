@@ -33,7 +33,7 @@ use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 
 /// The files that build or register the real plugins: the app. Only their test modules
 /// (`#[cfg(test)]`, `#[cfg(all(test, …))]`) are scanned.
-const APP: [&str; 7] = [
+const APP: [&str; 8] = [
     "src/app.rs",
     "src/lib.rs",
     "src/single_instance.rs",
@@ -54,6 +54,9 @@ const APP: [&str; 7] = [
     // `cfg(target_os = "macos")`; its `bind` registers action handling before
     // any show). Its test modules are scanned like any app file's.
     "src/notifier/macos_notice.rs",
+    // In-app updater bridge (D.13): Rust-side only (`tauri_plugin_updater`);
+    // no updater:* capability is exposed to the webview.
+    "src/updater.rs",
 ];
 
 /// The app's builders of a real plugin. For the single-instance plugin, the type whose

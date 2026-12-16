@@ -544,17 +544,20 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > `platform-stack` version tags), `install.sh`, and the landing Download component (covered by loopback
 > smoke tests). On Linux, `os-auth` checks `no_new_privs` (`/proc/self/status` + `prctl`)
 > before invoking PAM and surfaces `no_new_privs` cleanly rather than spending attempts or
-> hanging on blocked setuid helpers. Packaging, checksum, cosign keyless signing,
-> `--latest=false` GitHub Release creation for the Desktop stream, release binary test-build marker
-> verification (`check-desktop-release-binary.sh`), and the `check-desktop-version-bump.sh`
-> version guard are wired in `.github/workflows/release-desktop.yml` (pull requests and
-> missing signing/coverage prerequisites run safely in `dry_run` mode) alongside
+> hanging on blocked setuid helpers. Packaging, checksum, keyless Cosign signing
+> (`.cosign.sig` / `.cosign.pem`), `--latest=false` GitHub Release creation for the Desktop stream,
+> Minisign-verified `tauri-plugin-updater` (`desktop-latest/latest.json` + lock-gated
+> `update_check` / `update_install` + `Settings -> About -> Updates`), unsigned macOS/Windows
+> release publishing with Gatekeeper/SmartScreen notes, landing `/download` Desktop installers,
+> `CHANGELOG.md` (`desktop 0.1.0`), release binary test-build marker verification
+> (`check-desktop-release-binary.sh`), and `check-desktop-version-bump.sh` are landed alongside
 > [the desktop operator guide](operator-guide/desktop-app.md) and
 > [Desktop architecture guide](how-it-works/desktop-and-core.md). All 96 visible CLI leaves
 > (including the five `D.4b` store-lock management actions `lock slot` / `rekey` / `recovery`)
-> are now mapped in `desktop/coverage.toml` with zero `planned` entries; publishing Desktop
-> 0.1.0 still waits on privileged Linux OS-auth container validation (`test-osauth-linux.sh`),
-> Apple/Windows signing credentials, the updater signing keypair, and the three-OS release walk.
+> are mapped in `desktop/coverage.toml` with zero `planned` entries; publishing Desktop 0.1.0,
+> running the Linux OS-auth container suite inside the desktop dev shell
+> (`nix develop .#desktop --command env PODMAN='sudo podman' bash scripts/test-osauth-linux.sh`),
+> and doing a live three-OS installer walk remain.
 
 ---
 

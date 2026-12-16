@@ -34,6 +34,7 @@ mod slots;
 mod standalone_scaffold;
 mod targets;
 mod tray;
+mod updater;
 
 /// The command names. Plain Rust with no imports: `src-tauri/build.rs` `include!`s it.
 pub mod commands;
@@ -124,6 +125,7 @@ pub use tray::{
     TrayCapability, TrayCloseNotice, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration,
     TRAY_CHANGED,
 };
+pub use updater::{UpdateCheck, UpdateInstallArgs, UpdateInstallResult};
 
 /// What every failed command returns: the core's serialisable error projection.
 pub use apprafter_core::UiError;

@@ -467,6 +467,8 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
     notice_permission_read: () => api.noticePermissionRead(),
     notice_permission_request: () => api.noticePermissionRequest(),
     notice_permission_introduction_take: () => api.noticePermissionIntroductionTake(),
+    update_check: () => api.updateCheck(),
+    update_install: () => api.updateInstall({ expectedVersion: '0.1.1', relaunch: false }),
   };
 }
 

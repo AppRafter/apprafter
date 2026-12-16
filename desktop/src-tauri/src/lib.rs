@@ -43,6 +43,7 @@ pub mod target_ops;
 pub mod theme;
 pub mod tray;
 pub mod tray_commands;
+pub mod updater;
 pub mod vault_access;
 pub mod window;
 pub mod window_visibility;
@@ -188,6 +189,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // show. Rust-side only: no webview capability, as on Linux.
     #[cfg(target_os = "macos")]
     let builder = builder.plugin(crate::notifier::macos_notice::plugin());
+    // In-app updates (D.13): Rust-side only; no updater:* capability is exposed
+    // to the webview so checks/installs always pass the app's lock gate.
+    let builder = builder.plugin(crate::updater::plugin());
     let builder = builder.setup({
         let data_dir = data_dir.clone();
         #[cfg(windows)]
@@ -223,6 +227,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // the app's state the publishers ask for — no probe at publish time.
     app.manage(crate::window_visibility::Support::new(
         env::minimized_supported(),
+    ));
+    app.manage(crate::updater::UpdaterState::new(
+        !env.test_build(),
+        env.is_appimage(),
     ));
 
     match app.path().app_log_dir() {

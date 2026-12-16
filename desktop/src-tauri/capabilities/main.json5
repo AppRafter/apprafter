@@ -32,6 +32,7 @@
       identifier: "opener:allow-open-url",
       allow: [
         { url: "https://apprafter.dev" },
+        { url: "https://apprafter.dev/download" },
         { url: "https://docs.apprafter.dev" },
         { url: "https://github.com/AppRafter/apprafter" },
         { url: "https://restic.readthedocs.io/en/stable/020_installation.html" },
@@ -362,5 +363,7 @@
     "allow-op-start-lifecycle-open-argocd",
     "allow-op-start-node-prep-prepare",
     "allow-clear-secret-clipboard",
+    "allow-update-check",
+    "allow-update-install",
   ],
 }

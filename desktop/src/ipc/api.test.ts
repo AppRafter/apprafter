@@ -1210,6 +1210,12 @@ describe('each function sends its command with camelCase arguments', () => {
       { args: { target: 'prod-eu' } },
     ],
     clearSecretClipboard: [() => api.clearSecretClipboard(), 'clear_secret_clipboard', {}],
+    updateCheck: [() => api.updateCheck(), 'update_check', {}],
+    updateInstall: [
+      () => api.updateInstall({ expectedVersion: '0.1.1', relaunch: true }),
+      'update_install',
+      { args: { expectedVersion: '0.1.1', relaunch: true } },
+    ],
   });
 
   test('every exported function is covered, and together they call every command', async () => {
