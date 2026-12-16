@@ -554,10 +554,10 @@ cluster stays an ordinary AppRafter install on your own infrastructure.
 > [the desktop operator guide](operator-guide/desktop-app.md) and
 > [Desktop architecture guide](how-it-works/desktop-and-core.md). All 96 visible CLI leaves
 > (including the five `D.4b` store-lock management actions `lock slot` / `rekey` / `recovery`)
-> are mapped in `desktop/coverage.toml` with zero `planned` entries; publishing Desktop 0.1.0,
-> running the Linux OS-auth container suite inside the desktop dev shell
-> (`nix develop .#desktop --command env PODMAN='sudo podman' bash scripts/test-osauth-linux.sh`),
-> and doing a live three-OS installer walk remain.
+> are mapped in `desktop/coverage.toml` with zero `planned` entries, and the Linux OS-auth
+> container suite (`scripts/test-osauth-linux.sh` inside `nix develop .#desktop`) passed all
+> 29/29 cases on Debian 13 (`pkaction` 126, D-Bus 1.16.6, `libpam` 1.7.0-5); publishing
+> Desktop 0.1.0 and doing a live three-OS installer walk remain.
 
 ---
 

@@ -8176,19 +8176,22 @@ D.4b — слоты ОС, управление слотами, смена клю
 **Зависит от:** D.12, D.4. **Размер:** M–L. **Предусловие от владельца:** сертификаты подписи
 Apple / Windows и ключ апдейтера.
 
-> **Прогресс D.13 (`WI-441`, 2026-12-10, ветка `feat/desktop-d5-integration`):**
+> **Прогресс D.13 (`WI-441`, обновлено 2026-12-16, ветка `feat/desktop-d5-integration`):**
 > Выполнена и локально закоммичена релизная инженерия (`D.13a` `WI-1212` `3596dd3a`,
-> `D.13b` `WI-1213` `b4429718`, `D.13c` `WI-1214`): пагинация/refs в `version_check.rs`,
-> `channel_latest.rs`, `install.sh` и `Download.astro`; `UnavailableReason::NoNewPrivs` в
-> `desktop/os-auth/src/linux/pam.rs` + IPC-кодоген; `scripts/check-desktop-version-bump.sh` +
-> `lefthook.yml`; `scripts/check-desktop-release-binary.sh`; 3-OS `.github/workflows/release-desktop.yml`
-> в режиме `dry_run` до закрытия блоккеров; преамбула `CHANGELOG.md`, `CONTRIBUTING.md`,
-> `docs/operator-guide/desktop-app.md`, `docs/how-it-works/desktop-and-core.md` и `docs/status.md`.
-> **До публикации `desktop/v0.1.0` остаётся:** 1) закрыть внешнюю/ручную приёмку (все 96/96
-> видимых CLI-веток уже покрыты в `desktop/coverage.toml`, `planned` = 0, но `D.4b` ещё ждёт
-> привилегированного `scripts/test-osauth-linux.sh` и отложенной проверки на macOS/Windows);
-> 2) настроить секреты подписи Apple/Windows и ключ `tauri-plugin-updater`;
-> 3) пройти 3-OS release walk и выпустить `desktop/v0.1.0`; 4) включить `check-desktop-version-bump.sh`
+> `D.13b` `WI-1213` `b4429718`, `D.13c` `WI-1214`, `D.13d` `WI-1221` `e1978239`): пагинация/refs в
+> `version_check.rs`, `channel_latest.rs`, `install.sh` и `Download.astro`; `UnavailableReason::NoNewPrivs`
+> в `desktop/os-auth/src/linux/pam.rs` + IPC-кодоген; `scripts/check-desktop-version-bump.sh` +
+> `lefthook.yml`; `scripts/check-desktop-release-binary.sh`; lock-gated `tauri-plugin-updater`
+> (`desktop-latest/latest.json` + Minisign-ключ + `Settings -> About -> Updates`); 3-OS
+> `.github/workflows/release-desktop.yml` (включая неподписанные сборки macOS/Windows, разделение
+> `.cosign.sig`/`.cosign.pem` и `latest.json`); `CHANGELOG.md` `desktop 0.1.0`, лендинг
+> `Download.astro` для Desktop и гайды (`desktop-app.md`, `desktop-and-core.md`, `docs/status.md`).
+> Привилегированный контейнерный прогон `nix develop .#desktop --command env PODMAN='sudo podman' bash scripts/test-osauth-linux.sh`
+> пройден на Debian 13 (`pkaction 126`, `D-Bus 1.16.6`, `libpam 1.7.0-5`): **29/29 кейсов зелёные**;
+> все 96/96 видимых CLI-веток покрыты в `desktop/coverage.toml` (`planned` = 0).
+> **До публикации `desktop/v0.1.0` остаётся:** 1) прогнать `release-desktop.yml` dry-run и влить
+> изменения в `master` для выпуска `desktop/v0.1.0` и `desktop-latest`; 2) выполнить живую
+> проверку установщиков на Linux/macOS/Windows; 3) включить `check-desktop-version-bump.sh`
 > в `version-guards` в `.github/workflows/lint.yml` первым коммитом после выхода `desktop/v0.1.0`.
 
 ---
