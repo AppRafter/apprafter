@@ -183,7 +183,9 @@ pub(crate) fn thread_sddl(user: &str) -> String {
 /// console's control handler) takes its creator's default; `CTRL_CLOSE_EVENT`'s handler wipes
 /// the key page first.
 pub(crate) fn restrict_threads() -> io::Result<()> {
-    use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Security::{
         SetTokenInformation, TokenDefaultDacl, TOKEN_ADJUST_DEFAULT, TOKEN_DEFAULT_DACL,
     };
@@ -255,10 +257,11 @@ pub(crate) fn restrict_threads() -> io::Result<()> {
                 let t = unsafe { OpenThread(THREAD_WRITE_DAC, 0, e.th32ThreadID) };
                 if t.is_null() {
                     // SAFETY: this thread's last error.
-                    if unsafe { windows_sys::Win32::Foundation::GetLastError() }
-                        != ERROR_INVALID_PARAMETER
+                    let err = unsafe { GetLastError() };
+                    if err != ERROR_INVALID_PARAMETER
+                        && !(err == ERROR_ACCESS_DENIED && thread_has_dacl(e.th32ThreadID, dacl))
                     {
-                        return Err(io::Error::last_os_error());
+                        return Err(io::Error::from_raw_os_error(err as i32));
                     }
                 } else {
                     let t = Handle(t);
@@ -270,6 +273,103 @@ pub(crate) fn restrict_threads() -> io::Result<()> {
         more = unsafe { Thread32Next(snap.0, &mut e) } != 0;
     }
     Ok(())
+}
+
+/// Whether thread `tid` already carries `expected` verbatim (e.g. a thread Windows spawned
+/// after `SetTokenInformation(TokenDefaultDacl)` removed `WRITE_DAC` from future threads).
+fn thread_has_dacl(tid: u32, expected: *mut ACL) -> bool {
+    use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
+    use windows_sys::Win32::Security::Authorization::GetSecurityInfo;
+    use windows_sys::Win32::Security::{
+        AclSizeInformation, GetAce, GetAclInformation, ACE_HEADER, ACL_SIZE_INFORMATION,
+    };
+    use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+    use windows_sys::Win32::System::Threading::OpenThread;
+
+    // SAFETY: reads only this process's thread's DACL; closed by `Handle` below.
+    let t = unsafe { OpenThread(READ_CONTROL, 0, tid) };
+    if t.is_null() {
+        // SAFETY: this thread's last error.
+        return unsafe { GetLastError() } == ERROR_INVALID_PARAMETER;
+    }
+    let t = Handle(t);
+    let mut got_dacl: *mut ACL = ptr::null_mut();
+    let mut got_sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: reads `t`'s DACL into a LocalAlloc'd descriptor freed by `Sd` below.
+    let rc = unsafe {
+        GetSecurityInfo(
+            t.0,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut got_dacl,
+            ptr::null_mut(),
+            &mut got_sd,
+        )
+    };
+    if rc != 0 {
+        return false;
+    }
+    let _owned = Sd(got_sd);
+    if got_dacl.is_null() || expected.is_null() {
+        return false;
+    }
+    let acl_len = |acl: *mut ACL| -> Option<u32> {
+        // SAFETY: an all-zero ACL_SIZE_INFORMATION is valid; filled by GetAclInformation.
+        let mut info: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `acl` points into `_owned` or the caller's `Sd`.
+        let ok = unsafe {
+            GetAclInformation(
+                acl,
+                (&raw mut info).cast(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        };
+        (ok != 0).then_some(info.AceCount)
+    };
+    let (Some(got_n), Some(exp_n)) = (acl_len(got_dacl), acl_len(expected)) else {
+        return false;
+    };
+    if got_n != exp_n {
+        return false;
+    }
+    for i in 0..exp_n {
+        let mut got_ace: *mut std::ffi::c_void = ptr::null_mut();
+        let mut exp_ace: *mut std::ffi::c_void = ptr::null_mut();
+        // SAFETY: `i < exp_n == got_n` inside both valid ACLs.
+        if unsafe { GetAce(got_dacl, i, &mut got_ace) } == 0
+            || unsafe { GetAce(expected, i, &mut exp_ace) } == 0
+            || got_ace.is_null()
+            || exp_ace.is_null()
+        {
+            return false;
+        }
+        // SAFETY: every ACE begins with an `ACE_HEADER` within its allocated ACL bytes.
+        let (got_hdr, exp_hdr) = unsafe {
+            (
+                &*got_ace.cast::<ACE_HEADER>(),
+                &*exp_ace.cast::<ACE_HEADER>(),
+            )
+        };
+        let hdr_len = std::mem::size_of::<ACE_HEADER>();
+        if (exp_hdr.AceSize as usize) < hdr_len || got_hdr.AceSize != exp_hdr.AceSize {
+            return false;
+        }
+        let len = exp_hdr.AceSize as usize;
+        // SAFETY: `GetAce` succeeded and each ACE holds `AceSize` bytes inside its ACL.
+        let (got_bytes, exp_bytes) = unsafe {
+            (
+                std::slice::from_raw_parts(got_ace.cast::<u8>(), len),
+                std::slice::from_raw_parts(exp_ace.cast::<u8>(), len),
+            )
+        };
+        if got_bytes != exp_bytes {
+            return false;
+        }
+    }
+    true
 }
 
 /// Apply [`process_sddl`] to this process (the spawn set it at creation too; holder §1.4).

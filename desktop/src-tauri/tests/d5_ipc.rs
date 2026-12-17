@@ -11,10 +11,9 @@ mod common;
 
 use apprafter_core::Outcome;
 use apprafter_desktop_ipc::{errors, OpEvent, OpId, Settings};
-use common::{
-    code, follow_to_end, invoke, invoke_on, lock_off, rig, rig_live_reads,
-    rig_with_tools_live_reads,
-};
+#[cfg(unix)]
+use common::rig_with_tools_live_reads;
+use common::{code, follow_to_end, invoke, invoke_on, lock_off, rig, rig_live_reads};
 use serde_json::{json, Value};
 use tauri::{WebviewUrl, WebviewWindowBuilder};
 

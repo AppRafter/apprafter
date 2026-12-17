@@ -48,12 +48,14 @@ pub mod target_toggles;
 pub mod service;
 
 use std::convert::Infallible;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::path::Path;
 
 use apprafter_core::fixtures::report::{fixed_now, status as fixture_status, StatusCase};
 
@@ -155,11 +157,13 @@ fn key() -> StoreKey {
 }
 
 /// The notifier child's path under a root.
+#[cfg(unix)]
 fn notifier_dir(root: &Path) -> PathBuf {
     root.join("notifier")
 }
 
 /// The inbox file's exact path for the key (the documented layout).
+#[cfg(unix)]
 fn inbox_file(root: &Path) -> PathBuf {
     notifier_dir(root).join(format!("inbox-{}.json", key().hex()))
 }
