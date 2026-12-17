@@ -416,6 +416,7 @@ fn a_lock_drops_the_held_plan_before_any_write() {
 
 /// A project replaced between the review and the execute is a typed refusal, not a
 /// write target: the reviewed folder binding names the changed world.
+#[cfg(unix)]
 #[test]
 fn a_project_replaced_between_plan_and_execute_is_refused_not_written() {
     let s = store();

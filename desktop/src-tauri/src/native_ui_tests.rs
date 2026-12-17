@@ -84,8 +84,16 @@ fn rig() -> Rig {
 /// AppHandle over `tauri::test::MockRuntime`, never a desktop app.
 fn mock_app() -> tauri::App<tauri::test::MockRuntime> {
     let cell = app::ShellCell::default();
+    let mut ctx = tauri::generate_context!(test = true);
+    if ctx.default_window_icon().is_none() {
+        ctx.set_default_window_icon(Some(tauri::image::Image::new_owned(
+            vec![0x22; 4 * 4 * 4],
+            4,
+            4,
+        )));
+    }
     app::builder(tauri::test::mock_builder(), cell)
-        .build(tauri::generate_context!(test = true))
+        .build(ctx)
         .expect("the mock app builds")
 }
 

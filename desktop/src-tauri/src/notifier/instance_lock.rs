@@ -14,7 +14,7 @@
 //! The lock file carries NO contents and NO protocol — no pid, no time
 //! lease, no heartbeat, no bytes written or read here. A missing file is
 //! created through the existing exclusive owner-only
-//! `owner_only::create_new` (owner-only from before its first byte,
+//! `owner_only::create_new_shared` (owner-only from before its first byte,
 //! `AlreadyExists` when the name is taken — never a clobber); an
 //! EXISTING name is validated first the strict way — a regular,
 //! no-link, owner-only file through the shared
@@ -126,9 +126,14 @@ impl WriterLock {
     pub fn acquire(root: &Path) -> Result<Self, LockError> {
         ensure_notifier_dir(root).map_err(LockError::Refused)?;
         let path = root.join(NOTIFIER_DIR).join(LOCK_FILE);
-        let file = match owner_only::create_new(&path) {
+        let file = match owner_only::create_new_shared(&path) {
             Ok(file) => file,
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            Err(e)
+                if e.kind() == ErrorKind::AlreadyExists
+                    || (cfg!(windows)
+                        && e.kind() == ErrorKind::PermissionDenied
+                        && std::fs::symlink_metadata(&path).is_ok()) =>
+            {
                 // The existing leaf must be a REGULAR file before
                 // anything opens it: the strict confidentiality precheck
                 // alone would pass a FIFO or a socket (its type check is
