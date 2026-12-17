@@ -663,6 +663,14 @@ fn d5_notifier_runtime_a_busy_lock_makes_the_second_instance_stand_down() {
 fn d5_notifier_runtime_a_files_lock_keeps_the_cycles_running() {
     let world = shell_world(ShellKind::FilesUnlocked, &[TARGET]);
     await_calls("the first cycle reads", &world.dispatcher, 1);
+    let _ = await_info("the first cycle published", &world.runtime, |info| {
+        matches!(info.state, NotifierState::Running)
+            && info
+                .targets
+                .first()
+                .and_then(|row| row.checked_at)
+                .is_some()
+    });
     world.shell.lock_now();
     assert!(
         !world
@@ -2743,6 +2751,7 @@ fn publish_enabled_rows(runtime: &NotifierRuntime, staging_enabled: bool) {
 #[test]
 fn d5_notifier_runtime_wi980_two_new_approvals_deliver_one_generic_notice() {
     let pieces = pieces(&[TARGET], true);
+    pieces.dispatcher.set_plans(true);
     let fixture = NoticeFixture::new();
     let runtime = {
         let runtime = Arc::new(NotifierRuntime::new());
@@ -2767,7 +2776,6 @@ fn d5_notifier_runtime_wi980_two_new_approvals_deliver_one_generic_notice() {
 
     // Cycle 1: the baseline read carries plans, so they persist as
     // initial markers — inbox-only facts, no notice, no delivery.
-    pieces.dispatcher.set_plans(true);
     await_calls("the baseline cycle reads", &pieces.dispatcher, 1);
     await_info("the baseline answer", &runtime, |info| {
         matches!(info.state, NotifierState::Running)

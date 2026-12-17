@@ -272,8 +272,9 @@ fn d5_notifier_runtime_ownership_a_real_quit_refuses_at_once_and_every_reader_se
             let quit_returned = Arc::clone(&quit_returned);
             scope.spawn(move || {
                 while !stop.load(SeqCst) {
+                    let after = quit_returned.load(SeqCst);
                     let verdict = runtime.establishment();
-                    lock(&verdicts).push((quit_returned.load(SeqCst), verdict));
+                    lock(&verdicts).push((after, verdict));
                     std::thread::park_timeout(Duration::from_millis(2));
                 }
             })
