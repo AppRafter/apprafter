@@ -193,7 +193,7 @@ fn layout_service_opens_produces_and_reopens_on_an_ordinary_root() {
         0o700,
         "the app's notifier child is owner-only from its creation"
     );
-    let root_mode_before = {
+    let _root_mode_before: Option<u32> = {
         #[cfg(unix)]
         {
             Some(mode_of(&root) & 0o777)
@@ -222,7 +222,7 @@ fn layout_service_opens_produces_and_reopens_on_an_ordinary_root() {
     #[cfg(unix)]
     assert_eq!(
         mode_of(&root) & 0o777,
-        root_mode_before.expect("a unix mode"),
+        _root_mode_before.expect("a unix mode"),
         "the root's own mode is never chmodded"
     );
     assert!(root.is_dir(), "the root still stands");

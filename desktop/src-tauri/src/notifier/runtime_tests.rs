@@ -2210,6 +2210,7 @@ fn d5_notifier_freshness_a_real_backoff_maps_to_the_300s_window_not_a_next_check
         error: unreachable_error(),
     };
     for expected in 2..=12 {
+        let cycle_at = first_stamp.saturating_add((expected as u64 - 1) * 61_000);
         pieces.clock.advance(61_000);
         runtime.wake();
         await_calls(
@@ -2220,6 +2221,17 @@ fn d5_notifier_freshness_a_real_backoff_maps_to_the_300s_window_not_a_next_check
             &pieces.dispatcher,
             expected,
         );
+        // Wait for cycle `expected` to finish observing and publish before advancing
+        // the clock again so `expected + 1`'s advance cannot land before cycle
+        // `expected` schedules its `next_check`.
+        let _ = await_info("the unreachable cycle's publication", &runtime, |info| {
+            matches!(info.state, NotifierState::Running)
+                && info
+                    .targets
+                    .first()
+                    .and_then(|row| row.checked_at)
+                    .is_some_and(|stamp| stamp >= cycle_at)
+        });
     }
     // The eleventh unreachable check armed the backoff: its publication is
     // the arming cycle's own.

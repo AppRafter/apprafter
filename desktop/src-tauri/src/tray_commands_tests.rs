@@ -963,31 +963,27 @@ fn the_settings_invalidation_callback_observes_the_token_gone_and_fires_only_on_
     // A FAILED save fires nothing and invalidates nothing: the owned
     // failure seam is the store's own read-only directory, so the atomic
     // replacement cannot land. The pending notice survives untouched.
-    let request_id = rig.reach_notice();
-    let store_dir = rig.store_dir().to_path_buf();
     #[cfg(unix)]
     {
+        let request_id = rig.reach_notice();
+        let store_dir = rig.store_dir().to_path_buf();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o500))
             .expect("the failure seam arms");
-    }
-    let failed = rig.shell.set_settings(Settings {
-        lock_on_start: false,
-        ..Settings::default()
-    });
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
+        let failed = rig.shell.set_settings(Settings {
+            lock_on_start: false,
+            ..Settings::default()
+        });
         std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o700))
             .expect("the failure seam disarms");
+        assert!(failed.is_err(), "the read-only store refused the save");
+        assert_eq!(fired.load(SeqCst), 1, "a failed save fires nothing");
+        assert_eq!(
+            rig.tray_info().close_notice.map(|notice| notice.request_id),
+            Some(request_id),
+            "a failed save invalidates nothing"
+        );
     }
-    assert!(failed.is_err(), "the read-only store refused the save");
-    assert_eq!(fired.load(SeqCst), 1, "a failed save fires nothing");
-    assert_eq!(
-        rig.tray_info().close_notice.map(|notice| notice.request_id),
-        Some(request_id),
-        "a failed save invalidates nothing"
-    );
 }
 
 /// WI-953 (findings v3, correction 5): the binding seam REFUSES a

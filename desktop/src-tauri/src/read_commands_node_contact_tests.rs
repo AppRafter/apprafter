@@ -13,29 +13,45 @@
 //! cancel/admission retirement lands while the command is held there — the
 //! genuine result still returns and nothing durable is written.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+#[cfg(unix)]
 use std::time::Duration;
 
-use apprafter_core::{CancellationToken, Context, CoreError};
-use apprafter_desktop_ipc::{OpEvent, ReadId};
+use apprafter_core::Context;
+#[cfg(unix)]
+use apprafter_core::{CancellationToken, CoreError};
+#[cfg(unix)]
+use apprafter_desktop_ipc::OpEvent;
+use apprafter_desktop_ipc::ReadId;
+#[cfg(unix)]
 use serde_json::json;
 
+#[cfg(unix)]
+use super::OpState;
 use super::{run, LONG, SERVICE_KEY, T0};
-use super::{
-    FakeAuthenticator, OpState, PathSource, Scripted, Settings, ShellExtras, ToolSearchPath,
-};
+use super::{FakeAuthenticator, PathSource, Scripted, Settings, ShellExtras, ToolSearchPath};
 use crate::app::Shell;
+#[cfg(unix)]
 use crate::notifier::runtime::{RuntimeStart, SinkEvent};
 use crate::ops::test_clock::ManualClock;
-use crate::ops::{Clock, EventSink};
+use crate::ops::Clock;
+#[cfg(unix)]
+use crate::ops::EventSink;
+#[cfg(unix)]
 use crate::read_registry::Registry;
-use crate::reads::{Dispatcher, ReadAnswer, ReadKind};
+use crate::reads::Dispatcher;
+#[cfg(unix)]
+use crate::reads::{ReadAnswer, ReadKind};
 
 /// A dispatcher the notifier's own cycles must never reach: the target is
 /// disabled, so no read is ever joined through it.
+#[cfg(unix)]
 struct NoCycles;
 
+#[cfg(unix)]
 impl Dispatcher for NoCycles {
     fn read(
         &self,
@@ -59,9 +75,11 @@ fn await_bounded(what: &str, ready: impl Fn() -> bool) {
     }
 }
 
+#[cfg(unix)]
 #[derive(Default)]
 struct Recorder(Mutex<Vec<OpEvent>>);
 
+#[cfg(unix)]
 impl EventSink for Recorder {
     fn send(&self, event: &OpEvent) -> bool {
         self.0.lock().unwrap().push(event.clone());

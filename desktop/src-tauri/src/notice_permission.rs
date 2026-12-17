@@ -296,7 +296,7 @@ pub fn read_foreground<R: Runtime>(
         if app.try_state::<Foreground>().is_none() {
             return Ok(NoticePermission::Unsupported);
         }
-        return Ok(crate::notifier::windows_notice::read_status(app));
+        Ok(crate::notifier::windows_notice::read_status(app))
     }
     #[cfg(not(target_os = "windows"))]
     {

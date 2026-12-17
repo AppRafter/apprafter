@@ -107,13 +107,22 @@ const _: () = assert!(
 struct OwnedChild(std::process::Child);
 
 impl OwnedChild {
-    /// Spawns `command`, naming it `label` in every failure.
+    /// Spawns `command`, naming it `label` in every failure. Retries briefly
+    /// on `ExecutableFileBusy` (`ETXTBSY`) when a sibling test thread forks
+    /// while a fixture script is being closed.
     fn spawn(command: &mut Command, label: &'static str) -> Self {
-        Self(
-            command
-                .spawn()
-                .unwrap_or_else(|error| panic!("{label} failed to spawn: {error}")),
-        )
+        for attempt in 0..20 {
+            match command.spawn() {
+                Ok(child) => return Self(child),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 19 =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("{label} failed to spawn: {error}"),
+            }
+        }
+        unreachable!("loop returns or panics")
     }
 
     /// Waits bounded: polls for exit; at the deadline kills and waits, then fails the test

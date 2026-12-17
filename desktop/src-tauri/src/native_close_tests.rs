@@ -1023,9 +1023,9 @@ fn hide_preserves_the_real_held_key_lock_state_and_idle_deadline() {
     // publication fires — proving the zero above means "the close did
     // not poll", never "the poll is deaf" (the same input the core's
     // own store-privacy tests use).
-    let store_root = rig._dir.path().join("store");
     #[cfg(unix)]
     {
+        let store_root = rig._dir.path().join("store");
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&store_root, std::fs::Permissions::from_mode(0o777))
             .expect("the mode change");
