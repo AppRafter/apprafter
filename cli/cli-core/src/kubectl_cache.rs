@@ -636,7 +636,7 @@ pub fn prepare_marker(location: &MarkerLocation) -> Result<PreparedMarker, Marke
                 && std::fs::symlink_metadata(&path).is_ok() => {}
         Err(source) => return Err(MarkerPrepareError::CreateMarker { path, source }),
     }
-    match validate_existing_marker(&path) {
+    match validate_prepared_marker(&path) {
         Ok(()) => {}
         Err(MarkerValidateError::Unreadable { path, source }) => {
             return Err(MarkerPrepareError::ReadMarker { path, source });
@@ -648,6 +648,35 @@ pub fn prepare_marker(location: &MarkerLocation) -> Result<PreparedMarker, Marke
     Ok(PreparedMarker {
         location: location.clone(),
     })
+}
+
+#[cfg(not(windows))]
+fn validate_prepared_marker(path: &Path) -> Result<(), MarkerValidateError> {
+    validate_existing_marker(path)
+}
+
+/// On Windows, a concurrent first creator holds `owner_only::create_new`'s handle without
+/// `FILE_SHARE_READ` until `restrict_file` completes and drops the handle. A racing caller
+/// opening the newly-created marker for `GetFileInformationByHandle` hits
+/// `ERROR_SHARING_VIOLATION` during that window; retry briefly until the creator closes its
+/// handle, then return the exact OS error if the file remains exclusively held.
+#[cfg(windows)]
+fn validate_prepared_marker(path: &Path) -> Result<(), MarkerValidateError> {
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
+    let mut attempts = 0u32;
+    loop {
+        match validate_existing_marker(path) {
+            Err(MarkerValidateError::Unreadable { ref source, .. })
+                if source.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+                    && attempts < 40 =>
+            {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            outcome => break outcome,
+        }
+    }
 }
 
 /// [`prepare_marker`] for the explicit-root constructor (tests, embeddings): the marker at
