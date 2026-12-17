@@ -256,8 +256,8 @@ async function main() {
   // cannot carry this worktree's long .artifacts paths ("Socket name too
   // long", probe-verified). Distinct prefix from WI-989's so the two
   // journeys never share a scratch dir. Removed at cleanup.
-  fs.mkdirSync('/tmp/opencode', { recursive: true });
-  const busDir = fs.mkdtempSync('/tmp/opencode/wi992-bus-');
+  fs.mkdirSync('/tmp/apprafter-e2e', { recursive: true });
+  const busDir = fs.mkdtempSync('/tmp/apprafter-e2e/wi992-bus-');
   fs.chmodSync(busDir, 0o700);
   const runtimeDir = path.join(busDir, 'runtime');
   fs.mkdirSync(runtimeDir, { recursive: true });

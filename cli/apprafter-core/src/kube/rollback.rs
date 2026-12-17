@@ -1018,7 +1018,7 @@ mod tests {
     /// pin manager.
     #[test]
     fn the_write_args_are_the_measured_shapes() {
-        let body = std::path::Path::new("/tmp/opencode/rollback-body.json");
+        let body = std::path::Path::new("/tmp/apprafter-test/rollback-body.json");
         assert_eq!(
             target_revision_patch_args(NAME, body),
             vec![

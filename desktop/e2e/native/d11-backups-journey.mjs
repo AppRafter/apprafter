@@ -1173,8 +1173,8 @@ async function main() {
   fs.chmodSync(BASE, 0o700);
   const evidence = fs.mkdtempSync(path.join(BASE, 'd11-journey-'));
   fs.chmodSync(evidence, 0o700);
-  fs.mkdirSync('/tmp/opencode', { recursive: true });
-  const busDir = fs.mkdtempSync('/tmp/opencode/wi1208-bus-');
+  fs.mkdirSync('/tmp/apprafter-e2e', { recursive: true });
+  const busDir = fs.mkdtempSync('/tmp/apprafter-e2e/wi1208-bus-');
   fs.chmodSync(busDir, 0o700);
   const runtimeDir = path.join(busDir, 'runtime');
   fs.mkdirSync(runtimeDir, { recursive: true });

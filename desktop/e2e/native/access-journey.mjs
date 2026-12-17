@@ -616,8 +616,8 @@ async function main() {
   // The bus socket's home sits on a SHORT owned scratch path (unix sockets
   // cannot carry this worktree's long .artifacts paths). The durable
   // evidence lives under the owned .artifacts root above.
-  fs.mkdirSync('/tmp/opencode', { recursive: true });
-  const busDir = fs.mkdtempSync('/tmp/opencode/wi999-bus-');
+  fs.mkdirSync('/tmp/apprafter-e2e', { recursive: true });
+  const busDir = fs.mkdtempSync('/tmp/apprafter-e2e/wi999-bus-');
   fs.chmodSync(busDir, 0o700);
   const runtimeDir = path.join(busDir, 'runtime');
   fs.mkdirSync(runtimeDir, { recursive: true });

@@ -309,8 +309,8 @@ async function stageLaunch({ inputs, results, seeded }) {
   );
   if (missing.length > 0)
     throw new Error(`missing devshell tooling on PATH: ${missing.join(', ')}`);
-  fs.mkdirSync('/tmp/opencode', { recursive: true });
-  const busDir = fs.mkdtempSync('/tmp/opencode/wi1139-bus-'); // short: unix sockets cannot carry long paths
+  fs.mkdirSync('/tmp/apprafter-e2e', { recursive: true });
+  const busDir = fs.mkdtempSync('/tmp/apprafter-e2e/wi1139-bus-'); // short: unix sockets cannot carry long paths
   fs.chmodSync(busDir, 0o700);
   const runtimeDir = path.join(busDir, 'runtime');
   fs.mkdirSync(runtimeDir, { recursive: true });

@@ -248,8 +248,8 @@ async function main() {
   // long", probe-verified). The socket's dir is created 0700 here and removed
   // at cleanup; every durable evidence file lives under the owned .artifacts
   // root above.
-  fs.mkdirSync('/tmp/opencode', { recursive: true });
-  const busDir = fs.mkdtempSync('/tmp/opencode/wi989-bus-');
+  fs.mkdirSync('/tmp/apprafter-e2e', { recursive: true });
+  const busDir = fs.mkdtempSync('/tmp/apprafter-e2e/wi989-bus-');
   fs.chmodSync(busDir, 0o700);
   // The journey-owned XDG_RUNTIME_DIR: the app's runtime chain (its session
   // runtime dir, the single-instance socket) lives HERE, never under the

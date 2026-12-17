@@ -110,7 +110,7 @@ const COPY_BODY: &str = concat!(
 /// manager is pinned in Rust; the body file is the only variable part.
 #[test]
 fn the_apply_args_are_the_measured_ssa_shape() {
-    let body = std::path::Path::new("/tmp/opencode/restart-body.json");
+    let body = std::path::Path::new("/tmp/apprafter-test/restart-body.json");
     assert_eq!(
         apply_args(body),
         vec![
