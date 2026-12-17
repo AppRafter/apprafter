@@ -334,6 +334,7 @@ struct Rig {
     ack_calls: Arc<AtomicUsize>,
     tray_hints: Arc<AtomicUsize>,
     /// The settings store's directory, for the owned save-failure seam.
+    #[cfg(unix)]
     store_dir: std::path::PathBuf,
 }
 
@@ -372,6 +373,7 @@ impl Rig {
 
     fn build(settings: Settings, with_coordinator: bool, extras: ShellExtras) -> Self {
         let dir = tempfile::tempdir().expect("the rig dir");
+        #[cfg(unix)]
         let store_dir_path = dir.path().to_path_buf();
         let store_root = dir.path().join("store");
         std::fs::create_dir_all(&store_root).expect("the fixture store root");
@@ -461,11 +463,13 @@ impl Rig {
             tray_events,
             ack_calls,
             tray_hints,
+            #[cfg(unix)]
             store_dir: store_dir_path,
         }
     }
 
     /// The settings store's directory, for the owned save-failure seam.
+    #[cfg(unix)]
     fn store_dir(&self) -> &std::path::Path {
         &self.store_dir
     }
