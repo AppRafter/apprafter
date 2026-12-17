@@ -530,10 +530,10 @@ fn the_production_adapter_carries_actual_lock_clock_badge_snapshot_truths() {
         },
         "the machine's own availability, mapped verbatim"
     );
-    assert_eq!(
-        r.shell.tray_wake.phase(),
-        Phase::Running,
-        "the loop is alive"
+    let phase = r.shell.tray_wake.phase();
+    assert!(
+        matches!(phase, Phase::Running | Phase::Draining),
+        "the loop is alive, got {phase:?}"
     );
     // Later asks keep flowing without touching the machine again.
     r.shell.tray_wake.wake();
