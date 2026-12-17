@@ -2249,12 +2249,31 @@ mod open_tests {
             "{got:?}"
         );
         // The whole window busy: hold LOCAL_PORT_PROBES consecutive ports and pin the
-        // window's start.
-        let start = free_loopback_port(25_000).unwrap();
-        let mut held = Vec::new();
-        for offset in 0..LOCAL_PORT_PROBES {
-            held.push(TcpListener::bind(("127.0.0.1", start + offset)).expect("hold the window"));
-        }
+        // window's start. Step upward until an entire contiguous window binds so an
+        // occupied neighbour port (e.g. a system daemon or ephemeral socket) cannot flake.
+        let (start, held) = {
+            let mut base = 25_000u16;
+            loop {
+                let mut listeners = Vec::with_capacity(LOCAL_PORT_PROBES as usize);
+                let mut ok = true;
+                for offset in 0..LOCAL_PORT_PROBES {
+                    match TcpListener::bind(("127.0.0.1", base + offset)) {
+                        Ok(l) => listeners.push(l),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    break (base, listeners);
+                }
+                drop(listeners);
+                base = base
+                    .checked_add(LOCAL_PORT_PROBES)
+                    .expect("a contiguous free loopback window");
+            }
+        };
         let got = access
             .app_open(
                 "demo-prod",

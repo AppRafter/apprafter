@@ -47,12 +47,14 @@ pub mod target_toggles;
 pub mod service;
 
 use std::convert::Infallible;
+#[cfg(unix)]
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Barrier;
 
 use apprafter_core::cluster::ClusterReach;
 use apprafter_core::fixtures::report::{fixed_now, status as fixture_status, StatusCase};
+#[cfg(unix)]
 use apprafter_core::migration::{PendingPlan, PendingPlans};
 use apprafter_core::status::Section;
 use apprafter_core::UiError;
@@ -871,6 +873,7 @@ fn service_toggles_persist_and_corruption_reads_all_off() {
 }
 /// The healthy fixture read with a declared plans section (WI-977's carry
 /// inputs), through the real sampling seam.
+#[cfg(unix)]
 fn plan_sample(plans: Vec<PendingPlan>, at: u64) -> reader::SampledReport {
     let mut report = read_with(ClusterReach::Reached);
     report.plans = Section::Read {
@@ -885,6 +888,7 @@ fn plan_sample(plans: Vec<PendingPlan>, at: u64) -> reader::SampledReport {
 }
 
 /// One scripted plan with a complete B36 identity.
+#[cfg(unix)]
 fn plan(namespace: &str, name: &str, created: &str) -> PendingPlan {
     PendingPlan {
         namespace: Some(namespace.to_string()),

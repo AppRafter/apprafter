@@ -57,6 +57,7 @@ pub use record_harness::items_pipeline::engine;
 pub mod inbox;
 
 use std::convert::Infallible;
+#[cfg(unix)]
 use std::io::ErrorKind;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
