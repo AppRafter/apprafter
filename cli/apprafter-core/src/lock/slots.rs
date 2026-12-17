@@ -944,6 +944,7 @@ mod key_change_state_tests {
         });
         let held = holder.join().unwrap();
         assert!(matches!(observed(&store), KeyChangeState::Running));
+        let _ = held.unlock();
         drop(held);
         assert!(matches!(observed(&store), KeyChangeState::Interrupted));
     }

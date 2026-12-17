@@ -313,6 +313,10 @@ pub struct StoreLock {
     /// The sentinel `file` locks, when it does: [`StoreLock::holder_now`]'s `ThisThread`
     /// answer names it per store.
     sentinel: Option<PathBuf>,
+    /// PID of the process that acquired this lock: only the acquiring process sends
+    /// `unlock()` on drop, while a forked child's inherited copy stays close-only so
+    /// closing it in the child before `exec` cannot unlock the live parent's lock.
+    acquired_by_pid: u32,
 }
 
 impl StoreLock {
@@ -375,6 +379,7 @@ impl StoreLock {
             } else {
                 None
             },
+            acquired_by_pid: std::process::id(),
         }
     }
 
@@ -404,9 +409,12 @@ impl StoreLock {
             Err(e) => return Err(lock_error(&sentinel, e)),
         };
         match file.try_lock() {
-            // The lock was free; this handle, and with it the nothing it holds, is
-            // dropped at once.
-            Ok(()) => Ok(LockHolder::Free),
+            // The lock was free; explicitly unlock before dropping the probe descriptor so
+            // any concurrent fork() copy before exec does not keep the lock held transiently.
+            Ok(()) => {
+                let _ = file.unlock();
+                Ok(LockHolder::Free)
+            }
             Err(fs::TryLockError::WouldBlock) => Ok(LockHolder::AnotherProcess),
             Err(fs::TryLockError::Error(e)) => Err(lock_error(&sentinel, e)),
         }
@@ -442,6 +450,11 @@ impl Drop for StoreLock {
                     held.swap_remove(at);
                 }
             });
+        }
+        if std::process::id() == self.acquired_by_pid {
+            if let Some(file) = self.file.as_ref() {
+                let _ = file.unlock();
+            }
         }
     }
 }
@@ -1576,6 +1589,47 @@ mod tests {
         ));
         drop(held);
         other.try_lock().expect("free once the holder drops");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_the_store_lock_releases_it_despite_a_duplicated_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = TargetStorePaths::for_root(dir.path().to_path_buf());
+        let held = StoreLock::exclusive(&paths).unwrap();
+        let dup = held.file.as_ref().unwrap().try_clone().unwrap();
+        drop(held);
+        assert!(matches!(
+            StoreLock::holder_now(&paths),
+            Ok(LockHolder::Free)
+        ));
+        let again = StoreLock::try_exclusive_for(&paths, std::time::Duration::ZERO, |_| {})
+            .unwrap()
+            .expect("zero-wait acquire succeeds while a dup descriptor is still alive");
+        assert!(again.is_held());
+        drop(again);
+        drop(dup);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_acquiring_pid_drop_does_not_unlock_the_live_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = TargetStorePaths::for_root(dir.path().to_path_buf());
+        let held = StoreLock::exclusive(&paths).unwrap();
+        let dup = held.file.as_ref().unwrap().try_clone().unwrap();
+        let foreign = StoreLock {
+            file: Some(dup),
+            sentinel: None,
+            acquired_by_pid: std::process::id().wrapping_add(1),
+        };
+        std::thread::spawn(move || drop(foreign)).join().unwrap();
+        let probe = std::fs::File::open(paths.lock_file()).unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(held);
     }
 
     #[test]
