@@ -30,6 +30,7 @@ struct ManualNow {
     offset_ms: AtomicU64,
     origin: Instant,
     wake: Arc<Condvar>,
+    shared: Mutex<Option<std::sync::Weak<super::Shared>>>,
 }
 
 impl ManualNow {
@@ -38,12 +39,32 @@ impl ManualNow {
             offset_ms: AtomicU64::new(0),
             origin: Instant::now(),
             wake,
+            shared: Mutex::new(None),
         })
     }
 
+    fn bind(&self, shared: &Arc<super::Shared>) {
+        *self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(shared));
+    }
+
     fn advance(&self, ms: u64) {
-        self.offset_ms.fetch_add(ms, SeqCst);
-        self.wake.notify_all();
+        let shared = self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade);
+        if let Some(shared) = shared {
+            let _leaf = shared.lock_leaf();
+            self.offset_ms.fetch_add(ms, SeqCst);
+            self.wake.notify_all();
+        } else {
+            self.offset_ms.fetch_add(ms, SeqCst);
+            self.wake.notify_all();
+        }
     }
 
     fn instant(&self) -> Instant {
@@ -173,6 +194,7 @@ fn rig() -> Rig {
     let dispatch_dyn: Arc<dyn JobDispatch> = dispatch.clone();
     let handle = RecoveryActor::start(ops_dyn, dispatch_dyn, quit, now, wake)
         .expect("the recovery actor starts");
+    clock.bind(&handle.shared);
     Rig {
         clock,
         dispatch,

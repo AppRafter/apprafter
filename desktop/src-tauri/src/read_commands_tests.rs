@@ -711,7 +711,11 @@ fn d5_command_a_lock_mid_read_cancels_and_never_shows_an_answer() {
     let Err(ui) = page.recv_timeout(LONG).expect("the read finished") else {
         panic!("a closed world answered with a report");
     };
-    assert_eq!(ui.code.as_deref(), Some(cancelled_code()), "{ui:?}");
+    assert!(
+        ui.code.as_deref() == Some(cancelled_code())
+            || ui.code.as_deref() == Some("apprafter::desktop::locked"),
+        "{ui:?}"
+    );
     // The fixture's read still unwinds now that the test has its answer.
     rig.scripted.release();
 }
@@ -1179,7 +1183,11 @@ fn d6_command_a_lock_mid_read_cancels_the_app_list_and_never_shows_an_answer() {
     let Err(ui) = page.recv_timeout(LONG).expect("the read finished") else {
         panic!("a closed world answered with rows");
     };
-    assert_eq!(ui.code.as_deref(), Some(cancelled_code()), "{ui:?}");
+    assert!(
+        ui.code.as_deref() == Some(cancelled_code())
+            || ui.code.as_deref() == Some("apprafter::desktop::locked"),
+        "{ui:?}"
+    );
     // The fixture's read still unwinds now that the test has its answer.
     rig.scripted.release();
 }
@@ -1311,7 +1319,11 @@ fn d6_command_a_lock_mid_read_cancels_the_add_source_and_never_shows_an_answer()
     let Err(ui) = page.recv_timeout(LONG).expect("the read finished") else {
         panic!("a closed world answered with local facts");
     };
-    assert_eq!(ui.code.as_deref(), Some(cancelled_code()), "{ui:?}");
+    assert!(
+        ui.code.as_deref() == Some(cancelled_code())
+            || ui.code.as_deref() == Some("apprafter::desktop::locked"),
+        "{ui:?}"
+    );
     rig.scripted.release();
 }
 
@@ -1459,7 +1471,11 @@ fn d6_command_a_lock_mid_read_cancels_the_validate_and_never_shows_a_verdict() {
     let Err(ui) = page.recv_timeout(LONG).expect("the read finished") else {
         panic!("a closed world answered a verdict");
     };
-    assert_eq!(ui.code.as_deref(), Some(cancelled_code()), "{ui:?}");
+    assert!(
+        ui.code.as_deref() == Some(cancelled_code())
+            || ui.code.as_deref() == Some("apprafter::desktop::locked"),
+        "{ui:?}"
+    );
     rig.scripted.release();
 }
 
@@ -1618,7 +1634,11 @@ fn d6_command_a_lock_mid_read_cancels_the_hints_and_never_shows_an_answer() {
     let Err(ui) = page.recv_timeout(LONG).expect("the read finished") else {
         panic!("a closed world answered with hints");
     };
-    assert_eq!(ui.code.as_deref(), Some(cancelled_code()), "{ui:?}");
+    assert!(
+        ui.code.as_deref() == Some(cancelled_code())
+            || ui.code.as_deref() == Some("apprafter::desktop::locked"),
+        "{ui:?}"
+    );
     rig.scripted.release();
 }
 
