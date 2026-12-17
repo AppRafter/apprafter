@@ -56,6 +56,7 @@ use apprafter_core::cluster::ClusterReach;
 use apprafter_core::fixtures::report::{fixed_now, status as fixture_status, StatusCase};
 #[cfg(unix)]
 use apprafter_core::migration::{PendingPlan, PendingPlans};
+#[cfg(unix)]
 use apprafter_core::status::Section;
 use apprafter_core::UiError;
 use apprafter_desktop_ipc::{InboxId, InboxKind};
