@@ -2220,6 +2220,9 @@ pub(crate) fn apprafter_cr_advisory_lines(
     if let Some(image_line) = format_image_line(cr, now) {
         out.push(RenderedLine::plain(image_line));
     }
+    if let Some(resolve_line) = format_image_resolved_line(cr) {
+        out.push(RenderedLine::warned(resolve_line));
+    }
     if let Some(pin_line) = format_pin_line(cr) {
         out.push(RenderedLine::warned(pin_line));
     }
@@ -6475,8 +6478,40 @@ pub(crate) fn format_image_line(cr: &Value, now: &chrono::DateTime<chrono::Utc>)
     Some(line)
 }
 
+/// Render an `ImageResolved=False` condition (`ResolveFailed` / `PinRejected`)
+/// for `apprafter app status`. `True` (`Resolved` / `Pinned`) and absent
+/// conditions return `None` — those are already carried by the image and pin
+/// lines. Avoids repeating `{reason}: ` when the operator's message already
+/// opens with it (as `ResolveFailed: ...` does).
+pub(crate) fn format_image_resolved_line(cr: &Value) -> Option<String> {
+    let cond = cr
+        .pointer("/status/conditions")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|c| c.get("type").and_then(Value::as_str) == Some("ImageResolved"))?;
+    if cond.get("status").and_then(Value::as_str) != Some("False") {
+        return None;
+    }
+    let reason = cond.get("reason").and_then(Value::as_str).unwrap_or("?");
+    let message = cond
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if message.is_empty() {
+        return Some(format!("  image resolve: {reason}"));
+    }
+    let has_prefix = message
+        .strip_prefix(reason)
+        .is_some_and(|rest| rest.starts_with(':') || rest.starts_with(' '));
+    if has_prefix {
+        Some(format!("  image resolve: {message}"))
+    } else {
+        Some(format!("  image resolve: {reason}: {message}"))
+    }
+}
+
 /// Pure helper — format the VPA recommendation line from
-/// `Application.status.recommendedResources` for display in `app status`.
 ///
 /// Returns `None` when the field is absent (VPA not installed, first
 /// reconcile not yet done, or autoscale.mode == off with no prior run).
@@ -10343,6 +10378,116 @@ mod render_tests {
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0].text, "AppRafter phase: Ready");
         assert!(apprafter_cr_advisory_lines(&json!({}), &now).is_empty());
+    }
+
+    #[test]
+    fn format_image_resolved_line_handles_false_true_and_absent() {
+        assert_eq!(format_image_resolved_line(&json!({})), None);
+        for (status, reason) in [("True", "Resolved"), ("True", "Pinned")] {
+            let cr = json!({
+                "status": {
+                    "conditions": [{
+                        "type": "ImageResolved",
+                        "status": status,
+                        "reason": reason,
+                        "message": "ok"
+                    }]
+                }
+            });
+            assert_eq!(format_image_resolved_line(&cr), None);
+        }
+
+        // Exact operator ResolveFailed message shape already begins with "ResolveFailed: ".
+        let kept_cr = json!({
+            "status": {
+                "conditions": [{
+                    "type": "ImageResolved",
+                    "status": "False",
+                    "reason": "ResolveFailed",
+                    "message": "ResolveFailed: registry 429; keeping ghcr.io/acme/web@sha256:abc, the digest last rendered for this tag, until the registry answers"
+                }]
+            }
+        });
+        let kept_line = format_image_resolved_line(&kept_cr).expect("False condition");
+        assert_eq!(
+            kept_line,
+            "  image resolve: ResolveFailed: registry 429; keeping ghcr.io/acme/web@sha256:abc, the digest last rendered for this tag, until the registry answers"
+        );
+
+        let bare_fail = json!({
+            "status": {
+                "conditions": [{
+                    "type": "ImageResolved",
+                    "status": "False",
+                    "reason": "ResolveFailed",
+                    "message": "manifest unknown"
+                }]
+            }
+        });
+        assert_eq!(
+            format_image_resolved_line(&bare_fail).as_deref(),
+            Some("  image resolve: ResolveFailed: manifest unknown")
+        );
+
+        let pin_rejected = json!({
+            "status": {
+                "conditions": [{
+                    "type": "ImageResolved",
+                    "status": "False",
+                    "reason": "PinRejected",
+                    "message": "image pin ignored (foreign repo); the app is following ghcr.io/acme/web:latest"
+                }]
+            }
+        });
+        assert_eq!(
+            format_image_resolved_line(&pin_rejected).as_deref(),
+            Some("  image resolve: PinRejected: image pin ignored (foreign repo); the app is following ghcr.io/acme/web:latest")
+        );
+    }
+
+    #[test]
+    fn advisory_lines_include_image_resolve_failure_after_image_and_without_status_image() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-06-05T00:05:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let with_image = json!({
+            "status": {
+                "image": {
+                    "tag": "ghcr.io/acme/web:latest",
+                    "resolved": "ghcr.io/acme/web@sha256:abc",
+                    "resolvedAt": "2026-06-05T00:00:00Z"
+                },
+                "conditions": [{
+                    "type": "ImageResolved",
+                    "status": "False",
+                    "reason": "ResolveFailed",
+                    "message": "ResolveFailed: timeout; keeping ghcr.io/acme/web@sha256:abc, the digest last rendered for this tag, until the registry answers"
+                }]
+            }
+        });
+        let lines = apprafter_cr_advisory_lines(&with_image, &now);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(!lines[0].warn && lines[0].text.contains("@sha256:abc"));
+        assert!(
+            lines[1].warn
+                && lines[1]
+                    .text
+                    .contains("image resolve: ResolveFailed: timeout")
+        );
+
+        let without_image = json!({
+            "status": {
+                "conditions": [{
+                    "type": "ImageResolved",
+                    "status": "False",
+                    "reason": "ResolveFailed",
+                    "message": "ResolveFailed: 401 unauthorized; nothing has been resolved for this tag yet, so it is rendered as written"
+                }]
+            }
+        });
+        let lines = apprafter_cr_advisory_lines(&without_image, &now);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].warn && lines[0].text.contains("401 unauthorized"));
     }
 }
 
