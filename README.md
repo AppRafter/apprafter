@@ -14,7 +14,7 @@
 
 ---
 
-> **Status:** pre-1.0, under active development. The single-node **Tier 1 MVP** (milestone **M1**, the `v0.1.x` series) has shipped; multi-node tiers, the platform services, and the managed cloud are in active development. `spec.md` (its `Revision` line) and `plan.md` are the source of truth — this README states what runs today versus what is on the roadmap.
+> **Status:** pre-1.0, under active development. Single-node **Tier 1** — including its control plane, `needs`-based platform services, shared databases and volumes, backups, and public HTTPS ingress — has shipped; multi-node tiers and the managed cloud are in active development. `spec.md` (its `Revision` line) and [Feature status](https://docs.apprafter.dev/status/) are the source of truth — this README states what runs today versus what is on the roadmap.
 
 ## What it is
 
@@ -34,7 +34,7 @@ AppRafter is a source-available platform first, with a managed cloud as a second
 
 Everything required to run the platform is source-available or openly licensed and free to run on your own hardware or in your own cloud: the Rust operator and its CRDs, the `apprafter` CLI, the developer portal, the platform services, and observability. The managed cloud adds only a thin convenience layer on top — a self-hosted cluster is **fully functional without it**.
 
-Shipped today is the single-node **Tier 1** control plane: `apprafter` provisions a Hetzner VDS, bootstraps the cluster (Cilium, upstream Gateway API, the AppRafter operator, Argo CD, cert-manager), and the operator reconciles your `Application`s through GitOps. Multi-node tiers and the `needs`-based platform services (Postgres, Redis, and more) are landing per `plan.md`.
+Shipped today on single-node **Tier 1**: `apprafter` provisions a Hetzner VDS, bootstraps the cluster (Cilium, upstream Gateway API, the AppRafter operator, Argo CD, cert-manager), and the operator reconciles your `Application`s through GitOps with public HTTPS ingress (`expose.network: public`, `apprafter target domain`, `apprafter target cert import`), `needs.pg`, `needs.redis`, `needs.jetstream`, `needs.disk`, shared databases and shared volumes, and cluster backup/restore (including scheduled off-site S3 backups). Multi-node tiers are in active development — see [Feature status](https://docs.apprafter.dev/status/).
 
 Licensed under **FSL-1.1-Apache-2.0** (see [License](#license)).
 
@@ -69,7 +69,7 @@ The dev-facing API is identical across tiers; moving between tiers is a platform
 Boring, proven components, plus a thin layer of our own code only where no ready solution exists.
 
 - **Components the platform standardizes on (one per slot):** Talos Linux, k3s + Cilium (eBPF networking), Argo CD (GitOps), CloudNativePG, Dragonfly (Redis-compatible), ClickHouse, NATS JetStream, Backstage, cert-manager, external-dns, KEDA. Secrets use SealedSecrets on Tier 1 and OpenBao on Tier 2+; control-plane storage is kine (SQLite on Tier 1), with a NATS JetStream backend and a replayable audit log as the Tier 2+ target.
-- **Written here, shipping today:** the Rust operator on kube-rs (reconciling `Application`, `MigrationPlan`, `PlatformStack`, and `SourceCredential`), a Rust admission webhook enforcing cross-field invariants the CRD schema can't express, the `apprafter` CLI (provisioning, bootstrap, lifecycle), the `MigrationPlan` reconciler that gates destructive changes behind explicit approval, and the `ResourceClaim` / `ServiceProvider` primitives with the provisioner behind `needs.pg`, `needs.redis` and `needs.disk`. CUE is the design-time schema layer (`schemas/`), checked with `cue vet`.
+- **Written here, shipping today:** the Rust operator on kube-rs (reconciling `Application`, `MigrationPlan`, `PlatformStack`, `SourceCredential`, `SharedDatabase`, and `SharedVolume`), a Rust admission webhook enforcing cross-field invariants the CRD schema can't express, the `apprafter` CLI (provisioning, bootstrap, lifecycle, backup/restore, domains/certs), the `MigrationPlan` reconciler that gates destructive changes behind explicit approval, the scheduled off-site S3 backup runner, public HTTPS ingress via Cilium Gateway API, and the `ResourceClaim` / `ServiceProvider` primitives behind `needs.pg`, `needs.redis`, `needs.jetstream`, and `needs.disk`. CUE is the design-time schema layer (`schemas/`), checked with `cue vet`.
 - **Designed, landing per the roadmap:** the MCP server with its agentic-safety gate (managed track), and the `AccessGrant` access model, which is understood but not scheduled — see [Feature status](https://docs.apprafter.dev/status/) for what is built and what each phase carries.
 
 ## Repository layout
@@ -109,7 +109,7 @@ With a cluster running, shipping an application is three commands and one manife
 
 ```sh
 apprafter app scaffold     # writes apprafter/Application.cue for the repo you are in
-apprafter app validate     # checks it against the platform schema, locally
+apprafter app validate     # local cue render check (requires cue on PATH)
 apprafter app add          # registers it; Argo CD deploys it and keeps it synced from Git
 ```
 
