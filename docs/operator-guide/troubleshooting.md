@@ -139,6 +139,10 @@ valid or available. The error body names the exact kind:
   recommended replacements in the requested region. (A SKU whose
   retirement date is still in the future is selectable in the picker
   with a `!` badge — it is not an error.)
+- **`UnsupportedArchitecture`** — the SKU exists, but its CPU
+  architecture (such as `arm`) is not supported because platform
+  images ship for `linux/amd64` / `x86` only. The alternatives list
+  shows nearest live `x86` SKUs in the requested region.
 - **`OutOfCapacity`** — the SKU is offered in the region but
   Hetzner currently has no available capacity. This is transient;
   try again later or pick a different type. The picker hides
@@ -1023,7 +1027,7 @@ The common ones:
   was supplied. See the section above for the fix options.
 - `apprafter::provider::server_type_unavailable` — the requested
   `(region × SKU)` pair is invalid or unavailable. See the section
-  above for the four `UnavailableKind` variants and their fixes.
+  above for the five `UnavailableKind` variants and their fixes.
 - A `403 forbidden` with a quota message — your Hetzner project
   has hit its server / IP / volume limit. Request a higher limit
   from the [limits overview](https://console.hetzner.com/limits) in

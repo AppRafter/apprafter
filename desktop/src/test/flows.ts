@@ -27,6 +27,7 @@ export function offer(more: Partial<MachineOfferView> = {}): MachineOfferView {
     recommended: false,
     deprecation: null,
     retired: false,
+    supportedArch: (more.arch ?? 'x86') === 'x86',
     ...more,
   };
 }

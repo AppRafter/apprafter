@@ -30,11 +30,16 @@ Every AppRafter platform image — the operator, the admission webhook, the
 configuration plugin Argo CD runs, the backup runner — is published for
 `linux/amd64` only. There is no arm64 build today.
 
-The catalogue the picker shows is the provider's whole catalogue, so it
-includes arm machines, and nothing in the picker stops you selecting one.
-A cluster on an arm machine will not run the platform. **Choose an x86
-machine** — the picker's filter box takes `arch:x86`, and the `arch`
-column shows what each row is.
+A cluster on an arm machine cannot run the platform, so both the picker and
+pre-flight validation refuse arm types:
+
+- **Interactive picker (`apprafter target machine`, `target add`, and Desktop)** —
+  filters unsupported architectures out of the selectable list (Desktop hides
+  them behind `Show N unavailable` with selection disabled).
+- **Pre-flight validation (`target add --server-type`, `target machine --server-type`,
+  `apply`, `up`)** — rejects any non-`x86` SKU with
+  `apprafter::provider::server_type_unavailable` (`UnsupportedArchitecture`)
+  and live `x86` alternatives before creating any resource.
 
 ### The machine's disk is the cluster's storage
 
@@ -129,7 +134,7 @@ not sell.
 | `latency` | Round-trip time measured from **your machine** at the moment you opened the picker, not from your users. Best-effort — `n/a` when it could not be measured. |
 | `sku` | The provider's name for the machine type. This is the value `--server-type` takes. |
 | `cores/ram/disk` | vCPU count, RAM in GB, disk in GB. |
-| `arch` | `x86` or `arm`. [Choose `x86`](#x86-only). |
+| `arch` | `x86` (supported) or `arm` (refused — [x86 only](#x86-only)). |
 | `EUR/mo` | The monthly price for that type in that region, net of VAT. |
 
 Two badges appear at the end of a row. `*` marks an offer the provider
@@ -143,7 +148,7 @@ Type in the box to narrow the matrix. Tokens combine with AND:
 | `cpu>=4`, `cores=2` | vCPU count. `>=`, `>`, `<=`, `<`, `=` all work. |
 | `ram>=16` | RAM in GB, same operators. |
 | `disk>=160` | Disk in GB, same operators. |
-| `arch:x86`, `arch:arm` | Architecture, exact match. |
+| `arch:x86` | Architecture, exact match (`arm` rows are excluded from the CLI picker). |
 | `cpu:shared`, `cpu:dedicated` | Whether the vCPUs are shared with other tenants. |
 | `loc:hel`, `sku:cp` | Substring of the region or of the type name. |
 | anything else | Substring of the region, type, architecture and CPU class together. |
@@ -304,10 +309,11 @@ Before the failing run, `apply` says the same thing in one line:
 ```
 
 A type that *is* set but cannot be ordered fails differently, with
-`apprafter::provider::server_type_unavailable` and one of four reasons —
-the type does not exist, it is not offered in that region, it has been
-retired, or it is temporarily out of stock. Each carries a list of live
-alternatives. [Troubleshooting](troubleshooting.md) tells the four apart.
+`apprafter::provider::server_type_unavailable` and one of five reasons —
+the type does not exist, uses an unsupported CPU architecture (`arm`), is not
+offered in that region, has been retired, or is temporarily out of stock. Each
+carries a list of live `x86` alternatives. [Troubleshooting](troubleshooting.md)
+tells the five apart.
 
 ## A cluster created before the default was removed {#older-clusters}
 

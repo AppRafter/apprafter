@@ -58,11 +58,13 @@ test('add a target: token, machine, details, saved', async ({ page }, info) => {
   const arch = wizard.getByRole('radiogroup', { name: 'Architecture' });
   await arch.getByRole('radio', { name: 'Arm' }).click();
   await expect(table.getByRole('radio', { name: 'cx22' })).toHaveCount(0);
-  await expect(table.getByRole('radio', { name: 'cax11' })).toBeVisible();
+  // Unsupported-arch rows are hidden by default until revealed, and stay unchoosable.
+  await expect(table.getByRole('radio', { name: 'cax11' })).toHaveCount(0);
   await arch.getByRole('radio', { name: 'All' }).click();
-  // Sold out and retired are hidden until asked for, then shown and not choosable.
+  // Unsupported arch, sold out and retired are hidden until asked for, then shown and not choosable.
   await expect(table.getByRole('radio', { name: 'cpx31' })).toHaveCount(0);
   await wizard.getByRole('button', { name: /^Show \d+ unavailable$/ }).click();
+  await expect(table.getByRole('radio', { name: 'cax11' })).toBeDisabled();
   await expect(table.getByRole('radio', { name: 'cpx31' })).toBeDisabled();
   await expect(table.getByRole('radio', { name: 'cx11' })).toBeDisabled();
   await table.getByRole('radio', { name: 'cx22' }).check();

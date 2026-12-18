@@ -217,6 +217,7 @@ export const MOCK_CATALOGUE: MachineCatalogue = {
       recommended: true,
       deprecation: null,
       retired: false,
+      supportedArch: true,
     },
     {
       location: 'nbg1',
@@ -232,6 +233,7 @@ export const MOCK_CATALOGUE: MachineCatalogue = {
       recommended: false,
       deprecation: null,
       retired: false,
+      supportedArch: true,
     },
     {
       location: 'hel1',
@@ -247,6 +249,7 @@ export const MOCK_CATALOGUE: MachineCatalogue = {
       recommended: true,
       deprecation: null,
       retired: false,
+      supportedArch: true,
     },
   ],
 };
