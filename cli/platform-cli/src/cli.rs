@@ -860,11 +860,27 @@ pub enum EgressCommand {
 #[derive(Debug, Subcommand)]
 pub enum MigrationCommand {
     /// List MigrationPlans across all namespaces — namespace,
-    /// name, scope, classification, phase. Platform-scope plans
-    /// live in `apprafter-system`; app-scope plans live in
+    /// name, scope, classification, phase, changes. Platform-scope
+    /// plans live in `apprafter-system`; app-scope plans live in
     /// the Application's own namespace.
     #[command(alias = "ls")]
     List,
+    /// Inspect full details of one MigrationPlan — scope, trigger,
+    /// risk flags, every change row, execution steps, and status.
+    Show {
+        /// MigrationPlan name (as listed via `apprafter
+        /// migration list`).
+        name: String,
+        /// Namespace of the MigrationPlan. Omit to auto-resolve
+        /// from `apprafter migration list`; required only when
+        /// the same name exists in more than one namespace.
+        #[arg(long, short = 'n')]
+        namespace: Option<String>,
+        /// Emit the raw MigrationPlan JSON instead of a
+        /// human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
     /// Patch status.phase=approved on a MigrationPlan.
     /// MigrationController transitions through executing →
     /// completed. The plan's namespace is resolved automatically

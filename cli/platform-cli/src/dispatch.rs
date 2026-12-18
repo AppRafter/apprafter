@@ -216,6 +216,11 @@ fn dispatch_cli(args: Cli) -> cli_core::Result<()> {
         },
         Commands::Migration { action } => match action {
             MigrationCommand::List => commands::migration::list()?,
+            MigrationCommand::Show {
+                name,
+                namespace,
+                json,
+            } => commands::migration::show(&name, namespace.as_deref(), json)?,
             MigrationCommand::Approve { name, namespace } => {
                 commands::migration::approve(&name, namespace.as_deref())?
             }

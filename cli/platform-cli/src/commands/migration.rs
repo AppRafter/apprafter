@@ -17,7 +17,7 @@ use serde_json::Value;
 use tabled::{Table, Tabled};
 
 use crate::commands::k8s_helpers::{
-    ensure_kubeconfig_tempfile, kubectl_get_json_cluster_wide,
+    ensure_kubeconfig_tempfile, kubectl_get_json, kubectl_get_json_cluster_wide,
     kubectl_get_json_cluster_wide_showing_managed_fields, kubectl_merge_patch,
 };
 use crate::commands::reconcile_timeout::{self, MIGRATION_PLAN_KIND};
@@ -36,6 +36,8 @@ struct PlanRow {
     classification: String,
     #[tabled(rename = "PHASE")]
     phase: String,
+    #[tabled(rename = "CHANGES")]
+    changes: String,
 }
 
 pub fn list() -> Result<()> {
@@ -59,7 +61,12 @@ pub fn list() -> Result<()> {
     }
 
     let rows: Vec<PlanRow> = items.iter().map(plan_row).collect();
+    let has_pending = rows.iter().any(|r| r.phase == "pending-approval");
     println!("{}", Table::new(&rows));
+    if has_pending {
+        println!();
+        println!("Run `apprafter migration show <name>` to inspect full plan details.");
+    }
 
     let events = reconcile_timeout::read_events_cluster_wide(MIGRATION_PLAN_KIND, kc.path());
     let timeouts = migration_reconcile_lines(&items, &events, chrono::Utc::now());
@@ -69,6 +76,29 @@ pub fn list() -> Result<()> {
         for line in timeouts {
             println!("  {}", cli_core::style::warn(&line));
         }
+    }
+    Ok(())
+}
+
+pub fn show(name: &str, namespace: Option<&str>, as_json: bool) -> Result<()> {
+    let kc = ensure_kubeconfig_tempfile()?;
+    let ns = if namespace.is_some() {
+        resolve_plan_ns(namespace, name, &[])?
+    } else {
+        let plans = list_plan_name_ns(kc.path())?;
+        resolve_plan_ns(None, name, &plans)?
+    };
+    let Some(plan) = kubectl_get_json("migrationplan", Some(name), Some(&ns), kc.path())? else {
+        return Err(CliError::Other(format!(
+            "MigrationPlan {ns}/{name} not found"
+        )));
+    };
+    if as_json {
+        let rendered = serde_json::to_string_pretty(&plan)
+            .map_err(|e| CliError::Other(format!("serialize MigrationPlan JSON: {e}")))?;
+        println!("{rendered}");
+    } else {
+        println!("{}", format_plan_detail(&plan));
     }
     Ok(())
 }
@@ -130,6 +160,30 @@ fn plan_name_ns(plan: &Value) -> (String, String) {
     (name, namespace)
 }
 
+fn format_changes_summary(plan: &Value) -> String {
+    if let Some(changes) = plan.pointer("/spec/changes").and_then(Value::as_array) {
+        if !changes.is_empty() {
+            let kinds: Vec<&str> = changes
+                .iter()
+                .filter_map(|c| c.get("type").and_then(Value::as_str))
+                .collect();
+            let preview = if kinds.len() > 2 {
+                format!("{}, {} (+{} more)", kinds[0], kinds[1], kinds.len() - 2)
+            } else if !kinds.is_empty() {
+                kinds.join(", ")
+            } else {
+                "change".to_string()
+            };
+            return format!("{}: {preview}", changes.len());
+        }
+    }
+    plan.pointer("/spec/trigger/type")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|t| format!("1: {t}"))
+        .unwrap_or_default()
+}
+
 fn plan_row(plan: &Value) -> PlanRow {
     let (name, namespace) = plan_name_ns(plan);
     let scope = plan
@@ -147,13 +201,214 @@ fn plan_row(plan: &Value) -> PlanRow {
         .and_then(Value::as_str)
         .unwrap_or("pending-approval")
         .to_string();
+    let changes = format_changes_summary(plan);
     PlanRow {
         namespace,
         name,
         scope,
         classification,
         phase,
+        changes,
     }
+}
+
+pub(crate) fn format_plan_detail(plan: &Value) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let (name, namespace) = plan_name_ns(plan);
+    let scope_type = plan
+        .pointer("/spec/scope/type")
+        .and_then(Value::as_str)
+        .unwrap_or("?");
+    let scope_detail = match scope_type {
+        "application" => {
+            let app_ns = plan
+                .pointer("/spec/scope/application/ref/namespace")
+                .and_then(Value::as_str)
+                .unwrap_or(&namespace);
+            let app_name = plan
+                .pointer("/spec/scope/application/ref/name")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let env = plan
+                .pointer("/spec/scope/application/environment")
+                .and_then(Value::as_str)
+                .filter(|e| !e.is_empty())
+                .map(|e| format!(" (env: {e})"))
+                .unwrap_or_default();
+            format!("application -> {app_ns}/{app_name}{env}")
+        }
+        "platform" => {
+            let comps = plan
+                .pointer("/spec/scope/platform/components")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            if comps.is_empty() {
+                "platform".to_string()
+            } else {
+                format!("platform ({comps})")
+            }
+        }
+        "sourcecredential" => {
+            let sc_ns = plan
+                .pointer("/spec/scope/sourcecredential/ref/namespace")
+                .and_then(Value::as_str)
+                .unwrap_or(&namespace);
+            let sc_name = plan
+                .pointer("/spec/scope/sourcecredential/ref/name")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            format!("sourcecredential -> {sc_ns}/{sc_name}")
+        }
+        other => other.to_string(),
+    };
+    let phase = plan
+        .pointer("/status/phase")
+        .and_then(Value::as_str)
+        .unwrap_or("pending-approval");
+    let _ = writeln!(out, "MigrationPlan: {namespace}/{name}");
+    let _ = writeln!(out, "  Phase:       {phase}");
+    let _ = writeln!(out, "  Scope:       {scope_detail}");
+
+    let trigger_type = plan
+        .pointer("/spec/trigger/type")
+        .and_then(Value::as_str)
+        .unwrap_or("?");
+    let trigger_field = plan
+        .pointer("/spec/trigger/field")
+        .and_then(Value::as_str)
+        .unwrap_or("?");
+    let trigger_from = plan.pointer("/spec/trigger/from").and_then(Value::as_str);
+    let trigger_to = plan.pointer("/spec/trigger/to").and_then(Value::as_str);
+    match (trigger_from, trigger_to) {
+        (Some(f), Some(t)) => {
+            let _ = writeln!(
+                out,
+                "  Trigger:     {trigger_type} on {trigger_field} ({f} -> {t})"
+            );
+        }
+        _ => {
+            let _ = writeln!(out, "  Trigger:     {trigger_type} on {trigger_field}");
+        }
+    }
+
+    if let Some(risks) = plan.pointer("/spec/risks") {
+        let primary = risks
+            .get("classification")
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        let classes = risks
+            .get("classifications")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|s| !s.is_empty());
+        let mut flags = Vec::new();
+        if risks.get("downtime").and_then(Value::as_bool) == Some(true) {
+            flags.push("downtime");
+        }
+        if risks.get("dataLoss").and_then(Value::as_bool) == Some(true) {
+            flags.push("data-loss");
+        }
+        if risks.get("breakingChange").and_then(Value::as_bool) == Some(true) {
+            flags.push("breaking-change");
+        }
+        let class_line = match classes {
+            Some(c) if c != primary => format!("{primary} (all: {c})"),
+            _ => primary.to_string(),
+        };
+        let flag_suffix = if flags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", flags.join(", "))
+        };
+        let _ = writeln!(out, "  Risks:       {class_line}{flag_suffix}");
+    }
+
+    if let Some(changes) = plan.pointer("/spec/changes").and_then(Value::as_array) {
+        if !changes.is_empty() {
+            let _ = writeln!(out);
+            let _ = writeln!(out, "Changes ({}):", changes.len());
+            for (idx, ch) in changes.iter().enumerate() {
+                let kind = ch.get("type").and_then(Value::as_str).unwrap_or("?");
+                let field = ch.get("field").and_then(Value::as_str).unwrap_or("?");
+                let class = ch
+                    .get("classification")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?");
+                let from = ch.get("from").and_then(Value::as_str).unwrap_or("?");
+                let to = ch.get("to").and_then(Value::as_str).unwrap_or("?");
+                let _ = writeln!(
+                    out,
+                    "  {}. [{class}] {kind} on {field}: {from} -> {to}",
+                    idx + 1
+                );
+                if let Some(summary) = ch
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    let _ = writeln!(out, "     {summary}");
+                }
+            }
+        }
+    }
+
+    if let Some(steps) = plan.pointer("/spec/plan").and_then(Value::as_array) {
+        if !steps.is_empty() {
+            let executed = plan
+                .pointer("/status/executedSteps")
+                .and_then(Value::as_array);
+            let _ = writeln!(out);
+            let _ = writeln!(out, "Execution Steps ({}):", steps.len());
+            for step in steps {
+                let num = step.get("step").and_then(Value::as_u64).unwrap_or(0);
+                let action = step.get("action").and_then(Value::as_str).unwrap_or("?");
+                let outcome = executed
+                    .and_then(|arr| {
+                        arr.iter()
+                            .find(|e| e.get("step").and_then(Value::as_u64) == Some(num))
+                            .and_then(|e| e.get("outcome").and_then(Value::as_str))
+                    })
+                    .unwrap_or("pending");
+                let _ = writeln!(out, "  {num}. [{outcome}] {action}");
+            }
+        }
+    }
+
+    if let Some(err) = plan
+        .pointer("/status/error")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Status Error: {err}");
+    }
+
+    if phase == "pending-approval" {
+        let _ = writeln!(out);
+        let _ = write!(
+            out,
+            "Next step: `apprafter migration approve {name} -n {namespace}`"
+        );
+        if scope_type == "platform" {
+            let _ = write!(out, "  (or `apprafter migration reject {name}`)");
+        }
+    } else if out.ends_with('\n') {
+        out.pop();
+    }
+
+    out
 }
 
 /// Resolve which namespace a MigrationPlan `name` lives in.
@@ -541,5 +796,91 @@ mod tests {
             lines,
             vec!["apps-a/upgrade: last timed out 4 minutes ago (did not finish within 190s); the operator retries on its own"]
         );
+    }
+
+    #[test]
+    fn format_plan_detail_renders_changes_risks_steps_and_next_step() {
+        let mp = json!({
+            "metadata": { "name": "web-mig-1", "namespace": "team-a" },
+            "spec": {
+                "scope": {
+                    "type": "application",
+                    "application": {
+                        "ref": { "namespace": "team-a", "name": "web" },
+                        "environment": "prod"
+                    }
+                },
+                "trigger": {
+                    "type": "database-remove",
+                    "field": "spec.needs.pg",
+                    "from": "pg",
+                    "to": "none"
+                },
+                "risks": {
+                    "classification": "data-migration",
+                    "classifications": ["data-migration", "security-boundary"],
+                    "dataLoss": true,
+                    "downtime": true
+                },
+                "changes": [
+                    {
+                        "type": "database-remove",
+                        "field": "spec.needs.pg",
+                        "classification": "data-migration",
+                        "from": "pg",
+                        "to": "none",
+                        "summary": "Detaches shared PostgreSQL claim"
+                    },
+                    {
+                        "type": "jetstream-foreign-subject",
+                        "field": "spec.needs.jetstream",
+                        "classification": "security-boundary",
+                        "from": "web.>",
+                        "to": "other.>"
+                    }
+                ],
+                "plan": [
+                    { "step": 1, "action": "snapshot-retained-claim" }
+                ]
+            },
+            "status": {
+                "phase": "pending-approval",
+                "executedSteps": []
+            }
+        });
+        let detail = format_plan_detail(&mp);
+        assert!(detail.contains("MigrationPlan: team-a/web-mig-1"));
+        assert!(detail.contains("application -> team-a/web (env: prod)"));
+        assert!(detail.contains("data-migration (all: data-migration, security-boundary)"));
+        assert!(detail.contains("[downtime, data-loss]"));
+        assert!(detail.contains("Changes (2):"));
+        assert!(detail.contains("Detaches shared PostgreSQL claim"));
+        assert!(detail.contains("Execution Steps (1):"));
+        assert!(detail.contains("apprafter migration approve web-mig-1 -n team-a"));
+        assert!(!detail.contains("migration reject"));
+
+        let row = plan_row(&mp);
+        assert_eq!(row.changes, "2: database-remove, jetstream-foreign-subject");
+    }
+
+    #[test]
+    fn format_plan_detail_platform_pending_shows_reject_hint() {
+        let mp = json!({
+            "metadata": { "name": "plat-1", "namespace": "apprafter-system" },
+            "spec": {
+                "scope": { "type": "platform", "platform": { "components": ["cilium"] } },
+                "trigger": { "type": "version-bump", "field": "spec.targetVersion", "from": "0.2.80", "to": "0.2.83" },
+                "risks": { "classification": "breaking", "breakingChange": true },
+                "plan": [{ "step": 1, "action": "unpin-component" }]
+            },
+            "status": {
+                "phase": "pending-approval",
+                "executedSteps": [{ "step": 1, "outcome": "succeeded" }]
+            }
+        });
+        let detail = format_plan_detail(&mp);
+        assert!(detail.contains("platform (cilium)"));
+        assert!(detail.contains("1. [succeeded] unpin-component"));
+        assert!(detail.contains("apprafter migration reject plat-1"));
     }
 }

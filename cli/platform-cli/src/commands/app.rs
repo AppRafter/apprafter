@@ -1481,7 +1481,12 @@ fn print_workload_detail(inner_name: &str, dest_ns: &str, kubeconfig_path: &Path
 
     // 2. Pods (moved out of --resources). Non-fatal.
     match list_pods_for_apprafter_app(inner_name, dest_ns, kubeconfig_path) {
-        Ok(pods) => print_pod_summaries(&pods, inner_name, dest_ns, config_changed_at),
+        Ok(pods) => {
+            print_pod_summaries(&pods, inner_name, dest_ns, config_changed_at);
+            if let Some(warning) = workload_mismatch_warning(apprafter_cr.as_ref(), &pods) {
+                println!("{}", style::warn(&warning));
+            }
+        }
         Err(e) => {
             eprintln!();
             eprintln!(
@@ -2216,6 +2221,9 @@ pub(crate) fn apprafter_cr_advisory_lines(
     }
     if let Some(why) = format_not_ready_line(cr) {
         out.push(RenderedLine::warned(why));
+    }
+    if let Some(wh) = format_workload_healthy_line(cr) {
+        out.push(RenderedLine::warned(wh));
     }
     if let Some(image_line) = format_image_line(cr, now) {
         out.push(RenderedLine::plain(image_line));
@@ -6403,6 +6411,67 @@ pub(crate) fn format_not_ready_line(cr: &Value) -> Option<String> {
     Some(line)
 }
 
+/// Render `WorkloadHealthy=False` when `Ready=True` (partial workload
+/// degradation, e.g. 1/2 replicas ready while another pod is crashing) so
+/// `apprafter app status` surfaces it without duplicating `Ready=False`.
+pub(crate) fn format_workload_healthy_line(cr: &Value) -> Option<String> {
+    if apprafter_core::rollup::held_reconcile(cr).is_some() {
+        return None;
+    }
+    let cond = cr
+        .pointer("/status/conditions")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|c| c.get("type").and_then(Value::as_str) == Some("WorkloadHealthy"))?;
+    if cond.get("status").and_then(Value::as_str) != Some("False") {
+        return None;
+    }
+    let reason = cond
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("Unhealthy");
+    let message = cond.get("message").and_then(Value::as_str).unwrap_or("");
+    if message.is_empty() {
+        Some(format!("  WorkloadHealthy ({reason})"))
+    } else {
+        Some(format!("  WorkloadHealthy ({reason}): {message}"))
+    }
+}
+
+/// Defense-in-depth mismatch check for `apprafter app status`: if the CR still
+/// says `status.phase == "Ready"` (e.g. older operator build) while live pods
+/// report `0/` ready or a failing waiting/terminated status, emit a warning.
+pub(crate) fn workload_mismatch_warning(cr: Option<&Value>, pods: &[PodSummary]) -> Option<String> {
+    let phase = cr?.pointer("/status/phase")?.as_str()?;
+    if phase != "Ready" || pods.is_empty() {
+        return None;
+    }
+    const FAILING: &[&str] = &[
+        "CrashLoopBackOff",
+        "ImagePullBackOff",
+        "ErrImagePull",
+        "CreateContainerConfigError",
+        "CreateContainerError",
+        "InvalidImageName",
+        "RunContainerError",
+        "OOMKilled",
+    ];
+    if let Some(bad) = pods.iter().find(|p| FAILING.contains(&p.status.as_str())) {
+        return Some(format!(
+            "Warning: CR reports phase=Ready, but pod {} is {}",
+            bad.name, bad.status
+        ));
+    }
+    let all_zero_ready = pods.iter().all(|p| p.ready.starts_with("0/"));
+    if all_zero_ready {
+        return Some(format!(
+            "Warning: CR reports phase=Ready, but all {} pod(s) have 0 ready containers",
+            pods.len()
+        ));
+    }
+    None
+}
+
 pub(crate) fn format_pin_line(cr: &Value) -> Option<String> {
     let pinned = cr.pointer("/status/image/pinned")?;
     let reference = pinned.get("resolved").and_then(Value::as_str)?;
@@ -10378,6 +10447,65 @@ mod render_tests {
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0].text, "AppRafter phase: Ready");
         assert!(apprafter_cr_advisory_lines(&json!({}), &now).is_empty());
+    }
+
+    #[test]
+    fn degraded_and_partial_workload_healthy_surface_advisory_warnings() {
+        let now = chrono::Utc::now();
+        let degraded = json!({
+            "status": {
+                "phase": "Degraded",
+                "conditions": [
+                    { "type": "Ready", "status": "False", "reason": "CrashLoopBackOff", "message": "pod web-1 container app CrashLoopBackOff" },
+                    { "type": "WorkloadHealthy", "status": "False", "reason": "CrashLoopBackOff", "message": "pod web-1 container app CrashLoopBackOff" }
+                ]
+            }
+        });
+        let lines = apprafter_cr_advisory_lines(&degraded, &now);
+        assert!(lines
+            .iter()
+            .any(|l| l.warn && l.text.contains("CrashLoopBackOff")));
+        // Does not duplicate WorkloadHealthy when Ready=False already reports it.
+        assert!(!lines.iter().any(|l| l.text.contains("WorkloadHealthy")));
+
+        let partial = json!({
+            "status": {
+                "phase": "Ready",
+                "conditions": [
+                    { "type": "Ready", "status": "True", "reason": "ReconcileSucceeded" },
+                    { "type": "WorkloadHealthy", "status": "False", "reason": "OOMKilled", "message": "pod web-2 container app OOMKilled" }
+                ]
+            }
+        });
+        let partial_lines = apprafter_cr_advisory_lines(&partial, &now);
+        assert!(partial_lines
+            .iter()
+            .any(|l| l.warn && l.text.contains("WorkloadHealthy (OOMKilled)")));
+    }
+
+    #[test]
+    fn workload_mismatch_warning_catches_stale_ready_cr_with_crashing_or_unready_pods() {
+        let ready_cr = json!({ "status": { "phase": "Ready" } });
+        let crash = vec![PodSummary {
+            name: "web-1".into(),
+            ready: "0/1".into(),
+            status: "CrashLoopBackOff".into(),
+            restarts: 4,
+            age: "2m".into(),
+            started_at: None,
+        }];
+        let w = workload_mismatch_warning(Some(&ready_cr), &crash).unwrap();
+        assert!(w.contains("CrashLoopBackOff") && w.contains("web-1"));
+
+        let healthy = vec![PodSummary {
+            name: "web-1".into(),
+            ready: "1/1".into(),
+            status: "Running".into(),
+            restarts: 0,
+            age: "5m".into(),
+            started_at: None,
+        }];
+        assert_eq!(workload_mismatch_warning(Some(&ready_cr), &healthy), None);
     }
 
     #[test]

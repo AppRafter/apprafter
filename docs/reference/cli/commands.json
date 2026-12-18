@@ -2686,7 +2686,7 @@
       "aliases": [
         "ls"
       ],
-      "about": "List MigrationPlans across all namespaces — namespace, name, scope, classification, phase. Platform-scope plans live in `apprafter-system`; app-scope plans live in the Application's own namespace",
+      "about": "List MigrationPlans across all namespaces — namespace, name, scope, classification, phase, changes. Platform-scope plans live in `apprafter-system`; app-scope plans live in the Application's own namespace",
       "long_about": null,
       "usage": "Usage: apprafter migration list",
       "hidden": false,
@@ -2718,6 +2718,57 @@
           "multiple": false,
           "possible_values": [],
           "help": "MigrationPlan name"
+        }
+      ]
+    },
+    {
+      "path": [
+        "migration",
+        "show"
+      ],
+      "aliases": [],
+      "about": "Inspect full details of one MigrationPlan — scope, trigger, risk flags, every change row, execution steps, and status",
+      "long_about": null,
+      "usage": "Usage: apprafter migration show [OPTIONS] <NAME>",
+      "hidden": false,
+      "examples": [
+        "apprafter migration show <plan>",
+        "apprafter migration show <plan> --namespace <ns> --json"
+      ],
+      "args": [
+        {
+          "id": "json",
+          "long": "json",
+          "short": null,
+          "takes_value": false,
+          "value_name": "JSON",
+          "default": null,
+          "env": null,
+          "required": false,
+          "possible_values": [],
+          "help": "Emit the raw MigrationPlan JSON instead of a human-readable summary"
+        },
+        {
+          "id": "namespace",
+          "long": "namespace",
+          "short": "n",
+          "takes_value": true,
+          "value_name": "NAMESPACE",
+          "default": null,
+          "env": null,
+          "required": false,
+          "possible_values": [],
+          "help": "Namespace of the MigrationPlan. Omit to auto-resolve from `apprafter migration list`; required only when the same name exists in more than one namespace"
+        }
+      ],
+      "positionals": [
+        {
+          "id": "name",
+          "value_name": "NAME",
+          "required": true,
+          "multiple": false,
+          "possible_values": [],
+          "help": "MigrationPlan name (as listed via `apprafter migration list`)"
         }
       ]
     },
