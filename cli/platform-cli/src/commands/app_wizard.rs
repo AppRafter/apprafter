@@ -410,12 +410,7 @@ fn validate_dns_1123_for_app(
     if trimmed.len() > 63 {
         return Ok(Validation::Invalid("must be 1-63 characters".into()));
     }
-    let ok = trimmed
-        .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-        && !trimmed.starts_with('-')
-        && !trimmed.ends_with('-');
-    if !ok {
+    if !cli_core::is_valid_dns_1123_label(trimmed) {
         return Ok(Validation::Invalid(
             "DNS-1123 only: lower-case [a-z0-9-], no leading/trailing dash".into(),
         ));
@@ -496,6 +491,8 @@ mod tests {
     fn validate_dns_1123_for_app_accepts_well_formed() {
         let r = validate_dns_1123_for_app("my-app").unwrap();
         assert!(matches!(r, Validation::Valid));
+        let r = validate_dns_1123_for_app(&"a".repeat(63)).unwrap();
+        assert!(matches!(r, Validation::Valid));
     }
 
     #[test]
@@ -507,6 +504,8 @@ mod tests {
         let r = validate_dns_1123_for_app("trailing-").unwrap();
         assert!(matches!(r, Validation::Invalid(_)));
         let r = validate_dns_1123_for_app("").unwrap();
+        assert!(matches!(r, Validation::Invalid(_)));
+        let r = validate_dns_1123_for_app(&"a".repeat(64)).unwrap();
         assert!(matches!(r, Validation::Invalid(_)));
     }
 

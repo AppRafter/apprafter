@@ -282,17 +282,12 @@ fn parse_auth_type(raw: &str) -> Result<AuthType> {
 }
 
 fn validate_dns_1123(name: &str) -> Result<()> {
-    if name.is_empty() || name.len() > 64 {
+    if name.is_empty() || name.len() > 63 {
         return Err(CliError::Other(format!(
             "Creds name '{name}' must be 1..63 DNS-1123 characters (lowercase [a-z0-9-])."
         )));
     }
-    let ok = name
-        .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-        && !name.starts_with('-')
-        && !name.ends_with('-');
-    if !ok {
+    if !cli_core::is_valid_dns_1123_label(name) {
         return Err(CliError::Other(format!(
             "Creds name '{name}' contains invalid characters; expected DNS-1123."
         )));
@@ -1677,7 +1672,8 @@ mod tests {
     fn validate_dns_1123_rejects_edge_dashes_and_overlong_names() {
         assert!(validate_dns_1123("-acme").is_err());
         assert!(validate_dns_1123("acme-").is_err());
-        assert!(validate_dns_1123(&"a".repeat(65)).is_err());
+        assert!(validate_dns_1123(&"a".repeat(64)).is_err());
+        assert!(validate_dns_1123(&"a".repeat(63)).is_ok());
         assert!(validate_dns_1123("a").is_ok());
         assert!(validate_dns_1123("a-9").is_ok());
     }

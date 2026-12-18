@@ -690,7 +690,7 @@ pub(crate) fn is_dns_subdomain(name: &str) -> bool {
 /// no leading or trailing `-`), held to by WI-1077's registration prepare for the
 /// logical name and the env before anything is derived or queried.
 pub(crate) fn is_dns_label(name: &str) -> bool {
-    !name.contains('.') && is_dns_subdomain(name)
+    cli_core::is_valid_dns_1123_label(name)
 }
 
 /// The pods a pod list answered, as typed facts in list order.

@@ -5574,17 +5574,12 @@ pub(crate) use apprafter_core::apps::source::derive_app_name;
 /// constraint. Argo CD enforces this server-side; we catch it
 /// client-side with a friendlier error.
 fn validate_dns_1123(name: &str) -> Result<()> {
-    if name.is_empty() || name.len() > 64 {
+    if name.is_empty() || name.len() > 63 {
         return Err(CliError::Other(format!(
             "Application name '{name}' must be 1..63 DNS-1123 characters (lowercase, [a-z0-9-])."
         )));
     }
-    let ok = name
-        .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-        && !name.starts_with('-')
-        && !name.ends_with('-');
-    if !ok {
+    if !cli_core::is_valid_dns_1123_label(name) {
         return Err(CliError::Other(format!(
             "Application name '{name}' contains invalid characters; expected DNS-1123 \
              (lowercase [a-z0-9-], does not start or end with '-')."
@@ -6589,6 +6584,7 @@ mod tests {
         assert!(validate_dns_1123("my-app").is_ok());
         assert!(validate_dns_1123("app1").is_ok());
         assert!(validate_dns_1123("a").is_ok());
+        assert!(validate_dns_1123(&"a".repeat(63)).is_ok());
     }
 
     #[test]
@@ -6598,6 +6594,7 @@ mod tests {
         assert!(validate_dns_1123("-leading").is_err());
         assert!(validate_dns_1123("trailing-").is_err());
         assert!(validate_dns_1123("").is_err());
+        assert!(validate_dns_1123(&"a".repeat(64)).is_err());
     }
 
     #[test]

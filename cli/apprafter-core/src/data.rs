@@ -306,3 +306,15 @@ pub(crate) fn test_target(name: &str) -> (tempfile::TempDir, crate::target_ref::
     let tr = crate::target_ref::TargetRef::named(&ctx, name).unwrap();
     (dir, tr)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::validate_dns_1123;
+
+    #[test]
+    fn validate_dns_1123_enforces_63_char_boundary() {
+        assert!(validate_dns_1123(&"a".repeat(63), "Name").is_ok());
+        assert!(validate_dns_1123(&"a".repeat(64), "Name").is_err());
+        assert!(validate_dns_1123("MyApp", "Name").is_err());
+    }
+}
