@@ -60,7 +60,9 @@ use cli_core::Result;
 use tracing::debug;
 
 use crate::commands::app_rollup::{print_pinned_applications, print_problem_applications};
+use crate::commands::k8s_helpers::kubectl_get_json_cluster_wide;
 use crate::commands::migration::plan_rows;
+use crate::commands::reconcile_timeout::{self, ReconcileTimeout, RETAINED_CLAIM_KIND};
 use crate::commands::state_paths::resolve_state_paths_to_report;
 use crate::render::status::{backup_lines, platform_lines, PlatformRead};
 
@@ -206,7 +208,112 @@ pub fn run() -> Result<()> {
         println!("{line}");
     }
 
+    if matches!(half.reach, ClusterReach::Reached) {
+        let rc_events = reconcile_timeout::read_events(
+            "apprafter-system",
+            RETAINED_CLAIM_KIND,
+            None,
+            access.kubeconfig_path(),
+        );
+        let timeouts = reconcile_timeout::latest_by_name(&rc_events, RETAINED_CLAIM_KIND);
+        if !timeouts.is_empty() {
+            let live_retained = kubectl_get_json_cluster_wide(
+                "retainedclaim.apprafter.io",
+                Some("apprafter-system"),
+                access.kubeconfig_path(),
+            )
+            .ok()
+            .flatten()
+            .and_then(|v| {
+                v.get("items")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+            });
+            let lines = retained_claim_timeout_lines(&timeouts, live_retained.as_deref(), now);
+            if !lines.is_empty() {
+                println!();
+                for (idx, line) in lines.iter().enumerate() {
+                    if idx == 0 {
+                        println!("{line}");
+                    } else {
+                        println!("{}", cli_core::style::warn(line));
+                    }
+                }
+            }
+        }
+    }
+
     Ok(())
+}
+
+/// Format active `ReconcileTimedOut` events on `RetainedClaim` objects (`WI-418`).
+///
+/// A `RetainedClaim` has no status subresource, so `status_written_since` cannot
+/// clear its timeout; instead, if `retained_items` is `Some(items)`, any
+/// snapshot absent from live items (or carrying a different `uid`) has already
+/// been deleted by GC and is suppressed. If `retained_items` is `None` (for
+/// example, RBAC forbids listing `retainedclaim.apprafter.io`), warnings stay
+/// visible rather than silently masking an abandoned GC pass.
+pub(crate) fn retained_claim_timeout_lines(
+    timeouts: &std::collections::BTreeMap<String, ReconcileTimeout>,
+    retained_items: Option<&[serde_json::Value]>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<String> {
+    let mut entries = Vec::new();
+    for (rc_name, timeout) in timeouts {
+        let matched = if let Some(items) = retained_items {
+            let Some(item) = items.iter().find(|it| {
+                it.pointer("/metadata/name")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(rc_name.as_str())
+            }) else {
+                continue;
+            };
+            let item_uid = item
+                .pointer("/metadata/uid")
+                .and_then(serde_json::Value::as_str);
+            if timeout
+                .uid
+                .as_deref()
+                .zip(item_uid)
+                .is_some_and(|(theirs, ours)| theirs != ours)
+            {
+                continue;
+            }
+            Some(item)
+        } else {
+            None
+        };
+        let ago = cli_core::timefmt::humanise_relative(
+            now.signed_duration_since(timeout.at)
+                .max(chrono::Duration::zero()),
+        );
+        let within = timeout
+            .deadline_secs
+            .map(|n| format!(" (did not finish within {n}s)"))
+            .unwrap_or_default();
+        let summary = format!("last timed out {ago}{within}; the operator retries on its own");
+        let label = matched
+            .and_then(|it| {
+                let claim_ns = it
+                    .pointer("/spec/claimRef/namespace")
+                    .and_then(serde_json::Value::as_str);
+                let claim_name = it
+                    .pointer("/spec/claimRef/name")
+                    .and_then(serde_json::Value::as_str);
+                claim_ns
+                    .zip(claim_name)
+                    .map(|(ns, n)| format!("{rc_name} (claim {ns}/{n})"))
+            })
+            .unwrap_or_else(|| rc_name.clone());
+        entries.push(format!("  {label}: {summary}"));
+    }
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec!["Retained claim cleanup:".to_string()];
+    out.extend(entries);
+    out
 }
 
 /// The typed platform section's three speeches (B12), converted once for the
@@ -738,6 +845,43 @@ mod tests {
         assert!(
             !unreadable.contains("none") && !unreadable.contains("in files"),
             "a failed read never reads as a state"
+        );
+    }
+
+    #[test]
+    fn retained_claim_timeout_lines_clear_when_snapshot_gone_and_keep_when_list_unreadable() {
+        use chrono::TimeZone;
+        let now = chrono::Utc.with_ymd_and_hms(2026, 10, 2, 12, 0, 0).unwrap();
+        let mut timeouts = std::collections::BTreeMap::new();
+        timeouts.insert(
+            "claim-apps-web-pg".to_string(),
+            ReconcileTimeout {
+                at: now - chrono::Duration::minutes(2),
+                deadline_secs: Some(120),
+                uid: Some("u-rc-1".to_string()),
+                reporter: Some("apprafter-retainedclaim-gc".to_string()),
+            },
+        );
+        let live = serde_json::json!([{
+            "metadata": { "name": "claim-apps-web-pg", "namespace": "apprafter-system", "uid": "u-rc-1" },
+            "spec": { "claimRef": { "namespace": "apps", "name": "web-pg" } }
+        }]);
+        assert_eq!(
+            retained_claim_timeout_lines(&timeouts, Some(live.as_array().unwrap()), now),
+            vec![
+                "Retained claim cleanup:".to_string(),
+                "  claim-apps-web-pg (claim apps/web-pg): last timed out 2 minutes ago (did not finish within 120s); the operator retries on its own".to_string(),
+            ]
+        );
+        // Gone from live list -> suppressed.
+        assert!(retained_claim_timeout_lines(&timeouts, Some(&[]), now).is_empty());
+        // Live list unreadable (None) -> still surfaced (never mask).
+        assert_eq!(
+            retained_claim_timeout_lines(&timeouts, None, now),
+            vec![
+                "Retained claim cleanup:".to_string(),
+                "  claim-apps-web-pg: last timed out 2 minutes ago (did not finish within 120s); the operator retries on its own".to_string(),
+            ]
         );
     }
 }

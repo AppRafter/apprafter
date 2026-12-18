@@ -23,7 +23,7 @@ use futures::StreamExt;
 use kube::api::{Api, ListParams, Patch, PatchParams};
 use kube::runtime::controller::Action;
 use kube::runtime::Controller;
-use kube::{Client, ResourceExt};
+use kube::{Client, Resource as _, ResourceExt};
 use serde_json::json;
 use thiserror::Error;
 use tracing::{info, warn};
@@ -46,6 +46,11 @@ pub const FIELD_MANAGER: &str = "migration-controller";
 /// This controller's `kind` label on the shared reconcile metrics. It counts
 /// one series, `apprafter_reconcile_timeouts_total` (WI-400).
 const KIND: &str = "MigrationPlan";
+
+/// `reportingController` of the controller's `ReconcileTimedOut` Events
+/// (`events.k8s.io/v1`). Distinct from `FIELD_MANAGER`, pinned by CLI contract
+/// tests (WI-418).
+pub const REPORTER_CONTROLLER: &str = "apprafter-migration-controller";
 
 const RECONCILE_REQUEUE_AFTER_PROGRESS: Duration = Duration::from_secs(1);
 const ERROR_REQUEUE_AFTER: Duration = Duration::from_secs(15);
@@ -137,12 +142,25 @@ pub async fn run(client: Client, metrics: Arc<Metrics>) -> Result<(), Error> {
 /// [`reconcile`], abandoned once it runs past [`RECONCILE_DEADLINE`]. This —
 /// never the unbounded reconcile — is what [`run`] hands kube-runtime, which
 /// holds every later trigger for a plan while a pass for it is in flight
-/// (WI-400).
+/// (WI-400), and publishes a `ReconcileTimedOut` Warning Event (WI-418).
 async fn reconcile_with_deadline(
     plan: Arc<MigrationPlan>,
     ctx: Arc<Context>,
 ) -> Result<Action, Error> {
-    operator_core::deadline::within(RECONCILE_DEADLINE, reconcile(plan, ctx)).await
+    let outcome =
+        operator_core::deadline::within(RECONCILE_DEADLINE, reconcile(plan.clone(), ctx.clone()))
+            .await;
+    if let Err(Error::TimedOut(timed_out)) = &outcome {
+        operator_core::deadline_event::publish(
+            &ctx.client,
+            REPORTER_CONTROLLER,
+            plan.object_ref(&()),
+            KIND,
+            *timed_out,
+        )
+        .await;
+    }
+    outcome
 }
 
 /// Warn, count a pass abandoned at [`RECONCILE_DEADLINE`] on
@@ -659,7 +677,10 @@ mod tests {
         .await
         .expect("the deadline must cut a pass whose status write never answers");
 
-        assert_eq!(started.elapsed(), RECONCILE_DEADLINE);
+        assert_eq!(
+            started.elapsed(),
+            RECONCILE_DEADLINE + operator_core::deadline_event::PUBLISH_BOUND
+        );
         match outcome {
             Err(Error::TimedOut(timed_out)) => assert_eq!(timed_out.after, RECONCILE_DEADLINE),
             other => panic!("expected Error::TimedOut, got {other:?}"),
@@ -683,10 +704,120 @@ mod tests {
         .await
         .expect("the deadline must cut a pass whose strategy never answers");
 
-        assert_eq!(started.elapsed(), RECONCILE_DEADLINE);
+        assert_eq!(
+            started.elapsed(),
+            RECONCILE_DEADLINE + operator_core::deadline_event::PUBLISH_BOUND
+        );
         assert!(
             matches!(outcome, Err(Error::TimedOut(_))),
             "expected Error::TimedOut, got {outcome:?}"
+        );
+    }
+
+    fn context_with(client: Client) -> Arc<Context> {
+        Arc::new(Context {
+            client: client.clone(),
+            metrics: Arc::new(operator_core::Metrics::new()),
+            application_strategy: ApplicationMigrationStrategy,
+            platform_strategy: PlatformMigrationStrategy::new(client),
+            sourcecredential_strategy: SourceCredentialMigrationStrategy,
+        })
+    }
+
+    type RecordedCalls = Arc<std::sync::Mutex<Vec<(String, String, serde_json::Value)>>>;
+
+    fn event_recording_client(stall_status: bool) -> (Client, RecordedCalls) {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = log.clone();
+        let service = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+            let sink = sink.clone();
+            async move {
+                let method = req.method().to_string();
+                let uri = req.uri().to_string();
+                let bytes = req.into_body().collect_bytes().await.expect("request body");
+                let body: serde_json::Value =
+                    serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+                sink.lock()
+                    .expect("log")
+                    .push((method.clone(), uri.clone(), body));
+                if stall_status && method == "PATCH" && uri.contains("/status") {
+                    return std::future::pending().await;
+                }
+                let (status, payload) = if method == "POST" && uri.contains("/events") {
+                    (
+                        201,
+                        json!({
+                            "apiVersion": "events.k8s.io/v1", "kind": "Event",
+                            "metadata": { "name": "p.1", "namespace": "apps" },
+                        }),
+                    )
+                } else {
+                    let mut p = build_plan("application", vec![step(1)], Some("executing"));
+                    p.metadata.namespace = Some("apps".into());
+                    (200, serde_json::to_value(&p).expect("plan json"))
+                };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(status)
+                        .header("content-type", "application/json")
+                        .body(kube::client::Body::from(
+                            serde_json::to_vec(&payload).expect("json"),
+                        ))
+                        .expect("response"),
+                )
+            }
+        });
+        (Client::new(service, "apps"), log)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_out_migration_pass_publishes_a_warning_event() {
+        let (client, log) = event_recording_client(true);
+        let mut plan = build_plan("application", vec![step(1)], Some("approved"));
+        plan.metadata.namespace = Some("apps".into());
+        plan.metadata.uid = Some("u-mp".into());
+
+        let err = reconcile_with_deadline(Arc::new(plan), context_with(client))
+            .await
+            .expect_err("stalled status patch must time out");
+        assert!(matches!(err, Error::TimedOut(_)), "{err:?}");
+
+        let calls = log.lock().expect("log").clone();
+        let events: Vec<_> = calls
+            .iter()
+            .filter(|(m, u, _)| m == "POST" && u.contains("/events"))
+            .collect();
+        assert_eq!(events.len(), 1, "{calls:#?}");
+        let body = &events[0].2;
+        assert_eq!(body["type"], json!("Warning"));
+        assert_eq!(body["reason"], json!("ReconcileTimedOut"));
+        assert_eq!(body["reportingController"], json!(REPORTER_CONTROLLER));
+        assert_eq!(body["regarding"]["kind"], json!("MigrationPlan"));
+        assert_eq!(body["regarding"]["name"], json!("p"));
+        assert_eq!(body["regarding"]["namespace"], json!("apps"));
+        assert_eq!(body["regarding"]["uid"], json!("u-mp"));
+        assert!(
+            body["note"].as_str().is_some_and(
+                |n| n.starts_with("MigrationPlan reconcile did not finish within 190s:")
+            ),
+            "{body}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finishing_migration_pass_publishes_no_timeout_event() {
+        let (client, log) = event_recording_client(false);
+        let mut plan = build_plan("application", vec![step(1)], Some("approved"));
+        plan.metadata.namespace = Some("apps".into());
+        reconcile_with_deadline(Arc::new(plan), context_with(client))
+            .await
+            .expect("finishing pass succeeds");
+        let calls = log.lock().expect("log").clone();
+        assert!(
+            !calls
+                .iter()
+                .any(|(m, u, _)| m == "POST" && u.contains("/events")),
+            "a finishing pass must publish no timeout event: {calls:#?}"
         );
     }
 

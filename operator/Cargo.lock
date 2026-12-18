@@ -2188,6 +2188,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "futures",
+ "http",
  "k8s-openapi",
  "kube",
  "operator-core",
@@ -2195,6 +2196,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "tower",
  "tracing",
 ]
 

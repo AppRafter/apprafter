@@ -54,7 +54,7 @@ use k8s_openapi::api::core::v1::Secret;
 use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams};
 use kube::runtime::controller::{Action, Controller};
 use kube::runtime::watcher;
-use kube::{Client, ResourceExt};
+use kube::{Client, Resource as _, ResourceExt};
 use serde_json::{json, Value};
 use thiserror::Error;
 use tracing::{info, warn};
@@ -75,6 +75,11 @@ mod validity;
 use validity::Validity;
 
 const KIND: &str = "SourceCredential";
+
+/// `reportingController` of the controller's `ReconcileTimedOut` Events
+/// (`events.k8s.io/v1`). Distinct from `apprafter-operator` and from
+/// `FIELD_MANAGER`, pinned by CLI contract tests (WI-418).
+pub const REPORTER_CONTROLLER: &str = "apprafter-sourcecredential";
 
 /// SSA field manager for everything this controller owns (status +
 /// derived Secrets). Distinct from `apprafter-operator` so the
@@ -160,7 +165,8 @@ pub struct Context {
 /// without its paused status is found again by label and, phase-less, counts
 /// as blocking (`NoOp` -> `Pause { create: false }`); on the render arm every
 /// write is a forced SSA or a 404-tolerant delete in derive -> stamp ->
-/// delete order. Expiry writes nothing (see [`error_policy`]).
+/// delete order. Expiry writes nothing to status and emits a `ReconcileTimedOut`
+/// Warning Event (see [`reconcile_with_deadline`] and [`error_policy`]).
 pub const RECONCILE_DEADLINE: Duration = Duration::from_secs(90);
 
 // Both probe budgets plus 30s of kube calls must fit inside the deadline.
@@ -168,6 +174,28 @@ const _: () = assert!(
     2 * validity::HALF_PROBE_BUDGET.as_secs() + 30 <= RECONCILE_DEADLINE.as_secs(),
     "RECONCILE_DEADLINE no longer covers both validity probe budgets"
 );
+
+/// [`reconcile`], bounded at [`RECONCILE_DEADLINE`] and publishing a
+/// `ReconcileTimedOut` Warning Event when abandoned (WI-400 / WI-418).
+pub async fn reconcile_with_deadline(
+    cred: Arc<SourceCredential>,
+    ctx: Arc<Context>,
+) -> Result<Action, ReconcileError> {
+    let outcome =
+        operator_core::deadline::within(RECONCILE_DEADLINE, reconcile(cred.clone(), ctx.clone()))
+            .await;
+    if let Err(ReconcileError::TimedOut(timed_out)) = &outcome {
+        operator_core::deadline_event::publish(
+            &ctx.client,
+            REPORTER_CONTROLLER,
+            cred.object_ref(&()),
+            KIND,
+            *timed_out,
+        )
+        .await;
+    }
+    outcome
+}
 
 /// Spawn the SourceCredential Controller. Watches
 /// `apprafter.io/v1alpha1` `SourceCredential` resources cluster-wide.
@@ -184,11 +212,7 @@ pub async fn run(client: Client, metrics: Arc<Metrics>) -> Result<(), ReconcileE
 
     Controller::new(creds, watcher::Config::default())
         .owns(plans, watcher::Config::default())
-        .run(
-            |cred, ctx| operator_core::deadline::within(RECONCILE_DEADLINE, reconcile(cred, ctx)),
-            error_policy,
-            context,
-        )
+        .run(reconcile_with_deadline, error_policy, context)
         .for_each(|res| async move {
             match res {
                 Ok((obj_ref, _action)) => info!(?obj_ref, "sourcecredential step ok"),
@@ -507,13 +531,13 @@ pub fn error_policy(
     let name = cred.name_any();
     let namespace = cred.namespace().unwrap_or_default();
     if let ReconcileError::TimedOut(timed_out) = err {
-        // Abandoned at RECONCILE_DEADLINE. Nothing is written for it and
+        // Abandoned at RECONCILE_DEADLINE. Nothing is written to status and
         // nothing may be: `patch_status` is a forced single-manager apply, so
         // a status built here would PRUNE every field it left out (covered
         // lists, `lastValidated`, the `lastAppliedSpec` baseline the
-        // migration gate reads). This WARN — inside kube-runtime's
-        // `reconciling object{object.ref=…}` span — the timeout counter and
-        // the retry are the whole surface.
+        // migration gate reads). Instead, `reconcile_with_deadline` publishes
+        // a `ReconcileTimedOut` Warning Event, and this handler records the
+        // WARN, metrics, and retry.
         warn!(
             %name, %namespace, after_secs = timed_out.after.as_secs(),
             "sourcecredential reconcile abandoned at its deadline"
@@ -4121,6 +4145,102 @@ mod tests {
                 .and_then(Value::as_str)
                 .is_some_and(|m| m.contains(&plan_name))),
             "the paused status must name the plan pass 1 created ({plan_name}): {conditions:#?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconcile_with_deadline_on_stalled_apiserver_gives_up_at_deadline_plus_publish_bound()
+    {
+        let ctx = context(operator_core::testing::stalled_client());
+        let started = tokio::time::Instant::now();
+        let err = tokio::time::timeout(
+            RECONCILE_DEADLINE * 2,
+            reconcile_with_deadline(Arc::new(live_cred()), ctx),
+        )
+        .await
+        .expect("the deadline + publish bound must end a stalled pass")
+        .expect_err("timeout must return Err(TimedOut)");
+
+        assert_eq!(
+            started.elapsed(),
+            RECONCILE_DEADLINE + operator_core::deadline_event::PUBLISH_BOUND
+        );
+        assert!(matches!(
+            err,
+            ReconcileError::TimedOut(t) if t.after == RECONCILE_DEADLINE
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_out_sourcecredential_pass_publishes_a_warning_event() {
+        let (client, log) = stalling_apiserver(
+            |call| call.method == "GET" && call.uri.contains("/secrets/srccred-acme-material"),
+            |call| {
+                if call.method == "POST" && call.uri.contains("/events") {
+                    return (
+                        201,
+                        json!({
+                            "apiVersion": "events.k8s.io/v1", "kind": "Event",
+                            "metadata": { "name": "acme.1", "namespace": "apprafter-system" },
+                        }),
+                    );
+                }
+                happy_path(call)
+            },
+        );
+        let cred = live_cred();
+        let uid = cred.metadata.uid.clone();
+        let err = reconcile_with_deadline(Arc::new(cred), context(client))
+            .await
+            .expect_err("stalled pass must time out");
+        assert!(matches!(err, ReconcileError::TimedOut(_)), "{err:?}");
+
+        let calls = calls_of(&log);
+        let events: Vec<&Call> = calls
+            .iter()
+            .filter(|c| c.method == "POST" && c.uri.contains("/events"))
+            .collect();
+        assert_eq!(events.len(), 1, "{calls:#?}");
+        let body = &events[0].body;
+        assert_eq!(body["type"], json!("Warning"));
+        assert_eq!(body["reason"], json!("ReconcileTimedOut"));
+        assert_eq!(body["reportingController"], json!(REPORTER_CONTROLLER));
+        assert_eq!(body["regarding"]["kind"], json!("SourceCredential"));
+        assert_eq!(body["regarding"]["name"], json!("acme"));
+        assert_eq!(body["regarding"]["uid"], json!(uid));
+        assert!(
+            body["note"].as_str().is_some_and(
+                |n| n.starts_with("SourceCredential reconcile did not finish within 90s:")
+            ),
+            "{body}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finishing_sourcecredential_pass_publishes_no_timeout_event() {
+        let (client, log) = scripted_apiserver(happy_path);
+        reconcile_with_deadline(Arc::new(live_cred()), context(client))
+            .await
+            .expect("healthy pass must succeed");
+        let calls = calls_of(&log);
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.method == "POST" && c.uri.contains("/events")),
+            "a finishing pass must publish no timeout event: {calls:#?}"
+        );
+    }
+
+    #[test]
+    fn the_sourcecredential_controller_runs_the_deadline_bounded_reconcile() {
+        let production = include_str!("lib.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("lib.rs has production code above its test module");
+        let wired = concat!(".run(reconcile_with_", "deadline, error_policy, context)");
+        assert!(
+            production.contains(wired),
+            "sourcecredential::run() must drive reconcile_with_deadline"
         );
     }
 }

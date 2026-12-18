@@ -55,7 +55,7 @@ use futures::StreamExt;
 use kube::api::{Api, DeleteParams, DynamicObject, Patch};
 use kube::runtime::controller::{Action, Controller};
 use kube::runtime::watcher;
-use kube::{Client, ResourceExt};
+use kube::{Client, Resource as _, ResourceExt};
 use serde_json::{json, Value};
 use tracing::{info, warn};
 
@@ -78,6 +78,10 @@ use crate::{Context, ReconcileError};
 
 /// Kind label for this controller's metrics.
 pub(crate) const KIND: &str = "RetainedClaim";
+
+/// `reportingController` of the controller's `ReconcileTimedOut` Events
+/// (`events.k8s.io/v1`), pinned by CLI contract tests (WI-418).
+pub const REPORTER_CONTROLLER: &str = "apprafter-retainedclaim-gc";
 
 /// Requeue interval after a completed sweep (or a still-pending check
 /// with no shorter deadline). Cheap re-list cadence.
@@ -161,12 +165,25 @@ pub const RECONCILE_DEADLINE: Duration = Duration::from_secs(120);
 /// [`reconcile`], abandoned once it runs past [`RECONCILE_DEADLINE`]. This —
 /// never the unbounded reconcile — is what [`run`] hands kube-runtime, which
 /// holds every later trigger for a snapshot while a pass for it is in flight
-/// (WI-400).
+/// (WI-400), and publishes a `ReconcileTimedOut` Warning Event (WI-418).
 pub async fn reconcile_with_deadline(
     rc: Arc<RetainedClaim>,
     ctx: Arc<Context>,
 ) -> Result<Action, ReconcileError> {
-    operator_core::deadline::within(RECONCILE_DEADLINE, reconcile(rc, ctx)).await
+    let outcome =
+        operator_core::deadline::within(RECONCILE_DEADLINE, reconcile(rc.clone(), ctx.clone()))
+            .await;
+    if let Err(ReconcileError::TimedOut(timed_out)) = &outcome {
+        operator_core::deadline_event::publish(
+            &ctx.client,
+            REPORTER_CONTROLLER,
+            rc.object_ref(&()),
+            KIND,
+            *timed_out,
+        )
+        .await;
+    }
+    outcome
 }
 
 /// Spawn the RetainedClaim GC Controller (7th controller).
@@ -2228,13 +2245,96 @@ mod tests {
         .await
         .expect("the deadline must cut a GC pass whose apiserver never answers");
 
-        assert_eq!(started.elapsed(), RECONCILE_DEADLINE);
+        assert_eq!(
+            started.elapsed(),
+            RECONCILE_DEADLINE + operator_core::deadline_event::PUBLISH_BOUND
+        );
         match outcome {
             Err(ReconcileError::TimedOut(timed_out)) => {
                 assert_eq!(timed_out.after, RECONCILE_DEADLINE)
             }
             other => panic!("expected ReconcileError::TimedOut, got {other:?}"),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_out_gc_pass_publishes_a_warning_event() {
+        use crate::route_apiserver::{apiserver, route, Reply};
+
+        let (client, log) = apiserver(vec![
+            route(
+                "GET",
+                "/apis/apprafter.io/v1alpha1/namespaces/apps/resourceclaims/web-pg",
+                Reply::Never,
+            ),
+            route(
+                "POST",
+                "/apis/events.k8s.io/v1/namespaces/apprafter-system/events",
+                Reply::Json(
+                    201,
+                    json!({
+                        "apiVersion": "events.k8s.io/v1", "kind": "Event",
+                        "metadata": { "name": "claim-apps-web-pg.1", "namespace": "apprafter-system" },
+                    }),
+                ),
+            ),
+        ]);
+        let mut rc = (*expired_pg_snapshot()).clone();
+        rc.metadata.uid = Some("u-rc".into());
+        let ctx = Arc::new(Context::new(client, Arc::new(Metrics::new())));
+
+        let outcome = tokio::time::timeout(
+            RECONCILE_DEADLINE * 2,
+            reconcile_with_deadline(Arc::new(rc), ctx),
+        )
+        .await
+        .expect("deadline cuts stalled GET");
+        assert!(
+            matches!(outcome, Err(ReconcileError::TimedOut(_))),
+            "{outcome:?}"
+        );
+
+        let calls = log.lock().expect("log").clone();
+        let events: Vec<_> = calls
+            .iter()
+            .filter(|c| c.method == "POST" && c.path.ends_with("/events"))
+            .collect();
+        assert_eq!(events.len(), 1, "{calls:#?}");
+        let body = &events[0].body;
+        assert_eq!(body["type"], json!("Warning"));
+        assert_eq!(body["reason"], json!("ReconcileTimedOut"));
+        assert_eq!(body["reportingController"], json!(REPORTER_CONTROLLER));
+        assert_eq!(body["regarding"]["kind"], json!("RetainedClaim"));
+        assert_eq!(body["regarding"]["name"], json!("claim-apps-web-pg"));
+        assert_eq!(body["regarding"]["uid"], json!("u-rc"));
+        assert!(
+            body["note"].as_str().is_some_and(
+                |n| n.starts_with("RetainedClaim reconcile did not finish within 120s:")
+            ),
+            "{body}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finishing_gc_pass_publishes_no_timeout_event() {
+        use crate::route_apiserver::apiserver;
+
+        let (client, log) = apiserver(vec![]);
+        let mut rc = (*expired_pg_snapshot()).clone();
+        rc.spec.retain_until = (Utc::now() + chrono::TimeDelta::days(3)).to_rfc3339();
+        let ctx = Arc::new(Context::new(client, Arc::new(Metrics::new())));
+
+        let action = reconcile_with_deadline(Arc::new(rc), ctx)
+            .await
+            .expect("pending grace pass succeeds without kube calls");
+        assert_eq!(action, Action::requeue(MAX_REQUEUE));
+        let calls = log.lock().expect("log").clone();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.method == "POST" && c.path.ends_with("/events")),
+            "a finishing pass must publish no timeout event: {calls:#?}"
+        );
     }
 
     /// The deadline only exists if `run` hands kube-runtime the BOUNDED

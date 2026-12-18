@@ -379,6 +379,44 @@ pub(crate) fn kubectl_get_json_cluster_wide(
     )
 }
 
+/// Build the args for `kubectl get <resource> [--show-managed-fields] [-n <ns> | -A] -o json`.
+pub(crate) fn kubectl_get_cluster_wide_args_with_managed_fields(
+    resource: &str,
+    namespace: Option<&str>,
+    show_managed_fields: bool,
+) -> Vec<String> {
+    let mut args = kubectl_get_cluster_wide_args(resource, namespace);
+    if show_managed_fields {
+        args.insert(2, "--show-managed-fields".to_string());
+    }
+    args
+}
+
+/// Like [`kubectl_get_json_cluster_wide`], but keeps `metadata.managedFields`.
+pub(crate) fn kubectl_get_json_cluster_wide_showing_managed_fields(
+    resource: &str,
+    namespace: Option<&str>,
+    kubeconfig_path: &Path,
+) -> Result<Option<serde_json::Value>> {
+    refuse_if_interrupted()?;
+    let out = prepared_kubectl_with_args(
+        "get -o json cluster-wide",
+        &kubectl_get_cluster_wide_args_with_managed_fields(resource, namespace, true),
+        kubeconfig_path,
+    )?
+    .output()
+    .noted()
+    .map_err(|e| CliError::Other(format!("spawn kubectl: {e}")))?;
+
+    interpret_get_json_output(
+        resource,
+        out.status.success(),
+        out.status.code(),
+        &out.stdout,
+        &String::from_utf8_lossy(&out.stderr),
+    )
+}
+
 /// Apply a manifest from a `serde_json::Value` via `kubectl apply -f <tempfile>`.
 /// Serialises the value to a temporary JSON file and passes the path; the temp
 /// file is removed when this function returns.  Simple client-side apply —
@@ -775,6 +813,38 @@ mod tests {
             args,
             vec!["get", "nodes", "-o", "json"],
             "unqualified get must be exactly `get <kind> -o json`"
+        );
+    }
+
+    #[test]
+    fn cluster_wide_get_args_keep_managed_fields_only_when_requested() {
+        let plain = kubectl_get_cluster_wide_args_with_managed_fields("migrationplan", None, false);
+        assert_eq!(plain, vec!["get", "migrationplan", "-A", "-o", "json"]);
+        let owned = kubectl_get_cluster_wide_args_with_managed_fields("migrationplan", None, true);
+        assert_eq!(
+            owned,
+            vec![
+                "get",
+                "migrationplan",
+                "--show-managed-fields",
+                "-A",
+                "-o",
+                "json"
+            ]
+        );
+        let namespaced =
+            kubectl_get_cluster_wide_args_with_managed_fields("migrationplan", Some("apps"), true);
+        assert_eq!(
+            namespaced,
+            vec![
+                "get",
+                "migrationplan",
+                "--show-managed-fields",
+                "-n",
+                "apps",
+                "-o",
+                "json"
+            ]
         );
     }
 

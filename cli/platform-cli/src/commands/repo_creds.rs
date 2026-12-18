@@ -27,7 +27,10 @@ use cli_providers::k8s::sealing::{build_sealed_secret, fetch_controller_public_k
 use serde_json::{json, Value};
 use tabled::{Table, Tabled};
 
-use crate::commands::k8s_helpers::{ensure_kubeconfig_tempfile, kubectl_get_json};
+use crate::commands::k8s_helpers::{
+    ensure_kubeconfig_tempfile, kubectl_get_json, kubectl_get_json_showing_managed_fields,
+};
+use crate::commands::reconcile_timeout::{self, SOURCE_CREDENTIAL_KIND};
 
 /// Namespace SourceCredentials + their sealed material live in.
 const SOURCECRED_NAMESPACE: &str = "apprafter-system";
@@ -156,7 +159,9 @@ pub fn list() -> Result<()> {
 
 pub fn show(name: &str) -> Result<()> {
     let kc = ensure_kubeconfig_tempfile()?;
-    let cred = kubectl_get_json(
+    // Keep metadata.managedFields so `reconcile_line` clears a timeout once
+    // `apprafter-sourcecredential` writes status again (WI-418).
+    let cred = kubectl_get_json_showing_managed_fields(
         "sourcecredential",
         Some(name),
         Some(SOURCECRED_NAMESPACE),
@@ -164,6 +169,15 @@ pub fn show(name: &str) -> Result<()> {
     )?
     .ok_or_else(|| not_found_error(name))?;
     print_creds_detail(&cred);
+    let events = reconcile_timeout::read_events(
+        SOURCECRED_NAMESPACE,
+        SOURCE_CREDENTIAL_KIND,
+        Some(name),
+        kc.path(),
+    );
+    if let Some(line) = reconcile_line(&cred, &events, chrono::Utc::now()) {
+        println!("  {}", cli_core::style::warn(&line));
+    }
     Ok(())
 }
 
@@ -575,6 +589,17 @@ fn print_creds_detail(cred: &Value) {
     for line in creds_detail_lines(cred) {
         println!("{line}");
     }
+}
+
+/// The `Reconcile:` line of `repo creds show`, when an abandoned reconcile pass
+/// has not yet been followed by a status write from `apprafter-sourcecredential`.
+pub(crate) fn reconcile_line(
+    cred: &Value,
+    events: &[Value],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    reconcile_timeout::object_summary(cred, SOURCE_CREDENTIAL_KIND, events, now)
+        .map(|summary| format!("Reconcile:      {summary}"))
 }
 
 /// `add`'s success block, one line per emitted `println!` (the empty
@@ -1676,5 +1701,42 @@ mod tests {
         assert!(validate_dns_1123(&"a".repeat(63)).is_ok());
         assert!(validate_dns_1123("a").is_ok());
         assert!(validate_dns_1123("a-9").is_ok());
+    }
+
+    #[test]
+    fn reconcile_line_shows_timeout_and_clears_after_controller_status_write() {
+        use chrono::TimeZone;
+        let now = chrono::Utc.with_ymd_and_hms(2026, 10, 2, 12, 0, 0).unwrap();
+        let cred = json!({
+            "metadata": { "name": "acme", "namespace": "apprafter-system", "uid": "u-sc-1" }
+        });
+        let ev = json!({
+            "type": "Warning",
+            "reason": "ReconcileTimedOut",
+            "eventTime": "2026-10-02T11:57:00Z",
+            "reportingController": "apprafter-sourcecredential",
+            "note": "SourceCredential reconcile did not finish within 90s: abandoned",
+            "regarding": { "apiVersion": "apprafter.io/v1alpha1", "kind": "SourceCredential", "name": "acme", "namespace": "apprafter-system", "uid": "u-sc-1" }
+        });
+        assert_eq!(
+            reconcile_line(&cred, std::slice::from_ref(&ev), now).as_deref(),
+            Some("Reconcile:      last timed out 3 minutes ago (did not finish within 90s); the operator retries on its own")
+        );
+
+        let mut recovered = cred.clone();
+        recovered["metadata"]["managedFields"] = json!([{
+            "manager": "apprafter-sourcecredential",
+            "operation": "Apply",
+            "subresource": "status",
+            "time": "2026-10-02T11:58:00Z"
+        }]);
+        assert_eq!(
+            reconcile_line(&recovered, std::slice::from_ref(&ev), now),
+            None
+        );
+
+        let mut recreated = cred;
+        recreated["metadata"]["uid"] = json!("u-sc-2");
+        assert_eq!(reconcile_line(&recreated, &[ev], now), None);
     }
 }

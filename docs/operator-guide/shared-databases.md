@@ -182,7 +182,11 @@ Removing a consumer — deleting the application, or dropping the `ref` line —
 drops **that consumer's credential and nothing else**. The database and its
 data are never touched by a consumer's lifecycle. That is the property the
 whole thing exists for, and it holds whether the consumer left tidily or was
-deleted outright.
+deleted outright. If revoking that credential cannot complete (after the
+five-minute lock wait or when the backend or its admin secret is unreachable),
+the delete still finishes and `apprafter db status` prints the leftover role or
+ACL user under `Left-behind:` (from the `ConsumerRoleNotDropped` Event on the
+`SharedDatabase`).
 
 Once nothing is bound, `apprafter db rm orders -n shop` deletes the database
 and its data. Nothing is retained.

@@ -17,8 +17,10 @@ use serde_json::Value;
 use tabled::{Table, Tabled};
 
 use crate::commands::k8s_helpers::{
-    ensure_kubeconfig_tempfile, kubectl_get_json_cluster_wide, kubectl_merge_patch,
+    ensure_kubeconfig_tempfile, kubectl_get_json_cluster_wide,
+    kubectl_get_json_cluster_wide_showing_managed_fields, kubectl_merge_patch,
 };
+use crate::commands::reconcile_timeout::{self, MIGRATION_PLAN_KIND};
 
 const MIGRATION_PLAN_NAMESPACE: &str = "apprafter-system";
 
@@ -39,8 +41,11 @@ struct PlanRow {
 pub fn list() -> Result<()> {
     let kc = ensure_kubeconfig_tempfile()?;
     // 2.16b: app-scope plans live in the Application's namespace,
-    // platform-scope plans in apprafter-system — list every ns.
-    let json = kubectl_get_json_cluster_wide("migrationplan", None, kc.path())?;
+    // platform-scope plans in apprafter-system — list every ns, keeping
+    // `metadata.managedFields` so active ReconcileTimedOut warnings clear
+    // once `migration-controller` writes status again (WI-418).
+    let json =
+        kubectl_get_json_cluster_wide_showing_managed_fields("migrationplan", None, kc.path())?;
     let items = json
         .as_ref()
         .and_then(|v| v.get("items"))
@@ -55,7 +60,40 @@ pub fn list() -> Result<()> {
 
     let rows: Vec<PlanRow> = items.iter().map(plan_row).collect();
     println!("{}", Table::new(&rows));
+
+    let events = reconcile_timeout::read_events_cluster_wide(MIGRATION_PLAN_KIND, kc.path());
+    let timeouts = migration_reconcile_lines(&items, &events, chrono::Utc::now());
+    if !timeouts.is_empty() {
+        println!();
+        println!("Reconcile:");
+        for line in timeouts {
+            println!("  {}", cli_core::style::warn(&line));
+        }
+    }
     Ok(())
+}
+
+/// Active `ReconcileTimedOut` summaries for `items`, sorted deterministically by
+/// `namespace/name` (WI-418).
+pub(crate) fn migration_reconcile_lines(
+    items: &[Value],
+    events: &[Value],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<String> {
+    let latest = reconcile_timeout::latest_by_namespaced_name(events, MIGRATION_PLAN_KIND);
+    if latest.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for item in items {
+        let (name, ns) = plan_name_ns(item);
+        if let Some(summary) =
+            reconcile_timeout::timeout_summary(item, latest.get(&(ns.clone(), name.clone())), now)
+        {
+            out.push(format!("{ns}/{name}: {summary}"));
+        }
+    }
+    out
 }
 
 /// Pure: `namespace/name (classification)` per waiting plan — no parentheses without a
@@ -464,6 +502,44 @@ mod tests {
         assert_eq!(
             pending_plan_rows(&[json!({ "spec": {} })]),
             vec!["?/?".to_string()]
+        );
+    }
+
+    #[test]
+    fn migration_reconcile_lines_keep_namespaces_distinct_and_clear_on_status_write() {
+        use chrono::TimeZone;
+        let now = chrono::Utc.with_ymd_and_hms(2026, 10, 2, 12, 0, 0).unwrap();
+        let plan_a =
+            json!({ "metadata": { "name": "upgrade", "namespace": "apps-a", "uid": "u-a" } });
+        let plan_b = json!({
+            "metadata": {
+                "name": "upgrade",
+                "namespace": "apps-b",
+                "uid": "u-b",
+                "managedFields": [{
+                    "manager": "migration-controller",
+                    "operation": "Apply",
+                    "subresource": "status",
+                    "time": "2026-10-02T11:58:00Z"
+                }]
+            }
+        });
+        let ev_a = json!({
+            "type": "Warning", "reason": "ReconcileTimedOut", "eventTime": "2026-10-02T11:56:00Z",
+            "reportingController": "apprafter-migration-controller",
+            "note": "MigrationPlan reconcile did not finish within 190s: abandoned",
+            "regarding": { "apiVersion": "apprafter.io/v1alpha1", "kind": "MigrationPlan", "name": "upgrade", "namespace": "apps-a", "uid": "u-a" }
+        });
+        let ev_b = json!({
+            "type": "Warning", "reason": "ReconcileTimedOut", "eventTime": "2026-10-02T11:56:00Z",
+            "reportingController": "apprafter-migration-controller",
+            "note": "MigrationPlan reconcile did not finish within 190s: abandoned",
+            "regarding": { "apiVersion": "apprafter.io/v1alpha1", "kind": "MigrationPlan", "name": "upgrade", "namespace": "apps-b", "uid": "u-b" }
+        });
+        let lines = migration_reconcile_lines(&[plan_a, plan_b], &[ev_a, ev_b], now);
+        assert_eq!(
+            lines,
+            vec!["apps-a/upgrade: last timed out 4 minutes ago (did not finish within 190s); the operator retries on its own"]
         );
     }
 }

@@ -36,7 +36,9 @@ use crate::commands::k8s_helpers::{
     kubectl_get_json_cluster_wide, kubectl_get_json_showing_managed_fields,
     namespace_confirmed_missing,
 };
-use crate::commands::reconcile_timeout::{self, SHARED_DATABASE_KIND};
+use crate::commands::reconcile_timeout::{
+    self, CONSUMER_ROLE_NOT_DROPPED_REASON, SHARED_DATABASE_KIND,
+};
 
 const RESOURCE: &str = "shareddatabase.apprafter.io";
 const CLAIM_RESOURCE: &str = "resourceclaim.apprafter.io";
@@ -373,6 +375,16 @@ fn status(name: &str, namespace: &str) -> Result<()> {
     if let Some(line) = reconcile_line(&db, &events, chrono::Utc::now()) {
         println!("  {}", cli_core::style::warn(&line));
     }
+    let role_events = reconcile_timeout::read_events_with_reason(
+        namespace,
+        SHARED_DATABASE_KIND,
+        Some(name),
+        CONSUMER_ROLE_NOT_DROPPED_REASON,
+        kc.path(),
+    );
+    for line in left_behind_role_lines(&db, &role_events, chrono::Utc::now()) {
+        println!("  {}", cli_core::style::warn(&line));
+    }
 
     if let Some(msg) = condition_message(&db, "ExtensionUnavailable") {
         println!();
@@ -423,6 +435,19 @@ pub(crate) fn reconcile_line(
 ) -> Option<String> {
     reconcile_timeout::object_summary(db, SHARED_DATABASE_KIND, events, now)
         .map(|summary| format!("Reconcile:    {summary}"))
+}
+
+/// The `Left-behind:` lines of `db status`, surfacing deleted consumer roles or
+/// ACL users that could not be dropped automatically (`WI-418`).
+pub(crate) fn left_behind_role_lines(
+    db: &Value,
+    events: &[Value],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<String> {
+    reconcile_timeout::consumer_role_warnings(db, events, now)
+        .into_iter()
+        .map(|w| format!("Left-behind:  {w}"))
+        .collect()
 }
 
 fn rm(name: &str, namespace: &str, yes: bool) -> Result<()> {
@@ -739,6 +764,35 @@ mod tests {
         assert_eq!(
             ready_condition_line(&db, false).as_deref(),
             Some("Not ready (AwaitingCluster): connection refused")
+        );
+    }
+
+    #[test]
+    fn left_behind_role_lines_render_warnings_even_after_later_status_writes() {
+        let mut db = database("u-db-1");
+        db["metadata"]["managedFields"] = json!([{
+            "manager": "resourceclaim-provisioner",
+            "operation": "Apply",
+            "subresource": "status",
+            "time": "2026-10-02T11:59:30Z"
+        }]);
+        let ev = json!({
+            "type": "Warning",
+            "reason": CONSUMER_ROLE_NOT_DROPPED_REASON,
+            "eventTime": "2026-10-02T11:57:00Z",
+            "note": "Postgres role 'claim_shop_web' for deleted consumer shop/web was NOT dropped (timeout) — drop it by hand",
+            "regarding": {
+                "apiVersion": "apprafter.io/v1alpha1",
+                "kind": "SharedDatabase",
+                "name": "orders",
+                "namespace": "shop",
+                "uid": "u-db-1"
+            }
+        });
+        let lines = left_behind_role_lines(&db, &[ev], noon());
+        assert_eq!(
+            lines,
+            vec!["Left-behind:  Postgres role 'claim_shop_web' for deleted consumer shop/web was NOT dropped (timeout) — drop it by hand (3 minutes ago)"]
         );
     }
 }
