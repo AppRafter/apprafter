@@ -182,13 +182,18 @@ For an app `web` in namespace `demo`, declaring a stream `orders` and a durable
 | Connection `Secret` | `web-jetstream-conn` |
 | `RetainedClaim` snapshot | `claim-demo-web-jetstream` |
 
-**The underscore is load-bearing.** Declared stream and durable names must be
-DNS-1123 labels, whose alphabet excludes `_`, so the join can never be read two
-ways — which matters because the permission rules key on the composed name, and
-two applications handed the same one would decide each other's access. It is
-also why a durable carries the *consuming* application's name: two applications
-may each declare a durable called `reader` on one shared stream without silently
-sharing a delivery cursor.
+**The underscore is load-bearing, and durable names cannot match your own streams.**
+Declared stream and durable names must be DNS-1123 labels, whose alphabet
+excludes `_`, so the join can never be read two ways — which matters because the
+permission rules key on the composed name, and two applications handed the same
+one would decide each other's access. It is also why a durable carries the
+*consuming* application's name: two applications may each declare a durable called
+`reader` on one shared stream without silently sharing a delivery cursor. For
+the same shared-namespace reason (`<app>_<name>`), an application's `durable`
+name can never match any of its own `streams[].name` or `deadLetter.stream`
+values: the deny vector's position-pattern grants (`$JS.API.*.*.*.S`) are safe
+only while a durable and this application's own streams stay disjoint, which the
+admission webhook enforces.
 
 ## Watching it happen
 

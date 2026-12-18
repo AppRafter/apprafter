@@ -692,14 +692,16 @@ _mkFields: {
 	// not gate.
 	from?:  string
 	stream: string
-	// A DNS-1123 label — same rule, same reason, and the same
-	// CRD-`pattern`-plus-webhook shape as `#JetStreamStream.name` above
-	// (`"…needs.jetstream.consume[].durable"` in
-	// `schemas/crdmeta/meta.cue`): the provisioner composes this into a
-	// NATS-side durable name joined on `_` (`nats_durable_name` in
-	// `resourceclaim-provisioner::nats_accounts`), and a `_` here would
-	// let two different applications compose the identical NATS durable
-	// name — silently sharing one consumer's delivery cursor.
+	// A DNS-1123 label, unique against this application's own
+	// `streams[].name` and `deadLetter.stream` values (webhook-enforced,
+	// same as `#JetStreamStream.name` and `#JetStreamDeadLetter.stream`
+	// above): the provisioner composes NATS stream names
+	// (`nats_stream_name`) and durable names (`nats_durable_name`) in one
+	// `<app>_<name>` namespace (`resourceclaim-provisioner::nats_accounts`),
+	// and a `_` in either would let two applications compose the identical
+	// NATS name and share a cursor, while sharing a durable name with one of
+	// this application's own streams would violate the deny vector's
+	// position-pattern grants (`$JS.API.*.*.*.S`).
 	durable: string
 
 	// ── Tuning (2.28 / ADR 0065 §2.2) ───────────────────────────────
