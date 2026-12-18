@@ -61,7 +61,7 @@ use kube::runtime::controller::{Config as ControllerConfig, Controller};
 use kube::runtime::watcher;
 use kube::Client;
 use thiserror::Error;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use operator_core::{Metrics, ResourceClaim, SharedDatabase, SharedVolume};
 
@@ -386,7 +386,7 @@ pub async fn run(
         )
         .for_each(|res| async move {
             match res {
-                Ok((obj_ref, _)) => info!(claim = %obj_ref.name, "provisioned"),
+                Ok((obj_ref, _)) => debug!(claim = %obj_ref.name, "provisioned"),
                 Err(e) => warn!(error = %e, "provision failed"),
             }
         });
@@ -434,7 +434,7 @@ pub async fn run(
         )
         .for_each(|res| async move {
             match res {
-                Ok((obj_ref, _)) => info!(shared_volume = %obj_ref.name, "provisioned"),
+                Ok((obj_ref, _)) => debug!(shared_volume = %obj_ref.name, "provisioned"),
                 Err(e) => warn!(error = %e, "SharedVolume provision failed"),
             }
         });
@@ -466,7 +466,7 @@ pub async fn run(
         )
         .for_each(|res| async move {
             match res {
-                Ok((obj_ref, _)) => info!(shared_database = %obj_ref.name, "reconciled"),
+                Ok((obj_ref, _)) => debug!(shared_database = %obj_ref.name, "reconciled"),
                 Err(e) => warn!(error = %e, "SharedDatabase reconcile failed"),
             }
         });

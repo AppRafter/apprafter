@@ -30,7 +30,7 @@ use kube::{Client, Resource as _, ResourceExt};
 use rand::distr::Alphanumeric;
 use rand::Rng;
 use serde_json::{json, Value};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use operator_core::{
     ClaimStreamInventory, ResourceClaim, ResourceClaimCondition, RetainedClaim, ServiceProvider,
@@ -500,6 +500,19 @@ pub async fn reconcile(
         .reconcile_duration
         .with_label_values(&[KIND])
         .start_timer();
+    let recent_rate = ctx
+        .metrics
+        .record_reconcile_object(KIND, &ns, &name, Utc::now());
+    if recent_rate > operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN
+        && (recent_rate == operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN + 1
+            || recent_rate.is_multiple_of(20))
+    {
+        warn!(
+            %name, %ns,
+            reconciles_per_min = recent_rate,
+            "high reconcile frequency detected on ResourceClaim (provisioner)"
+        );
+    }
 
     // 1. Deletion → snapshot a RetainedClaim, THEN un-finalize (2.4f).
     let finalizers = claim.metadata.finalizers.clone().unwrap_or_default();
@@ -600,7 +613,7 @@ pub async fn reconcile(
                 );
             }
         }
-        info!(%name, %ns, "not yet Scheduled (or already ready) — waiting for scheduler");
+        debug!(%name, %ns, "not yet Scheduled (or already ready) — waiting for scheduler");
         return Ok(Action::requeue(Duration::from_secs(60)));
     }
 

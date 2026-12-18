@@ -63,7 +63,21 @@
 //! Metrics are registered into a single `Registry` that the HTTP
 //! `/metrics` handler in `apprafter-operator` encodes.
 
-use prometheus::{histogram_opts, opts, CounterVec, Encoder, HistogramVec, Registry, TextEncoder};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use prometheus::{
+    histogram_opts, opts, CounterVec, Encoder, GaugeVec, HistogramVec, Registry, TextEncoder,
+};
+
+/// Upper threshold for routine single-object reconciles in a 60s window (WI-296).
+/// Any object reconciling more frequently than this indicates a hot loop and
+/// increments `apprafter_reconcile_spin_total`.
+pub const RECONCILE_SPIN_THRESHOLD_PER_MIN: u32 = 20;
+
+const RATE_TRACKER_MAX_OBJECTS: usize = 1024;
+const RATE_WINDOW_SECS: i64 = 60;
 
 /// Upper bounds, in seconds, of `apprafter_reconcile_duration_seconds`
 /// (WI-400).
@@ -107,7 +121,12 @@ pub struct Metrics {
     pub claim_retained_total: CounterVec,
     pub migration_regate_total: CounterVec,
     pub shared_backend_reap_total: CounterVec,
+    pub reconcile_max_per_object_per_minute: GaugeVec,
+    pub reconcile_spin_total: CounterVec,
+    rate_tracker: Mutex<ReconcileObjectHistory>,
 }
+
+type ReconcileObjectHistory = HashMap<(String, String, String), VecDeque<DateTime<Utc>>>;
 
 impl Default for Metrics {
     fn default() -> Self {
@@ -228,6 +247,24 @@ impl Metrics {
         )
         .expect("CounterVec must build with a non-empty name");
 
+        let reconcile_max_per_object_per_minute = GaugeVec::new(
+            opts!(
+                "apprafter_reconcile_max_per_object_per_minute",
+                "Highest 60-second reconcile count observed for a single object, by kind"
+            ),
+            &["kind"],
+        )
+        .expect("GaugeVec must build with a non-empty name");
+
+        let reconcile_spin_total = CounterVec::new(
+            opts!(
+                "apprafter_reconcile_spin_total",
+                "Reconciles exceeding RECONCILE_SPIN_THRESHOLD_PER_MIN for one object in 60s"
+            ),
+            &["kind", "namespace"],
+        )
+        .expect("CounterVec must build with a non-empty name");
+
         registry
             .register(Box::new(reconcile_total.clone()))
             .expect("reconcile_total registers cleanly");
@@ -264,6 +301,12 @@ impl Metrics {
         registry
             .register(Box::new(shared_backend_reap_total.clone()))
             .expect("shared_backend_reap_total registers cleanly");
+        registry
+            .register(Box::new(reconcile_max_per_object_per_minute.clone()))
+            .expect("reconcile_max_per_object_per_minute registers cleanly");
+        registry
+            .register(Box::new(reconcile_spin_total.clone()))
+            .expect("reconcile_spin_total registers cleanly");
 
         Self {
             registry,
@@ -279,7 +322,76 @@ impl Metrics {
             claim_retained_total,
             migration_regate_total,
             shared_backend_reap_total,
+            reconcile_max_per_object_per_minute,
+            reconcile_spin_total,
+            rate_tracker: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Record a reconcile pass for `(kind, namespace, name)` at `now`, returning
+    /// the object's pass count within the trailing 60s window (WI-296).
+    ///
+    /// Updates `apprafter_reconcile_max_per_object_per_minute{kind}` and increments
+    /// `apprafter_reconcile_spin_total{kind, namespace}` whenever the count
+    /// exceeds [`RECONCILE_SPIN_THRESHOLD_PER_MIN`].
+    pub fn record_reconcile_object(
+        &self,
+        kind: &str,
+        namespace: &str,
+        name: &str,
+        now: DateTime<Utc>,
+    ) -> u32 {
+        let cutoff = now - ChronoDuration::seconds(RATE_WINDOW_SECS);
+        let mut guard = match self.rate_tracker.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        let key = (kind.to_string(), namespace.to_string(), name.to_string());
+        let entry = guard.entry(key).or_default();
+        while entry.front().is_some_and(|t| *t < cutoff) {
+            entry.pop_front();
+        }
+        entry.push_back(now);
+        let obj_count = entry.len() as u32;
+
+        // Prune stale buckets across all tracked objects so the map stays bounded
+        // and the per-kind gauge decays once a burst subsides.
+        guard.retain(|_, q| {
+            while q.front().is_some_and(|t| *t < cutoff) {
+                q.pop_front();
+            }
+            !q.is_empty()
+        });
+        if guard.len() > RATE_TRACKER_MAX_OBJECTS {
+            if let Some(evict_key) = guard
+                .iter()
+                .min_by_key(|(_, q)| q.back().copied())
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&evict_key);
+            }
+        }
+
+        let max_for_kind = guard
+            .iter()
+            .filter(|((k, _, _), _)| k == kind)
+            .map(|(_, q)| q.len() as u32)
+            .max()
+            .unwrap_or(0);
+        drop(guard);
+
+        self.reconcile_max_per_object_per_minute
+            .with_label_values(&[kind])
+            .set(f64::from(max_for_kind));
+
+        if obj_count > RECONCILE_SPIN_THRESHOLD_PER_MIN {
+            self.reconcile_spin_total
+                .with_label_values(&[kind, namespace])
+                .inc();
+        }
+
+        obj_count
     }
 
     /// Encode the registered metrics in Prometheus text format.
@@ -337,6 +449,12 @@ mod tests {
         m.shared_backend_reap_total
             .with_label_values(&["dragonfly-ephemeral", "reaped"])
             .inc();
+        m.reconcile_max_per_object_per_minute
+            .with_label_values(&["Application"])
+            .set(1.0);
+        m.reconcile_spin_total
+            .with_label_values(&["Application", "default"])
+            .inc();
         let body = String::from_utf8(m.encode()).unwrap();
         assert!(body.contains("apprafter_reconcile_total"), "{body}");
         assert!(
@@ -358,6 +476,77 @@ mod tests {
         assert!(
             body.contains("apprafter_shared_backend_reap_total"),
             "{body}"
+        );
+        assert!(
+            body.contains("apprafter_reconcile_max_per_object_per_minute"),
+            "{body}"
+        );
+        assert!(body.contains("apprafter_reconcile_spin_total"), "{body}");
+    }
+
+    #[test]
+    fn record_reconcile_object_stays_quiet_under_threshold_and_trips_on_spin() {
+        let m = Metrics::new();
+        let t0 = Utc::now();
+
+        for i in 0..3 {
+            let count = m.record_reconcile_object(
+                "Application",
+                "demo",
+                "web",
+                t0 + ChronoDuration::seconds(i * 15),
+            );
+            assert_eq!(count, (i + 1) as u32);
+        }
+        assert_eq!(
+            m.reconcile_spin_total
+                .with_label_values(&["Application", "demo"])
+                .get(),
+            0.0
+        );
+        assert_eq!(
+            m.reconcile_max_per_object_per_minute
+                .with_label_values(&["Application"])
+                .get(),
+            3.0
+        );
+
+        let mut last = 0;
+        for i in 0..25 {
+            last = m.record_reconcile_object(
+                "SourceCredential",
+                "apprafter-system",
+                "acme",
+                t0 + ChronoDuration::milliseconds(i * 200),
+            );
+        }
+        assert_eq!(last, 25);
+        assert!(
+            m.reconcile_spin_total
+                .with_label_values(&["SourceCredential", "apprafter-system"])
+                .get()
+                >= 1.0
+        );
+        assert_eq!(
+            m.reconcile_max_per_object_per_minute
+                .with_label_values(&["SourceCredential"])
+                .get(),
+            25.0
+        );
+
+        // Once 61 seconds elapse, prior burst entries age out of the 60s window.
+        let later = m.record_reconcile_object(
+            "SourceCredential",
+            "apprafter-system",
+            "acme",
+            t0 + ChronoDuration::seconds(66),
+        );
+        assert_eq!(later, 1);
+        assert_eq!(
+            m.reconcile_max_per_object_per_minute
+                .with_label_values(&["SourceCredential"])
+                .get(),
+            1.0
         );
     }
 

@@ -55,7 +55,7 @@ use kube::runtime::controller::Action;
 use kube::runtime::reflector::{ObjectRef, Store};
 use kube::{Client, Resource as _, ResourceExt};
 use serde_json::{json, Value};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use operator_core::matching::{select_provider, Candidate};
 use operator_core::{
@@ -486,6 +486,20 @@ pub async fn reconcile_shared_database(
         .reconcile_duration
         .with_label_values(&[KIND])
         .start_timer();
+    let recent_rate = ctx
+        .metrics
+        .record_reconcile_object(KIND, &ns, &name, Utc::now());
+    if recent_rate > operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN
+        && (recent_rate == operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN + 1
+            || recent_rate.is_multiple_of(20))
+    {
+        warn!(
+            %name, %ns,
+            reconciles_per_min = recent_rate,
+            "high reconcile frequency detected on SharedDatabase"
+        );
+    }
+    debug!(%name, %ns, "reconciling SharedDatabase");
 
     let prior: Vec<SharedDatabaseCondition> = sd
         .status

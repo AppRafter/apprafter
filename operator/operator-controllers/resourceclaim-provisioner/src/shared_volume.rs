@@ -31,7 +31,7 @@ use kube::runtime::reflector::{ObjectRef, Store};
 use kube::{Client, Resource, ResourceExt};
 use operator_core::events::ObjectRecorder;
 use serde_json::{json, Value};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use operator_core::matching::{select_provider, Candidate};
 use operator_core::{
@@ -543,6 +543,20 @@ pub async fn reconcile_shared_volume(
         .reconcile_duration
         .with_label_values(&[KIND])
         .start_timer();
+    let recent_rate = ctx
+        .metrics
+        .record_reconcile_object(KIND, &ns, &name, Utc::now());
+    if recent_rate > operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN
+        && (recent_rate == operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN + 1
+            || recent_rate.is_multiple_of(20))
+    {
+        warn!(
+            %name, %ns,
+            reconciles_per_min = recent_rate,
+            "high reconcile frequency detected on SharedVolume"
+        );
+    }
+    debug!(%name, %ns, "reconciling SharedVolume");
     let pvc_name = sv_pvc_name(&ns, &name);
 
     // 1. Deletion → delete the backing PVC, then un-finalize.

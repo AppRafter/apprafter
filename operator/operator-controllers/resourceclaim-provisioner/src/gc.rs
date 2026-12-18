@@ -57,7 +57,7 @@ use kube::runtime::controller::{Action, Controller};
 use kube::runtime::watcher;
 use kube::{Client, Resource as _, ResourceExt};
 use serde_json::{json, Value};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use operator_core::{Metrics, ResourceClaim, RetainedClaim};
 
@@ -199,7 +199,7 @@ pub async fn run(
         .run(reconcile_with_deadline, error_policy, ctx)
         .for_each(|res| async move {
             match res {
-                Ok((obj_ref, _)) => info!(retained = %obj_ref.name, "gc reconciled"),
+                Ok((obj_ref, _)) => debug!(retained = %obj_ref.name, "gc reconciled"),
                 Err(e) => warn!(error = %e, "gc reconcile failed"),
             }
         })
@@ -217,6 +217,19 @@ pub async fn reconcile(
     let now = Utc::now();
     let rc_name = rc.name_any();
     let rc_ns = rc.namespace().unwrap_or_default();
+    let recent_rate = ctx
+        .metrics
+        .record_reconcile_object(KIND, &rc_ns, &rc_name, now);
+    if recent_rate > operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN
+        && (recent_rate == operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN + 1
+            || recent_rate.is_multiple_of(20))
+    {
+        warn!(
+            retained = %rc_name, ns = %rc_ns,
+            reconciles_per_min = recent_rate,
+            "high reconcile frequency detected on RetainedClaim"
+        );
+    }
 
     // Parse retainUntil. A malformed value is a corrupt snapshot — log
     // and requeue rather than panic (the snapshot is operator-written
@@ -236,7 +249,7 @@ pub async fn reconcile(
     // Not yet expired → requeue for the remaining grace (floored).
     if !grace::should_gc(retain_until, now) {
         let remaining = clamp_requeue(grace::remaining_grace(retain_until, now));
-        info!(
+        debug!(
             retained = %rc_name, retain_until = %rc.spec.retain_until,
             requeue_secs = remaining.as_secs(),
             "RetainedClaim grace not yet elapsed — requeueing"
