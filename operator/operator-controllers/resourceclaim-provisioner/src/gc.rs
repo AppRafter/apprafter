@@ -899,7 +899,7 @@ async fn gc_drop_nats(
                 .pointer("/ceilingBytes")
                 .and_then(Value::as_u64)
                 .unwrap_or(u64::MAX);
-            reconcile_accounts_secret(ctx, &nats_ns, ceiling_bytes, &size_bytes).await?;
+            let _ = reconcile_accounts_secret(ctx, &nats_ns, ceiling_bytes, &size_bytes).await?;
         }
     }
 

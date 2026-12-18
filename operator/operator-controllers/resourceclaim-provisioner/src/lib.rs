@@ -75,6 +75,8 @@ mod dragonfly_alloc_tests;
 mod fake_apiserver;
 pub mod gc;
 pub mod grace;
+#[cfg(test)]
+mod jetstream_update_tests;
 pub mod nats;
 pub mod nats_accounts;
 pub mod nats_client;
@@ -166,6 +168,18 @@ pub const JETSTREAM_FIELD_MANAGER: &str = "resourceclaim-provisioner-jetstream";
 /// delete it only logs (role/DB retained for 2.4f) and self-removes.
 pub(crate) const PROVISIONER_FINALIZER: &str = "apprafter.io/resourceclaim-provisioner";
 
+/// Single-shot restart guard for the upstream nats-server SIGHUP
+/// removed-account memory leak workaround
+/// (<https://github.com/nats-io/nats-server/issues/5459>,
+/// `scripts/upstream-pins.json#image-nats`). Prevents restarting `nats-0`
+/// more than once for the same rendered `accounts.conf` or faster than the
+/// cooldown window.
+#[derive(Default)]
+pub(crate) struct NatsRestartGuard {
+    pub(crate) last_accounts_conf: Option<String>,
+    pub(crate) last_restart_at: Option<tokio::time::Instant>,
+}
+
 /// Per-controller reconcile context.
 pub struct Context {
     pub client: Client,
@@ -247,6 +261,7 @@ pub struct Context {
     /// sent.
     pub(crate) sv_unsettled:
         std::sync::Mutex<std::collections::HashMap<(String, String), tokio::time::Instant>>,
+    pub(crate) nats_restart_guard: std::sync::Mutex<NatsRestartGuard>,
 }
 
 impl Context {
@@ -277,6 +292,7 @@ impl Context {
             acl_dirty,
             dbnum_alloc: tokio::sync::Mutex::new(()),
             sv_unsettled: std::sync::Mutex::new(std::collections::HashMap::new()),
+            nats_restart_guard: std::sync::Mutex::new(NatsRestartGuard::default()),
         }
     }
 }

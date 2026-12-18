@@ -2714,11 +2714,148 @@ part3_check_22() {
 if part3_check_22; then record_part3 22 "unchanged redeploy of multi-producer JetStream topology (2 producers + 1 consumer) creates 0 MigrationPlans over 180s" 0
 else record_part3 22 "unchanged redeploy of multi-producer JetStream topology must not trigger any MigrationPlan across 180s" 1; fi
 
+# 23. Ready JetStream ResourceClaim converges idempotently when streams/consume
+#     are added to spec.jetstream without resetting existing streams or data (WI-822).
+redeploy_p1_updated_yaml() {
+    cat <<YAML
+apiVersion: apprafter.io/v1alpha1
+kind: Application
+metadata:
+  name: redeploy-p1
+  namespace: ${REDEPLOY_NS}
+  labels:
+    apprafter.io/managed-by: apprafter
+spec:
+  environment: prod
+  base:
+    image: nginxdemos/hello:plain-text
+    replicas: 1
+    expose:
+      port: 80
+    needs:
+      jetstream:
+        size: nano
+        selector:
+          tier: integrated
+        streams:
+          - name: events
+            subjects: ["redeploy-p1.events.>"]
+            maxBytes: "16Mi"
+          - name: exports
+            subjects: ["redeploy-p1.exports.>"]
+            maxBytes: "16Mi"
+        consume:
+          - stream: exports
+            durable: export-worker
+  environments:
+    prod:
+      replicas: 1
+YAML
+}
+part3_check_23() {
+    local gen_before deadline gen_after obs_gen ready_now
+    local p1_srv p1_usr p1_pwd p1_inb m_usr m_pwd
+    local pre_pub pre_msgs post_msgs exp_info con_info exp_pub exp_msg declared_json accounts_after
+
+    wait_jsonpath "$CLAIM_RES" "$REDEPLOY_NS" redeploy-p1-jetstream '{.status.ready}' true 120 || return 1
+    gen_before=$(jp "$CLAIM_RES" "$REDEPLOY_NS" redeploy-p1-jetstream '{.metadata.generation}')
+    if ! wait_jsonpath "$CLAIM_RES" "$REDEPLOY_NS" redeploy-p1-jetstream '{.status.observedGeneration}' "$gen_before" 120; then
+        printf '    ERROR: redeploy-p1-jetstream did not stamp initial observedGeneration=%s\n' "$gen_before" >&2
+        return 1
+    fi
+
+    p1_srv="$(secret_val "$REDEPLOY_NS" redeploy-p1-jetstream-conn host):$(secret_val "$REDEPLOY_NS" redeploy-p1-jetstream-conn port)"
+    p1_usr=$(secret_val "$REDEPLOY_NS" redeploy-p1-jetstream-conn user)
+    p1_pwd=$(secret_val "$REDEPLOY_NS" redeploy-p1-jetstream-conn pass)
+    p1_inb=$(secret_val "$REDEPLOY_NS" redeploy-p1-jetstream-conn inboxPrefix)
+    m_usr="mgr_${REDEPLOY_NS}"
+    m_pwd=$(secret_val "$NATS_NS" "nats-mgr-${REDEPLOY_NS}" password)
+
+    pre_pub=$(nats_run --server "$p1_srv" --user "$p1_usr" --password "$p1_pwd" --inbox-prefix "$p1_inb" \
+        pub "redeploy-p1.events.probe" "pre-update-probe" 2>&1) || {
+        printf '    ERROR: pre-update publish failed: %s\n' "$pre_pub" >&2
+        return 1
+    }
+    pre_msgs=$(nats_run --server "$p1_srv" --user "$m_usr" --password "$m_pwd" \
+        stream info "redeploy-p1_events" --json | jq -r '.state.messages // 0')
+    assert_eq "redeploy-p1_events pre-update messages" "$pre_msgs" "1" || return 1
+
+    printf '  updating Ready Application redeploy-p1 (+stream exports, +consume export-worker) ...\n'
+    redeploy_p1_updated_yaml | kubectl apply -f - >/dev/null || return 1
+
+    deadline=$(( $(date +%s) + 180 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        gen_after=$(jp "$CLAIM_RES" "$REDEPLOY_NS" redeploy-p1-jetstream '{.metadata.generation}')
+        obs_gen=$(jp "$CLAIM_RES" "$REDEPLOY_NS" redeploy-p1-jetstream '{.status.observedGeneration}')
+        ready_now=$(jp "$CLAIM_RES" "$REDEPLOY_NS" redeploy-p1-jetstream '{.status.ready}')
+        if [ -n "$gen_after" ] && [ "$gen_after" -gt "$gen_before" ] && [ "$obs_gen" = "$gen_after" ] && [ "$ready_now" = "true" ]; then
+            break
+        fi
+        sleep 5
+    done
+    gen_after=$(jp "$CLAIM_RES" "$REDEPLOY_NS" redeploy-p1-jetstream '{.metadata.generation}')
+    obs_gen=$(jp "$CLAIM_RES" "$REDEPLOY_NS" redeploy-p1-jetstream '{.status.observedGeneration}')
+    ready_now=$(jp "$CLAIM_RES" "$REDEPLOY_NS" redeploy-p1-jetstream '{.status.ready}')
+    if [ -z "$gen_after" ] || [ "$gen_after" -le "$gen_before" ] || [ "$obs_gen" != "$gen_after" ] || [ "$ready_now" != "true" ]; then
+        printf '    ERROR: redeploy-p1-jetstream failed to converge (gen %s->%s, observedGeneration=%s, ready=%s)\n' \
+            "$gen_before" "$gen_after" "$obs_gen" "$ready_now" >&2
+        kubectl -n "$REDEPLOY_NS" get "$CLAIM_RES" redeploy-p1-jetstream -o yaml >&2 || true
+        return 1
+    fi
+
+    exp_info=$(nats_run --server "$p1_srv" --user "$m_usr" --password "$m_pwd" \
+        stream info "redeploy-p1_exports" --json 2>&1) || {
+        printf '    ERROR: stream redeploy-p1_exports missing after Ready update: %s\n' "$exp_info" >&2
+        return 1
+    }
+    con_info=$(nats_run --server "$p1_srv" --user "$m_usr" --password "$m_pwd" \
+        consumer info "redeploy-p1_exports" "redeploy-p1_export-worker" --json 2>&1) || {
+        printf '    ERROR: consumer redeploy-p1_export-worker missing after Ready update: %s\n' "$con_info" >&2
+        return 1
+    }
+
+    exp_pub=$(nats_run --server "$p1_srv" --user "$p1_usr" --password "$p1_pwd" --inbox-prefix "$p1_inb" \
+        pub "redeploy-p1.exports.item" "post-update-ok" 2>&1) || {
+        printf '    ERROR: post-update publish using existing secret failed: %s\n' "$exp_pub" >&2
+        return 1
+    }
+    assert_contains "post-update exports publish" "$exp_pub" "Published" || return 1
+    exp_msg=$(nats_run --server "$p1_srv" --user "$p1_usr" --password "$p1_pwd" --inbox-prefix "$p1_inb" \
+        consumer next "redeploy-p1_exports" "redeploy-p1_export-worker" --count 1 --raw 2>&1) || {
+        printf '    ERROR: post-update consume via new durable failed: %s\n' "$exp_msg" >&2
+        return 1
+    }
+    assert_eq "post-update consumed payload" "$exp_msg" "post-update-ok" || return 1
+
+    post_msgs=$(nats_run --server "$p1_srv" --user "$m_usr" --password "$m_pwd" \
+        stream info "redeploy-p1_events" --json | jq -r '.state.messages // 0')
+    assert_eq "original redeploy-p1_events messages preserved" "$post_msgs" "1" || return 1
+
+    accounts_after=$(secret_val "$NATS_NS" "$ACCOUNTS_SECRET" 'accounts\.conf')
+    assert_contains "nats-accounts carries updated redeploy-p1_exports entry" "$accounts_after" "redeploy-p1_exports" || return 1
+
+    deadline=$(( $(date +%s) + 60 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        declared_json=$(jp "$CLAIM_RES" "$REDEPLOY_NS" redeploy-p1-jetstream '{.status.streams.declared}')
+        case "$declared_json" in
+            *redeploy-p1_exports*) break ;;
+        esac
+        sleep 3
+    done
+    declared_json=$(jp "$CLAIM_RES" "$REDEPLOY_NS" redeploy-p1-jetstream '{.status.streams.declared}')
+    assert_contains "status.streams.declared carries events" "$declared_json" "redeploy-p1_events" || return 1
+    assert_contains "status.streams.declared carries exports" "$declared_json" "redeploy-p1_exports" || return 1
+    printf '  ok: Ready JetStream claim updated gen %s->%s, created exports+export-worker with working ACLs, preserved events msgs=%s\n' \
+        "$gen_before" "$gen_after" "$post_msgs"
+}
+if part3_check_23; then record_part3 23 "Ready JetStream claim converges declaratively on stream+consume addition without losing existing data" 0
+else record_part3 23 "Ready JetStream claim must apply streams/consume additions idempotently without losing existing streams" 1; fi
+
 phase "Part 3 acceptance criteria summary"
 if [ "$PART3_FAILED" -gt 0 ]; then
-    printf '  %d of 22 acceptance criteria are RED. All Part 3 + 2.5 + 2.28 + stabilization criteria have landed, so each failure is a real defect — not an expected gap.\n' "$PART3_FAILED"
+    printf '  %d of 23 acceptance criteria are RED. All Part 3 + 2.5 + 2.28 + stabilization criteria have landed, so each failure is a real defect — not an expected gap.\n' "$PART3_FAILED"
 else
-    printf '  ok: all 22 acceptance criteria are GREEN.\n'
+    printf '  ok: all 23 acceptance criteria are GREEN.\n'
 fi
 
 # ===============================================================
@@ -2742,8 +2879,8 @@ printf '  ok: no "forbidden" anywhere in the operator log across the whole walk\
 # ===============================================================
 
 if [ "$PART3_FAILED" -gt 0 ]; then
-    phase "needs-jetstream-walk: part 2 GREEN, acceptance RED (${PART3_FAILED}/22) (elapsed $(elapsed))"
-    printf 'FINAL: ACCEPTANCE-RED (%d/22) — every part-2 capability above stayed green; see the summary above for which of the twenty-two criteria are unmet and why.\n' \
+    phase "needs-jetstream-walk: part 2 GREEN, acceptance RED (${PART3_FAILED}/23) (elapsed $(elapsed))"
+    printf 'FINAL: ACCEPTANCE-RED (%d/23) — every part-2 capability above stayed green; see the summary above for which of the twenty-three criteria are unmet and why.\n' \
         "$PART3_FAILED"
     exit 1
 fi

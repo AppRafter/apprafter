@@ -446,6 +446,25 @@
       "note": "Both copies are on the same minor since 2026-09-22 (the CMP sidecar was on 3.20 and the backup runner on 3.21 until then). The backup runner's tag also CHOOSES its restic: see the `restic` entry, whose build-time assertion fails when a bump here would move the restic minor."
     },
     {
+      "id": "image-nats",
+      "class": "container-base-image",
+      "title": "nats-server (JetStream backend)",
+      "read": {
+        "kind": "regex",
+        "sources": [
+          { "files": "platform-stack/cue/component_nats.cue", "pattern": "(?m)^\\t\\t\\t\\ttag:\\s*\"([^\"]+)\"" },
+          { "files": "operator/operator-controllers/resourceclaim-provisioner/src/nats_client.rs", "pattern": "const PINNED_NATS_IMAGE: &str = \"nats:([^\"]+)\";" }
+        ]
+      },
+      "upstream": { "kind": "docker-hub", "repository": "library/nats", "tagPattern": "^2\\.\\d+\\.\\d+-alpine$" },
+      "compare": "numeric",
+      "gate": null,
+      "gateGap": "Moving nats-server requires re-running ADR 0061 security/ack-form measurements and the reverse-canary test (`removed_account_still_leaks_jetstream_memory_across_sighup_reverse_canary`) with podman, plus `e2e/needs-jetstream-walk.sh` on kind.",
+      "held": true,
+      "heldReason": "Upstream SIGHUP reload bug (related issue: https://github.com/nats-io/nats-server/issues/5459): removing an account from accounts.conf and sending SIGHUP (including via empty accounts: {} or jetstream: disabled, and even after $JS.API.ACCOUNT.PURGE) does NOT reclaim its reserved max_mem in the 192Mi pool until process restart, causing error 10028 and NoAccountJetstream for newly added accounts. Reproduced 2026-12-18 on 2.14.3-alpine, 2.14.11-alpine, and 2.15.4-alpine. Mitigated by a rate-limited single-shot pod/nats-0 delete workaround in operator/operator-controllers/resourceclaim-provisioner/src/reconcile.rs (`try_restart_nats_pod_for_memory_reclaim`) with a narrow Role/RoleBinding (`-nats-reclaim` in nats-system, rbac.yaml). Guarded by the reverse-canary test `removed_account_still_leaks_jetstream_memory_across_sighup_reverse_canary` (override APPRAFTER_NATS_CANARY_IMAGE to probe a newer tag); remove the workaround, Role/RoleBinding, canary, and hold once it fails (i.e. upstream reclaims memory on SIGHUP).",
+      "note": "Pinned independently of the nats Helm chart version (2.14.6) per ADR 0061. Moving this pin also requires re-checking the deny vector and v2 ack/flow-control metadata."
+    },
+    {
       "id": "restic",
       "class": "container-package",
       "title": "restic minor (backup runner image)",
