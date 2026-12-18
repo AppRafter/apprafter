@@ -122,6 +122,7 @@ $HZ verify "$HCLOUD_TOKEN" || { printf 'ERROR: test project is NOT empty at star
 phase "Leg 2: no server type → ServerTypeNotSelected, ZERO resources created"
 # A target with NO --server-type. `apply` must fail on the create pre-flight
 # BEFORE any SSH-key/network/firewall/server is created.
+# check-e2e-server-type: allow-missing
 apprafter target add "$CLUSTER" \
     --provider hetzner-cloud --token "$HCLOUD_TOKEN" \
     --tier solo --region "$REGION" --ssh-key "$SSH_PUB" \
