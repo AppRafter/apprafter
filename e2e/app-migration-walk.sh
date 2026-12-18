@@ -143,9 +143,18 @@ KUBECONFIG_FILE="${TMPDIR_WORK}/kubeconfig"
 # failure $KUBECONFIG still points at the ambient cluster, and an e2e must
 # never touch a non-test cluster.
 K3D_CREATED=0
+ARGO_PF_PID=""
+ARGO_GIT_DAEMON_PID=""
 
 cleanup() {
     local exit_code=$?
+
+    if [ -n "${ARGO_PF_PID:-}" ] && kill -0 "$ARGO_PF_PID" 2>/dev/null; then
+        kill "$ARGO_PF_PID" 2>/dev/null || true
+    fi
+    if [ -n "${ARGO_GIT_DAEMON_PID:-}" ] && kill -0 "$ARGO_GIT_DAEMON_PID" 2>/dev/null; then
+        kill "$ARGO_GIT_DAEMON_PID" 2>/dev/null || true
+    fi
 
     if [ "$exit_code" -ne 0 ]; then
         printf '\nFAILED: app-migration-walk FAILED at %s (exit %d)\n' \
@@ -181,11 +190,21 @@ seed_apprafter_state() {
     local kubeconfig_content="$1"
 
     mkdir -p "${APPRAFTER_CONFIG_DIR}"
+    mkdir -p "${APPRAFTER_CONFIG_DIR}/targets/k3d"
     mkdir -p "${APPRAFTER_CONFIG_DIR}/state/k3d/.apprafter"
+    chmod 700 "${APPRAFTER_CONFIG_DIR}" "${APPRAFTER_CONFIG_DIR}/targets" "${APPRAFTER_CONFIG_DIR}/targets/k3d" \
+        "${APPRAFTER_CONFIG_DIR}/state" "${APPRAFTER_CONFIG_DIR}/state/k3d" "${APPRAFTER_CONFIG_DIR}/state/k3d/.apprafter"
 
     cat >"${APPRAFTER_CONFIG_DIR}/config.yaml" <<'YAML'
 active_target: k3d
 version: 1
+YAML
+
+    cat >"${APPRAFTER_CONFIG_DIR}/targets/k3d/config.yaml" <<'YAML'
+provider: hetzner-cloud
+region: nbg1
+default_tier: solo
+cluster_name: k3d-local
 YAML
 
     local kc_escaped
@@ -1846,6 +1865,414 @@ assert_eq "P-SEC-9 spec.risks.classification (primary)" "$sec9_primary" "securit
 printf 'ok: public host swap co-fires #3+#11, surfaces security-boundary (F-3)\n'
 
 # ===============================================================
+# P-ARGO-APPROVE (WI-294): Argo CD Application badge + UI HTTP API
+#   action approve-migration + ADR 0052 controller denial.
+# ===============================================================
+
+phase "P-ARGO-APPROVE: Argo CD bundle badge + HTTP resource action approve-migration + ADR 0052 guard"
+
+# Load branch Argo CD health + action Lua scripts into argocd-cm, keeping
+# argocd auto-sync paused so Argo does not revert the branch customizations.
+kubectl -n argocd patch applications.argoproj.io argocd --type=merge \
+    -p '{"spec":{"syncPolicy":{"automated":null}}}' >/dev/null 2>&1 || true
+
+_cue_bin="${REPO_ROOT}/scripts/cue"
+_argo_cm_json="$("$_cue_bin" export "${REPO_ROOT}/platform-stack/cue/..." -e '_components.argocd.values.configs.cm' --out json)"
+kubectl -n argocd get configmap argocd-cm -o json \
+    | jq --argjson branch "$_argo_cm_json" '
+        .data["resource.customizations.health.apprafter.io_Application"] = $branch["resource.customizations.health.apprafter.io_Application"] |
+        .data["resource.customizations.actions.apprafter.io_Application"] = $branch["resource.customizations.actions.apprafter.io_Application"] |
+        .data["resource.customizations.actions.apprafter.io_MigrationPlan"] = $branch["resource.customizations.actions.apprafter.io_MigrationPlan"]
+    ' | kubectl apply -f - >/dev/null
+kubectl -n argocd rollout restart deploy/argocd-server >/dev/null
+_argo_ctrl_sts=$(kubectl -n argocd get statefulset -o name | grep -i 'application-controller' | head -1)
+[ -n "$_argo_ctrl_sts" ] || { printf 'FAILED: Argo CD application-controller StatefulSet not found\n' >&2; exit 1; }
+kubectl -n argocd rollout restart "$_argo_ctrl_sts" >/dev/null
+kubectl -n argocd rollout status deploy/argocd-server --timeout=180s
+kubectl -n argocd rollout status deploy/argocd-repo-server --timeout=240s
+kubectl -n argocd rollout status "$_argo_ctrl_sts" --timeout=180s
+
+# Clean sec-walk apps first so only steady apps + mig-argo run below.
+kubectl -n "$SEC_NS" delete "$APP_RES" --all --wait=true >/dev/null 2>&1 || true
+
+ARGO_GIT_PORT="${ARGO_GIT_PORT:-19419}"
+ARGO_REPOS_DIR="${TMPDIR_WORK}/argo-repos"
+ARGO_REPO_DIR="${ARGO_REPOS_DIR}/mig-argo-repo"
+mkdir -p "$ARGO_REPO_DIR"
+ARGO_APP_NAME="mig-argo"
+ARGO_BUNDLE_NAME="mig-argo-bundle"
+
+cat >"${ARGO_REPO_DIR}/app.yaml" <<YAML
+apiVersion: apprafter.io/v1alpha1
+kind: Application
+metadata:
+  name: ${ARGO_APP_NAME}
+  namespace: ${APP_NS}
+  labels:
+    apprafter.io/managed-by: apprafter
+spec:
+  base:
+    image: ${APP_IMAGE}
+    imagePolicy:
+      resolve: "off"
+    replicas: 1
+    expose:
+      port: 80
+YAML
+
+(
+    cd "$ARGO_REPO_DIR"
+    git init -b main >/dev/null
+    git config user.email "e2e@apprafter.io"
+    git config user.name "AppRafter E2E"
+    git add app.yaml
+    git commit -m "feat: initial mig-argo manifest" >/dev/null
+)
+touch "${ARGO_REPO_DIR}/.git/git-daemon-export-ok"
+pkill -f "git[ -]daemon.*${ARGO_GIT_PORT}" 2>/dev/null || true
+git daemon \
+    --reuseaddr \
+    --listen=0.0.0.0 \
+    --base-path="${ARGO_REPOS_DIR}" \
+    --export-all \
+    --port="${ARGO_GIT_PORT}" \
+    --detach \
+    "${ARGO_REPOS_DIR}"
+ARGO_GIT_DAEMON_PID=$(pgrep -f "git[ -]daemon.*${ARGO_GIT_PORT}" | head -1 || true)
+
+if [ "$(cluster_runtime)" = "kind" ]; then
+    ARGO_GIT_URL="git://$(detect_host_gateway_ip):${ARGO_GIT_PORT}/mig-argo-repo"
+else
+    ARGO_GIT_URL="git://host.k3d.internal:${ARGO_GIT_PORT}/mig-argo-repo"
+fi
+
+kubectl -n argocd apply -f - <<YAML
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: ${ARGO_BUNDLE_NAME}
+  namespace: argocd
+  labels:
+    apprafter.io/managed-by: apprafter
+    apprafter.io/application: ${ARGO_APP_NAME}
+spec:
+  project: apps
+  source:
+    repoURL: ${ARGO_GIT_URL}
+    targetRevision: main
+    path: .
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: ${APP_NS}
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+YAML
+
+wait_jsonpath applications.argoproj.io argocd "$ARGO_BUNDLE_NAME" '{.status.sync.status}' Synced 240
+wait_jsonpath "$APP_RES" "$APP_NS" "$ARGO_APP_NAME" '{.status.lastAppliedSpec.base.image}' "$APP_IMAGE" 180
+wait_jsonpath "$APP_RES" "$APP_NS" "$ARGO_APP_NAME" '{.status.phase}' Ready 120
+
+# Destructive edit in Git: scale-to-zero (replicas 1 -> 0).
+cat >"${ARGO_REPO_DIR}/app.yaml" <<YAML
+apiVersion: apprafter.io/v1alpha1
+kind: Application
+metadata:
+  name: ${ARGO_APP_NAME}
+  namespace: ${APP_NS}
+  labels:
+    apprafter.io/managed-by: apprafter
+spec:
+  base:
+    image: ${APP_IMAGE}
+    imagePolicy:
+      resolve: "off"
+    replicas: 0
+    expose:
+      port: 80
+YAML
+(
+    cd "$ARGO_REPO_DIR"
+    git add app.yaml
+    git commit -m "feat: scale mig-argo to zero" >/dev/null
+)
+kubectl -n argocd annotate application.argoproj.io "$ARGO_BUNDLE_NAME" \
+    argocd.argoproj.io/refresh=hard --overwrite >/dev/null
+
+wait_jsonpath "$APP_RES" "$APP_NS" "$ARGO_APP_NAME" '{.status.phase}' AwaitingMigrationApproval 180
+ARGO_PLAN="$(wait_plan_appears "$ARGO_APP_NAME" 120)"
+wait_jsonpath "$APP_RES" "$APP_NS" "$ARGO_APP_NAME" '{.status.pendingMigration.plan}' "$ARGO_PLAN" 60
+
+# Port-forward Argo CD API server and call the real HTTP API (never kubectl patch).
+ARGO_PF_PORT="${ARGO_PF_PORT:-18443}"
+kubectl -n argocd port-forward svc/argocd-server "${ARGO_PF_PORT}:443" >/dev/null 2>&1 &
+ARGO_PF_PID=$!
+ARGO_API_BASE="https://127.0.0.1:${ARGO_PF_PORT}"
+
+ARGO_ADMIN_PASS=$(kubectl -n argocd get secret argocd-initial-admin-secret \
+    -o jsonpath='{.data.password}' | base64 -d)
+ARGO_JWT=""
+for _ in $(seq 1 30); do
+    ARGO_JWT=$(curl -skf -X POST "${ARGO_API_BASE}/api/v1/session" \
+        -H "Content-Type: application/json" \
+        -d "{\"username\":\"admin\",\"password\":\"${ARGO_ADMIN_PASS}\"}" 2>/dev/null \
+        | jq -r '.token // empty' 2>/dev/null || true)
+    [ -n "$ARGO_JWT" ] && break
+    sleep 2
+done
+[ -n "$ARGO_JWT" ] || { printf 'FAILED: could not obtain Argo CD API session token\n' >&2; exit 1; }
+
+# Wait until Argo CD's live cache reflects Degraded + pendingMigration badge.
+_argo_health_msg=""
+for _ in $(seq 1 30); do
+    _tree=$(curl -skf -H "Authorization: Bearer ${ARGO_JWT}" \
+        "${ARGO_API_BASE}/api/v1/applications/${ARGO_BUNDLE_NAME}/resource-tree" 2>/dev/null || true)
+    _node=$(printf '%s' "$_tree" | jq -c --arg n "$ARGO_APP_NAME" \
+        '.nodes[]? | select(.group=="apprafter.io" and .kind=="Application" and .name==$n)' 2>/dev/null | head -n 1 || true)
+    _hs=$(printf '%s' "$_node" | jq -r '.health.status // empty' 2>/dev/null || true)
+    _argo_health_msg=$(printf '%s' "$_node" | jq -r '.health.message // empty' 2>/dev/null || true)
+    if [ "$_hs" = "Degraded" ] && [[ "$_argo_health_msg" == *"$ARGO_PLAN"* ]] && [[ "$_argo_health_msg" == *"apprafter migration approve ${ARGO_PLAN}"* ]]; then
+        break
+    fi
+    sleep 4
+done
+printf '  Argo CD Application node health: status=%q message=%q\n' "${_hs:-<none>}" "${_argo_health_msg:-<none>}"
+assert_eq "Argo CD Application node health status" "${_hs:-}" "Degraded"
+[[ "$_argo_health_msg" == *"$ARGO_PLAN"* ]] || {
+    printf 'FAILED: Argo CD health message does not name pending plan %s: %s\n' "$ARGO_PLAN" "$_argo_health_msg" >&2
+    exit 1
+}
+[[ "$_argo_health_msg" == *"apprafter migration approve ${ARGO_PLAN}"* ]] || {
+    printf 'FAILED: Argo CD health message missing CLI command hint for %s: %s\n' "$ARGO_PLAN" "$_argo_health_msg" >&2
+    exit 1
+}
+
+_mp_tree_nodes=$(printf '%s' "$_tree" | jq -c '[.nodes[]? | select(.kind=="MigrationPlan") | .name]' 2>/dev/null || true)
+printf '  observed MigrationPlan nodes in resource-tree: %s\n' "${_mp_tree_nodes:-[]}"
+
+_actions_json=$(curl -skf -H "Authorization: Bearer ${ARGO_JWT}" \
+    "${ARGO_API_BASE}/api/v1/applications/${ARGO_BUNDLE_NAME}/resource/actions?namespace=${APP_NS}&resourceName=${ARGO_APP_NAME}&version=v1alpha1&group=apprafter.io&kind=Application")
+_action_disabled=$(printf '%s' "$_actions_json" | jq -r '.actions[]? | select(.name=="approve-migration") | (.disabled // false)')
+printf '  Argo CD approve-migration action discovery: disabled=%q (%s)\n' "${_action_disabled:-<missing>}" "$_actions_json"
+assert_eq "approve-migration action enabled" "$_action_disabled" "false"
+
+_act_code=$(curl -sk -o "${TMPDIR_WORK}/argo-action-resp.txt" -w '%{http_code}' \
+    -X POST "${ARGO_API_BASE}/api/v1/applications/${ARGO_BUNDLE_NAME}/resource/actions?namespace=${APP_NS}&resourceName=${ARGO_APP_NAME}&version=v1alpha1&group=apprafter.io&kind=Application" \
+    -H "Authorization: Bearer ${ARGO_JWT}" \
+    -H "Content-Type: application/json" \
+    -d '"approve-migration"')
+[ "$_act_code" = "200" ] || {
+    printf 'FAILED: Argo CD POST resource/actions approve-migration returned HTTP %s: %s\n' \
+        "$_act_code" "$(cat "${TMPDIR_WORK}/argo-action-resp.txt" 2>/dev/null)" >&2
+    exit 1
+}
+printf '  ok: invoked Argo CD HTTP POST resource/actions approve-migration (HTTP 200)\n'
+
+wait_gone "$PLAN_RES" "$APP_NS" "$ARGO_PLAN" 180
+wait_non_paused "$ARGO_APP_NAME" 180
+wait_jsonpath "$APP_RES" "$APP_NS" "$ARGO_APP_NAME" '{.status.phase}' Ready 120
+wait_jsonpath deployment "$APP_NS" "$ARGO_APP_NAME" '{.spec.replicas}' 0 120
+_ann_after=$(kubectl -n "$APP_NS" get "$APP_RES" "$ARGO_APP_NAME" -o json | jq -r '.metadata.annotations["apprafter.io/approve-migration"] // empty')
+assert_eq "approve-migration annotation cleared after consume" "${_ann_after:-}" ""
+
+if [ "$IMPERSONATION_OK" -eq 1 ]; then
+    set +e
+    _argo_ctrl_out=$(kubectl_as "system:serviceaccount:argocd:argocd-application-controller" "system:serviceaccounts" -- \
+        patch "$APP_RES" "$ARGO_APP_NAME" -n "$APP_NS" --type=merge \
+        -p '{"metadata":{"annotations":{"apprafter.io/approve-migration":"forged-plan"}}}' 2>&1)
+    _argo_ctrl_rc=$?
+    set -e
+    if [ "$_argo_ctrl_rc" -eq 0 ] \
+        || ! printf '%s' "$_argo_ctrl_out" | grep -Eqi 'approve-migration|argocd-application-controller|admission webhook'; then
+        printf 'FAILED: expected admission-webhook denial for argocd-application-controller (rc=%d), got: %s\n' \
+            "$_argo_ctrl_rc" "$_argo_ctrl_out" >&2
+        exit 1
+    fi
+    printf '  ok: admission-webhook denied forged approve-migration by argocd-application-controller (rc=%d)\n' "$_argo_ctrl_rc"
+fi
+
+kill "$ARGO_PF_PID" 2>/dev/null || true
+ARGO_PF_PID=""
+kill "$ARGO_GIT_DAEMON_PID" 2>/dev/null || true
+ARGO_GIT_DAEMON_PID=""
+kubectl -n argocd delete application.argoproj.io "$ARGO_BUNDLE_NAME" --wait=true >/dev/null 2>&1 || true
+kubectl -n "$APP_NS" delete "$APP_RES" "$ARGO_APP_NAME" --wait=true >/dev/null 2>&1 || true
+printf 'ok: Argo CD badge + approve-migration UI HTTP action + webhook guard (P-ARGO-APPROVE)\n'
+
+# ===============================================================
+# P-CRASH-HEALTH (WI-295): CrashLoopBackOff pods mark Degraded +
+#   WorkloadHealthy=False + ledger entry -> visible in apprafter
+#   status and apprafter app status.
+# ===============================================================
+
+phase "P-CRASH-HEALTH: CrashLoopBackOff pod surfaces in Application status, status, and app status"
+
+CRASH_APP="crash-app"
+CRASH_IMAGE="localhost/apprafter-e2e-crash:v1"
+mkdir -p "${TMPDIR_WORK}/crash-ctx"
+cat >"${TMPDIR_WORK}/crash-ctx/Dockerfile" <<'DOCKER'
+FROM docker.io/library/busybox:latest
+CMD ["sh", "-c", "exit 1"]
+DOCKER
+"$builder" build -t "$CRASH_IMAGE" "${TMPDIR_WORK}/crash-ctx" >/dev/null
+cluster_load_image "$CLUSTER_NAME" "$CRASH_IMAGE"
+
+CRASH_REPO_DIR="${ARGO_REPOS_DIR}/crash-app-repo"
+mkdir -p "$CRASH_REPO_DIR"
+cat >"${CRASH_REPO_DIR}/app.yaml" <<YAML
+apiVersion: apprafter.io/v1alpha1
+kind: Application
+metadata:
+  name: ${CRASH_APP}
+  namespace: ${APP_NS}
+  labels:
+    apprafter.io/managed-by: apprafter
+spec:
+  base:
+    image: ${CRASH_IMAGE}
+    imagePolicy:
+      resolve: "off"
+    replicas: 1
+    expose:
+      port: 80
+YAML
+(
+    cd "$CRASH_REPO_DIR"
+    git init -b main >/dev/null
+    git config user.email "e2e@apprafter.io"
+    git config user.name "AppRafter E2E"
+    git add app.yaml
+    git commit -m "feat: crash-app fixture" >/dev/null
+)
+touch "${CRASH_REPO_DIR}/.git/git-daemon-export-ok"
+git daemon \
+    --reuseaddr \
+    --listen=0.0.0.0 \
+    --base-path="${ARGO_REPOS_DIR}" \
+    --export-all \
+    --port="${ARGO_GIT_PORT}" \
+    --detach \
+    "${ARGO_REPOS_DIR}"
+ARGO_GIT_DAEMON_PID=$(pgrep -f "git[ -]daemon.*${ARGO_GIT_PORT}" | head -1 || true)
+
+if [ "$(cluster_runtime)" = "kind" ]; then
+    CRASH_GIT_URL="git://$(detect_host_gateway_ip):${ARGO_GIT_PORT}/crash-app-repo"
+else
+    CRASH_GIT_URL="git://host.k3d.internal:${ARGO_GIT_PORT}/crash-app-repo"
+fi
+
+kubectl -n argocd apply -f - <<YAML
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: ${CRASH_APP}
+  namespace: argocd
+  labels:
+    apprafter.io/managed-by: apprafter
+    apprafter.io/application: ${CRASH_APP}
+spec:
+  project: apps
+  source:
+    repoURL: ${CRASH_GIT_URL}
+    targetRevision: main
+    path: .
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: ${APP_NS}
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+YAML
+
+wait_jsonpath "$APP_RES" "$APP_NS" "$CRASH_APP" '{.status.phase}' Degraded 180
+_ready_reason=$(jp "$APP_RES" "$APP_NS" "$CRASH_APP" '{.status.conditions[?(@.type=="Ready")].reason}')
+_wh_status=$(jp "$APP_RES" "$APP_NS" "$CRASH_APP" '{.status.conditions[?(@.type=="WorkloadHealthy")].status}')
+_wh_reason=$(jp "$APP_RES" "$APP_NS" "$CRASH_APP" '{.status.conditions[?(@.type=="WorkloadHealthy")].reason}')
+_wh_msg=$(jp "$APP_RES" "$APP_NS" "$CRASH_APP" '{.status.conditions[?(@.type=="WorkloadHealthy")].message}')
+_prob_reason=$(jp "$APP_RES" "$APP_NS" "$CRASH_APP" '{.status.recentProblems[0].reason}')
+printf '  crash-app conditions: Ready.reason=%q WorkloadHealthy=%q/%q recentProblems[0]=%q msg=%q\n' \
+    "$_ready_reason" "$_wh_status" "$_wh_reason" "$_prob_reason" "$_wh_msg"
+assert_eq "crash-app Ready reason" "$_ready_reason" "CrashLoopBackOff"
+assert_eq "crash-app WorkloadHealthy status" "$_wh_status" "False"
+assert_eq "crash-app WorkloadHealthy reason" "$_wh_reason" "CrashLoopBackOff"
+assert_eq "crash-app recentProblems[0].reason" "$_prob_reason" "CrashLoopBackOff"
+printf '%s' "$_wh_msg" | grep -q "restart" || {
+    printf 'FAILED: crash-app WorkloadHealthy message missing restart count: %s\n' "$_wh_msg" >&2
+    exit 1
+}
+
+_cli_status="$(apprafter status 2>&1)"
+printf '%s\n' "$_cli_status"
+if printf '%s' "$_cli_status" | grep -q "none reporting problems"; then
+    printf 'FAILED: `apprafter status` still printed `none reporting problems` with a CrashLoopBackOff pod\n' >&2
+    exit 1
+fi
+printf '%s' "$_cli_status" | grep -q "CrashLoopBackOff" || {
+    printf 'FAILED: `apprafter status` missing CrashLoopBackOff row\n' >&2
+    exit 1
+}
+
+_cli_app_status="$(apprafter app status "$CRASH_APP" 2>&1)"
+printf '%s\n' "$_cli_app_status"
+if printf '%s' "$_cli_app_status" | grep -Eqi '^Status:[[:space:]]*Ready$|^Health:[[:space:]]*Ready$'; then
+    printf 'FAILED: `apprafter app status %s` reported top-level Ready despite CrashLoopBackOff\n' "$CRASH_APP" >&2
+    exit 1
+fi
+printf '%s' "$_cli_app_status" | grep -q "CrashLoopBackOff" || {
+    printf 'FAILED: `apprafter app status %s` missing CrashLoopBackOff\n' "$CRASH_APP" >&2
+    exit 1
+}
+
+kill "$ARGO_GIT_DAEMON_PID" 2>/dev/null || true
+ARGO_GIT_DAEMON_PID=""
+kubectl -n argocd delete application.argoproj.io "$CRASH_APP" --wait=true >/dev/null 2>&1 || true
+kubectl -n "$APP_NS" delete "$APP_RES" "$CRASH_APP" --wait=true >/dev/null 2>&1 || true
+printf 'ok: CrashLoopBackOff surfaces in status and app status (P-CRASH-HEALTH)\n'
+
+# ===============================================================
+# P-SPIN-GUARD (WI-296): steady-state 60s operator measurement
+#   confirms zero reconcile spin loops and bounded info logs.
+# ===============================================================
+
+phase "P-SPIN-GUARD: measure 60s steady-state operator reconciles, spin metric, and log lines"
+
+OP_POD=$(kubectl -n "$PROVIDER_NS" get pod -l app.kubernetes.io/name=apprafter-operator \
+    -o jsonpath='{.items[0].metadata.name}')
+[ -n "$OP_POD" ] || { printf 'FAILED: operator pod not found\n' >&2; exit 1; }
+
+_metrics_before=$(kubectl get --raw "/api/v1/namespaces/${PROVIDER_NS}/pods/${OP_POD}:8080/proxy/metrics")
+_tot_before=$(printf '%s\n' "$_metrics_before" | awk '/^apprafter_reconcile_total\{/{s+=$NF} END{print s+0}')
+_spin_before=$(printf '%s\n' "$_metrics_before" | awk '/^apprafter_reconcile_spin_total\{/{s+=$NF} END{print s+0}')
+printf '  steady window start (60s): apprafter_reconcile_total=%s spin_total=%s\n' "$_tot_before" "$_spin_before"
+sleep 60
+_metrics_after=$(kubectl get --raw "/api/v1/namespaces/${PROVIDER_NS}/pods/${OP_POD}:8080/proxy/metrics")
+_tot_after=$(printf '%s\n' "$_metrics_after" | awk '/^apprafter_reconcile_total\{/{s+=$NF} END{print s+0}')
+_spin_after=$(printf '%s\n' "$_metrics_after" | awk '/^apprafter_reconcile_spin_total\{/{s+=$NF} END{print s+0}')
+_spin_delta=$(( _spin_after - _spin_before ))
+_max_rpm=$(printf '%s\n' "$_metrics_after" | awk '/^apprafter_reconcile_max_per_object_per_minute\{/{if($NF>m)m=$NF} END{print m+0}')
+_log_60s=$(kubectl -n "$PROVIDER_NS" logs deploy/apprafter-operator --since=60s 2>/dev/null | wc -l | tr -d ' ')
+printf '  steady window result: reconcile_delta=%d max_per_object_per_min=%d spin_delta=%d (spin_total=%d) info_log_lines_60s=%d\n' \
+    "$(( _tot_after - _tot_before ))" "$_max_rpm" "$_spin_delta" "$_spin_after" "$_log_60s"
+printf '  steady window per-kind reconcile breakdown:\n'
+awk '
+    NR==FNR && /^apprafter_reconcile_total\{/ { b[$1]=$2; next }
+    /^apprafter_reconcile_total\{/ { d=$2-(b[$1]+0); if (d>0) printf "    +%d %s\n", d, $1 }
+' <(printf '%s\n' "$_metrics_before") <(printf '%s\n' "$_metrics_after")
+
+assert_eq "steady-state reconcile_spin_total delta" "$_spin_delta" "0"
+if [ "$_max_rpm" -ge 20 ]; then
+    printf 'FAILED: reconcile_max_per_object_per_minute=%s reached spin threshold 20\n' "$_max_rpm" >&2
+    exit 1
+fi
+if [ "$_log_60s" -gt 120 ]; then
+    printf 'FAILED: operator logged %s lines in 60s steady state (expected <= 120)\n' "$_log_60s" >&2
+    exit 1
+fi
+printf 'ok: steady-state spin guard green (P-SPIN-GUARD)\n'
+
+# ===============================================================
 # Done — tear down on the success path
 # ===============================================================
 
@@ -1865,3 +2292,4 @@ printf '\napp-migration-walk GREEN in %s\n' "$(elapsed)"
 printf 'Chain proven: deploy two-env -> baseline stamped -> effective-per-env gate (dev gated, prod untouched) -> plan shape + ownerRef -> self-heal -> CLI list + approve (consume + apply + anti-loop) -> soft change ungated + Event -> revert = reject-via-Git\n'
 printf 'Security axis (2.16b) proven: internal->public escalation gated as security-boundary + changes[]/classifications rollup + approve (P-SEC-1) -> S-4 stale-approval refused for a drifted image target (P-SEC-2) -> F-1 spoofed-fieldManager non-operator Application.status write denied (P-SEC-3) -> §7.2 spec.environment immutable on UPDATE (P-SEC-4) -> (soft) needs.selector multi-provider tripwire (P-SEC-5) -> negative: needs.pg + claim-ref env add ungated (P-SEC-6)\n'
 printf 'Security axis S2 fixes proven: F-1b external MigrationPlan.status field-restricted (executedSteps denied, phase-approve allowed) (P-SEC-7) -> F-2 key acquiring a secret-ref gates as env-secret-ref-add/security-boundary (P-SEC-8) -> F-3 public host swap co-fires #3 domain-change + #11 public-hostname-add, primary security-boundary (P-SEC-9)\n'
+printf 'Stabilization checks proven: Argo CD approve-migration UI HTTP action + ADR 0052 webhook guard (P-ARGO-APPROVE) -> CrashLoopBackOff status + CLI health visibility (P-CRASH-HEALTH) -> 60s steady-state spin guard (P-SPIN-GUARD)\n'

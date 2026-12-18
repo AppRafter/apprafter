@@ -128,75 +128,33 @@
 #       leaves the INSTALLED file — and every namespace already on it —
 #       untouched.
 #
-# UNPUBLISHED-COMPONENT SUBSTITUTION — read this before touching the
-# script
-# -------------------------------------------------------------------
-# `component_nats.cue` / `component_nack.cue` / the `jetstream-integrated`
-# ServiceProvider seed (2.5c) have never been published: `platform-stack`
-# is its own OCI-published chart series (see CLAUDE.md), and a monorepo
-# branch commit does not publish it. `cluster-bootstrap` pulls the
-# PUBLISHED chart, so PlatformController's own render of
-# `spec.overrides.nats.enabled=true` has no "nats" component to turn on —
-# there is nothing published for Argo CD to sync, exactly the same gap
-# `needs-disk-walk.sh` hit for `disk-local` and `needs-pg-walk.sh` /
-# `needs-disk-walk.sh` hit for the operator image + CRDs.
+# Published override -> Argo CD path (WI-280)
+# ------------------------------------------
+# Previously this script applied the `nats` and `nack` Helm charts by hand
+# when neither component had been published yet, assuming that rendering
+# `nats` and `nack` Applications from `PlatformStack.spec.overrides.nats`
+# needed no end-to-end check. That assumption proved false: `templates/
+# applications.yaml` looked up overrides strictly by component name, so
+# `overrides.nats.enabled=true` left `nack` disabled and `AwaitingNackCrds`
+# permanent until `enabledFrom: "nats"` shipped in platform-stack 0.2.77
+# (guarded at render time by `scripts/check-component-enablement.sh`).
 #
-# The established fix for an unpublished CR-shaped artifact (a
-# ServiceProvider) is to seed it by hand, mirroring the branch CUE
-# verbatim (Phase 1c below, `jetstream-integrated`) — that is a complete
-# substitute, because a ServiceProvider is a plain CR the scheduler reads
-# directly, with no chart or Argo CD involved at all.
-#
-# The NATS component itself is NOT that simple: it is a whole Helm chart
-# Argo CD would render and sync. There is no equally clean way to "seed
-# it by hand" while ALSO exercising the real override-driven pipeline
-# (PlatformController rendering a "nats" Argo Application from the
-# override). So this walk draws an explicit, disclosed line:
-#
-#   REAL, exercised for true:  the provisioner's own merge-patch of
-#     spec.overrides.nats.enabled + the annotation stamp (Phase 4) — code
-#     this branch wrote, observed against the REAL PlatformStack object.
-#   SUBSTITUTED:  the StatefulSet AND the nack (jetstream-controller)
-#     Deployment + its jetstream.nats.io CRDs coming into existence.
-#     Once (and only once) the walk has observed the override flip for
-#     real, it applies BOTH the `nats` and `nack` charts' OWN rendered
-#     manifests by hand (Phase 4b, using component_nats.cue's /
-#     component_nack.cue's exact pinned values — `nack` WITH
-#     `--include-crds`, since a plain `helm template` does not render a
-#     chart's `crds/` directory at all) — standing in for the Argo CD
-#     sync that would otherwise create both. Everything downstream of
-#     that point (the StatefulSet mounting the provisioner's REAL
-#     Secret, the reloader picking up its REAL content, SIGHUP, the
-#     provisioner's own verify step, AND — 2.5e — nack actually
-#     reconciling the Stream/Consumer/Account CRs the provisioner
-#     applies) is then exercised for real, against a REAL nats-server +
-#     reloader + nack triple — this is NOT a stand-in for any of THOSE
-#     questions, only for "does PlatformController correctly render a
-#     nats/nack Application from an override against a published
-#     chart," which is generic platform-stack plumbing already
-#     exercised by every other component in prior phases of this
-#     project, not something 2.5d/2.5e's own tasks touched.
-#
-# Put plainly, one more time: a green run of this script proves the
-# BUILT path (the working-tree operator/webhook + a hand-applied render
-# of the chart's own manifests), not the PUBLISHED one (Argo CD pulling
-# platform-stack from ghcr.io and syncing the nats component itself). A
-# green walk that quietly tested a different path than what a real
-# cluster runs would be its own version of the bug this file exists to
-# catch — so this is called out again, loudly, at its own call site
-# (Phase 4b) and in the walk's own report. It is the single most
-# important thing to understand about what this script does and does not
-# prove, and it stops being true only once platform-stack actually
-# publishes the nats component.
+# Both components and `jetstream-integrated` now ship in the published
+# `platform-stack` chart. This walk therefore keeps Argo CD's `platform`
+# auto-sync enabled, avoids hand-applying `nats`/`nack` manifests or
+# seeding `jetstream-integrated` / `nats-system` by hand, and verifies the
+# live path end to end:
+#   ResourceClaim -> PlatformStack.spec.overrides.nats.enabled=true
+#   -> PlatformController -> Argo CD `platform` sync
+#   -> `nats` + `nack` Applications -> StatefulSet + nack Deployment + CRDs.
 #
 # Required: kind (or k3d), a container runtime (podman or docker), cargo,
-# kubectl, helm — all satisfied inside `nix develop`.
+# kubectl, helm, jq — all satisfied inside `nix develop`.
 #
-# APPRAFTER_E2E_LOCAL_OPERATOR=1 is MANDATORY: every line of code this
-# walk exercises (Backend::Nats, the connection/accounts Secret writers,
-# the AwaitingStreamCreation gate, the branch CRD's needs.jetstream /
-# ResourceClaim.spec.jetstream fields, the branch RBAC's apps/statefulsets
-# rule) is unreleased.
+# Optional: set `APPRAFTER_E2E_LOCAL_OPERATOR=1` to build and side-load
+# the working-tree `apprafter-operator` and `admission-webhook` images (plus
+# branch CRDs/RBAC) while leaving `platform` auto-sync active for `nats`/
+# `nack`. Default (`0`) exercises the published operator and chart as-is.
 #
 # Exit codes:
 #   0 — walk green
@@ -281,19 +239,7 @@ if ! command -v docker >/dev/null 2>&1 && ! command -v podman >/dev/null 2>&1; t
     exit 2
 fi
 
-if [ -z "${APPRAFTER_E2E_LOCAL_OPERATOR:-}" ]; then
-    cat >&2 <<'EOF'
-ERROR: needs-jetstream-walk requires APPRAFTER_E2E_LOCAL_OPERATOR=1.
-
-Every code path this walk exercises (Backend::Nats, the connection/
-accounts Secret writers, the AwaitingStreamCreation gate, the branch
-CRD's needs.jetstream / ResourceClaim.spec.jetstream fields, and the
-branch RBAC's apps/statefulsets rule) is unreleased. Run:
-
-  APPRAFTER_E2E_LOCAL_OPERATOR=1 bash e2e/needs-jetstream-walk.sh
-EOF
-    exit 2
-fi
+APPRAFTER_E2E_LOCAL_OPERATOR="${APPRAFTER_E2E_LOCAL_OPERATOR:-0}"
 
 # ---------------------------------------------------------------
 # Temp workspace
@@ -550,41 +496,14 @@ printf '  APPRAFTER_CONFIG_DIR=%s\n' "$APPRAFTER_CONFIG_DIR"
 bootstrap_with_retry
 printf '  cluster-bootstrap complete\n'
 
-phase "Phase 1b: build + load local operator + webhook, apply branch CRDs + RBAC"
+phase "Phase 1b: stand-in CNP CRD, local-path StorageClass, operator setup (local=${APPRAFTER_E2E_LOCAL_OPERATOR})"
 
-# ---------------------------------------------------------------
 # A STAND-IN CiliumNetworkPolicy CRD — applied BEFORE the operator
 # restarts, because the operator probes for this CRD exactly once, at
 # leadership acquisition (`cilium_available` in apprafter-operator's
 # main.rs), and skips the egress-CNP apply for the rest of its life when
-# the probe comes back false.
-#
-# WHAT THIS BUYS, precisely: the operator renders and APPLIES the
-# per-Application egress CNP, so acceptance #15 can read the NATS rule
-# the shipped renderer actually produced out of the cluster and match its
-# selector against the labels on the live nats-0. Without the CRD there is
-# no object to read and the rule can only be inspected by reading the
-# source, which is what let the missing `jetstream` arm in
-# `default_target` ship in the first place.
-#
-# WHAT IT DOES NOT BUY, and nothing here should be read as claiming it:
-# ENFORCEMENT. There is no cilium-agent on this cluster (bootstrap runs
-# with APPRAFTER_BOOTSTRAP_SKIP_CILIUM=1 — see lib.sh on why Cilium's
-# datapath is not viable on the k3d/kindnet substrate these walks use), so
-# nothing ever evaluates this policy. A CNP here is an inert object. The
-# schema is `x-kubernetes-preserve-unknown-fields` rather than Cilium's
-# own, so it does not validate the policy either — it only stores it.
-# Proving that a `needs.jetstream` pod's traffic is FORWARDED while an
-# undeclared pod's is DROPPED needs Hubble verdicts on a real Cilium
-# cluster, which is `e2e/needs-networkpolicy-walk.sh`'s job (kind_up_cilium
-# + bootstrap_with_cilium); that walk covers pg today and extending it to
-# jetstream means standing NATS up inside it.
-#
-# So #15 closes the two failure modes reachable without a datapath — "no
-# rule at all" and "a rule whose selector matches nothing" — which between
-# them are the whole of what went wrong here. It does not close "the rule
-# exists, matches, and Cilium still drops the packet".
-printf '  applying a stand-in CiliumNetworkPolicy CRD (storage only, no agent — see this block'"'"'s comment) ...\n'
+# the probe comes back false. See criteria #15 below.
+printf '  applying a stand-in CiliumNetworkPolicy CRD (storage only, no agent) ...\n'
 kubectl apply -f - <<'YAML'
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
@@ -609,74 +528,60 @@ spec:
           x-kubernetes-preserve-unknown-fields: true
 YAML
 retry 12 5 -- kubectl wait --for=condition=Established crd/ciliumnetworkpolicies.cilium.io --timeout=30s
-printf '  stand-in CNP CRD Established (the operator probes for it at startup, which is next)\n'
+printf '  stand-in CNP CRD Established\n'
 
-build_load_restart apprafter-operator apprafter-operator
-build_load_restart admission-webhook admission-webhook
-printf '  waiting for the old (released) webhook pod to fully terminate ...\n'
-_wh_deadline=$(( $(date +%s) + 90 ))
-while [ "$(date +%s)" -lt "$_wh_deadline" ]; do
-    [ "$(kubectl -n apprafter-system get pods -l app.kubernetes.io/name=admission-webhook --no-headers 2>/dev/null | wc -l)" -le 1 ] && break
-    sleep 3
-done
-printf '  apprafter-operator + admission-webhook now running the working-tree build\n'
-
-printf '  applying branch operator CRDs (published chart predates needs.jetstream) ...\n'
-for _app in platform apprafter-operator; do
-    kubectl -n argocd patch applications.argoproj.io "$_app" --type=merge \
-        -p '{"spec":{"syncPolicy":{"automated":null}}}' >/dev/null 2>&1 || true
-done
-apply_branch_operator_crds
-for _crd in applications serviceproviders resourceclaims retainedclaims platformstacks; do
-    retry 12 5 -- kubectl wait --for=condition=Established "crd/${_crd}.apprafter.io" --timeout=30s
-done
-printf '  branch CRDs applied + Established\n'
-
-apply_branch_operator_rbac
-
-# ===============================================================
-# Phase 1c: seed the unpublished platform-stack ARTIFACTS this branch
-#           shipped (2.5c) but has not published — see the module doc
-#           above for exactly why, and where the substitution stops.
-# ===============================================================
-
-phase "Phase 1c: seed nats-system namespace + jetstream-integrated ServiceProvider"
-
-kubectl create namespace "$NATS_NS" 2>/dev/null || true
-printf '  namespace %s present (mirrors namespaces.cue: shipped unconditionally)\n' "$NATS_NS"
-
-if ! kubectl get serviceprovider "$PROVIDER" -n "$RETAINED_NS" >/dev/null 2>&1; then
-    printf '  ServiceProvider %s absent — seeding it from the branch chart source (unpublished 2.5c artifact) ...\n' "$PROVIDER"
-    kubectl apply -f - <<YAML
-apiVersion: apprafter.io/v1alpha1
-kind: ServiceProvider
-metadata:
-  name: ${PROVIDER}
-  namespace: ${RETAINED_NS}
-  labels:
-    apprafter.io/managed-by: apprafter
-    tier: integrated
-    location: in-cluster
-spec:
-  type: jetstream
-  backend: nats
-  config:
-    namespace: ${NATS_NS}
-    serverImage: "nats:2.14.3-alpine"
-    sizeBytes:
-      nano: 67108864
-      small: 268435456
-      medium: 1073741824
-      large: 2147483648
-      xlarge: 4294967296
-    ceilingBytes: 4294967296
-    # ADR 0061 §5's policy ladder, mirroring service_providers.cue's own
-    # value. 'report' is the default and what ships; 'delete' would have
-    # the provisioner remove a captured stream, which is exactly what
-    # acceptance #10 below must NOT have happen while it is looking.
-    capturePolicy: report
-YAML
+# Published component_nats.cue pins storageClassName: "local-path" (k3s/k3d).
+# Bare kind clusters ship `standard`, so install local-path-provisioner when
+# absent (harness substrate fix, mirroring needs-disk-walk.sh).
+if ! kubectl get storageclass local-path >/dev/null 2>&1; then
+    printf '  StorageClass local-path absent — installing rancher local-path-provisioner (kind substrate fix) ...\n'
+    retry 5 10 -- kubectl apply -f \
+        https://raw.githubusercontent.com/rancher/local-path-provisioner/v0.0.31/deploy/local-path-storage.yaml
+    retry 30 10 -- kubectl -n local-path-storage rollout status \
+        deploy/local-path-provisioner --timeout=60s
 fi
+
+if [ "$APPRAFTER_E2E_LOCAL_OPERATOR" = "1" ]; then
+    # Keep Argo CD `platform` Application auto-synced so overrides.nats.enabled=true
+    # causes Argo CD itself to create and sync `nats` + `nack` from the published chart.
+    kubectl -n argocd patch applications.argoproj.io apprafter-operator --type=merge \
+        -p '{"spec":{"syncPolicy":{"automated":null}}}' >/dev/null 2>&1 || true
+
+    build_load_restart apprafter-operator apprafter-operator
+    build_load_restart admission-webhook admission-webhook
+    printf '  waiting for the old (released) webhook pod to fully terminate ...\n'
+    _wh_deadline=$(( $(date +%s) + 90 ))
+    while [ "$(date +%s)" -lt "$_wh_deadline" ]; do
+        [ "$(kubectl -n apprafter-system get pods -l app.kubernetes.io/name=admission-webhook --no-headers 2>/dev/null | wc -l)" -le 1 ] && break
+        sleep 3
+    done
+    printf '  apprafter-operator + admission-webhook now running the working-tree build\n'
+
+    apply_branch_operator_crds
+    for _crd in applications serviceproviders resourceclaims retainedclaims platformstacks; do
+        retry 12 5 -- kubectl wait --for=condition=Established "crd/${_crd}.apprafter.io" --timeout=30s
+    done
+    printf '  branch CRDs applied + Established\n'
+
+    apply_branch_operator_rbac
+else
+    printf '  restarting published apprafter-operator so its startup probe sees the stand-in CNP CRD ...\n'
+    kubectl -n "$RETAINED_NS" rollout status deploy/apprafter-operator --timeout=240s
+    kubectl -n "$RETAINED_NS" rollout restart deploy/apprafter-operator
+    kubectl -n "$RETAINED_NS" rollout status deploy/apprafter-operator --timeout=240s
+fi
+
+# ===============================================================
+# Phase 1c: wait for published platform-stack artifacts (nats-system
+#           namespace + jetstream-integrated ServiceProvider)
+# ===============================================================
+
+phase "Phase 1c: wait for published nats-system namespace + jetstream-integrated ServiceProvider"
+
+retry 36 10 -- kubectl get namespace "$NATS_NS" >/dev/null 2>&1
+printf '  ok: namespace %s delivered by published platform-stack\n' "$NATS_NS"
+
+retry 36 10 -- kubectl get serviceprovider "$PROVIDER" -n "$RETAINED_NS" >/dev/null 2>&1
 sp_tier=$(jp serviceprovider "$RETAINED_NS" "$PROVIDER" '{.metadata.labels.tier}')
 assert_eq "ServiceProvider ${PROVIDER} label tier" "$sp_tier" "integrated"
 
@@ -710,6 +615,14 @@ assert_eq "pod count in ${NATS_NS} before any jetstream claim" "$nats_pod_count"
 
 overrides_before=$(jp platformstack "$PLATFORMSTACK_NS" "$PLATFORMSTACK_NAME" '{.spec.overrides.nats}')
 assert_eq "PlatformStack.spec.overrides.nats before any claim" "$overrides_before" ""
+
+for _js_app in nats nack; do
+    if kubectl -n argocd get applications.argoproj.io "$_js_app" >/dev/null 2>&1; then
+        printf 'ERROR: Argo CD Application argocd/%s exists BEFORE any jetstream claim\n' "$_js_app" >&2
+        exit 1
+    fi
+done
+printf '  ok: neither argocd/nats nor argocd/nack exists before the first jetstream claim\n'
 
 # ===============================================================
 # Phase 4 — coordinator step 2: apply the needs.jetstream Application.
@@ -771,115 +684,50 @@ assert_contains "nats-accounts (first render)" "$accounts_conf_1" "claim_demo_wa
 printf '  ok: nats-accounts Secret exists in %s BEFORE any nats pod was created (see Phase 4b)\n' "$NATS_NS"
 
 # ===============================================================
-# Phase 4b — the ONE substituted step. See the module doc's own
-# "UNPUBLISHED-COMPONENT SUBSTITUTION" section for the full reasoning.
-# Everything above this point (the override flip, the annotation, the
-# accounts Secret) is REAL, observed against the operator's actual code.
-# From here, the walk hand-applies the `nats`/`nats-io/k8s` chart's own
-# rendered manifests — standing in for the Argo CD sync of an unpublished
-# platform-stack component — so the REST of the pipeline (the StatefulSet
-# mounting this REAL Secret, the reloader, SIGHUP, verify) can be
-# exercised for real.
+# Phase 4b — real published override -> Argo CD -> nats + nack path (WI-280).
+#            PlatformController reconciles PlatformStack.spec.overrides.nats.enabled=true
+#            into the parent `platform` Argo CD Application, which renders and
+#            syncs BOTH `nats` and `nack` (`enabledFrom: "nats"`) from the
+#            published platform-stack chart with zero manual helm apply.
 # ===============================================================
 
-phase "Phase 4b (SUBSTITUTED — see module doc): install the nats chart by hand"
+phase "Phase 4b: wait for Argo CD to deliver published nats + nack via overrides.nats.enabled=true"
 
-DEFAULT_SC=$(kubectl get storageclass -o jsonpath='{.items[?(@.metadata.annotations.storageclass\.kubernetes\.io/is-default-class=="true")].metadata.name}')
-if [ -z "$DEFAULT_SC" ]; then
-    DEFAULT_SC=$(kubectl get storageclass -o jsonpath='{.items[0].metadata.name}')
-fi
-printf '  cluster default StorageClass = %q (component_nats.cue pins "local-path", the k3s name — this walk uses the cluster'"'"'s actual default; harness-substrate accommodation, not a product deviation)\n' \
-    "$DEFAULT_SC"
-
-cat >"${TMPDIR_WORK}/nats-values.yaml" <<VALUES
-container:
-  image:
-    repository: nats
-    tag: 2.14.3-alpine
-  resources:
-    requests: { cpu: 100m, memory: 384Mi }
-    limits: { cpu: 100m, memory: 384Mi }
-  patch:
-    - op: add
-      path: /volumeMounts/-
-      value: { name: accounts-secret, mountPath: /etc/nats-config/accounts-secret, readOnly: true }
-podTemplate:
-  patch:
-    - op: add
-      path: /spec/volumes/-
-      value: { name: accounts-secret, secret: { secretName: ${ACCOUNTS_SECRET} } }
-config:
-  jetstream:
-    enabled: true
-    fileStore:
-      pvc:
-        size: 5Gi
-        storageClassName: ${DEFAULT_SC}
-    memoryStore:
-      enabled: true
-      maxSize: 192Mi
-  merge:
-    accounts\$include: "./accounts-secret/accounts.conf"
-    feature_flags:
-      js_ack_fc_v2: true
-VALUES
-
-helm repo add nats https://nats-io.github.io/k8s/helm/charts/ >/dev/null 2>&1 || true
-helm repo update nats >/dev/null 2>&1 || true
-helm template nats nats/nats --version 2.14.6 -n "$NATS_NS" -f "${TMPDIR_WORK}/nats-values.yaml" \
-    | kubectl apply -n "$NATS_NS" -f -
-printf '  applied the (unpublished) nats component'"'"'s rendered manifests by hand\n'
-
-# nack (2.5e) — the SAME substitution, for the SAME reason
-# (component_nack.cue is equally unpublished). `--include-crds` is
-# load-bearing: a plain `helm template` does NOT render a chart's
-# `crds/` directory at all (confirmed against this exact chart —
-# component_nack.cue's own comment records it), only `helm install` /
-# Argo CD's Helm source handling does — so without this flag the
-# jetstream.nats.io CRDs never appear and every part-3 acceptance check
-# would stay red for a HARNESS reason, not a product one.
-cat >"${TMPDIR_WORK}/nack-values.yaml" <<VALUES
-jetstream:
-  nats:
-    url: "nats://nats.${NATS_NS}.svc:4222"
-  # 2.5e walk finding — mirrors component_nack.cue EXACTLY, and the one
-  # value in this file that the part-3 criteria actually depend on.
-  # Without --crd-connect, nack IGNORES spec.account on every Stream and
-  # Consumer (so the provisioner's Account CR is never consulted and
-  # every declared stream lands 'Errored') AND opens a global connection
-  # at startup that the server rejects the moment an accounts file
-  # exists. See component_nack.cue's own comment for both measurements.
-  additionalArgs:
-    - "--crd-connect"
-resources:
-  requests:
-    cpu: 25m
-    memory: 12Mi
-  limits:
-    memory: 48Mi
-VALUES
-helm template nack nats/nack --version 0.35.0 --include-crds -n "$NATS_NS" -f "${TMPDIR_WORK}/nack-values.yaml" \
-    | kubectl apply -n "$NATS_NS" -f -
-printf '  applied the (unpublished) nack component'"'"'s rendered manifests by hand (CRDs included)\n'
+for _js_app in nats nack; do
+    printf '  waiting for Argo CD Application argocd/%s to appear ...\n' "$_js_app"
+    _app_deadline=$(( $(date +%s) + 240 ))
+    while [ "$(date +%s)" -lt "$_app_deadline" ]; do
+        kubectl -n argocd get applications.argoproj.io "$_js_app" >/dev/null 2>&1 && break
+        sleep 5
+    done
+    kubectl -n argocd get applications.argoproj.io "$_js_app" >/dev/null 2>&1 || {
+        printf 'ERROR: Argo CD Application argocd/%s never appeared after overrides.nats.enabled=true\n' "$_js_app" >&2
+        kubectl -n argocd get applications.argoproj.io -o wide >&2 2>&1 || true
+        exit 1
+    }
+    wait_jsonpath applications.argoproj.io argocd "$_js_app" '{.status.sync.status}' Synced 300
+    printf '  ok: argocd/%s created and Synced by published platform-stack\n' "$_js_app"
+done
 
 printf '  waiting for the %s StatefulSet to report a ready replica ...\n' "$NATS_STS"
-wait_jsonpath statefulset "$NATS_NS" "$NATS_STS" '{.status.readyReplicas}' 1 300
+wait_jsonpath statefulset "$NATS_NS" "$NATS_STS" '{.status.readyReplicas}' 1 360
 
 printf '  waiting for the jetstream.nats.io CRDs to be Established ...\n'
 for _crd in streams consumers accounts; do
-    retry 24 5 -- kubectl wait --for=condition=Established "crd/${_crd}.jetstream.nats.io" --timeout=30s
+    retry 36 5 -- kubectl wait --for=condition=Established "crd/${_crd}.jetstream.nats.io" --timeout=30s
 done
 printf '  waiting for the nack (jetstream-controller) Deployment ...\n'
 retry 30 10 -- kubectl -n "$NATS_NS" rollout status deploy/nack --timeout=60s
 
-# nack RESTART BASELINE, not an assertion. Both charts are applied
-# together above, so nack normally starts before the nats StatefulSet is
-# listening and exits once or twice with `no servers available for
-# connection` — a benign startup race that has nothing to do with the
-# credential. Measured on a GREEN run: 3 restarts before it settled.
-# Everything the nack assertion below cares about is what happens AFTER
-# this point, so the baseline is what it compares against.
-NACK_POD_BEFORE=$(kubectl -n "$NATS_NS" get pod -l app=nack -o jsonpath='{.items[0].metadata.name}')
+# nack RESTART BASELINE, not an assertion. Argo CD syncs nats and nack
+# together, so nack normally starts before the nats StatefulSet is listening
+# and may restart while nats-0 comes up — a benign startup race captured as
+# the baseline for assert_nack_healthy below.
+NACK_POD_BEFORE=$(kubectl -n "$NATS_NS" get pod -l app=nack -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+if [ -z "$NACK_POD_BEFORE" ]; then
+    NACK_POD_BEFORE=$(kubectl -n "$NATS_NS" get pod -o jsonpath='{.items[?(@.spec.containers[0].name=="jsc")].metadata.name}' 2>/dev/null || true)
+fi
+[ -n "$NACK_POD_BEFORE" ] || { printf 'ERROR: no nack pod found in %s after rollout\n' "$NATS_NS" >&2; exit 1; }
 NACK_RESTARTS_BEFORE=$(kubectl -n "$NATS_NS" get pod "$NACK_POD_BEFORE" \
     -o jsonpath='{.status.containerStatuses[?(@.name=="jsc")].restartCount}')
 printf '  nack baseline: pod=%s restarts=%s\n' "$NACK_POD_BEFORE" "${NACK_RESTARTS_BEFORE:-0}"
@@ -892,7 +740,7 @@ printf '  nats-0 baseline: restarts=%s startedAt=%s\n' "$RESTARTS_BEFORE" "$STAR
 wait_jsonpath "$CLAIM_RES" "$APP_NS" "$CLAIM1" '{.status.ready}' true 240
 conn1_ref=$(jp "$CLAIM_RES" "$APP_NS" "$CLAIM1" '{.status.connectionSecretRef}')
 assert_eq "status.connectionSecretRef" "$conn1_ref" "$CONN1"
-printf '  ok: claim %s Ready=True — deployment/verify pipeline (2.5d Task 6) closed the loop for real\n' "$CLAIM1"
+printf '  ok: claim %s Ready=True — published override -> Argo CD -> NATS/NACK loop closed\n' "$CLAIM1"
 
 # 2.5e: nack is STILL healthy, and has not restarted, now that an
 # accounts file exists and a claim has been provisioned against it.
@@ -2686,11 +2534,191 @@ part3_check_16() {
 if part3_check_16; then record_part3 16 "an arriving application is told its prefix is already inside a neighbour's declared stream, reaches Ready anyway, and the report clears when the declaration narrows" 0
 else record_part3 16 "PrefixPreCaptured names the neighbour's composed stream on the ARRIVING claim (reason PrefixDeclaredElsewhere) while that claim still reaches Ready, does not fire on the declarer itself or on an uninvolved third application in the same account — each negative gated on a status.streams write proving the rules ran — and CLEARS once the foreign subject is taken back off the declaration" 1; fi
 
+# --- #22: multi-producer JetStream unchanged redeploy creates NO MigrationPlan (WI-292) ---
+REDEPLOY_NS="jsredeploy"
+redeploy_p1_yaml() {
+    cat <<YAML
+apiVersion: apprafter.io/v1alpha1
+kind: Application
+metadata:
+  name: redeploy-p1
+  namespace: ${REDEPLOY_NS}
+  labels:
+    apprafter.io/managed-by: apprafter
+spec:
+  environment: prod
+  base:
+    image: nginxdemos/hello:plain-text
+    replicas: 1
+    expose:
+      port: 80
+    needs:
+      jetstream:
+        size: nano
+        selector:
+          tier: integrated
+        streams:
+          - name: events
+            subjects: ["redeploy-p1.events.>"]
+            maxBytes: "16Mi"
+  environments:
+    prod:
+      replicas: 1
+YAML
+}
+redeploy_p2_yaml() {
+    cat <<YAML
+apiVersion: apprafter.io/v1alpha1
+kind: Application
+metadata:
+  name: redeploy-p2
+  namespace: ${REDEPLOY_NS}
+  labels:
+    apprafter.io/managed-by: apprafter
+spec:
+  environment: prod
+  base:
+    image: nginxdemos/hello:plain-text
+    replicas: 1
+    expose:
+      port: 80
+    needs:
+      jetstream:
+        size: nano
+        selector:
+          tier: integrated
+        streams:
+          - name: audit
+            subjects: ["redeploy-p2.audit.>"]
+            maxBytes: "16Mi"
+  environments:
+    prod:
+      replicas: 1
+YAML
+}
+redeploy_cons_yaml() {
+    cat <<YAML
+apiVersion: apprafter.io/v1alpha1
+kind: Application
+metadata:
+  name: redeploy-cons
+  namespace: ${REDEPLOY_NS}
+  labels:
+    apprafter.io/managed-by: apprafter
+spec:
+  environment: prod
+  base:
+    image: nginxdemos/hello:plain-text
+    replicas: 1
+    expose:
+      port: 80
+    env:
+      NATS_URL:
+        claim: jetstream.url
+    needs:
+      jetstream:
+        size: nano
+        selector:
+          tier: integrated
+        dynamicStreams: true
+        consume:
+          - from: redeploy-p1
+            stream: events
+            durable: reader1
+          - from: redeploy-p2
+            stream: audit
+            durable: reader2
+  environments:
+    prod:
+      replicas: 1
+YAML
+}
+part3_check_22() {
+    local rc_name rc_patched deadline plan_cnt ph app elapsed_s
+    # Free demo claims + force-grace their RetainedClaims so the shared
+    # 192Mi NATS server memory budget has room for jsredeploy's account.
+    printf '  tearing down demo fixtures before opening %s (keeps NATS server under 192Mi budget) ...\n' "$REDEPLOY_NS"
+    kubectl -n "$APP_NS" delete "$APP_RES" --all --wait=true --timeout=120s >/dev/null 2>&1 || true
+    deadline=$(( $(date +%s) + 120 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        [ "$(kubectl -n "$APP_NS" get "$CLAIM_RES" --no-headers 2>/dev/null | wc -l | tr -d ' ')" -eq 0 ] && break
+        sleep 3
+    done
+    for rc_name in $(kubectl -n "$RETAINED_NS" get retainedclaim \
+        -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true); do
+        case "$rc_name" in
+            claim-"${APP_NS}"-*)
+                rc_patched=$(kubectl -n "$RETAINED_NS" get retainedclaim "$rc_name" -o json 2>/dev/null \
+                    | jq '.spec.retainUntil = "2000-01-01T00:00:00Z" | {apiVersion, kind, metadata: {name: .metadata.name, namespace: .metadata.namespace}, spec}' 2>/dev/null || true)
+                if [ -n "$rc_patched" ]; then
+                    kubectl -n "$RETAINED_NS" delete retainedclaim "$rc_name" --wait=true >/dev/null 2>&1 || true
+                    printf '%s' "$rc_patched" | kubectl apply -f - >/dev/null 2>&1 || true
+                fi
+                ;;
+        esac
+    done
+    deadline=$(( $(date +%s) + 120 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        local left=0
+        for rc_name in $(kubectl -n "$RETAINED_NS" get retainedclaim \
+            -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true); do
+            case "$rc_name" in
+                claim-"${APP_NS}"-*) left=1 ;;
+            esac
+        done
+        [ "$left" -eq 0 ] && break
+        sleep 5
+    done
+
+    kubectl create namespace "$REDEPLOY_NS" 2>/dev/null || true
+    redeploy_p1_yaml | kubectl apply -f - >/dev/null || return 1
+    redeploy_p2_yaml | kubectl apply -f - >/dev/null || return 1
+    redeploy_cons_yaml | kubectl apply -f - >/dev/null || return 1
+
+    for app in redeploy-p1 redeploy-p2 redeploy-cons; do
+        wait_jsonpath "$CLAIM_RES" "$REDEPLOY_NS" "${app}-jetstream" '{.status.ready}' true 240 || return 1
+        wait_jsonpath "$APP_RES" "$REDEPLOY_NS" "$app" '{.status.lastAppliedSpec.base.image}' 'nginxdemos/hello:plain-text' 180 || return 1
+        wait_jsonpath "$APP_RES" "$REDEPLOY_NS" "$app" '{.status.phase}' Ready 120 || return 1
+    done
+
+    plan_cnt=$(kubectl -n "$REDEPLOY_NS" get migrationplan.apprafter.io --no-headers 2>/dev/null | wc -l | tr -d ' ')
+    assert_eq "initial MigrationPlan count in ${REDEPLOY_NS}" "$plan_cnt" "0" || return 1
+
+    printf '  re-applying identical multi-producer + consumer manifests (unchanged redeploy check, 180s watch) ...\n'
+    redeploy_p1_yaml | kubectl apply -f - >/dev/null || return 1
+    redeploy_p2_yaml | kubectl apply -f - >/dev/null || return 1
+    redeploy_cons_yaml | kubectl apply -f - >/dev/null || return 1
+
+    elapsed_s=0
+    while [ "$elapsed_s" -lt 180 ]; do
+        plan_cnt=$(kubectl -n "$REDEPLOY_NS" get migrationplan.apprafter.io --no-headers 2>/dev/null | wc -l | tr -d ' ')
+        if [ "${plan_cnt:-0}" -ne 0 ]; then
+            printf '    ERROR: unchanged redeploy created %s MigrationPlan(s) in %s after %ss:\n' \
+                "$plan_cnt" "$REDEPLOY_NS" "$elapsed_s" >&2
+            kubectl -n "$REDEPLOY_NS" get migrationplan.apprafter.io -o yaml >&2 2>&1 || true
+            return 1
+        fi
+        for app in redeploy-p1 redeploy-p2 redeploy-cons; do
+            ph=$(jp "$APP_RES" "$REDEPLOY_NS" "$app" '{.status.phase}')
+            if [ "$ph" = "AwaitingMigrationApproval" ]; then
+                printf '    ERROR: %s entered AwaitingMigrationApproval on unchanged redeploy (%ss)\n' \
+                    "$app" "$elapsed_s" >&2
+                return 1
+            fi
+        done
+        sleep 10
+        elapsed_s=$((elapsed_s + 10))
+    done
+    printf '  ok: 0 MigrationPlans and 0 AwaitingMigrationApproval across 180s after unchanged multi-producer redeploy\n'
+}
+if part3_check_22; then record_part3 22 "unchanged redeploy of multi-producer JetStream topology (2 producers + 1 consumer) creates 0 MigrationPlans over 180s" 0
+else record_part3 22 "unchanged redeploy of multi-producer JetStream topology must not trigger any MigrationPlan across 180s" 1; fi
+
 phase "Part 3 acceptance criteria summary"
 if [ "$PART3_FAILED" -gt 0 ]; then
-    printf '  %d of 21 acceptance criteria are RED. Part 3 (NACK CR application), 2.5f (inventory/detector/conditions), 2.5 part 4 (the migration triggers), the 2.5 egress rule, the prefix-pre-capture report, the memory-budget clamp and the 2.28 tuning + dead-letter queue have all landed, so each one is a real defect — not an expected gap.\n' "$PART3_FAILED"
+    printf '  %d of 22 acceptance criteria are RED. All Part 3 + 2.5 + 2.28 + stabilization criteria have landed, so each failure is a real defect — not an expected gap.\n' "$PART3_FAILED"
 else
-    printf '  ok: all 21 acceptance criteria are GREEN.\n'
+    printf '  ok: all 22 acceptance criteria are GREEN.\n'
 fi
 
 # ===============================================================
@@ -2714,8 +2742,8 @@ printf '  ok: no "forbidden" anywhere in the operator log across the whole walk\
 # ===============================================================
 
 if [ "$PART3_FAILED" -gt 0 ]; then
-    phase "needs-jetstream-walk: part 2 GREEN, acceptance RED (${PART3_FAILED}/21) (elapsed $(elapsed))"
-    printf 'FINAL: ACCEPTANCE-RED (%d/21) — every part-2 capability above stayed green; see the summary above for which of the twenty-one criteria are unmet and why.\n' \
+    phase "needs-jetstream-walk: part 2 GREEN, acceptance RED (${PART3_FAILED}/22) (elapsed $(elapsed))"
+    printf 'FINAL: ACCEPTANCE-RED (%d/22) — every part-2 capability above stayed green; see the summary above for which of the twenty-two criteria are unmet and why.\n' \
         "$PART3_FAILED"
     exit 1
 fi
