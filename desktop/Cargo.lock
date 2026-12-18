@@ -179,7 +179,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "apprafter-core"
-version = "0.2.80"
+version = "0.2.81"
 dependencies = [
  "age",
  "argon2",
@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "apprafter-desktop"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "apprafter-core",
  "apprafter-desktop-ipc",
@@ -300,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "apprafter-os-slots"
-version = "0.2.80"
+version = "0.2.81"
 dependencies = [
  "libc",
  "zeroize",
@@ -551,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "backup-core"
-version = "0.2.80"
+version = "0.2.81"
 dependencies = [
  "aes-gcm 0.11.1",
  "base64 0.23.1",
@@ -940,7 +940,7 @@ dependencies = [
 
 [[package]]
 name = "cli-core"
-version = "0.2.80"
+version = "0.2.81"
 dependencies = [
  "age",
  "chrono",
@@ -961,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "cli-providers"
-version = "0.2.80"
+version = "0.2.81"
 dependencies = [
  "aes-gcm 0.11.1",
  "backup-core",
@@ -985,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "cli-state"
-version = "0.2.80"
+version = "0.2.81"
 dependencies = [
  "cli-core",
  "serde",
