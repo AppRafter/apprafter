@@ -20,7 +20,7 @@
 ## Unreleased
 
 _Nothing pending. Note that this file has sections for 0.1.0,
-0.2.56, 0.2.57 and 0.2.82 only — the versions between them were
+0.2.56, 0.2.57, 0.2.82 and 0.2.83 only — the versions between them were
 never written up here. Their operator-facing notes live in
 `cue/compatibility.cue` (read by `PlatformController`, and the
 authoritative per-version record) and in
@@ -43,6 +43,32 @@ authoritative per-version record) and in
   `compatibility: (currentVersion): #VersionRecord` — i.e. the
   current version MUST have a compatibility entry, caught at
   edit time before any CI runs.
+
+## 0.2.83 — admission-webhook TLS hot-reload and backup-runner v0.2.80 pin
+
+Classification **`safe`**. Operator + admission-webhook charts
+v0.2.54 → v0.2.55. `#BackupValues.image` moves `v0.2.77` → `v0.2.80`;
+`argocd-cue-cmp` stays at `v0.1.29`. No CRD, RBAC, or chart-value shape
+changes.
+
+**What this release does.**
+
+- `admission-webhook` (`v0.2.55`): adds a background TLS certificate and
+  private-key reloader (`TlsReloader`, 60 s polling interval) using
+  `axum_server::tls_rustls::RustlsConfig::reload_from_pem`. Long-lived
+  webhook pods now pick up cert-manager's 90-day certificate rotations
+  (including kubelet `..data` symlink swaps) automatically without
+  needing a Deployment restart, while keeping the last valid TLS config
+  if a partial or mismatched write occurs.
+- `apprafter-backup` (`v0.2.80`): fixes `cli/apprafter-backup/Dockerfile`
+  to copy `schemas/v1alpha1/` alongside `cli/` for `cli-core`'s
+  `workspace_schemas!` compile-time embed, and pins `#BackupValues.image`
+  to `v0.2.80`.
+
+**What an upgrading cluster sees.** The operator and admission-webhook
+restart once onto `v0.2.55`, and backup CronJobs use `apprafter-backup:v0.2.80`
+on their next run. From `0.2.82` the upgrade is classified `safe` and
+applies automatically without approval.
 
 ## 0.2.82 — component status discovery and dependency security rebuild
 

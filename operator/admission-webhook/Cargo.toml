@@ -23,7 +23,7 @@ path = "src/main.rs"
 # so the compiler gates a renamed field instead of a silent string-key miss.
 operator-core      = { path = "../operator-core" }
 axum               = { workspace = true }
-tokio              = { workspace = true }
+tokio              = { workspace = true, features = ["time", "fs"] }
 axum-server        = { workspace = true }
 tower              = { workspace = true }
 serde              = { workspace = true }

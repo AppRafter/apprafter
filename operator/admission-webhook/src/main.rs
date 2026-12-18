@@ -11,8 +11,10 @@ use std::env;
 use std::net::SocketAddr;
 use std::path::Path;
 
-use admission_webhook::{build_router, install_rustls_crypto_provider, operator_service_account};
-use axum_server::tls_rustls::RustlsConfig;
+use admission_webhook::{
+    build_router, install_rustls_crypto_provider, operator_service_account, TlsReloader,
+    DEFAULT_TLS_RELOAD_INTERVAL,
+};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -51,7 +53,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if Path::new(&cert_path).exists() && Path::new(&key_path).exists() {
         info!(?addr, %cert_path, %key_path, "admission-webhook listening with TLS");
-        let config = RustlsConfig::from_pem_file(&cert_path, &key_path).await?;
+        let reloader = TlsReloader::load(&cert_path, &key_path).await?;
+        let config = reloader.config();
+        let _reload_task = reloader.spawn_reload_loop(DEFAULT_TLS_RELOAD_INTERVAL);
         axum_server::bind_rustls(addr, config)
             .serve(build_router().into_make_service())
             .await?;
