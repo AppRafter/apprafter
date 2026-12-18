@@ -13,9 +13,12 @@
 //! * `apply_and_wait_pod_ready` — server-side-apply the helper Pod, then poll
 //!   until it is `Running` with a `True` `Ready` condition (mirrors
 //!   `kubectl apply` + `kubectl wait --for=condition=Ready`).
-//! * `exec_stream_to_file` / `exec_stream_from_file` — pod command execution via
-//!   the WebSocket attach subresource, streaming the process stdout to a file
-//!   (`pg_dump`, `tar c`) / a file into the process stdin (restore load path).
+//! * `exec_stream_to_file` — pod command execution via the WebSocket attach
+//!   subresource, streaming the process stdout to a file (`pg_dump`, `tar c`).
+//!   Stdin streaming (`KubeRestoreExec::exec_stream_from_file`) is excluded by
+//!   trait split (WI-374): restores run from the operator's CLI, and kube-rs
+//!   WebSocket stdin silently truncates input while reporting `Success` on
+//!   Kubernetes 1.36.
 //! * `delete_pod_best_effort` — best-effort helper-pod teardown.
 //! * `get_secret_key` — read one decoded Secret key (connection creds).
 //! * `get_json` — the "run kubectl get and return parsed JSON" method the
@@ -601,87 +604,6 @@ impl KubeExec for KubeRsExec {
         })
     }
 
-    fn exec_stream_from_file(
-        &self,
-        pod: &str,
-        ns: &str,
-        argv: &[&str],
-        input: &Path,
-    ) -> Result<()> {
-        self.rt.block_on(async {
-            let api: Api<Pod> = Api::namespaced(self.client.clone(), ns);
-            let ap = AttachParams::default()
-                .stdin(true)
-                .stdout(false)
-                .stderr(true);
-
-            let mut attached = api
-                .exec(pod, argv.iter().copied(), &ap)
-                .await
-                .map_err(|e| {
-                    CliError::Other(format!(
-                        "exec_stream_from_file: start command {argv:?} in {ns}/{pod}: {e}"
-                    ))
-                })?;
-
-            // Before anything else can block: see `StderrDrain`.
-            let stderr = StderrDrain::start(&mut attached);
-
-            let mut proc_stdin = attached.stdin().ok_or_else(|| {
-                CliError::Other("exec_stream_from_file: attached process exposed no stdin".into())
-            })?;
-
-            let mut file = tokio::fs::File::open(input).await.map_err(|e| {
-                CliError::Other(format!(
-                    "exec_stream_from_file: open input file {}: {e}",
-                    input.display()
-                ))
-            })?;
-
-            // Feed the input file's bytes into the process stdin, then close it
-            // (EOF) so the remote command sees end-of-input.
-            //
-            // Neither result is propagated here, for the reason spelled out on
-            // `KubectlExec::apply_and_wait_pod_ready` in platform-cli's
-            // `backup.rs`. `check_exec_status` below reads the remote
-            // command's exit status, and `StderrDrain` holds its stderr;
-            // returning early skips both and reports a transport error instead
-            // of the command's own explanation. The transport is a websocket rather than an OS
-            // pipe, so there is no literal SIGPIPE — the apiserver closes the
-            // stdin channel when the remote command exits, and the write comes
-            // back `BrokenPipe`/`ConnectionReset`. The structure is identical.
-            //
-            // And unlike a pipe, size makes it certain rather than rare: the
-            // callers here stream a `pg_dump` file into `psql` and a tar
-            // archive into `tar` (`restore.rs`), megabytes at least. A `psql`
-            // that exits on a bad password used to surface as "copy … to
-            // command stdin: Broken pipe" with psql's actual complaint thrown
-            // away, on the restore path, where a wrong diagnosis costs most.
-            let copy_result = tokio::io::copy(&mut file, &mut proc_stdin).await;
-            let shutdown_result = proc_stdin.shutdown().await;
-            drop(proc_stdin);
-
-            let status =
-                check_exec_status(&mut attached, "exec_stream_from_file", argv, ns, pod).await;
-            let captured = stderr.finish().await;
-            status.map_err(|e| with_stderr(e, captured.as_ref()))?;
-
-            // The command claimed success. That is its claim about what it did
-            // with its input, not evidence the input arrived — a dump that was
-            // never fully delivered must never read as a completed restore.
-            copy_result.map_err(|e| {
-                CliError::Other(format!(
-                    "exec_stream_from_file: copy {} to command stdin: {e}",
-                    input.display()
-                ))
-            })?;
-            shutdown_result.map_err(|e| {
-                CliError::Other(format!("exec_stream_from_file: close command stdin: {e}"))
-            })?;
-            Ok(())
-        })
-    }
-
     fn delete_pod_best_effort(&self, name: &str, ns: &str) {
         // Best-effort: swallow every error (mirrors `kubectl delete pod
         // --ignore-not-found`). Never panics.
@@ -964,16 +886,16 @@ fn with_stderr(err: CliError, stderr: Option<&StderrCapture>) -> CliError {
 
 /// # What a cluster is still required for
 ///
-/// `exec_stream_to_file` / `exec_stream_from_file` open the apiserver's
-/// `pods/exec` **WebSocket** subresource. `Api::exec` returns an
-/// [`AttachedProcess`] whose stdin/stdout handles and status channel only exist
-/// once that upgrade has completed against a real, *running* pod; the type has
-/// no public constructor and no in-memory transport. `exec_stream_to_file` is
-/// therefore covered by the real-Hetzner walk, the kind-based `e2e/backup-*`
-/// scripts and `tests/kind_smoke_test.rs`, NOT here; `exec_stream_from_file`
-/// has no real-cluster coverage at all (see that test's module docs for why).
-/// What *is* covered here is the verdict those two methods end on —
-/// [`classify_exec_status`], the fail-closed rule extracted out of
+/// `exec_stream_to_file` opens the apiserver's `pods/exec` **WebSocket**
+/// subresource. `Api::exec` returns an [`AttachedProcess`] whose stdout handle
+/// and status channel only exist once that upgrade has completed against a real,
+/// *running* pod; the type has no public constructor and no in-memory
+/// transport. `exec_stream_to_file` is therefore covered by the real-Hetzner
+/// walk, the kind-based `e2e/backup-*` scripts and `tests/kind_smoke_test.rs`,
+/// NOT here; stdin streaming (`KubeRestoreExec::exec_stream_from_file`) was
+/// removed from `KubeRsExec` (WI-374) so no in-cluster runner can route a
+/// restore through kube-rs. What *is* covered here is the verdict `exec_stream_to_file`
+/// ends on — [`classify_exec_status`], the fail-closed rule extracted out of
 /// [`check_exec_status`] for exactly that reason.
 ///
 /// Everything else in this file is exercised below. The HTTP methods run
@@ -3107,6 +3029,82 @@ mod tests {
                 ),
                 ("cf-cert.json", "v1", "Secret"),
             ]
+        );
+    }
+
+    #[test]
+    fn kube_rs_exec_does_not_expose_restore_stdin_path() {
+        use std::marker::PhantomData;
+
+        // Autoref/inherent-vs-trait specialization: `Probe<T>` resolves to the
+        // inherent `true` method iff `T: backup_core::KubeRestoreExec`, else
+        // falls back to the trait `false` method.
+        trait IsRestoreExec {
+            fn is_restore_exec(&self) -> bool {
+                false
+            }
+        }
+        struct Probe<T>(PhantomData<T>);
+        impl<T> IsRestoreExec for Probe<T> {}
+        impl<T: backup_core::KubeRestoreExec> Probe<T> {
+            #[allow(dead_code)]
+            fn is_restore_exec(&self) -> bool {
+                true
+            }
+        }
+
+        // Non-vacuity control: a type implementing KubeRestoreExec reports true.
+        struct RestoreCapable;
+        impl KubeExec for RestoreCapable {
+            fn apply_and_wait_pod_ready(&self, _: &Value) -> Result<()> {
+                unreachable!()
+            }
+            fn exec_stream_to_file(
+                &self,
+                _: &str,
+                _: &str,
+                _: &[&str],
+                _: &Path,
+                _: Option<std::time::Duration>,
+            ) -> Result<()> {
+                unreachable!()
+            }
+            fn delete_pod_best_effort(&self, _: &str, _: &str) {
+                unreachable!()
+            }
+            fn get_secret_key(&self, _: &str, _: &str, _: &str) -> Result<String> {
+                unreachable!()
+            }
+            fn get_json(&self, _: &[&str]) -> Result<Option<Value>> {
+                unreachable!()
+            }
+        }
+        impl backup_core::KubeRestoreExec for RestoreCapable {
+            fn exec_stream_from_file(&self, _: &str, _: &str, _: &[&str], _: &Path) -> Result<()> {
+                unreachable!()
+            }
+        }
+
+        assert!(Probe(PhantomData::<RestoreCapable>).is_restore_exec());
+        assert!(
+            !Probe(PhantomData::<KubeRsExec>).is_restore_exec(),
+            "KubeRsExec must never implement KubeRestoreExec (WI-374)"
+        );
+
+        let src = include_str!("kube_rs_exec.rs");
+        let prod: String = src
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(src)
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !prod.contains("KubeRestoreExec")
+                && !prod.contains("exec_stream_from_file")
+                && !prod.contains(".stdin(true)"),
+            "production kube_rs_exec.rs must stay backup-only without stdin exec (WI-374)"
         );
     }
 }

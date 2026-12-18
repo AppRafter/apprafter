@@ -48,7 +48,7 @@ use crate::commands::helper_interrupt::Noted as _;
 use backup_core::helper_pod::{
     explain_keep_alive_end, pg_helper_pod_spec, volume_pod_spec, SecretKey,
 };
-use backup_core::KubeExec;
+use backup_core::{KubeExec, KubeRestoreExec};
 use base64::Engine as _;
 use cli_core::kubectl_cache::process_env;
 use cli_core::{CliError, Result};
@@ -2312,7 +2312,7 @@ fn jetstream_restore_script(stream: &str) -> String {
 /// snapshot API by construction (ADR 0061 §4.2). The helper's container reads
 /// those by reference, in the NATS namespace where that Secret is; the
 /// restore never reads them itself (see `backup_core::helper_pod`).
-fn load_jetstream(data_dir: &Path, k: &dyn KubeExec, kubeconfig: &Path) -> Result<()> {
+fn load_jetstream(data_dir: &Path, k: &dyn KubeRestoreExec, kubeconfig: &Path) -> Result<()> {
     let artifacts = discover_stream_artifacts(data_dir);
     if artifacts.is_empty() {
         return Ok(());
@@ -2364,7 +2364,7 @@ struct NatsServer {
 /// and a `Completed` one never becomes Ready again, every later jetstream
 /// restore of the claim failed on it until someone deleted it.
 fn restore_claim_streams(
-    k: &dyn KubeExec,
+    k: &dyn KubeRestoreExec,
     ns: &str,
     claim: &str,
     server: &NatsServer,
@@ -2434,7 +2434,7 @@ fn resolve_claim_connection_secret(ns: &str, claim: &str, kubeconfig: &Path) -> 
 /// Restore every `data/pg/<ns>/<claim>.dump` via `pg_restore` over a helper
 /// pod, using the FRESH connection Secret (L3 — the post-provision creds, NOT
 /// the backed-up ones).
-fn load_pg_dumps(data_dir: &Path, k: &dyn KubeExec, kubeconfig: &Path) -> Result<()> {
+fn load_pg_dumps(data_dir: &Path, k: &dyn KubeRestoreExec, kubeconfig: &Path) -> Result<()> {
     let dumps = discover_pg_dumps(data_dir);
     if dumps.is_empty() {
         return Ok(());
@@ -2510,7 +2510,7 @@ fn load_one_pg(
     ns: &str,
     claim: &str,
     dump_path: &Path,
-    k: &dyn KubeExec,
+    k: &dyn KubeRestoreExec,
     kubeconfig: &Path,
     pg_image: &str,
 ) -> Result<()> {
@@ -2643,7 +2643,7 @@ fn run_pg_restore(
     claim: &str,
     conn: &PgConnection,
     dump_path: &Path,
-    k: &dyn KubeExec,
+    k: &dyn KubeRestoreExec,
     pg_image: &str,
     probe: &dyn Fn(&str) -> Result<()>,
 ) -> Result<()> {
@@ -2786,7 +2786,7 @@ fn poll_pg_reachable(
 fn load_volumes(
     data_dir: &Path,
     manifest: &BackupManifest,
-    k: &dyn KubeExec,
+    k: &dyn KubeRestoreExec,
     kubeconfig: &Path,
 ) -> Result<()> {
     for (ns, name, tar_path) in discover_nested_artifacts(data_dir, "volumes", "data.tar") {
@@ -2896,7 +2896,7 @@ fn load_one_volume(
     name: &str,
     pvc: &str,
     tar_path: &Path,
-    k: &dyn KubeExec,
+    k: &dyn KubeRestoreExec,
 ) -> Result<()> {
     let pod_name = truncate_pod_name(&format!("ld-vol-{name}"));
     let keep_alive = restore_helper_keep_alive(k)?;
@@ -2919,7 +2919,7 @@ fn load_one_volume(
 /// snapshot is whole-INSTANCE (all claims sharing a pool instance are in one
 /// snapshot), so we resolve each claim's fresh `status.instance` and restore
 /// each unique instance exactly once.
-fn load_redis(data_dir: &Path, k: &dyn KubeExec, kubeconfig: &Path) -> Result<()> {
+fn load_redis(data_dir: &Path, k: &dyn KubeRestoreExec, kubeconfig: &Path) -> Result<()> {
     let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (ns, claim, tar_path) in discover_nested_artifacts(data_dir, "redis", "dump.tar") {
         let instance = resolve_redis_instance(&ns, &claim, kubeconfig)?;
@@ -2953,7 +2953,11 @@ fn resolve_redis_instance(ns: &str, claim: &str, kubeconfig: &Path) -> Result<St
 /// then `DFLY LOAD` the latest summary. No scale, so the provisioner never sees
 /// the instance vanish and cannot re-provision (FLUSHDB) the claim's DB
 /// mid-restore (the failure the scale approach hit on --data-only).
-fn restore_one_redis_instance(instance: &str, tar_path: &Path, k: &dyn KubeExec) -> Result<()> {
+fn restore_one_redis_instance(
+    instance: &str,
+    tar_path: &Path,
+    k: &dyn KubeRestoreExec,
+) -> Result<()> {
     // DFLY LOAD works on the data port 6379, which is password-auth'd (the
     // admin port 9999 refuses DFLY LOAD). The password is the container's
     // own: see `DFLY_LOAD_SCRIPT`.
@@ -4079,32 +4083,6 @@ mod tests {
             unreachable!("restore never streams a pod's stdout to a file")
         }
 
-        fn exec_stream_from_file(
-            &self,
-            pod: &str,
-            ns: &str,
-            argv: &[&str],
-            input: &Path,
-        ) -> Result<()> {
-            self.execs.borrow_mut().push((
-                pod.to_string(),
-                ns.to_string(),
-                argv.iter().map(|s| s.to_string()).collect(),
-                input.to_path_buf(),
-            ));
-            if self.exec_fails {
-                return Err(CliError::Other("exec failed".into()));
-            }
-            if self.keep_alive_runs_out {
-                return Err(CliError::Other(
-                    "exec_stream_from_file: kubectl exec exited with exit status: 137.\n\
-                     kubectl stderr:\n  command terminated with exit code 137"
-                        .into(),
-                ));
-            }
-            Ok(())
-        }
-
         fn delete_pod_best_effort(&self, name: &str, ns: &str) {
             self.deleted
                 .borrow_mut()
@@ -4147,6 +4125,34 @@ mod tests {
                 "spec": {"containers": [{"command": ["sleep", "21600"]}]},
                 "status": {"containerStatuses": [{"state": {"terminated": {"exitCode": 0}}}]}
             })))
+        }
+    }
+
+    impl KubeRestoreExec for FakeKube {
+        fn exec_stream_from_file(
+            &self,
+            pod: &str,
+            ns: &str,
+            argv: &[&str],
+            input: &Path,
+        ) -> Result<()> {
+            self.execs.borrow_mut().push((
+                pod.to_string(),
+                ns.to_string(),
+                argv.iter().map(|s| s.to_string()).collect(),
+                input.to_path_buf(),
+            ));
+            if self.exec_fails {
+                return Err(CliError::Other("exec failed".into()));
+            }
+            if self.keep_alive_runs_out {
+                return Err(CliError::Other(
+                    "exec_stream_from_file: kubectl exec exited with exit status: 137.\n\
+                     kubectl stderr:\n  command terminated with exit code 137"
+                        .into(),
+                ));
+            }
+            Ok(())
         }
     }
 
