@@ -1171,8 +1171,10 @@ its deadline passes is abandoned and tried again, so one request that the
 Kubernetes API never answers can no longer hold a resource without a word. A
 Postgres call has a shorter limit of its own, so a Postgres server that does
 not answer at all does not end up here (a shared database's `Ready` condition
-gives the reason `AwaitingCluster`, which `apprafter db status` prints only
-while `Ready` is false; see [When the server is slow to
+gives the reason `AwaitingCluster`, which `apprafter db status` prints along with
+`AwaitingLock` and `StatementTimedOut` whenever the reason is not `Provisioned`
+— including while `Ready` stays true so you can still see the stalled pass on a
+serving database; see [When the server is slow to
 answer](../how-it-works/shared-databases.md#when-the-server-is-slow-to-answer));
 one that answers slowly, call after call, can. Source
 credentials, migration plans and the clean-up of retained claims have

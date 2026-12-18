@@ -378,20 +378,39 @@ fn status(name: &str, namespace: &str) -> Result<()> {
         println!();
         println!("  ExtensionUnavailable: {msg}");
     }
-    if !row.ready {
-        if let Some(conds) = db.pointer("/status/conditions").and_then(Value::as_array) {
-            if let Some(c) = conds
-                .iter()
-                .find(|c| c.get("type").and_then(Value::as_str) == Some("Ready"))
-            {
-                let reason = c.get("reason").and_then(Value::as_str).unwrap_or("?");
-                let msg = c.get("message").and_then(Value::as_str).unwrap_or("");
-                println!();
-                println!("  Not ready ({reason}): {msg}");
-            }
-        }
+    if let Some(line) = ready_condition_line(&db, row.ready) {
+        println!();
+        println!("  {line}");
     }
     Ok(())
+}
+
+/// Render the `Ready` condition notice of `apprafter db status`:
+/// - while `!ready`, `Not ready (<reason>): <message>`;
+/// - while `ready` with any non-empty reason other than `Provisioned`
+///   (`AwaitingLock`, `StatementTimedOut`, `AwaitingCluster`, …), a serving
+///   notice so a stalled reconcile pass stays visible without mistaking a
+///   live database for a broken one;
+/// - otherwise (`Provisioned`, missing reason, or no `Ready` condition), `None`.
+pub(crate) fn ready_condition_line(db: &Value, ready: bool) -> Option<String> {
+    let conds = db.pointer("/status/conditions").and_then(Value::as_array)?;
+    let c = conds
+        .iter()
+        .find(|c| c.get("type").and_then(Value::as_str) == Some("Ready"))?;
+    let msg = c.get("message").and_then(Value::as_str).unwrap_or("");
+    if !ready {
+        let reason = c.get("reason").and_then(Value::as_str).unwrap_or("?");
+        return Some(format!("Not ready ({reason}): {msg}"));
+    }
+    let reason = c
+        .get("reason")
+        .and_then(Value::as_str)
+        .filter(|r| !r.is_empty() && *r != "Provisioned")?;
+    Some(if msg.is_empty() {
+        format!("Ready (still serving — {reason})")
+    } else {
+        format!("Ready (still serving — {reason}): {msg}")
+    })
 }
 
 /// The `Reconcile:` line of `db status`, when the newest `ReconcileTimedOut`
@@ -656,6 +675,70 @@ mod tests {
         assert_eq!(
             reconcile_line(&database("u-db-1"), &[volume_event], noon()),
             None
+        );
+    }
+
+    fn db_with_ready_cond(reason: Option<&str>, message: Option<&str>) -> Value {
+        let mut cond = serde_json::Map::new();
+        cond.insert("type".into(), json!("Ready"));
+        cond.insert("status".into(), json!("True"));
+        if let Some(r) = reason {
+            cond.insert("reason".into(), json!(r));
+        }
+        if let Some(m) = message {
+            cond.insert("message".into(), json!(m));
+        }
+        json!({ "status": { "conditions": [Value::Object(cond)] } })
+    }
+
+    #[test]
+    fn ready_condition_line_suppresses_provisioned_and_absent_reasons() {
+        let provisioned = db_with_ready_cond(Some("Provisioned"), Some("all good"));
+        assert_eq!(ready_condition_line(&provisioned, true), None);
+
+        let missing_reason = db_with_ready_cond(None, Some("ignored"));
+        assert_eq!(ready_condition_line(&missing_reason, true), None);
+
+        let no_conds = json!({});
+        assert_eq!(ready_condition_line(&no_conds, true), None);
+        assert_eq!(ready_condition_line(&no_conds, false), None);
+    }
+
+    #[test]
+    fn ready_condition_line_surfaces_non_provisioned_reasons_while_serving() {
+        for (reason, msg) in [
+            ("AwaitingLock", "grant waiting on tenant lock"),
+            (
+                "StatementTimedOut",
+                "Postgres statement timed out after 30s",
+            ),
+            (
+                "AwaitingCluster",
+                "shared cluster did not answer within 45s",
+            ),
+        ] {
+            let db = db_with_ready_cond(Some(reason), Some(msg));
+            let line = ready_condition_line(&db, true)
+                .unwrap_or_else(|| panic!("expected notice for ready {reason}"));
+            assert!(line.contains("still serving"), "{line}");
+            assert!(!line.contains("Not ready"), "{line}");
+            assert!(line.contains(reason), "{line}");
+            assert!(line.contains(msg), "{line}");
+        }
+
+        let no_msg = db_with_ready_cond(Some("AwaitingLock"), None);
+        assert_eq!(
+            ready_condition_line(&no_msg, true).as_deref(),
+            Some("Ready (still serving — AwaitingLock)")
+        );
+    }
+
+    #[test]
+    fn ready_condition_line_keeps_not_ready_prefix_when_not_ready() {
+        let db = db_with_ready_cond(Some("AwaitingCluster"), Some("connection refused"));
+        assert_eq!(
+            ready_condition_line(&db, false).as_deref(),
+            Some("Not ready (AwaitingCluster): connection refused")
         );
     }
 }
