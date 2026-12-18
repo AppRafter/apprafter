@@ -4,10 +4,11 @@
 # The container exposes :80; the outer Caddy on the host adds TLS
 # and the public hostname (see landing/DEPLOY.md).
 #
-# Trailing-slash + extensionless URLs (`/privacy` and `/privacy/`
-# both resolve) are handled by `try_files`; missing routes serve
-# the prebuilt 404 page so the SPA-style flow stays consistent
-# between the in-cluster pod and a direct `caddy file_server`.
+# Root `/`, trailing-slash, and extensionless URLs (`/privacy` and
+# `/privacy/`) resolve directly via `{path}/index.html`; missing routes
+# fall through `=404` into `handle_errors` so unknown paths return a
+# genuine HTTP 404 with `/404.html` (avoiding both Caddy 2.11.8+
+# root-404 regression and soft-404 HTTP 200 responses).
 
 :80 {
 	root * /usr/share/caddy
@@ -25,7 +26,7 @@
 	@icons path /favicon.ico /favicon.svg /favicon-16.png /apple-touch-icon.png /og-image.png
 	header @icons Cache-Control "public, max-age=86400"
 
-	try_files {path} {path}/ /404.html
+	try_files {path} {path}/index.html =404
 
 	handle_errors {
 		rewrite * /404.html

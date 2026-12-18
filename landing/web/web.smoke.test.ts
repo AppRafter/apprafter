@@ -419,7 +419,9 @@ describe('container build surface (Phase J+)', () => {
   test('Caddyfile serves dist + 404 fallback + immutable cache for assets', () => {
     const cf = readFileSync(join(ROOT, 'Caddyfile'), 'utf8');
     expect(cf).toContain('/usr/share/caddy');
-    expect(cf).toContain('try_files');
+    expect(cf).toContain('try_files {path} {path}/index.html =404');
+    expect(cf).not.toContain('try_files {path} {path}/ /404.html');
+    expect(cf).toContain('handle_errors');
     expect(cf).toContain('/404.html');
     expect(cf).toContain('encode gzip zstd');
     expect(cf).toMatch(/\/fonts\/\*.*immutable/);
