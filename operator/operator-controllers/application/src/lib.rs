@@ -3014,6 +3014,12 @@ fn pod_failing_status(pod: &Pod) -> Option<(String, String)> {
         .flatten()
         .chain(status.container_statuses.iter().flatten());
     for cs in all_statuses {
+        let restarts = if cs.restart_count > 0 {
+            let suffix = if cs.restart_count == 1 { "" } else { "s" };
+            format!(" ({} restart{suffix})", cs.restart_count)
+        } else {
+            String::new()
+        };
         if let Some(waiting) = cs.state.as_ref().and_then(|s| s.waiting.as_ref()) {
             if let Some(reason) = waiting.reason.as_deref() {
                 if FAILING_WAIT_REASONS.contains(&reason) {
@@ -3026,7 +3032,10 @@ fn pod_failing_status(pod: &Pod) -> Option<(String, String)> {
                         .unwrap_or_default();
                     return Some((
                         reason.to_string(),
-                        format!("pod {pod_name} container {} {reason}{detail}", cs.name),
+                        format!(
+                            "pod {pod_name} container {} {reason}{restarts}{detail}",
+                            cs.name
+                        ),
                     ));
                 }
             }
@@ -3040,7 +3049,10 @@ fn pod_failing_status(pod: &Pod) -> Option<(String, String)> {
             if term.reason.as_deref() == Some("OOMKilled") || term.exit_code == 137 {
                 return Some((
                     "OOMKilled".to_string(),
-                    format!("pod {pod_name} container {} OOMKilled (exit 137)", cs.name),
+                    format!(
+                        "pod {pod_name} container {} OOMKilled{restarts} (exit 137)",
+                        cs.name
+                    ),
                 ));
             }
         }
@@ -9971,6 +9983,7 @@ mod stabilization_tests {
         pod.status = Some(PodStatus {
             container_statuses: Some(vec![ContainerStatus {
                 name: "app".to_string(),
+                restart_count: if reason == "CrashLoopBackOff" { 4 } else { 0 },
                 state: Some(ContainerState {
                     waiting: Some(ContainerStateWaiting {
                         reason: Some(reason.to_string()),
@@ -10132,7 +10145,12 @@ mod stabilization_tests {
                 message,
             } => {
                 assert_eq!(reason, "CrashLoopBackOff");
-                assert!(message.contains("web-1") && message.contains("back-off 5m"));
+                assert!(
+                    message.contains("web-1")
+                        && message.contains("4 restarts")
+                        && message.contains("back-off 5m"),
+                    "unexpected CrashLoopBackOff message: {message}"
+                );
             }
             other => panic!("expected Degraded, got {other:?}"),
         }
@@ -10296,20 +10314,38 @@ mod stabilization_tests {
         let ready = conds.iter().find(|c| c["type"] == "Ready").unwrap();
         assert_eq!(ready["status"], "False");
         assert_eq!(ready["reason"], "CrashLoopBackOff");
+        assert!(
+            ready["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("4 restarts"),
+            "expected restart count in Ready message: {ready:?}"
+        );
         let healthy = conds
             .iter()
             .find(|c| c["type"] == COND_WORKLOAD_HEALTHY)
             .unwrap();
         assert_eq!(healthy["status"], "False");
         assert_eq!(healthy["reason"], "CrashLoopBackOff");
+        assert!(
+            healthy["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("4 restarts"),
+            "expected restart count in WorkloadHealthy message: {healthy:?}"
+        );
 
         assert!(
             calls.iter().any(|(m, p, b)| {
                 m == "PATCH"
                     && p.ends_with("/applications/web/status")
                     && b["status"]["recentProblems"][0]["reason"] == "CrashLoopBackOff"
+                    && b["status"]["recentProblems"][0]["message"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("4 restarts")
             }),
-            "expected CrashLoopBackOff problem flush in {calls:#?}"
+            "expected CrashLoopBackOff problem flush with restart count in {calls:#?}"
         );
     }
 

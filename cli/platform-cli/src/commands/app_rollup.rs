@@ -922,4 +922,46 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn a_crashlooping_application_surfaces_as_a_problem_row() {
+        let now = t("2026-09-01T10:06:00+00:00");
+        let cr = json!({
+            "metadata": { "namespace": "demo", "name": "crash-app" },
+            "status": {
+                "phase": "Degraded",
+                "conditions": [
+                    {
+                        "type": "Ready",
+                        "status": "False",
+                        "reason": "CrashLoopBackOff",
+                        "message": "pod crash-app-7b9 Container app CrashLoopBackOff (4 restarts)",
+                        "lastTransitionTime": "2026-09-01T10:00:00+00:00"
+                    },
+                    {
+                        "type": "WorkloadHealthy",
+                        "status": "False",
+                        "reason": "CrashLoopBackOff",
+                        "message": "pod crash-app-7b9 container app CrashLoopBackOff (4 restarts)",
+                        "lastTransitionTime": "2026-09-01T10:00:00+00:00"
+                    }
+                ],
+                "recentProblems": [
+                    {
+                        "reason": "CrashLoopBackOff",
+                        "message": "pod crash-app-7b9 container app CrashLoopBackOff (4 restarts)",
+                        "firstSeen": "2026-09-01T10:00:00+00:00",
+                        "lastSeen": "2026-09-01T10:05:00+00:00",
+                        "count": 3
+                    }
+                ]
+            }
+        });
+        let argo = vec![argo_app("crash-app", "prod", "demo", "crash-app")];
+        let rows = problem_app_rows(&[&cr], &argo, &now);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].contains("crash-app (prod)"), "{rows:?}");
+        assert!(rows[0].contains("CrashLoopBackOff"), "{rows:?}");
+        assert!(rows[0].contains("4 restarts"), "{rows:?}");
+    }
 }
