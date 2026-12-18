@@ -430,7 +430,10 @@ mod tests {
         assert_eq!(parsed.servers[0].name, "node-new");
         assert_eq!(parsed.servers[0].status, ServerStatus::Unknown);
         assert_eq!(
-            parsed.servers[0].labels.get("apprafter").map(String::as_str),
+            parsed.servers[0]
+                .labels
+                .get("apprafter")
+                .map(String::as_str),
             Some("true")
         );
         assert_eq!(parsed.servers[1].id, 102);

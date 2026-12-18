@@ -580,8 +580,9 @@ fn freeze_patch_body(component: &str, pin: &str) -> String {
 fn upgrade_patch_body(to: Option<&str>) -> String {
     match to {
         Some(v) => serde_json::json!({ "spec": { "pin": v } }).to_string(),
-        None => serde_json::json!({ "spec": { "pin": Value::Null, "autoUpgrade": true } })
-            .to_string(),
+        None => {
+            serde_json::json!({ "spec": { "pin": Value::Null, "autoUpgrade": true } }).to_string()
+        }
     }
 }
 
