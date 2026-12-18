@@ -964,4 +964,67 @@ mod tests {
         assert!(rows[0].contains("CrashLoopBackOff"), "{rows:?}");
         assert!(rows[0].contains("4 restarts"), "{rows:?}");
     }
+
+    #[test]
+    fn wi821_crashlooping_bundle_workload_surfaces_in_status_rollup() {
+        let now = t("2026-11-05T13:55:00+00:00");
+        let atm_api = json!({
+            "metadata": { "namespace": "atm", "name": "atm-api" },
+            "status": { "phase": "Ready" }
+        });
+        let atm_worker = json!({
+            "metadata": { "namespace": "atm", "name": "atm-worker" },
+            "status": {
+                "phase": "Degraded",
+                "conditions": [
+                    {
+                        "type": "Ready",
+                        "status": "False",
+                        "reason": "CrashLoopBackOff",
+                        "message": "pod atm-worker-fb947dd4f-wdjfh container atm-worker CrashLoopBackOff (31 restarts): back-off 5m0s restarting failed container=atm-worker",
+                        "lastTransitionTime": "2026-11-05T11:37:00+00:00"
+                    },
+                    {
+                        "type": "WorkloadHealthy",
+                        "status": "False",
+                        "reason": "CrashLoopBackOff",
+                        "message": "pod atm-worker-fb947dd4f-wdjfh container atm-worker CrashLoopBackOff (31 restarts): back-off 5m0s restarting failed container=atm-worker",
+                        "lastTransitionTime": "2026-11-05T11:37:00+00:00"
+                    }
+                ],
+                "recentProblems": [
+                    {
+                        "reason": "CrashLoopBackOff",
+                        "message": "pod atm-worker-fb947dd4f-wdjfh container atm-worker CrashLoopBackOff (31 restarts)",
+                        "firstSeen": "2026-11-05T11:37:00+00:00",
+                        "lastSeen": "2026-11-05T13:54:00+00:00",
+                        "count": 31
+                    }
+                ]
+            }
+        });
+        let bundle = json!({
+            "metadata": {
+                "name": "atm",
+                "labels": { "apprafter.io/application": "atm" }
+            },
+            "spec": { "destination": { "namespace": "atm" } },
+            "status": { "resources": [
+                { "group": "apprafter.io", "kind": "Application",
+                  "name": "atm-api", "namespace": "atm", "version": "v1alpha1" },
+                { "group": "apprafter.io", "kind": "Application",
+                  "name": "atm-worker", "namespace": "atm", "version": "v1alpha1" }
+            ]}
+        });
+
+        let rows = problem_app_rows(&[&atm_api, &atm_worker], &[bundle], &now);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].starts_with("atm"), "{rows:?}");
+        assert!(
+            !rows[0].contains("claimed by no registered application"),
+            "{rows:?}"
+        );
+        assert!(rows[0].contains("CrashLoopBackOff"), "{rows:?}");
+        assert!(rows[0].contains("31 restarts"), "{rows:?}");
+    }
 }
