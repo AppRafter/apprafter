@@ -20,6 +20,7 @@ pub enum ServerStatus {
     Deleting,
     Migrating,
     Rebuilding,
+    #[serde(other)]
     Unknown,
 }
 
@@ -389,4 +390,51 @@ pub struct Location {
 #[derive(Debug, Clone, Deserialize)]
 pub struct LocationListResponse {
     pub locations: Vec<Location>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_status_deserializes_unknown_wire_values_as_unknown() {
+        for raw in [r#""provisioning""#, r#""maintenance""#, r#""unknown""#] {
+            let status: ServerStatus = serde_json::from_str(raw).unwrap();
+            assert_eq!(status, ServerStatus::Unknown, "wire status {raw}");
+        }
+        let running: ServerStatus = serde_json::from_str(r#""running""#).unwrap();
+        assert_eq!(running, ServerStatus::Running);
+    }
+
+    #[test]
+    fn server_list_response_parses_when_one_server_has_unrecognized_status() {
+        let json = r#"{
+            "servers": [
+                {
+                    "id": 101,
+                    "name": "node-new",
+                    "status": "provisioning",
+                    "labels": { "apprafter": "true" }
+                },
+                {
+                    "id": 102,
+                    "name": "node-live",
+                    "status": "running",
+                    "labels": { "apprafter": "true" }
+                }
+            ]
+        }"#;
+        let parsed: ServerListResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.servers.len(), 2);
+        assert_eq!(parsed.servers[0].id, 101);
+        assert_eq!(parsed.servers[0].name, "node-new");
+        assert_eq!(parsed.servers[0].status, ServerStatus::Unknown);
+        assert_eq!(
+            parsed.servers[0].labels.get("apprafter").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(parsed.servers[1].id, 102);
+        assert_eq!(parsed.servers[1].name, "node-live");
+        assert_eq!(parsed.servers[1].status, ServerStatus::Running);
+    }
 }
