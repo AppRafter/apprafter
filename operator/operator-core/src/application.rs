@@ -900,7 +900,26 @@ pub const ANN_IMAGE_PIN: &str = "apprafter.io/image-pin";
 /// Annotation carrying the RFC3339 time the pin was placed (ADR 0059).
 pub const ANN_IMAGE_PINNED_AT: &str = "apprafter.io/image-pinned-at";
 
-/// `ImageResolved` — tri-state since ADR 0059, because "absent" was already
+/// Annotation carrying the name of the pending app-scope MigrationPlan approved
+/// via Argo CD UI action (`resource.customizations.actions.apprafter.io_Application`,
+/// WI-294). Only `argocd-server`, the operator SA, or cluster-admin may set it
+/// (enforced by the admission webhook and refused in Git manifests by cue-cmp).
+pub const ANN_APPROVE_MIGRATION: &str = "apprafter.io/approve-migration";
+
+/// Summary of the active gating app-scope `MigrationPlan`, surfaced on
+/// `Application.status.pendingMigration` so Argo CD resource health/actions can
+/// display the badge and approve action directly on the bundle's `Application`
+/// node (WI-294).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingMigrationStatus {
+    pub plan: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub classifications: Vec<String>,
+    pub changes_count: u32,
+}
+
+/// `COND_IMAGE_RESOLVED` — tri-state since ADR 0059, because "absent" was already
 /// spent on `imagePolicy.resolve: off` and could not carry a fourth meaning.
 ///
 ///  * `True` / `Resolved` — tag→digest lookup succeeded.
@@ -992,6 +1011,13 @@ pub struct ApplicationStatus {
     /// five other status fields already ride it.
     #[serde(default, skip_serializing, rename = "recentProblems")]
     pub recent_problems: Vec<crate::problems::RecentProblem>,
+    /// Active gating app-scope MigrationPlan summary (WI-294).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "pendingMigration"
+    )]
+    pub pending_migration: Option<PendingMigrationStatus>,
 }
 
 // `PHASE_AWAITING_MIGRATION_APPROVAL` + `COND_MIGRATION_PENDING` moved to
@@ -1022,6 +1048,21 @@ pub const PHASE_ENV_SECRET_MISSING: &str = "EnvSecretMissing";
 /// the webhook should reject this at admission, so it is a defense-in-depth
 /// terminal state, not a routine one.
 pub const PHASE_INVALID_EFFECTIVE_SPEC: &str = "InvalidEffectiveSpec";
+
+/// `status.phase`: Deployment has 0 ready replicas and is still rolling/starting
+/// with no crashing container observed yet (WI-295).
+pub const PHASE_PROGRESSING: &str = "Progressing";
+
+/// `status.phase`: Deployment has 0 ready replicas and at least one pod is in a
+/// failing state such as `CrashLoopBackOff` or `ImagePullBackOff` (WI-295).
+pub const PHASE_DEGRADED: &str = "Degraded";
+
+/// Condition reflecting live workload pod/Deployment health alongside apply status (WI-295).
+pub const COND_WORKLOAD_HEALTHY: &str = "WorkloadHealthy";
+
+/// Reason emitted on `Ready` and `WorkloadHealthy` while 0 replicas are ready and
+/// pods are still starting without failure (WI-295).
+pub const REASON_WORKLOAD_PROGRESSING: &str = "WorkloadProgressing";
 
 /// k8s-style condition (mirrors `meta/v1.Condition`). Operator
 /// emits `Ready` of `True` after a successful reconcile.

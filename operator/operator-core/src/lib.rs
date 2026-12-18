@@ -30,10 +30,12 @@ pub use application::{
     ApplicationEnvOverride, ApplicationExpose, ApplicationSpec, ApplicationStatus,
     ContainerRecommendation, DiskClaim, EnvConfigStatus, EnvRef, EnvValue, ExposeOverride,
     ImagePolicy, JetStreamConsume, JetStreamConsumerLimits, JetStreamDeadLetter, JetStreamNeed,
-    JetStreamStream, NeedEntry, Needs, OneOrMany, Probe, Probes, RecommendedResources, ServiceNeed,
-    StatusImage, StatusImagePin, StatusImagePrevious, ANN_IMAGE_PIN, ANN_IMAGE_PINNED_AT,
-    COND_IMAGE_RESOLVED, COND_PUBLIC_ROUTE_READY, COND_RESOURCE_CLAIM_PENDING,
-    PHASE_AWAITING_RESOURCE_CLAIM, PHASE_ENV_SECRET_MISSING, PHASE_INVALID_EFFECTIVE_SPEC,
+    JetStreamStream, NeedEntry, Needs, OneOrMany, PendingMigrationStatus, Probe, Probes,
+    RecommendedResources, ServiceNeed, StatusImage, StatusImagePin, StatusImagePrevious,
+    ANN_APPROVE_MIGRATION, ANN_IMAGE_PIN, ANN_IMAGE_PINNED_AT, COND_IMAGE_RESOLVED,
+    COND_PUBLIC_ROUTE_READY, COND_RESOURCE_CLAIM_PENDING, COND_WORKLOAD_HEALTHY,
+    PHASE_AWAITING_RESOURCE_CLAIM, PHASE_DEGRADED, PHASE_ENV_SECRET_MISSING,
+    PHASE_INVALID_EFFECTIVE_SPEC, PHASE_PROGRESSING, REASON_WORKLOAD_PROGRESSING,
 };
 pub use leader::{LeaderConfig, LeaderElection, LeaderError};
 pub use matching::{matches, select_provider, Candidate};
@@ -43,7 +45,7 @@ pub use migration_plan::{
     ExecutedStep, MigrationApplicationRef, MigrationApplicationScope, MigrationChange,
     MigrationPlan, MigrationPlanScope, MigrationPlanSpec, MigrationPlanStatus,
     MigrationPlatformScope, MigrationRisks, MigrationSourceCredentialRef,
-    MigrationSourceCredentialScope, MigrationStep, MigrationTrigger,
+    MigrationSourceCredentialScope, MigrationStep, MigrationTrigger, ANN_MIGRATION_ACTION,
 };
 pub use migration_state::{
     decide, plan_state, plan_state_no_change, MigrationDecision, PlanState, COND_MIGRATION_PENDING,

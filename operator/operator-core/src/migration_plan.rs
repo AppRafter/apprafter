@@ -15,6 +15,12 @@ use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// Annotation carrying an Argo CD UI resource action (`approve` or `reject`)
+/// written onto a `MigrationPlan` (WI-294). `MigrationController` consumes it
+/// and patches `status.phase`, since Argo CD patches the main object rather than
+/// `/status`.
+pub const ANN_MIGRATION_ACTION: &str = "apprafter.io/migration-action";
+
 #[derive(CustomResource, Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
 #[kube(
     group = "apprafter.io",

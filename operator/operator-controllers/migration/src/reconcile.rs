@@ -14,7 +14,8 @@
 //! progress marker, so a reconcile mid-step never re-runs
 //! a step that already completed.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -24,13 +25,13 @@ use kube::api::{Api, ListParams, Patch, PatchParams};
 use kube::runtime::controller::Action;
 use kube::runtime::Controller;
 use kube::{Client, Resource as _, ResourceExt};
-use serde_json::json;
+use serde_json::{json, Value};
 use thiserror::Error;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use operator_core::{
     ExecutedStep, Metrics, MigrationError, MigrationPlan, MigrationPlanStatus, MigrationStrategy,
-    StepOutcome,
+    StepOutcome, ANN_MIGRATION_ACTION,
 };
 
 use crate::strategy::{
@@ -53,6 +54,7 @@ const KIND: &str = "MigrationPlan";
 pub const REPORTER_CONTROLLER: &str = "apprafter-migration-controller";
 
 const RECONCILE_REQUEUE_AFTER_PROGRESS: Duration = Duration::from_secs(1);
+const MAX_PROGRESS_REQUEUE_AFTER: Duration = Duration::from_secs(60);
 const ERROR_REQUEUE_AFTER: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Error)]
@@ -108,6 +110,65 @@ pub struct Context {
     pub application_strategy: ApplicationMigrationStrategy,
     pub platform_strategy: PlatformMigrationStrategy,
     pub sourcecredential_strategy: SourceCredentialMigrationStrategy,
+    /// Per-plan `(phase, executed_len, stall_count)` so a plan stuck repeating
+    /// `approved`/`executing` without advancing steps backs off up to 60s instead
+    /// of spinning every 1s (WI-296).
+    progress_stalls: Mutex<ProgressStallsMap>,
+}
+
+type ProgressStallsMap = HashMap<(String, String), (String, usize, u32)>;
+
+/// Exponential backoff for `approved` / `executing` MigrationPlans when no
+/// step progress occurred between consecutive passes (WI-296).
+fn progress_requeue_delay(stall_count: u32) -> Duration {
+    match stall_count {
+        0 => RECONCILE_REQUEUE_AFTER_PROGRESS,
+        1 => Duration::from_secs(2),
+        2 => Duration::from_secs(4),
+        3 => Duration::from_secs(8),
+        4 => Duration::from_secs(15),
+        5 => Duration::from_secs(30),
+        _ => MAX_PROGRESS_REQUEUE_AFTER,
+    }
+}
+
+fn observe_progress_delay(
+    ctx: &Context,
+    namespace: &str,
+    name: &str,
+    phase: &str,
+    executed_len: usize,
+) -> Duration {
+    let key = (namespace.to_string(), name.to_string());
+    let mut guard = match ctx.progress_stalls.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let stall_count = match guard.get(&key) {
+        Some((prev_phase, prev_len, prev_stalls))
+            if prev_phase == phase && *prev_len == executed_len =>
+        {
+            prev_stalls.saturating_add(1)
+        }
+        _ => 0,
+    };
+    guard.insert(key, (phase.to_string(), executed_len, stall_count));
+    drop(guard);
+    if stall_count == 3 {
+        warn!(
+            plan = %name, %namespace, %phase, executed_len,
+            "MigrationPlan stalled in progress state — backing off requeue up to 60s"
+        );
+    }
+    progress_requeue_delay(stall_count)
+}
+
+fn clear_progress_stalls(ctx: &Context, namespace: &str, name: &str) {
+    let mut guard = match ctx.progress_stalls.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.remove(&(namespace.to_string(), name.to_string()));
 }
 
 /// Spawn the controller. Returns when the underlying watcher
@@ -120,6 +181,7 @@ pub async fn run(client: Client, metrics: Arc<Metrics>) -> Result<(), Error> {
         application_strategy: ApplicationMigrationStrategy,
         platform_strategy: PlatformMigrationStrategy::new(client.clone()),
         sourcecredential_strategy: SourceCredentialMigrationStrategy,
+        progress_stalls: Mutex::new(HashMap::new()),
     });
 
     let api: Api<MigrationPlan> = Api::all(client);
@@ -131,7 +193,7 @@ pub async fn run(client: Client, metrics: Arc<Metrics>) -> Result<(), Error> {
     .run(reconcile_with_deadline, error_policy, ctx)
     .for_each(|res| async move {
         match res {
-            Ok((obj, _)) => info!(plan = %obj.name, "migration reconcile completed"),
+            Ok((obj, _)) => debug!(plan = %obj.name, "migration reconcile completed"),
             Err(e) => warn!(error = %e, "migration reconcile error"),
         }
     })
@@ -191,22 +253,124 @@ async fn reconcile(plan: Arc<MigrationPlan>, ctx: Arc<Context>) -> Result<Action
         .and_then(|s| s.phase.as_deref())
         .unwrap_or("pending-approval")
         .to_string();
-    info!(plan = %name, %phase, "reconcile");
+    let recent_rate = ctx
+        .metrics
+        .record_reconcile_object(KIND, &namespace, &name, Utc::now());
+    if recent_rate > operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN
+        && (recent_rate == operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN + 1
+            || recent_rate.is_multiple_of(20))
+    {
+        warn!(
+            plan = %name, %namespace,
+            reconciles_per_min = recent_rate,
+            "high reconcile frequency detected on MigrationPlan"
+        );
+    }
+    debug!(plan = %name, %phase, "reconcile");
 
     let strategy = pick_strategy(&plan, &ctx)?;
+
+    let pending_action = plan
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(ANN_MIGRATION_ACTION))
+        .map(|s| s.trim());
+
+    if let Some(action) = pending_action {
+        if phase == "pending-approval" {
+            match action {
+                "approve" => {
+                    let new_status = with_phase(plan.status.as_ref(), "approved");
+                    write_status(&ctx, &namespace, &name, &new_status).await?;
+                    if let Err(e) = clear_migration_action_annotation(&ctx, &namespace, &name).await
+                    {
+                        warn!(
+                            plan = %name,
+                            %namespace,
+                            error = %e,
+                            "could not clear migration-action annotation after approval"
+                        );
+                    }
+                    info!(plan = %name, %namespace, "approved MigrationPlan via Argo CD annotation");
+                    return Ok(Action::requeue(RECONCILE_REQUEUE_AFTER_PROGRESS));
+                }
+                "reject" => {
+                    if plan.spec.scope.type_ == "platform" {
+                        let new_status = with_phase(plan.status.as_ref(), "rejected");
+                        write_status(&ctx, &namespace, &name, &new_status).await?;
+                        if let Err(e) =
+                            clear_migration_action_annotation(&ctx, &namespace, &name).await
+                        {
+                            warn!(
+                                plan = %name,
+                                %namespace,
+                                error = %e,
+                                "could not clear migration-action annotation after rejection"
+                            );
+                        }
+                        info!(plan = %name, %namespace, "rejected platform MigrationPlan via Argo CD annotation");
+                        return Ok(Action::requeue(RECONCILE_REQUEUE_AFTER_PROGRESS));
+                    }
+                    warn!(
+                        plan = %name,
+                        %namespace,
+                        scope = %plan.spec.scope.type_,
+                        "ADR 0027 forbids rejecting non-platform MigrationPlan; clearing annotation"
+                    );
+                    clear_migration_action_annotation(&ctx, &namespace, &name).await?;
+                    return Ok(Action::await_change());
+                }
+                other => {
+                    warn!(
+                        plan = %name,
+                        %namespace,
+                        action = %other,
+                        "unrecognized migration-action annotation value; clearing"
+                    );
+                    clear_migration_action_annotation(&ctx, &namespace, &name).await?;
+                    return Ok(Action::await_change());
+                }
+            }
+        }
+        debug!(
+            plan = %name,
+            %namespace,
+            %phase,
+            action = %action,
+            "clearing stale migration-action annotation outside pending-approval"
+        );
+        if let Err(e) = clear_migration_action_annotation(&ctx, &namespace, &name).await {
+            warn!(
+                plan = %name,
+                %namespace,
+                error = %e,
+                "could not clear stale migration-action annotation"
+            );
+        }
+    }
 
     match phase.as_str() {
         // Awaiting external approval / reject — no work for
         // the controller. Future watch events (status patches)
         // trigger another reconcile.
-        "pending-approval" => Ok(Action::await_change()),
+        "pending-approval" => {
+            clear_progress_stalls(&ctx, &namespace, &name);
+            Ok(Action::await_change())
+        }
 
         // External flip to `approved`. Move to `executing` so
         // step execution starts on the next reconcile cycle.
         "approved" => {
+            let executed_len = plan
+                .status
+                .as_ref()
+                .and_then(|s| s.executed_steps.as_ref())
+                .map_or(0, Vec::len);
+            let delay = observe_progress_delay(&ctx, &namespace, &name, "approved", executed_len);
             let new_status = with_phase(plan.status.as_ref(), "executing");
             write_status(&ctx, &namespace, &name, &new_status).await?;
-            Ok(Action::requeue(RECONCILE_REQUEUE_AFTER_PROGRESS))
+            Ok(Action::requeue(delay))
         }
 
         "executing" => {
@@ -233,13 +397,14 @@ async fn reconcile(plan: Arc<MigrationPlan>, ctx: Arc<Context>) -> Result<Action
         // the transition); the marker still gets set so the
         // sealing behaviour is uniform across scopes.
         "rejected" => {
+            clear_progress_stalls(&ctx, &namespace, &name);
             let already_applied = plan
                 .status
                 .as_ref()
                 .and_then(|s| s.rejected_at.as_deref())
                 .is_some();
             if already_applied {
-                info!(plan = %name, "rejected plan already sealed — skipping strategy.reject");
+                debug!(plan = %name, "rejected plan already sealed — skipping strategy.reject");
                 return Ok(Action::await_change());
             }
             strategy.reject(plan.as_ref()).await?;
@@ -252,7 +417,10 @@ async fn reconcile(plan: Arc<MigrationPlan>, ctx: Arc<Context>) -> Result<Action
 
         // Sealed states — no further action; controller awaits
         // external deletes / new plans.
-        "completed" | "failed" => Ok(Action::await_change()),
+        "completed" | "failed" => {
+            clear_progress_stalls(&ctx, &namespace, &name);
+            Ok(Action::await_change())
+        }
 
         other => Err(Error::UnknownPhase(other.to_string())),
     }
@@ -349,10 +517,22 @@ async fn execute_next_step(
     write_status(ctx, namespace, name, &new_status).await?;
 
     if next_phase == "executing" {
-        Ok(Action::requeue(RECONCILE_REQUEUE_AFTER_PROGRESS))
+        let delay = observe_progress_delay(
+            ctx,
+            namespace,
+            name,
+            "executing",
+            new_executed_len_for_delay(&new_status),
+        );
+        Ok(Action::requeue(delay))
     } else {
+        clear_progress_stalls(ctx, namespace, name);
         Ok(Action::await_change())
     }
+}
+
+fn new_executed_len_for_delay(status: &MigrationPlanStatus) -> usize {
+    status.executed_steps.as_ref().map_or(0, Vec::len)
 }
 
 fn with_phase(prior: Option<&MigrationPlanStatus>, phase: &str) -> MigrationPlanStatus {
@@ -394,6 +574,24 @@ async fn write_status(
         &Patch::Apply(&body),
     )
     .await?;
+    Ok(())
+}
+
+async fn clear_migration_action_annotation(
+    ctx: &Context,
+    namespace: &str,
+    name: &str,
+) -> Result<(), Error> {
+    let api: Api<MigrationPlan> = Api::namespaced(ctx.client.clone(), namespace);
+    let patch = json!({
+        "metadata": {
+            "annotations": {
+                ANN_MIGRATION_ACTION: Value::Null,
+            }
+        }
+    });
+    api.patch(name, &PatchParams::default(), &Patch::Merge(&patch))
+        .await?;
     Ok(())
 }
 
@@ -640,6 +838,7 @@ mod tests {
             application_strategy: ApplicationMigrationStrategy,
             platform_strategy: PlatformMigrationStrategy::new(client),
             sourcecredential_strategy: SourceCredentialMigrationStrategy,
+            progress_stalls: Mutex::new(HashMap::new()),
         })
     }
 
@@ -721,6 +920,7 @@ mod tests {
             application_strategy: ApplicationMigrationStrategy,
             platform_strategy: PlatformMigrationStrategy::new(client),
             sourcecredential_strategy: SourceCredentialMigrationStrategy,
+            progress_stalls: Mutex::new(HashMap::new()),
         })
     }
 
@@ -883,6 +1083,199 @@ mod tests {
         assert!(
             production.contains(wired),
             "run() must drive reconcile_with_deadline, not the unbounded reconcile"
+        );
+    }
+
+    #[tokio::test]
+    async fn stuck_executing_plan_backs_off_to_60s_and_resets_on_progress() {
+        assert_eq!(progress_requeue_delay(0), Duration::from_secs(1));
+        assert_eq!(progress_requeue_delay(1), Duration::from_secs(2));
+        assert_eq!(progress_requeue_delay(2), Duration::from_secs(4));
+        assert_eq!(progress_requeue_delay(3), Duration::from_secs(8));
+        assert_eq!(progress_requeue_delay(4), Duration::from_secs(15));
+        assert_eq!(progress_requeue_delay(5), Duration::from_secs(30));
+        assert_eq!(progress_requeue_delay(6), Duration::from_secs(60));
+        assert_eq!(progress_requeue_delay(50), Duration::from_secs(60));
+
+        let ctx = stalled_context();
+        assert_eq!(
+            observe_progress_delay(&ctx, "demo", "p1", "approved", 0),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            observe_progress_delay(&ctx, "demo", "p1", "approved", 0),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            observe_progress_delay(&ctx, "demo", "p1", "approved", 0),
+            Duration::from_secs(4)
+        );
+        // Advancing phase or step resets the stall counter back to 1s.
+        assert_eq!(
+            observe_progress_delay(&ctx, "demo", "p1", "executing", 1),
+            Duration::from_secs(1)
+        );
+        clear_progress_stalls(&ctx, "demo", "p1");
+    }
+
+    fn recording_plan_client(scope_type: &str, phase: &str) -> (Client, RecordedCalls) {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = log.clone();
+        let scope_type = scope_type.to_string();
+        let phase = phase.to_string();
+        let service = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+            let sink = sink.clone();
+            let scope_type = scope_type.clone();
+            let phase = phase.clone();
+            async move {
+                let method = req.method().to_string();
+                let uri = req.uri().to_string();
+                let bytes = req.into_body().collect_bytes().await.expect("request body");
+                let body: serde_json::Value =
+                    serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+                sink.lock().expect("log").push((method, uri, body));
+                let mut p = build_plan(&scope_type, vec![step(1)], Some(&phase));
+                p.metadata.namespace = Some("apps".into());
+                let payload = serde_json::to_value(&p).expect("plan json");
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(kube::client::Body::from(
+                            serde_json::to_vec(&payload).expect("json"),
+                        ))
+                        .expect("response"),
+                )
+            }
+        });
+        (Client::new(service, "apps"), log)
+    }
+
+    #[tokio::test]
+    async fn migration_action_approve_patches_status_and_clears_annotation() {
+        let (client, log) = recording_plan_client("application", "pending-approval");
+        let mut plan = build_plan("application", vec![step(1)], Some("pending-approval"));
+        plan.metadata.namespace = Some("apps".into());
+        plan.metadata.annotations = Some(std::collections::BTreeMap::from([(
+            ANN_MIGRATION_ACTION.to_string(),
+            "approve".to_string(),
+        )]));
+
+        let action = reconcile(Arc::new(plan), context_with(client))
+            .await
+            .expect("approve action succeeds");
+        assert_eq!(action, Action::requeue(RECONCILE_REQUEUE_AFTER_PROGRESS));
+
+        let calls = log.lock().expect("log");
+        assert!(
+            calls.iter().any(|(m, u, b)| {
+                m == "PATCH"
+                    && u.contains("/migrationplans/p/status")
+                    && b.pointer("/status/phase") == Some(&json!("approved"))
+            }),
+            "expected status.phase=approved patch in {calls:#?}"
+        );
+        assert!(
+            calls.iter().any(|(m, u, b)| {
+                m == "PATCH"
+                    && !u.contains("/status")
+                    && b.pointer("/metadata/annotations")
+                        .and_then(|a| a.get(ANN_MIGRATION_ACTION))
+                        == Some(&Value::Null)
+            }),
+            "expected annotation removal patch in {calls:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn migration_action_reject_on_platform_patches_status_and_clears_annotation() {
+        let (client, log) = recording_plan_client("platform", "pending-approval");
+        let mut plan = build_plan("platform", vec![step(1)], Some("pending-approval"));
+        plan.metadata.namespace = Some("apprafter-system".into());
+        plan.metadata.annotations = Some(std::collections::BTreeMap::from([(
+            ANN_MIGRATION_ACTION.to_string(),
+            "reject".to_string(),
+        )]));
+
+        let action = reconcile(Arc::new(plan), context_with(client))
+            .await
+            .expect("platform reject action succeeds");
+        assert_eq!(action, Action::requeue(RECONCILE_REQUEUE_AFTER_PROGRESS));
+
+        let calls = log.lock().expect("log");
+        assert!(
+            calls.iter().any(|(m, u, b)| {
+                m == "PATCH"
+                    && u.contains("/migrationplans/p/status")
+                    && b.pointer("/status/phase") == Some(&json!("rejected"))
+            }),
+            "expected status.phase=rejected patch in {calls:#?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|(m, u, _)| m == "PATCH" && !u.contains("/status")),
+            "expected annotation removal patch in {calls:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn migration_action_reject_on_application_clears_annotation_without_rejecting() {
+        let (client, log) = recording_plan_client("application", "pending-approval");
+        let mut plan = build_plan("application", vec![step(1)], Some("pending-approval"));
+        plan.metadata.namespace = Some("apps".into());
+        plan.metadata.annotations = Some(std::collections::BTreeMap::from([(
+            ANN_MIGRATION_ACTION.to_string(),
+            "reject".to_string(),
+        )]));
+
+        let action = reconcile(Arc::new(plan), context_with(client))
+            .await
+            .expect("application reject clears annotation");
+        assert_eq!(action, Action::await_change());
+
+        let calls = log.lock().expect("log");
+        assert!(
+            !calls
+                .iter()
+                .any(|(m, u, _)| m == "PATCH" && u.contains("/status")),
+            "application-scope reject must NOT patch status: {calls:#?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|(m, u, _)| m == "PATCH" && !u.contains("/status")),
+            "expected annotation removal patch in {calls:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_migration_action_on_completed_plan_is_cleared_without_status_patch() {
+        let (client, log) = recording_plan_client("application", "completed");
+        let mut plan = build_plan("application", vec![step(1)], Some("completed"));
+        plan.metadata.namespace = Some("apps".into());
+        plan.metadata.annotations = Some(std::collections::BTreeMap::from([(
+            ANN_MIGRATION_ACTION.to_string(),
+            "approve".to_string(),
+        )]));
+
+        let action = reconcile(Arc::new(plan), context_with(client))
+            .await
+            .expect("stale annotation cleared");
+        assert_eq!(action, Action::await_change());
+
+        let calls = log.lock().expect("log");
+        assert!(
+            !calls
+                .iter()
+                .any(|(m, u, _)| m == "PATCH" && u.contains("/status")),
+            "completed plan must not patch status: {calls:#?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|(m, u, _)| m == "PATCH" && !u.contains("/status")),
+            "expected stale annotation removal patch in {calls:#?}"
         );
     }
 }
