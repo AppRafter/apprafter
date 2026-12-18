@@ -242,6 +242,17 @@ pub const CLAIMS: &[Claim] = &[
                   the manifest that silently dropped their streams.",
         holds_today: true,
     },
+    Claim {
+        phrase: "the namespace the operator watches",
+        evidence: "operator/operator-controllers/application/src/lib.rs",
+        anchor: "let apps: Api<Application> = Api::all(client.clone());",
+        truth: Expect::Absent,
+        because: "quickstart.md, app add --namespace help, and scaffold templates \
+                  claimed apprafter is 'the namespace the operator watches', causing \
+                  users and agents to pile every app into apprafter while the \
+                  Application controller actually watches Api::all across every namespace.",
+        holds_today: false,
+    },
 ];
 
 /// Whether a claim's phrase is true of the tree right now.

@@ -83,9 +83,13 @@ package v1alpha1
 	// render the reference verbatim, no registry poll.
 	imagePolicy?: #ImagePolicy
 
-	// Container resource requests/limits (2.16d). Keys are resource
-	// names (cpu, memory, ephemeral-storage); values are Kubernetes
-	// quantities. Quantity format + request<=limit are webhook-enforced.
+	// Optional container resource requests/limits (2.16d). Omitting
+	// `resources` is NOT an oversight — the platform applies starting
+	// defaults and VPA vertically right-sizes the running pod. Writing
+	// any `resources` block is an explicit opt-out from VPA for that
+	// application in that environment. Keys are resource names (cpu,
+	// memory, ephemeral-storage); values are Kubernetes quantities.
+	// Quantity format + request<=limit are webhook-enforced.
 	resources?: #Resources
 
 	// Liveness / readiness / startup probes (2.28 / ADR 0065). An absent
@@ -100,6 +104,8 @@ package v1alpha1
 	replicas?: int & >=0
 
 	expose?: {
+		// Container listen port (`targetPort`). The rendered Kubernetes
+		// Service always listens on port 80 and forwards to this port.
 		port: int & >0 & <=65535
 		// Visibility. `public` → the operator emits an HTTPRoute on the
 		// platform Gateway (1.83b); `internal` (default) → ClusterIP only;
@@ -114,9 +120,12 @@ package v1alpha1
 		// scalar|array union to x-kubernetes-preserve-unknown-fields.
 		hostname?: string | [...string]
 		// Terminate TLS (1.83b). Minimal bool form; the full #TlsOptions
-		// lands with 4.1b (deferred, not cancelled). Default on for public;
-		// `tls: false` + network: public is webhook-rejected for now (no
-		// HTTP-only public route in this slice — the route attaches to :443).
+		// lands with 4.1b (deferred, not cancelled). Read only when
+		// `network == "public"` and defaults to `true` (so writing
+		// `tls: true` is unnecessary). Both `tls: false` with `public`
+		// and setting `tls` in a scope without `network == "public"` are
+		// webhook-rejected (inert on internal services; public routes
+		// attach to `:443` only).
 		tls?: bool | *true
 	}
 

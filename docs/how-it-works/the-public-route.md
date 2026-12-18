@@ -122,12 +122,17 @@ reconcile on a cluster without Gateway API.
 
 The admission webhook enforces the pairing the renderer assumes
 (`operator/admission-webhook/src/validator.rs`): `network: public` without a
-hostname is rejected, and a hostname without `network: public` is rejected —
-that second rule is what catches a mistyped `network` value. Each hostname must
-be a DNS-1123 subdomain and a concrete host: the wildcard belongs to the
-listener, not to the route. `expose.tls` at `false` on a public application is
-rejected because this route attaches to `:443` only, and `network: vpn` is
-reserved and rejected outright.
+hostname is rejected, and both `expose.hostname` and `expose.tls` set in a
+scope without `network: public` are rejected — `expose.tls` defaults to
+`true` and is inert on internal services (that rule is evaluated per scope, so
+an environment overriding only `network: internal` cleanly inherits from
+`base`). In-cluster traffic stays on the private node/pod network, isolated by
+Kubernetes namespaces and per-application Cilium egress policies rather than by
+`expose.tls`, which configures only the public `:443` Gateway route (`tls: false`
+with `network: public` is rejected because the route attaches to `:443` only).
+Each hostname must be a DNS-1123 subdomain and a concrete host: the wildcard
+belongs to the listener, not to the route, and `network: vpn` is reserved and
+rejected outright.
 
 ## Which applications a zone covers
 

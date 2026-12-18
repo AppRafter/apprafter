@@ -1909,7 +1909,10 @@ pub fn validate_application_name_for_jetstream(name: &str, spec: &Value) -> Vec<
 ///     meaningless without public exposure; catches the `network:public` typo);
 ///   - `tls == false` with `network == "public"` → reject (HTTP-only public
 ///     exposure is deferred to 4.1b's `#TlsOptions`; this slice's route
-///     attaches to `:443` only).
+///     attaches to `:443` only);
+///   - `tls` set in a scope with `network != "public"` → reject (inert on
+///     internal services, matching `hostname`; evaluated per-scope so an
+///     inherited `base.expose.tls` does not fail an `internal` env override).
 ///
 /// `hostname` `OneOrMany` is normalized (scalar → `[scalar]`) before the check.
 fn validate_expose(
@@ -1998,11 +2001,19 @@ fn validate_expose(
                     "expose.tls: false (HTTP-only public exposure) is not yet implemented — coming with #TlsOptions in 4.1b; the public route terminates TLS on the platform Gateway listener",
                 ));
             }
-        } else if !hostnames.is_empty() {
-            errors.push(ValidationError::new(
-                format!("{prefix}.expose.hostname"),
-                "expose.hostname requires expose.network: public",
-            ));
+        } else {
+            if !hostnames.is_empty() {
+                errors.push(ValidationError::new(
+                    format!("{prefix}.expose.hostname"),
+                    "expose.hostname requires expose.network: public",
+                ));
+            }
+            if tls.is_some() {
+                errors.push(ValidationError::new(
+                    format!("{prefix}.expose.tls"),
+                    "expose.tls requires expose.network: public — it is inert on internal services (public routes terminate TLS on the platform Gateway by default)",
+                ));
+            }
         }
     }
 
@@ -5565,6 +5576,58 @@ mod tests {
             "base": { "image": "x",
                       "expose": { "port": 8080, "network": "public",
                                   "hostname": "app.demo.dev", "tls": true } }
+        });
+        assert!(validate_application_spec(&spec).is_empty());
+    }
+
+    #[test]
+    fn rejects_tls_true_without_public() {
+        let spec = json!({
+            "base": { "image": "x",
+                      "expose": { "port": 8080, "tls": true } }
+        });
+        let errors = validate_application_spec(&spec);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].field, "spec.base.expose.tls");
+        assert!(errors[0].message.contains("network: public"));
+        assert!(errors[0].message.contains("inert"));
+    }
+
+    #[test]
+    fn rejects_tls_with_internal_network() {
+        for tls in [true, false] {
+            let spec = json!({
+                "base": { "image": "x",
+                          "expose": { "port": 8080, "network": "internal", "tls": tls } }
+            });
+            let errors = validate_application_spec(&spec);
+            assert_eq!(errors.len(), 1, "tls={tls}: {errors:?}");
+            assert_eq!(errors[0].field, "spec.base.expose.tls");
+        }
+    }
+
+    #[test]
+    fn rejects_env_tls_without_public() {
+        let spec = json!({
+            "base": { "image": "x", "expose": { "port": 8080 } },
+            "environments": {
+                "dev": { "expose": { "network": "internal", "tls": true } }
+            }
+        });
+        let errors = validate_application_spec(&spec);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].field, "spec.environments.dev.expose.tls");
+    }
+
+    #[test]
+    fn accepts_inherited_base_tls_when_env_deescalates_to_internal() {
+        let spec = json!({
+            "base": { "image": "x",
+                      "expose": { "port": 8080, "network": "public",
+                                  "hostname": "app.demo.dev", "tls": true } },
+            "environments": {
+                "dev": { "expose": { "network": "internal" } }
+            }
         });
         assert!(validate_application_spec(&spec).is_empty());
     }

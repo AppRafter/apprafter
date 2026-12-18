@@ -939,9 +939,10 @@ pub enum AppCommand {
         /// Destination namespace — Argo CD's
         /// `spec.destination.namespace`. With
         /// `CreateNamespace=true` in syncOptions, Argo CD creates this namespace
-        /// on first sync if it doesn't exist. Default `apprafter`
-        /// matches the namespace where AppRafter operator watches
-        /// for Application CRs.
+        /// on first sync if it doesn't exist. The AppRafter operator reconciles
+        /// `Application` CRs in ANY namespace; `apprafter` is only the flag
+        /// default — prefer one dedicated namespace per product, repository, or
+        /// manifest bundle.
         #[arg(long = "namespace", default_value = "apprafter")]
         namespace: String,
         /// Git remote name when detecting origin from cwd.

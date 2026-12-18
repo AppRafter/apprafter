@@ -146,6 +146,29 @@ fn it_catches_the_unpinned_kubernetes_premise() {
 }
 
 #[test]
+fn it_catches_the_watched_namespace_claim() {
+    // docs/dev-guide/quickstart.md at ef97fdfe told readers that
+    // `Destination: apprafter` is "the namespace the operator watches",
+    // even though the Application controller watches `Api::all` across
+    // every namespace.
+    let root = repo_root();
+    let Some(page) = at_commit(&root, "ef97fdfe", "docs/dev-guide/quickstart.md") else {
+        eprintln!("fixture commit ef97fdfe unavailable in this checkout — skipping");
+        return;
+    };
+
+    let phrases: Vec<&str> = behaviour::falsified(&root, &page, CLAIMS)
+        .expect("judged")
+        .iter()
+        .map(|(c, _)| c.phrase)
+        .collect();
+    assert!(
+        phrases.contains(&"the namespace the operator watches"),
+        "the watched-namespace claim went unreported on quickstart.md: {phrases:?}"
+    );
+}
+
+#[test]
 fn the_corrected_pages_are_silent() {
     // The other half: the same pages as they stand now report nothing.
     // Without this, a check that flagged every page would pass every
@@ -156,6 +179,7 @@ fn the_corrected_pages_are_silent() {
         "docs/operator-guide/troubleshooting.md",
         "docs/reference/cli/export.md",
         "docs/adr/0054-vpa-vertical-autoscaling.md",
+        "docs/dev-guide/quickstart.md",
     ] {
         let page = std::fs::read_to_string(root.join(path)).expect("read");
         let found = behaviour::falsified(&root, &page, CLAIMS).expect("judged");

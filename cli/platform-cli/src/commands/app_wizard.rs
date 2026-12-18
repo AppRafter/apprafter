@@ -90,14 +90,12 @@ pub struct WizardOutput {
     pub env: Option<String>,
 }
 
-/// Default destination namespace for user apps registered via
-/// the wizard. Aligns with the `apprafter` namespace where the
-/// AppRafter operator watches for `Application` CRs and where
-/// landing manifests (and most user manifests by convention)
-/// declare their `metadata.namespace`. Walk-fix #12 (v0.1.160)
-/// replaced the prior `<app-name>` default that produced
-/// orphan destination namespaces mismatched with the manifest's
-/// own namespace.
+/// Default destination namespace for quick evaluation when adding an app via
+/// the wizard. The AppRafter operator reconciles `Application` CRs in any
+/// namespace, and user bundles should normally declare their own
+/// product/repository namespace in `metadata.namespace`. Walk-fix #12
+/// (v0.1.160) replaced the prior `<app-name>` default that produced orphan
+/// destination namespaces mismatched with the manifest's own namespace.
 pub const DEFAULT_DESTINATION_NAMESPACE: &str = "apprafter";
 
 const PROJECT_CHOICES: &[&str] = &["apps", "platform", "platform-providers"];

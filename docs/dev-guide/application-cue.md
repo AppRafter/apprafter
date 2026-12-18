@@ -34,7 +34,7 @@ import v1alpha1 "apprafter.io/schemas/v1alpha1"
 app: v1alpha1.#Application & {
     metadata: {
         name:      "my-service"
-        namespace: "apprafter"   // matches app add --namespace default
+        namespace: "apprafter"   // CLI default; use one namespace per product/repo (see Choosing a namespace)
     }
     spec: base: {
         image:    "ghcr.io/my-org/my-service:1.0.0"
@@ -60,11 +60,11 @@ overrides — see below).
 | `image`           | `string`                    | OCI image reference. Required (via base or all envs). |
 | `imagePolicy.resolve` | `"digest" \| "off"` (default `"digest"`) | `digest`: the operator re-resolves the tag to its current registry digest every reconcile, so pushing a moved tag rolls the Deployment. `off`: render the reference verbatim. |
 | `replicas`        | `int & >=0`                 | Zero is valid (scale-to-zero). Defaults to 1 at render time. |
-| `resources.requests` / `resources.limits` | `[string]: string` | Container resource requests/limits keyed by resource name (`cpu`, `memory`, `ephemeral-storage`), valued as Kubernetes quantities (`"100m"`, `"128Mi"`). The webhook checks the quantity format and `request <= limit`. |
-| `expose.port`     | `int & >0 & <=65535`        | Container port to expose. Required when `expose` is set on `base`. |
+| `resources.requests` / `resources.limits` | `[string]: string` | Optional. Omitting `resources` is not an omission: the platform supplies defaults and VPA vertically right-sizes the running pod; writing any `resources` block is an **opt-out from VPA** for that application and environment ([Resources and autoscaling](resources-and-autoscaling.md)). Keys are `cpu`, `memory`, `ephemeral-storage`; the webhook checks quantities (`"100m"`, `"128Mi"`) and `request <= limit`. |
+| `expose.port`     | `int & >0 & <=65535`        | Container listen port (`targetPort`). The rendered Kubernetes Service always listens on port `80` and forwards to `expose.port`. Required when `expose` is set on `base`. |
 | `expose.network`  | `"public" \| "internal" \| "vpn"` (default `"internal"`) | Visibility. `public` emits an HTTPRoute on the platform Gateway; `internal` is ClusterIP only; `vpn` is reserved and rejected by the webhook today. |
 | `expose.hostname` | `string \| [...string]`     | One or more public hostnames. Read only when `network: "public"`, where the webhook requires it and checks each is a DNS-1123 subdomain. |
-| `expose.tls`      | `bool` (default `true`)     | Terminate TLS. The public route attaches to `:443`, so `tls: false` with `network: "public"` is webhook-rejected. |
+| `expose.tls`      | `bool` (default `true`)     | Read only when `network: "public"`, where it defaults to `true` (writing `tls: true` is unnecessary; `tls: false` is webhook-rejected because the route attaches to `:443`). Setting `expose.tls` without `network: "public"` is rejected as inert — internal traffic never uses it ([The public route](../how-it-works/the-public-route.md)). |
 | `env`             | `[string]: string \| {claim: string} \| {secret: string}` | A literal string, or a reference to a claim field or a sealed secret — see *Referencing claims and secrets* below. |
 | `needs`           | `#Needs`                    | Declared platform-service dependencies — see *Declaring dependencies* below. |
 | `environments`    | `[string]: override`        | Per-environment overrides. Lives under `spec`, not `spec.base` — see *Multi-environment patterns* below. |
@@ -229,6 +229,36 @@ profile never blocks a declared dependency. `needs.disk` adds no egress
 rule (a mounted volume has no network target). The full guide — observing a
 Hubble drop, flipping the profile — is the operator guide's
 [egress gated by declared dependencies](../operator-guide/egress-policy.md).
+
+### Calling a sibling service
+
+Every exposed application gets a ClusterIP Service on **port `80`**, forwarding
+to `expose.port` inside the pod. To call a sibling service from `env`, use the
+Service hostname without appending `expose.port`:
+
+```cue
+env: {
+    API_URL:        "http://api"                 // same namespace, port 80
+    BILLING_URL:    "http://billing.finance.svc" // explicit namespace, port 80
+}
+```
+
+## Choosing a namespace
+
+The AppRafter operator reconciles `Application` CRs in **any** namespace — it
+is not restricted to `apprafter`. `apprafter` is only the CLI and scaffold
+default for quick evaluation, not the place where unrelated workloads belong.
+
+Use **one namespace per product, repository, or manifest bundle**:
+
+- Every workload in a manifest package shares one `metadata.namespace`, so sibling
+  services reach each other cleanly (`http://<app>`) and `SharedDatabase`,
+  `SharedVolume`, and `JetStream` boundaries stay scoped to that product.
+- Put separate products or teams in separate namespaces so they do not share a
+  JetStream account or network trust boundary.
+- If you deploy the same manifest to multiple environments on one cluster, omit
+  `metadata.namespace` from the file and supply it per deployment with
+  `apprafter app add --namespace` — see [Deploying more than one environment](environments.md).
 
 ## Multi-environment patterns
 
