@@ -1934,6 +1934,34 @@ compatibility: "0.2.74": {
 	]
 }
 
+compatibility: "0.2.83": {
+	change:          "safe"
+	operatorVersion: "v0.2.55"
+	notes: """
+		ADMISSION WEBHOOK TLS HOT-RELOAD AND BACKUP RUNNER v0.2.80.
+		`admission-webhook` v0.2.55 adds periodic TLS PEM hot-reload
+		(`TlsReloader`, 60s polling interval, fail-closed on partial or
+		mismatched writes) so cert-manager 90-day certificate rotations take
+		effect in-process without requiring pod restarts. The operator chart
+		stays functionally unchanged aside from the shared v0.2.55 tag.
+		`#BackupValues.image` moves from `ghcr.io/apprafter/apprafter-backup:v0.2.77`
+		to `v0.2.80` (shipping the `StoreLock` explicit unlock fix and the
+		`cli/apprafter-backup/Dockerfile` `schemas/v1alpha1/` build fix).
+		No CRD, RBAC, or chart-value shape changes; `argocd-cue-cmp` stays at
+		`v0.1.29`.
+
+		WHAT AN UPGRADING CLUSTER SEES: the operator and the admission
+		webhook restart once onto v0.2.55, and scheduled backup CronJobs pick
+		up `apprafter-backup:v0.2.80` on their next scheduled run. No
+		application, Postgres, Dragonfly, or NATS pod restarts and no CRD
+		moves, so from 0.2.82 the upgrade is safe and applies without
+		approval.
+		"""
+	references: [
+		"platform-stack/CHANGELOG.md",
+	]
+}
+
 compatibility: "0.2.82": {
 	change:          "safe"
 	operatorVersion: "v0.2.54"

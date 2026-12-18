@@ -51,7 +51,10 @@ tag="v${version}"
 #     build-and-CI tool run by `just lint`; no release workflow packages it.
 #     Without this exclusion a docs-only change that touches the gate demands a
 #     CLI version bump that would ship an identical binary under a new number.
-paths=(cli ":(exclude)cli/**/*.md" ":(exclude)cli/docsgen/**")
+#   * `cli/apprafter-backup/Dockerfile` — container build recipe for the
+#     in-cluster backup runner (`release-backup-runner.yml` / `apprafter-backup/v*`),
+#     never compiled or packaged into `apprafter` by `release-cli.yml`.
+paths=(cli ":(exclude)cli/**/*.md" ":(exclude)cli/docsgen/**" ":(exclude)cli/apprafter-backup/Dockerfile")
 
 # Published, in flight, or undecided — see scripts/lib/published-tag.sh for
 # why "the remote could not be asked" is no longer read as "in flight".

@@ -96,6 +96,8 @@ COPY --from=planner /workspace/cli/recipe.json recipe.json
 RUN rustup show active-toolchain \
  && cargo chef cook --release --locked -p apprafter-backup --recipe-path recipe.json \
         --target x86_64-unknown-linux-musl
+# cli-core's workspace_schemas! macro embeds schemas/v1alpha1/*.cue via include_str!.
+COPY schemas/v1alpha1/ /workspace/schemas/v1alpha1/
 COPY cli/ /workspace/cli/
 RUN rustup show active-toolchain \
  && cargo build --release --locked -p apprafter-backup \
