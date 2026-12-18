@@ -811,18 +811,36 @@ NSEOF
             "$bundle_detail" || return 1
     fi
 
-    # (3) Duplicate identity — `(namespace, name)` TOGETHER, never either
-    # alone. Two workloads may share a name in different namespaces, and
-    # must share a namespace to be a bundle at all; it is the pair that
-    # names one object.
+    # (3) Duplicate identity — `(kind, namespace, name)` TOGETHER, never
+    # any field alone. An Application and a SharedDatabase may share a
+    # name, two resources of the same kind may share a name in different
+    # namespaces, and must share a namespace to be a bundle at all; it is
+    # the triple that names one Kubernetes object.
+    #
+    # Applies across all apprafter.io/ kinds a bundle may declare
+    # (`Application`, `SharedDatabase`, `SharedVolume`). Checks (2) and
+    # (4) stay Application-only because SharedDatabase / SharedVolume do
+    # not declare `spec.environment` and may legitimately omit
+    # `metadata.namespace`.
     #
     # An absent namespace participates in the key as its own value: two
-    # workloads that both omit it and share a name resolve to one object
-    # under whatever destination namespace the registration carries, which
-    # is the same collision.
-    dup_lines=$(printf '%s\n' "$bundle_rows" | awk -F'\t' '
+    # resources of the same kind that both omit it and share a name
+    # resolve to one object under whatever destination namespace the
+    # registration carries, which is the same collision.
+    identity_rows=$(jq -r '
+        if (type=="object" and has("apiVersion") and has("kind")) then [{k:"(package scope)",v:.}]
+        else [to_entries | sort_by(.key) | .[]
+              | select(.value|type=="object" and has("apiVersion") and has("kind")) | {k:.key,v:.value}]
+        end
+        | map(select((.v.kind == "Application"
+                      or .v.kind == "SharedDatabase"
+                      or .v.kind == "SharedVolume")
+                     and (.v.apiVersion | tostring | startswith("apprafter.io/"))))
+        | .[] | "\(.k)\t\(.v.kind)\t\(.v.metadata.namespace // "")\t\(.v.metadata.name // "")"
+        ' "$json_out")
+    dup_lines=$(printf '%s\n' "$identity_rows" | awk -F'\t' '
         NF {
-            id = ($2 == "" ? "(no namespace)" : $2) "/" $3
+            id = $2 " " ($3 == "" ? "(no namespace)" : $3) "/" $4
             if (!(id in n)) { order[++c] = id }
             n[id]++
             who[id] = (who[id] == "" ? $1 : who[id] ", " $1)
@@ -839,10 +857,10 @@ NSEOF
 ${dup_lines}
 
 Two CUE values, two rendered documents — but ONE object. Kubernetes
-identifies an Application by (namespace, name), so whichever document is
-applied last overwrites the other in place. One of these workloads would
-never run, and neither the render nor the sync would report that a
-choice had been made.
+identifies each resource by (kind, namespace, name), so whichever
+document is applied last overwrites the other in place. One of these
+resources would never take effect, and neither the render nor the sync
+would report that a choice had been made.
 
 Rename one of them (metadata.name), or move it to a namespace of its own
 — in which case it is a separate bundle and wants its own directory and
@@ -850,7 +868,7 @@ its own \`apprafter app add --path\`.
 DUPEOF
 )
         bundle_refuse \
-            "two workloads share one (namespace, name) — ${dup_pairs}" \
+            "two manifests of the same kind share one (namespace, name) — ${dup_pairs}" \
             "$bundle_detail" || return 1
     fi
 

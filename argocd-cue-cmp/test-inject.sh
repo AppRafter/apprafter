@@ -617,6 +617,7 @@ assert_absent "$ep_out" "ancestor-registered" "ADR 0063: ancestor arm — the tw
 #      CD shows on the Application tile.
 bundlens_fx="$script_dir/testdata/bundle-split-ns"
 bundledup_fx="$script_dir/testdata/bundle-dup-name"
+bundledupsdb_fx="$script_dir/testdata/bundle-dup-shared-db"
 bundlemixed_fx="$script_dir/testdata/bundle-mixed-style"
 bundleenv_fx="$script_dir/testdata/bundle-split-env"
 bundleenvp_fx="$script_dir/testdata/bundle-env-partial"
@@ -627,7 +628,7 @@ bundleorder_fx="$script_dir/testdata/bundle-key-order"
 bundleorderns_fx="$script_dir/testdata/bundle-key-order-split-ns"
 
 scrub_bundle_fixtures() {
-    find "$bundlens_fx" "$bundledup_fx" "$bundlemixed_fx" "$bundleenv_fx" "$bundleenvp_fx" \
+    find "$bundlens_fx" "$bundledup_fx" "$bundledupsdb_fx" "$bundlemixed_fx" "$bundleenv_fx" "$bundleenvp_fx" \
         "$bundleforeign_fx" "$bundlemfile_fx" "$bundlemfilens_fx" \
         "$bundleorder_fx" "$bundleorderns_fx" \
         \( -name cue.mod -type d -o -name apprafter_claim_gen.cue -type f \) \
@@ -655,6 +656,15 @@ assert_stdout_empty "ADR 0063 §5: duplicate identity writes NOTHING to stdout"
 assert_contains "$ep_err" "share one (namespace, name)" "ADR 0063 §5: identity — the summary names the rule"
 assert_contains "$ep_err" "dup-demo/dup-app" "ADR 0063 §5: identity — the summary names the colliding identity"
 assert_contains "$ep_err" "dupOne, dupTwo" "ADR 0063 §5: identity — the summary names both workloads that declared it"
+
+# ── WI-288: duplicate (kind, namespace, name) across SharedDatabase ─
+run_entrypoint_capture "$bundledupsdb_fx" "$schema_src"
+scrub_bundle_fixtures
+assert_rc "$ep_rc" nonzero "WI-288: duplicate SharedDatabase (namespace, name) REFUSES"
+assert_stdout_empty "WI-288: duplicate SharedDatabase identity writes NOTHING to stdout"
+assert_contains "$ep_err" "share one (namespace, name)" "WI-288: SharedDatabase identity — the summary names the rule"
+assert_contains "$ep_err" "SharedDatabase atm/atm" "WI-288: SharedDatabase identity — the summary names kind and (namespace, name)"
+assert_contains "$ep_err" "pgDb, redisDb" "WI-288: SharedDatabase identity — the summary names both manifests"
 
 # ── §5: Style A mixed with Style B ─────────────────────────
 run_entrypoint_capture "$bundlemixed_fx" "$schema_src"

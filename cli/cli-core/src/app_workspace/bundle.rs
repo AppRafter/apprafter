@@ -202,6 +202,54 @@ pub fn bundle_rows(doc: &serde_json::Value) -> Vec<BundleWorkload> {
         .collect()
 }
 
+#[derive(Debug, Clone)]
+struct BundleIdentity {
+    key: String,
+    kind: String,
+    namespace: String,
+    name: String,
+}
+
+fn identity_row(key: &str, v: &serde_json::Value) -> Option<BundleIdentity> {
+    let kind = v.get("kind").and_then(|k| k.as_str())?;
+    if !matches!(kind, "Application" | "SharedDatabase" | "SharedVolume") {
+        return None;
+    }
+    if !v
+        .get("apiVersion")
+        .map(jq_tostring)
+        .unwrap_or_default()
+        .starts_with("apprafter.io/")
+    {
+        return None;
+    }
+    Some(BundleIdentity {
+        key: key.to_string(),
+        kind: kind.to_string(),
+        namespace: field_or_empty(v, &["metadata", "namespace"]),
+        name: field_or_empty(v, &["metadata", "name"]),
+    })
+}
+
+/// All `apprafter.io/` bundle-permitted manifests (`Application`,
+/// `SharedDatabase`, `SharedVolume`) checked for duplicate
+/// `(kind, namespace, name)` identity in check (3).
+fn identity_rows(doc: &serde_json::Value) -> Vec<BundleIdentity> {
+    if is_k8s_shaped(doc) {
+        return identity_row(PACKAGE_SCOPE_KEY, doc).into_iter().collect();
+    }
+    sorted_keys(doc)
+        .iter()
+        .filter_map(|k| {
+            let v = doc.get(k)?;
+            if !is_k8s_shaped(v) {
+                return None;
+            }
+            identity_row(k, v)
+        })
+        .collect()
+}
+
 /// The named children of a package-scope manifest — check (1)'s subject.
 ///
 /// Deliberately withOUT the `apprafter.io/` predicate `workload_row`
@@ -339,22 +387,30 @@ them in separate directories and register each with its own
         ));
     }
 
-    // (3) Duplicate identity — `(namespace, name)` TOGETHER, never
-    // either alone. Two workloads may share a name in different
-    // namespaces, and must share a namespace to be a bundle at all; it
-    // is the pair that names one object. An absent namespace
-    // participates in the key as its own value: two workloads that both
-    // omit it and share a name resolve to one object under whatever
-    // destination namespace the registration carries, the same
-    // collision.
+    // (3) Duplicate identity — `(kind, namespace, name)` TOGETHER, never
+    // any field alone. An Application and a SharedDatabase may share a
+    // name, two resources of the same kind may share a name in different
+    // namespaces, and must share a namespace to be a bundle at all; it is
+    // the triple that names one Kubernetes object.
+    //
+    // Applies across all `apprafter.io/` kinds a bundle may declare
+    // (`Application`, `SharedDatabase`, `SharedVolume`). Checks (2) and
+    // (4) stay Application-only because SharedDatabase / SharedVolume do
+    // not declare `spec.environment` and may legitimately omit
+    // `metadata.namespace`.
+    //
+    // An absent namespace participates in the key as its own value: two
+    // resources of the same kind that both omit it and share a name
+    // resolve to one object under whatever destination namespace the
+    // registration carries, the same collision.
     let mut ids: Vec<(String, Vec<String>)> = Vec::new();
-    for r in &rows {
+    for r in &identity_rows(doc) {
         let ns = if r.namespace.is_empty() {
             "(no namespace)"
         } else {
             &r.namespace
         };
-        let id = format!("{ns}/{}", r.name);
+        let id = format!("{} {ns}/{}", r.kind, r.name);
         match ids.iter_mut().find(|(k, _)| *k == id) {
             Some((_, who)) => who.push(r.key.clone()),
             None => ids.push((id, vec![r.key.clone()])),
@@ -376,15 +432,15 @@ them in separate directories and register each with its own
             "; ",
         );
         return Some(bundle_refusal(
-            &format!("two workloads share one (namespace, name) — {pairs}"),
+            &format!("two manifests of the same kind share one (namespace, name) — {pairs}"),
             &format!(
                 "{lines}
 
 Two CUE values, two rendered documents — but ONE object. Kubernetes
-identifies an Application by (namespace, name), so whichever document is
-applied last overwrites the other in place. One of these workloads would
-never run, and neither the render nor the sync would report that a
-choice had been made.
+identifies each resource by (kind, namespace, name), so whichever
+document is applied last overwrites the other in place. One of these
+resources would never take effect, and neither the render nor the sync
+would report that a choice had been made.
 
 Rename one of them (metadata.name), or move it to a namespace of its own
 — in which case it is a separate bundle and wants its own directory and
@@ -586,8 +642,8 @@ mod tests {
                     "dupOne": wrapped("demo", "ns", "dev"),
                     "dupTwo": wrapped("demo", "ns", "dev"),
                 }),
-                "two workloads share one (namespace, name) \
-                 — ns/demo declared by: dupOne, dupTwo",
+                "two manifests of the same kind share one (namespace, name) \
+                 — Application ns/demo declared by: dupOne, dupTwo",
             ),
             (
                 // (4) two environments, one namespace, distinct names.
@@ -658,5 +714,63 @@ mod tests {
         assert_eq!(rows.len(), 1, "Style A is exactly one row");
         assert_eq!(rows[0].key, PACKAGE_SCOPE_KEY);
         assert_eq!(rows[0].name, "solo");
+    }
+
+    #[test]
+    fn duplicate_shared_databases_with_different_types_are_refused() {
+        let doc = serde_json::json!({
+            "pgDb": {
+                "apiVersion": "apprafter.io/v1alpha1",
+                "kind": "SharedDatabase",
+                "metadata": { "name": "atm", "namespace": "atm" },
+                "spec": { "type": "pg" }
+            },
+            "redisDb": {
+                "apiVersion": "apprafter.io/v1alpha1",
+                "kind": "SharedDatabase",
+                "metadata": { "name": "atm", "namespace": "atm" },
+                "spec": { "type": "redis" }
+            }
+        });
+        let got = check_bundle_consistency(&doc).expect("duplicate SharedDatabase must refuse");
+        assert!(got.contains("two manifests of the same kind share one (namespace, name)"));
+        assert!(got.contains("SharedDatabase atm/atm declared by: pgDb, redisDb"));
+    }
+
+    #[test]
+    fn duplicate_shared_volumes_are_refused() {
+        let doc = serde_json::json!({
+            "volA": {
+                "apiVersion": "apprafter.io/v1alpha1",
+                "kind": "SharedVolume",
+                "metadata": { "name": "uploads", "namespace": "atm" },
+                "spec": { "size": "1Gi" }
+            },
+            "volB": {
+                "apiVersion": "apprafter.io/v1alpha1",
+                "kind": "SharedVolume",
+                "metadata": { "name": "uploads", "namespace": "atm" },
+                "spec": { "size": "2Gi" }
+            }
+        });
+        let got = check_bundle_consistency(&doc).expect("duplicate SharedVolume must refuse");
+        assert!(got.contains("SharedVolume atm/uploads declared by: volA, volB"));
+    }
+
+    #[test]
+    fn application_and_shared_database_may_share_name_and_omit_ns_env() {
+        let doc = serde_json::json!({
+            "app": wrapped("atm", "atm", "prod"),
+            "db": {
+                "apiVersion": "apprafter.io/v1alpha1",
+                "kind": "SharedDatabase",
+                "metadata": { "name": "atm" },
+                "spec": { "type": "pg" }
+            }
+        });
+        assert!(
+            check_bundle_consistency(&doc).is_none(),
+            "distinct kinds may share a name, and SharedDatabase omitting namespace/environment must not trip checks (2) or (4)"
+        );
     }
 }

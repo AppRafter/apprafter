@@ -55,6 +55,14 @@ So: declare it in the bundle when the database belongs to that bundle and
 nothing else will ever bind it. Create it with `db create` when it is meant
 to outlive any one repository — which is the case sharing exists for.
 
+Note that a `SharedDatabase` name must be unique within a namespace
+**regardless of `spec.type`**: a `pg` database and a `redis` database with
+the same `metadata.name` in the same namespace are still one Kubernetes
+`SharedDatabase` object (`RepeatedResourceWarning`), so the render layer and
+`apprafter app validate` reject duplicate `(kind, namespace, name)` triples
+before sync. Give each backend a distinct name (for example `orders-pg` and
+`orders-redis`).
+
 ## Binding an application to it
 
 One line in the application's `needs`:
