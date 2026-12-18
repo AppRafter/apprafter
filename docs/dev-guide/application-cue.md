@@ -147,7 +147,11 @@ every `name` (or, for an unnamed disk, the last `mountPath` segment)
 must be unique, and at most one entry per type may be unnamed.
 
 `apprafter app scaffold --needs <pg|redis|disk>` (repeatable) emits
-a starter `needs` block for you. The full operational guides —
+a starter `needs` block for you. To bind a standalone
+`SharedDatabase` instead of provisioning an app-owned one, use
+`needs.<type>.ref: "<db-name>"` (with optional `access: "ro"` or
+`"rw"` — defaults to `"rw"`), covered in [shared databases](../operator-guide/shared-databases.md).
+The full operational guides —
 provisioning, isolation, retention, and GC — live in the operator
 guide: [Postgres](../operator-guide/postgres.md),
 [Redis](../operator-guide/redis.md),

@@ -10,7 +10,7 @@ previous version keeps running until you act.
 
 Why the gate exists and why the three scopes behave differently is
 [How the approval gate works](../how-it-works/the-approval-gate.md). The
-developer-facing half — the sixteen manifest edits that hold, written as edits
+developer-facing half — the eighteen manifest edits that hold, written as edits
 rather than as trigger names — is
 [When a change needs approval](../dev-guide/when-a-change-needs-approval.md).
 
@@ -51,7 +51,7 @@ Platform-stack specific triggers (applied when diffing a
 For an application edit, the diff is taken between the last applied
 spec and the new spec, each evaluated under its own environment, so a
 change in one environment gates only that environment's deployment.
-Sixteen edits gate. Read the `security-boundary` half twice: several
+Eighteen edits gate. Read the `security-boundary` half twice: several
 of them are things people think of as additions.
 
 | The edit | Trigger | Class |
@@ -72,6 +72,8 @@ of them are things people think of as additions.
 | A `needs.jetstream.consume` entry is added that names **another** application — the two now share that stream | `jetstream-consume-add` | `security-boundary` |
 | `needs.jetstream.dynamicStreams` goes from off (or absent) to **on** — the app can then read every stream in its namespace and drain every work queue in it | `jetstream-dynamic-streams-enable` | `security-boundary` |
 | A declared stream gains a subject outside the application's own prefix, or `allowPurge` is set on a stream that already carries one | `jetstream-foreign-subject` | `security-boundary` |
+| Adding a `needs.<type>.ref` binding to a `SharedDatabase` — the app gains access to shared data in the namespace | `shared-database-bind` | `security-boundary` |
+| Widening an existing `needs.<type>.ref` binding from `access: "ro"` to `"rw"` — write access granted on a shared database | `shared-database-access-widen` | `security-boundary` |
 
 A hostname swap `{a}` → `{b}` on a public app fires **two** — `a` was
 lost (`domain-change`) and `b` was gained (`public-hostname-add`) —
@@ -107,6 +109,10 @@ ones emit a `SoftDestructiveChange` Kubernetes Event you can see with
 - Changing `needs.*.selector` — deferred while a single provider tier
   ships; the edit produces the same `(type, name)` key on both sides,
   so no candidate is raised.
+- Shared-database non-gated edits: re-deploying an already-bound
+  application, narrowing `needs.<type>.ref` access from `rw` to `ro`,
+  and deploying a brand-new application whose first version already
+  declares `needs.<type>.ref`.
 
 ### SourceCredential triggers
 
